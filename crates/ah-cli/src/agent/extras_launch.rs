@@ -334,15 +334,23 @@ pub fn resolve_launch_enablement(
                 .unwrap_or_else(|_| entry.clone())
         })
         .collect();
+    // 3b. Expand a requested SaaS connector or department preset into its
+    //     transitive `depends_on` set (`specs/Department-SaaS-Connectors.md`
+    //     "CLI"), failing closed on an unknown name before any vault access.
+    //     The expansion feeds the same resolver, final step and origin
+    //     descriptions as a `--with` per dependency would.
+    let with_refs =
+        crate::extras_resolve::expand_with_references(&with_refs, store).map_err(|error| {
+            anyhow!(
+                "refusing to launch: {error} (fail-closed, nothing materialized, no credentials \
+             injected)"
+            )
+        })?;
 
     // 4. Classify an Extra by loading its manifest from the store (an
     //    unresolvable name is treated conservatively as session-affecting with no
     //    SKU, matching the resolver's `None` handling).
-    let facts = |name: &str| -> Option<ExtraFacts> {
-        let dir = store.extra_dir(name)?;
-        let extra = load_extra(&dir).ok()?;
-        Some(ExtraFacts::from_manifest(&extra.manifest))
-    };
+    let facts = |name: &str| ExtraFacts::from_store(store, name);
 
     // 5. Resolve: union base + `--with`/`--without` + disabled/entitlement clamps
     //    + `affects_sessions` routing.
@@ -571,20 +579,101 @@ pub fn materialize_and_apply_with_options(
     config: &mut AgentLaunchConfig,
     option_overrides: &BTreeMap<String, BTreeMap<String, String>>,
 ) -> Result<MaterializedLaunch> {
+    materialize_and_apply_for_session(
+        resolved,
+        agent,
+        version,
+        root,
+        config,
+        option_overrides,
+        None,
+    )
+}
+
+/// [`materialize_and_apply_with_options`] for the launch of `session_id`: a
+/// connector's gateway records it on every proposal it holds.
+fn materialize_and_apply_for_session(
+    resolved: &[ResolvedExtra],
+    agent: AgentSoftware,
+    version: &str,
+    root: &Path,
+    config: &mut AgentLaunchConfig,
+    option_overrides: &BTreeMap<String, BTreeMap<String, String>>,
+    session_id: Option<&str>,
+) -> Result<MaterializedLaunch> {
     let sources: Vec<extras_translate::ExtraSource<'_>> = resolved
         .iter()
         .map(|item| extras_translate::ExtraSource::new(&item.extra, &item.dir))
         .collect();
 
-    let outcome =
+    // Department SaaS Connectors operator decision C (2026-11-08): a connector
+    // with write-gated tools whose credential this launch would inject into the
+    // sandbox in cleartext is refused before anything is translated or written,
+    // until credential brokering (M7) keeps the secret out of the sandbox.
+    ah_extensions::gateway_launch::refuse_cleartext_write_gated_credentials(
+        resolved.iter().map(|item| (item.extra.name(), &item.extra.manifest)),
+    )?;
+    // Operator decision B: a write-gated call is held only for a session the
+    // daemon knows, so a launch with none is refused before anything is written.
+    ah_extensions::gateway_launch::require_session_for_write_gated(
+        resolved.iter().map(|item| (item.extra.name(), &item.extra.manifest)),
+        session_id,
+    )?;
+
+    // The launch takes the MCP servers through `config` (`apply_to_launch_config`
+    // below); for an agent whose launcher writes them into a session-owned file
+    // (Claude Code's `--mcp-config`), no MCP file is written into `root`, the
+    // workspace (`extras_translate::launch_mcp_delivery`).
+    let mut outcome =
         extras_translate::translate_with_options(&sources, agent, version, option_overrides)
-            .with_context(|| format!("translating {} Extra(s) for {agent:?}", resolved.len()))?;
+            .with_context(|| format!("translating {} Extra(s) for {agent:?}", resolved.len()))?
+            .for_launch();
 
     // CONFINEMENT (EX7): assert nothing about to be materialized / injected
     // exceeds the resolved Extras' DECLARED manifest capabilities. This runs
     // BEFORE `materialize` writes anything, so a confinement violation leaves a
     // clean tree (fail-closed, no undeclared capability reaches the sandbox).
     confine_to_declared_capabilities(resolved, &outcome)?;
+
+    // CONNECTOR TOOL GATEWAY (Department SaaS Connectors M3): a connector's MCP
+    // server is launched behind `ah extensions connector-gateway`, so its
+    // `[connector_policy]` tiers are enforced on every tool call and the agent
+    // has no route to a write tool that bypasses them. Fail closed: a connector
+    // server the proxy cannot sit in front of refuses the launch. This runs
+    // before `materialize`, so a refusal leaves a clean tree.
+    let connectors = ah_extensions::gateway_launch::connector_servers(
+        resolved.iter().map(|item| (item.extra.name(), &item.extra.manifest)),
+    );
+    if !connectors.is_empty() {
+        let ah = ah_extensions::gateway_launch::gateway_executable()?;
+        ah_extensions::gateway_launch::wrap_connector_servers(
+            &mut outcome.mcp_servers,
+            &connectors,
+            &ah,
+            session_id,
+        )?;
+        // The connector proposal directory and its approver credential must
+        // exist before the sandbox this launch builds: a sandbox hides only the
+        // state paths that exist when it starts, and the daemon (which also
+        // creates them at startup) may not have run yet. Fail closed: without
+        // them, a directory created later by the agent's own first proposal
+        // would be visible to it, credential included.
+        let directory =
+            ah_rest_server::handlers::proposals::default_proposal_dir().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "refusing to launch connector Extensions: the connector proposal directory \
+                     cannot be resolved"
+                )
+            })?;
+        ah_rest_server::handlers::proposals::initialize_approver_credential(&directory)
+            .with_context(|| {
+                format!(
+                    "refusing to launch connector Extensions: the connector proposal directory \
+                     {} could not be initialized",
+                    directory.display()
+                )
+            })?;
+    }
 
     let artifacts = extras_translate::materialize(&outcome, root)
         .with_context(|| format!("materializing Extras under {}", root.display()))?;
@@ -1020,13 +1109,15 @@ pub fn materialize_apply_and_inject(
         root,
         config,
         &BTreeMap::new(),
+        None,
         inject,
     )
 }
 
 /// Like [`materialize_apply_and_inject`], but threads the per-Extra **option
 /// override map** (EX12/EX13) into the translator so option values reach the
-/// materialized artifacts.
+/// materialized artifacts. `session_id` is the launch's session, recorded on
+/// each approval proposal a connector's gateway holds (`--session`).
 #[allow(clippy::too_many_arguments)]
 pub fn materialize_apply_and_inject_with_options(
     resolved: &[ResolvedExtra],
@@ -1035,15 +1126,17 @@ pub fn materialize_apply_and_inject_with_options(
     root: &Path,
     config: &mut AgentLaunchConfig,
     option_overrides: &BTreeMap<String, BTreeMap<String, String>>,
+    session_id: Option<&str>,
     inject: impl FnOnce(&mut AgentLaunchConfig) -> Result<CredentialInjection>,
 ) -> Result<MaterializedLaunch> {
-    let mut materialized = materialize_and_apply_with_options(
+    let mut materialized = materialize_and_apply_for_session(
         resolved,
         agent,
         version,
         root,
         config,
         option_overrides,
+        session_id,
     )?;
 
     match inject(config) {
@@ -2097,8 +2190,13 @@ mod tests {
         )
         .unwrap();
         assert!(
-            root.join(".mcp.json").is_file(),
-            "the entitled paid Extra materialized its MCP artifact"
+            config.mcp_servers.iter().any(|server| server.name.starts_with("figma")),
+            "the entitled paid Extra's MCP server reached the launch configuration: {:?}",
+            config.mcp_servers
+        );
+        assert!(
+            !root.join(".mcp.json").exists(),
+            "Claude takes it through the session's own --mcp-config, not the workspace"
         );
         assert!(
             config
@@ -2229,6 +2327,11 @@ mod tests {
 
         let root = temp.path().join("workdir");
         std::fs::create_dir_all(&root).unwrap();
+        // The repository tracks a `.mcp.json` of its own
+        // (issues/2026-10-01-extension-mcp-materialization-overwrites-and-then-deletes-the-workspace-mcp-json.org).
+        let tracked =
+            "{\"mcpServers\":{\"repo-server\":{\"type\":\"stdio\",\"command\":\"repo\"}}}\n";
+        std::fs::write(root.join(".mcp.json"), tracked).unwrap();
         let mut config = AgentLaunchConfig::new(&root);
 
         let materialized = materialize_and_apply(
@@ -2240,9 +2343,23 @@ mod tests {
         )
         .unwrap();
 
-        // The MCP config was materialized on disk (Claude → .mcp.json at root).
-        assert!(root.join(".mcp.json").is_file(), "MCP config materialized");
-        assert!(!materialized.artifacts.is_empty());
+        // Claude takes the Extra's MCP server through the launch configuration
+        // (the session's own --mcp-config); the workspace file is not touched.
+        assert_eq!(
+            config.mcp_servers.iter().map(|server| server.name.as_str()).collect::<Vec<_>>(),
+            vec!["figma-wireframing-mcp"],
+            "the Extra's MCP server is in the launch configuration"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(".mcp.json")).unwrap(),
+            tracked,
+            "the repository's .mcp.json is not rewritten"
+        );
+        assert!(
+            materialized.artifacts.is_empty(),
+            "nothing was written into the workspace: {:?}",
+            materialized.artifacts
+        );
 
         // The credential env placeholder folded into the launch config.
         let placeholder = config
@@ -2274,13 +2391,15 @@ mod tests {
             "provenance carries no secret material"
         );
 
-        // Teardown removes exactly the materialized artifacts.
+        // Teardown removes exactly what was materialized: here nothing, so the
+        // repository's own file survives it.
         {
             let _guard = ExtrasTeardownGuard::new(&materialized);
         }
-        assert!(
-            !root.join(".mcp.json").exists(),
-            "teardown removed the MCP config"
+        assert_eq!(
+            std::fs::read_to_string(root.join(".mcp.json")).unwrap(),
+            tracked,
+            "teardown did not delete the repository's .mcp.json"
         );
     }
 
@@ -2292,6 +2411,10 @@ mod tests {
     #[test]
     #[serial_test::parallel(env)]
     fn test_explicit_teardown_before_exec_leaves_clean_tree() {
+        // Cursor, whose Extension MCP servers are a native file under the work
+        // root, so there is an artifact to tear down. Claude takes them through
+        // the session's own --mcp-config and writes none
+        // (`extras_translate::launch_mcp_delivery`).
         let temp = tempfile::TempDir::new().unwrap();
         let mut store = TempStore::new(temp.path().join("extras"));
         std::fs::create_dir_all(temp.path().join("extras")).unwrap();
@@ -2310,14 +2433,14 @@ mod tests {
 
         let materialized = materialize_and_apply(
             &resolved,
-            AgentSoftware::Claude,
-            "Claude Code 2.1.137",
+            AgentSoftware::CursorCli,
+            "Cursor Agent 2026.04.08-a41fba1",
             &root,
             &mut config,
         )
         .unwrap();
         assert!(
-            root.join(".mcp.json").is_file(),
+            root.join(".cursor").join("mcp.json").is_file(),
             "MCP config materialized before teardown"
         );
 
@@ -2326,13 +2449,17 @@ mod tests {
         // rather than relying on a `Drop` the exec/exit would bypass.
         guard.teardown_now();
         assert!(
-            !root.join(".mcp.json").exists(),
+            !root.join(".cursor").join("mcp.json").exists(),
             "explicit teardown removed the MCP config"
         );
 
         // Re-create the artifact so we can prove the second teardown does NOT
         // touch it: a torn-down guard must not remove files a later launch owns.
-        std::fs::write(root.join(".mcp.json"), "{\"resurrected\":true}").unwrap();
+        std::fs::write(
+            root.join(".cursor").join("mcp.json"),
+            "{\"resurrected\":true}",
+        )
+        .unwrap();
 
         // A repeat explicit call is a no-op (idempotent)...
         guard.teardown_now();
@@ -2340,7 +2467,7 @@ mod tests {
         // no double removal, no panic.
         drop(guard);
         assert_eq!(
-            std::fs::read_to_string(root.join(".mcp.json")).unwrap(),
+            std::fs::read_to_string(root.join(".cursor").join("mcp.json")).unwrap(),
             "{\"resurrected\":true}",
             "Drop-after-explicit-teardown is a no-op: it did not re-remove the artifact"
         );
@@ -2355,6 +2482,10 @@ mod tests {
     #[test]
     #[serial_test::parallel(env)]
     fn test_injection_failure_tears_down_materialized_artifacts() {
+        // Cursor, whose Extension MCP servers are a native file under the work
+        // root, so there is an artifact to tear down. Claude takes them through
+        // the session's own --mcp-config and writes none
+        // (`extras_translate::launch_mcp_delivery`).
         let temp = tempfile::TempDir::new().unwrap();
         let mut store = TempStore::new(temp.path().join("extras"));
         std::fs::create_dir_all(temp.path().join("extras")).unwrap();
@@ -2376,8 +2507,8 @@ mod tests {
         // torn it down before returning the error.
         let err = materialize_apply_and_inject(
             &resolved,
-            AgentSoftware::Claude,
-            "Claude Code 2.1.137",
+            AgentSoftware::CursorCli,
+            "Cursor Agent 2026.04.08-a41fba1",
             &root,
             &mut config,
             |config| {
@@ -2389,7 +2520,7 @@ mod tests {
                     "credential placeholder folded into config before injection"
                 );
                 assert!(
-                    root.join(".mcp.json").is_file(),
+                    root.join(".cursor").join("mcp.json").is_file(),
                     "artifacts materialized before the injection step runs"
                 );
                 bail!("Extra credential 'figma-wireframing-pat' is not present in the vault")
@@ -2403,8 +2534,110 @@ mod tests {
 
         // The just-materialized artifacts were torn down on the failure path.
         assert!(
-            !root.join(".mcp.json").exists(),
+            !root.join(".cursor").join("mcp.json").exists(),
             "injection failure left materialized artifacts behind"
+        );
+    }
+
+    /// Department SaaS Connectors operator decision C: the CLI launch path
+    /// refuses a connector with write-gated tools that declares a credential
+    /// (which this launch would inject into the sandbox in cleartext) before
+    /// anything is translated, written or injected, naming the connector and
+    /// M7. Real manifest on disk, real resolver and materializer; nothing is
+    /// a test double (the injection step is the caller's closure, and the
+    /// claim is that it never runs).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_write_gated_connector_with_cleartext_credential_is_refused_at_launch() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let mut store = TempStore::new(temp.path().join("extras"));
+        std::fs::create_dir_all(temp.path().join("extras")).unwrap();
+        store.add(
+            "stripe-finance",
+            &format!(
+                "{}\n[[credentials]]\nname = \"stripe-api-key\"\nkind = \"api_key\"\n\
+                 inject_as = {{ env = \"STRIPE_API_KEY\" }}\n",
+                ah_extensions::test_support::STRIPE_FINANCE_TOML
+            ),
+        );
+        let per_scope = vec![(Scope::User, v(&["stripe-finance"]))];
+        let resolved =
+            resolve_launch_extras(&per_scope, &[], &[], &store, &RevocationList::empty()).unwrap();
+
+        let root = temp.path().join("workdir");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut config = AgentLaunchConfig::new(&root);
+        let injected = std::cell::Cell::new(false);
+        let err = materialize_apply_and_inject_with_options(
+            &resolved,
+            AgentSoftware::CursorCli,
+            "Cursor Agent 2026.04.08-a41fba1",
+            &root,
+            &mut config,
+            &BTreeMap::new(),
+            Some("session-1"),
+            |_| {
+                injected.set(true);
+                Ok(CredentialInjection::default())
+            },
+        )
+        .expect_err("a write-gated connector with a cleartext credential is refused");
+        let message = format!("{err:#}");
+        assert!(message.contains("'stripe-finance'"), "{message}");
+        assert!(
+            message.contains("cleartext") && message.contains("M7"),
+            "{message}"
+        );
+        assert!(!injected.get(), "no credential was injected");
+        assert_eq!(
+            std::fs::read_dir(&root).unwrap().count(),
+            0,
+            "nothing was materialized"
+        );
+        assert!(
+            !config.env_vars.iter().any(|(key, _)| key == "STRIPE_API_KEY"),
+            "the credential never reached the launch configuration"
+        );
+    }
+
+    /// Department SaaS Connectors operator decision B: the CLI launch path
+    /// refuses a connector with write-gated tools when the launch has no
+    /// session id (a write-gated call could never be held), before anything is
+    /// translated or written. Same fixtures as the test above.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_write_gated_connector_without_a_session_is_refused_at_launch() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let mut store = TempStore::new(temp.path().join("extras"));
+        std::fs::create_dir_all(temp.path().join("extras")).unwrap();
+        store.add(
+            "stripe-finance",
+            ah_extensions::test_support::STRIPE_FINANCE_TOML,
+        );
+        let per_scope = vec![(Scope::User, v(&["stripe-finance"]))];
+        let resolved =
+            resolve_launch_extras(&per_scope, &[], &[], &store, &RevocationList::empty()).unwrap();
+        let root = temp.path().join("workdir");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut config = AgentLaunchConfig::new(&root);
+        let err = materialize_apply_and_inject_with_options(
+            &resolved,
+            AgentSoftware::CursorCli,
+            "Cursor Agent 2026.04.08-a41fba1",
+            &root,
+            &mut config,
+            &BTreeMap::new(),
+            None,
+            |_| Ok(CredentialInjection::default()),
+        )
+        .expect_err("a write-gated connector without a session is refused");
+        let message = format!("{err:#}");
+        assert!(message.contains("'stripe-finance'"), "{message}");
+        assert!(message.contains("no Agent Harbor session id"), "{message}");
+        assert_eq!(
+            std::fs::read_dir(&root).unwrap().count(),
+            0,
+            "nothing was materialized"
         );
     }
 

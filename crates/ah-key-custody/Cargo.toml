@@ -1,0 +1,43 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-key-custody"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Per-OS app binding of sensitive-store read keys: the SDS13 proof of concept of the Tier-1 key-custody service (specs/Sensitive-Store-Key-Custody.md, KC-AREQ1)"
+
+# Only crates already in the lock. The macOS and Windows experiments are
+# design notes in the spec for now (SDS22, SDS23); on those platforms the
+# crate is the portable key and protocol modules only.
+[dependencies]
+getrandom = "0.3"
+hex = { workspace = true }
+hmac = "0.12"
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+zeroize = "1.8"
+
+[dev-dependencies]
+ah-process-output = { workspace = true }
+# The Linux integration tests identify and trace peer processes directly
+# (`libc::ptrace`, `geteuid`) and recompute a served MAC to check it
+# (`hmac`/`sha2`), reading no key bytes off the wire (`hex` for the message).
+hex = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { workspace = true }
+
+# The negative control's Secret Service client: the same crate and runtime the
+# product's own Secret Service reader uses (`ah-agents`, `os_keyring`).
+[target.'cfg(target_os = "linux")'.dependencies]
+secret-service = { version = "3.0", features = ["rt-tokio-crypto-rust"] }
+tokio = { workspace = true, features = ["rt", "time"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }

@@ -45,6 +45,10 @@
 //! capture-sessions/<id>/requests.jsonl  one line per served request (0600)
 //! capture-sessions/<id>/events.jsonl    account selection, switches, waits (0600)
 //! session-affinity/<sha256(agent:ah_session_id)>.json  the AH session's account (0600)
+//! native-session-affinity/<sha256(agent:conversation id)>.json
+//!                                       the account an agent conversation was
+//!                                       last served on (0600, decision Q119;
+//!                                       pruned after NATIVE_AFFINITY_RETENTION)
 //! ```
 //!
 //! `session.json` holds the device id, the SHA-256 of the token (the form the
@@ -75,12 +79,13 @@
 //!
 //! An expired or evicted session is **closed**: it leaves the table, its
 //! `session.json` is renamed `session.closed.json` (so a restarted proxy does
-//! not reload it; the log is kept), and a request already inside a tunnel
-//! opened under it is refused before anything is sent upstream. Its owner
-//! (same device and token) gets `403` `remote_proxy_capture_session_expired`
-//! and opens a new session; anyone else still gets
-//! `remote_proxy_capture_session_rejected`, so closing leaks nothing about
-//! other devices' ids. Expiry uses the wall clock; after a restart, a reloaded
+//! not reload it; the log is kept) and, best effort, gets `closed_at` and
+//! `close_reason` (expired, evicted, or why its device token was refused),
+//! and a request already inside a tunnel opened under it is refused before
+//! anything is sent upstream. Its owner (same device and token) gets `403`
+//! `remote_proxy_capture_session_expired` and opens a new session; anyone
+//! else still gets `remote_proxy_capture_session_rejected`, so closing
+//! leaks nothing about other devices' ids. Expiry uses the wall clock; after a restart, a reloaded
 //! session's last use is the later of its creation and the last write to its
 //! `requests.jsonl`. With the table bounded per device, the memory held is at
 //! most `max_per_device` sessions per known device, with no background task.
@@ -112,14 +117,48 @@ pub const CAPTURE_SESSIONS_DIR: &str = "capture-sessions";
 /// Directory under the state directory that holds the per-AH-session
 /// affinity records.
 pub const SESSION_AFFINITY_DIR: &str = "session-affinity";
+
+/// Directory, under the state directory, of the per-conversation affinity
+/// records (`specs/Remote-LLM-Proxy-Account-Selection.md` § Affinity,
+/// decision Q119): the account that last served a request naming an agent's
+/// own conversation id.
+pub const NATIVE_SESSION_AFFINITY_DIR: &str = "native-session-affinity";
+
+/// How many conversations one capture session records
+/// ([`CaptureSession::conversations`]). A Claude Code session names one
+/// conversation (its sub-agents share it); a Codex session names its thread
+/// and the threads of its sub-agents. The id comes from a header the agent
+/// controls, so past the bound a session records no new conversation: a
+/// sandboxed agent that invents an id per request cannot make the proxy
+/// write a file per request.
+const MAX_CONVERSATIONS_PER_SESSION: usize = 64;
+
+/// How long a conversation record is kept after its last write. A provider
+/// prompt cache lives minutes to an hour after its last use (Anthropic: 5
+/// minutes or 1 hour, `specs/3rd-Party-Agents/Prompt-Caching.md`), so a day
+/// keeps every conversation that still has a cache to reuse; an older record
+/// is removed when the proxy opens its state and, at most once per
+/// [`NATIVE_AFFINITY_PRUNE_INTERVAL`], when a new record is written. A
+/// continuation of a pruned conversation is selected for like any session.
+const NATIVE_AFFINITY_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// The shortest interval between two prunings of the conversation records.
+const NATIVE_AFFINITY_PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// The per-session account event log.
 const EVENTS_FILE: &str = "events.jsonl";
 /// Longest accepted `ah_session_id`.
 const MAX_AH_SESSION_ID_LEN: usize = 128;
 /// The record of an open session.
 const SESSION_FILE: &str = "session.json";
-/// The record of a closed (expired or evicted) session.
+/// The record of a closed session (expired, evicted, or its device token
+/// refused): the record, with `closed_at` and `close_reason` when they could
+/// be written.
 const CLOSED_SESSION_FILE: &str = "session.closed.json";
+/// The close marker's field for when the session was closed. A marker
+/// written before closes were recorded has neither field.
+const CLOSED_AT_FIELD: &str = "closed_at";
+/// The close marker's field for why the session was closed.
+const CLOSE_REASON_FIELD: &str = "close_reason";
 /// The per-session request log.
 const REQUESTS_FILE: &str = "requests.jsonl";
 
@@ -181,6 +220,23 @@ pub struct CaptureSessionRequest {
     /// absent means no policy.
     #[serde(default)]
     pub llm_policy: Option<PortableRepoLlmPolicy>,
+    /// The agent's own conversation id the launch continues (`--resume
+    /// <id>`, `--resume <id> --fork-session`, `codex exec resume|fork <id>`),
+    /// as the device read it from the operator's passthrough arguments: the
+    /// key of the proxy's conversation record (decision Q119). A UUID;
+    /// [`CaptureSessions::parse_request`] refuses anything else and stores
+    /// it in its canonical spelling ([`native_conversation_id`]).
+    #[serde(default)]
+    pub continues_native_session: Option<String>,
+}
+
+/// An agent conversation id in its canonical spelling (a lowercase,
+/// hyphenated UUID), or `None` when `text` is not a UUID. Claude Code's
+/// session ids and Codex's thread ids are UUIDs; the canonical spelling makes
+/// the id the device read from the operator's arguments and the one a
+/// request's header carries the same key.
+pub fn native_conversation_id(text: &str) -> Option<String> {
+    uuid::Uuid::parse_str(text.trim()).ok().map(|id| id.hyphenated().to_string())
 }
 
 /// A capture session as stored in `session.json`.
@@ -236,6 +292,22 @@ pub struct CaptureSessionIssued {
     pub placeholder: Option<ah_credentials::held_placeholder::PlaceholderDescriptor>,
 }
 
+/// Check an AHR session id: 1 to [`MAX_AH_SESSION_ID_LEN`] characters of
+/// `[A-Za-z0-9-_.:]`.
+fn check_ah_session_id(ah_session_id: &str) -> Result<(), CaptureSessionError> {
+    if ah_session_id.is_empty()
+        || ah_session_id.len() > MAX_AH_SESSION_ID_LEN
+        || !ah_session_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.:".contains(&byte))
+    {
+        return Err(CaptureSessionError::InvalidRequest(
+            "ah_session_id must be 1-128 characters of [A-Za-z0-9-_.:]",
+        ));
+    }
+    Ok(())
+}
+
 /// Why a capture session cannot be issued or used.
 #[derive(Debug, thiserror::Error)]
 pub enum CaptureSessionError {
@@ -281,6 +353,11 @@ pub struct CaptureSession {
     closed: AtomicBool,
     /// Serialises appends from the connections sharing the session.
     append: Mutex<()>,
+    /// The agent conversations this session recorded in the proxy's
+    /// conversation records, each with the account recorded for it, so a
+    /// record is rewritten only when the session's account changes
+    /// ([`CaptureSessions::note_conversation`]).
+    conversations: Mutex<HashMap<String, String>>,
 }
 
 /// One line of `requests.jsonl`.
@@ -324,7 +401,12 @@ pub struct AccountEventLine {
     /// When.
     pub at: DateTime<Utc>,
     /// `account_selected`, `account_switched`, `waiting_for_limit_reset` or
-    /// `limit_wait_completed`.
+    /// `limit_wait_completed`; for a switched session with a credential
+    /// shim (`specs/3rd-Party-Agents/Credential-Switching-Shim.md`),
+    /// `switch_ordered` (the shim wrote the new login, the request got the
+    /// agent's retryable answer), `switch_substituted` (the request was
+    /// substituted; the reason says why), `switch_adopted` and
+    /// `switch_not_adopted`.
     pub event: String,
     /// The account the session is (now) bound to.
     pub account: String,
@@ -332,7 +414,8 @@ pub struct AccountEventLine {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_account: Option<String>,
     /// Why (a [`SelectionReason`] spelling, `rate_limit`, `auth_failure`,
-    /// `within_threshold`, `no_permitted_alternate`, `resumed_same_account`).
+    /// `known_limited`, `within_threshold`, `no_permitted_alternate`, `named`,
+    /// `resumed_same_account`).
     pub reason: String,
     /// The limit's reset, Unix ms, for a wait.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -340,6 +423,18 @@ pub struct AccountEventLine {
     /// The wait, in seconds, for a wait.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait_seconds: Option<u64>,
+}
+
+/// The per-conversation affinity record
+/// (`native-session-affinity/<sha256(agent:conversation id)>.json`,
+/// decision Q119).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeAffinityRecord {
+    native_session_id: String,
+    agent: String,
+    account: String,
+    updated_at: DateTime<Utc>,
 }
 
 /// The per-AH-session affinity record
@@ -374,6 +469,7 @@ impl CaptureSession {
             last_used: Mutex::new(last_used),
             closed: AtomicBool::new(false),
             append: Mutex::new(()),
+            conversations: Mutex::new(HashMap::new()),
         }
     }
 
@@ -410,6 +506,11 @@ impl CaptureSession {
     /// The current binding.
     pub fn binding(&self) -> Binding {
         self.binding.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+    }
+
+    /// The device the session is bound to.
+    pub fn device_id(&self) -> &str {
+        &self.record.device_id
     }
 
     /// Whether the device named the account (`--account`): such a session
@@ -487,6 +588,8 @@ impl CaptureSession {
     /// and changes nothing else.
     pub fn record_event(&self, event: &AccountEventLine) {
         tracing::info!(
+            device_id = %self.record.device_id,
+            ah_session_id = %self.record.ah_session_id,
             capture_session_id = %self.record.capture_session_id,
             event = %event.event,
             account = %event.account,
@@ -526,7 +629,7 @@ impl CaptureSession {
         let mut last_used = self.last_used.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if is_expired(&self.record, *last_used, &self.limits, now) {
             drop(last_used);
-            self.close("expired");
+            self.close("expired", now);
             return Err(CaptureSessionError::Expired);
         }
         *last_used = now.max(*last_used);
@@ -538,9 +641,11 @@ impl CaptureSession {
         self.touch_at(Utc::now())
     }
 
-    /// Close the session: no further request is carried under it, and its
-    /// record is renamed so a restarted proxy does not reload it. Idempotent.
-    fn close(&self, reason: &'static str) {
+    /// Close the session at `at`: no further request is carried under it,
+    /// and its record is renamed so a restarted proxy does not reload it.
+    /// The renamed record (the close marker) then gets `closed_at` and
+    /// `close_reason` ([`Self::record_close`]). Idempotent.
+    fn close(&self, reason: &'static str, at: DateTime<Utc>) {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -549,12 +654,22 @@ impl CaptureSession {
             self.dir.join(CLOSED_SESSION_FILE),
         );
         match renamed {
-            Ok(()) => tracing::info!(
-                capture_session_id = %self.record.capture_session_id,
-                device_id = %self.record.device_id,
-                reason,
-                "closed capture session"
-            ),
+            Ok(()) => {
+                tracing::info!(
+                    capture_session_id = %self.record.capture_session_id,
+                    device_id = %self.record.device_id,
+                    reason,
+                    "closed capture session"
+                );
+                if let Err(error) = self.record_close(reason, at) {
+                    tracing::warn!(
+                        capture_session_id = %self.record.capture_session_id,
+                        reason,
+                        %error,
+                        "closed capture session, but cannot record why in its close marker"
+                    );
+                }
+            }
             // The in-memory flag still refuses the session in this process;
             // a restart would reload it only until its own expiry check.
             Err(error) => tracing::warn!(
@@ -564,6 +679,33 @@ impl CaptureSession {
                 "closed capture session, but cannot rename its record"
             ),
         }
+    }
+
+    /// Rewrite the close marker as the record with `closed_at` and
+    /// `close_reason` added, through a temporary file renamed over it: a
+    /// crash or a failed write leaves the plain marker, which still reads as
+    /// closed. Not synced to disk: it runs under the sessions lock, and losing
+    /// it loses only the two fields.
+    fn record_close(&self, reason: &'static str, at: DateTime<Utc>) -> std::io::Result<()> {
+        let mut marker = serde_json::to_value(self.record()).map_err(std::io::Error::other)?;
+        if let Some(fields) = marker.as_object_mut() {
+            fields.insert(CLOSED_AT_FIELD.into(), serde_json::json!(at));
+            fields.insert(CLOSE_REASON_FIELD.into(), reason.into());
+        }
+        let json = serde_json::to_vec_pretty(&marker).map_err(std::io::Error::other)?;
+        let temporary = self.dir.join(format!(
+            "{CLOSED_SESSION_FILE}.{}.tmp",
+            uuid::Uuid::now_v7()
+        ));
+        let result = open_private(&temporary, OpenMode::CreateNew).and_then(|mut file| {
+            file.write_all(&json)?;
+            drop(file);
+            std::fs::rename(&temporary, self.dir.join(CLOSED_SESSION_FILE))
+        });
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temporary);
+        }
+        result
     }
 
     /// Append one finished exchange, presented as `account`, to the session
@@ -636,6 +778,108 @@ impl CaptureSession {
     }
 }
 
+/// Most records [`CaptureSessions::read_requests`] returns per call.
+pub const MAX_REQUEST_RECORDS_PER_PAGE: usize = 1000;
+
+/// Longest `requests.jsonl` line the read route parses.
+const MAX_REQUEST_LINE_BYTES: usize = 64 * 1024;
+
+/// Read the next line into `line` (without its newline), keeping at most
+/// `cap` bytes: `None` at the end of the input, `Some(true)` for a line that
+/// fits, `Some(false)` for one that did not (its bytes past `cap` are read
+/// and dropped).
+fn read_capped_line(
+    reader: &mut impl std::io::BufRead,
+    line: &mut Vec<u8>,
+    cap: usize,
+) -> std::io::Result<Option<bool>> {
+    line.clear();
+    let mut seen_any = false;
+    let mut fits = true;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok(seen_any.then_some(fits));
+        }
+        seen_any = true;
+        let (chunk, done) = match available.iter().position(|byte| *byte == b'\n') {
+            Some(end) => (&available[..end], Some(end + 1)),
+            None => (available, None),
+        };
+        if fits && line.len() + chunk.len() <= cap {
+            line.extend_from_slice(chunk);
+        } else {
+            fits = false;
+            line.clear();
+        }
+        let consumed = done.unwrap_or(available.len());
+        reader.consume(consumed);
+        if done.is_some() {
+            return Ok(Some(fits));
+        }
+    }
+}
+
+/// The answer of `GET .../capture-sessions/{id}/requests`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureRequestsPage {
+    /// The capture session.
+    pub capture_session_id: String,
+    /// The records after `after`, in order.
+    pub records: Vec<ah_rest_api_contract::llm_traffic_sources::ProxyRequestRecord>,
+    /// The `seq` to pass as `after` next (the last record's, or `after`).
+    pub next: u64,
+    /// Whether the session is closed (expired or evicted); its log is kept.
+    pub closed: bool,
+}
+
+/// The records of a `requests.jsonl` after line `after`, numbered from 1.
+/// A line that does not parse keeps its number and is skipped, so `seq`
+/// always names the same line. Each path is served without its query,
+/// whatever an older line kept (the log rule, re-applied at serve time).
+///
+/// A line longer than [`MAX_REQUEST_LINE_BYTES`] (the proxy writes a few
+/// hundred bytes per line) is skipped without being held in memory, so a
+/// damaged log cannot make one read allocate without bound.
+fn read_request_records(
+    mut reader: impl std::io::BufRead,
+    after: u64,
+    limit: usize,
+) -> std::io::Result<Vec<ah_rest_api_contract::llm_traffic_sources::ProxyRequestRecord>> {
+    let mut records = Vec::new();
+    let mut line = Vec::new();
+    let mut seq = 0_u64;
+    while records.len() < limit {
+        let Some(complete) = read_capped_line(&mut reader, &mut line, MAX_REQUEST_LINE_BYTES)?
+        else {
+            break;
+        };
+        seq += 1;
+        if seq <= after || !complete {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_slice::<CaptureLogEntry>(&line) else {
+            continue;
+        };
+        records.push(
+            ah_rest_api_contract::llm_traffic_sources::ProxyRequestRecord {
+                seq,
+                at: entry.at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                method: entry.method,
+                host: entry.host,
+                path: entry.path.split(['?', '#']).next().unwrap_or_default().to_string(),
+                status: entry.status,
+                request_bytes: entry.request_bytes as u64,
+                response_bytes: entry.response_bytes as u64,
+                latency_ms: entry.latency_ms,
+                account: entry.account,
+            },
+        );
+    }
+    Ok(records)
+}
+
 fn record_is_bound_to(record: &CaptureSessionRecord, device: &AuthenticatedDevice) -> bool {
     record.device_id == device.identity.device_id && record.token_sha256 == device.token_sha256
 }
@@ -666,6 +910,9 @@ enum StoredSession {
 pub struct CaptureSessions {
     root: PathBuf,
     affinity_root: PathBuf,
+    native_affinity_root: PathBuf,
+    /// When the conversation records were last pruned.
+    native_pruned_at: Mutex<std::time::Instant>,
     limits: CaptureSessionLimits,
     sessions: Mutex<HashMap<String, Arc<CaptureSession>>>,
 }
@@ -673,21 +920,38 @@ pub struct CaptureSessions {
 impl CaptureSessions {
     /// Sessions logged under `<state_dir>/capture-sessions`, created `0700`
     /// when missing, bounded by `limits` (a `max_per_device` of 0 counts
-    /// as 1). The affinity records live in `<state_dir>/session-affinity`.
+    /// as 1). The affinity records live in `<state_dir>/session-affinity`,
+    /// the conversation records in `<state_dir>/native-session-affinity`.
     pub fn open(state_dir: &Path, limits: CaptureSessionLimits) -> std::io::Result<Self> {
         let root = state_dir.join(CAPTURE_SESSIONS_DIR);
         create_private_dir(&root)?;
         let affinity_root = state_dir.join(SESSION_AFFINITY_DIR);
         create_private_dir(&affinity_root)?;
+        let native_affinity_root = state_dir.join(NATIVE_SESSION_AFFINITY_DIR);
+        create_private_dir(&native_affinity_root)?;
+        prune_records_older_than(&native_affinity_root, NATIVE_AFFINITY_RETENTION);
         Ok(Self {
             root,
             affinity_root,
+            native_affinity_root,
+            native_pruned_at: Mutex::new(std::time::Instant::now()),
             limits: CaptureSessionLimits {
                 max_per_device: limits.max_per_device.max(1),
                 ..limits
             },
             sessions: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// How many sessions are open at `now`: in memory, not closed and not
+    /// expired (an expired session is swept on the next issue or bind).
+    /// Sessions only on disk (issued before a restart and not bound since)
+    /// are not counted.
+    pub fn active_count(&self, now: DateTime<Utc>) -> usize {
+        self.lock()
+            .values()
+            .filter(|session| !session.is_closed() && !session.is_expired_at(now))
+            .count()
     }
 
     /// The live sessions at `now` of every agent, per session agent and
@@ -755,22 +1019,97 @@ impl CaptureSessions {
             account: account.to_string(),
             updated_at: Utc::now(),
         };
-        let path = self.affinity_path(agent, ah_session_id);
-        let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::now_v7()));
-        let result =
-            serde_json::to_vec_pretty(&record)
-                .map_err(std::io::Error::other)
-                .and_then(|json| {
-                    let mut file = open_private(&temporary, OpenMode::CreateNew)?;
-                    file.write_all(&json)?;
-                    file.sync_all()?;
-                    drop(file);
-                    std::fs::rename(&temporary, &path)
-                });
-        if let Err(error) = result {
-            let _ = std::fs::remove_file(&temporary);
+        if let Err(error) =
+            write_record_atomically(&self.affinity_path(agent, ah_session_id), &record)
+        {
             tracing::warn!(%error, "cannot write the session affinity record");
         }
+    }
+
+    /// The account that last served a request of `agent`'s conversation
+    /// `native_session_id` through any capture session of this proxy
+    /// (decision Q119); `None` for a conversation it never served or an id
+    /// that is not a conversation id.
+    pub fn native_affinity(&self, agent: AgentSoftware, native_session_id: &str) -> Option<String> {
+        let id = native_conversation_id(native_session_id)?;
+        let path = self.native_affinity_path(agent, &id);
+        let mut text = String::new();
+        let mut file = open_private(&path, OpenMode::Read).ok()?;
+        std::io::Read::read_to_string(&mut file, &mut text).ok()?;
+        let record: NativeAffinityRecord = serde_json::from_str(&text).ok()?;
+        (record.native_session_id == id && record.agent == agent.cli_arg())
+            .then_some(record.account)
+    }
+
+    /// Record that `session` served a request naming `agent`'s conversation
+    /// `native_session_id` on `account`. Written when the session first
+    /// serves the conversation and again when its account changed since (a
+    /// runtime switch), so the record follows the conversation's prompt
+    /// cache. An id that is not a conversation id records nothing; a write
+    /// failure is logged and retried on the conversation's next request.
+    pub fn note_conversation(
+        &self,
+        session: &CaptureSession,
+        native_session_id: &str,
+        account: &str,
+    ) {
+        let Some(id) = native_conversation_id(native_session_id) else {
+            return;
+        };
+        let mut seen =
+            session.conversations.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        match seen.get(&id) {
+            Some(recorded) if recorded == account => return,
+            // A new conversation past the per-session bound is not recorded.
+            None if seen.len() >= MAX_CONVERSATIONS_PER_SESSION => return,
+            _ => {}
+        }
+        let new_conversation = !seen.contains_key(&id);
+        let agent = session.agent();
+        let record = NativeAffinityRecord {
+            native_session_id: id.clone(),
+            agent: agent.cli_arg().to_string(),
+            account: account.to_string(),
+            updated_at: Utc::now(),
+        };
+        match write_record_atomically(&self.native_affinity_path(agent, &id), &record) {
+            Ok(()) => {
+                seen.insert(id, account.to_string());
+                drop(seen);
+                if new_conversation {
+                    self.prune_native_affinity_if_due();
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    capture_session_id = %session.id(),
+                    "cannot write the conversation affinity record"
+                );
+            }
+        }
+    }
+
+    /// Prune the conversation records older than
+    /// [`NATIVE_AFFINITY_RETENTION`], unless that was done within the last
+    /// [`NATIVE_AFFINITY_PRUNE_INTERVAL`].
+    fn prune_native_affinity_if_due(&self) {
+        {
+            let mut pruned_at =
+                self.native_pruned_at.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if pruned_at.elapsed() < NATIVE_AFFINITY_PRUNE_INTERVAL {
+                return;
+            }
+            *pruned_at = std::time::Instant::now();
+        }
+        prune_records_older_than(&self.native_affinity_root, NATIVE_AFFINITY_RETENTION);
+    }
+
+    /// `native-session-affinity/<sha256("<agent>:<conversation id>")>.json`.
+    fn native_affinity_path(&self, agent: AgentSoftware, native_session_id: &str) -> PathBuf {
+        use sha2::Digest as _;
+        let digest = sha2::Sha256::digest(format!("{}:{native_session_id}", agent.cli_arg()));
+        self.native_affinity_root.join(format!("{}.json", hex::encode(digest)))
     }
 
     /// `session-affinity/<sha256("<agent>:<ah_session_id>")>.json`: a fixed
@@ -799,23 +1138,19 @@ impl CaptureSessions {
         let request: CaptureSessionRequest = serde_json::from_slice(body).map_err(|_| {
             CaptureSessionError::InvalidRequest("body is not a capture-session request")
         })?;
-        let ah_session_id = request.ah_session_id.as_str();
-        if ah_session_id.is_empty()
-            || ah_session_id.len() > MAX_AH_SESSION_ID_LEN
-            || !ah_session_id
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"-_.:".contains(&byte))
-        {
-            return Err(CaptureSessionError::InvalidRequest(
-                "ah_session_id must be 1-128 characters of [A-Za-z0-9-_.:]",
-            ));
-        }
+        check_ah_session_id(&request.ah_session_id)?;
         if request.agent.parse::<AgentSoftware>().is_err() {
             return Err(CaptureSessionError::InvalidRequest("unknown agent"));
         }
         for account in [&request.account, &request.associated_account].into_iter().flatten() {
             ah_credentials::validation::validate_account_name(account)
                 .map_err(|_| CaptureSessionError::InvalidRequest("invalid account name"))?;
+        }
+        let mut request = request;
+        if let Some(conversation) = request.continues_native_session.take() {
+            request.continues_native_session = Some(native_conversation_id(&conversation).ok_or(
+                CaptureSessionError::InvalidRequest("invalid native session id"),
+            )?);
         }
         if let Some(policy) = &request.llm_policy {
             policy.validate().map_err(CaptureSessionError::InvalidRequest)?;
@@ -859,6 +1194,11 @@ impl CaptureSessions {
         now: DateTime<Utc>,
     ) -> Result<Arc<CaptureSession>, CaptureSessionError> {
         let selection = Self::selection_of(request)?;
+        // A request built without `parse_request` is held to the same format.
+        // (Another device may name the same Agent Harbor session, as a
+        // `switch-os` move does; the hub binds the session's usage records to
+        // its owner, `ah_rest_server::proxy_usage`.)
+        check_ah_session_id(&request.ah_session_id)?;
         let id = uuid::Uuid::now_v7().to_string();
         let record = CaptureSessionRecord {
             capture_session_id: id.clone(),
@@ -888,7 +1228,7 @@ impl CaptureSessions {
         ));
         let mut sessions = self.lock();
         self.sweep_expired(&mut sessions, now);
-        self.make_room(&mut sessions, &device.identity.device_id);
+        self.make_room(&mut sessions, &device.identity.device_id, now);
         sessions.insert(id, session.clone());
         Ok(session)
     }
@@ -947,7 +1287,7 @@ impl CaptureSessions {
                     last_used,
                 ));
                 session.touch_at(now)?;
-                self.make_room(&mut sessions, &device.identity.device_id);
+                self.make_room(&mut sessions, &device.identity.device_id, now);
                 sessions.insert(id, session.clone());
                 Ok(session)
             }
@@ -956,6 +1296,54 @@ impl CaptureSessions {
             }
             StoredSession::Closed(_) | StoredSession::Missing => Err(CaptureSessionError::Rejected),
         }
+    }
+
+    /// The request records of capture session `id` after line `after`, at
+    /// most `limit` of them, for its owner only
+    /// (`specs/LLM-Traffic-Sources.md` § "Proxy capture records").
+    ///
+    /// The owner is the device and token the session was issued under, as
+    /// for [`Self::bind`]. Anyone else, and an unknown id, gets
+    /// [`CaptureSessionError::Rejected`], which is the same answer a use of
+    /// the id gets, so the route reveals no other device's sessions. A closed
+    /// session is still served to its owner: its log is kept. Reading does
+    /// not count as a use, so it neither keeps a session alive nor reloads
+    /// one into the table.
+    pub fn read_requests(
+        &self,
+        id: &str,
+        device: &AuthenticatedDevice,
+        after: u64,
+        limit: usize,
+    ) -> Result<CaptureRequestsPage, CaptureSessionError> {
+        let parsed = uuid::Uuid::parse_str(id).map_err(|_| CaptureSessionError::Rejected)?;
+        let id = parsed.hyphenated().to_string();
+        let in_table = self.lock().get(&id).map(|session| session.is_bound_to(device));
+        let (owned, closed) = match in_table {
+            Some(owned) => (owned, false),
+            None => match self.load(&id) {
+                StoredSession::Open(record, _) => (record_is_bound_to(&record, device), false),
+                StoredSession::Closed(record) => (record_is_bound_to(&record, device), true),
+                StoredSession::Missing => (false, false),
+            },
+        };
+        if !owned {
+            return Err(CaptureSessionError::Rejected);
+        }
+        let records = match open_private(&self.root.join(&id).join(REQUESTS_FILE), OpenMode::Read) {
+            Ok(file) => read_request_records(std::io::BufReader::new(file), after, limit)
+                .map_err(CaptureSessionError::Storage)?,
+            // Issued, and nothing served yet.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(CaptureSessionError::Storage(error)),
+        };
+        let next = records.last().map_or(after, |record| record.seq);
+        Ok(CaptureRequestsPage {
+            capture_session_id: id,
+            records,
+            next,
+            closed,
+        })
     }
 
     /// Close every open session issued under the token whose SHA-256 is
@@ -967,11 +1355,12 @@ impl CaptureSessions {
     /// reloaded and stay unusable: binding one needs the token to
     /// authenticate first.
     pub fn close_bound_to_token(&self, token_sha256: &str, reason: &'static str) -> usize {
+        let now = Utc::now();
         let mut sessions = self.lock();
         let mut closed = 0;
         sessions.retain(|_, session| {
             if session.record.token_sha256 == token_sha256 {
-                session.close(reason);
+                session.close(reason, now);
                 closed += 1;
                 false
             } else {
@@ -990,15 +1379,20 @@ impl CaptureSessions {
         sessions.retain(|_, session| {
             let expired = session.is_closed() || session.is_expired_at(now);
             if expired {
-                session.close("expired");
+                session.close("expired", now);
             }
             !expired
         });
     }
 
     /// Evict `device_id`'s least recently used sessions until one more fits
-    /// under the cap. The caller inserts the new session afterwards.
-    fn make_room(&self, sessions: &mut HashMap<String, Arc<CaptureSession>>, device_id: &str) {
+    /// under the cap at `now`. The caller inserts the new session afterwards.
+    fn make_room(
+        &self,
+        sessions: &mut HashMap<String, Arc<CaptureSession>>,
+        device_id: &str,
+        now: DateTime<Utc>,
+    ) {
         loop {
             let owned: Vec<&Arc<CaptureSession>> = sessions
                 .values()
@@ -1020,7 +1414,7 @@ impl CaptureSessions {
             else {
                 return;
             };
-            victim.close("evicted: per-device capture-session cap");
+            victim.close("evicted: per-device capture-session cap", now);
             sessions.remove(victim.id());
         }
     }
@@ -1032,7 +1426,16 @@ impl CaptureSessions {
             let mut text = String::new();
             let mut file = open_private(&dir.join(name), OpenMode::Read).ok()?;
             std::io::Read::read_to_string(&mut file, &mut text).ok()?;
-            let record: CaptureSessionRecord = serde_json::from_str(&text).ok()?;
+            let mut value: serde_json::Value = serde_json::from_str(&text).ok()?;
+            // A close marker is the record plus when and why it was closed
+            // ([`CaptureSession::record_close`]); `session.json` has neither.
+            if name == CLOSED_SESSION_FILE {
+                if let Some(fields) = value.as_object_mut() {
+                    fields.remove(CLOSED_AT_FIELD);
+                    fields.remove(CLOSE_REASON_FIELD);
+                }
+            }
+            let record: CaptureSessionRecord = serde_json::from_value(value).ok()?;
             (record.capture_session_id == id).then_some(record)
         };
         if let Some(record) = read(SESSION_FILE) {
@@ -1082,6 +1485,54 @@ fn open_private(path: &Path, mode: OpenMode) -> std::io::Result<std::fs::File> {
     options.open(path)
 }
 
+/// Write `record` as pretty JSON to `path` (`0600`): to a fresh temporary
+/// file beside it, synced, then renamed into place, so a reader sees the old
+/// record or the new one, never a torn one. The temporary file is removed on
+/// failure.
+fn write_record_atomically(path: &Path, record: &impl Serialize) -> std::io::Result<()> {
+    let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::now_v7()));
+    let result =
+        serde_json::to_vec_pretty(record)
+            .map_err(std::io::Error::other)
+            .and_then(|json| {
+                let mut file = open_private(&temporary, OpenMode::CreateNew)?;
+                file.write_all(&json)?;
+                file.sync_all()?;
+                drop(file);
+                std::fs::rename(&temporary, path)
+            });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
+}
+
+/// Remove the regular files in `dir` last modified more than `retention`
+/// ago (records, and the temporary file of a write that died). Best effort:
+/// a file that cannot be read or removed is left for the next pass.
+fn prune_records_older_than(dir: &Path, retention: Duration) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        let stale = metadata.is_file()
+            && metadata
+                .modified()
+                .ok()
+                .and_then(|modified| now.duration_since(modified).ok())
+                .is_some_and(|age| age > retention);
+        if stale {
+            if let Err(error) = std::fs::remove_file(entry.path()) {
+                tracing::debug!(%error, "cannot prune a stale conversation affinity record");
+            }
+        }
+    }
+}
+
 /// Create `dir` (`0700`) unless it exists as a real directory.
 fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     match std::fs::symlink_metadata(dir) {
@@ -1127,6 +1578,143 @@ mod tests {
                 .as_bytes(),
         )
         .expect("request")
+    }
+
+    /// Decision Q119: the conversation record is keyed by agent and the
+    /// conversation id in its canonical spelling, follows the account that
+    /// last served the conversation, survives a reopen, is private, and is
+    /// never written for an id that is not a conversation id. A request's
+    /// `continues_native_session` is canonicalized or refused.
+    #[test]
+    fn a_conversation_record_follows_the_account_that_served_it() {
+        const CONVERSATION: &str = "4F1C2D8E-0B7A-4C55-9A39-1F0E6D2B7C11";
+        let state = tempfile::tempdir().expect("tempdir");
+        let sessions =
+            CaptureSessions::open(state.path(), CaptureSessionLimits::default()).expect("open");
+        let owner = device("device-a", "aa");
+        let session = sessions
+            .issue(&owner, &request(None), "alpha", SelectionReason::Policy)
+            .expect("issue");
+        assert_eq!(
+            sessions.native_affinity(AgentSoftware::Claude, CONVERSATION),
+            None
+        );
+
+        sessions.note_conversation(&session, CONVERSATION, "alpha");
+        let canonical = CONVERSATION.to_ascii_lowercase();
+        assert_eq!(
+            sessions.native_affinity(AgentSoftware::Claude, &canonical).as_deref(),
+            Some("alpha"),
+            "the id is matched in its canonical spelling"
+        );
+        assert_eq!(
+            sessions.native_affinity(AgentSoftware::Codex, &canonical),
+            None
+        );
+
+        // A switch moves the record with the conversation, through the same
+        // session's cache.
+        session.rebind("beta", SelectionReason::Switched);
+        sessions.note_conversation(&session, &canonical, "beta");
+        let reopened =
+            CaptureSessions::open(state.path(), CaptureSessionLimits::default()).expect("reopen");
+        assert_eq!(
+            reopened.native_affinity(AgentSoftware::Claude, CONVERSATION).as_deref(),
+            Some("beta")
+        );
+
+        // Not a conversation id: nothing recorded, nothing found.
+        sessions.note_conversation(&session, "../etc/passwd", "alpha");
+        assert_eq!(
+            sessions.native_affinity(AgentSoftware::Claude, "../etc/passwd"),
+            None
+        );
+        let native_dir = state.path().join(NATIVE_SESSION_AFFINITY_DIR);
+        assert_eq!(std::fs::read_dir(&native_dir).expect("list").count(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(&native_dir).expect("stat").permissions().mode() & 0o777,
+                0o700
+            );
+            for entry in std::fs::read_dir(&native_dir).expect("list") {
+                let entry = entry.expect("entry");
+                assert_eq!(
+                    entry.metadata().expect("stat").permissions().mode() & 0o777,
+                    0o600,
+                    "{}",
+                    entry.path().display()
+                );
+            }
+        }
+
+        let parse = |conversation: &str| {
+            CaptureSessions::parse_request(
+                serde_json::json!({
+                    "ah_session_id": "01J-test", "agent": "claude",
+                    "continues_native_session": conversation
+                })
+                .to_string()
+                .as_bytes(),
+            )
+        };
+        assert_eq!(
+            parse(CONVERSATION).expect("valid").continues_native_session.as_deref(),
+            Some(canonical.as_str())
+        );
+        assert!(parse("not-a-session").is_err());
+
+        // A session records at most MAX_CONVERSATIONS_PER_SESSION
+        // conversations: an agent inventing an id per request writes no file
+        // past the bound, while the ones it recorded still follow switches.
+        let flood = sessions
+            .issue(&owner, &request(None), "alpha", SelectionReason::Policy)
+            .expect("issue");
+        let ids: Vec<String> = (0..=MAX_CONVERSATIONS_PER_SESSION)
+            .map(|_| uuid::Uuid::new_v4().to_string())
+            .collect();
+        for id in &ids {
+            sessions.note_conversation(&flood, id, "alpha");
+        }
+        assert_eq!(
+            std::fs::read_dir(&native_dir).expect("list").count(),
+            1 + MAX_CONVERSATIONS_PER_SESSION
+        );
+        assert_eq!(
+            sessions.native_affinity(AgentSoftware::Claude, &ids[MAX_CONVERSATIONS_PER_SESSION]),
+            None
+        );
+        sessions.note_conversation(&flood, &ids[0], "beta");
+        assert_eq!(
+            sessions.native_affinity(AgentSoftware::Claude, &ids[0]).as_deref(),
+            Some("beta")
+        );
+
+        // A record not written for longer than the retention is pruned when
+        // the proxy opens its state; a fresh one is kept.
+        let stale = native_dir.join(format!("{}.json", {
+            use sha2::Digest as _;
+            hex::encode(sha2::Sha256::digest(format!("claude:{canonical}")))
+        }));
+        let old =
+            std::time::SystemTime::now() - (NATIVE_AFFINITY_RETENTION + Duration::from_secs(60));
+        std::fs::File::options()
+            .write(true)
+            .open(&stale)
+            .expect("open the record")
+            .set_modified(old)
+            .expect("age the record");
+        let reopened =
+            CaptureSessions::open(state.path(), CaptureSessionLimits::default()).expect("reopen");
+        assert_eq!(
+            reopened.native_affinity(AgentSoftware::Claude, &canonical),
+            None
+        );
+        assert_eq!(
+            reopened.native_affinity(AgentSoftware::Claude, &ids[0]).as_deref(),
+            Some("beta")
+        );
     }
 
     #[test]
@@ -1197,6 +1785,114 @@ mod tests {
         }
     }
 
+    /// `specs/LLM-Traffic-Sources.md` § "Proxy capture records": the owner
+    /// pages through its records with `after`; another device or token gets
+    /// the use refusal; a closed session is still served to its owner; and a
+    /// query an older line kept is not served.
+    #[test]
+    fn capture_session_requests_route_pages_for_its_owner_only() {
+        let state = tempfile::tempdir().expect("tempdir");
+        let limits = CaptureSessionLimits {
+            max_per_device: 1,
+            ..CaptureSessionLimits::default()
+        };
+        let sessions = CaptureSessions::open(state.path(), limits).expect("open");
+        let owner = device("device-a", "aa");
+        let session = sessions
+            .issue(
+                &owner,
+                &request(Some("work")),
+                "work",
+                SelectionReason::Named,
+            )
+            .expect("issue");
+        let id = session.id().to_string();
+
+        // Issued, nothing served yet.
+        let empty = sessions.read_requests(&id, &owner, 0, 10).expect("read");
+        assert!(empty.records.is_empty());
+        assert_eq!(empty.next, 0);
+
+        let entry = |path: &str, status: u16| CaptureLogEntry {
+            at: Utc::now(),
+            method: "POST".to_string(),
+            host: "api.anthropic.com".to_string(),
+            path: path.to_string(),
+            status,
+            request_bytes: 10,
+            response_bytes: 20,
+            latency_ms: 30,
+            account: "work".to_string(),
+        };
+        session.append_entry(&entry("/v1/messages", 200));
+        // As an older proxy could have written it.
+        session.append_entry(&entry("/v1/models?key=sk-ant-not-a-real-key", 200));
+        session.append_entry(&entry("/v1/messages", 429));
+
+        let first = sessions.read_requests(&id, &owner, 0, 2).expect("first page");
+        assert_eq!(first.capture_session_id, id);
+        assert_eq!(
+            first.records.iter().map(|r| r.seq).collect::<Vec<_>>(),
+            [1, 2]
+        );
+        assert_eq!(
+            first.records[1].path, "/v1/models",
+            "the query is never served"
+        );
+        assert_eq!(first.next, 2);
+        let rest = sessions.read_requests(&id, &owner, first.next, 2).expect("next page");
+        assert_eq!(rest.records.iter().map(|r| r.seq).collect::<Vec<_>>(), [3]);
+        assert_eq!(rest.records[0].status, 429);
+        assert!(!rest.closed);
+
+        // A damaged, over-long line keeps its number and is skipped.
+        {
+            let mut log = std::fs::OpenOptions::new()
+                .append(true)
+                .open(sessions.root().join(&id).join(REQUESTS_FILE))
+                .expect("open the log");
+            log.write_all(&vec![b'x'; MAX_REQUEST_LINE_BYTES + 10]).expect("write");
+            log.write_all(b"\n").expect("write");
+        }
+        session.append_entry(&entry("/v1/messages", 201));
+        let after_damage = sessions.read_requests(&id, &owner, 3, 10).expect("read");
+        assert_eq!(
+            after_damage.records.iter().map(|r| r.seq).collect::<Vec<_>>(),
+            [5]
+        );
+        assert_eq!(after_damage.records[0].status, 201);
+
+        for stranger in [device("device-b", "bb"), device("device-a", "cc")] {
+            assert!(matches!(
+                sessions.read_requests(&id, &stranger, 0, 10),
+                Err(CaptureSessionError::Rejected)
+            ));
+        }
+        assert!(matches!(
+            sessions.read_requests(&uuid::Uuid::now_v7().to_string(), &owner, 0, 10),
+            Err(CaptureSessionError::Rejected)
+        ));
+        assert!(matches!(
+            sessions.read_requests("../escape", &owner, 0, 10),
+            Err(CaptureSessionError::Rejected)
+        ));
+
+        // Issuing a second session evicts the first (cap 1): still readable
+        // by its owner, and marked closed.
+        sessions
+            .issue(
+                &owner,
+                &request(Some("work")),
+                "work",
+                SelectionReason::Named,
+            )
+            .expect("second issue");
+        let closed = sessions.read_requests(&id, &owner, 0, 10).expect("closed session");
+        assert!(closed.closed);
+        assert_eq!(closed.records.len(), 4);
+        assert!(sessions.read_requests(&id, &device("device-b", "bb"), 0, 10).is_err());
+    }
+
     #[test]
     fn closing_by_token_closes_only_that_tokens_sessions() {
         let state = tempfile::tempdir().expect("tempdir");
@@ -1248,6 +1944,80 @@ mod tests {
             0,
             "idempotent"
         );
+    }
+
+    #[test]
+    fn a_closed_session_records_why_and_when_it_was_closed() {
+        let state = tempfile::tempdir().expect("tempdir");
+        let sessions = CaptureSessions::open(state.path(), limits(10, 100, 8)).expect("open");
+        let idle = device("device-a", "aa");
+        let revoked = device("device-b", "bb");
+        let issue = |owner: &AuthenticatedDevice| {
+            sessions
+                .issue_at(
+                    owner,
+                    &request(None),
+                    "work",
+                    SelectionReason::Policy,
+                    at(0),
+                )
+                .expect("issue")
+                .id()
+                .to_string()
+        };
+        let expired = issue(&idle);
+        let closed_by_token = issue(&revoked);
+        let marker = |id: &str| -> serde_json::Value {
+            let text = std::fs::read_to_string(sessions.root().join(id).join(CLOSED_SESSION_FILE))
+                .expect("close marker");
+            serde_json::from_str(&text).expect("close marker JSON")
+        };
+        let closed_at = |marker: &serde_json::Value| {
+            serde_json::from_value::<DateTime<Utc>>(marker["closed_at"].clone()).expect("closed_at")
+        };
+
+        assert!(matches!(
+            sessions.bind_at(&expired, &idle, at(20)),
+            Err(CaptureSessionError::Expired)
+        ));
+        let before = Utc::now();
+        assert_eq!(
+            sessions.close_bound_to_token("bb", "device token revoked"),
+            1
+        );
+
+        let marker_of_expired = marker(&expired);
+        assert_eq!(marker_of_expired["close_reason"], "expired");
+        assert_eq!(closed_at(&marker_of_expired), at(20));
+        let marker_of_revoked = marker(&closed_by_token);
+        assert_eq!(marker_of_revoked["close_reason"], "device token revoked");
+        assert!(closed_at(&marker_of_revoked) >= before);
+        assert_eq!(
+            marker_of_revoked["capture_session_id"],
+            closed_by_token.as_str()
+        );
+
+        // The marker still names its owner after a restart: the owner learns
+        // the session is closed, another device learns nothing.
+        let reopened = CaptureSessions::open(state.path(), limits(10, 100, 8)).expect("reopen");
+        assert!(matches!(
+            reopened.bind_at(&closed_by_token, &revoked, at(21)),
+            Err(CaptureSessionError::Expired)
+        ));
+        assert!(matches!(
+            reopened.bind_at(&closed_by_token, &idle, at(21)),
+            Err(CaptureSessionError::Rejected)
+        ));
+
+        // A marker written before closes were recorded (a plain copy of
+        // `session.json`) still reads as closed.
+        let legacy = issue(&idle);
+        let dir = sessions.root().join(&legacy);
+        std::fs::rename(dir.join(SESSION_FILE), dir.join(CLOSED_SESSION_FILE)).expect("rename");
+        assert!(matches!(
+            reopened.bind_at(&legacy, &idle, at(1)),
+            Err(CaptureSessionError::Expired)
+        ));
     }
 
     fn limits(idle_secs: u64, max_age_secs: u64, max_per_device: usize) -> CaptureSessionLimits {

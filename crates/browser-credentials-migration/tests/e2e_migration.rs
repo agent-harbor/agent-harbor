@@ -18,6 +18,7 @@
 //! Run with:
 //!   cargo test -p browser-credentials-migration --test e2e_migration
 
+use ah_process_output::ReliableWaitWithOutput;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -156,7 +157,7 @@ fn command_output_with_timeout(mut command: Command, timeout: Duration) -> std::
 
     loop {
         if child.try_wait()?.is_some() {
-            return child.wait_with_output();
+            return child.reliable_wait_with_output();
         }
 
         if Instant::now() >= deadline {

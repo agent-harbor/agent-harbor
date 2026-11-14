@@ -31,34 +31,52 @@ use ah_mux_ah::pane::AhPane;
 use ah_rest_api_contract::{LinkSpan, LinkTarget};
 use ratatui::Terminal;
 use ratatui::backend::Backend;
-use ratatui::crossterm::event::KeyEvent;
-use ratatui::layout::Rect;
+use ratatui::crossterm::event::{KeyEvent, MouseEvent};
+use ratatui::layout::{Position, Rect};
 
 use crate::click_to_open::{self, EditorPlacement, OpenAction, OpenContext};
 use crate::compositor::{ViewCompositor, ViewRef, ViewSwitcher};
+pub use crate::live_keys::{CommandPalette, InboxSource, InboxStep, PaletteEntry};
+use crate::live_keys::{
+    INBOX_STEPS, LIVE_RECORDER_COMMANDS, leader_caption, leader_caption_key, leader_caption_short,
+    leader_followers,
+};
+use crate::live_mouse::AgentMouseTracking;
 use crate::settings::{KeyboardOperation, Settings};
 use crate::terminal::TerminalConfig;
 use crate::theme::Theme;
 use crate::view::HitTestRegistry;
 use crate::view::agent_session_view::render_agent_session;
-use crate::view::session_viewer::render_session_viewer;
+use crate::view::context_breakdown::render_context_popup;
+use crate::view::cost_popup::{CostPopupRects, render_cost_popup};
+use crate::view::session_viewer::{apply_frame_cursor, render_session_viewer_frame};
 use crate::view_model::agent_session_model::{
     ACTIVITY_NAV_MODE, AgentSessionMouseAction, AgentSessionMsg, AgentSessionViewModel,
 };
+use crate::view_model::cost_popup::CostPopupViewModel;
 use crate::view_model::session_viewer_model::{
     SESSION_VIEWER_MODE, SessionViewerMouseAction, SessionViewerViewModel,
 };
+use ah_mux_ah::cursor::{CursorShapeSync, FrameCursor, OverlayCursor};
 
 /// Build the footer affordance label shown by the **native** SessionViewer —
 /// clicking it (or pressing the bound key) flips to the Agent Activity UI. The
 /// copy names the destination UI (the Agent Harbor Activity UI, "AH TUI") and is
 /// prefixed with the dynamically-resolved key hint (e.g. `F4`) when a binding
-/// exists. One space of padding on each side keeps the clickable segment legible.
+/// exists. The status row sets it off from its neighbours
+/// (`specs/Session-Viewer-Status-Bar.md` § Layout).
 pub fn switch_label_to_activity(key: Option<&str>) -> String {
     match key {
-        Some(k) => format!(" {k} Switch to AH TUI "),
-        None => " Switch to AH TUI ".to_string(),
+        Some(k) => format!("{k} Switch to AH TUI"),
+        None => "Switch to AH TUI".to_string(),
     }
+}
+
+/// The short form of the native view's switch affordance, `AH TUI`, which the
+/// status row falls back to when it is too narrow for the full label
+/// (`specs/Session-Viewer-Status-Bar.md` § "When the row is too narrow").
+pub fn switch_label_to_activity_short() -> String {
+    "AH TUI".to_string()
 }
 
 /// Encode a crossterm [`KeyEvent`] into the terminal byte sequence a PTY-based
@@ -114,6 +132,12 @@ pub fn encode_key_to_bytes(key: &KeyEvent) -> Option<Vec<u8>> {
     if out.is_empty() { None } else { Some(out) }
 }
 
+/// The Agent Activity view's header title for a session of `agent` (e.g.
+/// `"Claude session"`), the same concise name the footer switch uses.
+pub fn activity_title(agent: &str) -> String {
+    format!("{agent} session")
+}
+
 /// Build the footer affordance label shown by the **Agent Activity** UI —
 /// clicking it (or pressing the bound key) flips to the native third-party agent
 /// TUI. The copy names the destination agent's TUI (e.g. `Codex`, `Claude Code`)
@@ -122,18 +146,26 @@ pub fn encode_key_to_bytes(key: &KeyEvent) -> Option<Vec<u8>> {
 pub fn switch_label_to_native(key: Option<&str>, agent: Option<&str>) -> String {
     let agent = agent.unwrap_or("Native");
     match key {
-        Some(k) => format!(" {k} Switch to {agent} TUI "),
-        None => format!(" Switch to {agent} TUI "),
+        Some(k) => format!("{k} Switch to {agent} TUI"),
+        None => format!("Switch to {agent} TUI"),
     }
+}
+
+/// The short form of the Agent Activity view's switch affordance,
+/// `<agent> TUI` (`Native TUI` when the agent is unknown), which the status
+/// row falls back to when it is too narrow for the full label
+/// (`specs/Session-Viewer-Status-Bar.md` § "When the row is too narrow").
+pub fn switch_label_to_native_short(agent: Option<&str>) -> String {
+    format!("{} TUI", agent.unwrap_or("Native"))
 }
 
 /// Build the **passive**, non-interactive footer label shown by the Agent
 /// Activity UI in structured-only ACP sessions (no native view, so no switch
-/// affordance). It identifies the bridged ACP agent — formatted ` <Agent> (ACP) `
-/// with one space of padding on each side, mirroring the switch labels — and is
-/// informational only: it registers no hit zone and clicking it does nothing.
+/// affordance). It identifies the bridged ACP agent — formatted `<Agent> (ACP)`,
+/// like the switch labels without padding of its own — and is informational
+/// only: it registers no hit zone and clicking it does nothing.
 pub fn acp_info_label(name: &str) -> String {
-    format!(" {name} (ACP) ")
+    format!("{name} (ACP)")
 }
 
 /// Which of the two co-owned UIs is currently rendered.
@@ -292,6 +324,30 @@ impl TerminalModeSwitch for CrosstermModeSwitch {
     }
 }
 
+/// A [`TerminalModeSwitch`] that writes the mode changes to `out` instead of
+/// stdout, with the same bookkeeping as [`CrosstermModeSwitch`]. The live
+/// recorder passes its queued terminal output (`crate::live_relay`), so a
+/// switch lands in order with the frames queued around it and never blocks
+/// the relay on a terminal that stops draining.
+pub struct WriterModeSwitch<'a, W: io::Write>(pub &'a mut W);
+
+impl<W: io::Write> TerminalModeSwitch for WriterModeSwitch<'_, W> {
+    fn set_alternate_screen(&mut self, on: bool) -> io::Result<()> {
+        crate::terminal::set_alternate_screen_enabled_on(self.0, on)
+            .map_err(|e| io::Error::other(e.to_string()))
+    }
+
+    fn set_mouse_capture(&mut self, on: bool) -> io::Result<()> {
+        crate::terminal::set_mouse_capture_enabled_on(self.0, on)
+            .map_err(|e| io::Error::other(e.to_string()))
+    }
+
+    fn set_bracketed_paste(&mut self, on: bool) -> io::Result<()> {
+        crate::terminal::set_bracketed_paste_enabled_on(self.0, on)
+            .map_err(|e| io::Error::other(e.to_string()))
+    }
+}
+
 /// Outcome of dispatching a key through [`SwitchableSession::handle_key`].
 #[derive(Debug)]
 pub enum SwitchKeyOutcome {
@@ -317,6 +373,43 @@ pub enum NativeKeyOutcome {
     Quit,
     Redraw,
     None,
+}
+
+/// Outcome of the live recorder's key router, [`SwitchableSession::handle_live_key`]
+/// (`specs/ah-agent-record.md` §6.0.5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiveKeyOutcome {
+    /// Write these bytes to the agent's PTY.
+    Forward(Vec<u8>),
+    /// Native ⇄ Agent Activity flipped.
+    Toggled,
+    /// An Agent Harbor command the recorder loop performs (close session,
+    /// focus dashboard, scrolling, search, ...), reached by leader + key or
+    /// from the palette. Session-viewer commands run through
+    /// [`SessionViewerViewModel::run_operation`].
+    Operation(KeyboardOperation),
+    /// Inbox navigation ran on the attached source (no leader needed).
+    Inbox(InboxStep),
+    /// The key drove the Agent Activity view.
+    Activity(AgentSessionMsg),
+    /// The recorder took the key and nothing else happens: the leader
+    /// itself, Esc in leader mode, a discarded follower, palette editing.
+    Consumed,
+}
+
+/// Outcome of the live recorder's mouse router,
+/// [`SwitchableSession::handle_live_mouse`] (§6.0.5 LRK-AREQ8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiveMouseOutcome {
+    /// Write these bytes (the event re-encoded for the agent) to its PTY.
+    Forward(Vec<u8>),
+    /// The Agent Activity view's click produced a message.
+    Activity(AgentSessionMsg),
+    /// Agent Harbor took the event (status row, palette, Activity view).
+    Consumed,
+    /// A native-view event outside the agent's terminal and the status row,
+    /// or one the agent does not track; the recorder ignores it.
+    Native,
 }
 
 /// Outcome of dispatching a mouse click through [`SwitchableSession::handle_mouse_click`].
@@ -431,6 +524,47 @@ pub struct SwitchableSession {
     /// ([`acp_info_label`]) in place of the switch affordance. `None` for
     /// record/replay sessions, which draw the switch affordance instead.
     acp_agent_name: Option<String>,
+
+    /// Set when a switch moved between the alternate and the primary screen,
+    /// until the outer loop takes it ([`Self::take_screen_switched`]) and
+    /// clears the terminal so the next frame is drawn whole on the new screen.
+    screen_switched: bool,
+
+    // ── The live recorder's leader key (`specs/ah-agent-record.md` §6.0.5) ──
+    /// Whether this is the live recorder's session
+    /// ([`Self::for_live_recording`]): its native view gives every key to the
+    /// agent except the leader and what follows it.
+    live: bool,
+    /// Leader mode: the next key press is a follower (LRK-AREQ3).
+    leader_pending: bool,
+    /// The open command palette (LRK-AREQ4).
+    palette: Option<CommandPalette>,
+    /// Where the palette was drawn by the last render, for click-outside.
+    palette_rect: Option<Rect>,
+    /// Whether the context breakdown popup is open
+    /// (`specs/Session-Viewer-Status-Bar.md` § Context breakdown).
+    context_popup: bool,
+    /// Where the context breakdown popup was drawn by the last render, for
+    /// click-outside.
+    context_popup_rect: Option<Rect>,
+    /// Whether the cost popup is open (`specs/Session-Viewer-Status-Bar.md`
+    /// § Cost popup).
+    cost_popup: bool,
+    /// Where the cost popup and its checkbox were drawn by the last render,
+    /// for the checkbox's click and click-outside.
+    cost_popup_rects: Option<CostPopupRects>,
+    /// The status row widgets Extensions contribute, and the popup of the
+    /// one whose panel is open (`specs/Session-Viewer-Status-Bar.md`
+    /// SVSB-AREQ9).
+    status_widgets: crate::status_widgets::StatusWidgetHost,
+    /// The attached inbox order (LRK-AREQ7); `None` until `ah inbox` ships.
+    inbox: Option<Box<dyn InboxSource>>,
+
+    // ── The hardware cursor (`specs/ah-agent-record.md` §6.0.6) ──
+    /// The cursor the most recent [`Self::render`] decided.
+    frame_cursor: FrameCursor,
+    /// The cursor shape last written to the terminal.
+    cursor_shape: CursorShapeSync,
 }
 
 /// State for an active click-to-open disambiguation popup.
@@ -548,6 +682,18 @@ impl SwitchableSession {
         } else {
             ViewSwitcher::activity_only()
         };
+        // The cost segments show the configured figure over the configured
+        // rate window (`tui.status-bar.cost`, `tui.status-bar.cost-rate-window`).
+        activity.session_usage_mut().set_cost_choice(settings.status_bar_cost());
+        activity
+            .session_usage_mut()
+            .set_cost_rate_window(settings.status_bar_cost_rate_window_minutes());
+        // The native views' gutter is measured or configured
+        // (`tui.status-bar.gutter`, SVSB-AREQ5).
+        native.set_status_row_gutter_setting(settings.status_bar_gutter());
+        // The configured templates and drop order (SVSB-AREQ8).
+        native.set_status_bar_layout(settings.status_bar_layout.clone());
+        activity.set_status_bar_layout(settings.status_bar_layout.clone());
         let mut session = Self {
             active,
             native,
@@ -581,23 +727,262 @@ impl SwitchableSession {
             has_native_view,
             keystroke_tx: None,
             acp_agent_name: None,
+            screen_switched: false,
+            live: false,
+            leader_pending: false,
+            palette: None,
+            palette_rect: None,
+            context_popup: false,
+            context_popup_rect: None,
+            cost_popup: false,
+            cost_popup_rects: None,
+            status_widgets: crate::status_widgets::StatusWidgetHost::from_env(),
+            inbox: None,
+            frame_cursor: FrameCursor::default(),
+            cursor_shape: CursorShapeSync::default(),
         };
         // Compute the dynamic footer switch labels (resolved key + agent name)
         // and push them onto both view models, so the render sites draw the copy
         // without re-resolving the keymap on every frame.
         session.refresh_switch_labels();
-        // Seed the native footer's `Context: N%` from the co-owned Agent Activity
+        // Seed the native footer's `N% ctx` from the co-owned Agent Activity
         // model so both views render the identical spine from the first frame.
         session.sync_native_context_percent();
+        // Both views know from the first frame whether a plugin host feeds
+        // the contributed widgets: with one, a template naming a widget is
+        // not rejected before the host has said which plugins it runs.
+        session.sync_status_widgets();
         session
     }
 
-    /// Propagate the Agent Activity model's live context-window usage percentage
-    /// onto the native SessionViewer footer, so both views render the identical
-    /// `Context: N%` spine regardless of which is active. The Activity model is
-    /// the only one with a token source (it ingests every `SessionEvent`).
+    /// Build the switchable session the **live** `ah agent record` viewer drives
+    /// (`specs/ah-agent-record.md` §6.0.2, "The live recorder offers the switch
+    /// too"). It starts on the native view — the agent's terminal — and always
+    /// has one to switch back to. Both views use `live_config`: the live
+    /// recorder stays on the primary screen and its mouse modes follow the
+    /// agent's, not the view (§6.0.5 LRK-AREQ8), so a switch reconfigures
+    /// nothing and flipping back restores the live native configuration
+    /// trivially. `agent_display_name` names the recorded agent in the
+    /// Activity footer (`None` falls back to "Native").
+    ///
+    /// Its native view routes keys through [`Self::handle_live_key`]: every
+    /// key is the agent's unless it follows the leader (§6.0.5), so the native
+    /// status row names the leader and shows no switch affordance: the leader
+    /// and the palette reach the switch (`specs/Session-Viewer-Status-Bar.md`
+    /// SVSB-AREQ4).
+    pub fn for_live_recording(
+        native: SessionViewerViewModel,
+        activity: AgentSessionViewModel,
+        live_config: TerminalConfig,
+        settings: Settings,
+        theme: Theme,
+        agent_display_name: Option<String>,
+    ) -> Self {
+        let mut session = Self::new(
+            ActiveUi::Native,
+            native,
+            activity,
+            live_config.clone(),
+            live_config,
+            settings,
+            theme,
+            true,
+        );
+        session.live = true;
+        // The live recorder runs the usage feed (LRC-AREQ1), so `N% ctx` is
+        // shown from the first frame (SVSB-AREQ3).
+        session.activity.attach_usage_source();
+        session.sync_native_context_percent();
+        session.set_agent_display_name(agent_display_name);
+        session
+    }
+
+    /// Feed a structured event in the REST/daemon contract shape — the form the
+    /// live recorder emits and forwards to the daemon — into the Agent Activity
+    /// model, converting it the same way the remote task manager does.
+    pub fn feed_contract_session_event(
+        &mut self,
+        event: ah_rest_api_contract::SessionEvent,
+    ) -> bool {
+        // A usage record (LRC-AREQ1) takes the same conversion and the same
+        // path as every other event: the Activity model's usage ledger.
+        let event = ah_core::rest_task_manager::session_event_from_contract(event);
+        self.feed_session_event(&event)
+    }
+
+    /// The session's usage records as the live view received them, each
+    /// provider request once (LRC-AREQ1).
+    pub fn usage_ledger(&self) -> &ah_llm_usage::UsageLedger {
+        self.activity.usage_ledger()
+    }
+
+    /// Whether the context breakdown popup is open
+    /// (`specs/Session-Viewer-Status-Bar.md` § Context breakdown).
+    pub fn context_popup_open(&self) -> bool {
+        self.context_popup
+    }
+
+    /// Open the context breakdown popup over either view (SVSB-AREQ3): a
+    /// click on `N% ctx`, the leader followed by
+    /// `keys:toggle-context-sidebar` in the native view, or the palette.
+    pub fn open_context_popup(&mut self) {
+        self.context_popup = true;
+    }
+
+    fn close_context_popup(&mut self) {
+        self.context_popup = false;
+        self.context_popup_rect = None;
+    }
+
+    /// Whether the cost popup is open (`specs/Session-Viewer-Status-Bar.md`
+    /// § Cost popup).
+    pub fn cost_popup_open(&self) -> bool {
+        self.cost_popup
+    }
+
+    /// Open the cost popup over either view (SVSB-AREQ6, SVSB-AREQ10): a
+    /// click on the cost or the spending-rate segment, or the palette's
+    /// "Show the session cost".
+    pub fn open_cost_popup(&mut self) {
+        self.cost_popup = true;
+    }
+
+    fn close_cost_popup(&mut self) {
+        self.cost_popup = false;
+        self.cost_popup_rects = None;
+    }
+
+    /// The **Show real cost** checkbox (SVSB-AREQ6): switch the figure the
+    /// row's cost and spending rate show, and persist the choice as
+    /// `tui.status-bar.cost` in the user configuration when the settings came
+    /// from it, so it survives a restart of the viewer.
+    pub fn toggle_real_cost(&mut self) {
+        let choice = self.activity.session_usage().cost_view().choice.other();
+        self.activity.session_usage_mut().set_cost_choice(choice);
+        self.settings.status_bar_cost = Some(choice);
+        if let Some(path) = self.settings.status_bar_config_path.clone() {
+            if let Err(error) = crate::settings::persist_status_bar_cost(&path, choice) {
+                tracing::warn!(%error, path = %path.display(), "could not persist tui.status-bar.cost");
+            }
+        }
+        self.sync_native_usage();
+    }
+
+    /// The contributed status row widgets and their popup (SVSB-AREQ9).
+    pub fn status_widgets(&self) -> &crate::status_widgets::StatusWidgetHost {
+        &self.status_widgets
+    }
+
+    /// See [`Self::status_widgets`]; replace the host (a test's own feed).
+    pub fn set_status_widgets(&mut self, host: crate::status_widgets::StatusWidgetHost) {
+        self.status_widgets = host;
+        self.sync_status_widgets();
+    }
+
+    /// See [`Self::status_widgets`].
+    pub fn status_widgets_mut(&mut self) -> &mut crate::status_widgets::StatusWidgetHost {
+        &mut self.status_widgets
+    }
+
+    /// Apply what the plugin host sent since the last frame and give both
+    /// views the widgets their rows may show. Returns whether anything
+    /// changed.
+    pub fn pump_status_widgets(&mut self) -> bool {
+        let changed = self.status_widgets.pump(std::time::Instant::now());
+        if changed {
+            self.sync_status_widgets();
+        }
+        changed
+    }
+
+    fn sync_status_widgets(&mut self) {
+        let widgets = self.status_widgets.widgets().clone();
+        self.native.set_contributed_widgets(widgets.clone());
+        self.activity.set_contributed_widgets(widgets);
+    }
+
+    /// Run the action of the contributed widget at `index` of the active
+    /// view's template, drawn at `anchor` (SVSB-AREQ9).
+    fn activate_contributed_widget(&mut self, index: usize, anchor: Rect) {
+        let now = std::time::Instant::now();
+        let template = match self.active {
+            ActiveUi::Native => {
+                self.native
+                    .status_template()
+                    .resolve(
+                        self.native.status_view(),
+                        self.native.contributed_widgets(),
+                        now,
+                    )
+                    .0
+            }
+            ActiveUi::Activity => {
+                self.activity
+                    .status_template()
+                    .resolve(
+                        crate::view::status_bar::StatusView::Activity,
+                        self.activity.contributed_widgets(),
+                        now,
+                    )
+                    .0
+            }
+        };
+        let outcome = self.status_widgets.activate(&template, index, anchor);
+        if let crate::status_widgets::WidgetActionOutcome::CommandUnavailable(command) = outcome {
+            tracing::debug!(
+                %command,
+                "status row widget: input commands are not implemented; nothing to run"
+            );
+        }
+    }
+
+    /// Keys while a widget's panel popup is open (§ Popups): it takes every
+    /// key; `Esc` closes it.
+    fn handle_widget_popup_key(&mut self, key: KeyEvent) -> LiveKeyOutcome {
+        if key.code == ratatui::crossterm::event::KeyCode::Esc {
+            self.status_widgets.close_popup();
+        }
+        LiveKeyOutcome::Consumed
+    }
+
+    /// Keys while the cost popup is open (§ Popups): it takes every key;
+    /// `Esc` closes it, `Space` or `Enter` toggles **Show real cost**.
+    fn handle_cost_popup_key(&mut self, key: KeyEvent) -> LiveKeyOutcome {
+        use ratatui::crossterm::event::KeyCode;
+        match key.code {
+            KeyCode::Esc => self.close_cost_popup(),
+            KeyCode::Char(' ') | KeyCode::Enter => self.toggle_real_cost(),
+            _ => {}
+        }
+        LiveKeyOutcome::Consumed
+    }
+
+    /// A click while the cost popup is open: on its checkbox it toggles it,
+    /// outside the popup it closes it, elsewhere inside it does nothing.
+    fn handle_cost_popup_click(&mut self, col: u16, row: u16) {
+        let contains =
+            |r: Rect| col >= r.x && col < r.x + r.width && row >= r.y && row < r.y + r.height;
+        match self.cost_popup_rects {
+            Some(rects) if rects.checkbox.is_some_and(contains) => self.toggle_real_cost(),
+            Some(rects) if contains(rects.popup) => {}
+            _ => self.close_cost_popup(),
+        }
+    }
+
+    /// Propagate the Agent Activity model's `N% ctx` onto the native
+    /// SessionViewer footer, so both views render the identical figure
+    /// regardless of which is active. The Activity model owns the usage
+    /// ledger the figure is built from (LRC-AREQ3).
     fn sync_native_context_percent(&mut self) {
         self.native.set_footer_context_percent(self.activity.context_percent_opt());
+    }
+
+    /// [`Self::sync_native_context_percent`] and the cost segments, which
+    /// move with the clock (the spending rate) and need the whole cost
+    /// ledger: done once per frame, never per record.
+    fn sync_native_usage(&mut self) {
+        self.sync_native_context_percent();
+        self.native.set_footer_cost(self.activity.cost_segment());
     }
 
     /// Resolve the display string of the **primary** key currently bound to
@@ -617,19 +1002,39 @@ impl SwitchableSession {
     /// same propagation path as `show_switch_affordance`).
     fn refresh_switch_labels(&mut self) {
         let key = self.toggle_key_hint();
-        let native_label = switch_label_to_activity(key.as_deref());
-        let activity_label =
-            switch_label_to_native(key.as_deref(), self.agent_display_name.as_deref());
-        self.native.switch_affordance_label = native_label;
-        self.activity.set_switch_affordance_label(activity_label);
+        // The live recorder's native view draws no affordance (SVSB-AREQ4):
+        // there the toggle is a follower of the leader. The post-record
+        // viewer's and the Activity view's affordances name the bare key.
+        let agent = self.agent_display_name.as_deref();
+        self.native.switch_affordance_label = switch_label_to_activity(key.as_deref());
+        self.native.switch_affordance_short = switch_label_to_activity_short();
+        self.activity
+            .set_switch_affordance_label(switch_label_to_native(key.as_deref(), agent));
+        self.activity.set_switch_affordance_short(switch_label_to_native_short(agent));
     }
 
     /// Set the recorded agent's display name (e.g. "Codex", "Claude Code") used
     /// to name the destination TUI in the Activity view's footer switch
     /// affordance, and recompute the labels. `None`/empty falls back to "Native".
+    /// A known agent also names the Activity view's header (`<agent> session`,
+    /// `specs/ah-agent-record.md` §6.0.2); an unknown one leaves the title as
+    /// it was.
     pub fn set_agent_display_name(&mut self, name: Option<String>) {
         self.agent_display_name = name.filter(|n| !n.is_empty());
+        if let Some(agent) = self.agent_display_name.as_deref() {
+            let title = activity_title(agent);
+            self.activity.set_title(title);
+        }
         self.refresh_switch_labels();
+    }
+
+    /// Whether a switch moved between the alternate and the primary screen
+    /// since the last call. The outer loop clears the terminal when it did, so
+    /// the next frame is drawn whole: the screen it lands on still shows its
+    /// own old content, which a diff against the previous frame (drawn on the
+    /// other screen) would leave in every cell the two frames share.
+    pub fn take_screen_switched(&mut self) -> bool {
+        std::mem::take(&mut self.screen_switched)
     }
 
     /// Attach a live-follower keystroke sink (Session-Sharing M12). When set,
@@ -644,8 +1049,31 @@ impl SwitchableSession {
         self.keystroke_tx.is_some()
     }
 
+    /// Set whether the session takes filesystem snapshots, on both views:
+    /// without them neither shows the changes segment and the
+    /// recorded-changes command is not offered — not in the palette, not as
+    /// a follower of the leader, not by its key in the native view
+    /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ1).
+    pub fn set_fs_snapshot_mode(
+        &mut self,
+        mode: crate::view_model::session_indicators::FsSnapshotMode,
+    ) {
+        self.native.set_fs_snapshot_mode(mode);
+        self.activity.set_fs_snapshot_mode(mode);
+    }
+
+    /// Set the session's third-party agent, whose inset in the gutter table
+    /// the native views' status row keeps at both ends until a gutter has
+    /// been measured from the agent's screen (`specs/Session-Viewer-Status-Bar.md`
+    /// SVSB-AREQ5, § Gutters). The Agent Activity view keeps the default
+    /// gutter. `None` (unknown) gives the default too.
+    pub fn set_status_row_agent(&mut self, agent: Option<ah_domain_types::AgentSoftware>) {
+        self.native
+            .set_status_row_inset(crate::view::status_bar::status_row_inset(agent));
+    }
+
     /// Set the bridged ACP agent's display name for structured-only sessions and
-    /// push the derived passive footer label ` <Agent> (ACP) ` onto the Activity
+    /// push the derived passive footer label `<Agent> (ACP)` onto the Activity
     /// view model (the native view is never shown in ACP mode). `None`/empty
     /// clears the label. This label is informational: the render site draws it
     /// without registering any hit zone, so clicking it does nothing and the
@@ -1050,8 +1478,8 @@ impl SwitchableSession {
     /// keeps catching up while the native viewer is shown.
     pub fn feed_session_event(&mut self, event: &ah_core::SessionEvent) -> bool {
         let changed = self.activity.handle_session_event(event);
-        // Keep the native footer's Context% in lockstep with the Activity model's
-        // live token usage (updated by `TurnComplete` events).
+        // Keep the native footer's `N% ctx` in lockstep with the Activity
+        // model's.
         self.sync_native_context_percent();
         changed
     }
@@ -1061,6 +1489,17 @@ impl SwitchableSession {
     /// following the recording while the Activity UI is shown.
     pub fn feed_pty_bytes(&mut self, bytes: &[u8]) {
         self.native.recording_terminal_state.borrow_mut().process_data(bytes);
+    }
+
+    /// Size the native view's terminal grid to the followed agent's
+    /// terminal (`cols`×`rows`), as its PTY was resized. Its output is drawn
+    /// for that grid; fed into one of another width, every line wraps where
+    /// the agent's did not.
+    pub fn resize_native_grid(&mut self, cols: u16, rows: u16) {
+        if cols == 0 || rows == 0 {
+            return;
+        }
+        self.native.recording_terminal_state.borrow_mut().resize(cols, rows);
     }
 
     /// Number of terminal rows the native model currently holds (for tests).
@@ -1111,7 +1550,12 @@ impl SwitchableSession {
         // Keep the status-bar switcher's current entry in sync.
         self.switcher.set_active_primary(self.active.is_activity());
         let target_modes = self.target_modes();
-        reconfigure_terminal(switch, &mut self.modes, &target_modes)
+        let was_alternate = self.modes.alternate_screen;
+        let result = reconfigure_terminal(switch, &mut self.modes, &target_modes);
+        if self.modes.alternate_screen != was_alternate {
+            self.screen_switched = true;
+        }
+        result
     }
 
     // ── M3: status-bar view switcher input ───────────────────────────────
@@ -1191,21 +1635,23 @@ impl SwitchableSession {
     /// stream that recreates the same visible grid when replayed into the
     /// follower pane's fresh parser (the sandbox's live TTY content).
     fn native_terminal_snapshot_bytes(&self) -> Vec<u8> {
-        let ts = self.native.recording_terminal_state.borrow();
-        let total = ts.total_output_lines_in_memory();
-        let mut out: Vec<u8> = Vec::new();
-        for i in 0..total {
-            if i > 0 {
-                out.extend_from_slice(b"\r\n");
-            }
-            out.extend_from_slice(&ts.line_content_formatted(ah_recorder::InMemoryLineIndex(i)));
-        }
-        out
+        self.native.recording_terminal_state.borrow().snapshot_formatted()
     }
 
     /// Render the active UI, repopulating its hit-test registry (which now
     /// carries the footer switch zone).
     pub fn render<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> io::Result<()> {
+        self.refresh_live_status();
+        self.sync_native_usage();
+        self.pump_status_widgets();
+        let status_widgets = &mut self.status_widgets;
+        // The cost popup's content (SVSB-AREQ6), from the Activity model's
+        // usage source in either view.
+        let cost_popup = self
+            .cost_popup
+            .then(|| CostPopupViewModel::from_usage(self.activity.session_usage()));
+        let cost_popup_rects = &mut self.cost_popup_rects;
+        *cost_popup_rects = None;
         // Split the field borrows so the primary view model, its hit registry,
         // the compositor, and `last_area` can all be used inside the single
         // `draw` closure (they are disjoint fields of `self`).
@@ -1227,6 +1673,28 @@ impl SwitchableSession {
         };
         let switcher_zone = &mut self.switcher_zone;
         *switcher_zone = None;
+        let palette = self.palette.as_ref();
+        let palette_rect = &mut self.palette_rect;
+        *palette_rect = None;
+        // The context breakdown popup (SVSB-AREQ3), drawn from the Activity
+        // model's breakdown in either view: the one view model the `F2`
+        // sidebar reads too.
+        let context_popup = self.context_popup;
+        let breakdown = self.activity.context_breakdown();
+        let context_popup_rect = &mut self.context_popup_rect;
+        *context_popup_rect = None;
+        // The frame's hardware cursor (`specs/ah-agent-record.md` §6.0.6):
+        // the topmost thing that takes the keys owns it. Above the primary
+        // view come the compositor's layer (a focused live pane shows its
+        // own cursor, a popup menu hides it) and then the command palette.
+        let frame_cursor = &mut self.frame_cursor;
+        let layer_cursor = |compositor: &ViewCompositor, area: Rect, below: FrameCursor| {
+            if compositor.has_visible_overlay() {
+                FrameCursor::resolve(Some(OverlayCursor::hidden()), None)
+            } else {
+                compositor.focused_pane_cursor(area).unwrap_or(below)
+            }
+        };
         match active {
             ActiveUi::Activity => {
                 self.activity_reg.clear();
@@ -1235,8 +1703,11 @@ impl SwitchableSession {
                 terminal.draw(|f| {
                     let area = f.area();
                     *last_area = area;
-                    // Pass 1+2: primary pane content + viewer chrome.
+                    // Pass 1+2: primary pane content + viewer chrome. The
+                    // Activity view positions its own composer's cursor; the
+                    // live recorder's has no composer, so it shows none.
                     render_agent_session(f, vm, theme, Some(reg));
+                    let mut cursor = FrameCursor::default();
                     if let Some(label) = &switcher_label {
                         *switcher_zone =
                             Some(draw_switcher_chrome(f.buffer_mut(), area, label, theme));
@@ -1244,7 +1715,43 @@ impl SwitchableSession {
                     // Pass 3: hosted panes + overlay pass, z-topmost.
                     if compositor.needs_layer() {
                         compositor.render_layer(area, f.buffer_mut(), true);
+                        cursor = layer_cursor(compositor, area, cursor);
+                        apply_frame_cursor(f, cursor);
                     }
+                    if context_popup {
+                        let anchor = reg
+                            .zones()
+                            .iter()
+                            .find(|z| z.action == AgentSessionMouseAction::OpenContextBreakdown)
+                            .map(|z| z.rect);
+                        *context_popup_rect =
+                            Some(render_context_popup(f, area, anchor, breakdown, theme));
+                        cursor = FrameCursor::resolve(Some(OverlayCursor::hidden()), None);
+                        apply_frame_cursor(f, cursor);
+                    }
+                    if let Some(model) = &cost_popup {
+                        let anchor = reg
+                            .zones()
+                            .iter()
+                            .find(|z| z.action == AgentSessionMouseAction::OpenCostPopup)
+                            .map(|z| z.rect);
+                        *cost_popup_rects = Some(render_cost_popup(f, area, anchor, model, theme));
+                        cursor = FrameCursor::resolve(Some(OverlayCursor::hidden()), None);
+                        apply_frame_cursor(f, cursor);
+                    }
+                    if status_widgets.popup_open() {
+                        status_widgets.render_popup(f, area, theme);
+                        cursor = FrameCursor::resolve(Some(OverlayCursor::hidden()), None);
+                        apply_frame_cursor(f, cursor);
+                    }
+                    if let Some(palette) = palette {
+                        let (rect, palette_cursor) =
+                            render_command_palette(f, area, palette, theme);
+                        *palette_rect = Some(rect);
+                        cursor = FrameCursor::resolve(Some(palette_cursor), None);
+                        apply_frame_cursor(f, cursor);
+                    }
+                    *frame_cursor = cursor;
                 })?;
             }
             ActiveUi::Native => {
@@ -1254,18 +1761,77 @@ impl SwitchableSession {
                 terminal.draw(|f| {
                     let area = f.area();
                     *last_area = area;
-                    render_session_viewer(f, vm, reg, theme);
+                    let mut cursor = render_session_viewer_frame(f, vm, reg, theme);
                     if let Some(label) = &switcher_label {
                         *switcher_zone =
                             Some(draw_switcher_chrome(f.buffer_mut(), area, label, theme));
                     }
                     if compositor.needs_layer() {
                         compositor.render_layer(area, f.buffer_mut(), true);
+                        cursor = layer_cursor(compositor, area, cursor);
                     }
+                    if context_popup {
+                        let anchor = reg
+                            .zones()
+                            .iter()
+                            .find(|z| {
+                                matches!(z.action, SessionViewerMouseAction::OpenContextBreakdown)
+                            })
+                            .map(|z| z.rect);
+                        *context_popup_rect =
+                            Some(render_context_popup(f, area, anchor, breakdown, theme));
+                        cursor = FrameCursor::resolve(Some(OverlayCursor::hidden()), None);
+                    }
+                    if let Some(model) = &cost_popup {
+                        let anchor = reg
+                            .zones()
+                            .iter()
+                            .find(|z| matches!(z.action, SessionViewerMouseAction::OpenCostPopup))
+                            .map(|z| z.rect);
+                        *cost_popup_rects = Some(render_cost_popup(f, area, anchor, model, theme));
+                        cursor = FrameCursor::resolve(Some(OverlayCursor::hidden()), None);
+                    }
+                    if status_widgets.popup_open() {
+                        status_widgets.render_popup(f, area, theme);
+                        cursor = FrameCursor::resolve(Some(OverlayCursor::hidden()), None);
+                    }
+                    if let Some(palette) = palette {
+                        let (rect, palette_cursor) =
+                            render_command_palette(f, area, palette, theme);
+                        *palette_rect = Some(rect);
+                        cursor = FrameCursor::resolve(Some(palette_cursor), None);
+                    }
+                    apply_frame_cursor(f, cursor);
+                    *frame_cursor = cursor;
                 })?;
             }
         }
         Ok(())
+    }
+
+    /// The hardware cursor the most recent [`Self::render`] decided
+    /// (`specs/ah-agent-record.md` §6.0.6).
+    pub fn frame_cursor(&self) -> FrameCursor {
+        self.frame_cursor
+    }
+
+    /// The bytes that complete the most recent frame's cursor on the
+    /// terminal, to be written right after it (§6.0.6 CUR-AREQ5): ratatui
+    /// shows and positions a visible cursor itself, but moves no hidden one
+    /// and knows no shape, so these move a hidden cursor to its cell (where
+    /// an input method and a screen reader still look for it) and select the
+    /// cursor's shape when it changed.
+    pub fn cursor_frame_suffix(&mut self) -> Vec<u8> {
+        let mut bytes = self.frame_cursor.hidden_placement();
+        bytes.extend_from_slice(&self.cursor_shape.sync(self.frame_cursor.shape));
+        bytes
+    }
+
+    /// Forget which cursor shape the terminal has, so the next frame writes
+    /// it again: a frame the terminal never took (the live relay refused it)
+    /// may have carried a shape change.
+    pub fn forget_cursor_shape(&mut self) {
+        self.cursor_shape = CursorShapeSync::default();
     }
 
     /// The clickable status-bar view-switcher zone from the most recent render
@@ -1481,6 +2047,20 @@ impl SwitchableSession {
         key: KeyEvent,
         switch: &mut S,
     ) -> io::Result<SwitchKeyOutcome> {
+        // The context breakdown popup takes every key while open; `Esc`
+        // closes it (§ Popups).
+        if self.context_popup {
+            self.handle_context_popup_key(key);
+            return Ok(SwitchKeyOutcome::Composited);
+        }
+        if self.cost_popup {
+            self.handle_cost_popup_key(key);
+            return Ok(SwitchKeyOutcome::Composited);
+        }
+        if self.status_widgets.popup_open() {
+            self.handle_widget_popup_key(key);
+            return Ok(SwitchKeyOutcome::Composited);
+        }
         // M5: a click-to-open disambiguation popup captures keys first (arrow
         // navigation, activate, dismiss) before they reach the primary view.
         if self.disambig.is_some() {
@@ -1666,6 +2246,38 @@ impl SwitchableSession {
                 return Ok(SwitchMouseOutcome::Composited);
             }
         }
+        // The context breakdown popup (§ Popups): a click outside it closes
+        // it; a click inside does nothing else.
+        if self.context_popup {
+            let inside = self.context_popup_rect.is_some_and(|r| {
+                col >= r.x && col < r.x + r.width && row >= r.y && row < r.y + r.height
+            });
+            if !inside {
+                self.close_context_popup();
+            }
+            return Ok(SwitchMouseOutcome::Composited);
+        }
+        // The cost popup (§ Cost popup): its checkbox toggles, a click
+        // outside closes it.
+        if self.cost_popup {
+            self.handle_cost_popup_click(col, row);
+            return Ok(SwitchMouseOutcome::Composited);
+        }
+        // A contributed widget's panel popup: a click outside closes it.
+        if self.status_widgets.click(col, row) {
+            return Ok(SwitchMouseOutcome::Composited);
+        }
+        // The command palette (§6.0.5 LRK-AREQ4): a click outside it closes
+        // it; a click inside does nothing else.
+        if self.palette.is_some() {
+            let inside = self.palette_rect.is_some_and(|r| {
+                col >= r.x && col < r.x + r.width && row >= r.y && row < r.y + r.height
+            });
+            if !inside {
+                self.close_palette();
+            }
+            return Ok(SwitchMouseOutcome::Composited);
+        }
         // A click on the status-bar view-switcher zone (shown only when the
         // switcher has grown past the two primary views) opens its sub-menu.
         if let Some(zone) = self.switcher_zone {
@@ -1685,6 +2297,18 @@ impl SwitchableSession {
                         self.toggle(switch)?;
                         return Ok(SwitchMouseOutcome::Toggled);
                     }
+                    if hit.action == AgentSessionMouseAction::OpenContextBreakdown {
+                        self.open_context_popup();
+                        return Ok(SwitchMouseOutcome::Composited);
+                    }
+                    if hit.action == AgentSessionMouseAction::OpenCostPopup {
+                        self.open_cost_popup();
+                        return Ok(SwitchMouseOutcome::Composited);
+                    }
+                    if let AgentSessionMouseAction::ContributedWidget(index) = hit.action {
+                        self.activate_contributed_widget(index, hit.rect);
+                        return Ok(SwitchMouseOutcome::Composited);
+                    }
                     let msg = self.activity.handle_mouse_action(hit.action);
                     return Ok(SwitchMouseOutcome::Activity(msg));
                 }
@@ -1703,6 +2327,37 @@ impl SwitchableSession {
                             self.open_link_span(idx);
                             return Ok(SwitchMouseOutcome::Composited);
                         }
+                        // The live recorder's status row (§6.0.5): the leader
+                        // caption enters leader mode, `‹`/`›` step the inbox.
+                        SessionViewerMouseAction::EnterLeader => {
+                            self.leader_pending = true;
+                            return Ok(SwitchMouseOutcome::Composited);
+                        }
+                        SessionViewerMouseAction::InboxPrev => {
+                            self.step_inbox(InboxStep::Prev);
+                            return Ok(SwitchMouseOutcome::Composited);
+                        }
+                        SessionViewerMouseAction::InboxNext => {
+                            self.step_inbox(InboxStep::Next);
+                            return Ok(SwitchMouseOutcome::Composited);
+                        }
+                        // `N% ctx` opens the context breakdown (SVSB-AREQ3).
+                        SessionViewerMouseAction::OpenContextBreakdown => {
+                            self.open_context_popup();
+                            return Ok(SwitchMouseOutcome::Composited);
+                        }
+                        // The cost and spending-rate segments open the cost
+                        // popup (SVSB-AREQ6, SVSB-AREQ10).
+                        SessionViewerMouseAction::OpenCostPopup => {
+                            self.open_cost_popup();
+                            return Ok(SwitchMouseOutcome::Composited);
+                        }
+                        // A contributed widget runs its plugin's action
+                        // (SVSB-AREQ9).
+                        SessionViewerMouseAction::ContributedWidget(index) => {
+                            self.activate_contributed_widget(index, hit.rect);
+                            return Ok(SwitchMouseOutcome::Composited);
+                        }
                         _ => {}
                     }
                 }
@@ -1710,4 +2365,511 @@ impl SwitchableSession {
             }
         }
     }
+
+    // ── The live recorder's leader key, palette, inbox and mouse
+    //    (`specs/ah-agent-record.md` §6.0.5) ──────────────────────────────
+
+    /// Whether leader mode is active: the next key press is a follower
+    /// (LRK-AREQ3).
+    pub fn leader_pending(&self) -> bool {
+        self.leader_pending
+    }
+
+    /// The open command palette, if any (LRK-AREQ4).
+    pub fn palette(&self) -> Option<&CommandPalette> {
+        self.palette.as_ref()
+    }
+
+    /// Attach (or detach) the inbox order the viewer navigates (LRK-AREQ7).
+    /// While one is attached `keys:inbox-next`/`keys:inbox-prev` act without
+    /// the leader, the palette lists them and the status row shows `‹ N ›`.
+    pub fn set_inbox_source(&mut self, source: Option<Box<dyn InboxSource>>) {
+        self.inbox = source;
+    }
+
+    /// Push the live status-row additions onto the native view model, which
+    /// draws them (`LiveStatusRow`). A no-op outside the live recorder.
+    fn refresh_live_status(&mut self) {
+        if !self.live {
+            return;
+        }
+        let keymap = self.settings.keymap();
+        self.native.live_status = Some(crate::view_model::session_viewer_model::LiveStatusRow {
+            leader_caption: leader_caption(&keymap),
+            leader_caption_short: leader_caption_short(&keymap),
+            leader_key: leader_caption_key(&keymap),
+            leader_followers: self.leader_pending.then(|| leader_followers(&keymap)),
+            inbox_count: self.inbox.as_ref().map(|inbox| inbox.count()),
+        });
+    }
+
+    /// Take one inbox step on the attached source; without one the step is
+    /// not offered and nothing happens.
+    fn step_inbox(&mut self, step: InboxStep) -> LiveKeyOutcome {
+        match self.inbox.as_mut() {
+            Some(inbox) => {
+                inbox.step(step);
+                LiveKeyOutcome::Inbox(step)
+            }
+            None => LiveKeyOutcome::Consumed,
+        }
+    }
+
+    /// The inbox step `key` is bound to, while an inbox source is attached.
+    fn inbox_step_for(
+        &self,
+        keymap: &crate::settings::KeymapConfig,
+        key: &KeyEvent,
+    ) -> Option<InboxStep> {
+        self.inbox.as_ref()?;
+        INBOX_STEPS.into_iter().find(|step| keymap.matches(step.operation(), key))
+    }
+
+    /// The live-recorder command `key` is bound to (a follower of the leader):
+    /// a command of [`LIVE_RECORDER_COMMANDS`], or an inbox step while an inbox
+    /// source is attached.
+    fn live_command_for(
+        &self,
+        keymap: &crate::settings::KeymapConfig,
+        key: &KeyEvent,
+    ) -> Option<KeyboardOperation> {
+        // The first command bound to the key decides, offered or not: the key
+        // of a command the session does not offer (the recorded changes
+        // without snapshots) does nothing rather than run the next command
+        // whose binding it also matches (`Ctrl+Shift+S` would match the
+        // search's `Ctrl+S`).
+        LIVE_RECORDER_COMMANDS
+            .iter()
+            .map(|cmd| cmd.operation)
+            .find(|op| keymap.matches(*op, key))
+            .filter(|op| self.live_command_availability().offers(*op))
+            .or_else(|| self.inbox_step_for(keymap, key).map(InboxStep::operation))
+    }
+
+    /// Which of the live recorder's conditional commands this session
+    /// offers: the inbox steps while an inbox source is attached (LRK-AREQ7),
+    /// the recorded changes while the session takes snapshots (SVSB-AREQ1).
+    fn live_command_availability(&self) -> crate::live_keys::LiveCommandAvailability {
+        crate::live_keys::LiveCommandAvailability {
+            inbox: self.inbox.is_some(),
+            recorded_changes: self.native.fs_snapshot_mode().records_changes(),
+        }
+    }
+
+    /// Run a live-recorder command, from its follower key or the palette:
+    /// what the session owns (the view toggle, the view switcher, the
+    /// follower pane, inbox steps) runs here; everything else is handed to
+    /// the recorder loop as [`LiveKeyOutcome::Operation`].
+    fn run_live_command<S: TerminalModeSwitch>(
+        &mut self,
+        operation: KeyboardOperation,
+        switch: &mut S,
+    ) -> io::Result<LiveKeyOutcome> {
+        Ok(match operation {
+            KeyboardOperation::ToggleAgentActivityUi => {
+                self.toggle(switch)?;
+                LiveKeyOutcome::Toggled
+            }
+            KeyboardOperation::OpenViewSwitcher => {
+                self.cycle_view_switcher(switch)?;
+                LiveKeyOutcome::Consumed
+            }
+            KeyboardOperation::ShowExecutionFollower => {
+                self.toggle_follower_pane();
+                LiveKeyOutcome::Consumed
+            }
+            // The context breakdown (SVSB-AREQ3): the popup over the native
+            // view; over the Agent Activity view, its `F2` sidebar, which
+            // shows the same content.
+            KeyboardOperation::ToggleContextSidebar => {
+                if self.active.is_activity() {
+                    self.activity.toggle_context_sidebar();
+                } else {
+                    self.open_context_popup();
+                }
+                LiveKeyOutcome::Consumed
+            }
+            // The cost popup and its checkbox (SVSB-AREQ6), over either view.
+            KeyboardOperation::ShowCostBreakdown => {
+                self.open_cost_popup();
+                LiveKeyOutcome::Consumed
+            }
+            KeyboardOperation::ToggleRealCost => {
+                self.toggle_real_cost();
+                LiveKeyOutcome::Consumed
+            }
+            KeyboardOperation::InboxNext => self.step_inbox(InboxStep::Next),
+            KeyboardOperation::InboxPrev => self.step_inbox(InboxStep::Prev),
+            // Closing the session and focusing the dashboard act from either
+            // view.
+            KeyboardOperation::CloseSessionToDashboard | KeyboardOperation::FocusDashboard => {
+                LiveKeyOutcome::Operation(operation)
+            }
+            other => {
+                // The remaining commands are the native view's (scrolling,
+                // search, snapshots, the instruction overlay); run from the
+                // palette over the Agent Activity view, they show it first so
+                // they do not act on a hidden view.
+                if self.active.is_activity() {
+                    self.set_active(ActiveUi::Native, switch)?;
+                }
+                LiveKeyOutcome::Operation(other)
+            }
+        })
+    }
+
+    fn open_palette(&mut self) {
+        let entries = crate::live_keys::palette_entries(
+            &self.settings.keymap(),
+            self.live_command_availability(),
+        );
+        self.palette = Some(CommandPalette::new(entries));
+    }
+
+    fn close_palette(&mut self) {
+        self.palette = None;
+        self.palette_rect = None;
+    }
+
+    /// The live recorder's key router (`specs/ah-agent-record.md` §6.0.5).
+    ///
+    /// In the native view every key is the agent's, returned as
+    /// [`LiveKeyOutcome::Forward`] encoded for the agent's terminal
+    /// (`app_cursor` is its DECCKM, `TermFeatures::app_cursor_1`), except:
+    /// the leader (`keys:ah-leader`), which enters leader mode, and the key
+    /// after it (LRK-AREQ3); the inbox keys while an inbox source is attached
+    /// (LRK-AREQ7); and every key while the command palette is open
+    /// (LRK-AREQ4). In the Agent Activity view keys are Agent Harbor's, as
+    /// before: the toggle returns, `keys:close-session-to-dashboard` closes,
+    /// and the leader works there too.
+    ///
+    /// The recorder's own overlays (the instruction overlay, a search, the
+    /// recorded-changes modal) take keys before this router; the recorder
+    /// loop routes those itself.
+    pub fn handle_live_key<S: TerminalModeSwitch>(
+        &mut self,
+        key: KeyEvent,
+        app_cursor: bool,
+        switch: &mut S,
+    ) -> io::Result<LiveKeyOutcome> {
+        use ratatui::crossterm::event::KeyEventKind;
+        // Only presses (and auto-repeats) act; a terminal reporting releases
+        // must not run a command twice, and a release never reaches the agent.
+        if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+            return Ok(LiveKeyOutcome::Consumed);
+        }
+        if self.context_popup {
+            return Ok(self.handle_context_popup_key(key));
+        }
+        if self.cost_popup {
+            return Ok(self.handle_cost_popup_key(key));
+        }
+        if self.status_widgets.popup_open() {
+            return Ok(self.handle_widget_popup_key(key));
+        }
+        if self.palette.is_some() {
+            return self.handle_palette_key(key, switch);
+        }
+        let keymap = self.settings.keymap();
+        if std::mem::take(&mut self.leader_pending) {
+            return self.handle_follower(key, app_cursor, &keymap, switch);
+        }
+        if keymap.matches(KeyboardOperation::AhLeader, &key) {
+            self.leader_pending = true;
+            return Ok(LiveKeyOutcome::Consumed);
+        }
+        match self.active {
+            ActiveUi::Native => {
+                if let Some(step) = self.inbox_step_for(&keymap, &key) {
+                    return Ok(self.step_inbox(step));
+                }
+                Ok(forward_key(&key, app_cursor))
+            }
+            ActiveUi::Activity => self.handle_activity_key(key, &keymap, switch),
+        }
+    }
+
+    /// The key after the leader (LRK-AREQ3): the leader again writes one
+    /// leader to the agent, `Esc` cancels, `?` opens the palette, a command's
+    /// key (one of [`LIVE_RECORDER_COMMANDS`], the one table the palette lists
+    /// too) runs it, any other key is discarded.
+    ///
+    /// In the Agent Activity view, where bare keys are already Agent Harbor's,
+    /// the leader changes nothing: the follower acts as the bare key does
+    /// there (leader `F4` returns to the agent's terminal like a bare `F4`,
+    /// leader `PgUp` scrolls the Activity view, not the hidden native view),
+    /// except that `?` opens the palette and the leader again is dropped
+    /// (keys there never reach the agent).
+    fn handle_follower<S: TerminalModeSwitch>(
+        &mut self,
+        key: KeyEvent,
+        app_cursor: bool,
+        keymap: &crate::settings::KeymapConfig,
+        switch: &mut S,
+    ) -> io::Result<LiveKeyOutcome> {
+        use ratatui::crossterm::event::{KeyCode, KeyModifiers};
+        if keymap.matches(KeyboardOperation::AhLeader, &key) {
+            if self.active.is_activity() {
+                return Ok(LiveKeyOutcome::Consumed);
+            }
+            return Ok(forward_key(&key, app_cursor));
+        }
+        if key.code == KeyCode::Esc {
+            return Ok(LiveKeyOutcome::Consumed);
+        }
+        // `keys:show-help` (`?`; the session viewer's help key is the literal
+        // `?`, typed with or without Shift).
+        if key.code == KeyCode::Char('?')
+            && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            self.open_palette();
+            return Ok(LiveKeyOutcome::Consumed);
+        }
+        if self.active.is_activity() {
+            return self.handle_activity_key(key, keymap, switch);
+        }
+        match self.live_command_for(keymap, &key) {
+            Some(operation) => self.run_live_command(operation, switch),
+            None => Ok(LiveKeyOutcome::Consumed),
+        }
+    }
+
+    /// A key in the live recorder's Agent Activity view, where keys are Agent
+    /// Harbor's (§6.0.2): `keys:close-session-to-dashboard` closes the session
+    /// from either view, everything else drives the Activity view (its toggle
+    /// returns to the agent's terminal).
+    fn handle_activity_key<S: TerminalModeSwitch>(
+        &mut self,
+        key: KeyEvent,
+        keymap: &crate::settings::KeymapConfig,
+        switch: &mut S,
+    ) -> io::Result<LiveKeyOutcome> {
+        if keymap.matches(KeyboardOperation::CloseSessionToDashboard, &key) {
+            return Ok(LiveKeyOutcome::Operation(
+                KeyboardOperation::CloseSessionToDashboard,
+            ));
+        }
+        Ok(match self.handle_key(key, switch)? {
+            SwitchKeyOutcome::Toggled => LiveKeyOutcome::Toggled,
+            SwitchKeyOutcome::Activity(msg) => LiveKeyOutcome::Activity(msg),
+            _ => LiveKeyOutcome::Consumed,
+        })
+    }
+
+    /// A paste in the live recorder (LRK-AREQ3/4). While the command palette
+    /// is open the pasted text goes into its search (one line: each line
+    /// break or other control character becomes a space), and in leader mode a paste ends leader mode like any
+    /// other follower and is discarded, being meant for Agent Harbor; in both
+    /// cases nothing reaches the agent and this returns `true`. Otherwise it
+    /// returns `false` and the recorder handles the paste as before.
+    pub fn handle_live_paste(&mut self, text: &str) -> bool {
+        if let Some(palette) = self.palette.as_mut() {
+            for c in text.chars() {
+                palette.push_char(if c.is_control() { ' ' } else { c });
+            }
+            return true;
+        }
+        std::mem::take(&mut self.leader_pending)
+    }
+
+    /// Keys while the context breakdown popup is open (§ Popups): it takes
+    /// every key, none reaches the agent, and `Esc` closes it.
+    fn handle_context_popup_key(&mut self, key: KeyEvent) -> LiveKeyOutcome {
+        if key.code == ratatui::crossterm::event::KeyCode::Esc {
+            self.close_context_popup();
+        }
+        LiveKeyOutcome::Consumed
+    }
+
+    /// Keys while the command palette is open (LRK-AREQ4): none reaches the
+    /// agent.
+    fn handle_palette_key<S: TerminalModeSwitch>(
+        &mut self,
+        key: KeyEvent,
+        switch: &mut S,
+    ) -> io::Result<LiveKeyOutcome> {
+        use ratatui::crossterm::event::{KeyCode, KeyModifiers};
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let Some(palette) = self.palette.as_mut() else {
+            return Ok(LiveKeyOutcome::Consumed);
+        };
+        match key.code {
+            KeyCode::Esc => self.close_palette(),
+            KeyCode::Enter => {
+                let selected = palette.selected().map(|entry| entry.operation);
+                self.close_palette();
+                if let Some(operation) = selected {
+                    return self.run_live_command(operation, switch);
+                }
+            }
+            KeyCode::Up => palette.select_previous(),
+            KeyCode::Down => palette.select_next(),
+            KeyCode::Char('p') if ctrl => palette.select_previous(),
+            KeyCode::Char('n') if ctrl => palette.select_next(),
+            KeyCode::Backspace => palette.backspace(),
+            KeyCode::Char(c) if !ctrl && !alt => palette.push_char(c),
+            _ => {}
+        }
+        Ok(LiveKeyOutcome::Consumed)
+    }
+
+    /// The live recorder's mouse router (LRK-AREQ8). `tracking` is what the
+    /// agent asked of the mouse (`AgentMouseTracking::from_terminal_state`;
+    /// the default once it has exited).
+    ///
+    /// While the palette is open or the Agent Activity view is shown, every
+    /// event is Agent Harbor's (a left click goes to
+    /// [`Self::handle_mouse_click`]). In the native view, events over the
+    /// status row are Agent Harbor's (the switch affordance, the leader
+    /// caption, the inbox buttons); events over the agent's terminal are the
+    /// agent's when it tracks the mouse, re-encoded in its encoding at
+    /// agent-relative coordinates; anything else is
+    /// [`LiveMouseOutcome::Native`].
+    pub fn handle_live_mouse<S: TerminalModeSwitch>(
+        &mut self,
+        event: MouseEvent,
+        tracking: AgentMouseTracking,
+        switch: &mut S,
+    ) -> io::Result<LiveMouseOutcome> {
+        use ratatui::crossterm::event::{MouseButton, MouseEventKind};
+        let left_click = matches!(event.kind, MouseEventKind::Down(MouseButton::Left));
+        if self.context_popup
+            || self.cost_popup
+            || self.status_widgets.popup_open()
+            || self.palette.is_some()
+            || self.active.is_activity()
+        {
+            if left_click {
+                if let SwitchMouseOutcome::Activity(Some(msg)) =
+                    self.handle_mouse_click(event.column, event.row, switch)?
+                {
+                    return Ok(LiveMouseOutcome::Activity(msg));
+                }
+            }
+            return Ok(LiveMouseOutcome::Consumed);
+        }
+        let status_row = self.last_area.y + self.last_area.height.saturating_sub(1);
+        if self.last_area.height > 0 && event.row >= status_row {
+            if left_click {
+                self.handle_mouse_click(event.column, event.row, switch)?;
+            }
+            return Ok(LiveMouseOutcome::Consumed);
+        }
+        let (rows, cols) = self.native.recording_dims();
+        let area = crate::live_mouse::agent_area(self.native.last_terminal_area, rows, cols);
+        if tracking.is_tracking() {
+            if let Some(bytes) = crate::live_mouse::encode_mouse_for_agent(&event, tracking, area) {
+                return Ok(LiveMouseOutcome::Forward(bytes));
+            }
+            let over_agent = event.column >= area.x
+                && event.column < area.x + area.width
+                && event.row >= area.y
+                && event.row < area.y + area.height;
+            if over_agent {
+                // A kind the agent's mode does not report.
+                return Ok(LiveMouseOutcome::Consumed);
+            }
+        }
+        Ok(LiveMouseOutcome::Native)
+    }
+}
+
+/// A key written to the agent, encoded as the recorder encodes every key
+/// ([`crate::terminal::key_event_to_bytes_with_features`]); a key with no
+/// encoding (a bare modifier) is dropped.
+fn forward_key(key: &KeyEvent, app_cursor: bool) -> LiveKeyOutcome {
+    crate::terminal::key_event_to_bytes_with_features(key, app_cursor)
+        .map_or(LiveKeyOutcome::Consumed, LiveKeyOutcome::Forward)
+}
+
+/// Draw the command palette (LRK-AREQ4) centred over `area`: a search field,
+/// then one row per listed command, its name on the left and its keys on the
+/// right, the selection highlighted (scrolled into view). Returns the rect
+/// the palette occupies and its cursor: the hardware cursor marks the end of
+/// the typed search (`specs/ah-agent-record.md` §6.0.6 CUR-AREQ3).
+fn render_command_palette(
+    frame: &mut ratatui::Frame<'_>,
+    area: Rect,
+    palette: &CommandPalette,
+    theme: &Theme,
+) -> (Rect, OverlayCursor) {
+    use ratatui::style::{Modifier, Style};
+    use ratatui::text::{Line, Span};
+    use ratatui::widgets::Paragraph;
+
+    let entries = palette.entries();
+    let widest = |f: fn(&PaletteEntry) -> &str| {
+        entries.iter().map(|e| f(e).chars().count()).max().unwrap_or(0) as u16
+    };
+    let name_width = widest(|e| e.name.as_str());
+    let keys_width = widest(|e| e.keys.as_str());
+    // Two borders, one column of padding on each side, a 3-column gap.
+    let width = (name_width + keys_width + 7).max(36).min(area.width);
+    // Two borders, the search field, one row per entry (one when empty).
+    let rows = entries.len().max(1) as u16;
+    let height = (rows + 3).min(area.height);
+    let rect = centered_overlay_rect(area, width, height);
+    let spec = ah_mux_ah::overlay::OverlayBoxSpec {
+        border_style: Some(Style::default().fg(theme.accent)),
+        background: Style::default().bg(theme.bg).fg(theme.text),
+        title: Some(Line::from(" Agent Harbor commands ")),
+        fill_background: true,
+        ..ah_mux_ah::overlay::OverlayBoxSpec::new(rect)
+    };
+    let inner = ah_mux_ah::overlay::render_overlay_box(&spec, frame.buffer_mut());
+    if inner.height == 0 || inner.width < 2 {
+        return (rect, OverlayCursor::hidden());
+    }
+    let row_rect = |offset: u16| Rect {
+        x: inner.x + 1,
+        y: inner.y + offset,
+        width: inner.width - 2,
+        height: 1,
+    };
+
+    let search = Line::from(vec![
+        Span::styled("\u{203a} ", Style::default().fg(theme.accent)),
+        Span::styled(palette.query().to_string(), Style::default().fg(theme.text)),
+    ]);
+    let search_rect = row_rect(0);
+    let typed = (search.width() as u16).min(search_rect.width.saturating_sub(1));
+    let cursor = OverlayCursor::at(Position::new(search_rect.x + typed, search_rect.y));
+    frame.render_widget(Paragraph::new(search), search_rect);
+
+    let visible = inner.height.saturating_sub(1) as usize;
+    if entries.is_empty() {
+        if visible > 0 {
+            let none = Span::styled("No matching command", Style::default().fg(theme.muted));
+            frame.render_widget(Paragraph::new(Line::from(none)), row_rect(1));
+        }
+        return (rect, cursor);
+    }
+    let selected = palette.selected_index().unwrap_or(0);
+    let first = selected.saturating_sub(visible.saturating_sub(1));
+    let text_width = inner.width.saturating_sub(2) as usize;
+    for (offset, (index, entry)) in entries.iter().enumerate().skip(first).take(visible).enumerate()
+    {
+        let keys_len = entry.keys.chars().count();
+        let name: String =
+            entry.name.chars().take(text_width.saturating_sub(keys_len + 1)).collect();
+        let gap = text_width.saturating_sub(name.chars().count() + keys_len).max(1);
+        let base = if index == selected {
+            Style::default().bg(theme.accent).fg(theme.bg).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.text)
+        };
+        let keys_style = if index == selected {
+            base
+        } else {
+            Style::default().fg(theme.muted)
+        };
+        let line = Line::from(vec![
+            Span::styled(name, base),
+            Span::styled(" ".repeat(gap), base),
+            Span::styled(entry.keys.clone(), keys_style),
+        ]);
+        frame.render_widget(Paragraph::new(line), row_rect(offset as u16 + 1));
+    }
+    (rect, cursor)
 }

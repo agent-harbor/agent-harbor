@@ -20,9 +20,8 @@
 //!   position is per-adapter, which is why it is a call each adapter makes and
 //!   not something done to the finished command.
 //! - **What it already decides.** When the operator chose a model after `--`,
-//!   Agent Harbor must not add a `--model` of its own (`specs/Configuration.md`
-//!   §"Quality-first model defaults": native choices are not displaced by a
-//!   policy model). [`selects_model`] answers that per agent, using the same
+//!   Agent Harbor must not add a `--model` of its own (`specs/Model-Selection.md`:
+//!   two model arguments must never meet on one command line). [`selects_model`] answers that per agent, using the same
 //!   option scanner ([`contains_option`]) that de-duplicating Agent Harbor's
 //!   own flags against the passthrough arguments needs.
 //!
@@ -163,6 +162,62 @@ pub fn selects_model(agent: AgentSoftware, args: &[String]) -> bool {
             .any(|value| value.split_once('=').is_some_and(|(key, _)| key.trim() == "model"))
 }
 
+/// The model the operator's passthrough arguments choose for `agent`, if any:
+/// the value of the last model option ([`model_option`]) or, for Codex, of the
+/// last `-c`/`--config` override of the `model` key, which is the one the
+/// agent CLI acts on.
+///
+/// A value that is empty or starts with `-` is not a model: it is the next
+/// option after a bare `--model` with no value, which [`selects_model`] still
+/// reports so that Agent Harbor adds no model of its own.
+pub fn selected_model(agent: AgentSoftware, args: &[String]) -> Option<String> {
+    let model = model_option(agent);
+    let region = option_region(args);
+    let mut chosen = None;
+    let mut index = 0;
+    while index < region.len() {
+        let arg = region[index].as_str();
+        index += 1;
+        let (value, from_override) = match match_option(arg, &model) {
+            Some(value) => (value, false),
+            None if agent == AgentSoftware::Codex => {
+                match match_option(arg, &CODEX_CONFIG_OVERRIDE) {
+                    Some(value) => (value, true),
+                    None => continue,
+                }
+            }
+            None => continue,
+        };
+        let value = match value {
+            Some(inline) => inline,
+            // A bare option takes the next argument, unless that is another
+            // option, which is then read as one.
+            None => match region.get(index).filter(|next| !next.starts_with('-')) {
+                Some(next) => {
+                    index += 1;
+                    next.as_str()
+                }
+                None => continue,
+            },
+        };
+        let value = if from_override {
+            match value.split_once('=') {
+                Some((key, value)) if key.trim() == "model" => {
+                    value.trim().trim_matches(|quote| quote == '"' || quote == '\'')
+                }
+                _ => continue,
+            }
+        } else {
+            value
+        };
+        let value = value.trim();
+        if !value.is_empty() && !value.starts_with('-') {
+            chosen = Some(value.to_string());
+        }
+    }
+    chosen
+}
+
 pub const DANGEROUSLY_SKIP_PERMISSIONS: OptionSpelling = OptionSpelling {
     long: "dangerously-skip-permissions",
     short: None,
@@ -202,6 +257,79 @@ pub const CLAUDE_FORK_SESSION: OptionSpelling = OptionSpelling {
 /// for the Agent Notification Channel (see `claude.rs`).
 pub fn claude_resumes_or_continues(args: &[String]) -> bool {
     contains_option(args, &CLAUDE_RESUME) || contains_option(args, &CLAUDE_CONTINUE)
+}
+
+/// The session id a Claude Code launch resumes **in place**: the id its last
+/// `--resume <id>` / `--resume=<id>` / `-r <id>` names (as Claude Code reads a
+/// repeated option), spelled as a session id, when the launch does not also
+/// ask for `--fork-session`. A bare `--resume` (Claude Code's picker) and a
+/// resume whose value is a search term name none. The id is returned in its
+/// canonical lowercase hyphenated spelling, the one the session's requests
+/// carry.
+///
+/// A launch that resumes a native session in place (a live agent upgrade,
+/// `specs/Live-Upgrades.md` § Stop and resume) pins no new `--session-id` and
+/// adds no `--fork-session`: the conversation continues under the id it has,
+/// and the launcher's session correlation names that id. A fork continues
+/// under a new id, so it has no id to keep. The flags and the pinned id are
+/// both decided from this one answer.
+pub fn claude_in_place_resume_id(args: &[String]) -> Option<String> {
+    if contains_option(args, &CLAUDE_FORK_SESSION) {
+        return None;
+    }
+    let last = option_values(args, &CLAUDE_RESUME).into_iter().next_back()?;
+    uuid::Uuid::parse_str(last).ok().map(|id| id.hyphenated().to_string())
+}
+
+/// The Claude Code conversation a launch continues, in place or as a fork:
+/// the session id its last `--resume <id>` / `--resume=<id>` / `-r <id>`
+/// names, in its canonical lowercase hyphenated spelling, with or without
+/// `--fork-session`. A fork continues under a new id but starts from this
+/// conversation's history, so its prompt cache is the conversation's
+/// (RAR-AREQ6). `None` for `--continue` and a bare `--resume` (Claude Code
+/// picks the session itself, so the launcher cannot name it) and for a
+/// resume whose value is a search term rather than a session id.
+///
+/// The remote proxy keeps a resumed or forked conversation on the account
+/// that served it from this id (`continues_native_session`,
+/// `specs/Remote-LLM-Proxy-Account-Selection.md` decision Q119).
+pub fn claude_continued_session_id(args: &[String]) -> Option<String> {
+    let last = option_values(args, &CLAUDE_RESUME).into_iter().next_back()?;
+    uuid::Uuid::parse_str(last).ok().map(|id| id.hyphenated().to_string())
+}
+
+/// The Codex thread a launch continues, in place or as a fork: the UUID
+/// that `codex resume <id>`, `codex fork <id>`, `codex exec resume <id>` or
+/// `codex exec fork <id>` names, canonical lowercase (`ResumeCommand` /
+/// `ForkCommand` in `third-party/codex/codex-rs/cli/src/main.rs`,
+/// `ResumeArgs` / `ForkArgs` in `.../exec/src/cli.rs`). The id is the first
+/// positional argument after the subcommand (the session id comes before the
+/// prompt), taken only when it is a UUID: a session *name*, `--last` and the
+/// picker name no thread the launcher can tell, so they give `None`, as does
+/// any other launch. An option's value that does not start with `-` would be
+/// taken for the positional; it is then not a UUID and the launch is served
+/// as before.
+///
+/// The subcommand must lead the arguments (after `exec`): Codex's own
+/// options before it may take values, and a recogniser that guessed which
+/// would misread a prompt as the subcommand. A launch spelled otherwise is
+/// served as before, on a selected account.
+pub fn codex_continued_session_id(args: &[String]) -> Option<String> {
+    let after = match (
+        args.first().map(String::as_str),
+        args.get(1).map(String::as_str),
+    ) {
+        (Some("resume" | "fork"), _) => 1,
+        (Some("exec"), Some("resume" | "fork")) => 2,
+        _ => return None,
+    };
+    let rest = &args[after..];
+    if rest.iter().take_while(|arg| *arg != "--").any(|arg| arg == "--last") {
+        return None;
+    }
+    let positional =
+        rest.iter().take_while(|arg| *arg != "--").find(|arg| !arg.starts_with('-'))?;
+    uuid::Uuid::parse_str(positional).ok().map(|id| id.hyphenated().to_string())
 }
 
 pub const DANGEROUSLY_BYPASS_APPROVALS_AND_SANDBOX: OptionSpelling = OptionSpelling {
@@ -362,6 +490,75 @@ mod tests {
         list.iter().map(|arg| (*arg).to_string()).collect()
     }
 
+    /// Decision Q119: the conversation a Claude Code launch continues, in
+    /// place or forked, in every spelling of `--resume`; none for the picker,
+    /// `--continue` or a search term.
+    #[test]
+    fn claude_continued_session_id_reads_resume_and_fork() {
+        const ID: &str = "4f1c2d8e-0b7a-4c55-9a39-1f0e6d2b7c11";
+        let upper = ID.to_ascii_uppercase();
+        for launch in [
+            args(&["-p", "q", "--resume", ID]),
+            args(&["--resume", ID, "--fork-session", "-p", "q"]),
+            args(&["-r", &upper]),
+            args(&["--resume=other", &format!("--resume={ID}")]),
+        ] {
+            assert_eq!(
+                claude_continued_session_id(&launch).as_deref(),
+                Some(ID),
+                "{launch:?}"
+            );
+        }
+        for launch in [
+            args(&["--resume"]),
+            args(&["--resume", "-p", "q"]),
+            args(&["--continue", "-p", "q"]),
+            args(&["--resume", "a search term"]),
+            args(&["--session-id", ID]),
+            args(&["--", "--resume", ID]),
+        ] {
+            assert_eq!(claude_continued_session_id(&launch), None, "{launch:?}");
+        }
+    }
+
+    /// Decision Q119: the thread a Codex launch continues (`resume`, `fork`,
+    /// under `exec` or not), as the fleet's Manager measurement spells them;
+    /// none for `--last`, a name, or an `exec` that only starts a thread.
+    #[test]
+    fn codex_continued_session_id_reads_resume_and_fork() {
+        const ID: &str = "0199a213-81c0-7800-8aa1-bbab2a035a53";
+        for launch in [
+            args(&[
+                "exec",
+                "resume",
+                ID,
+                "--json",
+                "--skip-git-repo-check",
+                "entry",
+            ]),
+            args(&["exec", "fork", ID, "--ephemeral", "--json", "question"]),
+            args(&["resume", ID]),
+            args(&["fork", "--yolo", &ID.to_ascii_uppercase()]),
+        ] {
+            assert_eq!(
+                codex_continued_session_id(&launch).as_deref(),
+                Some(ID),
+                "{launch:?}"
+            );
+        }
+        for launch in [
+            args(&["exec", "--json", "prompt"]),
+            args(&["exec", "resume", "--last", "entry"]),
+            args(&["resume", "my-named-thread"]),
+            args(&["exec", "prompt about resume", ID]),
+            args(&["exec", "resume", "--", ID]),
+            args(&["exec", "resume", "my-thread", ID]),
+            args(&[]),
+        ] {
+            assert_eq!(codex_continued_session_id(&launch), None, "{launch:?}");
+        }
+    }
+
     #[test]
     #[serial_test::parallel(env)]
     fn claude_resume_and_continue_are_detected_in_every_form() {
@@ -452,6 +649,63 @@ mod tests {
         assert_eq!(
             option_values(&list, &option),
             vec!["model=a", "model_provider=b", "model=c", "d=e"]
+        );
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_selected_model_is_the_last_one_the_agent_reads() {
+        assert_eq!(
+            selected_model(
+                AgentSoftware::Claude,
+                &args(&["--verbose", "--model", "fable"])
+            ),
+            Some("fable".to_string())
+        );
+        assert_eq!(
+            selected_model(
+                AgentSoftware::Claude,
+                &args(&["--model=opus", "--model", "sonnet"])
+            ),
+            Some("sonnet".to_string())
+        );
+        // Claude Code has no `-m`, and nothing after an inner `--` is an option.
+        assert_eq!(
+            selected_model(AgentSoftware::Claude, &args(&["-m", "x"])),
+            None
+        );
+        assert_eq!(
+            selected_model(AgentSoftware::Claude, &args(&["--", "--model", "x"])),
+            None
+        );
+        // A bare `--model` followed by another option names no model.
+        assert_eq!(
+            selected_model(AgentSoftware::Claude, &args(&["--model", "--verbose"])),
+            None
+        );
+        assert_eq!(
+            selected_model(AgentSoftware::Claude, &args(&["--model="])),
+            None
+        );
+        assert_eq!(
+            selected_model(AgentSoftware::Gemini, &args(&["-mpro"])),
+            Some("pro".to_string())
+        );
+        assert_eq!(
+            selected_model(AgentSoftware::Codex, &args(&["-c", "model = \"astra\""])),
+            Some("astra".to_string())
+        );
+        assert_eq!(
+            selected_model(AgentSoftware::Codex, &args(&["--config=model='astra'"])),
+            Some("astra".to_string())
+        );
+        assert_eq!(
+            selected_model(AgentSoftware::Codex, &args(&["-c", "model_provider=x"])),
+            None
+        );
+        assert_eq!(
+            selected_model(AgentSoftware::Claude, &args(&["--verbose"])),
+            None
         );
     }
 
@@ -591,5 +845,54 @@ mod tests {
             AgentSoftware::Claude,
             &args(&["--", "--dangerously-skip-permissions"])
         ));
+    }
+
+    #[test]
+    fn an_in_place_claude_resume_names_its_session_id() {
+        let id = "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f";
+        let other = "5b1f3c1e-0000-4000-8000-000000000001";
+        let args = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            claude_in_place_resume_id(&args(&["--resume", id])).as_deref(),
+            Some(id)
+        );
+        assert_eq!(
+            claude_in_place_resume_id(&args(&["-r", id])).as_deref(),
+            Some(id)
+        );
+        assert_eq!(
+            claude_in_place_resume_id(&args(&[&format!("--resume={id}")])).as_deref(),
+            Some(id)
+        );
+        // Claude Code reads the last of a repeated option; the id is the
+        // canonical spelling its requests carry.
+        assert_eq!(
+            claude_in_place_resume_id(&args(&["--resume", other, "--resume", id])).as_deref(),
+            Some(id)
+        );
+        assert_eq!(
+            claude_in_place_resume_id(&args(&["--resume", &id.to_uppercase()])).as_deref(),
+            Some(id)
+        );
+        // The picker, a search term, a continue, anything after `--`, a last
+        // value that is not an id, and a fork (which gets a new id).
+        assert_eq!(claude_in_place_resume_id(&args(&["--resume"])), None);
+        assert_eq!(
+            claude_in_place_resume_id(&args(&["--resume", "my feature"])),
+            None
+        );
+        assert_eq!(claude_in_place_resume_id(&args(&["--continue"])), None);
+        assert_eq!(
+            claude_in_place_resume_id(&args(&["--", "--resume", id])),
+            None
+        );
+        assert_eq!(
+            claude_in_place_resume_id(&args(&["--resume", id, "--resume", "x"])),
+            None
+        );
+        assert_eq!(
+            claude_in_place_resume_id(&args(&["--resume", id, "--fork-session"])),
+            None
+        );
     }
 }

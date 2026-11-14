@@ -407,6 +407,25 @@ pub struct HolderRecord {
     /// provider's error code, or `interrupted_refresh`. Empty after a success.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub last_refresh_error_reason: String,
+    /// The holder's own name for itself (`ah credentials device rename`), as
+    /// the vault entries carry it so every device can show it
+    /// (`specs/Vault-Account-Registry.md` § The held entry). `None` in a
+    /// record written before that design.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+    /// Whether the remote LLM proxy serves the login (`llm-proxy`) or the
+    /// holder's own agents use it (`device`). Absent in a record written
+    /// before the vault account registry, which reads as `llm-proxy`: until
+    /// then only the proxy held logins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serves: Option<crate::vault_account::HolderServes>,
+    /// `held`, or `handover-pending` while a handover to `device` is in
+    /// flight from `handover_from` (decision Q72). Absent reads as `held`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custody: Option<crate::vault_account::HolderCustody>,
+    /// The device a pending handover comes from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handover_from: Option<String>,
 }
 
 impl HolderRecord {
@@ -422,6 +441,29 @@ impl HolderRecord {
             last_refresh: None,
             last_refresh_error: String::new(),
             last_refresh_error_reason: String::new(),
+            device_name: None,
+            serves: None,
+            custody: None,
+            handover_from: None,
+        }
+    }
+
+    /// What the record says the holder does with the login: `serves`, read
+    /// as `llm-proxy` when the record predates the field.
+    pub fn serves_or_default(&self) -> crate::vault_account::HolderServes {
+        self.serves.unwrap_or(crate::vault_account::HolderServes::LlmProxy)
+    }
+
+    /// The record as the vault carries it: the custody fields only. The
+    /// refresh state changes with every refresh and travels in the holder's
+    /// status object instead (`specs/Vault-Account-Registry.md` § The held
+    /// entry, decision Q87).
+    pub fn custody_only(&self) -> Self {
+        Self {
+            last_refresh: None,
+            last_refresh_error: String::new(),
+            last_refresh_error_reason: String::new(),
+            ..self.clone()
         }
     }
 }
@@ -483,6 +525,58 @@ pub struct Account {
     /// account that is not held.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub holder: Option<HolderRecord>,
+
+    /// The credentials minted in this account, as this device knows them
+    /// from the vault and from its own store (the `[[accounts.credentials]]`
+    /// tables; `specs/Vault-Account-Credentials.md` § Local registry). Empty
+    /// for an account this device has not seen in the vault yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credentials: Vec<crate::vault_account::LocalCredential>,
+
+    /// What the vault says about the account itself (decision Q67), once
+    /// this device has seen its entry; `None` before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault: Option<crate::vault_account::AccountVaultView>,
+
+    /// The operator's short note on the account (`ah credentials note`;
+    /// RLP-AREQ7): typically why the provider refuses it and who resolves
+    /// it. Free text of at most [`MAX_NOTE_CHARS`] characters on one line,
+    /// local to this host's registry (never synced), shown by `ah credentials
+    /// status` and never exported as a metric label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+
+    /// When [`Self::note`] was written (Unix ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_at_ms: Option<i64>,
+}
+
+/// The longest operator note, in characters (`ah credentials note`).
+pub const MAX_NOTE_CHARS: usize = 500;
+
+/// The operator's note text as it is stored: trimmed, non-empty, on one
+/// line (no control character), at most [`MAX_NOTE_CHARS`] characters. The
+/// note is shown on every surface that shows the account, so it is also
+/// not the place for a secret; that is the operator's to keep.
+pub fn normalize_note(text: &str) -> crate::error::Result<String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(crate::error::Error::Validation(
+            "a note cannot be empty (use --clear to remove it)".to_string(),
+        ));
+    }
+    let length = text.chars().count();
+    if length > MAX_NOTE_CHARS {
+        return Err(crate::error::Error::Validation(format!(
+            "a note is at most {MAX_NOTE_CHARS} characters; this one has {length}"
+        )));
+    }
+    if text.chars().any(char::is_control) {
+        return Err(crate::error::Error::Validation(
+            "a note is one line without control characters".to_string(),
+        ));
+    }
+    Ok(text.to_string())
 }
 
 impl Account {
@@ -502,7 +596,18 @@ impl Account {
             credential_kind: None,
             login_mailbox_server: None,
             holder: None,
+            credentials: Vec::new(),
+            vault: None,
+            note: None,
+            note_at_ms: None,
         }
+    }
+
+    /// Whether this entry is a **metadata entry** (decision Q68): an account
+    /// the vault lists whose secrets are all on other devices. It has no key
+    /// file here and is never launched, refreshed, projected or sealed.
+    pub fn is_metadata_entry(&self) -> bool {
+        self.vault.as_ref().is_some_and(|view| view.metadata_only)
     }
 
     /// Set this account's credential-kind classification (builder style).
@@ -670,6 +775,7 @@ impl AccountRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_process_output::ReliableOutput;
     use serde_json::json;
     use std::io::Write;
     use std::process::Command;
@@ -693,7 +799,7 @@ mod tests {
         } else {
             ("which", "node")
         };
-        if let Ok(out) = Command::new(locator).arg(target).output() {
+        if let Ok(out) = Command::new(locator).arg(target).reliable_output() {
             if out.status.success() {
                 if let Some(line) = String::from_utf8_lossy(&out.stdout).lines().next() {
                     let candidate = std::path::PathBuf::from(line.trim());
@@ -705,7 +811,7 @@ mod tests {
         }
         // Fallback: bare-name probe. If the PATH resolves "node" for us we
         // let Command::new do the same resolution when we actually spawn.
-        if let Ok(out) = Command::new("node").arg("--version").output() {
+        if let Ok(out) = Command::new("node").arg("--version").reliable_output() {
             if out.status.success() {
                 return Some(std::path::PathBuf::from("node"));
             }
@@ -1023,7 +1129,7 @@ process.stdout.write(JSON.stringify(record));
             }
         }
         let output = cmd
-            .output()
+            .reliable_output()
             .unwrap_or_else(|err| panic!("run {} {}: {err}", node.display(), tsx_cli.display()));
         let mut log_file = std::fs::OpenOptions::new().append(true).open(&log).expect("open log");
         writeln!(log_file, "node={}", node.display()).unwrap();
@@ -1390,5 +1496,21 @@ usage-percent = 10
             telemetry.verify_notes,
             Some("Connection failed".to_string())
         );
+    }
+
+    #[test]
+    fn a_note_is_trimmed_at_most_500_characters_on_one_line_and_not_empty() {
+        assert_eq!(
+            normalize_note("  unpaid invoice  ").unwrap(),
+            "unpaid invoice"
+        );
+        assert!(
+            normalize_note(&"é".repeat(MAX_NOTE_CHARS)).is_ok(),
+            "500 characters, not bytes"
+        );
+        assert!(normalize_note(&"x".repeat(MAX_NOTE_CHARS + 1)).is_err());
+        assert!(normalize_note("   ").is_err());
+        assert!(normalize_note("two\nlines").is_err());
+        assert!(normalize_note("bell\u{7}").is_err());
     }
 }

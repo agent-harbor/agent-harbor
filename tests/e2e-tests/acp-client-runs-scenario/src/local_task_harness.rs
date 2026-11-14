@@ -43,6 +43,7 @@ use ah_domain_types::{
     AcpLaunchCommand, AgentChoice, AgentOutputConfig, AgentSoftware, AgentSoftwareBuild, TaskState,
 };
 use ah_mux_core::SplitMode;
+use ah_process_output::ReliableOutput;
 use ah_scenario_format::Scenario;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -74,7 +75,7 @@ fn local_task_harness_pool_config() -> ah_local_db::PoolConfig {
 fn is_git_repo(path: &Path) -> bool {
     Command::new("git")
         .args(["-C", &path.to_string_lossy(), "rev-parse", "--git-dir"])
-        .output()
+        .reliable_output()
         .map(|o| o.status.success())
         .unwrap_or(false)
 }
@@ -87,7 +88,7 @@ pub fn ensure_minimal_git_repo(path: &Path) -> Result<()> {
     let init = Command::new("git")
         .args(["init"])
         .current_dir(path)
-        .output()
+        .reliable_output()
         .context("Failed to run git init")?;
     if !init.status.success() {
         anyhow::bail!("git init failed: {}", String::from_utf8_lossy(&init.stderr));
@@ -97,19 +98,19 @@ pub fn ensure_minimal_git_repo(path: &Path) -> Result<()> {
     Command::new("git")
         .args(["config", "user.email", "test@test.local"])
         .current_dir(path)
-        .output()
+        .reliable_output()
         .context("Failed to set git user.email")?;
     Command::new("git")
         .args(["config", "user.name", "Test User"])
         .current_dir(path)
-        .output()
+        .reliable_output()
         .context("Failed to set git user.name")?;
 
     // Avoid failures when user has global commit signing enabled.
     Command::new("git")
         .args(["config", "commit.gpgsign", "false"])
         .current_dir(path)
-        .output()
+        .reliable_output()
         .context("Failed to disable git commit signing")?;
 
     std::fs::write(path.join("README.md"), "# Test Repository\n")
@@ -118,7 +119,7 @@ pub fn ensure_minimal_git_repo(path: &Path) -> Result<()> {
     Command::new("git")
         .args(["add", "."])
         .current_dir(path)
-        .output()
+        .reliable_output()
         .context("Failed to stage initial files")?;
 
     let commit = Command::new("git")
@@ -130,7 +131,7 @@ pub fn ensure_minimal_git_repo(path: &Path) -> Result<()> {
             "Initial commit",
         ])
         .current_dir(path)
-        .output()
+        .reliable_output()
         .context("Failed to run git commit")?;
     if !commit.status.success() {
         anyhow::bail!(
@@ -142,7 +143,7 @@ pub fn ensure_minimal_git_repo(path: &Path) -> Result<()> {
     let branch = Command::new("git")
         .args(["branch", "-M", "main"])
         .current_dir(path)
-        .output()
+        .reliable_output()
         .context("Failed to rename branch to main")?;
     if !branch.status.success() {
         anyhow::bail!(
@@ -171,6 +172,27 @@ pub struct LocalTaskHarness {
 
     /// Working directory for the test
     working_dir: PathBuf,
+
+    /// How the session's working copy is materialized from `working_dir`.
+    /// `InPlace` runs the agent in `working_dir` itself; `Worktree` has the
+    /// task manager prepare an isolated Git worktree through `ah branch
+    /// create`, which is the shape `ah task --working-copy worktree` launches.
+    working_copy_mode: WorkingCopyMode,
+
+    /// The `--fs-snapshots` provider the task manager prepares the working
+    /// copy with (`None` leaves the provider to auto-detection).
+    fs_snapshots: Option<String>,
+
+    /// A scratch Agent Harbor cache root (`AH_CACHE_HOME`): where the Git
+    /// provider puts session worktrees. Set for every isolated-workspace
+    /// launch so the test never writes the host's real cache, and so the
+    /// test can look at what the session left behind.
+    cache_root: Option<PathBuf>,
+
+    /// Where the launched session actually runs (the first entry of the
+    /// launch result's `working_dirs`): `working_dir` for an in-place launch,
+    /// the prepared worktree otherwise.
+    session_working_dir: Option<PathBuf>,
 
     /// Timeout for operations
     timeout: Duration,
@@ -204,6 +226,16 @@ pub struct LocalTaskHarness {
     /// launcher registry address the same ACP consumer.
     requested_session_id: Option<String>,
 
+    /// The model the launch names for the agent (`AgentChoice::model`;
+    /// `--model` on the `ah acp client` command). `None` names no model, so
+    /// the client keeps the agent's native selection instead of sending
+    /// `session/set_model`, which `mock-agent` does not implement: a launch
+    /// that names a model fails at session start until
+    /// `issues/2026-10-17-mock-agent-rejects-set-model-so-test-model-harnesses-fail-at-startup.org`
+    /// is resolved. Tests whose subject is the session's lifecycle rather
+    /// than model selection leave it unnamed.
+    agent_model: Option<String>,
+
     /// Accumulated events from all prompts
     all_events: Vec<TestEvent>,
 
@@ -217,6 +249,10 @@ pub struct LocalTaskHarness {
 
     /// Saved value of `AH_HOME` before the harness overrode it.
     original_ah_home: Option<Option<OsString>>,
+
+    /// Saved value of `AH_CACHE_HOME` before the harness pointed it at
+    /// `cache_root`.
+    original_ah_cache_home: Option<Option<OsString>>,
 
     /// Saved value of `AH_BIN` before the harness pointed core launches at the
     /// workspace-built `ah` binary.
@@ -272,6 +308,10 @@ impl LocalTaskHarness {
             scenario,
             scenario_path,
             working_dir,
+            working_copy_mode: WorkingCopyMode::InPlace,
+            fs_snapshots: None,
+            cache_root: None,
+            session_working_dir: None,
             timeout,
             idle_timeout,
             task_manager: None,
@@ -279,10 +319,12 @@ impl LocalTaskHarness {
             event_rx: None,
             session_id: None,
             requested_session_id: None,
+            agent_model: Some("test-model".to_string()),
             all_events: Vec::new(),
             last_stop_reason: None,
             original_test_home: None,
             original_ah_home: None,
+            original_ah_cache_home: None,
             original_ah_bin: None,
             original_ah_direct_socket: None,
             original_daemon_pid_file: None,
@@ -299,6 +341,34 @@ impl LocalTaskHarness {
     pub fn with_session_id(mut self, session_id: String) -> Self {
         self.requested_session_id = Some(session_id);
         self
+    }
+
+    /// Name `model` for the agent, or none (see the `agent_model` field).
+    pub fn with_agent_model(mut self, model: Option<String>) -> Self {
+        self.agent_model = model;
+        self
+    }
+
+    /// Launch the session in an isolated working copy of `working_dir`
+    /// prepared by the task manager (`mode`, with the `fs_snapshots`
+    /// provider), putting the provider's state under `cache_root`.
+    pub fn with_isolated_workspace(
+        mut self,
+        mode: WorkingCopyMode,
+        fs_snapshots: Option<String>,
+        cache_root: PathBuf,
+    ) -> Self {
+        self.working_copy_mode = mode;
+        self.fs_snapshots = fs_snapshots;
+        self.cache_root = Some(cache_root);
+        self
+    }
+
+    /// Where the launched session runs: the prepared workspace for an
+    /// isolated launch, `working_dir` for an in-place one. `None` before
+    /// launch.
+    pub fn session_working_dir(&self) -> Option<&Path> {
+        self.session_working_dir.as_deref()
     }
 
     /// Launch the production local task/ACP stack without injecting an
@@ -382,6 +452,15 @@ impl LocalTaskHarness {
 
         std::env::set_var("_AH_TEST_HOME", &fake_home);
         std::env::set_var("AH_HOME", &ah_state);
+        if let Some(cache_root) = self.cache_root.as_ref() {
+            // The Git snapshot provider resolves its worktree directory from
+            // `AH_CACHE_HOME` first (`crates/ah-fs-snapshots/src/git.rs`), in
+            // the `ah branch create` and `ah agent workspace cleanup` children
+            // the task manager runs; both inherit this process's environment.
+            std::fs::create_dir_all(cache_root).context("create scratch AH_CACHE_HOME")?;
+            Self::remember_env_slot(&mut self.original_ah_cache_home, "AH_CACHE_HOME");
+            std::env::set_var("AH_CACHE_HOME", cache_root);
+        }
         // Force the launcher's task-event forwarder into direct-socket mode
         // so its structured `SessionEvent`s reach this harness's
         // `GenericLocalTaskManager` instead of being routed through a
@@ -482,7 +561,8 @@ impl LocalTaskHarness {
                 software: AgentSoftware::Acp,
                 version: "test".to_string(),
             },
-            model: "test-model".to_string(),
+            // An empty model is "unnamed": the launcher then emits no `--model`.
+            model: self.agent_model.clone().unwrap_or_default(),
             count: 1,
             settings: std::collections::HashMap::new(),
             display_name: Some("Test Agent".to_string()),
@@ -505,7 +585,7 @@ impl LocalTaskHarness {
                 repository: self.working_dir.to_string_lossy().to_string(),
                 branch: "main".to_string(),
             })
-            .working_copy_mode(WorkingCopyMode::InPlace)
+            .working_copy_mode(self.working_copy_mode)
             .description("Test scenario execution".to_string())
             .agent_type(AgentSoftware::Acp)
             .split_mode(SplitMode::None)
@@ -514,6 +594,10 @@ impl LocalTaskHarness {
             .task_id(task_id.clone())
             .output_config(AgentOutputConfig::default())
             .headless(true); // CRITICAL: Enable headless mode for tests without TTY
+
+        if let Some(fs_snapshots) = self.fs_snapshots.clone() {
+            builder = builder.fs_snapshots(fs_snapshots);
+        }
 
         // Add the agent choice using agents() method
         builder = builder.agents(vec![agent_choice]);
@@ -530,13 +614,14 @@ impl LocalTaskHarness {
         match result {
             TaskLaunchResult::Success {
                 session_ids,
-                working_dirs: _,
+                working_dirs,
             } => {
                 if session_ids.is_empty() {
                     anyhow::bail!("Task launch succeeded but no session IDs returned");
                 }
 
                 let session_id = session_ids[0].clone();
+                self.session_working_dir = working_dirs.first().cloned();
                 info!("Task launched successfully with session ID: {}", session_id);
 
                 // Subscribe to events BEFORE storing the task manager so the
@@ -827,6 +912,10 @@ impl LocalTaskHarness {
             SessionEvent::SessionAccount { .. } => None,
             // A user-set priority change is not agent activity.
             SessionEvent::PriorityChanged { .. } => None,
+            // A usage record (LRC-AREQ1) is not a scenario event.
+            SessionEvent::LlmUsage { .. }
+            | SessionEvent::AgentSessionReport { .. }
+            | SessionEvent::CostLineage { .. } => None,
         }
     }
 
@@ -965,6 +1054,7 @@ impl LocalTaskHarness {
     fn restore_environment(&mut self) {
         Self::restore_env_slot(&mut self.original_test_home, "_AH_TEST_HOME");
         Self::restore_env_slot(&mut self.original_ah_home, "AH_HOME");
+        Self::restore_env_slot(&mut self.original_ah_cache_home, "AH_CACHE_HOME");
         Self::restore_env_slot(&mut self.original_ah_bin, "AH_BIN");
         Self::restore_env_slot(
             &mut self.original_ah_direct_socket,
@@ -1107,6 +1197,10 @@ pub struct LocalTaskHarnessBuilder {
     timeout: Duration,
     idle_timeout: Duration,
     session_id: Option<String>,
+    isolated_workspace: Option<(WorkingCopyMode, Option<String>, PathBuf)>,
+    /// `Some(model)` overrides the harness's default agent model; see
+    /// [`LocalTaskHarness::with_agent_model`].
+    agent_model: Option<Option<String>>,
 }
 
 impl LocalTaskHarnessBuilder {
@@ -1118,7 +1212,29 @@ impl LocalTaskHarnessBuilder {
             timeout: Duration::from_secs(30),
             idle_timeout: Duration::from_secs(2),
             session_id: None,
+            isolated_workspace: None,
+            agent_model: None,
         }
+    }
+
+    /// Name `model` for the agent, or none; see
+    /// [`LocalTaskHarness::with_agent_model`].
+    pub fn agent_model(mut self, model: Option<String>) -> Self {
+        self.agent_model = Some(model);
+        self
+    }
+
+    /// Run the session in an isolated working copy the task manager prepares
+    /// (`mode`, `fs_snapshots` provider) with the provider's state under
+    /// `cache_root`; see [`LocalTaskHarness::with_isolated_workspace`].
+    pub fn isolated_workspace(
+        mut self,
+        mode: WorkingCopyMode,
+        fs_snapshots: Option<String>,
+        cache_root: PathBuf,
+    ) -> Self {
+        self.isolated_workspace = Some((mode, fs_snapshots, cache_root));
+        self
     }
 
     /// Set the working directory
@@ -1170,6 +1286,16 @@ impl LocalTaskHarnessBuilder {
             self.timeout,
             self.idle_timeout,
         );
+        let harness = match self.isolated_workspace {
+            Some((mode, fs_snapshots, cache_root)) => {
+                harness.with_isolated_workspace(mode, fs_snapshots, cache_root)
+            }
+            None => harness,
+        };
+        let harness = match self.agent_model {
+            Some(model) => harness.with_agent_model(model),
+            None => harness,
+        };
         Ok(match self.session_id {
             Some(session_id) => harness.with_session_id(session_id),
             None => harness,

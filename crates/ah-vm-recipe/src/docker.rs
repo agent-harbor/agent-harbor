@@ -55,6 +55,7 @@
 //! reachable — image not materialised" without failing the overall
 //! `ah vm build` invocation).
 
+use ah_process_output::ReliableOutput;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -478,7 +479,7 @@ pub fn find_devcontainer_image_by_cache_key(
             "--format",
             "{{.Repository}}:{{.Tag}}",
         ])
-        .output()
+        .reliable_output()
         .ok()?;
     if !output.status.success() {
         return None;
@@ -839,7 +840,7 @@ fn git_recipe_worktree(recipe_root: &Path) -> Result<Option<GitRecipeWorktree>, 
         .arg("-C")
         .arg(recipe_root)
         .args(["rev-parse", "--show-toplevel"])
-        .output();
+        .reliable_output();
     let output = match output {
         Ok(output) => output,
         Err(error)
@@ -1069,7 +1070,7 @@ fn git_tracked_context_paths(recipe_root: &Path) -> Result<Vec<PathBuf>, DockerB
         .arg("-C")
         .arg(recipe_root)
         .args(["ls-files", "--recurse-submodules", "-z"])
-        .output()
+        .reliable_output()
         .map_err(|e| DockerBuildError::Io {
             message: format!("run git ls-files in {}: {e}", recipe_root.display()),
         })?;
@@ -1162,7 +1163,7 @@ fn write_precomputed_dirty_patch_for_repo(
         .arg("-C")
         .arg(source_root)
         .args(["diff", "--binary", "--ignore-submodules=all", "HEAD", "--"])
-        .output()
+        .reliable_output()
         .map_err(|e| DockerBuildError::Io {
             message: format!("run git diff in {}: {e}", source_root.display()),
         })?;
@@ -1490,18 +1491,17 @@ fn materialize_stage_host_files(
 }
 
 fn strip_host_file(context_path: &Path, source_path: &Path) -> Result<(), DockerBuildError> {
-    let output =
-        Command::new("strip")
-            .arg("--strip-all")
-            .arg(context_path)
-            .output()
-            .map_err(|e| DockerBuildError::Io {
-                message: format!(
-                    "strip host_file copy {} from {}: {e}",
-                    context_path.display(),
-                    source_path.display()
-                ),
-            })?;
+    let output = Command::new("strip")
+        .arg("--strip-all")
+        .arg(context_path)
+        .reliable_output()
+        .map_err(|e| DockerBuildError::Io {
+            message: format!(
+                "strip host_file copy {} from {}: {e}",
+                context_path.display(),
+                source_path.display()
+            ),
+        })?;
     if output.status.success() {
         return Ok(());
     }
@@ -2061,7 +2061,7 @@ fn gitlink_commit_at_head(
         .arg(repo_root)
         .args(["ls-tree", "HEAD", "--"])
         .arg(submodule_path)
-        .output()
+        .reliable_output()
         .map_err(|e| DockerBuildError::Io {
             message: format!("run git ls-tree for {}: {e}", submodule_path.display()),
         })?;
@@ -2084,7 +2084,7 @@ fn git_commit_exists(repo_root: &Path, commit: &str) -> Result<bool, DockerBuild
         .arg("-C")
         .arg(repo_root)
         .args(["cat-file", "-e", &format!("{commit}^{{commit}}")])
-        .output()
+        .reliable_output()
         .map_err(|e| DockerBuildError::Io {
             message: format!("run git cat-file for {}: {e}", repo_root.display()),
         })?;
@@ -2163,7 +2163,7 @@ fn flatten_image_if_layer_chain_is_deep(
 
     let flatten_result =
         flatten_container_to_image(runtime_bin, &container_name, image_tag, &inspect.config);
-    let _ = Command::new(runtime_bin).args(["rm", "-f", &container_name]).output();
+    let _ = Command::new(runtime_bin).args(["rm", "-f", &container_name]).reliable_output();
     flatten_result
 }
 
@@ -2173,7 +2173,7 @@ fn inspect_docker_image(
 ) -> Result<DockerImageInspect, DockerBuildError> {
     let output = Command::new(runtime_bin)
         .args(["image", "inspect", image_tag])
-        .output()
+        .reliable_output()
         .map_err(|error| DockerBuildError::FlattenFailed {
             image_tag: image_tag.to_string(),
             message: format!("spawn image inspect: {error}"),
@@ -2230,7 +2230,7 @@ fn flatten_container_to_image(
     let import_output = Command::new(runtime_bin)
         .args(&import_args)
         .stdin(Stdio::from(export_stdout))
-        .output()
+        .reliable_output()
         .map_err(|error| DockerBuildError::FlattenFailed {
             image_tag: image_tag.to_string(),
             message: format!("spawn import: {error}"),
@@ -2264,7 +2264,7 @@ fn run_docker_ok(
     args: &[&str],
     image_tag: &str,
 ) -> Result<(), DockerBuildError> {
-    let output = Command::new(runtime_bin).args(args).output().map_err(|error| {
+    let output = Command::new(runtime_bin).args(args).reliable_output().map_err(|error| {
         DockerBuildError::FlattenFailed {
             image_tag: image_tag.to_string(),
             message: format!("spawn {args:?}: {error}"),
@@ -2417,7 +2417,7 @@ fn resolve_git_dir_with_git(src: &Path) -> std::io::Result<Option<PathBuf>> {
     let output = hardened_git_command()
         .args(["rev-parse", "--absolute-git-dir"])
         .current_dir(worktree)
-        .output();
+        .reliable_output();
     let output = match output {
         Ok(output) => output,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -2777,6 +2777,7 @@ pub enum DockerBuildError {
 mod tests {
     use super::*;
     use crate::schema::Recipe;
+    use ah_process_output::ReliableOutput;
     use anyhow::Context as _;
     use std::any::Any;
     use std::fs::File;
@@ -2913,7 +2914,7 @@ tags = ["latest"]
             .arg("-C")
             .arg(root)
             .args(args)
-            .output()
+            .reliable_output()
             .unwrap_or_else(|error| panic!("failed to run git {args:?}: {error}"));
         if !output.status.success() {
             let log = write_command_log("ah_vm_recipe_git_fixture", &output);
@@ -4923,7 +4924,7 @@ env = { M68_RETAINED = "yes" }
 
     fn m68_docker_git(log: &mut File, root: &Path, args: &[&str]) -> anyhow::Result<String> {
         writeln!(log, "cwd={} git {:?}", root.display(), args)?;
-        let output = Command::new("git").arg("-C").arg(root).args(args).output()?;
+        let output = Command::new("git").arg("-C").arg(root).args(args).reliable_output()?;
         writeln!(log, "status={}", output.status)?;
         writeln!(log, "stdout:\n{}", String::from_utf8_lossy(&output.stdout))?;
         writeln!(log, "stderr:\n{}", String::from_utf8_lossy(&output.stderr))?;
@@ -5301,7 +5302,7 @@ esac
                     .env("AH_RECIPE_STAGE_MARKER_ROOT", &marker_root)
                     .env("AH_TEST_REPAIR_LOG", &repair_log)
                     .env("PATH", &restricted_bin)
-                    .output()?)
+                    .reliable_output()?)
             };
             let log_output = |log: &mut File,
                               label: &str,
@@ -5347,7 +5348,7 @@ esac
                 .env("AH_RECIPE_STAGE_MARKER_ROOT", &marker_root)
                 .env("AH_TEST_REPAIR_LOG", &repair_log)
                 .env("PATH", &restricted_bin)
-                .output()?;
+                .reliable_output()?;
             log_output(log, "symlinked_marker", &symlinked_marker)?;
             anyhow::ensure!(
                 !symlinked_marker.status.success(),
@@ -5414,7 +5415,7 @@ esac
                 .env("AH_RECIPE_STAGE_MARKER_ROOT", &marker_root)
                 .env("AH_TEST_REPAIR_LOG", &repair_log)
                 .env("PATH", &restricted_bin)
-                .output()?;
+                .reliable_output()?;
             log_output(log, "weak_action_permissions", &weak_action_permissions)?;
             anyhow::ensure!(
                 !weak_action_permissions.status.success(),
@@ -5431,7 +5432,7 @@ esac
                 .env("AH_RECIPE_STAGE_MARKER_ROOT", &marker_root)
                 .env("AH_TEST_REPAIR_LOG", &repair_log)
                 .env("PATH", &restricted_bin)
-                .output()?;
+                .reliable_output()?;
             log_output(log, "failed_verify", &failed_verify)?;
             anyhow::ensure!(
                 !failed_verify.status.success(),

@@ -365,6 +365,7 @@ impl Proxied {
         let (ca_cert_path, ca_key_path) = write_ca_to_dir(&ca, dir.path()).expect("write CA");
         let (event_tx, events) = broadcast::channel(256);
         let mitm = TlsMitmProxy::bind(TlsMitmConfig {
+            spend_gate: None,
             listen_addr: "127.0.0.1:0".parse().expect("listen address"),
             ca_cert_path,
             ca_key_path,
@@ -381,6 +382,7 @@ impl Proxied {
             event_tx: Some(event_tx),
             request_shield_runtime: None,
             response_rehydrator: None,
+            telemetry: None,
             shield_event_tx: None,
             pattern_event_tx: None,
             allowlist: None,
@@ -405,6 +407,9 @@ impl Proxied {
         let root = reqwest::Certificate::from_pem(ca.cert_pem.as_bytes()).expect("CA cert");
         let builder = || {
             reqwest::Client::builder()
+                // Connect straight to the local listener: an ambient HTTPS_PROXY must
+                // not intercept the client.
+                .no_proxy()
                 .use_rustls_tls()
                 .tls_built_in_root_certs(false)
                 .add_root_certificate(root.clone())
@@ -1306,6 +1311,7 @@ async fn test_managed_proxy_session_gets_the_note() {
                     base_url: format!("http://{}", upstream.addr),
                     headers: HashMap::from([("x-api-key".into(), "sk-ant-upstream".into())]),
                     auth_mode: Default::default(),
+                    cloaking: false,
                     browser_backend: None,
                 },
                 alternate_credentials: vec![],
@@ -2040,6 +2046,7 @@ async fn test_a_path_without_a_note_spec_folds_only_what_the_sessions_ledger_rec
                     base_url: format!("http://{}", upstream.addr),
                     headers: HashMap::from([("x-api-key".into(), "sk-ant-upstream".into())]),
                     auth_mode: Default::default(),
+                    cloaking: false,
                     browser_backend: None,
                 },
                 alternate_credentials: vec![],

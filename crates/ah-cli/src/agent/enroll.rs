@@ -937,12 +937,52 @@ impl EnrollArgs {
 /// first message, so neither needs a port, a sub-protocol negotiation, or a
 /// convention about stream ids.
 pub async fn handle_incoming_stream(
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+) -> Result<()> {
+    serve_control_stream(send, recv, Vec::new(), TunnelRequests::Served).await
+}
+
+/// Serve an `AttachSessionTerminal` stream that arrived on an enrollment
+/// daemon's fleet connection (`ah server enrollment-agent`,
+/// Self-Hosted-Fleet M14), whose first `prefix` bytes the pull-RPC dispatcher
+/// already read to tell it from a pull-RPC frame
+/// (`crate::server::pull_rpc_dispatcher`).
+///
+/// The same code as [`handle_incoming_stream`] serves it — the attach
+/// handshake, the session's recorder socket, the read-only gate — so a
+/// session placed on a daemon-enrolled executor attaches exactly as one on
+/// an `ah agent enroll` executor. `OpenTunnel` is refused here: the
+/// enrollment daemon has never offered the hub tunnels to its local ports,
+/// and serving attach does not widen that.
+pub async fn serve_fleet_attach_stream(
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+    prefix: Vec<u8>,
+) -> Result<()> {
+    serve_control_stream(send, recv, prefix, TunnelRequests::Refused).await
+}
+
+/// Whether a control stream may open an `OpenTunnel`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TunnelRequests {
+    Served,
+    Refused,
+}
+
+/// Read the message that opens a control stream (after the `prefix` bytes a
+/// caller already read off it) and serve the stream it opens.
+async fn serve_control_stream(
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
+    prefix: Vec<u8>,
+    tunnels: TunnelRequests,
 ) -> Result<()> {
-    let first = read_tunnel_message(&mut recv).await?;
+    let first = read_control_message_after(&mut recv, prefix, Duration::from_secs(30))
+        .await
+        .context("tunnel message timeout")?;
     match first {
-        ControlMessage::OpenTunnel(open_tunnel) => {
+        ControlMessage::OpenTunnel(open_tunnel) if tunnels == TunnelRequests::Served => {
             handle_tunnel_request(send, recv, open_tunnel).await
         }
         ControlMessage::AttachSessionTerminal(attach) => {
@@ -1119,11 +1159,32 @@ async fn pump_attach(
 /// Where a session's recorder listens, or `None` when this executor has no
 /// such session.
 fn resolve_session_socket(session_id: &str) -> Option<std::path::PathBuf> {
+    executor_session_socket_path(session_id).filter(|path| path.exists())
+}
+
+/// The recorder socket an executor's session `session_id` listens on, which
+/// the attach stream ([`handle_attach_stream`]) connects to: `<dir>/<id>.sock`
+/// in `AH_SOCKET_DIR`, else in `$XDG_RUNTIME_DIR/agent-harbor`.
+///
+/// The one definition both sides use: the enrollment daemon binds its placed
+/// sessions' recorder sockets here
+/// (`crate::server::in_vm_local_services`, Self-Hosted-Fleet M14), and the
+/// attach stream looks them up here. `None` when no directory is known, or
+/// when `session_id` (named by the hub) is not a single plain path component
+/// — an id such as `../x` must never name a socket outside the directory.
+pub fn executor_session_socket_path(session_id: &str) -> Option<std::path::PathBuf> {
+    let mut components = std::path::Path::new(session_id).components();
+    let single_component = matches!(
+        (components.next(), components.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    );
+    if !single_component || session_id.contains(['/', '\\', '\0']) {
+        return None;
+    }
     let dir = std::env::var_os("AH_SOCKET_DIR")
         .map(std::path::PathBuf::from)
         .or_else(|| dirs::runtime_dir().map(|d| d.join("agent-harbor")))?;
-    let path = dir.join(format!("{session_id}.sock"));
-    path.exists().then_some(path)
+    Some(dir.join(format!("{session_id}.sock")))
 }
 
 /// Handle an incoming tunnel stream from the access point.
@@ -1201,22 +1262,28 @@ async fn handle_tunnel_request(
     Ok(())
 }
 
-/// Read a tunnel control message from a QUIC receive stream.
-async fn read_tunnel_message(recv: &mut quinn::RecvStream) -> Result<ControlMessage> {
-    read_control_message(recv, Duration::from_secs(30))
-        .await
-        .context("tunnel message timeout")
-}
-
 /// Read a control message from a QUIC stream with size and timeout limits.
 async fn read_control_message(
     recv: &mut quinn::RecvStream,
     timeout: Duration,
 ) -> Result<ControlMessage> {
-    let mut buf = Vec::new();
+    read_control_message_after(recv, Vec::new(), timeout).await
+}
+
+/// [`read_control_message`] for a stream whose first `prefix` bytes were
+/// already read off it.
+async fn read_control_message_after(
+    recv: &mut quinn::RecvStream,
+    prefix: Vec<u8>,
+    timeout: Duration,
+) -> Result<ControlMessage> {
+    let mut buf = prefix;
     let mut chunk = [0u8; 4096];
 
     let read_fut = async {
+        if let Ok(msg) = serde_json::from_slice::<ControlMessage>(&buf) {
+            return Ok(msg);
+        }
         loop {
             match recv.read(&mut chunk).await {
                 Ok(Some(0)) => break,

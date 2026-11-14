@@ -145,7 +145,11 @@ pub fn provider_endpoint_env_vars(agent: AgentSoftware) -> &'static [&'static st
         AgentSoftware::AntiGravity => &["AGY_API_BASE_URL"],
         AgentSoftware::Amp => &["AMP_URL"],
         AgentSoftware::Goose => &["OPENAI_HOST"],
-        AgentSoftware::Cursor
+        // Muse has no base-URL variable: its endpoint moves only with
+        // `--base-url` or `-c endpoint_transport.base_url=…`
+        // (specs/3rd-Party-Agents/Muse.md, "Monitoring transport policy").
+        AgentSoftware::Muse
+        | AgentSoftware::Cursor
         | AgentSoftware::Antigravity
         | AgentSoftware::Acp
         | AgentSoftware::CloudCopilot

@@ -316,8 +316,12 @@
 
 #![cfg(unix)]
 
+#[path = "common/first_exec.rs"]
+mod first_exec;
+
 use agent_client_protocol as acp;
 use agent_client_protocol::{Agent, ClientSideConnection};
+use ah_process_output::ReliableOutput;
 use anyhow::{Context, Result, bail};
 use serde_json::json;
 use std::{
@@ -567,7 +571,7 @@ impl acp::Client for RecordingClient {
         cmd.stdout(std::process::Stdio::piped());
         cmd.stderr(std::process::Stdio::piped());
 
-        let output = cmd.output().map_err(|e| {
+        let output = cmd.reliable_output().map_err(|e| {
             let mut err = acp::Error::internal_error();
             err.message = format!("spawn terminal cmd: {e}");
             err
@@ -740,6 +744,9 @@ impl TestContext {
             mock_log_path.display()
         );
 
+        // The 10 s bound below is about the access point, not about the
+        // system's first look at a freshly built binary (`common/first_exec.rs`).
+        first_exec::warm_up_first_exec(&[&ah_bin, &mock_agent_bin]).await?;
         let mut daemon = Command::new(&ah_bin)
             .arg("agent")
             .arg("access-point")

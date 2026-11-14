@@ -3,7 +3,18 @@
 
 //! Real CLI + ZFS + namespace integration: Git metadata and worktree must share
 //! the isolated view. No agent/provider doubles; requires the snapshot daemon.
+//!
+//! The fixture lives on the delegated ZFS test dataset and every `ah` here
+//! talks to this checkout's own snapshot daemon, never the machine-wide one
+//! (`common/host_zfs_isolation.rs`): with a fixture on the home dataset and
+//! the machine-wide socket, this test once snapshotted the whole of `/home`.
+//! Each test ends by checking that no branch snapshot appeared outside the
+//! test dataset.
 #![cfg(target_os = "linux")]
+
+use ah_process_output::ReliableOutput;
+#[path = "common/host_zfs_isolation.rs"]
+mod host_zfs_isolation;
 
 use std::{
     fs,
@@ -84,7 +95,7 @@ fn remove_scope(path: &Path) {
 }
 
 fn git(repo: &Path, args: &[&str], log: &mut fs::File) -> String {
-    let output = Command::new("git").arg("-C").arg(repo).args(args).output().unwrap();
+    let output = Command::new("git").arg("-C").arg(repo).args(args).reliable_output().unwrap();
     writeln!(log, "git {args:?}: {output:?}").unwrap();
     assert!(
         output.status.success(),
@@ -94,12 +105,14 @@ fn git(repo: &Path, args: &[&str], log: &mut fs::File) -> String {
 }
 
 fn external_git_directory(gitfile: bool, alternate: bool) {
-    // A host /tmp fixture would make an outside-write probe vacuous after
-    // the sandbox replaces /tmp. The Cargo fixture directory is on ZFS here.
-    assert!(!Path::new(env!("CARGO_TARGET_TMPDIR")).starts_with("/tmp"));
+    // The workspace is snapshotted, so it lives on the ZFS test dataset
+    // (never under the host /tmp, which the sandbox replaces: an outside-write
+    // probe there would be vacuous).
+    let host_snapshots = host_zfs_isolation::HostBranchSnapshots::capture();
+    let snapshots_socket = host_zfs_isolation::isolated_snapshots_socket();
     let root = tempfile::Builder::new()
         .prefix("git-dir-regression-")
-        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .tempdir_in(host_zfs_isolation::zfs_fixture_root())
         .unwrap();
     let artifact_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/ah-w6f");
     fs::create_dir_all(&artifact_dir).unwrap();
@@ -136,7 +149,8 @@ fn external_git_directory(gitfile: bool, alternate: bool) {
         std::os::unix::fs::symlink("../.repo/projects/x.git", repo.join(".git")).unwrap();
     }
     // Like the reprobuild clone cache of a repo-tool workspace: outside the
-    // workspace, under the host's (read-only in the sandbox) home.
+    // workspace, on another filesystem under the host's (read-only in the
+    // sandbox) home. Nothing snapshots it: it is not in the workspace.
     let object_cache = tempfile::Builder::new()
         .prefix("git-object-cache-")
         .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
@@ -212,12 +226,8 @@ fn external_git_directory(gitfile: bool, alternate: bool) {
     let output = command
         .current_dir(&repo)
         .env("AH_HOME", home.path())
-        .env(
-            "AH_FS_SNAPSHOTS_DAEMON_SOCKET",
-            std::env::var("AH_FS_SNAPSHOTS_DAEMON_SOCKET")
-                .unwrap_or_else(|_| "/run/agentharborfsd/ah-fs-snapshots-daemon".into()),
-        )
-        .output()
+        .env("AH_FS_SNAPSHOTS_DAEMON_SOCKET", &snapshots_socket)
+        .reliable_output()
         .unwrap();
     if let Some(scope) = scope {
         remove_scope(&scope);
@@ -228,6 +238,7 @@ fn external_git_directory(gitfile: bool, alternate: bool) {
         log_path.display(),
         log.metadata().unwrap().len()
     );
+    host_snapshots.assert_none_new(&hint);
     assert!(
         output.status.success(),
         "sandbox must run Git and commit: {hint}"

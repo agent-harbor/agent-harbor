@@ -43,11 +43,11 @@ use ah_agents::session_live_state;
 use ah_agents::session_watchers::{
     AntiGravitySessionWatcher, ClaudeCodeSessionWatcher, CodexSessionWatcher,
     CopilotChatSessionWatcher, CopilotSessionWatcher, CursorSessionWatcher, GeminiSessionWatcher,
-    GooseSessionWatcher, GrokSessionWatcher, OpenCodeSessionIndex, OpenCodeSessionWatcher,
-    QwenSessionWatcher, SessionEntryType, SessionFileEvent, SessionFileWatcher, ZedSessionWatcher,
-    create_watcher_for_path, holds_recognized_records, infer_agent_type_from_path,
-    jsonl_record_text, non_session_store_file, opencode_index::json_session_storage_dir,
-    read_complete_session_file,
+    GooseSessionWatcher, GrokSessionWatcher, MuseSessionWatcher, OpenCodeSessionIndex,
+    OpenCodeSessionWatcher, QwenSessionWatcher, SessionEntryType, SessionFileEvent,
+    SessionFileWatcher, ZedSessionWatcher, create_watcher_for_path, holds_recognized_records,
+    infer_agent_type_from_path, jsonl_record_text, non_session_store_file,
+    opencode_index::json_session_storage_dir, read_complete_session_file,
 };
 use ah_agents::zed_session::ZedStoreFile;
 use ah_agents::{
@@ -278,6 +278,11 @@ pub enum SessionFileAgent {
     /// legacy LMDB `threads/threads-db.1.mdb/data.mdb`) and text threads
     /// (`conversations/*.zed.json`) (read-only; `ah_agents::zed_session`).
     Zed,
+    /// Muse Code: `$XDG_DATA_HOME/muse/sessions/<YYYY>/<MM>/<DD>/<id>/session.jsonl`
+    /// (read-only; `ah_agents::session_watchers::muse`). Agent Harbor writes
+    /// no Muse log: a Muse conversation is continued or forked through its
+    /// session host (MSP `session/fork`), not by editing the log.
+    Muse,
 }
 
 /// A native session file found by directory discovery.
@@ -1319,14 +1324,45 @@ pub struct AhrReadCoverage {
     /// Agent events that map to no timeline event, by `SessionEvent` type
     /// (lifecycle, status, LLM-request and the other non-conversation kinds).
     pub not_imported: BTreeMap<String, usize>,
+    /// Timeline events the target's writer loses from the history its model
+    /// receives, by loss (`thinking`, `text_after_tool_result`, …;
+    /// `ah_agents::session_writer_registry::WriterLoss`). Empty until an
+    /// import records them for its target
+    /// ([`Self::record_writer_losses`]).
+    pub writer_losses: BTreeMap<String, usize>,
+    /// The source tool names the target's writer renames to its own tools,
+    /// with the name it writes. Empty until an import records them
+    /// ([`Self::record_tool_renames`]).
+    pub renamed_tools: BTreeMap<String, String>,
 }
 
 impl AhrReadCoverage {
-    /// Whether every agent event reached the timeline. Conservative: a raw
-    /// native record or an event type the writers have no form for makes the
-    /// import lossy, even when the record held no conversation content.
+    /// Whether every agent event reached the history the target receives.
+    /// Conservative: a raw native record, an event type the writers have no
+    /// form for, or content the target's writer omits makes the import
+    /// lossy, even when the record held no conversation content.
     pub fn lossless(&self) -> bool {
-        self.raw_native_records == 0 && self.not_imported.is_empty()
+        self.raw_native_records == 0
+            && self.not_imported.is_empty()
+            && self.writer_losses.is_empty()
+    }
+
+    /// Record what the target's writer leaves out of the timeline it is
+    /// given (`AhrImportCapability::losses_in`).
+    pub fn record_writer_losses(
+        &mut self,
+        omitted: &BTreeMap<ah_agents::session_writer_registry::WriterLoss, usize>,
+    ) {
+        self.writer_losses = omitted
+            .iter()
+            .map(|(content, count)| (content.as_str().to_string(), *count))
+            .collect();
+    }
+
+    /// Record the tool names the target's writer renames
+    /// (`ah_agents::session_writer_registry::WriterFidelity::renamed_tools`).
+    pub fn record_tool_renames(&mut self, renamed: BTreeMap<String, String>) {
+        self.renamed_tools = renamed;
     }
 }
 
@@ -1652,6 +1688,7 @@ fn rest_session_event_to_observed_kind(event: SessionEvent) -> Option<ObservedEv
         | SessionEvent::SessionEnded(_)
         | SessionEvent::ProxyCredentialRotated(_)
         | SessionEvent::ProxyRateLimitAbsorbed(_)
+        | SessionEvent::SpendWarning(_)
         | SessionEvent::DispatcherRestarted(_)
         | SessionEvent::AntiHaltingResumeConfirmed(_)
         | SessionEvent::SessionLeadershipMigrated(_)
@@ -1659,11 +1696,28 @@ fn rest_session_event_to_observed_kind(event: SessionEvent) -> Option<ObservedEv
         | SessionEvent::Participant(_)
         | SessionEvent::ContextInjection(_)
         | SessionEvent::LoginRequired(_)
+        | SessionEvent::ApprovalRequired(_)
         | SessionEvent::LinkSpans(_)
         | SessionEvent::SessionWaitingForRateLimitReset(_)
         | SessionEvent::SessionRateLimitWaitCompleted(_)
         | SessionEvent::SessionAccountSwitched(_)
-        | SessionEvent::PriorityChanged(_) => None,
+        | SessionEvent::PriorityChanged(_)
+        | SessionEvent::LlmTraffic(_)
+        | SessionEvent::LlmTrafficCapReached(_)
+        | SessionEvent::ProxySilence(_)
+        | SessionEvent::InvestigationVerdict(_)
+        | SessionEvent::SessionAwaitingInputKind(_)
+        | SessionEvent::SessionActivityObservation(_)
+        | SessionEvent::SessionGitCommitAttributed(_)
+        | SessionEvent::SessionPullRequestAttributed(_)
+        | SessionEvent::SessionRepoInventorySample(_)
+        | SessionEvent::SessionGitCommitPatchId(_)
+        | SessionEvent::SessionGitCommitMessageDigest(_)
+        | SessionEvent::LlmUsage(_)
+        | SessionEvent::AgentSessionReport(_)
+        | SessionEvent::LlmUsageTiming(_)
+        | SessionEvent::SessionDeepResearchCompleted(_)
+        | SessionEvent::AgentCacheReport(_) => None,
     }
 }
 
@@ -2236,6 +2290,7 @@ pub(crate) async fn create_watcher(
                 Box::new(AntiGravitySessionWatcher::for_windsurf(path.to_path_buf()))
             }
             SessionFileAgent::Zed => Box::new(ZedSessionWatcher::new(path.to_path_buf())),
+            SessionFileAgent::Muse => Box::new(MuseSessionWatcher::new(path.to_path_buf())),
         };
         return Ok((watcher, agent));
     }
@@ -3110,6 +3165,7 @@ fn looks_like_session_file_for_agent(path: &Path, agent: SessionFileAgent) -> bo
         SessionFileAgent::Zed => {
             ZedStoreFile::of_path(path).is_some_and(ZedStoreFile::is_session_source)
         }
+        SessionFileAgent::Muse => file_name == "session.jsonl",
     }
 }
 
@@ -3179,6 +3235,14 @@ pub(crate) fn writer_for_agent(
             bail!(
                 "Zed agent threads are a read-only native format; converting or exporting to Zed \
                  is not supported"
+            )
+        }
+        SessionFileAgent::Muse => {
+            bail!(
+                "Muse Code session logs are a read-only native format: their frames carry content \
+                 hashes and per-stream sequences, and a Muse conversation is continued through \
+                 its session host (MSP session/fork); converting or exporting to Muse is not \
+                 supported"
             )
         }
     };
@@ -3574,6 +3638,11 @@ impl SessionFileAgent {
             "zed" => bail!(
                 "Zed agent threads are a read-only native format; AHR export to Zed is not supported"
             ),
+            "muse" => bail!(
+                "Muse Code session logs are a read-only native format; a Muse conversation is \
+                 continued through its session host (MSP session/fork), so AHR export to Muse is \
+                 not supported"
+            ),
             _ => bail!(
                 "unsupported session export format `{format}`; expected claude-code, codex, opencode, goose, grok, gemini, qwen, or antigravity"
             ),
@@ -3595,6 +3664,7 @@ impl SessionFileAgent {
             SessionFileAgent::CopilotChat => "copilot-chat",
             SessionFileAgent::Windsurf => "windsurf",
             SessionFileAgent::Zed => "zed",
+            SessionFileAgent::Muse => "muse",
         }
     }
 
@@ -3635,6 +3705,10 @@ impl SessionFileAgent {
                  conversations/*.zed.json files (as under ~/Library/Application Support/Zed/ or \
                  ~/.local/share/zed/)"
             }
+            SessionFileAgent::Muse => {
+                "expected session.jsonl files (as under \
+                 ~/.local/share/muse/sessions/<YYYY>/<MM>/<DD>/<id>/)"
+            }
         }
     }
 
@@ -3661,7 +3735,8 @@ impl SessionFileAgent {
             SessionFileAgent::Cursor
             | SessionFileAgent::CopilotChat
             | SessionFileAgent::Windsurf
-            | SessionFileAgent::Zed => "jsonl",
+            | SessionFileAgent::Zed
+            | SessionFileAgent::Muse => "jsonl",
         }
     }
 
@@ -3680,6 +3755,7 @@ impl SessionFileAgent {
             SessionFileAgent::CopilotChat => AgentType::CopilotChat,
             SessionFileAgent::Windsurf => AgentType::Windsurf,
             SessionFileAgent::Zed => AgentType::Zed,
+            SessionFileAgent::Muse => AgentType::Muse,
         }
     }
 
@@ -3698,6 +3774,7 @@ impl SessionFileAgent {
             AgentType::CopilotChat => Some(SessionFileAgent::CopilotChat),
             AgentType::Windsurf => Some(SessionFileAgent::Windsurf),
             AgentType::Zed => Some(SessionFileAgent::Zed),
+            AgentType::Muse => Some(SessionFileAgent::Muse),
             AgentType::MockAgent | AgentType::Unknown(_) => None,
         }
     }
@@ -3766,6 +3843,7 @@ mod tests {
                             | SessionFileAgent::CopilotChat
                             | SessionFileAgent::Windsurf
                             | SessionFileAgent::Zed
+                            | SessionFileAgent::Muse
                     ),
                     "{}",
                     agent.as_str()
@@ -6064,6 +6142,89 @@ mod tests {
         assert!(roundtrip_text.contains("Please inspect this repository"));
         assert!(roundtrip_text.contains("I will inspect the repository."));
         assert!(roundtrip_text.contains("git status --short"));
+    }
+
+    /// Muse campaign M5: a Muse Code `session.jsonl` written by the real
+    /// binary against the scenario LLM mock (the invented
+    /// `crates/ah-agents/tests/fixtures/muse/1.4.8/tools/` fixture) is found
+    /// by its path, imported to AHR with its session id, prompt, replies and
+    /// the three tool calls paired with their results by the provider call
+    /// id, and refused as an export target (Agent Harbor writes no Muse log).
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn imports_native_muse_session_file_to_binary_ahr() {
+        const SESSION_ID: &str = "01a17e1b-01ce-7591-a79c-b831c3a19db2";
+        let temp = TempDir::new().expect("temp dir");
+        let session_dir =
+            temp.path().join(".local/share/muse/sessions/2026/10/27").join(SESSION_ID);
+        std::fs::create_dir_all(&session_dir).expect("create the Muse session dir");
+        let input = session_dir.join("session.jsonl");
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../ah-agents/tests/fixtures/muse/1.4.8/tools/session.jsonl"),
+            &input,
+        )
+        .expect("copy the Muse fixture");
+        let output = temp.path().join("imported/muse.ahr");
+
+        let result = import_native_session_file_to_ahr(&input, None, Some(&output))
+            .await
+            .expect("import the Muse session to AHR");
+        assert_eq!(result.from, SessionFileAgent::Muse);
+        let events = read_ahr_events(&output).expect("read imported AHR events");
+        let (timeline, coverage) =
+            ahr_events_to_timeline_with_coverage(&output, AgentType::Muse, &events)
+                .map(|(timeline, _, coverage)| (timeline, coverage))
+                .expect("AHR to timeline");
+        assert_eq!(timeline.session.session_id, SESSION_ID);
+        let user: Vec<_> = timeline
+            .events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                ObservedEventKind::UserMessage { content } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            user,
+            ["Read notes.txt and missing.txt, then write the code word to summary.txt"]
+        );
+        assert!(timeline.events.iter().any(|event| matches!(
+            &event.kind,
+            ObservedEventKind::AgentMessage { content, .. }
+                if content == "The code word periwinkle is now in summary.txt."
+        )));
+        let tools: Vec<_> = timeline
+            .events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                ObservedEventKind::ToolExecution {
+                    tool_name, result, ..
+                } => Some((tool_name.as_str(), result.is_error)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            tools,
+            [
+                ("read_file", false),
+                ("read_file", true),
+                ("write_file", false)
+            ]
+        );
+        assert_eq!(coverage.paired_tool_results, 3, "{coverage:?}");
+        assert_eq!(coverage.unpaired_tool_results, 0, "{coverage:?}");
+
+        let refused = export_ahr_to_native_session_file(
+            &output,
+            "muse",
+            Some(&temp.path().join("back.jsonl")),
+            &IdentityOverrides::default(),
+            None,
+        )
+        .await
+        .expect_err("Agent Harbor writes no Muse session log");
+        assert!(format!("{refused:#}").contains("read-only"), "{refused:#}");
     }
 
     #[tokio::test]

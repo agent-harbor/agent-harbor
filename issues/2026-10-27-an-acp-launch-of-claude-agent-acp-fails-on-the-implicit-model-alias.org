@@ -1,0 +1,100 @@
+#+TITLE: The pinned Claude ACP bridge does not offer the Claude policy default =fable=, so an ACP launch that names no model fails
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-27
+  :observed_in: agent-harbor @ 81b98c1e838 (=enabled-practices=; the working tree's uncommitted Enabled-Practices EP2 changes do not touch =crates/ah-tui/src/acp_client.rs= or =crates/ah-domain-types/src/model_defaults.rs=)
+  :area: =crates/ah-domain-types/src/model_defaults.rs= (=CLAUDE=); =crates/ah-tui/src/acp_client.rs= (=start_session_and_configure_model=); the =claude-agent-acp= pin (=nix/package-sets/rust-toolchain.nix=, =nix/packages.nix=); =specs/Configuration.md=
+  :END:
+
+* Observed
+
+  =ah acp client= launching Zed's =claude-agent-acp= with no =--model= fails
+  before its first prompt:
+
+  #+begin_example
+  Error: ACP model selection failed for fable
+
+  Caused by:
+      0: Failed to set model for agent
+      1: ACP session/set_config_option rejected fable
+      2: Internal error: {"details":"Invalid value for config option model: fable"} (JSON-RPC code -32603)
+  Error: Failed to execute agent in sandbox
+
+  Caused by:
+      Process execution failed: Child process exited with code 1
+  #+end_example
+
+  With no model given, =start_session_and_configure_model= selects the Claude
+  route's policy default, =ah_domain_types::model_defaults::CLAUDE= (=fable=),
+  through =session/set_config_option=. The bridge's =session/new= answer lists
+  the values its =model= config option takes, and =fable= is not among them.
+  In this run (no Claude account, a placeholder key) the list was =default=,
+  =opus[1m]=, =sonnet=, =haiku=; against the loop-mode harness's scenario LLM
+  mock it was =default=, =opus[1m]=, =sonnet=, =sonnet[1m]=, =haiku=. Whether a
+  signed-in account changes the list was not measured.
+
+  The rejection is then handled as the specification says (below): an
+  implicit selection tolerates only method-not-found (=-32601=), so the
+  =-32603= rejection fails the launch. That handling is not the defect.
+
+* Expected
+
+  [[file:../specs/Configuration.md][Configuration.md]], section "Quality-first model
+  defaults", gives in its table of built-in models the route "Claude Code, including its ACP
+  bridge" the built-in model =fable=, and says "The pinned Claude bridge
+  0.52.0 uses the config-option interface". The same section requires that
+  "A rejected model selection preserves the provider's error message and fails
+  the session", that "An implicit policy selection may defer to a bridge
+  returning method-not-found; an explicit choice cannot", and that "Provider
+  access restrictions must be handled by configuring an available model, not
+  by silently falling back to a cheaper model".
+
+  So the specification names a default and a pinned bridge that do not work
+  together: the bridge it pins rejects the default it assigns that bridge, and
+  its own rules forbid falling back to the bridge's selection. An ACP launch of
+  the pinned Claude bridge that names no model should start with the specified
+  default; today none can.
+
+  Which side changes is not specified. Proposed: either pin a
+  =claude-agent-acp= release whose =model= option offers =fable=, or give the
+  ACP-bridge route its own built-in model that the pinned bridge offers and
+  record it in the table (with its =AH_MODEL_DEFAULT_*= override). Either way
+  the table and the pinned version must agree, and a test should check the
+  route's default against the pinned bridge's =session/new= =configOptions=.
+
+* Evidence
+
+  From the worktree's development shell
+  (=env -u IN_NIX_SHELL nix develop --accept-flake-config=), with an isolated
+  =HOME= and =AH_HOME=, =ANTHROPIC_API_KEY=sk-ant-dummy= and
+  =ANTHROPIC_BASE_URL=http://127.0.0.1:9= (the failure precedes any provider
+  request):
+
+  #+begin_example
+  $ ah --version
+  ah 0.6.16-dev (channel dev, checkout 6706c5877544)
+  $ claude-agent-acp --version
+  0.52.0
+  $ ah acp client --acp-agent-cmd claude-agent-acp --non-interactive --prompt 'say hi'
+  (the output quoted under Observed; exit status 1)
+  #+end_example
+
+  =ah= is the debug build of this checkout at 81b98c1e838;
+  =claude-agent-acp= is
+  =/nix/store/8jkxqk4s5d0dqhl5yrk710cvca3a0w2j-claude-agent-acp-0.52.0=. The
+  =session/new= answer, with its =configOptions=, is in the run's
+  =agent-harbor.log= (the =HOME='s =.local/share/agent-harbor/=).
+
+  The Enabled-Practices EP2 real-agent cell
+  (=e2e_practices_prompt_reaches_agent_per_launch_path=,
+  =tests/e2e-tests/loop-modes/tests/enabled_practices_ep2.rs=) met it first; its
+  =ah acp client= legs name =--model sonnet= so that they test prompt delivery
+  rather than this.
+
+* Related
+
+  - [[file:../specs/Configuration.md][Configuration.md]] — "Quality-first model defaults": the model-default table and the ACP model-selection rules quoted above.
+  - =issues/2026-10-17-session-show-keeps-the-placeholder-model-of-a-standalone-recorded-acp-session.org= — the same default (=fable=) shown as an ACP session's model.
+  - [[file:../milestones/2026-10-06-Enabled-Practices.milestones.org][Enabled-Practices EP2]] — the cell that pins a model the bridge offers.

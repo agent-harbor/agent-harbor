@@ -56,6 +56,8 @@
 //!
 //! @spec specs/Account-Limits-Dashboard.md
 
+#[cfg(target_os = "linux")]
+use ah_process_output::ReliableOutput;
 use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -480,6 +482,10 @@ async fn ah_claude_on_a_stored_account_records_its_limits_through_the_capture_wr
         .env("AH_HOME", &ah_home)
         // This run's daemon sockets, never a suite-wide or another run's.
         .env("AH_SOCKET_DIR", &sockets)
+        // A daemon this launch starts holds the fixture account; its
+        // scheduler's refresh must not leave loopback, whichever `ah` runs
+        // (`ah_account_limits::api_collectors::LOOPBACK_ONLY_ENV`).
+        .env(ah_account_limits::api_collectors::LOOPBACK_ONLY_ENV, "1")
         .env("AH_CLAUDE_BINARY", &claude)
         // The capture wrapper is NOT forced on (`AH_REQUEST_CAPTURE` stays
         // unset): the launch takes the default decision, as a workstation's
@@ -653,9 +659,17 @@ const SANDBOXED_ACCOUNT: &str = FIXTURE_ACCOUNT;
 /// the real tool as the repository's other sandboxed-launch tests do.
 #[cfg(target_os = "linux")]
 fn networked_sandbox_available() -> Result<(), String> {
+    // Probed in an empty scratch directory with its own cache root: from
+    // the test's working directory (inside the agent-harbor checkout) the
+    // probe prepared a Git worktree of the checkout in the developer's
+    // `~/.cache/ah/git-worktrees`, which a killed probe left behind.
+    let scratch = tempfile::tempdir().map_err(|error| format!("scratch directory: {error}"))?;
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_ah"))
         .args(["sandbox", "--allow-network", "true", "--", "true"])
-        .output()
+        .current_dir(scratch.path())
+        .env("AH_CACHE_HOME", scratch.path().join("cache"))
+        .env("XDG_CACHE_HOME", scratch.path().join("cache"))
+        .reliable_output()
         .map_err(|error| format!("`ah sandbox` cannot be run: {error}"))?;
     if out.status.success() {
         Ok(())

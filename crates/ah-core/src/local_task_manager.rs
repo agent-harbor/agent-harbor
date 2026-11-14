@@ -11,6 +11,7 @@
 //! proper terminal window management and session isolation.
 
 use crate::db::DatabaseManager;
+use crate::session_workspace_cleanup::SessionWorkspaceLifecycle;
 use crate::structured_prompt::{PromptSubscriberRegistry, exchange_prompt_request};
 use crate::task_manager::{
     PlanEntry, PlanEntryStatus, PreparedSession, SaveDraftResult, SessionEvent, TaskLaunchCommand,
@@ -26,6 +27,7 @@ use ah_domain_types::{
     AgentChoice, LogLevel, TaskExecution, TaskInfo, TaskState, ToolStatus, WorkspacePrepareOutput,
 };
 use ah_local_db::models::DraftRecord;
+use ah_process_output::ReliableOutput;
 use async_trait::async_trait;
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
@@ -60,8 +62,14 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::PromptSubscriberReady(_) => "PromptSubscriberReady",
         TaskManagerMessage::TerminalStatusPublished(_) => "TerminalStatusPublished",
         TaskManagerMessage::ProducerDrained(_) => "ProducerDrained",
+        TaskManagerMessage::ScreenBacklogRequest(_) => "ScreenBacklogRequest",
         TaskManagerMessage::RegisterRecorderControl(_) => "RegisterRecorderControl",
         TaskManagerMessage::RecorderControlVerdict(_) => "RecorderControlVerdict",
+        TaskManagerMessage::PrepareUpgrade(_) => "PrepareUpgrade",
+        TaskManagerMessage::RunnerReplacing(_) => "RunnerReplacing",
+        TaskManagerMessage::UpgradePrepared(_) => "UpgradePrepared",
+        TaskManagerMessage::RunnerReplacingAborted(_) => "RunnerReplacingAborted",
+        TaskManagerMessage::PtyExitSignal(_) => "PtyExitSignal",
     }
 }
 
@@ -1405,11 +1413,11 @@ pub struct GenericLocalTaskManager {
     accept_loop_running: Arc<Mutex<bool>>,
     /// Handle to the accept loop task
     accept_loop_handle: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
-    /// Optional snapshot provider for COW workspace isolation (arena mode).
-    /// When present, each arena agent gets its own copy-on-write filesystem branch
-    /// so they can't interfere with each other's file changes.
-    /// Active COW workspaces keyed by session ID, for cleanup on keep/cancel.
-    arena_workspaces: Arc<Mutex<HashMap<String, WorkspacePrepareOutput>>>,
+    /// The workspaces `prepare_session` materialized, keyed by session id, and
+    /// the durable obligation to remove the Git worktrees among them when their
+    /// session ends (`crate::session_workspace_cleanup`). Shared with the
+    /// recorder-connection handlers, which observe the session's end.
+    workspace_lifecycle: SessionWorkspaceLifecycle,
     /// Sessions registered via [`register_external_session`] (M13c headless mode).
     /// The TUI calls this after spawning the agent in its own multiplexer pane;
     /// the daemon's task manager records the metadata here so the session
@@ -1468,54 +1476,6 @@ fn zfs_owned_agent_argv(
     Ok(owned_argv)
 }
 
-async fn cleanup_workspace_with_ah(
-    ah_path: &std::path::Path,
-    workspace: &WorkspacePrepareOutput,
-) -> Result<(), String> {
-    let Some(cleanup_token) = workspace.cleanup_token.as_deref() else {
-        return Ok(());
-    };
-    if cleanup_token.is_empty() {
-        return Ok(());
-    }
-    let output = tokio::process::Command::new(ah_path)
-        .args([
-            "agent",
-            "workspace",
-            "cleanup",
-            "--cleanup-token",
-            cleanup_token,
-            "--exec-path",
-            &workspace.exec_path.to_string_lossy(),
-        ])
-        .output()
-        .await
-        .map_err(|error| format!("Failed to execute workspace cleanup: {error}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "Workspace cleanup failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    Ok(())
-}
-
-async fn rollback_prepared_workspace(
-    ah_path: &std::path::Path,
-    workspace: Option<&WorkspacePrepareOutput>,
-    error: String,
-) -> String {
-    let Some(workspace) = workspace else {
-        return error;
-    };
-    match cleanup_workspace_with_ah(ah_path, workspace).await {
-        Ok(()) => format!("{error}; prepared workspace was cleaned up"),
-        Err(cleanup_error) => format!(
-            "{error}; workspace cleanup remains retryable after rollback failure: {cleanup_error}"
-        ),
-    }
-}
-
 impl GenericLocalTaskManager {
     /// Whether an interactive launcher has registered a structured consumer for
     /// `session_id`. Recorder and PTY connections never satisfy this check.
@@ -1567,7 +1527,7 @@ impl GenericLocalTaskManager {
         let git_check = Command::new("git")
             .args(["rev-parse", "--git-dir"])
             .current_dir(workspace_path)
-            .output()
+            .reliable_output()
             .map_err(|e| anyhow::anyhow!("Failed to check git repository: {}", e))?;
 
         if !git_check.status.success() {
@@ -1581,7 +1541,7 @@ impl GenericLocalTaskManager {
         let status_check = Command::new("git")
             .args(["status", "--porcelain"])
             .current_dir(workspace_path)
-            .output()
+            .reliable_output()
             .map_err(|e| anyhow::anyhow!("Failed to check git status: {}", e))?;
 
         let status_output = String::from_utf8_lossy(&status_check.stdout);
@@ -1604,7 +1564,7 @@ impl GenericLocalTaskManager {
                 &format!("refs/heads/{}", branch_name),
             ])
             .current_dir(workspace_path)
-            .output()
+            .reliable_output()
             .map_err(|e| anyhow::anyhow!("Failed to check if branch exists: {}", e))?;
 
         if branch_exists.status.success() {
@@ -1612,7 +1572,7 @@ impl GenericLocalTaskManager {
             let checkout = Command::new("git")
                 .args(["checkout", branch_name])
                 .current_dir(workspace_path)
-                .output()
+                .reliable_output()
                 .map_err(|e| anyhow::anyhow!("Failed to checkout existing branch: {}", e))?;
 
             if !checkout.status.success() {
@@ -1635,7 +1595,7 @@ impl GenericLocalTaskManager {
             let create = Command::new("git")
                 .args(&create_args)
                 .current_dir(workspace_path)
-                .output()
+                .reliable_output()
                 .map_err(|e| anyhow::anyhow!("Failed to create new branch: {}", e))?;
 
             if !create.status.success() {
@@ -1769,7 +1729,7 @@ impl GenericLocalTaskManager {
         let stop_requested_sessions = Arc::new(Mutex::new(HashSet::new()));
         let accept_loop_running = Arc::new(Mutex::new(false));
         let accept_loop_handle = Arc::new(Mutex::new(None));
-        let arena_workspaces = Arc::new(Mutex::new(HashMap::new()));
+        let workspace_lifecycle = SessionWorkspaceLifecycle::new(db_manager.clone());
         let external_sessions = Arc::new(Mutex::new(HashMap::new()));
         Ok(Self {
             agent_executor,
@@ -1785,7 +1745,7 @@ impl GenericLocalTaskManager {
             stop_requested_sessions,
             accept_loop_running,
             accept_loop_handle,
-            arena_workspaces,
+            workspace_lifecycle,
             external_sessions,
         })
     }
@@ -1793,6 +1753,20 @@ impl GenericLocalTaskManager {
     /// Get a clone of the database manager
     pub fn db_manager(&self) -> DatabaseManager {
         self.db_manager.clone()
+    }
+
+    /// Keep this task manager's workspace-removal obligations in memory only:
+    /// for a task manager that exits before the sessions it prepares end, such
+    /// as `ah task`'s in-process one. A durable record is finished by the next
+    /// daemon start, whose live-session view is its own recorder's; a record
+    /// left by a launcher on a private recorder socket would have the daemon
+    /// remove a worktree whose session it cannot see, possibly while the agent
+    /// still runs in it (Git-Based-Snapshots.md § Cleanup, "Task session
+    /// worktrees"). Call before the manager is shared: the recorder accept loop
+    /// takes its own handle to the lifecycle when it starts.
+    pub fn without_durable_workspace_obligations(mut self) -> Self {
+        self.workspace_lifecycle.disable_durable_records();
+        self
     }
 
     /// Resolve the starting directory for a task launch.
@@ -1895,7 +1869,7 @@ impl GenericLocalTaskManager {
             // eventual agent. Registration starts an exact PID-bound worker.
             .env("AH_BRANCH_DISABLE_AUTO_HEARTBEAT", "1")
             .env("AH_BRANCH_EPHEMERAL_OWNER", "1")
-            .output()
+            .reliable_output()
             .map_err(|e| format!("Failed to execute `ah branch create` command: {}", e))?;
 
         if !output.status.success() {
@@ -1955,7 +1929,7 @@ impl GenericLocalTaskManager {
             std::env::var_os("TMUX")?;
             let output = std::process::Command::new("tmux")
                 .args(["display-message", "-p", "#{client_termname}"])
-                .output()
+                .reliable_output()
                 .ok()?;
             if !output.status.success() {
                 return None;
@@ -2134,6 +2108,7 @@ impl GenericLocalTaskManager {
         let recorder_owners = Arc::clone(&self.recorder_owners);
         let prompt_subscribers = self.prompt_subscribers.clone();
         let stop_requested_sessions = Arc::clone(&self.stop_requested_sessions);
+        let workspace_lifecycle = self.workspace_lifecycle.clone();
         let accept_loop_running = Arc::clone(&self.accept_loop_running);
 
         // Start the accept loop
@@ -2146,6 +2121,7 @@ impl GenericLocalTaskManager {
                 recorder_owners,
                 prompt_subscribers,
                 stop_requested_sessions,
+                workspace_lifecycle,
                 accept_loop_running,
             )
             .await;
@@ -2160,6 +2136,25 @@ impl GenericLocalTaskManager {
         Ok(())
     }
 
+    /// The session reached the terminal `status`: discharge the workspace it
+    /// owns, then publish the state to its status watcher. The order is the
+    /// contract of Git-Based-Snapshots.md § Cleanup, "Task session worktrees":
+    /// an observer of the terminal state can rely on the worktree being gone.
+    /// The caller publishes the matching `SessionEvent::Status` afterwards.
+    async fn settle_terminal_state(
+        workspace_lifecycle: &SessionWorkspaceLifecycle,
+        status_watchers: &Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<TaskState>>>>,
+        session_id: &str,
+        status: TaskState,
+    ) {
+        workspace_lifecycle.release_at_session_end(session_id).await;
+        if let Ok(watchers) = status_watchers.lock() {
+            if let Some(watch_tx) = watchers.get(session_id) {
+                let _ = watch_tx.send(status);
+            }
+        }
+    }
+
     /// Run the accept loop that handles all incoming recorder connections
     #[allow(clippy::too_many_arguments)]
     async fn run_accept_loop(
@@ -2170,6 +2165,7 @@ impl GenericLocalTaskManager {
         recorder_owners: RecorderOwners,
         prompt_subscribers: PromptSubscriberRegistry,
         stop_requested_sessions: Arc<Mutex<HashSet<String>>>,
+        workspace_lifecycle: SessionWorkspaceLifecycle,
         accept_loop_running: Arc<Mutex<bool>>,
     ) {
         // Accept connections and spawn handlers concurrently so multiple sessions can stream
@@ -2195,6 +2191,7 @@ impl GenericLocalTaskManager {
                     let recorder_owners = Arc::clone(&recorder_owners);
                     let prompt_subscribers = prompt_subscribers.clone();
                     let stop_requested_sessions = Arc::clone(&stop_requested_sessions);
+                    let workspace_lifecycle = workspace_lifecycle.clone();
 
                     // Handle this connection concurrently by spawning a new task
                     tokio::spawn(Self::handle_recorder_connection(
@@ -2206,6 +2203,7 @@ impl GenericLocalTaskManager {
                         recorder_owners,
                         prompt_subscribers,
                         stop_requested_sessions,
+                        workspace_lifecycle,
                     ));
                 }
                 Some(Err(e)) => {
@@ -2296,6 +2294,7 @@ impl GenericLocalTaskManager {
         recorder_owners: RecorderOwners,
         prompt_subscribers: PromptSubscriberRegistry,
         stop_requested_sessions: Arc<Mutex<HashSet<String>>>,
+        workspace_lifecycle: SessionWorkspaceLifecycle,
     ) {
         // First, read the session ID (length-prefixed)
         let registration = match tokio::time::timeout(
@@ -2629,6 +2628,9 @@ impl GenericLocalTaskManager {
                         ah_rest_api_contract::types::SessionEvent::ProxyRateLimitAbsorbed(_) => {
                             "ProxyRateLimitAbsorbed".to_string()
                         }
+                        ah_rest_api_contract::types::SessionEvent::SpendWarning(_) => {
+                            "SpendWarning".to_string()
+                        }
                         ah_rest_api_contract::types::SessionEvent::DispatcherRestarted(_) => {
                             "DispatcherRestarted".to_string()
                         }
@@ -2650,6 +2652,9 @@ impl GenericLocalTaskManager {
                         ah_rest_api_contract::types::SessionEvent::LoginRequired(_) => {
                             "LoginRequired".to_string()
                         }
+                        ah_rest_api_contract::types::SessionEvent::ApprovalRequired(_) => {
+                            "ApprovalRequired".to_string()
+                        }
                         ah_rest_api_contract::types::SessionEvent::LinkSpans(_) => {
                             "LinkSpans".to_string()
                         }
@@ -2664,6 +2669,54 @@ impl GenericLocalTaskManager {
                         }
                         ah_rest_api_contract::types::SessionEvent::PriorityChanged(_) => {
                             "PriorityChanged".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::LlmTraffic(_) => {
+                            "LlmTraffic".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::LlmTrafficCapReached(_) => {
+                            "LlmTrafficCapReached".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::ProxySilence(_) => {
+                            "ProxySilence".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::InvestigationVerdict(_) => {
+                            "InvestigationVerdict".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::SessionActivityObservation(_) => {
+                            "SessionActivityObservation".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::SessionAwaitingInputKind(_) => {
+                            "SessionAwaitingInputKind".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::SessionGitCommitAttributed(_) => {
+                            "SessionGitCommitAttributed".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::SessionPullRequestAttributed(_) => {
+                            "SessionPullRequestAttributed".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::SessionRepoInventorySample(_) => {
+                            "SessionRepoInventorySample".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::SessionDeepResearchCompleted(_) => {
+                            "SessionDeepResearchCompleted".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::SessionGitCommitPatchId(_) => {
+                            "SessionGitCommitPatchId".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::SessionGitCommitMessageDigest(
+                            _,
+                        ) => "SessionGitCommitMessageDigest".to_string(),
+                        ah_rest_api_contract::types::SessionEvent::AgentCacheReport(_) => {
+                            "AgentCacheReport".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::LlmUsage(_) => {
+                            "LlmUsage".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::AgentSessionReport(_) => {
+                            "AgentSessionReport".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::LlmUsageTiming(_) => {
+                            "LlmUsageTiming".to_string()
                         }
                     };
                     tracing::trace!(
@@ -2833,31 +2886,7 @@ impl GenericLocalTaskManager {
                             .lock()
                             .ok()
                             .is_some_and(|guard| guard.contains(&session_id));
-                        let (status, level, message) = if stop_requested {
-                            (
-                                TaskState::Cancelled,
-                                LogLevel::Info,
-                                "Task cancelled".to_string(),
-                            )
-                        } else if code == 0 {
-                            (
-                                TaskState::Completed,
-                                LogLevel::Info,
-                                "Process completed successfully".to_string(),
-                            )
-                        } else if code == u32::MAX {
-                            (
-                                TaskState::Failed,
-                                LogLevel::Error,
-                                "Process exited with unknown status".to_string(),
-                            )
-                        } else {
-                            (
-                                TaskState::Failed,
-                                LogLevel::Error,
-                                format!("Process exited with status {}", code),
-                            )
-                        };
+                        let (status, level, message) = agent_exit_task_state(code, stop_requested);
                         // Log to tracing so death events appear in the structured log
                         // file, not just the TUI mpsc channel.
                         match status {
@@ -2886,11 +2915,13 @@ impl GenericLocalTaskManager {
                             tool_execution_id: None,
                             ts: Utc::now(),
                         });
-                        if let Ok(watchers) = status_watchers.lock() {
-                            if let Some(watch_tx) = watchers.get(&session_id) {
-                                let _ = watch_tx.send(status);
-                            }
-                        }
+                        Self::settle_terminal_state(
+                            &workspace_lifecycle,
+                            &status_watchers,
+                            &session_id,
+                            status,
+                        )
+                        .await;
                         let _ = sender.send(SessionEvent::Status {
                             status,
                             ts: Utc::now(),
@@ -2912,31 +2943,7 @@ impl GenericLocalTaskManager {
                             .lock()
                             .ok()
                             .is_some_and(|guard| guard.contains(&session_id));
-                        let (status, level, message) = if stop_requested {
-                            (
-                                TaskState::Cancelled,
-                                LogLevel::Info,
-                                "Task cancelled".to_string(),
-                            )
-                        } else if code == 0 {
-                            (
-                                TaskState::Completed,
-                                LogLevel::Info,
-                                "Process completed successfully".to_string(),
-                            )
-                        } else if code == u32::MAX {
-                            (
-                                TaskState::Failed,
-                                LogLevel::Error,
-                                "Process exited with unknown status".to_string(),
-                            )
-                        } else {
-                            (
-                                TaskState::Failed,
-                                LogLevel::Error,
-                                format!("Process exited with status {}", code),
-                            )
-                        };
+                        let (status, level, message) = agent_exit_task_state(code, stop_requested);
                         // Log to tracing so death events appear in the structured log
                         // file, not just the TUI mpsc channel.
                         match status {
@@ -2965,11 +2972,13 @@ impl GenericLocalTaskManager {
                             tool_execution_id: None,
                             ts: Utc::now(),
                         });
-                        if let Ok(watchers) = status_watchers.lock() {
-                            if let Some(watch_tx) = watchers.get(&session_id) {
-                                let _ = watch_tx.send(status);
-                            }
-                        }
+                        Self::settle_terminal_state(
+                            &workspace_lifecycle,
+                            &status_watchers,
+                            &session_id,
+                            status,
+                        )
+                        .await;
                         let _ = sender.send(SessionEvent::Status {
                             status,
                             ts: Utc::now(),
@@ -3003,6 +3012,36 @@ impl GenericLocalTaskManager {
                     tracing::trace!(
                         session_id = %session_id,
                         "Ignoring RecorderControlVerdict frame on local task manager socket"
+                    );
+                }
+                Ok(TaskManagerMessage::ScreenBacklogRequest(_)) => {
+                    // A follower's request, read by the session socket. The task
+                    // manager never serves followers, so it has nothing to do.
+                    tracing::trace!(
+                        session_id = %session_id,
+                        "Ignoring ScreenBacklogRequest frame on local task manager socket"
+                    );
+                }
+                Ok(
+                    TaskManagerMessage::PrepareUpgrade(_)
+                    | TaskManagerMessage::RunnerReplacing(_)
+                    | TaskManagerMessage::UpgradePrepared(_)
+                    | TaskManagerMessage::RunnerReplacingAborted(_),
+                ) => {
+                    // The upgrade frames belong to the per-user daemon's
+                    // recording aggregator (Live-Upgrades "Stop and resume");
+                    // this task manager drives no upgrades.
+                    tracing::trace!(
+                        session_id = %session_id,
+                        "Ignoring an upgrade frame on local task manager socket"
+                    );
+                }
+                Ok(TaskManagerMessage::PtyExitSignal(_)) => {
+                    // Only the remote-session daemon's command-exec channel
+                    // carries it, to the recorder that reads that channel.
+                    tracing::trace!(
+                        session_id = %session_id,
+                        "Ignoring a PtyExitSignal frame on local task manager socket"
                     );
                 }
                 Ok(TaskManagerMessage::RegisterRecorderControl(_)) => {
@@ -3159,11 +3198,13 @@ impl GenericLocalTaskManager {
             if let Ok(mut guard) = stop_requested_sessions.lock() {
                 guard.remove(&session_id);
             }
-            if let Ok(watchers) = status_watchers.lock() {
-                if let Some(watch_tx) = watchers.get(&session_id) {
-                    let _ = watch_tx.send(status);
-                }
-            }
+            Self::settle_terminal_state(
+                &workspace_lifecycle,
+                &status_watchers,
+                &session_id,
+                status,
+            )
+            .await;
             if advertise_terminal_publication {
                 let _ = terminal_status_sender.send(TaskManagerMessage::TerminalStatusPublished(1));
             }
@@ -3211,11 +3252,13 @@ impl GenericLocalTaskManager {
                 tool_execution_id: None,
                 ts: Utc::now(),
             });
-            if let Ok(watchers) = status_watchers.lock() {
-                if let Some(watch_tx) = watchers.get(&session_id) {
-                    let _ = watch_tx.send(status);
-                }
-            }
+            Self::settle_terminal_state(
+                &workspace_lifecycle,
+                &status_watchers,
+                &session_id,
+                status,
+            )
+            .await;
             let _ = sender.send(SessionEvent::Status {
                 status,
                 ts: Utc::now(),
@@ -3383,6 +3426,20 @@ impl TaskManager for GenericLocalTaskManager {
         let (working_dir, workspace_prepare_output) =
             Self::prepare_workspace_inner(&params, &starting_dir)?;
 
+        // Write-ahead: the obligation to remove the workspace when the session
+        // ends is durable before anything can start an agent in it, so a daemon
+        // that restarts in between still finds the worktree it owes a removal
+        // for (Git-Based-Snapshots.md § Cleanup, "Task session worktrees"). A
+        // workspace whose obligation cannot be recorded is not launched.
+        if let Some(workspace) = workspace_prepare_output.as_ref() {
+            if let Err(error) = self.workspace_lifecycle.record(&session_id, workspace).await {
+                return Err(self
+                    .workspace_lifecycle
+                    .rollback(&ah_path, &session_id, Some(workspace), error)
+                    .await);
+            }
+        }
+
         let snapshot_id = match params.starting_point() {
             crate::task_manager::StartingPoint::FilesystemSnapshot { snapshot_id } => {
                 Some(snapshot_id.clone())
@@ -3409,12 +3466,15 @@ impl TaskManager for GenericLocalTaskManager {
         ) {
             Ok(command) => command,
             Err(error) => {
-                return Err(rollback_prepared_workspace(
-                    &ah_path,
-                    workspace_prepare_output.as_ref(),
-                    format!("Failed to generate agent command: {error}"),
-                )
-                .await);
+                return Err(self
+                    .workspace_lifecycle
+                    .rollback(
+                        &ah_path,
+                        &session_id,
+                        workspace_prepare_output.as_ref(),
+                        format!("Failed to generate agent command: {error}"),
+                    )
+                    .await);
             }
         };
 
@@ -3428,12 +3488,15 @@ impl TaskManager for GenericLocalTaskManager {
             agent_argv = match zfs_owned_agent_argv(&ah_path, workspace, agent_argv) {
                 Ok(argv) => argv,
                 Err(error) => {
-                    return Err(rollback_prepared_workspace(
-                        &ah_path,
-                        workspace_prepare_output.as_ref(),
-                        error,
-                    )
-                    .await);
+                    return Err(self
+                        .workspace_lifecycle
+                        .rollback(
+                            &ah_path,
+                            &session_id,
+                            workspace_prepare_output.as_ref(),
+                            error,
+                        )
+                        .await);
                 }
             };
         }
@@ -3441,24 +3504,6 @@ impl TaskManager for GenericLocalTaskManager {
         let env = Self::build_pane_env_vars();
 
         let workspace_path = workspace_prepare_output.as_ref().map(|w| w.exec_path.clone());
-
-        if let Some(workspace) = workspace_prepare_output {
-            let inserted = match self.arena_workspaces.lock() {
-                Ok(mut workspaces) => {
-                    workspaces.insert(session_id.clone(), workspace.clone());
-                    true
-                }
-                Err(_) => false,
-            };
-            if !inserted {
-                return Err(rollback_prepared_workspace(
-                    &ah_path,
-                    Some(&workspace),
-                    "workspace lifecycle map poisoned".to_string(),
-                )
-                .await);
-            }
-        }
 
         Ok(PreparedSession {
             session_id,
@@ -3837,30 +3882,64 @@ impl TaskManager for GenericLocalTaskManager {
     }
 
     async fn cleanup_arena_workspace(&self, session_id: &str) -> Result<(), String> {
-        let workspace = {
-            let workspaces = self.arena_workspaces.lock().unwrap();
-            workspaces.get(session_id).cloned()
-        };
-        if let Some(workspace) = workspace {
-            let ah_path = crate::agent_executor::ah_full_path()
-                .map_err(|error| format!("Failed to get ah path: {error}"))?;
-            cleanup_workspace_with_ah(std::path::Path::new(&ah_path), &workspace)
-                .await
-                .map_err(|error| {
-                    format!("Failed to cleanup arena workspace for {session_id}: {error}")
-                })?;
-            self.arena_workspaces.lock().unwrap().remove(session_id);
-            tracing::info!(
-                session_id = %session_id,
-                cleanup_token = workspace.cleanup_token.as_deref().unwrap_or(""),
-                "Cleaned up arena workspace through durable lifecycle"
-            );
-        }
-        Ok(())
+        // Idempotent: a session without a prepared workspace, or one whose
+        // workspace was already removed, has nothing to do.
+        self.workspace_lifecycle
+            .release(session_id)
+            .await
+            .map(|_| ())
+            .map_err(|error| format!("Failed to cleanup arena workspace for {session_id}: {error}"))
+    }
+
+    async fn reconcile_session_workspaces(
+        &self,
+        live_sessions: &HashSet<String>,
+    ) -> Result<usize, String> {
+        self.workspace_lifecycle.reconcile(live_sessions).await
     }
 
     fn description(&self) -> &str {
         "Local Task Manager - executes tasks directly on this machine"
+    }
+}
+
+/// The task state, log level and log line for an agent's exit its recorder
+/// reported (`TaskManagerMessage::ExitStatus` or `PtyExit`), before or
+/// without the recorder's own terminal status.
+///
+/// A stop the task manager requested is `Cancelled`, and exit `0` is
+/// `Completed`. Any other code is a crash (`specs/Session-Activity-States.md`
+/// § How an execution ends, decision 2): the session's execution was lost,
+/// `interrupted`, which a task reads as `Stopped`, exactly as it reads the
+/// recorder's own `interrupted` (`From<SessionStatus> for TaskState`), so the
+/// card does not show a failure the recorder's status then contradicts. An
+/// exit whose status the recorder never saw (`u32::MAX`) has no code to read
+/// and stays `Failed`. The log line keeps the code either way.
+fn agent_exit_task_state(code: u32, stop_requested: bool) -> (TaskState, LogLevel, String) {
+    if stop_requested {
+        (
+            TaskState::Cancelled,
+            LogLevel::Info,
+            "Task cancelled".to_string(),
+        )
+    } else if code == 0 {
+        (
+            TaskState::Completed,
+            LogLevel::Info,
+            "Process completed successfully".to_string(),
+        )
+    } else if code == u32::MAX {
+        (
+            TaskState::Failed,
+            LogLevel::Error,
+            "Process exited with unknown status".to_string(),
+        )
+    } else {
+        (
+            TaskState::Stopped,
+            LogLevel::Error,
+            format!("Process exited with status {code}"),
+        )
     }
 }
 
@@ -3894,6 +3973,20 @@ fn convert_api_session_event(
                 ts: datetime_ts,
             })
         }
+        ApiSessionEvent::SpendWarning(event) => Some(SessionEvent::Log {
+            level: LogLevel::Warn,
+            message: format!(
+                "spend warning: {} {} at {}% of {} {} limit (spent {})",
+                String::from_utf8_lossy(&event.scope),
+                String::from_utf8_lossy(&event.window),
+                event.soft_warn_percent,
+                String::from_utf8_lossy(&event.unit),
+                event.limit,
+                event.spent
+            ),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        }),
         ApiSessionEvent::Log(event) => {
             let level = match event.level {
                 ah_rest_api_contract::SessionLogLevel::Debug => LogLevel::Debug,
@@ -4177,10 +4270,44 @@ fn convert_api_session_event(
         | ApiSessionEvent::Participant(_)
         | ApiSessionEvent::ContextInjection(_)
         | ApiSessionEvent::LoginRequired(_)
+        | ApiSessionEvent::ApprovalRequired(_)
         | ApiSessionEvent::LinkSpans(_)
         | ApiSessionEvent::SessionWaitingForRateLimitReset(_)
         | ApiSessionEvent::SessionRateLimitWaitCompleted(_)
-        | ApiSessionEvent::SessionAccountSwitched(_) => None,
+        | ApiSessionEvent::SessionAccountSwitched(_)
+        // Captured LLM traffic is evidence for the AHR reader, not a timeline item.
+        | ApiSessionEvent::LlmTraffic(_)
+        | ApiSessionEvent::LlmTrafficCapReached(_)
+        // A session-silence incident (HD-AREQ2) is an anti-halting fact the
+        // AHR reader and the notification channel carry, not a timeline item.
+        | ApiSessionEvent::ProxySilence(_)
+        // Its verdict (HD-AREQ3) travels the same way.
+        | ApiSessionEvent::SessionAwaitingInputKind(_)
+        | ApiSessionEvent::SessionActivityObservation(_)
+        | ApiSessionEvent::InvestigationVerdict(_)
+        // Badge attribution facts feed analytics, not the timeline.
+        | ApiSessionEvent::SessionGitCommitAttributed(_)
+        | ApiSessionEvent::SessionPullRequestAttributed(_)
+        | ApiSessionEvent::SessionRepoInventorySample(_)
+        | ApiSessionEvent::SessionGitCommitPatchId(_)
+        | ApiSessionEvent::SessionGitCommitMessageDigest(_)
+        | ApiSessionEvent::SessionDeepResearchCompleted(_)
+        | ApiSessionEvent::AgentCacheReport(_) => None,
+        // A usage record (LRC-AREQ1) is bridged 1:1, as
+        // `rest_task_manager::session_event_from_contract` does: the views
+        // feed their usage ledger from it; it is not a timeline item.
+        ApiSessionEvent::LlmUsage(event) => Some(SessionEvent::LlmUsage {
+            record: Box::new(ah_domain_types::LlmUsageRecord::from(&event)),
+            ts: datetime_ts,
+        }),
+        // Likewise the agent's report of its own session (LRC-AREQ2).
+        ApiSessionEvent::AgentSessionReport(event) => Some(SessionEvent::AgentSessionReport {
+            report: ah_domain_types::AgentSessionReport::from(&event),
+            ts: datetime_ts,
+        }),
+        // A task-manager connection's carrier (a `SessionEventSeq` frame,
+        // which this socket ignores); never an event of its own.
+        ApiSessionEvent::LlmUsageTiming(_) => None,
         // Bridged 1:1 so in-process consumers (the TUI) see priority changes
         // the same way the REST SSE stream does.
         // The contract stamps this event in milliseconds; decode it with the
@@ -4224,8 +4351,6 @@ pub type LocalTaskManager = GenericLocalTaskManager;
 mod tests {
     // `cleanup_workspace_with_ah` is exercised only by a `#[cfg(unix)]` test
     // below, so importing it unconditionally trips `-D unused-imports` elsewhere.
-    #[cfg(unix)]
-    use super::cleanup_workspace_with_ah;
     use super::{
         PtyLineExtractor, PtyStatusClassifier, expand_user_shell_template,
         log_is_claude_code_completion_summary, log_is_claude_code_status_bar,
@@ -4234,11 +4359,17 @@ mod tests {
     };
     use crate::SessionEvent;
     use crate::agent_executor::AgentExecutor;
+    #[cfg(unix)]
+    use crate::session_workspace_cleanup::cleanup_workspace_with_ah;
     use crate::task_manager::TaskManager;
     use crate::task_manager_wire::{TASK_MANAGER_REGISTRATION_TIMEOUT, TaskManagerMessage};
     use ah_domain_types::TaskState;
     use ah_domain_types::{AgentChoice, AgentSoftware, WorkspacePrepareOutput};
+    #[cfg(unix)]
+    use ah_process_output::ReliableOutput;
     use std::io::Write;
+    #[cfg(unix)]
+    use std::path::Path;
     use std::path::PathBuf;
     use std::time::SystemTime;
     use tokio::io::AsyncWriteExt;
@@ -4379,6 +4510,7 @@ mod tests {
         let owners = RecorderOwners::default();
         // Each accepted connection's handler, in accept order.
         let (handlers_tx, mut handlers) = mpsc::unbounded_channel();
+        let (_lifecycle_dir, workspace_lifecycle) = scratch_workspace_lifecycle().await;
         {
             let event_senders = Arc::clone(&event_senders);
             let recorder_senders = Arc::clone(&recorder_senders);
@@ -4395,6 +4527,7 @@ mod tests {
                             Arc::clone(&owners),
                             PromptSubscriberRegistry::new(),
                             Arc::new(Mutex::new(HashSet::new())),
+                            workspace_lifecycle.clone(),
                         ));
                     if handlers_tx.send(handler).is_err() {
                         break;
@@ -4589,6 +4722,533 @@ mod tests {
         );
     }
 
+    /// A stand-in for the two `ah` subcommands the task manager shells out to
+    /// while a Git-worktree task session lives: `ah branch create --json`
+    /// (materializes the worktree the way `GitProvider` does — a detached
+    /// `git worktree add` under `<AH_CACHE_HOME>/ah/git-worktrees`, reported
+    /// with a `git:worktree:` token) and `ah agent workspace cleanup` (removes
+    /// it with `git worktree remove --force` and prunes the repository, and
+    /// appends its argv to `$AH_FAKE_AH_CAPTURE`). `ah-fs-snapshots` depends
+    /// on this crate, so the real provider cannot run in-process here; what
+    /// this layer pins is that the task manager invokes the cleanup for the
+    /// workspace it prepared, with that workspace's token, at session end.
+    #[cfg(unix)]
+    const FAKE_AH_CLI: &str = r#"#!/bin/sh
+set -eu
+case "$1 $2" in
+  "branch create")
+    cwd=""
+    while [ $# -gt 0 ]; do
+      case "$1" in --cwd) cwd="$2"; shift ;; esac
+      shift
+    done
+    sid="ah_fake_$$"
+    worktree="$AH_CACHE_HOME/ah/git-worktrees/${sid}_main"
+    mkdir -p "$(dirname "$worktree")"
+    git -C "$cwd" worktree add --detach "$worktree" HEAD >/dev/null 2>&1
+    printf '{"exec_path":"%s","working_copy":"worktree","provider":"git","cleanup_token":"git:worktree:%s:main","branch_id":"fake-branch"}\n' "$worktree" "$sid"
+    ;;
+  "agent workspace")
+    [ "$3" = cleanup ] || { echo "fake ah: unsupported: $*" >&2; exit 2; }
+    printf '%s\n' "$@" >> "$AH_FAKE_AH_CAPTURE"
+    exec_path=""
+    while [ $# -gt 0 ]; do
+      case "$1" in --exec-path) exec_path="$2"; shift ;; esac
+      shift
+    done
+    common_dir=$(git -C "$exec_path" rev-parse --path-format=absolute --git-common-dir)
+    repo=$(dirname "$common_dir")
+    git -C "$repo" worktree remove --force "$exec_path"
+    git -C "$repo" worktree prune
+    ;;
+  *)
+    echo "fake ah: unsupported: $*" >&2
+    exit 2
+    ;;
+esac
+"#;
+
+    /// A scratch repository, a scratch cache root and the stand-in `ah`
+    /// ([`FAKE_AH_CLI`]) wired up through `AH_BIN`, `AH_CACHE_HOME` and
+    /// `AH_FAKE_AH_CAPTURE`, so a `Worktree` + `git` launch through the real
+    /// `prepare_session` lands in the scratch cache and never in the host's.
+    #[cfg(unix)]
+    struct GitWorktreeSessionFixture {
+        dir: tempfile::TempDir,
+        repo: PathBuf,
+        cache: PathBuf,
+        capture: PathBuf,
+        _ah_bin: EnvVarGuard,
+        _cache_home: EnvVarGuard,
+        _capture: EnvVarGuard,
+    }
+
+    #[cfg(unix)]
+    impl GitWorktreeSessionFixture {
+        fn new(test_name: &str) -> Self {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let dir = tempfile::Builder::new()
+                .prefix(&format!("ah-core-{test_name}-"))
+                .tempdir()
+                .expect("create Git worktree session fixture");
+            let repo = dir.path().join("repo");
+            let cache = dir.path().join("cache");
+            let capture = dir.path().join("cleanup-argv.log");
+            std::fs::create_dir_all(&repo).expect("create scratch repository directory");
+            std::fs::create_dir_all(&cache).expect("create scratch cache root");
+            for args in [
+                &["init", "-q", "-b", "main"][..],
+                &["config", "user.email", "test@example.invalid"],
+                &["config", "user.name", "Test User"],
+                &["config", "commit.gpgsign", "false"],
+            ] {
+                let status = std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(&repo)
+                    .status()
+                    .expect("run git");
+                assert!(status.success(), "git {args:?} failed");
+            }
+            std::fs::write(repo.join("README.md"), "scratch\n").expect("write README");
+            for args in [&["add", "."][..], &["commit", "-q", "-m", "initial"]] {
+                let status = std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(&repo)
+                    .status()
+                    .expect("run git");
+                assert!(status.success(), "git {args:?} failed");
+            }
+
+            let fake_ah = dir.path().join("ah");
+            std::fs::write(&fake_ah, FAKE_AH_CLI).expect("write fake ah");
+            std::fs::set_permissions(&fake_ah, std::fs::Permissions::from_mode(0o755))
+                .expect("make fake ah executable");
+
+            let ah_bin = EnvVarGuard::new("AH_BIN", Some(fake_ah.to_str().expect("UTF-8 path")));
+            let cache_home =
+                EnvVarGuard::new("AH_CACHE_HOME", Some(cache.to_str().expect("UTF-8 path")));
+            let capture_guard = EnvVarGuard::new(
+                "AH_FAKE_AH_CAPTURE",
+                Some(capture.to_str().expect("UTF-8 path")),
+            );
+            Self {
+                dir,
+                repo,
+                cache,
+                capture,
+                _ah_bin: ah_bin,
+                _cache_home: cache_home,
+                _capture: capture_guard,
+            }
+        }
+
+        /// The scratch directory the fixture owns: a place for a test's own
+        /// files, such as a task-manager database that must outlive one
+        /// task-manager instance.
+        fn dir_path(&self) -> &Path {
+            self.dir.path()
+        }
+
+        /// Where the Git provider (and the stand-in) puts session worktrees.
+        fn worktrees_dir(&self) -> PathBuf {
+            self.cache.join("ah").join("git-worktrees")
+        }
+
+        /// The entries of the scratch cache's worktree directory.
+        fn cache_entries(&self) -> Vec<String> {
+            match std::fs::read_dir(self.worktrees_dir()) {
+                Ok(entries) => entries
+                    .map(|entry| {
+                        entry.expect("read cache entry").file_name().to_string_lossy().into_owned()
+                    })
+                    .collect(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(error) => panic!("read {}: {error}", self.worktrees_dir().display()),
+            }
+        }
+
+        /// The worktrees the scratch repository registers (`git worktree list
+        /// --porcelain`, the `worktree ` lines): the main one, plus one per
+        /// session worktree still attached.
+        fn registered_worktrees(&self) -> Vec<String> {
+            let output = std::process::Command::new("git")
+                .args(["worktree", "list", "--porcelain"])
+                .current_dir(&self.repo)
+                .reliable_output()
+                .expect("run git worktree list");
+            assert!(output.status.success(), "git worktree list failed");
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .filter_map(|line| line.strip_prefix("worktree "))
+                .map(str::to_owned)
+                .collect()
+        }
+
+        /// The argv of every `ah agent workspace cleanup` the stand-in ran.
+        fn cleanup_invocations(&self) -> String {
+            std::fs::read_to_string(&self.capture).unwrap_or_default()
+        }
+
+        /// A single-session launch of the scratch repository in a Git worktree:
+        /// the shape `ah task --working-copy worktree --fs-snapshots git` hands
+        /// to `prepare_session`.
+        fn launch_params(&self, task_id: &str) -> crate::task_manager::TaskLaunchParams {
+            use ah_domain_types::AgentSoftwareBuild;
+            crate::task_manager::TaskLaunchParams::builder()
+                .starting_point(crate::task_manager::StartingPoint::RepositoryBranch {
+                    repository: self.repo.to_string_lossy().to_string(),
+                    branch: "main".to_string(),
+                })
+                .working_copy_mode(crate::WorkingCopyMode::Worktree)
+                .fs_snapshots("git".to_string())
+                .description("Git worktree task session".to_string())
+                .agents(vec![AgentChoice {
+                    agent: AgentSoftwareBuild {
+                        software: AgentSoftware::Codex,
+                        version: "latest".to_string(),
+                    },
+                    model: "gpt-test".to_string(),
+                    count: 1,
+                    settings: std::collections::HashMap::new(),
+                    display_name: None,
+                    acp_stdio_launch_command: None,
+                    tier: None,
+                }])
+                .agent_type(AgentSoftware::Codex)
+                .split_mode(ah_domain_types::SplitMode::None)
+                .focus(false)
+                .record(true)
+                .task_id(task_id.to_string())
+                .build()
+                .expect("build Git worktree launch params")
+        }
+    }
+
+    /// Connect to the manager's recorder socket as `session_id`'s producer and
+    /// report the agent's exit, the way the recorder does when the agent ends.
+    #[cfg(unix)]
+    async fn report_exit_status(socket_path: &Path, session_id: &str, code: u32) {
+        let mut client =
+            ah_ipc::connect(socket_path).await.expect("connect to the recorder socket");
+        client
+            .write_all(&(session_id.len() as u32).to_le_bytes())
+            .await
+            .expect("write session id length");
+        client.write_all(session_id.as_bytes()).await.expect("write session id");
+        client
+            .write_all(&TaskManagerMessage::ExitStatus(code).to_length_prefixed_bytes())
+            .await
+            .expect("write exit status");
+        client.shutdown().await.expect("close the recorder connection");
+    }
+
+    /// The first terminal state `watcher` reports, within a bounded wait.
+    #[cfg(unix)]
+    async fn wait_for_terminal_state(
+        watcher: &mut tokio::sync::watch::Receiver<TaskState>,
+    ) -> TaskState {
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            loop {
+                let current = *watcher.borrow_and_update();
+                if matches!(
+                    current,
+                    TaskState::Completed
+                        | TaskState::Failed
+                        | TaskState::Cancelled
+                        | TaskState::Stopped
+                        | TaskState::Merged
+                ) {
+                    return current;
+                }
+                watcher.changed().await.expect("status watcher stays open");
+            }
+        })
+        .await
+        .expect("the session reaches a terminal state")
+    }
+
+    /// Git-Based-Snapshots.md § Cleanup: a worktree the task manager prepared
+    /// for a task session is removed when the session ends. The session is
+    /// prepared through the real `prepare_session` (a `Worktree` + `git`
+    /// launch), ends the way every recorded session does — its recorder
+    /// reports the agent's exit on the task-manager socket — and once the
+    /// manager has published the terminal state, the scratch cache holds no
+    /// worktree and the scratch repository registers only its main one.
+    ///
+    /// Issue `2026-10-31-the-local-task-manager-never-removes-a-git-task-sessions-worktree`.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn git_task_session_worktree_is_removed_when_the_session_ends() {
+        let mut log = TestLog::new("git_task_session_worktree_is_removed_when_the_session_ends");
+        let (_ah_home, manager) = isolated_local_task_manager(
+            "git_task_session_worktree_is_removed_when_the_session_ends",
+        )
+        .await;
+        let fixture = GitWorktreeSessionFixture::new(
+            "git_task_session_worktree_is_removed_when_the_session_ends",
+        );
+        let session_id = "git-worktree-session-end";
+
+        let prepared = manager
+            .prepare_session(fixture.launch_params(session_id))
+            .await
+            .expect("prepare a Git worktree session");
+        let worktree = prepared
+            .workspace_path
+            .clone()
+            .expect("a Worktree launch prepares an isolated workspace");
+        let _ = writeln!(log.file, "prepared worktree: {}", worktree.display());
+        assert!(
+            worktree.starts_with(fixture.worktrees_dir()),
+            "the session worktree must live in the scratch cache: {}",
+            worktree.display()
+        );
+        assert_eq!(
+            fixture.registered_worktrees().len(),
+            2,
+            "the scratch repository registers its main worktree and the session's"
+        );
+
+        let mut status = manager
+            .task_status_watcher(session_id)
+            .expect("a recorded session has a status watcher");
+        report_exit_status(&manager.task_manager_socket_path, session_id, 0).await;
+        let terminal = wait_for_terminal_state(&mut status).await;
+        let _ = writeln!(log.file, "terminal state: {terminal:?}");
+        assert_eq!(terminal, TaskState::Completed);
+
+        let cache_entries = fixture.cache_entries();
+        let registered = fixture.registered_worktrees();
+        let cleanups = fixture.cleanup_invocations();
+        let _ = writeln!(
+            log.file,
+            "cache entries after session end: {cache_entries:?}\nregistered worktrees after session end: {registered:?}\ncleanup invocations:\n{cleanups}"
+        );
+        assert!(
+            cache_entries.is_empty(),
+            "the session's worktree must be removed from the cache when the session ends; \
+             still present: {cache_entries:?}; log={}",
+            log.path.display()
+        );
+        assert_eq!(
+            registered.len(),
+            1,
+            "only the main worktree may stay registered after the session ends; \
+             registered: {registered:?}; log={}",
+            log.path.display()
+        );
+        assert!(
+            !worktree.exists(),
+            "the session worktree directory must be gone: {}",
+            worktree.display()
+        );
+        assert!(
+            cleanups.contains("--cleanup-token\ngit:worktree:")
+                && cleanups.contains(&format!("--exec-path\n{}", worktree.display())),
+            "the cleanup must be invoked with the prepared workspace's token and path; \
+             invocations:\n{cleanups}"
+        );
+    }
+
+    /// Git-Based-Snapshots.md § Cleanup, "Task session worktrees": the removal
+    /// is a durable obligation. A task manager prepares a Git worktree session
+    /// and dies before the session ends (dropped without ever seeing the
+    /// recorder's exit report — a daemon crash or restart). A new task manager
+    /// on the same database finds the record, keeps the worktree while the
+    /// session is reported live (its recorder reconnected within the grace
+    /// period), and removes it — and discharges the record — once the session
+    /// is not.
+    ///
+    /// Issue `2026-10-31-the-local-task-manager-never-removes-a-git-task-sessions-worktree`.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn recorded_git_worktree_obligation_survives_a_task_manager_restart() {
+        use std::collections::HashSet;
+
+        let mut log =
+            TestLog::new("recorded_git_worktree_obligation_survives_a_task_manager_restart");
+        let _ah_home =
+            IsolatedAhHome::new("recorded_git_worktree_obligation_survives_a_task_manager_restart");
+        let fixture = GitWorktreeSessionFixture::new(
+            "recorded_git_worktree_obligation_survives_a_task_manager_restart",
+        );
+        let db_url = format!(
+            "sqlite:{}",
+            fixture.dir_path().join("task-manager.sqlite").display()
+        );
+        let config = || crate::AgentExecutionConfig {
+            config_file: None,
+            mcp_config_path: None,
+            recording_disabled: false,
+        };
+        let session_id = "git-worktree-session-restart";
+
+        // The task manager that prepared the session.
+        let before_restart =
+            super::GenericLocalTaskManager::new_with_db_path(config(), None, &db_url)
+                .await
+                .expect("create the first task manager");
+        let prepared = before_restart
+            .prepare_session(fixture.launch_params(session_id))
+            .await
+            .expect("prepare a Git worktree session");
+        let worktree =
+            prepared.workspace_path.clone().expect("a Worktree launch prepares a workspace");
+        let _ = writeln!(log.file, "prepared worktree: {}", worktree.display());
+        assert_eq!(fixture.registered_worktrees().len(), 2);
+        // It never sees the session end.
+        drop(before_restart);
+
+        // The task manager that starts in its place, on the same database.
+        let after_restart =
+            super::GenericLocalTaskManager::new_with_db_path(config(), None, &db_url)
+                .await
+                .expect("create the second task manager");
+
+        // While the daemon reports the session's recorder as live, the worktree
+        // is a running session's and is kept.
+        let live: HashSet<String> = HashSet::from([session_id.to_string()]);
+        let removed_while_live = after_restart
+            .reconcile_session_workspaces(&live)
+            .await
+            .expect("reconcile with a live session");
+        let _ = writeln!(log.file, "removed while live: {removed_while_live}");
+        assert_eq!(
+            removed_while_live, 0,
+            "a live session's worktree is never removed"
+        );
+        assert!(
+            worktree.exists(),
+            "the live session's worktree must be kept"
+        );
+        assert_eq!(fixture.registered_worktrees().len(), 2);
+
+        // Once it is not, the recorded obligation is discharged.
+        let removed = after_restart
+            .reconcile_session_workspaces(&HashSet::new())
+            .await
+            .expect("reconcile after the session ended");
+        let cache_entries = fixture.cache_entries();
+        let registered = fixture.registered_worktrees();
+        let _ = writeln!(
+            log.file,
+            "removed after end: {removed}\ncache entries: {cache_entries:?}\nregistered: {registered:?}\ncleanup invocations:\n{}",
+            fixture.cleanup_invocations()
+        );
+        assert_eq!(
+            removed,
+            1,
+            "the ended session's worktree is removed; log={}",
+            log.path.display()
+        );
+        assert!(
+            cache_entries.is_empty(),
+            "cache still holds {cache_entries:?}"
+        );
+        assert_eq!(
+            registered.len(),
+            1,
+            "only the main worktree stays registered: {registered:?}"
+        );
+        assert!(!worktree.exists());
+
+        // The record went with the worktree: a further pass has nothing to do.
+        let removed_again = after_restart
+            .reconcile_session_workspaces(&HashSet::new())
+            .await
+            .expect("reconcile with nothing recorded");
+        assert_eq!(removed_again, 0, "a discharged obligation is not retried");
+    }
+
+    /// Git-Based-Snapshots.md § Cleanup, "Task session worktrees": only a task
+    /// manager that outlives its sessions records the removal obligation
+    /// durably. One that does not (`ah task`'s in-process manager, gone with
+    /// the CLI right after the launch) prepares a Git worktree session and is
+    /// dropped; a durable task manager on the same database — the daemon's,
+    /// at its next start — reconciles with no live session at all and must
+    /// not touch that worktree: it has no record of it, and the session may
+    /// still be running there.
+    ///
+    /// Issue `2026-10-31-the-local-task-manager-never-removes-a-git-task-sessions-worktree`.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn a_task_manager_that_exits_with_its_launcher_leaves_no_obligation_for_the_daemon_to_reap()
+     {
+        use std::collections::HashSet;
+
+        let mut log = TestLog::new(
+            "a_task_manager_that_exits_with_its_launcher_leaves_no_obligation_for_the_daemon_to_reap",
+        );
+        let _ah_home = IsolatedAhHome::new(
+            "a_task_manager_that_exits_with_its_launcher_leaves_no_obligation_for_the_daemon_to_reap",
+        );
+        let fixture = GitWorktreeSessionFixture::new(
+            "a_task_manager_that_exits_with_its_launcher_leaves_no_obligation_for_the_daemon_to_reap",
+        );
+        let db_url = format!(
+            "sqlite:{}",
+            fixture.dir_path().join("task-manager.sqlite").display()
+        );
+        let config = || crate::AgentExecutionConfig {
+            config_file: None,
+            mcp_config_path: None,
+            recording_disabled: false,
+        };
+        let session_id = "git-worktree-session-launcher-exits";
+
+        // The launcher's task manager: it will not live to see the session end.
+        let launcher = super::GenericLocalTaskManager::new_with_db_path(config(), None, &db_url)
+            .await
+            .expect("create the launcher's task manager")
+            .without_durable_workspace_obligations();
+        let prepared = launcher
+            .prepare_session(fixture.launch_params(session_id))
+            .await
+            .expect("prepare a Git worktree session");
+        let worktree =
+            prepared.workspace_path.clone().expect("a Worktree launch prepares a workspace");
+        let _ = writeln!(log.file, "prepared worktree: {}", worktree.display());
+        assert_eq!(fixture.registered_worktrees().len(), 2);
+        drop(launcher);
+
+        // The daemon's task manager starts on the same database and sees no
+        // live session: the launcher's recorder socket was never its own.
+        let daemon = super::GenericLocalTaskManager::new_with_db_path(config(), None, &db_url)
+            .await
+            .expect("create the daemon's task manager");
+        let removed = daemon
+            .reconcile_session_workspaces(&HashSet::new())
+            .await
+            .expect("reconcile with no live session");
+        let cache_entries = fixture.cache_entries();
+        let registered = fixture.registered_worktrees();
+        let _ = writeln!(
+            log.file,
+            "removed: {removed}\ncache entries: {cache_entries:?}\nregistered: {registered:?}\ncleanup invocations:\n{}",
+            fixture.cleanup_invocations()
+        );
+        assert_eq!(
+            removed,
+            0,
+            "a worktree the daemon has no record of is never removed; log={}",
+            log.path.display()
+        );
+        assert!(
+            worktree.exists(),
+            "the launcher's worktree must survive the daemon's reconciliation: {}",
+            worktree.display()
+        );
+        assert_eq!(
+            registered.len(),
+            2,
+            "the scratch repository still registers the session's worktree: {registered:?}"
+        );
+    }
+
     struct EnvVarGuard {
         key: &'static str,
         original: Option<String>,
@@ -4632,6 +5292,27 @@ mod tests {
                 _dir: dir,
             }
         }
+    }
+
+    /// A workspace lifecycle over a scratch database, for the tests that drive
+    /// `handle_recorder_connection` without a task manager. The directory is
+    /// returned so the caller keeps the database alive for the handler.
+    async fn scratch_workspace_lifecycle() -> (
+        tempfile::TempDir,
+        crate::session_workspace_cleanup::SessionWorkspaceLifecycle,
+    ) {
+        let dir = tempfile::tempdir().expect("create scratch database directory");
+        let db_url = format!(
+            "sqlite:{}",
+            dir.path().join("task-manager.sqlite").display()
+        );
+        let db = crate::db::DatabaseManager::with_path(&db_url)
+            .await
+            .expect("open scratch database");
+        (
+            dir,
+            crate::session_workspace_cleanup::SessionWorkspaceLifecycle::new(db),
+        )
     }
 
     async fn isolated_local_task_manager(
@@ -4919,6 +5600,7 @@ mod tests {
             std::collections::HashSet::<String>::new(),
         ));
 
+        let (_lifecycle_dir, workspace_lifecycle) = scratch_workspace_lifecycle().await;
         let handler = tokio::spawn(super::GenericLocalTaskManager::handle_recorder_connection(
             Box::new(server),
             ah_ipc::PeerProcess::unknown(),
@@ -4928,6 +5610,7 @@ mod tests {
             Default::default(),
             crate::structured_prompt::PromptSubscriberRegistry::new(),
             std::sync::Arc::clone(&stop_requested),
+            workspace_lifecycle,
         ));
 
         client
@@ -4983,6 +5666,7 @@ mod tests {
             std::collections::HashSet::<String>::new(),
         ));
 
+        let (_lifecycle_dir, workspace_lifecycle) = scratch_workspace_lifecycle().await;
         let handler = tokio::spawn(super::GenericLocalTaskManager::handle_recorder_connection(
             Box::new(server),
             ah_ipc::PeerProcess::unknown(),
@@ -4992,6 +5676,7 @@ mod tests {
             Default::default(),
             crate::structured_prompt::PromptSubscriberRegistry::new(),
             std::sync::Arc::clone(&stop_requested),
+            workspace_lifecycle,
         ));
 
         crate::task_manager_wire::TaskManagerMessage::RegisterRunner(
@@ -5047,6 +5732,7 @@ mod tests {
             std::collections::HashMap::from([(session_id.clone(), status_tx)]),
         ));
 
+        let (_lifecycle_dir, workspace_lifecycle) = scratch_workspace_lifecycle().await;
         let handler = tokio::spawn(super::GenericLocalTaskManager::handle_recorder_connection(
             Box::new(server),
             ah_ipc::PeerProcess::unknown(),
@@ -5056,6 +5742,7 @@ mod tests {
             Default::default(),
             crate::structured_prompt::PromptSubscriberRegistry::new(),
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            workspace_lifecycle,
         ));
         TaskManagerMessage::RegisterRunner(crate::task_manager_wire::RegisterRunnerPayload {
             session_id: session_id.as_bytes().to_vec(),
@@ -5165,6 +5852,7 @@ mod tests {
             std::collections::HashMap::from([(session_id.clone(), status_tx)]),
         ));
 
+        let (_lifecycle_dir, workspace_lifecycle) = scratch_workspace_lifecycle().await;
         let handler = tokio::spawn(super::GenericLocalTaskManager::handle_recorder_connection(
             Box::new(server),
             ah_ipc::PeerProcess::unknown(),
@@ -5174,6 +5862,7 @@ mod tests {
             Default::default(),
             crate::structured_prompt::PromptSubscriberRegistry::new(),
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            workspace_lifecycle,
         ));
         TaskManagerMessage::RegisterRunner(crate::task_manager_wire::RegisterRunnerPayload {
             session_id: session_id.as_bytes().to_vec(),
@@ -5288,6 +5977,7 @@ mod tests {
             std::collections::HashMap::from([(session_id.clone(), status_tx)]),
         ));
 
+        let (_lifecycle_dir, workspace_lifecycle) = scratch_workspace_lifecycle().await;
         let handler = tokio::spawn(super::GenericLocalTaskManager::handle_recorder_connection(
             Box::new(server),
             ah_ipc::PeerProcess::unknown(),
@@ -5297,6 +5987,7 @@ mod tests {
             Default::default(),
             crate::structured_prompt::PromptSubscriberRegistry::new(),
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            workspace_lifecycle,
         ));
         TaskManagerMessage::RegisterRunner(crate::task_manager_wire::RegisterRunnerPayload {
             session_id: session_id.as_bytes().to_vec(),
@@ -5421,6 +6112,7 @@ mod tests {
         // ACP session starts and before it has dispatched any turn, so at this
         // point the session has run nothing.
         let (server, mut client) = tokio::io::duplex(8192);
+        let (_lifecycle_dir, workspace_lifecycle) = scratch_workspace_lifecycle().await;
         let handler = tokio::spawn(super::GenericLocalTaskManager::handle_recorder_connection(
             Box::new(server),
             ah_ipc::PeerProcess::unknown(),
@@ -5430,6 +6122,7 @@ mod tests {
             Default::default(),
             manager.prompt_subscribers.clone(),
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            workspace_lifecycle,
         ));
         TaskManagerMessage::RegisterPromptSubscriber(session_id.as_bytes().to_vec())
             .write_to(&mut client)
@@ -5521,6 +6214,7 @@ mod tests {
         let (server, mut client) = tokio::io::duplex(4096);
         let registry = crate::structured_prompt::PromptSubscriberRegistry::new();
         let session_id = "prompt-subscriber-eof";
+        let (_lifecycle_dir, workspace_lifecycle) = scratch_workspace_lifecycle().await;
         let handler = tokio::spawn(super::GenericLocalTaskManager::handle_recorder_connection(
             Box::new(server),
             ah_ipc::PeerProcess::unknown(),
@@ -5530,6 +6224,7 @@ mod tests {
             Default::default(),
             registry.clone(),
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            workspace_lifecycle,
         ));
 
         TaskManagerMessage::RegisterPromptSubscriber(session_id.as_bytes().to_vec())
@@ -5583,6 +6278,7 @@ mod tests {
                 session_id.clone(),
             ])));
 
+        let (_lifecycle_dir, workspace_lifecycle) = scratch_workspace_lifecycle().await;
         let handler = tokio::spawn(super::GenericLocalTaskManager::handle_recorder_connection(
             Box::new(server),
             ah_ipc::PeerProcess::unknown(),
@@ -5592,6 +6288,7 @@ mod tests {
             Default::default(),
             crate::structured_prompt::PromptSubscriberRegistry::new(),
             std::sync::Arc::clone(&stop_requested),
+            workspace_lifecycle,
         ));
 
         client
@@ -5627,14 +6324,23 @@ mod tests {
         assert!(!still_tracked, "stop_requested_sessions should be cleared");
     }
 
-    /// Regression test: when a recorder sends ExitStatus with a non-zero code,
-    /// the task manager must emit TaskState::Failed AND log via tracing so the
-    /// death event appears in the structured log file (not just the TUI channel).
-    /// See: 3 agents died silently on 2026-02-10 with zero tracing evidence.
+    /// NI-M7 (2): when a recorder sends `ExitStatus` with a non-zero code and
+    /// no stop was requested, the agent crashed: the session's execution is
+    /// lost (`interrupted`), which a task card reads as `Stopped`, as it reads
+    /// the recorder's own `interrupted` — not `Failed`. The task manager still
+    /// logs the exit with its code, at error level and via tracing, so the
+    /// death appears in the structured log file (the 2026-02-10 regression:
+    /// 3 agents died silently with zero tracing evidence). An exit `0` stays
+    /// `Completed`, and an exit whose status the recorder never saw
+    /// (`u32::MAX`) stays `Failed`.
+    ///
+    /// @tag session-lifecycle
+    /// @tag unit
+    /// @spec specs/Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12
     #[tokio::test]
     #[serial_test::parallel(env)]
-    async fn nonzero_exit_status_marks_session_failed() {
-        let mut log = TestLog::new("nonzero_exit_status_marks_session_failed");
+    async fn test_ni_m7_2_a_non_zero_exit_status_reads_as_a_lost_execution() {
+        let mut log = TestLog::new("test_ni_m7_2_a_non_zero_exit_status_reads_as_a_lost_execution");
 
         let (server, mut client) = tokio::io::duplex(4096);
 
@@ -5649,6 +6355,7 @@ mod tests {
             std::collections::HashSet::<String>::new(),
         ));
 
+        let (_lifecycle_dir, workspace_lifecycle) = scratch_workspace_lifecycle().await;
         let handler = tokio::spawn(super::GenericLocalTaskManager::handle_recorder_connection(
             Box::new(server),
             ah_ipc::PeerProcess::unknown(),
@@ -5658,6 +6365,7 @@ mod tests {
             Default::default(),
             crate::structured_prompt::PromptSubscriberRegistry::new(),
             std::sync::Arc::clone(&stop_requested),
+            workspace_lifecycle,
         ));
 
         // Send session ID followed by a non-zero ExitStatus (simulating a crash).
@@ -5694,8 +6402,8 @@ mod tests {
 
         assert_eq!(
             final_state,
-            Some(ah_domain_types::TaskState::Failed),
-            "non-zero exit must produce Failed state"
+            Some(ah_domain_types::TaskState::Stopped),
+            "a non-zero exit no stop explains is a lost execution, not a failure"
         );
         assert!(
             log_message.as_deref().unwrap_or("").contains("101"),
@@ -5704,6 +6412,20 @@ mod tests {
         );
 
         handler.await.expect("handler join");
+
+        // The same rule for `PtyExit`, which shares it.
+        assert_eq!(
+            super::agent_exit_task_state(0, false).0,
+            TaskState::Completed
+        );
+        assert_eq!(
+            super::agent_exit_task_state(u32::MAX, false).0,
+            TaskState::Failed
+        );
+        assert_eq!(
+            super::agent_exit_task_state(1, true).0,
+            TaskState::Cancelled
+        );
     }
 
     /// Regression test: when a recorder disconnects WITHOUT sending ExitStatus
@@ -5730,6 +6452,7 @@ mod tests {
             std::collections::HashSet::<String>::new(),
         ));
 
+        let (_lifecycle_dir, workspace_lifecycle) = scratch_workspace_lifecycle().await;
         let handler = tokio::spawn(super::GenericLocalTaskManager::handle_recorder_connection(
             Box::new(server),
             peer,
@@ -5739,6 +6462,7 @@ mod tests {
             Default::default(),
             crate::structured_prompt::PromptSubscriberRegistry::new(),
             std::sync::Arc::clone(&stop_requested),
+            workspace_lifecycle,
         ));
 
         // Send session ID only, then immediately close the socket.
@@ -5851,6 +6575,11 @@ mod tests {
         let mut log = TestLog::new("stalled_connection_registration_is_bounded");
         let (server, _client) = tokio::io::duplex(64);
         let registry = crate::structured_prompt::PromptSubscriberRegistry::new();
+        // The scratch database opens through sqlx's connection timeouts, which
+        // fire at once under the paused clock; open it on the real one.
+        tokio::time::resume();
+        let (_lifecycle_dir, workspace_lifecycle) = scratch_workspace_lifecycle().await;
+        tokio::time::pause();
         let handler = tokio::spawn(super::GenericLocalTaskManager::handle_recorder_connection(
             Box::new(server),
             ah_ipc::PeerProcess::unknown(),
@@ -5860,6 +6589,7 @@ mod tests {
             Default::default(),
             registry.clone(),
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            workspace_lifecycle,
         ));
 
         tokio::task::yield_now().await;
@@ -5988,6 +6718,7 @@ mod tests {
             std::collections::HashSet::<String>::new(),
         ));
 
+        let (_lifecycle_dir, workspace_lifecycle) = scratch_workspace_lifecycle().await;
         let handler = tokio::spawn(super::GenericLocalTaskManager::handle_recorder_connection(
             Box::new(server),
             peer,
@@ -5997,6 +6728,7 @@ mod tests {
             Default::default(),
             crate::structured_prompt::PromptSubscriberRegistry::new(),
             std::sync::Arc::clone(&stop_requested),
+            workspace_lifecycle,
         ));
 
         write_recorder_control_opener(&mut client, &session_id).await;

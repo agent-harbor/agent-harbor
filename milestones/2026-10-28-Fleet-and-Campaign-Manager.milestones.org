@@ -1,0 +1,1098 @@
+#+TITLE: Fleet and Campaign Manager Architecture, Workspace Context & Competitive Differentiators Milestones
+#+AUTHOR: Agent Harbor Team
+#+DATE: 2026-10-28
+
+* Document
+  :PROPERTIES:
+  :next_steps: Review and land the per-entry approval gate; obtain approval for the CLI and Configuration spec entries; then oq integration, journal schema and bootstrap-index before FM2
+  :last_updated: 2026-11-08
+  :current_milestone: FM1
+  :executive_summary: FM1 configuration is published. The per-entry specification approval gate is implemented with its spec amendment and passing domain and real-CLI tests, awaiting review and landing. oq integration, the Manager Journal schema and ah spec bootstrap-index remain; FM1 stays in_progress.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Fulfill all 31 authoritative requirements (FM-AREQ1..FM-AREQ31) in specs/Manager-Agent.md with zero-compaction Three-Part Manager Context, Fork-from-Main-Manager (--loop smart), Fork-to-Distill, Post-Hoc Review Sidebar, Self-Adjusting Autonomy, ah session rewind, Fleet Capacity signals, Inbox CLI/SSE cursors, Observed Session Trees, Multiplexer Capability Tiers, Variant Sweeps, Starter Packs, and Issue-Tracker intake.
+  :related_specs: [[file:../specs/Manager-Agent.md][Manager-Agent.md]], [[file:../specs/Glossary.md][Glossary.md]], [[file:../specs/Spec-Index-Agent.md][Spec-Index-Agent.md]], [[file:../specs/Agent-Notification-Channel.md][Agent-Notification-Channel.md]], [[file:../specs/Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]], [[file:../specs/Manager-Agent-Invocations.md][Manager-Agent-Invocations.md]], [[file:../specs/Milestones-Execution.md][Milestones-Execution.md]], [[file:../specs/Inbox-Prioritization.md][Inbox-Prioritization.md]], [[file:../specs/Fleet-Capacity.md][Fleet-Capacity.md]], [[file:../specs/CLI/session.md][CLI/session.md]], [[file:../specs/CLI/manager.md][CLI/manager.md]], [[file:../specs/CLI/inbox.md][CLI/inbox.md]], [[file:../specs/CLI/review.md][CLI/review.md]], [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]]
+  :END:
+
+This milestone plan implements the full Fleet & Campaign Manager architecture, the Three-Part Manager Context (Workspace Index, Manager Behavior Files, and Org-mode Manager Journal), fork-based zero-bloat orchestration (`--loop smart` Fork-from-Main-Manager and `Fork-to-Distill`), Post-Hoc Review Sidebar for `AREQs` and wide-blast-radius changes, Bandwidth-Aware Self-Adjusting Autonomy, `ah session status` & `ah session rewind`, Executive / CEO Trajectory Reviews, Fleet Capacity signals, Inbox CLI/SSE cursors and Unified Task-Details Navigation, Observed Session Trees & Multiplexer Capability Tiers, `--shared-context-fork` Variant Sweeps, Day-1 Engineering Starter Packs, and Zero-Ceremony GitHub/Linear `@ah` PR/Issue Bot intake.
+
+Every authoritative requirement in `specs/Manager-Agent.md` (`FM-AREQ1` through `FM-AREQ31`) is traced to concrete deliverables and multi-layer automated verification tests (lowest-layer unit/crate tests paired with higher-layer E2E/Playwright/snapshot tests, rejection twins, and `vacuity_guard` / `falsifying_mutation` / `negative_control` / `allowed_mocks` per `docs/contributors/Designing-Automated-Tests.md`):
+
+- `FM0`: Specification & Prompt Alignment (`FM-AREQ1`..`FM-AREQ31`, Three-Part Manager Context, Fork-to-Distill, Executive Reviews, Competitive Matrix)
+- `FM1`: Workspace Index, Org-Mode Manager Journal Linter & Config (`FM-AREQ12`, `FM-AREQ15`)
+- `FM2`: File-Group Delta Watchers, `--seed-from` Cross-Agent Context Cloning & Notification Routing (`FM-AREQ8`, `FM-AREQ12`)
+- `FM3`: Two-Tier Persistent Manager (`@fleet-manager` & `@<plan-slug>`), 4-Stage Initiative Pipeline, Cross-Campaign Conflict Detection, Operational Problem Solving & Reorganization (`FM-AREQ1`, `FM-AREQ2`, `FM-AREQ3`, `FM-AREQ4`, `FM-AREQ5`, `FM-AREQ14`, `FM-AREQ19`, `FM-AREQ30`, `FM-AREQ31`)
+- `FM4`: Fork-from-Main-Manager Execution (`--loop smart`), Gate-Then-Nudge Journal Exit Contract & Pre-Teardown Experience Preservation (`FM-AREQ12`, `FM-AREQ13`)
+- `FM5`: `Fork-to-Distill` Operator Statement Capture & Post-Hoc Review Sidebar (`FM-AREQ7`, `FM-AREQ11`, `FM-AREQ12`, `FM-AREQ13`)
+- `FM6`: Bandwidth-Aware Self-Adjusting Autonomy, Answering Timeline (`--auto-draft`, `--time-to-answer`) & Post-Reboot Session Resumption (`FM-AREQ14`, `FM-AREQ22`, `FM-AREQ29`)
+- `FM7`: Deterministic `ah session status|list|diff`, `ah session rewind` & Executive Trajectory Reviews (`FM-AREQ11`, `FM-AREQ24`, `FM-AREQ31`)
+- `FM8`: Fleet Capacity Signals, Executor Resource Telemetry & Placement Pressure (`FM-AREQ3`, `FM-AREQ6`)
+- `FM9`: Inbox CLI (`ah inbox list|watch|next|prev`), Server Cursors, Multiplexer Focus Cascade, Status-Line Inbox/Progress & Unified Task-Details Navigation (`FM-AREQ11`, `FM-AREQ16`, `FM-AREQ17`, `FM-AREQ18`, `FM-AREQ22`, `FM-AREQ23`)
+- `FM10`: Observed Session Tree (`ah session tree --observed`), Multiplexer Capability Tiers (`MuxCapabilities`), 3-Group Session Views & Fleet Overview (`FM-AREQ11`, `FM-AREQ20`, `FM-AREQ21`, `FM-AREQ25`)
+- `FM11`: Variant Sweeps (`--shared-context-fork`), Multi-Agent Variant Execution, Day-1 Engineering Starter Packs & Issue-Tracker Work Intake (`FM-AREQ9`, `FM-AREQ10`, `FM-AREQ26`, `FM-AREQ27`, `FM-AREQ28`)
+- `FM12`: Repeatable Empirical Upstream Prompt-Cache Validation Suite (`just probe-prompt-cache-expectations`) (`FM-AREQ8`, `FM-AREQ9`, `FM-AREQ12`)
+- `FM13`: The Manager visualizer: every active spawned Manager session as a tab, tmux-style (`FM-AREQ4`, `FM-AREQ25`)
+
+The operator decision of 2026-11-13 (=specs/Manager-Agent.md= `FM-AREQ22`..`FM-AREQ28`) retires the long-lived canonical Manager session: each event spawns a Manager session seeded from the journal in a fixed, append-only order, and the zero-compaction rolling restart becomes the decision of when that seed starts over from a shifted journal baseline. The deliverables of `FM2`, `FM3`, `FM4`, `FM5` and `FM12` that build on the canonical session (file-group deltas delivered in-context, forks of `@fleet-manager` or `@<plan-slug>`, Fork-to-Distill, fork cache probes) are superseded where they say so, and are re-planned against the spawn model before they start. How a session is spawned with its seed is under evaluation separately (the Manager session mechanisms section of =specs/Manager-Agent.md=).
+
+Execution follows the operator's schedule below. The =:depends_on:= properties are authoritative for admission to each milestone. =fm-mgr= assigns executors after checking fleet capacity; the schedule makes no host allocations.
+
+| Wave | Milestone(s) | Scope |
+|------+--------------+-------|
+| Wave 1 | `FM1` | Consume verified `FM1P`; finish Workspace Index, declarative Org schemas, journal lint, and configuration integration. |
+| Wave 2 | `FM2` | File-group delta watchers, cross-agent context seeding, and notification routing after `FM1`. |
+| Wave 3 | `FM3` | Two-tier persistent Manager and initiative coordination after `FM2`. |
+| Wave 4 | `FM4` ∥ `FM6` ∥ `FM8` ∥ `FM11` | Execution forks, autonomy, capacity signals, and variants/intake once each milestone's dependencies are complete. |
+| Wave 5 | `FM5` ∥ `FM7` ∥ `FM9` | Distillation, session review/rewind, and inbox/navigation once each milestone's dependencies are complete. |
+| Wave 6 | `FM10` | Observed session trees and multiplexer views after `FM8` and `FM9`. |
+| Wave 7 | `FM12` | Empirical prompt-cache probes after `FM2`, `FM4`, `FM5`, and `FM11`. |
+| Wave 8 | `FM13` | The Manager visualizer, after the spawn model works (Inbox Prioritization `M6`, which carries the Manager's evaluation path). |
+
+Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-Org-Chart.milestones.org][Workspace Templates and Org Chart]], [[file:2026-10-22-Department-SaaS-Connectors.milestones.org][Department SaaS Connectors]], [[file:2026-10-22-Spend-Circuit-Breakers.milestones.org][Spend Circuit Breakers]], [[file:2026-10-22-OpenTelemetry-Observability-Export.milestones.org][OpenTelemetry Observability Export]], [[file:2026-10-22-Public-Telemetry-Badges.milestones.org][Public Telemetry Badges]], [[file:2026-10-22-One-Click-Cloud-Launchers.milestones.org][One-Click Cloud Launchers]], and [[file:2026-10-22-Login-First-Onboarding-and-Vault-Sync.milestones.org][Login-First Onboarding and Vault Sync]]. =fm-mgr= coordinates their allocation. The current implementation queue remains =FM1=, then =FM2=.
+
+* Milestones
+
+- [X] FM0: Specification and Prompt Alignment for Fleet & Campaign Manager
+- [X] FM1P: oq Consumer Compatibility and Display Projections
+- [ ] FM1: Workspace Index, Declarative Org-Mode Manager Journal Schema Enforcer & Config
+- [ ] FM2: File-Group Delta Watchers, Cross-Agent Context Cloning & Notification Routing
+- [ ] FM3: Two-Tier Persistent Manager, Initiative Pipeline, Conflict Detection & Reorganization
+- [ ] FM4: Fork-from-Main-Manager Execution (--loop smart) & Pre-Teardown Experience Preservation
+- [ ] FM5: Fork-to-Distill Operator Statement Capture & Post-Hoc Review Sidebar
+- [ ] FM6: Bandwidth-Aware Self-Adjusting Autonomy, Answering Timeline & Reboot Resumption
+- [ ] FM7: Deterministic ah session status, ah session rewind & Executive Trajectory Reviews
+- [ ] FM8: Fleet Capacity Signals, Executor Resource Telemetry & Placement Pressure
+- [ ] FM9: Inbox CLI, Server Cursors, Multiplexer Focus Cascade, Status-Line Inbox & Unified Navigation
+- [ ] FM10: Observed Session Tree, Multiplexer Capability Tiers, 3-Group Session Views & Fleet Overview
+- [ ] FM11: Variant Sweeps (--shared-context-fork), Multi-Agent Variants, Starter Packs & Issue-Tracker Intake
+- [ ] FM12: Repeatable Empirical Upstream Prompt-Cache Validation Suite (just probe-prompt-cache-expectations)
+- [ ] FM13: The Manager Visualizer, a Multiplexer of Active Spawned Manager Sessions
+
+** FM0: Specification and Prompt Alignment for Fleet & Campaign Manager
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :complexity: medium
+   :END:
+
+   Capture the authoritative requirements (`FM-AREQ1`..`FM-AREQ31`) in `specs/Manager-Agent.md`, register `Workspace Index` and `Manager Journal` in `specs/Glossary.md`, specify the Three-Part Manager Context (`.ah/workspace-index.md`, Manager Behavior Files, and Org-mode `.ah/manager-journal/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-<slug>.org` + `.ah/manager-journal/standing-state.org`), and author the Manager Agent prompt templates (`Distill-Operator-Message.md`, `Executive-Trajectory-Review.md`) and default autonomy guide (`ah-lib/roles/default-autonomy.md`).
+
+*** Spec Changes
+    - =specs/Manager-Agent.md= — Author `FM-AREQ1`..`FM-AREQ31`, Two-Tier Hierarchy (`@fleet-manager` and `@<plan-slug>`), Three-Part Manager Context (`Workspace Index`, `Manager Behavior Files`, `Manager Journal`), Fork-from-Main-Manager (`--loop smart`), `Fork-to-Distill`, Bandwidth-Aware Self-Adjusting Autonomy, Executive Trajectory Reviews, and `[fleet_manager]` / `[manager_agent.*]` config schema.
+    - =specs/Glossary.md= — Register `Workspace Index` and `Manager Journal` (and deprecate `Captain's Log` / `Activity Index`).
+    - =specs/Repository-Layout.md= — Register `ah-lib/roles/default-autonomy.md`, `ah-lib/agents/manager/Distill-Operator-Message.md`, and `ah-lib/agents/manager/Executive-Trajectory-Review.md`.
+    - =specs/Spec-Index-Agent.md=, =specs/Agent-Notification-Channel.md=, =specs/Long-Horizon-Task-Execution.md=, =specs/Manager-Agent-Invocations.md=, =specs/Milestones-Execution.md=, =specs/CLI/session.md=, =specs/CLI/review.md=, =specs/WebUI-PRD.md=, =ah-lib/specs/Milestones-Files.md= — Align with the Three-Part Manager Context, Review Sidebar, `ah session rewind`, and `--shared-context-fork`.
+
+*** Deliverables
+    - [X] Author `FM-AREQ1`..`FM-AREQ31` in `specs/Manager-Agent.md` (`#authoritative-requirements`).
+    - [X] Register `Workspace Index` and `Manager Journal` in `specs/Glossary.md` and `specs/Repository-Layout.md`.
+    - [X] Author `ah-lib/roles/default-autonomy.md`, `ah-lib/agents/manager/Distill-Operator-Message.md`, and `ah-lib/agents/manager/Executive-Trajectory-Review.md`, and update `ah-lib/agents/Manager-Agent.md`, `ah-lib/agents/manager/Heartbeat-Decision.md`, and `ah-lib/agents/manager/Answer-Implementer-Question.md` while keeping the static instruction prefix free of `{{UPPER_SNAKE}}` placeholders and wiring default substitutions in `crates/ah-manager-agent/src/decision/prompt.rs` and `packages/loop-driver/src/manager-heartbeat.ts`.
+
+*** Verification
+    - =specs/Manager-Agent.md= — Verified that all 31 authoritative requirements (`FM-AREQ1`..`FM-AREQ31`) and the Three-Part Manager Context specification are present and cross-linked.
+    - =specs/Glossary.md= — Verified that `Workspace Index` and `Manager Journal` are defined as canonical terms.
+
+*** Key Source Files
+    - =specs/Manager-Agent.md= — Fleet & Campaign Manager specification (`FM-AREQ1`..`FM-AREQ31`)
+    - =specs/Glossary.md= — Canonical terminology definitions
+    - =ah-lib/agents/Manager-Agent.md= — Shared Manager system prompt prefix
+    - =ah-lib/agents/manager/Distill-Operator-Message.md= — `Fork-to-Distill` prompt template
+    - =ah-lib/agents/manager/Executive-Trajectory-Review.md= — Executive / CEO trajectory review prompt template
+    - =ah-lib/roles/default-autonomy.md= — Built-in default autonomy guide
+
+** FM1P: oq Consumer Compatibility and Display Projections
+   :PROPERTIES:
+   :status: completed
+   :depends_on: FM0
+   :complexity: medium
+   :END:
+
+   Provide FM1's standalone public Org engine prerequisite through reviewed immutable source. Published revision =fb039741fdb769aa62fb90ef61d9a7bf5ca4a0cc= includes compatibility/display projections, source-isolated producer provenance, and compiler-independent Git source archives with actual consumer-side Rust WASM compilation. FM0 is completed in the synced =origin/agents= plan. Agent Harbor's integration and final dependency-pin changes remain FM1 work.
+
+*** Spec Changes
+    - =../oq/docs/contract.md= — Specified and technically reviewed additive, read-only title/item plaintext and source-located paragraph projections, lowercase completion, empty table columns, and raw/lossless non-regression behavior. No authoritative requirement was changed and no human approval is claimed.
+    - =../oq/docs/contributors/bindings-build.md= and =../oq/docs/contributors/source-packages.md= — Specified source-isolated artifact provenance and source-only Git archives whose strict Yarn checksum/lock is stable across consumer compiler changes; installed public exports still execute the actual Rust WASM engine.
+
+*** Deliverables
+    - [X] Specify and technically review the precise additive generic projection contract before changing the standalone public engine; include minimal examples and document legitimate display compatibility separately from confirmed legacy raw-field defects.
+    - [X] Preserve empty table columns and lossless mutation positions, and accept lowercase completed checkbox input with a normalized completed projection while retaining untargeted source bytes.
+    - [X] Implement the specified display projections in oq-core and the official Rust WASM/TypeScript bindings, with native/WASM/CLI parity, direct positive cases, one-variable rejection twins, exact parsed fields/spans, and lossless mutation controls.
+    - [X] Independently review the owning-source changes, run its complete gates, and publish the reviewed immutable revision before Agent Harbor's final Rust/npm pin update. No sibling-path dependency, duplicate consumer parser, or consumer-side provisioning workaround was used.
+    - [X] Isolate each oq npm/WASM source build/artifact namespace and prove actual artifact provenance with inherited =CARGO_TARGET_DIR= and =RUSTC_WORKSPACE_WRAPPER=. The warm same-version old-source to new-source regression uses normalized mtimes, retains the foreign target, and discriminates the old producer after a successful real build, pack, and install. No binary replacement, cache deletion, checksum waiver, or local-path dependency was used.
+    - [X] Keep Git source archives independent of consumer compilation while compiling the actual installed Rust WASM from those sources. Rust 1.94.1 and 1.95.0 consumers use the same strict Yarn source ZIP, checksum, and lock; the former compiled-archive producer is rejected by a real cross-compiler checksum counterfactual.
+
+*** Verification
+    - test_name: bash -c 'cd ../oq && nix develop --command just test'
+      description: Passed native/core and constructor tests, actual WASM/CLI parity, npm consumer/package checks, warm build provenance, source-archive regressions, and native distribution controls. This aggregate includes build-bindings; its tests exercise actual Rust WASM/TypeScript exports, not a JavaScript parser or installed global oq.
+      status: passed
+      falsifying_mutation: Dropping the empty cell or lowercase checkbox projection, or changing a raw field while adding display projections, fails exact source-grounded assertions. The old producer completes real compilation, package creation, and installation, then fails the literal lowercase-checkbox assertion with null !== X; archive counterfactuals fail strict Yarn checksum validation after real compilation.
+      vacuity_guard: The reviewed suite ran 22 native and 9 actual WASM tests; installed consumer probes assert literal raw/plain fields, CRLF/Unicode spans, empty cells, mutations, declarations, and absence of a native oq runtime dependency.
+    - test_name: bash -c 'cd ../oq && nix develop --command just lint'
+      description: Passed discovery/toolchain synchronization, Rust and constructor formatting, Clippy with warnings denied, TypeScript declarations, and workflow validation, with no disabled lint or weakened assertion.
+      status: passed
+    - test_name: bash -c 'cd ../oq && nix develop --command just build'
+      description: Passed the native oq CLI release build. Actual WASM/TypeScript compilation is covered by just test through build-bindings and by package/source-consumer tests; just build alone builds the native CLI.
+      status: passed
+    - test_name: bash -c 'cd ../oq && nix develop --command just package'
+      description: Passed npm release-package creation from the validated prebuilt layout. Actual archive/consumer checks, warm-target provenance, and compiler-independent Git source archives are covered by just test and the explicit provenance/source tests below.
+      status: passed
+    - test_name: bash -c 'cd ../oq && nix develop --command just test-build-provenance'
+      description: Passed real selected-source build/package/install probes against a warm foreign target with normalized source mtimes and inherited wrapper; the old-producer counterfactual fails a literal runtime assertion after successful compilation and installation.
+      status: passed
+      negative_control: Standalone build-provenance tests preserve their complete owned foreign target snapshot. Separately, the post-publication official consumers preserve all 26 foreign files, including stale 6171368f WASM; the selected producer's source-isolated artifact namespace supplies the installed engine.
+    - test_name: bash -c 'cd ../oq && nix develop --command just test-source-packages'
+      description: Passed source-archive invariance and installed-engine tests. Separate release-opt-level-3 and post-publication official HTTPS Git receipts verify actual Rust 1.94.1/1.95.0 compilers, AH vendored Yarn 4.13, strict immutable checksum/locks, and npm consumption from the published revision.
+      status: passed
+      falsifying_mutation: The old compiled Git archive passes its first actual installed-engine probe but fails the second compiler's yarn install --immutable with YN0018; no checksum setting is relaxed.
+
+*** Modules to Study & Entry Points
+    - =../oq/AGENTS.md= and =../oq/docs/contract.md= — Standalone public engine governance and raw/display, span, schema, and mutation contracts.
+    - =../oq/crates/oq-core/src/document.rs= — =Builder::body= / =Builder::item= table/list projections and the orgize CST boundary.
+    - =../oq/bindings/js/src/index.ts= — Official typed transport; all parsing remains Rust.
+    - =../oq/scripts/build-bindings.mjs=, =../oq/scripts/build-wasm.mjs=, =../oq/scripts/prepare-package.mjs=, and =../oq/scripts/install-bindings.mjs= — Producer provenance and source/archive versus installed-artifact boundaries.
+    - =js-libs/milestones-file/tests/reference/= and =crates/ah-cli/tests/fixtures/fm1-legacy-native-diagnostics.json= — Frozen pre-migration semantic reference and ordered native diagnostic baseline for the still-pending AH migration.
+
+*** Implementation Details
+    - Published source: compatibility =64c3468d81f750da172388c080e1347ba87de468=, warm producer provenance =b4b6d79f35aa65dff54f0849af2574e28850863b=, and final source-archive integrity =fb039741fdb769aa62fb90ef61d9a7bf5ca4a0cc=. The final commit is signed, published, and verified on =origin/agents=. Independent review covered all 31 changed/new files; exact source/Nix audits covered all 91 selected files, bytes, executable modes, and symlink targets. No human approval claim is made.
+    - Full independent gate evidence: [[file:../../oq/.result/independent-review-verdict.json][review verdict]], [[file:../../oq/.result/logs/independent-review-full-gates-2026-11-04T02-22-43.389Z-951855.log][full local gates]], and [[file:../../oq/.result/independent-review-exact-nix-audit.json][exact Nix audit]]. Release package/signing, versioning, workflow-trigger, and halt-mutation controls also passed in that gate run.
+    - Freshness regression evidence: [[file:../../oq/.result/logs/final-stale-producer-counterfactual-2026-11-04T01-40-11.845Z-726086.log][old producer counterfactual]]. The old producer genuinely builds, packs, and installs before the expected =null !== X= runtime assertion; a compiler error is not the rejection proof.
+    - Archive regression evidence: [[file:../../oq/.result/logs/actual-release3-toolchain-archives-2026-11-04T02-00-17.850Z-840463.log][actual release-3 compiler/archive controls]]. Correct source ZIP SHA-256 =dd1a319537d93f29bf2f6833bcdb4b5634f3cabfeede45172e445048d1226835= and the strict Yarn checksum/lock remain identical while the actual Rust 1.94.1 and 1.95.0 WASM bytes correctly differ (=43e2856f...= / =1cdf5594...=).
+    - After-publication official consumers passed: AH vendored Yarn 4.13 with actual inherited wrapper/CARGO_HOME/shared target under Rust 1.94.1, then Rust 1.95.0 with a cold build and the same lock/source ZIP under =--immutable=, plus npm under Rust 1.94.1. All 26 foreign files, including stale WASM SHA-256 =6171368f43823fa652f2b8d5d5d43bc29da9e33cd7ce1656780ad802daddd9d5=, remained unchanged. See [[file:../../oq/.result/logs/published-official-git-consumers-resumed-2026-11-04T03-02-17.077Z-1198452.log][official Git consumer log]] and [[file:../../.repro/oq-archive-publication-20261104T024812Z-_a3xrt7l/final-publication-acceptance-proof.json][publication acceptance proof]].
+    - Validation was local Linux validation; no Windows/macOS execution or complete AH integration acceptance is claimed. An earlier missing-SDK precondition failed before installation, was restored through the unchanged canonical Nix declaration, and is not counted as passing acceptance. The listed resumed consumer receipts are the passing runs.
+
+** FM1: Workspace Index, Standalone `agent-harbor/oq` Org Query/Schema Tool Integration & Config
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: FM0, FM1P
+   :complexity: medium
+   :END:
+
+   Implement the configuration schema, develop **`oq`** and **`oq-core`** in the dedicated public repository **`github.com/agent-harbor/oq`** (`oq` CLI + `oq-core` Rust crate + WASM/TS bindings — a standalone, general-purpose `jq`/`yq`-style query, lossless mutation, and declarative schema validation tool for Org-mode documents so general Org machinery lives cleanly in its own open-source repository rather than inside `agent-harbor`), integrate `oq-core` into `agent-harbor` with both declarative schema files (`ah-lib/specs/milestones-file.schema.toml` and `ah-lib/specs/manager-journal.schema.toml`), provide TypeScript journal helpers in `packages/workflow-sdk/src/manager-journal.ts`, and implement the `ah spec bootstrap-index` generator (`FM-AREQ12`, `FM-AREQ15`) plus the per-entry specification approval gate. The obsolete M0/FM0 checkbox graduation gate is retired by the operator decision of 2026-11-04.
+
+*** Spec Changes
+    - =specs/Manager-Agent.md= (`§Three-Part Manager Context`, `§Configuration`)
+    - =specs/Spec-Index-Agent.md= (`§Workspace Index`)
+    - spec: ah-lib/specs/Milestones-Files.md
+      sections: Review Record; per-entry specification approval gate
+      summary: Completion requires every Spec Changes entry of the target milestone to be approved or editorial under the default required policy (advisory reports pending entries); approval dates are strict ASCII YYYY-MM-DD calendar dates, and the obsolete M0/FM0 checkbox gate is retired.
+      commits: pending
+      approval: approved 2026-11-04 by operator (relayed by fm-mgr)
+    - spec: specs/CLI/milestone.md
+      sections: ah milestone check; ah milestone complete
+      summary: check and complete add a fourth gate, per-entry specification approval, driven by the layered [milestones] spec-approval policy; complete re-checks an already completed target; --diff-base is marked not implemented.
+      commits: pending
+      approval: pending
+    - spec: specs/CLI/review.md
+      sections: ah review milestone
+      summary: ah review milestone applies the same per-entry specification approval gate and layered policy as ah milestone complete, including for an already completed target.
+      commits: pending
+      approval: pending
+    - spec: specs/Configuration.md
+      sections: [milestones] Section
+      summary: Documents the [milestones] spec-approval key ("required" by default, or "advisory") that selects whether pending Spec Changes entries refuse milestone completion.
+      commits: pending
+      approval: pending
+    - spec: specs/Spec-Index-Agent.md
+      sections: Workspace Index; ah spec bootstrap-index
+      summary: Operator approved .result/fm1-bootstrap-index-proposal.md as written, including explicit --output outside the workspace. Governing amendment and implementation remain pending after the isolated configuration change.
+      commits: pending
+      approval: approved 2026-11-04 by operator (relayed by fm-mgr)
+    - =specs/Repository-Layout.md= (`ah-lib/specs/{milestones-file,manager-journal}.schema.toml`)
+
+*** Deliverables
+    - [X] Add configuration structs in `crates/ah-config-types/src/lib.rs` and wire them into `crates/config-core/src/schema.rs` (and `crates/ah-cli/src/config.rs`) matching `specs/Manager-Agent.md` §Configuration:
+      - `[manager_agent.context]`: `workspace-index-path = ".ah/workspace-index.md"`, `manager-journal-dir = ".ah/manager-journal"`, `manager-behavior-paths = ["AGENTS.md", ".ah/manager"]`.
+      - `[manager_agent.autonomy]`: `autonomy-doc-path = ".ah/autonomy.md"`.
+      - `[fleet_manager]`: `enabled = false`, `workspaces = ["*"]`, `context-token-budget = 200000`, `manager-journal-window-tokens = 40000`, `conversation-stickiness-secs = 1800`, `agent = "claude"`, `model = "opus"`.
+      - `[manager_agent.campaign]`: `context-token-budget = 150000`, `manager-journal-window-tokens = 30000`, `conversation-stickiness-secs = 1800`.
+      - `[manager_agent.distillation]`: `mode = "both"` (`"fork" | "inline" | "both" | "off"`), `approval = "post-hoc-review"` (`"post-hoc-review" | "require-approval"`).
+    - [ ] Develop **`oq`** and **`oq-core`** in the standalone public repository **`github.com/agent-harbor/oq`** (`oq-core` Rust crate + `oq` CLI binary + WASM/TS bindings), consume it in `agent-harbor`, and author Agent Harbor's two declarative Org schemas in `ah-lib/specs/milestones-file.schema.toml` (new) and `ah-lib/specs/manager-journal.schema.toml` (new, loaded via `ah-lib-loader` and overridable via `--ah-lib-overlay`):
+      - `agent-harbor/oq` core capabilities: `oq query <expr> <file.org>` (selecting sections, `:PROPERTIES:` drawers, checkboxes, Org tables, and YAML-like description list items), `oq set -i <expr> <file.org>` (lossless in-place edits preserving surrounding formatting), and `oq validate --schema <schema.toml> <file.org>`.
+      - `ah-lib/specs/milestones-file.schema.toml`: declaratively specifies document modes (inline `.milestones.org`, indexed wiki root, split detail page, refinement ledger), title suffixes, required/allowed top-level sections, `* Document` and `* Introduction` `:PROPERTIES:` keys, milestone `:status:` enum, required subsections (`Deliverables`, `Verification`), allowed subsection prefixes (`Spec Changes`, `Implementation Details`, `Key Source Files`, `Outstanding Tasks`, `Modules to Study`, etc.), prohibited section names (`Overview`, `Approach`, `Timeline`, `Dependencies`, `Future Work`), and structured list-item schemas (`*** Verification` and `*** Spec Changes`). Refactor `crates/ah-cli/src/lint/rules.rs` (`check_title`, `check_required_sections`, `check_document_properties`, `check_introduction_properties`, `check_milestones`, `check_no_prohibited_sections`) and `js-libs/milestones-file/src/parser.ts` to delegate structural validation and parsing to `oq-core` + `milestones-file.schema.toml` instead of maintaining duplicate custom Org parsers and hardcoded rule arrays inside Agent Harbor.
+      - `ah-lib/specs/manager-journal.schema.toml`: declaratively specifies required/optional `:PROPERTIES:` keys, allowed enums/patterns (`:SCOPE:` in `["fleet", "campaign", "repo"]`), conditional property rules (`:CAMPAIGN:` required when `:SCOPE: campaign`; `:REPOS:` required when `:SCOPE: repo`; `:REFS:` non-empty coordinate list), and body line limits (`max_lines = 12`, warning above `6`), wrapped in `crates/ah-domain-types/src/manager_journal.rs` (new) and `packages/workflow-sdk/src/manager-journal.ts` (new).
+    - [ ] Register `manager-journal-entry` in `ALL_RULES` (`crates/ah-cli/src/lint/rules.rs` and `crates/ah-cli/src/lint.rs`):
+      - `manager-journal-entry`: invokes `oq_core::validate` via `ah_domain_types::manager_journal::validate_journal_entry` (driven by `manager-journal.schema.toml`) on `.ah/manager-journal/**/*.org` files.
+    - [X] Implement and verify the approved per-entry specification approval gate in `crates/ah-cli/src/milestone.rs`; an M0/FM0 checkbox is not an approval requirement.
+    - [ ] Extend `crates/ah-cli/src/spec.rs` and `ah-lib/workflows/spec.ts` with `ah spec bootstrap-index [--workspace <path>] [--output <path>]` (handling `"bootstrap-index"` alongside `"status"` in `SpecArgs` while preserving positional `ah spec [<target>]`), which scans the workspace root repository and inner project repositories (`README*`, `specs/`, `ah-lib/specs/`) to deterministically generate or refresh `.ah/workspace-index.md` (`# Part 1 — Workspace & Project Overview` + `# Part 2 — Specification Index`) and `.ah/manager-journal/standing-state.org`.
+
+*** Verification
+    - test_name: test_manager_config_sections_deserialization_and_defaults
+      file: crates/ah-config-types/src/lib.rs
+      description: Unit test in crates/ah-config-types and crates/config-core/src/schema.rs verifying default values and custom TOML overrides for [manager_agent.context], [manager_agent.autonomy], [fleet_manager] (200000/40000/1800), [manager_agent.campaign] (150000/30000/1800), and [manager_agent.distillation].
+      status: passed
+      falsifying_mutation: Changing [fleet_manager] context-token-budget default from 200000 to 120000 fails the assertion
+      negative_control: Both actual schemas reject an unknown context key, malformed new-table values and invalid enums, with relevant path diagnostics; null/absent optional parents and existing LLM policy remain accepted.
+      vacuity_guard: Literal defaults and overrides are asserted through production types; a separate null-parent counterfactual reaches a behavior failure after successful canonical schema regeneration.
+    - test_name: test_manager_configuration_layered_loading_and_cli
+      file: crates/ah-cli/tests/manager_configuration.rs
+      description: Real file-layer merging, CLI typed accessors and ah config get verify each precedence stage, journal inheritance, retained LLM-policy/loop keys and null overlay no-op/absent-parent semantics; invalid explicit files fail with path diagnostics.
+      status: passed
+      vacuity_guard: Non-default values identify user, repo, repo-user, explicit config and flag contributions; each CLI command checks its actual status and output.
+      negative_control: Unknown context key and invalid distillation enums each reject the same otherwise valid explicit config file.
+    - test_name: test_oq_declarative_milestones_and_journal_schema_parity_and_overlay
+      file: crates/ah-domain-types/src/manager_journal.rs
+      description: Unit test verifying that `oq_core` loads both `ah-lib/specs/milestones-file.schema.toml` and `ah-lib/specs/manager-journal.schema.toml`, supports `oq` query/mutation expressions on `.milestones.org` and `.ah/manager-journal/*.org` fixtures, produces 100% identical diagnostics to the existing `.milestones.org` lint suite across inline, wiki-root, split-page, and refinement-ledger fixtures, and enforces custom property/subsection rules when supplied via an `--ah-lib-overlay` schema without recompiling Rust.
+      status: pending
+      vacuity_guard: Asserts exact rule IDs, line numbers, and parsed properties across both `.milestones.org` and `.ah/manager-journal/*.org` fixtures
+    - test_name: test_manager_journal_org_validator_rejects_missing_refs_and_bloated_body
+      file: crates/ah-domain-types/src/manager_journal.rs
+      description: Rejection twin using the same entry fixture with one mutated property per case: missing :REFS:, :SCOPE: campaign without :CAMPAIGN:, :SCOPE: repo without :REPOS:, and a 20-line raw transcript body each fail with a specific diagnostic.
+      status: pending
+    - test_name: test_milestone_per_entry_spec_approval_gate
+      file: crates/ah-cli/src/milestone.rs
+      description: Domain test of the per-entry specification approval gate over a real Org fixture: pending non-editorial changes reject completion in required mode and are reported in advisory mode, approved/editorial changes satisfy it (including in a second Spec Changes section), malformed approvals (signed/extended years, non-calendar dates, missing fields, duplicates, embedded examples) are rejected, and a checked M0 neither approves nor is required for approval.
+      status: passed
+      falsifying_mutation: Bypassing the required-mode pending check fails the rejection assertion
+    - test_name: test_milestone_per_entry_spec_approval_real_cli
+      file: crates/ah-cli/tests/milestone_spec_approval.rs
+      description: Real compiled CLI test of ah milestone complete/check and ah review milestone with layered and explicit configuration: pending entries refuse completion with the file unchanged, approved/editorial entries complete it, advisory mode reports pending entries, malformed dates and invalid configuration are rejected, and a checked M0 does not approve M1.
+      status: passed
+    - test_name: e2e_cli_spec_bootstrap_index_and_ah_lint_journal
+      file: crates/ah-cli/tests/spec_bootstrap_and_journal_lint.rs
+      description: Higher-layer CLI integration test running `ah spec bootstrap-index` on a multi-repo fixture workspace, verifying `.ah/workspace-index.md` and `.ah/manager-journal/standing-state.org` are created, and running `ah lint` on both valid and invalid journal entries and milestone files.
+      status: pending
+      vacuity_guard: Asserts `.ah/workspace-index.md` contains both `# Part 1` and `# Part 2` headings and links every fixture spec file
+
+*** Implementation Details
+    - Configuration (deliverable 1) is signed and published on =origin/agents= as =a52db5fb6bab5e1761c0f59aabb86d70834a69ad= (record-store lock =274ecb183c=). It shares the Manager context/autonomy/campaign/distillation/fleet and existing LLM-policy types between build-time and runtime schemas, adds CLI typed accessors, and inherits the fleet journal path from the configured context path. Both named configuration tests and the real layered-loading CLI test pass.
+    - Per-entry specification approval gate (operator decision 2026-11-04; the M0/FM0 checkbox graduation gate is retired): =[milestones] spec-approval= (="required"= default, or ="advisory"=) is a string-only =SpecApprovalMode= in =crates/ah-config-types/src/milestones.rs=, wired into both config schemas and =specs/config.schema.expected.json=. =crates/ah-cli/src/milestone.rs= parses every list entry of each direct =Spec Changes*= subsection (record paragraphs only; nested blocks/lists cannot grant approval), requires =spec=/=summary=/=commits=/=approval=, rejects duplicate fields and malformed approvals in both modes, and accepts only =pending=, =editorial= or =approved YYYY-MM-DD by <who> (feedback <id>)= / =(relayed by <relay>)=. The date must be ten ASCII characters naming a real calendar day; signed/extended years and non-calendar dates are rejected. =ah milestone complete= and =ah review milestone= apply the gate to the target (including an already-completed target); =ah milestone check= applies it to completed milestones only. The governing contract is amended in =ah-lib/specs/Milestones-Files.md= § Review Record, =specs/CLI/milestone.md=, =specs/CLI/review.md= and =specs/Configuration.md= § =[milestones]=; =--diff-base= remains proposed and is marked NOT IMPLEMENTED.
+    - Retained 2026-11-03 integration drafts (not current-tree acceptance): Rust and npm consumed public oq at =a50a4e323e97a338772e04d0eb63171bc915baae=; the draft adds both declarative Org schemas, the native Manager Journal wrapper and official-WASM workflow helpers, and retires the TypeScript general Org driver (kept only as a frozen test oracle). The 31 deferred draft paths remain in retained stash =2e7420b3d0c761ce022876e5be4b50071522092a=.
+
+*** Outstanding Tasks
+    - [X] Configuration published on =origin/agents= as =a52db5fb6bab5e1761c0f59aabb86d70834a69ad= with record-store lock =274ecb183c=.
+    - [ ] Land the per-entry approval gate through independent review and a source commit; then replace =commits: pending= in the Milestones-Files.md Spec Changes entry with the real commit.
+    - [ ] Obtain operator approval for the pending =specs/CLI/milestone.md=, =specs/CLI/review.md= and =specs/Configuration.md= Spec Changes entries (async feedback request); FM1 cannot complete while they are pending.
+    - [ ] Convert FM1's three unstructured Spec Changes entries (=specs/Manager-Agent.md=, =specs/Spec-Index-Agent.md=, =specs/Repository-Layout.md=) into structured records once their amendments land; the gate rejects unstructured entries. Completed FM0 and FM1P also carry unstructured entries, so =ah milestone check= on this file fails gate 4 until they are converted.
+    - [ ] Consume verified FM1P revision =fb039741fdb769aa62fb90ef61d9a7bf5ca4a0cc= in the final AH Rust/npm pins and validate parser/schema/CLI integration (oq integration).
+    - [ ] Before journal acceptance, reconcile the retained 12-line/warn-above-6 journal draft with the governing 2–6 body-line contract and route discovery through custom journal paths.
+    - [ ] Resume the AH Markdown-example exemption over oq keyword data and fix the closing-fence suppression bug with positive/rejection twins; never add Markdown masking or altered heading semantics to oq.
+    - [ ] Amend the governing bootstrap-index contract and implement the operator-approved =.result/fm1-bootstrap-index-proposal.md= as written (explicit =--output= outside the workspace, optional oracle preservation, unchanged existing manual journal bytes).
+    - [ ] Coordinate the reusable Windows Rust WASM standard-library prerequisite in its owning toolchain source and reconcile the platform consumer lock graph through its repository rules.
+    - [ ] Run the remaining FM1 package, CLI, parser, typecheck, lint and hook gates for the oq/journal/bootstrap work, then review independently before marking those deliverables complete.
+
+*** Modules to Study & Entry Points
+    - =crates/ah-config-types/src/lib.rs= & =crates/config-core/src/schema.rs= — Configuration types and schema validation
+    - =crates/ah-config-types/src/manager.rs= — Shared Manager/fleet types, defaults, nullable parent schemas and journal-path inheritance
+    - =crates/ah-domain-types/src/lib.rs= & =js-libs/milestones-file/src/parser.ts= — Shared domain types crate and TypeScript Org milestone parser
+    - =crates/ah-cli/src/lint/rules.rs= & =crates/ah-cli/src/lint/parser.rs= — `ALL_RULES` registry and Org milestone parser
+    - =crates/ah-cli/src/milestone.rs= — `ah milestone validate` implementation
+    - =crates/ah-cli/src/spec.rs= & =ah-lib/workflows/spec.ts= — `ah spec` CLI subcommand and workflow
+
+*** Key Source Files
+    - =crates/ah-config-types/src/manager.rs= — Shared Manager settings, defaults and fleet journal path inheritance
+    - =crates/ah-config-types/src/llm_policy.rs= — Existing Manager policy API re-exports
+    - =crates/config-core/build.rs= — Checked-in schema generation from shared Manager types
+    - =specs/config.schema.expected.json= — Generated configuration schema snapshot
+    - =crates/ah-config-types/src/milestones.rs= — =[milestones]= policy, including =spec-approval=
+    - =crates/ah-cli/tests/milestone_spec_approval.rs= — Real-CLI per-entry approval gate coverage (fixture in =crates/ah-cli/tests/fixtures/per-entry-spec-approval.milestones.org=)
+    - =crates/ah-cli/src/config.rs= — CLI typed Manager configuration views
+    - =crates/ah-cli/tests/manager_configuration.rs= — Real layered-loading and CLI positive/rejection coverage
+    - =ah-lib/specs/milestones-file.schema.toml= (new)
+    - =ah-lib/specs/manager-journal.schema.toml= (new)
+    - =crates/ah-config-types/src/lib.rs=
+    - =crates/config-core/src/schema.rs=
+    - =crates/ah-domain-types/src/manager_journal.rs= (new)
+    - =js-libs/milestones-file/src/parser.ts=
+    - =packages/workflow-sdk/src/manager-journal.ts= (new)
+    - =crates/ah-cli/src/lint/rules.rs=
+    - =crates/ah-cli/src/milestone.rs=
+    - =crates/ah-cli/src/spec.rs=
+    - =ah-lib/workflows/spec.ts=
+    - =crates/ah-cli/tests/spec_bootstrap_and_journal_lint.rs= (new)
+
+** FM2: File-Group Delta Watchers, Cross-Agent Context Cloning & Notification Routing
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FM1
+   :complexity: large
+   :END:
+
+   /Superseded in part (operator decision, 2026-11-13; =specs/Manager-Agent.md= =FM-AREQ23=, =FM-AREQ25=): there is no long-lived Manager session to deliver file-group deltas into; a new entry or edit reaches the next spawn's seed (§ The seed). Re-plan against the spawn model before starting./
+
+   Implement the Three-Part Manager Context file watchers and startup hash reconciliation (`manager_journal.entry`, `workspace_index.delta`, `manager_behavior.delta`), extend `ah agent monitor` with `--until-event` and `--scope <all|fleet|campaign:<slug>|repo:<name>>` across both SQLite and the sandbox drain socket, add turn-boundary re-arming in `llm-api-proxy`, and implement cross-agent `--seed-from <session-id|@alias>` context cloning (`FM-AREQ8`, `FM-AREQ12`).
+
+*** Spec Changes
+    - =specs/Agent-Notification-Channel.md= (`§Manager Context File-Group Producers`, `§Single-Turn Wake Mode`)
+    - =specs/Manager-Agent.md= (`FM-AREQ8`, `FM-AREQ12`, `§Keeping the Cached Prefix Fresh via ah agent monitor`)
+    - =specs/Session-Forking.md= (`§Cross-Agent Context Cloning (--seed-from)`)
+
+*** Deliverables
+    - [ ] Extend `crates/ah-notification-routing/src/agent_admission.rs` (`AdmissionClass::MessagesAddressedToThisAgent` or dedicated `AdmissionClass::ManagerArtifactDeltas`, updating `registration_admits_exactly_the_spec_classes_and_kinds`) and `crates/ah-notification-routing/src/agent_session_producers.rs` with three producers backed by both a debounced (200 ms) `notify` watcher in the host session supervisor AND persisted per-file content hashes/mtimes in SQLite (so file edits that occur between single-turn `ah agent monitor --until-event` invocations are reconciled immediately on startup):
+      - `ManagerJournalEntryProducer`: watches `<manager-journal-dir>/`, validates new/updated `.org` files via `ah_domain_types::manager_journal::validate_journal_entry`, and emits `manager_journal.entry` carrying `:SCOPE:`, `:CAMPAIGN:`, `:REPOS:`, `:REFS:`, and the entry body.
+      - `WorkspaceIndexDeltaProducer`: watches `<workspace-index-path>` and emits `workspace_index.delta` with a compact unified diff.
+      - `ManagerBehaviorDeltaProducer`: watches `AGENTS.md`, `.ah/manager/`, and `.ah/autonomy.md` and emits `manager_behavior.delta`.
+    - [ ] Extend `crates/ah-cli/src/agent/monitor.rs` and `crates/ah-notification-routing/src/drain_endpoint.rs` (`DrainOp::Read`) with:
+      - `--until-event`: blocks until at least one matching event arrives (or returns immediately if unread events since `--since <cursor>` already exist), prints the batch + `cursor: <seq>`, and exits `0`.
+      - `--scope <selector>`: accepts `all` (for `@fleet-manager`, matching all scopes) or comma-separated selectors `fleet`, `campaign:<plan-slug>`, `repo:<repo-name>` (for `@<plan-slug>`, matching `:SCOPE: fleet`, `:CAMPAIGN: <plan-slug>`, or `:REPOS:` intersecting `<repo-name>`). Works identically over direct SQLite (`open_session_pool`) and the sandbox Unix drain socket (`run_through_endpoint`).
+    - [ ] Extend `MonitorBootstrapSpec` in `crates/ah-domain-types/src/monitor_bootstrap.rs` and `MonitorBootstrap` in `crates/llm-api-proxy/src/monitor_bootstrap.rs` with `MonitorRearmPolicy` (`min_interval`, `max_rearms`, `until_event_cursor`): re-inject `toolu_agentharbor_monitor_rearm_<n>` on subsequent proxy requests **only** when the transcript's last `ah agent monitor --until-event` `tool_use` already has its matching `tool_result` and no tool call is in flight.
+    - [ ] Implement `--seed-from <session-id|@alias>` across `crates/ah-cli/src/common_agent_flags.rs`, `crates/ah-agents/src/agent_fork/mod.rs`, and `crates/ah-core/src/session_forker.rs`:
+      - Same-agent, same-model: native transcript fork preserving the upstream prompt cache (`prompt_cache_preserved = true`).
+      - Different agent or model: translate the source session's canonical `SessionEvent` timeline into the target agent's native session format (`crates/ah-agents/src/agent_fork/cross_agent.rs` (new)) and emit a `SessionSeeded` event with `source_session_id`, `source_agent`, `target_agent`, and `prompt_cache_preserved: false`.
+
+*** Verification
+    - test_name: test_file_group_producers_and_startup_hash_reconciliation
+      file: crates/ah-notification-routing/src/agent_session_producers.rs
+      description: Unit test verifying that creating a valid `.ah/manager-journal/2026/10/2026-10-28T12-00-00Z-m1.org` emits `manager_journal.entry`, modifying `.ah/workspace-index.md` emits `workspace_index.delta`, and modifying a file while the watcher is stopped still emits the delta event on startup hash reconciliation.
+      status: pending
+      falsifying_mutation: Skipping startup hash comparison against SQLite state drops edits made while `--until-event` was exited
+      negative_control: Writing an invalid `.org` file without `:REFS:` emits a lint warning and does NOT emit `manager_journal.entry`
+    - test_name: test_monitor_until_event_and_scope_filtering_sqlite_and_drain_socket
+      file: crates/ah-cli/src/agent/monitor.rs
+      description: Integration test verifying `ah agent monitor --until-event --scope campaign:auth,repo:api,fleet` receives `fleet`, `campaign:auth`, and `repo:api` entries while filtering out `campaign:billing` and `repo:webui` entries across both direct SQLite and Unix drain-socket paths, whereas `--scope all` receives all entries.
+      status: pending
+      vacuity_guard: Asserts exact event count and cursor advancement on both transport paths
+    - test_name: test_monitor_bootstrap_rearms_only_after_completed_until_event_tool_result
+      file: crates/llm-api-proxy/src/monitor_bootstrap.rs
+      description: Unit test verifying `MonitorBootstrap` re-arms `toolu_agentharbor_monitor_rearm_1` after the previous `--until-event` tool_use has a matching tool_result, respects `min_interval` and `max_rearms`, and does NOT inject mid-turn while another tool call is pending.
+      status: pending
+      negative_control: A request carrying an unresolved tool_use or within min_interval receives zero synthetic monitor tool calls
+    - test_name: test_cross_agent_seed_from_timeline_translation
+      file: crates/ah-agents/src/agent_fork/cross_agent.rs
+      description: Unit test verifying a multi-turn Claude session timeline is translated into Codex and Gemini native session formats with system context, tool summaries, and assistant turns preserved.
+      status: pending
+      falsifying_mutation: Dropping tool-result turns from the translator fails the turn-count and content assertions
+    - test_name: e2e_seed_from_same_and_cross_agent
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/agent_fork.rs
+      description: Higher-layer E2E test extending `tests/e2e-tests/acp-client-runs-scenario/tests/agent_fork.rs` verifying `ah task --seed-from <id>` clones context both within the same agent (`prompt_cache_preserved: true`) and across different agent types (`prompt_cache_preserved: false`).
+      status: pending
+      allowed_mocks: LLM API Proxy scenario mock for the LLM only
+
+*** Modules to Study & Entry Points
+    - =crates/ah-notification-routing/src/agent_admission.rs= & =agent_session_producers.rs= — Notification admission classes and producers
+    - =crates/ah-notification-routing/src/drain_endpoint.rs= — Sandbox Unix socket drain endpoint
+    - =crates/ah-cli/src/agent/monitor.rs= — `ah agent monitor` CLI
+    - =crates/ah-domain-types/src/monitor_bootstrap.rs= & =crates/llm-api-proxy/src/monitor_bootstrap.rs= — Proxy monitor bootstrap and re-arming
+    - =crates/ah-agents/src/agent_fork/mod.rs= & =crates/ah-core/src/session_forker.rs= — Session forking and seeding
+
+*** Key Source Files
+    - =crates/ah-notification-routing/src/agent_admission.rs=
+    - =crates/ah-notification-routing/src/agent_session_producers.rs=
+    - =crates/ah-notification-routing/src/drain_endpoint.rs=
+    - =crates/ah-cli/src/agent/monitor.rs=
+    - =crates/ah-domain-types/src/monitor_bootstrap.rs=
+    - =crates/llm-api-proxy/src/monitor_bootstrap.rs=
+    - =crates/ah-cli/src/common_agent_flags.rs=
+    - =crates/ah-agents/src/agent_fork/mod.rs=
+    - =crates/ah-agents/src/agent_fork/cross_agent.rs= (new)
+    - =crates/ah-core/src/session_forker.rs=
+    - =tests/e2e-tests/acp-client-runs-scenario/tests/agent_fork.rs=
+
+** FM3: Two-Tier Persistent Manager, Initiative Pipeline, Conflict Detection & Reorganization
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FM2
+   :complexity: large
+   :END:
+
+   /Superseded in part (operator decision, 2026-11-13; =specs/Manager-Agent.md= =FM-AREQ23=, =FM-AREQ25=): the fleet and campaign managers are no long-lived sessions; each event spawns one from the journal, and what holds a role, its alias and its registry entry is open (=specs/Manager-Agent.md= § Manager Roles). Re-plan against the spawn model before starting./
+
+
+   Implement the Two-Tier Persistent Manager hierarchy (`@fleet-manager` and `@<plan-slug>`), the 4-stage Initiative Pipeline (`Specify -> Approve -> Plan -> Assign`, `FM-AREQ1`), cross-campaign conflict/duplication detection (`FM-AREQ2`), proactive fleet operational problem solving (`FM-AREQ3`), milestone-bounded campaign autonomy and completion gates (`FM-AREQ4`), dynamic management reorganization (`ah manager assign|list|retire` and self-organization, `FM-AREQ5`, `FM-AREQ19`), sticky conversations (`FM-AREQ30`), and provenance-logged cross-session steering (`FM-AREQ31`). Supersedes `2026-10-06-Enabled-Practices.milestones.org#EP12`.
+
+*** Spec Changes
+    - =specs/Manager-Agent.md= (`FM-AREQ1`..`FM-AREQ5`, `FM-AREQ14`, `FM-AREQ19`, `FM-AREQ30`, `FM-AREQ31`, `§Two-Tier Hierarchy`, `§Zero-Compaction Windowed Rollover`)
+    - =specs/CLI/manager.md= (`ah manager assign`, `ah manager list`, `ah manager retire`)
+
+*** Deliverables
+    - [ ] Implement the persistent Manager session lifecycle and zero-compaction rollover controller in `crates/ah-manager-agent/src/session_lifecycle.rs` (new) and `crates/ah-manager-agent/src/decision/context.rs` + `prompt.rs` (wired into `crates/ah-rest-server/src/session_delivery.rs`):
+      - Assemble the cached prefix from `.ah/workspace-index.md`, `manager-behavior-paths`, `.ah/autonomy.md` (falling back to `ah-lib/roles/default-autonomy.md`), and the chronologically ordered tail of `.ah/manager-journal/` within `manager-journal-window-tokens` (`40000` for `[fleet_manager]`, `30000` for `[manager_agent.campaign]`).
+      - Populate `manager_journal_dir`, `operator_response_latency`, and `concurrent_user_sessions` in `DecisionContext` and substitute them across `ah-lib/agents/manager/Heartbeat-Decision.md`, `Answer-Implementer-Question.md`, and `Feedback-Recommendation.md`.
+      - Enforce zero-compaction rollover: when a canonical Manager session exceeds `context-token-budget` (`200000` for `@fleet-manager`, `150000` for `@<plan-slug>`), run one final handoff turn that updates `.ah/manager-journal/standing-state.org` and writes a rollover entry before starting a fresh session with the re-windowed prefix.
+    - [ ] Implement the 4-stage Initiative Pipeline (`FM-AREQ1`) and Milestone-Bounded Campaign Autonomy (`FM-AREQ4`) in `crates/ah-manager-agent/src/initiative.rs` (new) and `crates/ah-rest-server/src/handlers/milestones.rs`:
+      - Stage 1 (`Specify`): launch a spec session on a feature branch to author/update specs and `AREQs`.
+      - Stage 2 (`Approve`): surface the spec diff for operator approval before planning begins.
+      - Stage 3 (`Plan`): once approved, launch a planning session to author `milestones/<plan>.milestones.org` with `*** Spec Changes`, `*** Deliverables`, and `*** Verification`.
+      - Stage 4 (`Assign`): bind `:manager: @<plan-slug>` in the `.milestones.org` header and spawn/assign the `@<plan-slug>` Campaign Manager.
+      - Enforce `FM-AREQ4`: `@<plan-slug>` autonomously advances in-scope milestones, retries, and review fixes, but escalates out-of-scope architectural or milestone-reordering changes to `@fleet-manager` or the operator, and cannot mark a milestone `:status: completed` until every deliverable is `[X]`, every verification test passes, and `ah review milestone <ID>` succeeds.
+    - [ ] Implement Cross-Campaign Duplication/Conflict Detection (`FM-AREQ2`), Proactive Operational Problem Solving (`FM-AREQ3`), and Provenance-Logged Cross-Session Steering (`FM-AREQ31`):
+      - Subscribe `@fleet-manager` to the workspace feed (`crates/ah-rest-server/src/workspace_feed.rs`); detect overlapping modified file paths or conflicting spec edits across concurrent campaigns and send a deduplicated (`(event, recipient)`) steering message via `ah agent command message` citing both sessions/commits.
+      - When `@fleet-manager` receives a `CapacityAlert` (disk pressure), account exhaustion/logout event, or repeated worker stall, autonomously spawn a scoped disk-cleanup task (`Task-Resource-Management.md`), notify affected `@<plan-slug>` managers of account cooldowns, and escalate interactive login/credential steps to the operator.
+      - Record every cross-session steering message with `sender_session_id`, `sender_alias`, `reason`, and cited `:REFS:` in the target session's timeline and in a Manager Journal entry (`FM-AREQ31`).
+    - [ ] Implement Dynamic Management Reorganization (`FM-AREQ5`, `FM-AREQ19`) and Conversation Stickiness (`FM-AREQ30`) in `crates/ah-cli/src/manager.rs`:
+      - Implement the exact CLI commands from `specs/CLI/manager.md`:
+        - `ah manager assign <SESSION_ID|@ALIAS> --role <fleet|campaign> [--plan <FILE>...] [--alias <NAME>] [--workspace <ID>...]` (supporting assigning one or multiple `.milestones.org` plans to merge sibling campaigns, or promoting an existing session ID to manager).
+        - `ah manager list [--tree] [--json]`.
+        - `ah manager retire <SESSION_ID|@ALIAS> [--handover <SESSION_ID|@ALIAS>]` (flushing final state to `.ah/manager-journal/` and handing governed plans to `<handover>` or `@fleet-manager`).
+      - Support self-organization (`FM-AREQ19`): when a campaign exceeds ~4 concurrent tasks or spans multiple repos, `@fleet-manager` can spawn and assign a dedicated `@<plan-slug>` manager or ad-hoc domain oracle (`Persistent-Agents.md`) and retire it on completion.
+      - Keep operator/channel conversations sticky to the active Manager fork for `conversation-stickiness-secs` (default `1800`s) before folding conclusions back via a Manager Journal entry (`FM-AREQ30`).
+
+*** Verification
+    - test_name: test_manager_context_windowing_and_zero_compaction_rollover
+      file: crates/ah-manager-agent/src/session_lifecycle.rs
+      description: Unit test verifying that `assemble_manager_prefix` includes `.ah/workspace-index.md`, behavior files, `standing-state.org`, and the newest `.org` journal entries fitting within `manager-journal-window-tokens` (40k fleet / 30k campaign), and triggers a rollover handoff when `context-token-budget` (200k / 150k) is reached.
+      status: pending
+      falsifying_mutation: Using mid-session compaction instead of spawning a fresh rollover session fails the session-lineage assertion
+      negative_control: An older journal entry carrying `:SUPERSEDES:` is replaced by its superseding entry while `standing-state.org` is never dropped
+    - test_name: test_initiative_pipeline_and_milestone_autonomy_bounds
+      file: crates/ah-manager-agent/src/initiative.rs
+      description: Unit test verifying the 4-stage pipeline (`Specify -> Approve -> Plan -> Assign @<plan-slug>`) blocks `Plan` until `Approve` is recorded, rejects `complete_milestone` when a deliverable is `[ ]` or a verification test failed, and escalates an out-of-scope milestone addition to `@fleet-manager` (`FM-AREQ1`, `FM-AREQ4`).
+      status: pending
+      vacuity_guard: Asserts `:manager: @<plan-slug>` is written to the `.milestones.org` header at Stage 4 and the completion gate cites the exact unchecked deliverable
+    - test_name: test_cross_campaign_conflict_detection_and_operational_remediation
+      file: crates/ah-manager-agent/src/session_lifecycle.rs
+      description: Unit test verifying `@fleet-manager` detects two campaigns modifying the same file path in `workspace_feed`, sends a deduplicated `ah agent command message` citing both sessions (`FM-AREQ2`, `FM-AREQ31`), and spawns a scoped cleanup task on disk `CapacityAlert` while escalating credential login to the operator (`FM-AREQ3`).
+      status: pending
+      negative_control: Re-emitting the identical conflict event for the same `(event, recipient)` pair sends zero duplicate steering messages
+    - test_name: test_cli_manager_assign_merge_list_and_retire_with_handover
+      file: crates/ah-cli/src/manager.rs
+      description: Integration test verifying `ah manager assign @auth --role campaign --plan a.milestones.org --plan b.milestones.org`, `ah manager list --tree --json`, and `ah manager retire @auth --handover @fleet-manager` (`FM-AREQ5`, `FM-AREQ19`).
+      status: pending
+    - test_name: e2e_two_tier_manager_campaign_supervision_and_sticky_conversation
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/manager_two_tier_supervision.rs
+      description: Higher-layer E2E test in `tests/e2e-tests/acp-client-runs-scenario/` verifying `@fleet-manager` and `@<plan-slug>` coordinate a campaign, keep a multi-turn operator conversation sticky within `conversation-stickiness-secs` (`FM-AREQ30`), and log provenance on cross-session steering (`FM-AREQ31`).
+      status: pending
+      allowed_mocks: LLM API Proxy scenario mock for the LLM only
+
+*** Modules to Study & Entry Points
+    - =crates/ah-manager-agent/src/decision/context.rs= & =prompt.rs= — Context and prompt assembly
+    - =crates/ah-rest-server/src/session_delivery.rs= — Persistent session delivery and resumption
+    - =crates/ah-rest-server/src/workspace_feed.rs= — Cross-campaign workspace activity feed
+    - =crates/ah-cli/src/manager.rs= — `ah manager` CLI subcommands
+    - =crates/ah-rest-server/src/handlers/milestones.rs= — Milestone completion gates
+
+*** Key Source Files
+    - =crates/ah-manager-agent/src/session_lifecycle.rs= (new)
+    - =crates/ah-manager-agent/src/initiative.rs= (new)
+    - =crates/ah-manager-agent/src/decision/context.rs=
+    - =crates/ah-manager-agent/src/decision/prompt.rs=
+    - =crates/ah-rest-server/src/session_delivery.rs=
+    - =crates/ah-rest-server/src/workspace_feed.rs=
+    - =crates/ah-cli/src/manager.rs=
+    - =crates/ah-rest-server/src/handlers/milestones.rs=
+    - =ah-lib/agents/manager/Heartbeat-Decision.md=
+    - =ah-lib/agents/manager/Answer-Implementer-Question.md=
+    - =ah-lib/agents/manager/Feedback-Recommendation.md=
+    - =tests/e2e-tests/acp-client-runs-scenario/tests/manager_two_tier_supervision.rs= (new)
+
+** FM4: Fork-from-Main-Manager Execution (--loop smart) & Pre-Teardown Experience Preservation
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FM3
+   :complexity: large
+   :END:
+
+   /Superseded in part (operator decision, 2026-11-13; =specs/Manager-Agent.md= =FM-AREQ23=, =FM-AREQ25=): `--loop smart` spawns a Manager session from the journal at each decision point instead of forking a canonical `@<plan-slug>` session; the Gate-Then-Nudge exit contract and pre-teardown preservation are unaffected. Re-plan against the spawn model before starting./
+
+   Implement the Fork-from-Main-Manager execution model for `--loop smart` across both the native loop driver (`packages/loop-driver/src/strategies/smart-loop.ts`) and the `ah-lib` loop (`ah-lib/loops/implement.ts`), enforce the mandatory Manager Journal exit contract with Gate-Then-Nudge verification (`FM-AREQ12`), and implement pre-teardown experience preservation before any worker or sub-agent session is archived or deleted (`FM-AREQ13`).
+
+*** Spec Changes
+    - =specs/Manager-Agent.md= (`FM-AREQ12`, `FM-AREQ13`, `§Fork-from-Main-Manager Execution (--loop smart)`)
+    - =specs/Long-Horizon-Task-Execution.md= (`§Smart Loop Fork-from-Main-Manager`)
+    - =specs/Milestones-Execution.md= (`§Milestone Transitions via Manager Forks`)
+
+*** Deliverables
+    - [ ] Update `packages/loop-driver/src/strategies/smart-loop.ts`, `packages/loop-driver/src/strategies/planning.ts`, `packages/loop-driver/src/manager-heartbeat.ts`, and `ah-lib/loops/implement.ts` (and unify `crates/ah-cli/src/implement.rs` routing) so that under `--loop smart`:
+      - Instead of spawning stateless `ah claude --non-interactive` subprocesses per heartbeat, every wake evaluation, implementer question, milestone review, and conflict resolution spawns a short-lived fork (`--seed-from @<plan-slug>`) of the canonical Campaign Manager session.
+      - The fork inherits 100% of `@<plan-slug>`'s warm prompt cache (Workspace Index + Behavior Files + Manager Journal) and performs all ground-truth reading (`specs/`, diffs, test logs) inside the disposable fork so the canonical Manager's context stays clean.
+    - [ ] Enforce the **Gate-Then-Nudge** Manager Fork Exit Contract in `crates/ah-manager-agent/src/fork_runner.rs` (new):
+      - When a state-changing Manager fork ends its turn without writing a lint-valid `.ah/manager-journal/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-<slug>.org` entry, the orchestrator sends a follow-up nudge into the fork session instructing it to write the journal entry (up to the retry budget) before falling back to a substrate-synthesized entry (`:CONFIDENCE: substrate-synthesized`).
+    - [ ] Implement Pre-Teardown Experience Preservation (`FM-AREQ13`) in `crates/ah-rest-server/src/handlers/sessions.rs` and `crates/ah-core/src/session_teardown.rs` (new):
+      - Before any worker or sub-agent session is torn down, archived, or its worktree cleaned up, run a teardown distillation hook that checks whether the session produced unrecorded decisions, non-obvious root causes, or environment discoveries, and writes a concise `.ah/manager-journal/<YYYY>/<MM>/<DATETIME>-teardown-<slug>.org` entry (plus `.ah/host-memory/<hostname>.md` only if a host-specific hardware/OS quirk was discovered).
+
+*** Verification
+    - test_name: test_manager_fork_gate_then_nudge_exit_contract
+      file: crates/ah-manager-agent/src/fork_runner.rs
+      description: Gate-Then-Nudge unit test (per `Designing-Automated-Tests.md` §Gate-Then-Nudge Testing): when a state-changing Manager fork finishes Turn 1 without writing a `.ah/manager-journal/` entry, the runner sends a nudge prompt on Turn 2; when Turn 2 writes a valid `.org` entry, the gate passes; when the retry budget is exhausted without an entry, a `:CONFIDENCE: substrate-synthesized` entry is written.
+      status: pending
+      falsifying_mutation: Removing the nudge turn and immediately synthesizing an entry fails the Turn-2 agent-authored entry assertion
+      negative_control: A read-only status-query fork that makes no state change exits cleanly on Turn 1 without a nudge
+    - test_name: test_pre_teardown_hook_preserves_findings_before_session_cleanup
+      file: crates/ah-core/src/session_teardown.rs
+      description: Unit test verifying that tearing down a worker session with an unrecorded root-cause discovery writes a lint-valid `.ah/manager-journal/` teardown entry before the worktree is removed (`FM-AREQ13`).
+      status: pending
+      vacuity_guard: Asserts the teardown `.org` file exists on disk and cites the torn-down `:SESSION_ID:` in `:REFS:` after session deletion completes
+    - test_name: e2e_smart_loop_forks_from_campaign_manager_with_zero_main_context_bloat
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/smart_loop_manager_fork.rs
+      description: Higher-layer E2E test in `tests/e2e-tests/acp-client-runs-scenario/` running a 2-milestone campaign under `--loop smart`, verifying each milestone transition forks from `@<plan-slug>`, reads ground-truth files in the fork, writes a `.ah/manager-journal/` entry, and leaves the canonical `@<plan-slug>` transcript free of fork tool-call bloat.
+      status: pending
+      allowed_mocks: LLM API Proxy scenario mock for the LLM only
+
+*** Modules to Study & Entry Points
+    - =crates/ah-cli/src/implement.rs= — `ah implement` CLI dispatch (`stays_on_the_native_driver` vs engine)
+    - =packages/loop-driver/src/strategies/smart-loop.ts= & =planning.ts= — `SMART` and `PLANNING` strategies
+    - =packages/loop-driver/src/manager-heartbeat.ts= — Heartbeat runner
+    - =ah-lib/loops/implement.ts= — TypeScript implement loop
+    - =crates/ah-rest-server/src/handlers/sessions.rs= — Session deletion/archive lifecycle
+
+*** Key Source Files
+    - =crates/ah-manager-agent/src/fork_runner.rs= (new)
+    - =crates/ah-core/src/session_teardown.rs= (new)
+    - =crates/ah-cli/src/implement.rs=
+    - =packages/loop-driver/src/strategies/smart-loop.ts=
+    - =packages/loop-driver/src/strategies/planning.ts=
+    - =packages/loop-driver/src/manager-heartbeat.ts=
+    - =ah-lib/loops/implement.ts=
+    - =crates/ah-rest-server/src/handlers/sessions.rs=
+    - =tests/e2e-tests/acp-client-runs-scenario/tests/smart_loop_manager_fork.rs= (new)
+
+** FM5: Fork-to-Distill Operator Statement Capture & Post-Hoc Review Sidebar
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FM4
+   :complexity: large
+   :END:
+
+   /Superseded in part (operator decision, 2026-11-13; =specs/Manager-Agent.md= =FM-AREQ23=, =FM-AREQ25=): the distillation step spawns a Manager session from the journal (`Spawn-to-Distill`) instead of forking the Manager's session; the review sidebar is unaffected. Re-plan against the spawn model before starting./
+
+
+   Wire the `Fork-to-Distill` workflow (`ah-lib/agents/manager/Distill-Operator-Message.md`) into `ManagerSituation` and inbound operator message handling to capture durable operator statements into Project `AREQs`, Manager Behavior Files, or Host Memory (`FM-AREQ12`, `FM-AREQ13`), and build the Post-Hoc Review Sidebar (`ReviewRecord`, `Spec Changes` with 1-click Undo / Request Changes via index-free Git plumbing, `Wide-Blast-Radius Changes`, `Deliverables & Verification`, and `Reopen Milestone`) in REST and WebUI (`FM-AREQ7`, `FM-AREQ11`).
+
+   *Scope split (2026-11-05, operator request):* the Review Sidebar part of FM5 (the `ReviewRecord` derivation, the `GET /api/v1/tasks/{id}/review-record` data path, the `ReviewSidebar` WebUI tab set, and the TUI view of the same record) is owned by the review-sidebar fleet session under `agent-upgrades`. `fm-mgr` keeps the Fork-to-Distill half (`ManagerSituation::DistillOperatorMessage`, `crates/ah-manager-agent/src/distill.rs`, and the `[manager_agent.distillation]` routing) and its verification item. Each item below names its owner where the split applies. Fork-to-Distill is not in scope for the review-sidebar session.
+
+   *Review-sidebar progress (2026-11-06):* commit `43414d4a043` (on `agents`) adds the `ReviewRecord` derivation in `crates/ah-rest-server/src/review_record.rs`: path categories, wide-blast-radius files, and the AREQ card diff, with 11 passing unit tests. It covers the data half only. The milestone-parser extension, the review-record endpoint, the git mutations (revert, request-changes, reopen) and `ReviewSidebar.tsx` are not started, so their deliverable boxes stay open. Spec: `specs/Task-Details-Review-Sidebar.md`. Milestone: `milestones/Task-Details-Review-Sidebar.milestones.org` (RS1 done, RS2–RS4 planned).
+
+*** Spec Changes
+    - =specs/Manager-Agent.md= (`FM-AREQ7`, `FM-AREQ11`, `§Capturing Operator Statements (Fork-to-Distill)`, `§Post-Hoc Review Sidebar`)
+    - =specs/Milestones-Execution.md= (`§Milestone Review Record and Post-Hoc Review Sidebar`)
+    - =specs/WebUI-PRD.md= (`§Task & Milestone Review Sidebar`)
+
+*** Deliverables
+    - [ ] Add `ManagerSituation::DistillOperatorMessage` to `crates/ah-manager-agent/src/decision/situation.rs` and `PromptAssembler` (`crates/ah-manager-agent/src/decision/prompt.rs`), and trigger a background `Fork-to-Distill` turn in `crates/ah-manager-agent/src/distill.rs` (new) after every inbound operator message when `[manager_agent.distillation] mode` is `"fork"` or `"both"`:
+      - Route durable statements to the three destinations in strict order: (1) Project `AREQs` (`<NS>-AREQ<n>` in governing `specs/*.md` or `milestones/Authoritative-Requirements.milestones.org`), (2) Manager Behavior Files (`.ah/autonomy.md`, `.ah/manager/*.md`, `AGENTS.md`), (3) Host Memory (`.ah/host-memory/<hostname>.md` — strictly for machine-specific facts, never project/workspace rules).
+      - Honor `[manager_agent.distillation] approval`: under `"post-hoc-review"` (default), commit the edit, write a `.ah/manager-journal/` entry, and record a `SpecChangeItem` in the `ReviewRecord`; under `"require-approval"`, stage a pending distillation proposal without mutating the target file until approved.
+    - [ ] Extend `crates/ah-rest-server/src/milestone_parser.rs` (and `crates/ah-executor-control-proto/src/workspace.rs` for remote executor workspaces) to parse all 3 Milestone Wiki layouts (`Single-File`, `Indexed Root`, `Split-Only Directory` per `ah-lib/specs/Milestones-Files.md`) including `*** Spec Changes`, `*** Deliverables`, `*** Verification` (with `vacuity_guard`, `falsifying_mutation`, `negative_control`), and `*** Key Source Files`, and expose `GET /api/v1/tasks/{id}/review-record` in `crates/ah-rest-server/src/handlers/milestones.rs` (returning 0-LLM-token structured JSON per `FM-AREQ11`).
+    - [ ] Implement safe, index-free Git revert and follow-up actions in `crates/ah-rest-server/src/session_git_mutate.rs` (new, keeping `session_git.rs` strictly read-only) and `crates/ah-rest-server/src/handlers/milestones.rs`:
+      - `POST /api/v1/tasks/{id}/review-record/revert`: uses `git merge-tree --write-tree <head-tree> <commit-tree> <parent-tree>` + `git commit-tree` + `git update-ref` (or `WorkspaceOp::RevertCommit` on remote executors) to revert a spec/distillation commit without touching any active working-tree index; returns HTTP `409 Conflict` with conflicting file paths if later commits conflict.
+      - `POST /api/v1/tasks/{id}/review-record/request-changes`: delivers a targeted follow-up change request to the Manager or worker session via `Session::deliver`.
+      - `POST /api/v1/tasks/{id}/milestones/{m_id}/reopen`: flips `:status: completed` back to `in-progress` and wakes `@<plan-slug>` with the operator's feedback (`FM-AREQ7`).
+    - [ ] Build `webui/shared/src/components/ReviewSidebar.tsx` (new, exported from `webui/shared/src/components/index.ts`) and integrate it into `webui/shared/src/components/TaskDetailsSessionView.tsx`, displaying: (1) **Spec & Behavior Changes** (inline diff + **Undo** and **Request Changes** buttons), (2) **Wide-Blast-Radius Changes**, and (3) **Milestone Deliverables & Verification** (with **Reopen Milestone** button).
+
+*** Verification
+    - test_name: test_fork_to_distill_routing_approval_modes_and_host_memory_prohibition
+      file: crates/ah-manager-agent/src/distill.rs
+      description: Unit test verifying `Fork-to-Distill` routes a product requirement to `<NS>-AREQ<n>`, an autonomy rule to `.ah/autonomy.md`, and a RAM limit to `.ah/host-memory/<hostname>.md`; returns `NO_DISTILLATION_NEEDED` on tactical commands; stages without mutating files under `approval = "require-approval"`; and NEVER writes project/workspace rules to `.ah/host-memory/`.
+      status: pending
+      falsifying_mutation: Allowing project rules into `.ah/host-memory/<hostname>.md` fails the host-memory prohibition assertion
+      negative_control: Distilling a project architecture rule leaves `.ah/host-memory/<hostname>.md` non-existent / byte-identical
+    - test_name: test_milestone_parser_all_three_wiki_layouts_and_review_record
+      file: crates/ah-rest-server/src/milestone_parser.rs
+      description: Unit test verifying `milestone_parser` extracts `SpecChanges`, `Deliverables`, `VerificationItems`, and `KeySourceFiles` across Single-File, Indexed Root, and Split-Only Directory Milestone Wiki layouts with zero LLM calls (`FM-AREQ11`).
+      status: pending
+    - test_name: test_index_free_git_revert_clean_and_409_conflict
+      file: crates/ah-rest-server/src/session_git_mutate.rs
+      description: Unit + rejection-twin test verifying `revert_commit_index_free` cleanly creates a revert commit via `git merge-tree --write-tree` when non-conflicting, and returns `409 Conflict` with conflicting file paths while leaving `HEAD` unchanged when a subsequent commit modified the same lines.
+      status: pending
+      vacuity_guard: Asserts `HEAD` SHA before and after a conflicting revert attempt are identical
+    - test_name: review sidebar scenario
+      file: webui/app/src/test/__tests__/review-sidebar-scenario.test.ts
+      description: Vitest YAML timeline scenario test verifying that when a `Fork-to-Distill` spec change and a completed milestone arrive over SSE, `ReviewSidebar` renders the spec diff, wide-blast-radius files, and verification matrix.
+      status: pending
+    - test_name: e2e_webui_review_sidebar_undo_request_changes_and_reopen
+      file: webui/e2e-tests/tests/review-sidebar.spec.ts
+      description: Playwright E2E test against the WebUI mock server verifying 1-click **Undo**, **Request Changes**, and **Reopen Milestone** in `ReviewSidebar.tsx` (`FM-AREQ7`).
+      status: pending
+      allowed_mocks: WebUI mock server, the established WebUI E2E harness
+
+*** Modules to Study & Entry Points
+    - =crates/ah-manager-agent/src/decision/situation.rs= & =prompt.rs= — `ManagerSituation` enum and prompt assembly
+    - =crates/ah-rest-server/src/milestone_parser.rs= & =handlers/milestones.rs= — Milestone parsing and REST endpoints
+    - =crates/ah-rest-server/src/session_git.rs= — Read-only git inspection (keep read-only; put mutations in `session_git_mutate.rs`)
+    - =webui/shared/src/components/TaskDetailsSessionView.tsx= & =index.ts= — Task-details view and shared component exports
+
+*** Key Source Files
+    - =crates/ah-manager-agent/src/decision/situation.rs=
+    - =crates/ah-manager-agent/src/distill.rs= (new)
+    - =crates/ah-rest-server/src/milestone_parser.rs=
+    - =crates/ah-rest-server/src/session_git_mutate.rs= (new)
+    - =crates/ah-rest-server/src/handlers/milestones.rs=
+    - =webui/shared/src/components/ReviewSidebar.tsx= (new)
+    - =webui/shared/src/components/TaskDetailsSessionView.tsx=
+    - =webui/shared/src/components/index.ts=
+    - =webui/app/src/test/__tests__/review-sidebar-scenario.test.ts= (new)
+    - =webui/e2e-tests/tests/review-sidebar.spec.ts= (new)
+
+** FM6: Bandwidth-Aware Self-Adjusting Autonomy, Answering Timeline & Reboot Resumption
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FM3
+   :external_prereqs: 2026-10-14-Inbox-Prioritization.milestones.org#M2, 2026-10-14-Inbox-Prioritization.milestones.org#M6
+   :complexity: medium
+   :END:
+
+   Implement the Answering Timeline (`--auto-draft`, `--time-to-prepare-draft`, `--time-to-answer`, `--drafter`), Bandwidth-Aware Self-Adjusting Autonomy calibrated to operator response latency (`< 5m`, `5m..30m`, `> 30m`) and concurrent active sessions (`1..=3`, `4..=19`, `>= 20`) (`FM-AREQ14`, `FM-AREQ22`), and automatic post-reboot session resumption (`FM-AREQ29`).
+
+*** Spec Changes
+    - =specs/Manager-Agent.md= (`FM-AREQ14`, `FM-AREQ22`, `FM-AREQ29`, `§The Answering Timeline`, `§Self-Adjusting Autonomy Calibration`)
+    - =specs/Agent-Question-Automation.md= (`§Human-Facing Lifecycle`)
+    - =specs/Session-Lifecycle.md= (`§Automatic Resumption After Host Reboot`)
+
+*** Deliverables
+    - [ ] Add `--auto-draft <on|off>`, `--time-to-prepare-draft <duration|auto>` (default `30s`), `--time-to-answer <duration|auto>`, and `--drafter <campaign-manager|fresh-agent>` to `crates/ah-cli/src/common_agent_flags.rs` and `[manager_agent.autonomy]` config with full layer precedence (`CLI > env > repo-user > repo > user > system > engine default`, where `--auto-draft` defaults to `on` for Manager-driven campaigns and `off` for standalone CLI launches).
+    - [ ] Author `ah-lib/agents/manager/Draft-Answer.md` (new), add `ManagerSituation::DraftAnswer` to `crates/ah-manager-agent/src/decision/situation.rs`, and implement draft preparation and single-evaluation delivery in `crates/ah-rest-server/src/handlers/sessions.rs` and `crates/ah-rest-server/src/handlers/feedback.rs`:
+      - Key draft answers by `(session_id, request_id)` across blocking `AgentQuestion`s, `EndedTurn` items, and async feedback requests (`POST /api/v1/sessions/{id}/questions/{request_id}/draft-answer` and `POST /api/v1/feedback/{id}/draft-answer`).
+      - At `time-to-prepare-draft`, run `Draft-Answer.md` once to produce `DraftAnswer { answer, confidence: SettledBySpec | Judgment | NeedsOperator, category, citations }`. If `confidence == SettledBySpec`, `ConsentBoundary` permits `category`, and `time-to-answer == auto`, deliver immediately (`0s`).
+      - Otherwise attach the draft to the inbox item; when `time-to-answer` fires (integrating with `Inbox-Prioritization#M6` cache-deadline scheduling), if the operator has not intervened, `ConsentBoundary` permits `category`, and `confidence != NeedsOperator`, deliver the already-prepared draft **without** making a second LLM call.
+    - [ ] Implement pure, clock-free `OperatorBandwidthTelemetry` calibration in `crates/ah-manager-agent/src/decision/autonomy.rs` and `context.rs` matching the exact bands in `specs/Manager-Agent.md` §Self-Adjusting Autonomy Calibration:
+      - Operator response latency (EWMA / rolling median): Fast (`< 5m`), Moderate (`5m..=30m`), Slow (`> 30m` or `> time-to-answer`).
+      - Concurrent active user sessions: Hands-on (`1..=3` sessions), Balanced (`4..=19` sessions), High-autonomy (`>= 20` sessions).
+      - Keep `ConsentBoundary::evaluate` (`crates/ah-manager-agent/src/decision/boundary.rs`) as an unconditional hard floor that can never be overridden by high autonomy.
+    - [ ] Implement Automatic Post-Reboot Session Resumption (`FM-AREQ29`) in `crates/ah-rest-server/src/session_recovery.rs`:
+      - On daemon/server startup, detect sessions that were `Running` when the host shut down or rebooted (`interrupted_by_restart = true`), restore their working tree / `AgentHarborFS` snapshot, resume each agent session from its persisted native transcript (`Session::deliver`), and notify `@<plan-slug>` / `@fleet-manager`.
+
+*** Verification
+    - test_name: test_self_adjusting_autonomy_bands_and_consent_boundary_floor
+      file: crates/ah-manager-agent/src/decision/autonomy.rs
+      description: Unit test verifying `< 5m` latency + `1..=3` sessions selects hands-on posture, `5m..=30m` + `4..=19` sessions selects balanced posture, and `> 30m` or `>= 20` sessions selects high-autonomy posture, while `ConsentBoundary` still blocks excluded categories (`SafetyPrompts` and categories absent from `--auto-answer`).
+      status: pending
+      falsifying_mutation: Changing the session band boundary from 20 to 12 fails the 15-session balanced-posture assertion
+      negative_control: Even at 50 concurrent sessions and 2h latency, a question in a category excluded from `--auto-answer` is refused by `ConsentBoundary`
+    - test_name: test_answering_timeline_single_llm_call_and_needs_operator_hold
+      file: crates/ah-manager-agent/src/decision/framework.rs
+      description: Unit test verifying that a `SettledBySpec` draft auto-delivers at `0s` when `time-to-answer = auto`, a `Judgment` draft prepared at `t=30s` is delivered at `t=time-to-answer` without a second LLM invocation, and a `NeedsOperator` draft is held for the human even after `time-to-answer` expires.
+      status: pending
+      vacuity_guard: Asserts LLM call count is exactly 1 across both `t_draft` and `t_answer`
+    - test_name: test_auto_draft_flag_precedence_and_engine_defaults
+      file: crates/ah-cli/src/common_agent_flags.rs
+      description: Unit test verifying `CLI > env > repo-user > repo > user > system > engine default` precedence for `--auto-draft`, `--time-to-prepare-draft`, `--time-to-answer`, and `--drafter`.
+      status: pending
+    - test_name: e2e_post_reboot_automatic_session_resumption
+      file: crates/ah-rest-server/tests/session_reboot_recovery.rs
+      description: Higher-layer crate integration test simulating an unclean daemon restart while two sessions (`Running` and `AwaitingInput`) are active, verifying `session_recovery` automatically resumes the `Running` session with its persisted transcript and leaves `AwaitingInput` parked (`FM-AREQ29`).
+      status: pending
+      vacuity_guard: Asserts `SessionResumed` event with `reason = "host_reboot_recovery"` is recorded in the resumed session's timeline
+
+*** Modules to Study & Entry Points
+    - =crates/ah-manager-agent/src/decision/autonomy.rs= & =boundary.rs= — `AutonomyCurve` and `ConsentBoundary`
+    - =crates/ah-manager-agent/src/decision/situation.rs= & =context.rs= — `ManagerSituation` and `DecisionContext`
+    - =crates/ah-rest-server/src/handlers/sessions.rs= & =handlers/feedback.rs= — Session question and feedback endpoints
+    - =crates/ah-rest-server/src/session_recovery.rs= — Daemon startup session recovery
+    - =crates/ah-cli/src/common_agent_flags.rs= — Precedence-aware CLI flags
+
+*** Key Source Files
+    - =ah-lib/agents/manager/Draft-Answer.md= (new)
+    - =crates/ah-manager-agent/src/decision/autonomy.rs=
+    - =crates/ah-manager-agent/src/decision/boundary.rs=
+    - =crates/ah-manager-agent/src/decision/situation.rs=
+    - =crates/ah-manager-agent/src/decision/context.rs=
+    - =crates/ah-cli/src/common_agent_flags.rs=
+    - =crates/ah-rest-server/src/handlers/sessions.rs=
+    - =crates/ah-rest-server/src/handlers/feedback.rs=
+    - =crates/ah-rest-server/src/session_recovery.rs=
+    - =crates/ah-rest-server/tests/session_reboot_recovery.rs= (new)
+
+** FM7: Deterministic ah session status, ah session rewind & Executive Trajectory Reviews
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FM4
+   :complexity: large
+   :END:
+
+   Implement the zero-token deterministic status, list, and diff commands (`ah session status`, `ah session list`, `ah session diff`, `FM-AREQ11`, `FM-AREQ24`), implement `ah session rewind` to rewind both the workspace filesystem and the agent conversation transcript (`FM-AREQ31`), and wire the scheduled Executive / CEO Trajectory Review workflow (`Executive-Trajectory-Review.md`).
+
+*** Spec Changes
+    - =specs/CLI/session.md= (`ah session status`, `ah session list`, `ah session diff`, `ah session rewind`)
+    - =specs/Manager-Agent.md= (`FM-AREQ11`, `FM-AREQ24`, `FM-AREQ31`, `§Rewinding Invalidated Work`, `§Executive / CEO Scheduled Trajectory Reviews`)
+
+*** Deliverables
+    - [ ] Implement deterministic, zero-LLM-token `ah session status`, `ah session list`, and `ah session diff` in `crates/ah-cli/src/session_cmd.rs` and `crates/ah-rest-server/src/handlers/sessions.rs` (`FM-AREQ11`, `FM-AREQ24`):
+      - `ah session status [SESSION_ID|@ALIAS] [--campaign <SLUG>] [--workspace <ID>] [--fleet] [--problems-only] [--limit <N>] [--verbose] [--json]`: renders the `One-line summary: <active> active, <needs-you> needs-you, <stalled> stalled, <failed> failed` header and the 5-column problem table (`Session | Role / Milestone | Status | Problem | Next action`, default limit `10`).
+      - `ah session list [--waiting] [--campaign <alias>] [--branch <name>] [--priority <level>] [--json]`: renders the scannable table (`ID/ALIAS | STATE | PRIORITY | WARMTH | HOST | BRANCH | AGE | SUMMARY`).
+      - `ah session diff <session-id> [<base>|<milestone-id>] [--stat]`: renders the Git or `AgentHarborFS` diff for the session or specific milestone commit range.
+    - [ ] Implement `ah session rewind <session-id|@alias> --to <turn|moment-id|snapshot-id|commit-sha> [--prompt <text>] [--reason <text>] [--keep-branch-backup]` in `crates/ah-cli/src/session_cmd.rs`, `crates/ah-core/src/session_forker.rs`, and `crates/ah-rest-server/src/handlers/sessions.rs` (`POST /api/v1/sessions/{id}/rewind`, `FM-AREQ31`):
+      - Fix `seed_native_session_for_branch` (`crates/ah-rest-server/src/handlers/sessions.rs:642`) to accept the target `up_to_event_index: usize` resolved from `--to <target>` rather than `timeline.len()`.
+      - When `--keep-branch-backup` is true (default), save the pre-rewind Git `HEAD` to `refs/ah-rewound/<session-id>/<timestamp>` and retain the pre-rewind `AgentHarborFS` snapshot.
+      - Restore the workspace filesystem to the target `AgentHarborFS` snapshot (`state.agentharborfs_snapshots.materialize_snapshot`) or Git commit (`git reset --hard <sha>`), truncate the session's `observed_timeline` and native agent transcript in place via `SessionForker` / `AgentSessionWriter` (or emit `context_reconstruction_warning` when falling back to `RestoreMethod::Replay` for stateless agents), emit `SessionEvent::SessionRewound`, write a Manager Journal entry citing `:SESSION_ID:` in `:REFS:`, and optionally resume with `--prompt <text>`.
+    - [ ] Wire `ah-lib/agents/manager/Executive-Trajectory-Review.md` into `ManagerSituation::ExecutiveTrajectoryReview` (`crates/ah-manager-agent/src/decision/situation.rs` and `prompt.rs`) and add the built-in scheduled workflow `ah-lib/workflows/executive-trajectory-review.ts` (new) + practice extension manifest `ah-lib/extensions/executive-trajectory-review/extension.toml` (new, with `[[schedules]]`) so operators can enable daily/weekly executive trajectory reviews via `ah scheduled-task`.
+
+*** Verification
+    - test_name: test_session_status_list_and_diff_zero_llm_tokens
+      file: crates/ah-cli/src/session_cmd.rs
+      description: Unit test verifying `ah session status --problems-only --limit 10`, `ah session list --waiting`, and `ah session diff <id> M1 --stat` format deterministic output and make zero requests to the LLM API proxy (`FM-AREQ11`, `FM-AREQ24`).
+      status: pending
+      vacuity_guard: Asserts LLM proxy request counter is 0 and output contains the exact `One-line summary:` and 5-column problem table headers
+    - test_name: test_session_rewind_truncates_transcript_and_preserves_backup_ref
+      file: crates/ah-core/src/session_forker.rs
+      description: Unit test in `crates/ah-core/src/session_forker.rs` and `tests/fs-snapshots-test-harness/` verifying that rewinding a 5-turn session to Turn 2 truncates the native transcript to 2 turns, restores the filesystem snapshot to Turn 2, and saves the pre-rewind commit at `refs/ah-rewound/<session-id>/<timestamp>`.
+      status: pending
+      falsifying_mutation: Passing `timeline.len()` instead of `up_to_event_index` to `seed_native_session_for_branch` fails the truncated turn-count assertion
+      negative_control: Rewinding to an unknown turn or commit returns 400 and leaves both the worktree and transcript untouched
+    - test_name: e2e_session_rewind_and_resume_with_updated_premise
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/session_rewind.rs
+      description: Higher-layer E2E test in `tests/e2e-tests/acp-client-runs-scenario/` running a real agent session for 3 turns, executing `ah session rewind <id> --to 1 --prompt "Use PostgreSQL instead"`, and verifying Turn 2+ files are reverted, the agent resumes from Turn 1's context with the new premise, and a Manager Journal entry is recorded (`FM-AREQ31`).
+      status: pending
+      allowed_mocks: LLM API Proxy scenario mock for the LLM only
+
+*** Modules to Study & Entry Points
+    - =crates/ah-cli/src/session_cmd.rs= — `ah session` CLI subcommands
+    - =crates/ah-core/src/session_forker.rs= — `SessionForker` and `AgentSessionWriter`
+    - =crates/ah-rest-server/src/handlers/sessions.rs= — `seed_native_session_for_branch` (line 642) and session REST handlers
+    - =crates/ah-rest-server/src/agentharborfs_service.rs= — `AgentHarborFS` snapshot materialization
+    - =crates/ah-manager-agent/src/decision/situation.rs= — `ManagerSituation` variants
+
+*** Key Source Files
+    - =crates/ah-cli/src/session_cmd.rs=
+    - =crates/ah-core/src/session_forker.rs=
+    - =crates/ah-rest-server/src/handlers/sessions.rs=
+    - =crates/ah-manager-agent/src/decision/situation.rs=
+    - =crates/ah-manager-agent/src/decision/prompt.rs=
+    - =ah-lib/workflows/executive-trajectory-review.ts= (new)
+    - =ah-lib/extensions/executive-trajectory-review/extension.toml= (new)
+    - =tests/e2e-tests/acp-client-runs-scenario/tests/session_rewind.rs= (new)
+
+** FM8: Fleet Capacity Signals, Executor Resource Telemetry & Placement Pressure
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FM3
+   :external_prereqs: 2026-10-21-Account-Limits-Dashboard.milestones.org#AL1
+   :complexity: medium
+   :END:
+
+   Implement host resource capacity and usage telemetry across both the executor enrollment heartbeat protocol (`ah-executor-control-proto`) and the access-point control channel (`ah-connectivity`), expose fleet-wide capacity aggregation (`GET /api/v1/fleet/capacity` and `ah fleet capacity`) with anti-thrashing hysteresis and sleeping-workstation handling, enforce placement pressure thresholds, and wake `@fleet-manager` on `CapacityAlert` (`FM-AREQ3`, `FM-AREQ6`).
+
+*** Spec Changes
+    - =specs/Fleet-Capacity.md= (`§Per-Executor Resource Telemetry`, `§Fleet Capacity Aggregation`, `§Hysteresis`)
+    - =specs/Manager-Agent.md= (`FM-AREQ3`, `FM-AREQ6`)
+
+*** Deliverables
+    - [ ] Extend both `crates/ah-executor-control-proto/src/lib.rs` (`PullRpcRequest::Heartbeat`) + `crates/ah-rest-server/src/handlers/executor_enrollment.rs` (`HeartbeatRequest`) AND `crates/ah-connectivity/src/control_messages.rs` (`Hello`, `Heartbeat`) with `ResourceCapacity` (`cpu_cores`, `total_memory_bytes`, `total_swap_bytes`, `total_disk_bytes`, `gpus: Vec<GpuInfo>`, `max_sessions`) and `ResourceUsage` (`cpu_utilization_pct`, `available_memory_bytes`, `used_swap_bytes`, `free_disk_bytes`, `gpu_utilization_pct`, `gpu_free_vram_bytes`, `active_sessions`, `pressure: bool`), and store them on `ExecutorRecord` in `crates/ah-rest-server/src/executor_presence.rs`.
+    - [ ] Add `FleetCapacityConfig` (`[fleet.capacity]`: `min-free-memory-gb = 4`, `min-free-disk-gb = 10`, `max-cpu-utilization-pct = 90`, `max-swap-used-pct = 50`) in `crates/ah-config-types/src/fleet_capacity.rs` (new, wired into `crates/ah-config-types/src/lib.rs` and `crates/config-core/src/schema.rs`).
+    - [ ] Implement `GET /api/v1/fleet/capacity` in `crates/ah-rest-server/src/handlers/fleet.rs` (new, wired into `handlers/mod.rs` and `handlers/executors.rs`) and `Commands::Fleet` (`ah fleet capacity [--json]`) in `crates/ah-cli/src/fleet_cmd.rs` (new, registered in `crates/ah-cli/src/lib.rs`):
+      - Aggregate `FleetCapacitySnapshot`: `online_executors`, `available_session_slots`, `executors_under_pressure`, `accounts` (from `AccountLimitStore` in `2026-10-21-Account-Limits-Dashboard.milestones.org#AL1` with fallback to `ah-credentials` `HealthTelemetry::rate_limits`), and `can_start_more_work`.
+      - Enforce the `specs/Fleet-Capacity.md` hysteresis band: once `can_start_more_work` flips `false`, it stays `false` until free slots `>= 2` AND free memory `>= 1.25 * min_free_memory_gb`.
+      - Exclude sleeping/offline `EnrollmentProvenance::Auto` personal workstations (`Lost` / `Reaped`) from `online_executors` and `available_session_slots` without flagging them as `executors_under_pressure`.
+    - [ ] Update `crates/ah-rest-server/src/placement.rs` to filter out executors where `usage.pressure == true` or free memory/disk is below `[fleet.capacity]`, and emit a `CapacityAlert` notification to `@fleet-manager` when `can_start_more_work` transitions to `false` or an online executor enters resource pressure.
+
+*** Verification
+    - test_name: test_fleet_capacity_aggregation_hysteresis_and_auto_enrolled_sleep
+      file: crates/ah-rest-server/src/handlers/fleet.rs
+      description: Unit test verifying `FleetCapacitySnapshot` computes `can_start_more_work`, enforces the `1.0x -> 1.25x` memory hysteresis band (at `min-free-memory-gb = 4`, dropping to `3.9 GB` flips `can_start_more_work` to `false`, `4.5 GB` keeps it `false`, and `5.0 GB` with `>= 2` slots restores `true`), and ignores sleeping `EnrollmentProvenance::Auto` laptops.
+      status: pending
+      falsifying_mutation: Removing the `1.25x` recovery multiplier flips `can_start_more_work` to `true` at `4.5 GB` and fails the hysteresis assertion
+      negative_control: A sleeping `auto`-enrolled laptop (`PresenceState::Lost`) reduces `available_session_slots` but keeps `executors_under_pressure == 0`
+    - test_name: test_placement_skips_pressured_executors_and_wakes_fleet_manager
+      file: crates/ah-rest-server/src/placement.rs
+      description: Unit test verifying `place_session` skips an executor with `free_disk_bytes < min_free_disk_gb`, places the session on a healthy executor, and enqueues a `CapacityAlert` event for `@fleet-manager`.
+      status: pending
+      vacuity_guard: Asserts the selected executor ID is the healthy host and `CapacityAlert` carries the pressured executor's ID and metric
+    - test_name: e2e_cli_ah_fleet_capacity_json_and_table
+      file: crates/ah-rest-server/tests/fleet_capacity_e2e.rs
+      description: Higher-layer crate integration test enrolling two executors, sending `POST /api/v1/executors/{id}/heartbeat` with resource telemetry, and running `ah fleet capacity --json` and table mode against the live REST server.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - =crates/ah-executor-control-proto/src/lib.rs= & =crates/ah-rest-server/src/handlers/executor_enrollment.rs= — Enrolled executor heartbeat protocol
+    - =crates/ah-rest-server/src/executor_presence.rs= & =handlers/executors.rs= — `ExecutorPresenceRegistry` and executor endpoints
+    - =crates/ah-connectivity/src/control_messages.rs= — Access-point `Hello` and `Heartbeat` messages
+    - =crates/ah-rest-server/src/placement.rs= — Fleet task placement selector
+    - =crates/ah-cli/src/lib.rs= & =crates/ah-cli/src/executor/mod.rs= — CLI subcommand registration
+
+*** Key Source Files
+    - =crates/ah-executor-control-proto/src/lib.rs=
+    - =crates/ah-rest-server/src/handlers/executor_enrollment.rs=
+    - =crates/ah-rest-server/src/executor_presence.rs=
+    - =crates/ah-connectivity/src/control_messages.rs=
+    - =crates/ah-config-types/src/fleet_capacity.rs= (new)
+    - =crates/ah-rest-server/src/handlers/fleet.rs= (new)
+    - =crates/ah-rest-server/src/placement.rs=
+    - =crates/ah-cli/src/fleet_cmd.rs= (new)
+    - =crates/ah-cli/src/lib.rs=
+    - =crates/ah-rest-server/tests/fleet_capacity_e2e.rs= (new)
+
+** FM9: Inbox CLI, Server Cursors, Multiplexer Focus Cascade, Status-Line Inbox & Unified Navigation
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FM6
+   :external_prereqs: 2026-10-14-Inbox-Prioritization.milestones.org#M4, 2026-10-14-Inbox-Prioritization.milestones.org#M5
+   :complexity: large
+   :END:
+
+   Implement CLI and streaming access to the inbox with named server-side cursors (`ah inbox list|watch|next|prev`, `GET /api/v1/inbox/events`, `POST /api/v1/inbox/cursors/{name}/next|prev`, `FM-AREQ16`), the multiplexer focus cascade (`ah inbox next --focus` and `ah session attach <ID> --running`, `FM-AREQ18`), the per-session TUI status-line inbox indicator (`‹ N ›`) and milestone progress popup (`M4/9`, `FM-AREQ17`), first-glance familiarity & Manager draft answer cards (`FM-AREQ11`, `FM-AREQ22`), and unified Task-Details navigation (`FM-AREQ23`).
+
+*** Spec Changes
+    - =specs/Inbox-Prioritization.md= (`§Navigation`, `§Familiarity and Draft Answers`, `§CLI and Streaming`, `§Focusing a Session in a Terminal Multiplexer`)
+    - =specs/CLI/inbox.md= (`ah inbox list`, `ah inbox watch`, `ah inbox next`, `ah inbox prev`)
+    - =specs/Agent-Activity-TUI-PRD.md= (`§Inbox and Progress in the Status Line`)
+    - =specs/WebUI-PRD.md= (`§Bell ‹ Prev / Next › Navigation`, `§TaskDetailsSessionView`)
+
+*** Deliverables
+    - [ ] Implement server-side named inbox cursors and SSE streaming in `crates/ah-rest-server/src/handlers/inbox.rs` and `crates/ah-cli/src/inbox.rs` (new, registered in `crates/ah-cli/src/lib.rs`) (`FM-AREQ16`):
+      - `GET /api/v1/inbox/events`: SSE stream emitting `inbox.updated` whenever the ranked inbox changes.
+      - `POST /api/v1/inbox/cursors/{name}/next` and `POST /api/v1/inbox/cursors/{name}/prev`: server-maintained cursor (`default` when omitted) with visited-history stack so CLI, TUI, and WebUI share navigation state.
+      - `ah inbox list [--launched-by <id>] [--json]`, `ah inbox watch [--since <seq>] [--until-event] [--launched-by <id>]`, `ah inbox next [--cursor <name>] [--focus]`, and `ah inbox prev [--cursor <name>] [--focus]`.
+    - [ ] Implement the Multiplexer Focus Cascade and `ah session attach <ID> --running` (`FM-AREQ18`) in `crates/ah-cli/src/inbox.rs`, `crates/ah-cli/src/session_cmd.rs`, and `crates/ah-mux/src/lib.rs`:
+      - Add `inbox.navigation = "follow" | "open"` (default `"follow"`) to `[inbox]` config.
+      - When `ah inbox next --focus` or TUI `Next` (`Alt+]`) runs inside a multiplexer: (1) if an existing window/pane carries `@ah_attach_session=<target>` / pane marker, switch multiplexer focus to that window/pane; (2) else if `inbox.navigation == "follow"` and the caller is inside an attached session TUI, switch the current TUI stream to `<target>`; (3) else (`inbox.navigation == "open"`), open a new multiplexer window/pane attached to `<target>`.
+      - Add `ah session attach <ID> --running` to attach to a running session's live TUI stream.
+    - [ ] Update the per-session TUI status line in `crates/ah-tui/src/ui.rs` (`FM-AREQ17`):
+      - Render the `‹ N ›` inbox indicator at the left of the status line (`Alt+]` / `Alt+[` steps to the next/previous inbox item in-place) and the `M<done>/<total>` milestone progress indicator on the right (pressing `Enter` / clicking opens the popup overlay showing Milestones, Sessions, and the `FM5` Review Record).
+    - [ ] Implement First-Glance Familiarity and Manager Draft Answer rendering (`FM-AREQ11`, `FM-AREQ22`, `FM-AREQ23`) in `crates/ah-rest-server/src/handlers/inbox.rs`, `webui/shared/src/components/Bell.tsx`, `webui/shared/src/components/TaskDetailsSessionView.tsx`, and `crates/ah-tui/src/ui.rs`:
+      - Compute `familiarity_tier` (`Active` <= 10m since last operator view/message, `Recent` <= 2h, `Cold` > 2h or never seen) and include the 1–2 sentence context summary (written by the agent on its own turn when posting the question so rendering costs 0 extra LLM tokens per `FM-AREQ11`) plus the `FM6` Manager `draft_answer` (answer text, rationale, citations, confidence badge, and 1-click **Accept Draft** / **Edit & Send** actions).
+      - Delete `webui/shared/src/components/InputRequiredModal.tsx` (and remove its export from `webui/shared/src/components/index.ts`), ensuring all entry points (`Bell.tsx` `‹ Prev` / `Next ›`, session cards, TUI `‹ N ›`) land on the unified task-details session view (`FM-AREQ23`).
+
+*** Verification
+    - test_name: test_named_inbox_cursors_next_prev_and_sse_events
+      file: crates/ah-rest-server/src/handlers/inbox.rs
+      description: Unit test verifying `POST /api/v1/inbox/cursors/default/next` and `/prev` walk the ranked inbox without losing place when ranks shift, independent cursor names (`tui` vs `cli`) maintain separate history stacks, and `GET /api/v1/inbox/events` streams updates (`FM-AREQ16`).
+      status: pending
+      falsifying_mutation: Resetting the cursor's visited stack when a higher-priority session arrives breaks `prev` history traversal
+    - test_name: test_mux_focus_cascade_existing_pane_follow_and_open
+      file: crates/ah-cli/src/inbox.rs
+      description: Unit test with a fake `tmux` script verifying the 3-step focus cascade (`FM-AREQ18`): (1) switches to an existing pane carrying `@ah_attach_session=<id>`, (2) switches the active session TUI stream in-place when `inbox.navigation = "follow"`, and (3) spawns a new window when `inbox.navigation = "open"`.
+      status: pending
+      negative_control: When `@ah_attach_session=<id>` already exists in window 2, `inbox.navigation = "open"` focuses window 2 instead of spawning a duplicate window
+    - test_name: snapshot_tui_session_status_line_inbox_and_milestone_popup
+      file: crates/ah-tui/tests/snapshot_session_status_line.rs
+      description: Ratatui `TestBackend` + `insta` golden snapshot test with `#[tokio::test(start_paused = true)]` verifying the `‹ 3 ›` inbox indicator, `M4/9` milestone indicator, familiarity summary, and draft-answer banner in the session TUI (`FM-AREQ17`, `FM-AREQ22`).
+      status: pending
+      vacuity_guard: Asserts zero LLM API proxy calls are made while rendering the status line and milestone popup (`FM-AREQ11`)
+    - test_name: e2e_webui_bell_prev_next_and_accept_draft_answer
+      file: webui/e2e-tests/tests/inbox-navigation-and-drafts.spec.ts
+      description: Playwright E2E test against the WebUI mock server verifying header `‹ Prev` / `Next ›` (`Alt+[` / `Alt+]`) navigates directly to `TaskDetailsSessionView.tsx`, renders the familiarity summary for `Cold` items, and submits a Manager draft answer in 1 click (`FM-AREQ22`, `FM-AREQ23`).
+      status: pending
+      allowed_mocks: WebUI mock server, the established WebUI E2E harness
+
+*** Modules to Study & Entry Points
+    - =crates/ah-rest-server/src/handlers/inbox.rs= — Inbox REST handler
+    - =crates/ah-cli/src/lib.rs= & =crates/ah-cli/src/session_cmd.rs= — CLI subcommand dispatch and `ah session attach`
+    - =crates/ah-mux/src/lib.rs= & =crates/ah-mux/src/tmux.rs= — Multiplexer pane markers and window focus
+    - =crates/ah-tui/src/ui.rs= — Per-session TUI status line and overlays
+    - =webui/shared/src/components/Bell.tsx=, =TaskDetailsSessionView.tsx=, & =index.ts= — WebUI header navigation and task-details view
+
+*** Key Source Files
+    - =crates/ah-rest-server/src/handlers/inbox.rs=
+    - =crates/ah-cli/src/inbox.rs= (new)
+    - =crates/ah-cli/src/session_cmd.rs=
+    - =crates/ah-cli/src/lib.rs=
+    - =crates/ah-mux/src/lib.rs=
+    - =crates/ah-mux/src/tmux.rs=
+    - =crates/ah-tui/src/ui.rs=
+    - =crates/ah-tui/tests/snapshot_session_status_line.rs= (new)
+    - =webui/shared/src/components/Bell.tsx=
+    - =webui/shared/src/components/TaskDetailsSessionView.tsx=
+    - =webui/shared/src/components/index.ts=
+    - =webui/e2e-tests/tests/inbox-navigation-and-drafts.spec.ts= (new)
+
+** FM10: Observed Session Tree, Multiplexer Capability Tiers, 3-Group Session Views & Fleet Overview
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FM8, FM9
+   :complexity: large
+   :END:
+
+   Implement the hierarchical Session Tree including observed third-party sub-agents (`ah session tree --observed`, WebUI sidebar tree, and TUI `F5` tree toggle, `FM-AREQ20`), declare multiplexer backend capabilities (`MuxCapabilities`) and the 3 navigation tiers (`FM-AREQ21`), group every manager's sessions into `Needs You`, `Active`, and `Stalled` (`FM-AREQ21`), and build the Managers Observability Strip and Fleet Overview (`FM-AREQ11`, `FM-AREQ25`).
+
+*** Spec Changes
+    - =specs/CLI/session.md= (`ah session tree [--observed] [--json]`)
+    - =specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md= (`§Backend Capabilities`, `§Three Navigation Tiers`)
+    - =specs/TUI-Dashboard-MVP.md= (`R12 Tree View Toggle F5`, `§Three-Group Session List`, `§Managers Strip`)
+    - =specs/WebUI-PRD.md= (`§Session Tree Sidebar`, `§Managers Strip`, `§Fleet Overview`)
+
+*** Deliverables
+    - [ ] Implement `ah session tree [<SESSION_ID>] [--observed] [--json]` in `crates/ah-cli/src/session_cmd.rs` and `crates/ah-rest-server/src/handlers/sessions.rs` (`FM-AREQ20`):
+      - Build the parent -> child session tree across `@fleet-manager` -> `@<plan-slug>` -> workers -> review/sub-agent forks.
+      - When `--observed` is passed (and in the WebUI/TUI tree views), detect third-party sub-agents spawned inside a session from LLM API proxy `x-claude-code-agent-id` headers and native sub-agent transcript directories, emitting `"kind": "observed"` child nodes alongside `"kind": "managed"` sessions.
+      - Add the `F5` (`keys:toggle-tree-view`) tree toggle in `crates/ah-tui/src/ui.rs` and the hierarchical session tree in the WebUI sidebar (`webui/shared/src/components/SessionTreeSidebar.tsx` (new)).
+    - [ ] Add `MuxCapabilities` and the 3 multiplexer navigation tiers to `crates/ah-mux/src/lib.rs` and `crates/ah-mux/src/tmux.rs` (`FM-AREQ21`):
+      - Define `pub struct MuxCapabilities { pub nested_sessions: bool, pub grouped_sessions: bool, pub linked_windows: bool, pub floating_panes: bool, pub pane_markers: bool }` and `fn capabilities(&self) -> MuxCapabilities` on `TerminalMultiplexer`.
+      - Implement the 3 navigation tiers from `specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md`: Tier 1 (Rich `tmux` backend using nested/grouped sessions, linked windows, and `@ah_attach_session` pane markers), Tier 2 (Limited backends such as `screen`/`zellij` where Agent Harbor renders its own navigation pane), and Tier 3 (`ah-mux-ah` in-house reference multiplexer).
+    - [ ] Implement deterministic 3-Group Session Classification (`Needs You`, `Active`, `Stalled`, `FM-AREQ21`) in `crates/ah-domain-types/src/session_group.rs` (new) and surface it across WebUI, `ah-tui`, and `ah-mux` with zero LLM token cost (`FM-AREQ11`).
+    - [ ] Implement `GET /api/v1/managers` in `crates/ah-rest-server/src/handlers/managers.rs` (new), the **Managers Strip** (`webui/shared/src/components/ManagersStrip.tsx` (new) and TUI top row showing `@fleet-manager` and each `@<plan-slug>` with status, governed repo/plan, context budget `%`, and `Needs You / Active / Stalled` badge counts), and the **Fleet Overview** panel (`webui/shared/src/components/FleetOverview.tsx` (new), displaying per-host health, `FM8` capacity bars, active session counts, account cooldown status, and workspace trees, `FM-AREQ25`).
+
+*** Verification
+    - test_name: test_session_tree_managed_and_observed_subagents
+      file: crates/ah-rest-server/src/handlers/sessions.rs
+      description: Unit test verifying `ah session tree --observed --json` constructs the hierarchy from `@fleet-manager` down to worker sessions and attaches third-party sub-agents detected via `x-claude-code-agent-id` proxy headers and native sub-agent transcripts with `"kind": "observed"` (`FM-AREQ20`).
+      status: pending
+      falsifying_mutation: Omitting `x-claude-code-agent-id` sub-agent correlation drops observed child nodes from the tree JSON
+      negative_control: Running `ah session tree --json` without `--observed` returns only `"kind": "managed"` sessions
+    - test_name: test_mux_capabilities_and_three_navigation_tiers
+      file: crates/ah-mux/src/lib.rs
+      description: Unit test verifying `MuxCapabilities` returned by `TmuxMux` (Tier 1), `ScreenMux`/`ZellijMux` (Tier 2), and `AhMux` (Tier 3) selects the corresponding layout strategy and groups a manager's sessions into `Needs You`, `Active`, and `Stalled` (`FM-AREQ21`).
+      status: pending
+    - test_name: snapshot_tui_three_group_tree_and_managers_strip
+      file: crates/ah-tui/tests/snapshot_three_group_and_managers.rs
+      description: Ratatui `TestBackend` + `insta` golden snapshot test with `#[tokio::test(start_paused = true)]` verifying the TUI Managers Strip, 3-group session headers (`NEEDS YOU`, `ACTIVE`, `STALLED`), and `F5` tree view toggle with observed sub-agents (`FM-AREQ20`, `FM-AREQ21`, `FM-AREQ25`).
+      status: pending
+    - test_name: e2e_webui_managers_strip_session_tree_and_fleet_overview
+      file: webui/e2e-tests/tests/managers-strip-and-fleet-overview.spec.ts
+      description: Playwright E2E test against the WebUI mock server verifying `ManagersStrip.tsx` filters into the 3-group view (`Needs You`, `Active`, `Stalled`), `SessionTreeSidebar.tsx` renders observed sub-agents, and `FleetOverview.tsx` renders per-host capacity and account cooldowns (`FM-AREQ20`, `FM-AREQ21`, `FM-AREQ25`).
+      status: pending
+      allowed_mocks: WebUI mock server, the established WebUI E2E harness
+
+*** Modules to Study & Entry Points
+    - =crates/ah-cli/src/session_cmd.rs= & =crates/ah-rest-server/src/handlers/sessions.rs= — `ah session` CLI and session tree endpoints
+    - =crates/ah-mux/src/lib.rs= & =crates/ah-mux/src/tmux.rs= — `TerminalMultiplexer` trait and backends
+    - =crates/ah-tui/src/ui.rs= — TUI dashboard, `F5` tree view, and Managers Strip
+    - =webui/shared/src/components/index.ts= — Shared WebUI components
+
+*** Key Source Files
+    - =crates/ah-domain-types/src/session_group.rs= (new)
+    - =crates/ah-cli/src/session_cmd.rs=
+    - =crates/ah-rest-server/src/handlers/sessions.rs=
+    - =crates/ah-rest-server/src/handlers/managers.rs= (new)
+    - =crates/ah-mux/src/lib.rs=
+    - =crates/ah-mux/src/tmux.rs=
+    - =crates/ah-tui/src/ui.rs=
+    - =crates/ah-tui/tests/snapshot_three_group_and_managers.rs= (new)
+    - =webui/shared/src/components/ManagersStrip.tsx= (new)
+    - =webui/shared/src/components/SessionTreeSidebar.tsx= (new)
+    - =webui/shared/src/components/FleetOverview.tsx= (new)
+    - =webui/shared/src/components/index.ts=
+    - =webui/e2e-tests/tests/managers-strip-and-fleet-overview.spec.ts= (new)
+
+** FM11: Variant Sweeps (--shared-context-fork), Multi-Agent Variants, Starter Packs & Issue-Tracker Intake
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FM2, FM3
+   :external_prereqs: 2026-10-22-Workspace-Templates-and-Org-Chart.milestones.org#M1
+   :complexity: large
+   :END:
+
+   Implement `--shared-context-fork` Variant Sweeps for `ah review` and `ah implement` (`FM-AREQ9`), multi-agent/model task variants (`ah task --variants <N> --agent <a1,a2> --model <m1,m2>`, `FM-AREQ10`), Day-1 Engineering Starter Packs (`ah-lib/templates/starter-packs/`, `FM-AREQ26`), `ah connect <service>` (`FM-AREQ27`), and GitHub/Linear issue assignment, label triggers, and progress write-back (`FM-AREQ28`).
+
+*** Spec Changes
+    - =specs/CLI/review.md= (`--shared-context-fork` in `COMMON REVIEW OPTIONS` and `ah review milestone`)
+    - =specs/Manager-Agent.md= (`FM-AREQ9`, `FM-AREQ10`, `FM-AREQ26`, `FM-AREQ27`, `FM-AREQ28`)
+    - =specs/External-Conversation-Routing.md= (`§Zero-Ceremony @ah PR & Issue Bot`, `§ah connect`)
+
+*** Deliverables
+    - [ ] Implement `--shared-context-fork` (`FM-AREQ9`) end-to-end across CLI, SDK, and review loops:
+      - Add `--shared-context-fork` to `ReviewCommonArgs` in `crates/ah-cli/src/review/mod.rs`, forward it in `crates/ah-cli/src/review/dispatch.rs` (`forward_common_flags`), permit the `"exploration"` slot in `SubSessionLaunchEnvelope` (`dispatch.rs` / `run.rs`), and add `--shared-context-fork` to `crates/ah-cli/src/review/milestone.rs` and `crates/ah-cli/src/implement.rs`.
+      - Add `seedFrom?: string` to `SpawnSessionRequest` in `js-libs/sdk/src/index.ts` and `ReviewerLaunch` in `ah-lib/loops/review-isolation.ts`, and forward `seed_from` in the sub-session spawn REST handler (`crates/ah-rest-server/src/handlers/sdk.rs`).
+      - Update `ah-lib/loops/review-fan-out.ts` and `ah-lib/loops/review-isolation.ts` (`prepareReviewRound` / `launchReviewerSession`) so that when `sharedContextFork` is enabled, a single base exploration session first reads the diff, governing specs, and key source files into its prompt cache, and each specialist reviewer (`goal-adherence`, `security`, `architecture`, `test-integrity`, etc.) is spawned with `seedFrom: baseExplorationSessionId`.
+    - [ ] Extend `TaskCreateArgs` in `crates/ah-cli/src/task.rs` (`FM-AREQ10`) with `--variants <N>` (aliasing/extending `--instances <N>`) and `--model <m1,m2>`, parsing comma-separated `--agent <a1,a2>` and `--model <m1,m2>` into `CreateTaskRequest.agents` and automatically provisioning isolated worktrees (`--working-copy worktree`) per variant when variant count > 1.
+    - [ ] Author 4 Day-1 Engineering Starter Packs under `ah-lib/templates/starter-packs/` (`release-train-manager.toml`, `security-audit-swarm.toml`, `flake-and-ci-healer.toml`, `pr-triage-and-review-desk.toml`, `FM-AREQ26`) compatible with `ah init --template <pack>`.
+    - [ ] Implement `ah connect <github|gitlab|linear|slack|discord|teams|matrix|mattermost|webhook>` in `crates/ah-cli/src/connect.rs` (new, registered as `Commands::Connect` in `crates/ah-cli/src/main.rs` and `crates/ah-cli/src/lib.rs`, `FM-AREQ27`) to guide OAuth/token setup, register webhooks, verify reachability, and persist the channel binding.
+    - [ ] Extend `crates/ah-rest-server/src/github_inbound.rs`, `crates/ah-rest-server/src/linear_inbound.rs`, and `crates/ah-rest-server/src/manager_channel_handler.rs` (`FM-AREQ28`):
+      - Trigger on GitHub/Linear **issue assignment** (`issues.assigned` / `assigneeId`) and **label addition** (`issues.labeled` / label trigger) in addition to `@ah` comment mentions.
+      - When a linked campaign milestone or task completes or parks on a question, post structured progress updates back to the bound GitHub/Linear thread via `OutboundAffordance::PostCommentOnThread` (`<Platform>ApiClient` trait in `crates/ah-bot-manager/src/adapters/`) and close/update the issue on completion.
+
+*** Verification
+    - test_name: test_shared_context_fork_fan_out_unit
+      file: ah-lib/tests/review-fan-out.test.ts
+      description: Layer 1 unit test in `ah-lib/tests/review-fan-out.test.ts` using `ah-lib/tests/review-sdk-double.ts` (real git worktrees) verifying `sharedContextFork: true` spawns 1 exploration session before fanning out $N$ specialist reviewers each carrying `seedFrom: explorationSessionId` (`FM-AREQ9`).
+      status: pending
+      falsifying_mutation: Omitting `seedFrom` on `ReviewerLaunch` fails the `spawnedSessions.every(r => r.seedFrom === explorationId)` assertion
+      negative_control: With `sharedContextFork: false`, zero exploration sessions are spawned and reviewers launch with `seedFrom === undefined`
+    - test_name: e2e_review_conformance_shared_context_fork
+      file: tests/e2e-tests/review-conformance/cases.rs
+      description: Layer 2 conformance test wired into `tests/e2e-tests/review-conformance/mod.rs` and `cases.rs` verifying `ah review changes --shared-context-fork` forwards `--shared-context-fork` through `dispatch.rs` (`forward_common_flags`) and forks reviewers from the warm exploration session.
+      status: pending
+      allowed_mocks: LLM API Proxy scenario mock for the LLM only
+    - test_name: test_cli_task_multi_agent_and_model_variants
+      file: crates/ah-cli/src/task.rs
+      description: Unit test verifying `ah task --variants 2 --agent claude,codex --model opus,o3 "Fix bug"` populates 2 `AgentChoice` entries on `CreateTaskRequest` and defaults to isolated worktrees (`FM-AREQ10`).
+      status: pending
+    - test_name: test_github_and_linear_issue_assignment_label_and_progress_writeback
+      file: crates/ah-rest-server/src/github_inbound.rs
+      description: Crate test following `Designing-Automated-Tests.md` §Mocking Third-Party External Services: sends signed GitHub (`issues.assigned`, `issues.labeled`, `issue_comment.created`) and Linear (`Issue` update, `Comment` create) webhooks to `POST /api/v1/chat/{network}/webhook/{secret}` (signatures generated by the adapter's own `verify_signature` logic), asserts routing through `ManagerChannelHandler`, and verifies outbound progress comments hit a `wiremock` server (`api.github.com` / `api.linear.app/graphql`) (`FM-AREQ28`).
+      status: pending
+      vacuity_guard: Asserts `wiremock` received the outbound comment POST with the milestone completion summary and that an invalid HMAC signature is rejected with 401
+      allowed_mocks: wiremock at the outbound GitHub/Linear HTTP edge only
+    - test_name: e2e_starter_packs_and_ah_connect_flow
+      file: crates/ah-cli/tests/starter_packs_and_connect.rs
+      description: Higher-layer CLI integration test verifying all 4 starter packs in `ah-lib/templates/starter-packs/` initialize valid workspaces via `ah init --template <pack>` and pass `ah lint`, and testing `ah connect github --dry-run` against a `wiremock` endpoint (`FM-AREQ26`, `FM-AREQ27`).
+      status: pending
+      allowed_mocks: wiremock for the GitHub webhook registration endpoint
+
+*** Modules to Study & Entry Points
+    - =crates/ah-cli/src/review/mod.rs=, =dispatch.rs=, =run.rs=, & =milestone.rs= — `ReviewCommonArgs`, `forward_common_flags`, and `SubSessionLaunchEnvelope`
+    - =js-libs/sdk/src/index.ts= & =ah-lib/loops/review-isolation.ts= — `SpawnSessionRequest` and `ReviewerLaunch`
+    - =ah-lib/loops/review-fan-out.ts= & =ah-lib/tests/review-sdk-double.ts= — Review fan-out loop and SDK test double
+    - =tests/e2e-tests/review-conformance/mod.rs= & =cases.rs= — Review conformance suite
+    - =crates/ah-cli/src/task.rs= — `TaskCreateArgs`
+    - =crates/ah-rest-server/src/github_inbound.rs=, =linear_inbound.rs=, & =manager_channel_handler.rs= — Inbound webhook handlers and `ManagerChannelHandler`
+
+*** Key Source Files
+    - =crates/ah-cli/src/review/mod.rs=
+    - =crates/ah-cli/src/review/dispatch.rs=
+    - =crates/ah-cli/src/review/milestone.rs=
+    - =js-libs/sdk/src/index.ts=
+    - =ah-lib/loops/review-isolation.ts=
+    - =ah-lib/loops/review-fan-out.ts=
+    - =ah-lib/tests/review-fan-out.test.ts=
+    - =tests/e2e-tests/review-conformance/cases.rs=
+    - =crates/ah-cli/src/task.rs=
+    - =crates/ah-cli/src/connect.rs= (new)
+    - =crates/ah-cli/src/main.rs=
+    - =crates/ah-cli/src/lib.rs=
+    - =crates/ah-rest-server/src/github_inbound.rs=
+    - =crates/ah-rest-server/src/linear_inbound.rs=
+    - =crates/ah-rest-server/src/manager_channel_handler.rs=
+    - =ah-lib/templates/starter-packs/release-train-manager.toml= (new)
+    - =ah-lib/templates/starter-packs/security-audit-swarm.toml= (new)
+    - =ah-lib/templates/starter-packs/flake-and-ci-healer.toml= (new)
+    - =ah-lib/templates/starter-packs/pr-triage-and-review-desk.toml= (new)
+    - =crates/ah-cli/tests/starter_packs_and_connect.rs= (new)
+
+** FM12: Repeatable Empirical Upstream Prompt-Cache Validation Suite (just probe-prompt-cache-expectations)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FM2, FM4, FM5, FM11
+   :external_prereqs: 2026-10-14-Inbox-Prioritization.milestones.org#M1, 2026-10-14-Inbox-Prioritization.milestones.org#M9
+   :complexity: medium
+   :END:
+
+   /Superseded in part (operator decision, 2026-11-13; =specs/Manager-Agent.md= =FM-AREQ23=, =FM-AREQ25=): probes 2 and 3 assume forks of a warm canonical Manager and monitor deltas into it. Under the spawn model the simulator and scenario mode prove only the seed logic, on the captured requests and never on cache-read tokens; the provider's cache is proven by the real-mode probe and by the live per-spawn Manager cache-hit ratio from the proxy usage feed (§ Verifying the cached prefix). Re-plan against the spawn model before starting./
+
+   Build a repeatable, dual-mode empirical prompt-cache validation harness (`scripts/probe_prompt_cache_expectations.py` and `just probe-prompt-cache-expectations`, following `scripts/probe_account_cache_affinity.py`) that runs deterministically against `llm-api-proxy`'s virtual-clock cache simulator in CI (`--mode simulator`) and can be re-run on demand or on a periodic schedule with real provider accounts (`--mode real --confirm-real-spend`) to verify that upstream LLM caching behaviors across all surfaces in `crates/ah-llm-cost/data/cache-surfaces.toml` still match our architectural expectations (`FM-AREQ8`, `FM-AREQ9`, `FM-AREQ12`).
+
+*** Spec Changes
+    - =specs/3rd-Party-Agents/Prompt-Caching.md= (`§Keeping This Current`, `§Repeatable Empirical Cache-Expectation Probes`)
+    - =docs/research/Prompt-Cache-Lifetimes/README.md= (`§Automated Re-Verification Suite`)
+
+*** Deliverables
+    - [ ] Implement `scripts/probe_prompt_cache_expectations.py` (new) and register `just probe-prompt-cache-expectations *args` in `justfile` with two execution modes (`--mode simulator` for zero-cost virtual-clock CI verification and `--mode real --confirm-real-spend` for live upstream verification using the cheapest model per surface with per-arm unique nonces so concurrent/repeated runs never cross-contaminate cache entries):
+      - **Probe 1 (`surface-ttl-and-keep-warm`)**: Automates the 4-arm nonce experiment from `docs/research/Prompt-Cache-Lifetimes/` (`Arm W` warm resume at +15s, `Arm C` untouched control past catalog TTL, `Arm F` fork keep-warm turn at $\frac{1}{2}\text{TTL}$ followed by parent resume past original TTL with a distinct user prompt, `Arm D` default TTL write inspection) across every configured surface (`claude` subscription & API key, `codex` ChatGPT plan & OpenAI API, `gemini`, `antigravity`, `openrouter`, `xai`, `deepseek`, `kimi`, `zai`).
+      - **Probe 2 (`manager-fork-cache-hit`)**: Warms a Manager session holding the Three-Part Manager Context (`Workspace Index` + `Manager Behavior Files` + `Manager Journal`) and spawns a `--loop smart` Manager fork (`FM4`) and a `Fork-to-Distill` fork (`FM5`) via Agent Harbor's real `--seed-from` path, asserting that Turn 1 of each fork reads $\ge 90\%$ of the parent's cached prefix (`cache_read_input_tokens`) with zero prefix-breaking header, tool-list, or system-prompt drift.
+      - **Probe 3 (`manager-monitor-delta-stability`)**: Appends an `ah agent monitor --until-event` turn carrying a new `.ah/manager-journal/` entry and `workspace_index.delta` to the warm Manager session and asserts that the entire preceding prefix is a cache hit without rewriting earlier turns.
+      - **Probe 4 (`variant-sweep-fan-out`)**: Warms a base exploration session and launches $K=3$ concurrent specialist reviewers via `ah review --shared-context-fork` (`FM11`), asserting all $K$ reviewers hit the exploration session's cached prefix on Turn 1 without cross-fork invalidation.
+    - [ ] Implement catalog drift detection in `scripts/probe_prompt_cache_expectations.py --check-catalog`: compares the recorded JSONL probe ledger (`<out-dir>/cache-expectations-ledger.jsonl`) against `crates/ah-llm-cost/data/cache-surfaces.toml` (TTL window, sliding vs. fixed expiry, `fork_keep_warm` status, and minimum cacheable token floor), exits non-zero with a structured drift report when an upstream provider or agent CLI update changes behavior, and emits a Markdown summary table ready to paste into `docs/research/Prompt-Cache-Lifetimes/`.
+
+*** Verification
+    - test_name: test_cache_expectations_probe_simulator_all_four_families
+      file: crates/llm-api-proxy/src/mitm.rs
+      description: Automated CI test running `scripts/probe_prompt_cache_expectations.py --mode simulator` against `llm-api-proxy`'s virtual-clock cache simulator across all 4 probe families (`surface-ttl-and-keep-warm`, `manager-fork-cache-hit`, `manager-monitor-delta-stability`, `variant-sweep-fan-out`) and verifying the ledger classifier and `--check-catalog` pass.
+      status: pending
+      falsifying_mutation: Injecting a 1-byte system-prompt mutation on the fork path causes `manager-fork-cache-hit` to report a cold prefix rewrite and fail the probe
+      negative_control: Running `--check-catalog` against a synthetic ledger where `fork_keep_warm` missed at 0.5x TTL exits non-zero naming the drifted surface row
+    - test_name: e2e_agent_fork_and_shared_context_prefix_byte_identity
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/agent_fork.rs
+      description: Higher-layer E2E test extending `e2e_agent_fork_reproduces_parent_prefix` in `tests/e2e-tests/acp-client-runs-scenario/tests/agent_fork.rs` to assert byte-for-byte prefix reproduction across Three-Part Manager Context forks, `ah agent monitor` delta turns, and `--shared-context-fork` reviewer fan-out.
+      status: pending
+      allowed_mocks: LLM API Proxy scenario mock for the LLM only
+
+*** Manual steps required
+    - Re-run `just probe-prompt-cache-expectations --mode real --confirm-real-spend` periodically (and after major upstream agent CLI or provider releases) using live provider credentials to confirm that upstream caching behavior still matches `crates/ah-llm-cost/data/cache-surfaces.toml`.
+
+*** Modules to Study & Entry Points
+    - =scripts/probe_account_cache_affinity.py= — Existing dual-mode (`simulator` + `real`) MITM cache probe harness to model after
+    - =crates/llm-api-proxy/src/mitm.rs= — `test_mitm_two_account_cache_isolation_probe_end_to_end` and virtual-clock cache simulator
+    - =docs/research/Prompt-Cache-Lifetimes/Claude-Code-Fork-Keep-Warm-Experiment.md= & =Codex-Fork-Keep-Warm-Experiment.md= — Multi-arm nonce experiment design
+    - =tests/e2e-tests/acp-client-runs-scenario/tests/agent_fork.rs= — `e2e_agent_fork_reproduces_parent_prefix`
+
+*** Key Source Files
+    - =scripts/probe_prompt_cache_expectations.py= (new)
+    - =justfile=
+    - =crates/llm-api-proxy/src/mitm.rs=
+    - =tests/e2e-tests/acp-client-runs-scenario/tests/agent_fork.rs=
+    - =specs/3rd-Party-Agents/Prompt-Caching.md=
+    - =docs/research/Prompt-Cache-Lifetimes/README.md=
+
+** FM13: The Manager Visualizer, a Multiplexer of Active Spawned Manager Sessions
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :external_prereqs: 2026-10-14-Inbox-Prioritization.milestones.org#M6
+   :complexity: medium
+   :END:
+
+   A view that shows every currently active spawned Manager session of a workspace's Manager at once, one tab per session, with the real third-party TUI output of each as the session viewer shows it and a tab strip at the bottom like tmux (operator, 2026-11-13). Spec only for now: it is built after the spawn model works, by another session, and may be built on Agent Harbor's own multiplexer, =ah-mux-ah=.
+
+*** Spec Changes
+    - =specs/Manager-Agent.md= (`§The Manager visualizer`, `FM-AREQ4`, `FM-AREQ25`)
+
+*** Deliverables
+    - [ ] A tab per active spawned Manager session (evaluation, conversation, wake, distillation step), showing the session's real third-party TUI output as the session viewer does.
+    - [ ] A bottom tab strip naming each tab by the event that spawned it and its state; a session that ends drops its tab, and a new spawn adds one.
+    - [ ] A view only: it spawns, ends and answers nothing the session viewer could not.
+
+*** Verification
+    - test_name: e2e_manager_visualizer_tabs_follow_spawned_sessions
+      file: crates/ah-tui/tests/manager_visualizer.rs
+      description: Spawning two Manager sessions from scenario files adds two tabs showing their TUI output; ending one removes its tab.
+      status: pending
+      allowed_mocks: LLM API Proxy scenario mock for the LLM only
+      negative_control: A non-Manager session started meanwhile gets no tab

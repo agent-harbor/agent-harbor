@@ -164,12 +164,23 @@ default. An operator must pass `--apply`; the command still requires the local
 deployment owner, all five locally-set valid ZFS properties, expired lease,
 valid creation evidence, and the configured age gate. An
 `ephemeral-workspace` candidate additionally requires an exact clone/origin pair
-with complete matching closure identity. A `retained-snapshot` is instead a
+with complete matching closure identity, with one exception: an
+`ephemeral-workspace` **orphaned origin**, a snapshot whose clone is gone (a
+teardown that destroyed the clone and then failed, a crash between the two
+destroys), is a standalone candidate. Nothing names it in the inventory as an
+origin, and it must carry both names AH plans for a branch's private origin
+before creating it: the snapshot name `<dataset>@ah_snapshot_<ah:branch>` and
+the lease id `zfs-workspace:<ah:branch>`. A snapshot with AH properties under
+any other name, a starting point for example, stays protected. Its native ZFS
+`clones` property must be empty both when it is reported and again just before
+its destroy. That is ZFS's own record, independent of a `--dataset-prefix`
+that narrowed the inventory, so a clone created from it in between stops the
+destroy. A `retained-snapshot` is instead a
 standalone manual-GC candidate: it requires `--include-session-snapshots` but no
 clone/origin pair. That flag does not bypass the exact owner, lease, creation, or
 age gates. Pair deletion is exact and non-recursive, clone before snapshot, and
-preserves the origin when clone deletion fails; standalone retained deletion is
-one exact non-recursive snapshot destroy.
+preserves the origin when clone deletion fails; standalone retained and
+orphaned-origin deletion is one exact non-recursive snapshot destroy.
 
 Historical untagged resources are never adopted or deleted by production name
 matching. `scripts/cleanup-test-filesystems.sh` has a pair-level name-based
@@ -282,7 +293,8 @@ CREATE TABLE instance_leases (
   cost_estimate_usd_per_hr REAL,
   last_seen_at        TEXT,                      -- last time the reconciler confirmed it alive via `list`/heartbeat
   resource_generation INTEGER NOT NULL DEFAULT 0,-- §4 fencing generation for the safety-descriptor / degraded-stop path
-  attributes          TEXT,                      -- JSON: instance type, image ref, starting-point id, etc.
+  attributes          TEXT,                      -- JSON: instance type, image ref, starting-point id, VM name (`vm_name`), etc.
+  expires_at          TEXT,                      -- session_instance: hard deadline (§2, K2b D5); NULL ⇒ created_at + max session lifetime
   created_at          TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
   updated_at          TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
   FOREIGN KEY (cell_id, shard_id) REFERENCES shards(cell_id, shard_id)
@@ -367,7 +379,41 @@ provisioned-but-stopped host, so the lease carries a `lease_kind`:
   cloud-per-session capacity). It only ever goes `running → terminated`;
   `desired=stopped` is **invalid** for this kind. Untrusted agent code runs
   here and never shares the host machine-identity credential namespace or a
-  writable filesystem with it.
+  writable filesystem with it. A session instance that enrolls itself (its
+  own enrollment daemon runs inside it, as a per-session cloud VM's does)
+  holds one identity only, and it is **session-scoped**: never a placement
+  candidate, delivered nothing but its own session's work, renewed only while
+  the session is live, and revoked when the instance is torn down
+  ([Executor-Enrollment.md §3.1.1](Executor-Enrollment.md#311-identity-domains)).
+  I1 reaches back to that identity's token: the launcher commits the lease's
+  `creating` intent **before** the bootstrap token is minted
+  (`VmSessionLauncher::reserve_instance_lease`, Batch K2a), the token names
+  the lease, and the issuance records it (`issued_svids.lease_id`). The
+  create op that follows reuses the reserved intent, and a reservation that
+  was torn down before its launch never gets a substrate resource
+  (`CloudLaunchError::LeaseNotCreatable`), nor does one torn down after the
+  launch enqueued its create: the operations worker runs a create op only
+  while its lease is still `creating` with goal `running`. A reservation that is never
+  launched is the crash-after-intent case: `creating` with nothing on the
+  substrate, resolved by the reconciler's tagged `list`.
+  **A session instance ends** (Batch K2b, owner decision D5 of 2026-10-28).
+  A `session_instance` lease has a hard deadline, `expires_at`: its start plus
+  the maximum session lifetime, the server's `max_session_lifetime_secs`
+  (`AH_MAX_SESSION_LIFETIME_SECS`; the NixOS fleet-hub module's
+  `maxSessionLifetime`), 24 hours by default and capped at 366 days.
+  `/vm-sessions/launch` fixes the
+  deadline once; the cloud launcher records it on the lease, the VM's
+  bootstrap token carries it, and the session-scoped SVID's `not_after` is
+  that deadline, or the configured SVID lifetime when that is earlier
+  ([Identity-Lifetimes.md](Identity-Lifetimes.md)); no renewal reaches past
+  it. A `session_instance` lease recorded without one (a producer that names
+  none, such as a sandbox job or a switch-OS target, or a lease from before
+  the column) is held to its `created_at` plus the maximum lifetime. Past the
+  deadline the reaper ends the lease and revokes its SVIDs (§3). The lease's
+  `session_id` is the session the instance runs (the id the token names);
+  the resource's own name is `attributes.vm_name`, which the operations
+  worker creates the resource under (a lease recorded before K2b, whose
+  `session_id` held the VM name, still creates under that name).
 
 `desired=stopped` and the `stopping`/`stopped` states apply **only** to
 `managed_executor_host` leases; the reconciler rejects them for
@@ -407,6 +453,30 @@ A control loop — running on each replica **for the team shards it owns**
     transient over-commit; it MUST NOT count a protected lease as free.
 - **Periodic pass.** On an interval, and on adapter-protocol exit `47`
   ("state unknown — reconcile via `list`").
+
+**Only configured orchestrators are inventoried.** Orchestrators without
+configured credentials are simply not inventoried. One orchestrator resolves
+with no configuration at all: `nomad-job` falls back to the local agent's
+default address `http://127.0.0.1:4646` when `NOMAD_ADDR` is unset or empty
+(as the Nomad CLI does), so a launch on a host with a local agent needs no
+setup. The periodic pass inventories an orchestrator that resolved only
+because of such a built-in default endpoint **only once the lease store holds
+a lease for it, in any state**, decided afresh each pass: a lease a launch
+writes after startup brings it in on the next pass, and it stays in from then
+on. Until then the reconciler skips it quietly instead of polling an endpoint
+nobody configured and warning every pass on a host that runs no Nomad (issue
+[2026-11-01-daemon-reconcilers-poll-local-nomad-and-zfs-without-checking-whether-either-is-configured-or-enabled](../issues/2026-11-01-daemon-reconcilers-poll-local-nomad-and-zfs-without-checking-whether-either-is-configured-or-enabled.org)).
+Terminal leases count because a terminal lease does not prove its resource is
+gone: a `creating` lease past its TTL is marked `failed` while a slow create
+can still bring the job up, and only the inventory finds it. What the gate
+accepts is that a deployment whose lease store has never named `nomad-job`
+does not look for unknown jobs on a local agent it never configured; resources
+on it are found once any launch has used it, or once `NOMAD_ADDR` is set,
+which makes the endpoint configured and its inventory unconditional. The
+DB-restore runbook below does **not** apply the gate: a restored database
+lacks exactly the post-horizon leases the gate would consult, and the runbook
+must inventory every provider account, so an unreachable default endpoint
+there defers and blocks completion like any other un-inventoried account.
 
 **Inventory once per provider account/region**, not per team shard —
 running a full `list` per owned shard duplicates calls and hits provider
@@ -451,6 +521,12 @@ Then, per lease:
   tag; only `failed` operations release the lease for retry.
 - **lease `running`, session gone/abandoned** (no live executor within the
   salvage window, §6) → `desired=terminated`; reap.
+- **`session_instance` lease past its hard deadline** (§2, K2b) →
+  `desired=terminated` and every SVID issued for the lease
+  (`issued_svids.lease_id`) revoked, whether or not its executor is live, and
+  before the inventory, so an unavailable provider `list` defers the delete
+  but never the end of the session's identity; the resource is then reaped by
+  the `desired=terminated` rule.
 
 **Unknown resources are quarantined, never deleted on first sight.** A
 tagged resource with no matching lease can be the legitimate result of a
@@ -712,13 +788,21 @@ no parent role — in particular not the platform worker, whose
 cross-organization authority spans sessions, tasks, channel secrets and tenant
 data keys — and grants it exactly the control plane it runs: `server_nodes`
 (register and heartbeat), `executor_gateways` (ensure, claim, renew,
-release), read-only `issued_svids` lookups of the serial a connection
-presents, `commands` claiming (SELECT, DELETE for retention, and UPDATE of the
+release, and rebinding a live lease to a renewed serial of the same
+identity), read-only `issued_svids` lookups of the serial a connection
+presents (at `Hello`, periodically and before everything it delivers on the
+connection; [Executor-Enrollment.md §3.1.1](Executor-Enrollment.md#311-identity-domains)),
+`commands` claiming (SELECT, DELETE for retention, and UPDATE of the
 claim/result columns only — it never enqueues and cannot retarget a command),
 and `executor_features` writes stamped with the organization of the SVID it
 validated (replace and clear, plus UPDATE of `health`, `health_detail` and
-`updated_at` only, for a heartbeat's health diff). `executor_gateways` is
-control plane, keyed by `(cell_id, executor_id, org_id)`: `org_id` is the
+`updated_at` only, for a heartbeat's health diff). It reads no placement:
+to issue an executor its session's recording-upload token it executes one
+SECURITY DEFINER predicate, `executor_session_placement_is_live()`, which
+answers only whether that session is placed on that SVID-proven executor of
+that organization and still live
+([Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#security-definer-resolvers)).
+`executor_gateways` is control plane, keyed by `(cell_id, executor_id, org_id)`: `org_id` is the
 organization the connection's validated SVID authorizes, copied from
 `issued_svids.tenant` of the exact serial the gateway validated (never a
 `Hello` claim), and the gateway refuses to bind a lease to any other. It
@@ -987,6 +1071,16 @@ SKIP LOCKED`, setting `claim_owner` + a DB-time `claim_deadline`. If a
   connection ends (that organization's routes, and routes bound to no
   organization), and the reconciler's lease liveness, which reads only the
   presence of the lease's own organization in a multi-tenant deployment.
+- **Dispatch re-checks the connection's identity (Batch K1).** Before a
+  claimed command is sent, the dispatcher reads the issuance row of the
+  serial the command's `(cell_id, executor_id, org_id)` lease is bound to.
+  A revoked or expired SVID is never delivered to: the dispatcher closes that
+  connection and requeues the command as retryable for the executor's next,
+  re-authenticated connection. A session-scoped identity
+  ([Executor-Enrollment.md §3.1.1](Executor-Enrollment.md#311-identity-domains))
+  is delivered only a command for its own session; any other is
+  dead-lettered as terminal (`executor_session_scope`), since no reconnect of
+  that identity makes it deliverable.
 - **Ordering.** Per-executor ordering is preserved (claim/dispatch in
   `created_at`/`priority` order per `executor_id`); there is no global order.
 - **Long-running commands do not block the queue (Batch E1).** A command
@@ -1536,7 +1630,40 @@ operator the freedom to choose, and it makes the risks explicit.**
 A managed/hosted deployment may choose a **stronger, non-negotiable** default
 (e.g. per-session microVM for untrusted tenants, dedicated pools for
 regulated customers); that is a product decision of the deployment, layered
-on top of — not baked into — the open software. Control-plane RLS
+on top of — not baked into — the open software.
+
+The same split governs the **executor's own identity** (owner decision,
+2026-10-26; [Executor-Enrollment.md §3.1.1](Executor-Enrollment.md#311-identity-domains)).
+On a `managed_executor_host` the platform machine identity stays on the host
+and every session runs in a `session_instance` of its own, so root inside a
+session reaches nothing but that session. Personal, BYO and operator hosts are
+not changed: no guest VM is forced on them and placement does not avoid them,
+because the local sandbox, which needs no image and no setup, stays the
+default. Their exposure (a session account that can become root can read the
+SVID key) is reported, not refused: every executor's `Hello` carries the
+session-root label, which the executor listing and `ah health` show (Batch
+K2a).
+
+How a managed host keeps that promise was decided by the owner on
+2026-10-28 (Executor-Enrollment.md §3.1.1, "The phased plan", K2): a
+QEMU/KVM guest per session counts as the microVM boundary, so a managed Linux
+host needs `/dev/kvm` (D1); the host reaches each guest over SSH with a key
+minted for that guest alone, copies the session's credentials in and reads
+results from stdout, and the guest has no route back to the host daemon
+(D2); the session's workspace lives in its guest and every session-scoped
+executor call is forwarded there (D3); only a platform-minted managed-class
+issuance makes a host a managed one, whose `Hello` placement trusts and to
+which the managed placement rule applies (D4); a `session_instance` lease
+ends at a hard deadline, 24 hours after its start by default (D5); and a
+Windows managed host takes hosted work only while bound to a single
+principal, otherwise `409` (D6). Batch K2a delivered the prerequisites
+(session-scoped tokens on every per-session VM path, the lease reserved
+before its token, the label), and Batch K2b the managed-class claim, the
+placement and Windows rules and the lease deadline
+([Executor-Enrollment.md §3.1.1](Executor-Enrollment.md#311-identity-domains),
+"Managed executors"); K2c (the guest-session runtime and forwarding) and K2d
+(the platform `ProvisioningBackend` and guest images) are pending. Revocation reaches every kind's live
+connection at once. Control-plane RLS
 ([Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md)) protects the
 _database_; it does not protect tenant A from tenant B's code on
 a shared executor, which is why this is a placement decision, not an RLS one.

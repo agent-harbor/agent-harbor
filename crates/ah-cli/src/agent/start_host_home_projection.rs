@@ -26,6 +26,12 @@
 //! naming the agent's directory in the projection home (`CODEX_HOME`,
 //! `GROK_HOME`).
 //!
+//! Codex reads its settings from the same directory as its login, so its
+//! `.codex` also links every entry of the caller's Codex directory but the
+//! login ([`link_host_codex_config`], decision Q109): Codex runs with the
+//! caller's `config.toml`, `hooks.json`, sessions and history, and the
+//! account's `auth.json`.
+//!
 //! agy has neither: it reads its login from `$HOME/.gemini` whatever
 //! `GEMINI_DIR` says, and from the OS keyring before any file. Its carrier is
 //! a `HOME` of its own that mirrors the caller's ([`mirror_host_home_for_agy`]):
@@ -107,6 +113,7 @@ const MIRRORED_HOME_FILE: &str = "mirrored-home";
 /// How often a launch holding an agy projection home refreshes its keyring
 /// markers, well inside agy's one-hour window
 /// ([`ah_agents::antigravity::AGY_KEYRING_UNAVAILABLE_MARKER_TTL`]).
+#[cfg(unix)]
 const AGY_MARKER_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 /// The `HOME` agy runs with for the projection home `projection_home`.
@@ -175,9 +182,81 @@ fn link_missing_entries(source: &Path, target: &Path, own: &[&str]) -> anyhow::R
         if is_own_entry(&name.to_string_lossy(), own) || std::fs::symlink_metadata(&link).is_ok() {
             continue;
         }
-        std::os::unix::fs::symlink(entry.path(), &link).with_context(|| {
-            format!("link {} into {}", entry.path().display(), target.display())
-        })?;
+        match std::os::unix::fs::symlink(entry.path(), &link) {
+            Ok(()) => {}
+            // A concurrent launch joining the same projection home linked it
+            // first; the link is the same.
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("link {} into {}", entry.path().display(), target.display())
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The Codex projection's own entries of `.codex`: the account's login and
+/// files named after it (its lock, a temporary copy).
+const CODEX_OWN_ENTRIES: &[&str] = &["auth.json"];
+
+/// Link every entry of the caller's Codex directory `host_codex_home` into
+/// the `.codex` of the Codex projection home `projection_home`, except the
+/// login, which is the account's (decision Q109 of
+/// `specs/Credentials-Management.md` § "Stored accounts with the host HOME").
+///
+/// Codex then reads the caller's `config.toml` (model, profiles, MCP
+/// servers, `[projects]` trust, `[hooks]` and their trust) and `hooks.json`,
+/// and keeps writing its sessions and history where it would without an
+/// account, while its login is the projected `auth.json`. Agent Harbor
+/// writes nothing through the links; the trust the caller recorded for its
+/// hooks is carried onto the projection's paths by the Codex adapter
+/// (`ah_agents::codex_hook_trust`). Idempotent: a launch joining a home
+/// another launch made adds the links the caller's directory has gained
+/// since. A directory that is the projection's own `.codex` links nothing.
+#[cfg(unix)]
+pub(super) fn link_host_codex_config(
+    projection_home: &Path,
+    host_codex_home: &Path,
+) -> anyhow::Result<()> {
+    let target = projection_home.join(".codex");
+    let same = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    };
+    if same(&target, host_codex_home) {
+        return Ok(());
+    }
+    link_missing_entries(host_codex_home, &target, CODEX_OWN_ENTRIES)
+}
+
+/// Not done off Unix: the projection is made of symbolic links, so Codex
+/// keeps the projection's `auth.json` alone there.
+#[cfg(not(unix))]
+pub(super) fn link_host_codex_config(
+    _projection_home: &Path,
+    _host_codex_home: &Path,
+) -> anyhow::Result<()> {
+    Ok(())
+}
+
+/// Remove every link in `dir` that is one of `own` (or named after one), so
+/// a write to the projection's own entry never goes through a link into the
+/// caller's file. A missing `dir` has none.
+fn unlink_own_entries(dir: &Path, own: &[&str]) -> anyhow::Result<()> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).with_context(|| format!("read {}", dir.display())),
+    };
+    for entry in entries {
+        let entry = entry.with_context(|| format!("read {}", dir.display()))?;
+        let is_link = entry.file_type().is_ok_and(|kind| kind.is_symlink());
+        if is_link && is_own_entry(&entry.file_name().to_string_lossy(), own) {
+            std::fs::remove_file(entry.path())
+                .with_context(|| format!("unlink {}", entry.path().display()))?;
+        }
     }
     Ok(())
 }
@@ -241,14 +320,7 @@ fn unlink_agy_own_entries(projection_home: &Path) -> anyhow::Result<()> {
         if !kind.is_dir() {
             continue;
         }
-        for entry in std::fs::read_dir(&dir).with_context(|| format!("read {}", dir.display()))? {
-            let entry = entry.with_context(|| format!("read {}", dir.display()))?;
-            let is_link = entry.file_type().is_ok_and(|kind| kind.is_symlink());
-            if is_link && is_own_entry(&entry.file_name().to_string_lossy(), &own) {
-                std::fs::remove_file(entry.path())
-                    .with_context(|| format!("unlink {}", entry.path().display()))?;
-            }
-        }
+        unlink_own_entries(&dir, &own)?;
     }
     Ok(())
 }
@@ -269,6 +341,7 @@ pub(super) async fn mirror_host_home_for_agy(
 /// process lives and the home exists, so a session longer than agy's
 /// one-hour window does not go back to the OS keyring (where a refresh would
 /// be saved into the caller's own agy login).
+#[cfg(unix)]
 fn spawn_agy_marker_refresh(projection_home: PathBuf) {
     static REFRESHED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
     let Ok(mut refreshed) = REFRESHED.lock() else {
@@ -632,6 +705,11 @@ impl AgentStartArgs {
         let projected = async {
             if account.agent == AgentSoftware::AntiGravity {
                 unlink_agy_own_entries(&home)?;
+            }
+            if account.agent == AgentSoftware::Codex {
+                // `.codex` links the caller's entries
+                // ([`link_host_codex_config`]); its login never is one.
+                unlink_own_entries(&home.join(".codex"), CODEX_OWN_ENTRIES)?;
             }
             let projection = self.copy_registry_credentials(account, &home).await?;
             Self::restrict_credential_parent_dirs(&home, &projection.credential_path).await?;

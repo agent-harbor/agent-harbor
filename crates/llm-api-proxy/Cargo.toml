@@ -10,6 +10,11 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
+[features]
+# TEST-ONLY: the Manager option E measurement stage (src/manager_feed_poc.rs).
+# No shipped binary enables it.
+manager-feed-poc = []
+
 [dependencies]
 # The shared limit-header table and model of the account limits dashboard
 # (passive recording of provider limit headers, `src/account_limits.rs`).
@@ -19,6 +24,7 @@ ah-account-limits = { workspace = true }
 # Default features only (pure: no I/O); the outbox and the sender are the
 # daemon's.
 ah-breakage-report = { workspace = true }
+ah-process-output = { workspace = true }
 
 # Additional utilities
 # Reusable amp RivetKit / thread-actor protocol server core (bootstrap +
@@ -35,20 +41,35 @@ ah-domain-types = { workspace = true }
 ah-ipc = { workspace = true }
 # EP14: the shared usage normaliser, cache directives and prefix fingerprints.
 ah-llm-cost = { workspace = true }
+# The live usage records (LRC-AREQ1): built, read and de-duplicated.
+ah-llm-usage = { workspace = true }
 # M9 (Agent Notification Channel): the default tenant the first-response
 # monitor bootstrap reads monitor presence under, as `ah agent monitor` does.
 ah-local-db = { workspace = true }
+ah-logging = { workspace = true }
 # M9: whether a session's own `ah agent monitor` is already attached
 # (`MonitorPresence`). Already in this crate's dependency closure through
 # ah-credentials -> ah-authenticator, so this adds no build.
 ah-notification-routing = { workspace = true }
+ah-otel = { workspace = true }
 # RLP-AREQ3: the OS secret store that holds the proxy CA private keys.
 ah-proxy-ca-custody = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 ah-scenario-format = { workspace = true }
+ah-server = { workspace = true }
+# Spend circuit-breaker: the per-session turn gate the proxy admits and settles
+# turns through (`src/spend_gate.rs`).
+ah-spend-gate = { workspace = true }
 # SBI-M4b: LD_PRELOAD-immunity ELF sniff to gate the ptrace execve-supervisor
 # for static-pie agents (grok) launched under this wrapper.
 ah-static-inject = { workspace = true }
+# TPWI M29 unit D2: `request_recorder::RequestRecorder::record` appends through
+# `ah_third_party_sinks::request_capture::RequestCaptureSink`, whose
+# payload-bearing surface cannot be constructed without the trusted-local
+# witness. A session under a third-party grant records one metadata-only line
+# per request instead of the body — §"Request-capture defaults"'s
+# "metadata/hashes only".
+ah-third-party-sinks = { workspace = true }
 amp-poc-backend = { workspace = true }
 zeroize = "1.8"
 
@@ -121,6 +142,10 @@ tokio-util = { version = "0.7", features = ["rt"] }
 toml = { workspace = true }
 tower = "0.5"
 tower-http = { version = "0.6", features = ["cors", "request-id"] }
+# The public roots of the upstream WebSocket's TLS connector, as reqwest's
+# rustls client has them (`src/mitm.rs`, `websocket_connector`). Already in the
+# lock through tokio-tungstenite's webpki-roots feature.
+webpki-roots = "0.26"
 
 # Logging and tracing
 tracing = "0.1"
@@ -146,12 +171,22 @@ ah-breakage-report = { workspace = true, features = ["client"] }
 # Anthropic unified and Codex limit-header families
 # (`tests/account_limits_recording.rs`).
 ah-cred-test-server = { path = "../ah-cred-test-server" }
+# Decision Q95 (account health): `test-support` lets the account-health tests
+# move the `serve-remote` binary's health clock past the persistence window
+# (`ah_credentials::account_health::TEST_CLOCK_OFFSET_FILE_ENV`) instead of
+# waiting minutes; a shipped proxy never reads it.
+ah-credentials = { workspace = true, features = ["test-support"] }
+ah-otel = { workspace = true, features = ["test-support"] }
+ah-recorder = { workspace = true }
 # M3 (remote LLM proxy): the server-introspection tests run the real Agent
 # Harbor server in-process (`test_harness::rest_harness::RestHarness`).
 ah-rest-server = { workspace = true }
 # Test fixtures spelled absolute on every platform (`platform_absolute`): a
 # rooted Unix path is not absolute on Windows.
 ah-test-paths = { workspace = true }
+# The account-health tests implement the second-channel check trait
+# (`ah_credentials::account_health::SecondChannelCheck`) with a test double.
+async-trait = { workspace = true }
 base64 = "0.22"
 # Encodes the `br` fixture bodies of the usage-body decoding tests (AL8).
 brotli = "8.0"
@@ -183,7 +218,7 @@ which = { workspace = true }
 # the launcher refuses UNCONDITIONALLY rather than compiling the gate away.
 # The agent the raw MITM launches runs as this process's stand-in: signals
 # addressed to the wrapper reach it, and it dies with the wrapper.
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 ah-proc-contain = { workspace = true }
 # Account Limits AL19: collection mode confines the collected agent's TCP
 # egress to the collection listener with a Landlock ruleset.
@@ -195,3 +230,16 @@ ah-credential-broker = { workspace = true }
 # hand two directories to two different uids inside a user namespace. Unix-only
 # for the same reason the line above is.
 libc = { workspace = true }
+
+# Decision Q97: the device relay's credential hand-off on Windows, a named
+# pipe with an owner-only DACL (`src/remote/credential_pipe.rs`): the user's
+# SID, the pipe's security descriptor in SDDL and its check. The same
+# version `ah-cli` and `ah-sandbox-windows` already link.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.60", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Threading",
+] }

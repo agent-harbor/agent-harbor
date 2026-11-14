@@ -59,6 +59,18 @@
 //!     retraction, which *is* a new event with a new id, and so does reach
 //!     a reader that already acted (next section).
 //!
+//! ## A deletion notice is final
+//!
+//! One source is exempt from the in-place refresh: an entry published under
+//! [`SESSION_DELETION_SOURCE`] — a deleted sub-session's `session.finished` —
+//! is kept against a later append of the same kind and correlation from any
+//! other source, which then changes nothing and returns the kept entry. The
+//! deletion ended the sub-session; whatever its own launch reports as it
+//! settles afterwards is older news than the deletion, and would otherwise
+//! overwrite the reason the parent was given
+//! (`specs/Session-Activity-States.md` § "Abandoning a session is deleting
+//! it").
+//!
 //! ## Retraction reaches a reader that already acted
 //!
 //! Flipping `retracted` on the original row only helps a reader that has
@@ -152,8 +164,10 @@ use crate::agent_event::{
     SupersessionKind,
 };
 use crate::model::Trust;
+use crate::queue_forward::{QueueWrite, QueueWriteForwarder, QueueWriteReply, RefusalKind};
 use chrono::{DateTime, Utc};
 use sqlx::{Row, SqlitePool};
+use std::sync::Arc;
 
 /// Errors returned by [`AgentEventQueue`].
 #[derive(Debug, thiserror::Error)]
@@ -190,6 +204,12 @@ pub enum QueueError {
     /// Bubbled up from sqlx.
     #[error(transparent)]
     Db(#[from] sqlx::Error),
+    /// The daemon that owns the database was asked to perform the write
+    /// ([`crate::queue_forward`]) and refused or failed it. Writing directly
+    /// instead would add the caller to the contention forwarding avoids, so the
+    /// error is the caller's, with the daemon's reason.
+    #[error("the daemon did not perform the write ({kind:?}): {message}")]
+    Daemon { kind: RefusalKind, message: String },
 }
 
 /// `retracted` of an entry that still stands.
@@ -217,6 +237,19 @@ pub const RETRACTED_REPLACED: i64 = 2;
 /// replacement (`supersession_of`).
 pub const RETRACTION_SOURCE: &str = "agent_harbor:notification_channel";
 
+/// `source` of the `session.finished` the server publishes for a deleted
+/// sub-session (`specs/Session-Activity-States.md` § "Abandoning a session is
+/// deleting it"; re-exported as
+/// `agent_session_producers::OPERATOR_DELETION_SOURCE`).
+///
+/// An entry from this source is the last word on its correlation: an
+/// [`AgentEventQueue::append`] from any other source under the same kind and
+/// correlation leaves it as it is (module docs, "A deletion notice is final").
+/// A deletion cancels the sub-session, whose own launch settles afterwards and
+/// publishes its `session.finished` under the same correlation; without this,
+/// that in-place refresh would overwrite the deletion and its reason.
+pub const SESSION_DELETION_SOURCE: &str = "agent_harbor:session_deletion";
+
 /// How a row that supersedes another does it (module docs, "Retraction or
 /// replacement"): a row under [`RETRACTION_SOURCE`] is a retraction, any other
 /// row carrying `supersedes` a replacement; a row superseding nothing, neither.
@@ -228,6 +261,66 @@ fn supersession_of(supersedes: Option<EventId>, source: &str) -> Option<Superses
             SupersessionKind::Replacement
         }
     })
+}
+
+/// Hand `write` to `forwarder`: `Ok(Some(reply))` when the daemon performed it,
+/// `Ok(None)` when it was unavailable or declined for a reason that means "write
+/// it yourself" ([`RefusalKind::falls_back_to_direct_write`]), and `Err` when the
+/// daemon tried and failed.
+///
+/// `target` is the `(session, event)` an [`RefusalKind::UnknownEvent`] refusal
+/// is about, so the caller gets the same [`QueueError::UnknownEvent`] a direct
+/// write would have returned; `None` for a write that names no existing event.
+pub(crate) async fn forwarded(
+    forwarder: &dyn QueueWriteForwarder,
+    write: QueueWrite,
+    target: Option<(&str, EventId)>,
+) -> Result<Option<QueueWriteReply>, QueueError> {
+    match forwarder.forward(write).await {
+        Err(unavailable) => {
+            tracing::debug!(
+                component = "ah-notification-routing",
+                operation = "queue_forward",
+                "the daemon is unavailable for this write; writing the queue directly: \
+                 {unavailable}"
+            );
+            Ok(None)
+        }
+        Ok(QueueWriteReply::Refused { kind, message }) if kind.falls_back_to_direct_write() => {
+            tracing::debug!(
+                component = "ah-notification-routing",
+                operation = "queue_forward",
+                ?kind,
+                "the daemon declined this write; writing the queue directly: {message}"
+            );
+            Ok(None)
+        }
+        Ok(QueueWriteReply::Refused {
+            kind: RefusalKind::ReservedSource,
+            ..
+        }) => Err(QueueError::ReservedSource),
+        Ok(QueueWriteReply::Refused {
+            kind: RefusalKind::UnknownEvent,
+            ..
+        }) if target.is_some() => {
+            let (session_id, id) = target.unwrap_or_default();
+            Err(QueueError::UnknownEvent {
+                session_id: session_id.to_string(),
+                id,
+            })
+        }
+        Ok(QueueWriteReply::Refused { kind, message }) => Err(QueueError::Daemon { kind, message }),
+        Ok(reply) => Ok(Some(reply)),
+    }
+}
+
+/// A reply of the wrong shape for the operation: a daemon that answers an
+/// append with a retraction is not one to trust with the write.
+pub(crate) fn unexpected_reply(operation: &str, reply: &QueueWriteReply) -> QueueError {
+    QueueError::Daemon {
+        kind: RefusalKind::Failed,
+        message: format!("the daemon answered {operation} with {reply:?}"),
+    }
 }
 
 /// Refuse a publisher's event that claims [`RETRACTION_SOURCE`].
@@ -266,10 +359,14 @@ pub struct Supersession {
 /// Append-and-read surface over one SQLite file's `agent_session_events`.
 ///
 /// Cheap to clone (holds a [`SqlitePool`] and the allowlist).
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct AgentEventQueue {
     pool: SqlitePool,
     allowlist: AdmissionAllowlist,
+    /// When set, the three mutating calls go to the daemon that owns the file
+    /// instead of opening a write transaction here
+    /// ([`crate::queue_forward`]).
+    forwarder: Option<Arc<dyn QueueWriteForwarder>>,
 }
 
 impl AgentEventQueue {
@@ -282,7 +379,38 @@ impl AgentEventQueue {
     /// is the correct behaviour for a process that has registered no
     /// producers.
     pub fn new(pool: SqlitePool, allowlist: AdmissionAllowlist) -> Self {
-        Self { pool, allowlist }
+        Self {
+            pool,
+            allowlist,
+            forwarder: None,
+        }
+    }
+
+    /// Hand [`Self::append`], [`Self::supersede`] and [`Self::retract`] to the
+    /// daemon that owns the database through `forwarder`, writing directly only
+    /// when the forwarder reports the daemon unavailable
+    /// ([`crate::queue_forward`]).
+    ///
+    /// Reads, and the readers' cursor writes, are not forwarded: a read takes no
+    /// write lock, and the cursor protocol is the reader's own.
+    #[must_use]
+    pub fn with_forwarder(mut self, forwarder: Arc<dyn QueueWriteForwarder>) -> Self {
+        self.forwarder = Some(forwarder);
+        self
+    }
+
+    /// The pool this queue reads and writes, for the daemon's executor of the
+    /// presence writes that share the file ([`crate::queue_forward`]).
+    pub(crate) fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+
+    /// Whether this queue hands its writes to the daemon
+    /// ([`Self::with_forwarder`]). A viewer's call site that drops the
+    /// forwarder silently goes back to writing the file itself, so the sites
+    /// assert this in a test.
+    pub fn has_forwarder(&self) -> bool {
+        self.forwarder.is_some()
     }
 
     /// The allowlist this queue admits against.
@@ -295,6 +423,35 @@ impl AgentEventQueue {
     ///
     /// Returns the stored event, including the id the queue assigned.
     pub async fn append(
+        &self,
+        org_id: &str,
+        session_id: &str,
+        event: NewEvent,
+    ) -> Result<NotificationEvent, QueueError> {
+        // The same two refusals the daemon makes, made here first so that an
+        // event nobody may publish costs no round trip.
+        self.allowlist.admit(&event.kind)?;
+        refuse_reserved_source(&event)?;
+        if let Some(forwarder) = &self.forwarder {
+            let write = QueueWrite::Append {
+                org_id: org_id.to_string(),
+                session_id: session_id.to_string(),
+                event: event.clone(),
+            };
+            if let Some(reply) = forwarded(forwarder.as_ref(), write, None).await? {
+                return match reply {
+                    QueueWriteReply::Appended { event } => Ok(event),
+                    other => Err(unexpected_reply("append", &other)),
+                };
+            }
+        }
+        self.append_directly(org_id, session_id, event).await
+    }
+
+    /// [`Self::append`] in this process, whatever the queue's forwarder: the
+    /// write the daemon performs on a viewer's behalf, and the one a viewer
+    /// performs when the daemon is unavailable.
+    pub async fn append_directly(
         &self,
         org_id: &str,
         session_id: &str,
@@ -328,6 +485,7 @@ impl AgentEventQueue {
                  SET ts = ?, severity = ?, source = ?, summary = ?, follow_up = ?, \
                      trust = ?, retracted = 0 \
                  WHERE org_id = ? AND session_id = ? AND kind = ? AND correlation_id = ? \
+                   AND (source <> ? OR ? = ?) \
                  RETURNING id, supersedes",
             )
             .bind(ts.to_rfc3339())
@@ -340,6 +498,11 @@ impl AgentEventQueue {
             .bind(session_id)
             .bind(event.kind.as_str())
             .bind(correlation_id)
+            // A deletion notice is final (module docs): only another one
+            // refreshes it.
+            .bind(SESSION_DELETION_SOURCE)
+            .bind(&event.source)
+            .bind(SESSION_DELETION_SOURCE)
             // `fetch_all`, not `fetch_optional`: a `RETURNING` statement
             // only applies its writes as it is stepped, so abandoning it
             // after the first row can leave the update half-done.  There is
@@ -349,6 +512,30 @@ impl AgentEventQueue {
             .await?
             .into_iter()
             .next();
+            // Nothing refreshed: either no entry holds the correlation, or a
+            // deletion notice does, which this append leaves as it is and
+            // hands back. The update above already took the write lock, so no
+            // deletion notice can land between it and this read.
+            if assigned.is_none() && event.source != SESSION_DELETION_SOURCE {
+                let kept = sqlx::query(
+                    "SELECT id, ts, kind, severity, source, summary, follow_up, trust, \
+                            correlation_id, retracted, supersedes \
+                     FROM agent_session_events \
+                     WHERE org_id = ? AND session_id = ? AND kind = ? AND correlation_id = ? \
+                       AND source = ?",
+                )
+                .bind(org_id)
+                .bind(session_id)
+                .bind(event.kind.as_str())
+                .bind(correlation_id)
+                .bind(SESSION_DELETION_SOURCE)
+                .fetch_optional(&mut *tx)
+                .await?;
+                if let Some(kept) = kept {
+                    tx.commit().await?;
+                    return row_to_event(&kept);
+                }
+            }
         }
 
         let (id, supersedes) = match assigned {
@@ -391,6 +578,8 @@ impl AgentEventQueue {
             kind: event.kind,
             severity: event.severity,
             supersession: supersession_of(supersedes, &event.source),
+            status: None,
+            resumable: None,
             source: event.source,
             summary: event.summary,
             follow_up: event.follow_up,
@@ -398,7 +587,8 @@ impl AgentEventQueue {
             correlation_id: event.correlation_id,
             retracted: false,
             supersedes,
-        })
+        }
+        .with_session_end())
     }
 
     /// Replace the standing entry `prior` with `event`: append `event` at the
@@ -426,6 +616,41 @@ impl AgentEventQueue {
     /// [`RETRACTION_SOURCE`], as for [`Self::append`]. The replacement reads
     /// as `supersession: replacement` to every reader.
     pub async fn supersede(
+        &self,
+        org_id: &str,
+        session_id: &str,
+        prior: EventId,
+        event: NewEvent,
+    ) -> Result<Supersession, QueueError> {
+        if let Some(forwarder) = &self.forwarder {
+            self.allowlist.admit(&event.kind)?;
+            refuse_reserved_source(&event)?;
+            let write = QueueWrite::Supersede {
+                org_id: org_id.to_string(),
+                session_id: session_id.to_string(),
+                prior,
+                event: event.clone(),
+            };
+            if let Some(reply) =
+                forwarded(forwarder.as_ref(), write, Some((session_id, prior))).await?
+            {
+                return match reply {
+                    QueueWriteReply::Superseded {
+                        replaced,
+                        replacement,
+                    } => Ok(Supersession {
+                        replaced,
+                        replacement,
+                    }),
+                    other => Err(unexpected_reply("supersede", &other)),
+                };
+            }
+        }
+        self.supersede_directly(org_id, session_id, prior, event).await
+    }
+
+    /// [`Self::supersede`] in this process (see [`Self::append_directly`]).
+    pub async fn supersede_directly(
         &self,
         org_id: &str,
         session_id: &str,
@@ -546,7 +771,10 @@ impl AgentEventQueue {
                 retracted: false,
                 supersedes: Some(prior),
                 supersession: Some(SupersessionKind::Replacement),
-            },
+                status: None,
+                resumable: None,
+            }
+            .with_session_end(),
         })
     }
 
@@ -681,6 +909,37 @@ impl AgentEventQueue {
     ///
     /// Returns both rows, so a caller can log or forward either.
     pub async fn retract(
+        &self,
+        org_id: &str,
+        session_id: &str,
+        id: EventId,
+    ) -> Result<Retraction, QueueError> {
+        if let Some(forwarder) = &self.forwarder {
+            let write = QueueWrite::Retract {
+                org_id: org_id.to_string(),
+                session_id: session_id.to_string(),
+                id,
+            };
+            if let Some(reply) =
+                forwarded(forwarder.as_ref(), write, Some((session_id, id))).await?
+            {
+                return match reply {
+                    QueueWriteReply::Retracted {
+                        superseded,
+                        retraction,
+                    } => Ok(Retraction {
+                        superseded,
+                        retraction,
+                    }),
+                    other => Err(unexpected_reply("retract", &other)),
+                };
+            }
+        }
+        self.retract_directly(org_id, session_id, id).await
+    }
+
+    /// [`Self::retract`] in this process (see [`Self::append_directly`]).
+    pub async fn retract_directly(
         &self,
         org_id: &str,
         session_id: &str,
@@ -834,6 +1093,8 @@ impl AgentEventQueue {
                 retracted: false,
                 supersedes: Some(superseded.id),
                 supersession: Some(SupersessionKind::Retraction),
+                status: None,
+                resumable: None,
             },
             superseded,
         })
@@ -907,6 +1168,35 @@ impl AgentEventQueue {
     /// whose tier changed (a resumed Codex that gained its verified hook) it
     /// keeps the hook from handing the agent what the earlier tier delivered.
     pub async fn drain_for_reader_above(
+        &self,
+        org_id: &str,
+        session_id: &str,
+        reader: &str,
+        floors: &[&str],
+        max_events: usize,
+    ) -> Result<Drained, QueueError> {
+        if let Some(forwarder) = &self.forwarder {
+            let write = QueueWrite::Drain {
+                org_id: org_id.to_string(),
+                session_id: session_id.to_string(),
+                reader: reader.to_string(),
+                floors: floors.iter().map(|floor| (*floor).to_string()).collect(),
+                max_events,
+            };
+            if let Some(reply) = forwarded(forwarder.as_ref(), write, None).await? {
+                return match reply {
+                    QueueWriteReply::Drained { drained } => Ok(drained),
+                    other => Err(unexpected_reply("drain", &other)),
+                };
+            }
+        }
+        self.drain_for_reader_above_directly(org_id, session_id, reader, floors, max_events)
+            .await
+    }
+
+    /// [`Self::drain_for_reader_above`] in this process, whatever the queue's
+    /// forwarder (see [`Self::append_directly`]).
+    pub async fn drain_for_reader_above_directly(
         &self,
         org_id: &str,
         session_id: &str,
@@ -1221,6 +1511,39 @@ impl AgentEventQueue {
         competing: &[&str],
         now: DateTime<Utc>,
     ) -> Result<ClaimOutcome, QueueError> {
+        if let Some(forwarder) = &self.forwarder {
+            let write = QueueWrite::Claim {
+                org_id: org_id.to_string(),
+                session_id: session_id.to_string(),
+                reader: reader.to_string(),
+                claim,
+                competing: competing.iter().map(|other| (*other).to_string()).collect(),
+                now,
+            };
+            if let Some(reply) = forwarded(forwarder.as_ref(), write, None).await? {
+                return match reply {
+                    QueueWriteReply::Claimed { claim_outcome } => Ok(claim_outcome),
+                    other => Err(unexpected_reply("claim", &other)),
+                };
+            }
+        }
+        self.claim_unless_delivered_elsewhere_directly(
+            org_id, session_id, reader, claim, competing, now,
+        )
+        .await
+    }
+
+    /// [`Self::claim_unless_delivered_elsewhere`] in this process, whatever the
+    /// queue's forwarder (see [`Self::append_directly`]).
+    pub async fn claim_unless_delivered_elsewhere_directly(
+        &self,
+        org_id: &str,
+        session_id: &str,
+        reader: &str,
+        claim: BatchClaim,
+        competing: &[&str],
+        now: DateTime<Utc>,
+    ) -> Result<ClaimOutcome, QueueError> {
         let position = |value: EventId| i64::try_from(value).unwrap_or(i64::MAX);
         let (expected, start, to) = (
             position(claim.expected),
@@ -1330,6 +1653,35 @@ impl AgentEventQueue {
         expected: EventId,
         to: EventId,
     ) -> Result<bool, QueueError> {
+        if let Some(forwarder) = &self.forwarder {
+            let write = QueueWrite::AdvanceCursor {
+                org_id: org_id.to_string(),
+                session_id: session_id.to_string(),
+                reader: reader.to_string(),
+                expected,
+                to,
+            };
+            if let Some(reply) = forwarded(forwarder.as_ref(), write, None).await? {
+                return match reply {
+                    QueueWriteReply::Advanced { moved } => Ok(moved),
+                    other => Err(unexpected_reply("advance", &other)),
+                };
+            }
+        }
+        self.advance_reader_cursor_directly(org_id, session_id, reader, expected, to)
+            .await
+    }
+
+    /// [`Self::advance_reader_cursor`] in this process, whatever the queue's
+    /// forwarder (see [`Self::append_directly`]).
+    pub async fn advance_reader_cursor_directly(
+        &self,
+        org_id: &str,
+        session_id: &str,
+        reader: &str,
+        expected: EventId,
+        to: EventId,
+    ) -> Result<bool, QueueError> {
         let expected = i64::try_from(expected).unwrap_or(i64::MAX);
         let to = i64::try_from(to).unwrap_or(i64::MAX);
         let now = Utc::now().to_rfc3339();
@@ -1370,7 +1722,7 @@ impl AgentEventQueue {
 
 /// The claim of a batch [`AgentEventQueue::peek_for_reader_above`] showed, for
 /// [`AgentEventQueue::claim_unless_monitor_attached`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BatchClaim {
     /// The reader's own position the batch was read from
     /// ([`ReaderPeek::cursor`]): the compare of the compare-and-set.
@@ -1395,7 +1747,7 @@ impl BatchClaim {
 }
 
 /// What [`AgentEventQueue::claim_unless_monitor_attached`] did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ClaimOutcome {
     /// The position moved: the claimant owns the batch.
     Claimed,
@@ -1424,7 +1776,7 @@ pub struct ReaderPeek {
 }
 
 /// What [`AgentEventQueue::drain_for_reader`] handed a reader.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Drained {
     /// The events, oldest first. The reader's position now stands at the
     /// last one's id.
@@ -1452,6 +1804,8 @@ fn row_to_event(row: &sqlx::sqlite::SqliteRow) -> Result<NotificationEvent, Queu
             value: severity,
         })?,
         supersession: supersession_of(supersedes, &source),
+        status: None,
+        resumable: None,
         source,
         summary: row.get("summary"),
         follow_up: row.get("follow_up"),
@@ -1462,7 +1816,8 @@ fn row_to_event(row: &sqlx::sqlite::SqliteRow) -> Result<NotificationEvent, Queu
         correlation_id: row.get("correlation_id"),
         retracted: retracted != 0,
         supersedes,
-    })
+    }
+    .with_session_end())
 }
 
 fn parse_ts(raw: &str) -> Result<DateTime<Utc>, QueueError> {

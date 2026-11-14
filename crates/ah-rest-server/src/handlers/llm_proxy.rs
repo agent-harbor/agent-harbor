@@ -66,6 +66,7 @@ use chrono::{DateTime, SecondsFormat, TimeZone as _, Utc};
 use rand::RngCore as _;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
+use std::collections::HashMap;
 
 use ah_local_db::{
     DeviceTokenRefusal, LlmProxyStore, NewProxyToken, ProxyRegistrationRow, ProxyTokenFilter,
@@ -88,6 +89,8 @@ use crate::state::AppState;
 pub const INTROSPECT_PATH: &str = "/api/v1/llm-proxy/tokens/introspect";
 /// Path of the registration route (`PUT`: service token; `GET`: user).
 pub const REGISTRATION_PATH: &str = "/api/v1/llm-proxy/registration";
+/// Path of the usage route (`POST`: service token with `llm-usage:write`).
+pub const USAGE_PATH: &str = ah_rest_api_contract::LLM_PROXY_USAGE_PATH;
 
 /// Default device token lifetime: 90 days.
 pub const DEFAULT_DEVICE_TOKEN_TTL_SECS: u64 = 90 * 24 * 60 * 60;
@@ -149,6 +152,15 @@ fn mint_token(prefix: &str) -> String {
 
 fn store(state: &AppState) -> LlmProxyStore<'_> {
     LlmProxyStore::new(state.db.pool())
+}
+
+/// The store for the service routes' token lookups: on the database's read
+/// pool, so introspection never waits for a pooled connection that a writer
+/// holds while it waits for SQLite's write lock, as a session import's index
+/// writes made it do (Fleet-Session-Archive FSA13; `Database::read_pool`).
+/// Both lookups only read.
+fn read_store(state: &AppState) -> LlmProxyStore<'_> {
+    LlmProxyStore::new(state.db.read_pool())
 }
 
 /// Refuse user routes on a deployment that authenticates nobody (module
@@ -693,7 +705,7 @@ pub(crate) async fn authenticate_service(
         .filter(|token| token.starts_with(LLM_PROXY_SERVICE_TOKEN_PREFIX))
         .filter(|token| token.len() <= MAX_TOKEN_LEN)
         .ok_or_else(refused)?;
-    let row = store(state).lookup(&token_sha256(token)).await?.ok_or_else(refused)?;
+    let row = read_store(state).lookup(&token_sha256(token)).await?.ok_or_else(refused)?;
     if row.kind != ProxyTokenKind::Service || !row.is_active_at(now_ms()) {
         return Err(refused());
     }
@@ -730,7 +742,7 @@ pub async fn introspect(
             LlmProxyInactiveReason::Unknown,
         )));
     }
-    let Some(row) = store(&state).lookup(&token_sha256(token)).await? else {
+    let Some(row) = read_store(&state).lookup(&token_sha256(token)).await? else {
         return Ok(Json(LlmProxyIntrospectionResponse::inactive(
             LlmProxyInactiveReason::Unknown,
         )));
@@ -838,6 +850,23 @@ fn validate_custody(request: &LlmProxyRegistrationRequest) -> ServerResult<()> {
             return bad("vault_fingerprint must be 64 lowercase hexadecimal characters");
         }
     }
+    // Decisions Q75 and Q86: states from fixed lists, nothing else.
+    if let Some(custodian) = &request.custodian {
+        if !["fresh", "stale", "missing"].contains(&custodian.limit_view.as_str()) {
+            return bad("custodian.limit_view must be fresh, stale or missing");
+        }
+        if !["ok", "stale", "failing", "never"].contains(&custodian.custodian_sync.as_str()) {
+            return bad("custodian.custodian_sync must be ok, stale, failing or never");
+        }
+        if custodian.limit_view_note.as_deref().is_some_and(|note| {
+            !["written", "no_sync_server", "sync_server_unreachable"].contains(&note)
+        }) {
+            return bad(
+                "custodian.limit_view_note must be written, no_sync_server or \
+                 sync_server_unreachable",
+            );
+        }
+    }
     if request.held_accounts.is_empty() {
         return Ok(());
     }
@@ -873,12 +902,15 @@ struct StoredCustody {
     vault_fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     held_accounts: Vec<LlmProxyHeldAccount>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    custodian: Option<ah_rest_api_contract::LlmProxyCustodianHealth>,
 }
 
 fn custody_json(request: &LlmProxyRegistrationRequest) -> ServerResult<Option<String>> {
     if request.vault_device.is_none()
         && request.vault_fingerprint.is_none()
         && request.held_accounts.is_empty()
+        && request.custodian.is_none()
     {
         return Ok(None);
     }
@@ -886,6 +918,7 @@ fn custody_json(request: &LlmProxyRegistrationRequest) -> ServerResult<Option<St
         vault_device: request.vault_device.clone(),
         vault_fingerprint: request.vault_fingerprint.clone(),
         held_accounts: request.held_accounts.clone(),
+        custodian: request.custodian.clone(),
     })
     .map(Some)
     .map_err(|error| ServerError::Internal(format!("serialize registration custody: {error}")))
@@ -929,6 +962,7 @@ fn registration_of(row: ProxyRegistrationRow) -> ServerResult<LlmProxyRegistrati
         vault_device: custody.vault_device,
         vault_fingerprint: custody.vault_fingerprint,
         held_accounts: custody.held_accounts,
+        custodian: custody.custodian,
     })
 }
 
@@ -1143,6 +1177,7 @@ mod tests {
             vault_device: None,
             vault_fingerprint: None,
             held_accounts: Vec::new(),
+            custodian: None,
         }
     }
 
@@ -1222,6 +1257,48 @@ mod tests {
         assert!(validate_registration(&too_many).is_err());
     }
 
+    /// Decisions Q75 and Q86: the custodian's health is stored and read
+    /// back; a state outside its list is refused.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn custodian_health_is_validated_and_stored() {
+        let sha = "a".repeat(64);
+        let health = |view: &str, sync: &str, note: Option<&str>| {
+            let mut request = registration("https://proxy.example.com", &sha, &["chatgpt.com"]);
+            request.vault_device = Some("0a1b2c3d4e5f60718293a4b5c6d7e8f9".into());
+            request.vault_fingerprint = Some("b".repeat(64));
+            request.custodian = Some(ah_rest_api_contract::LlmProxyCustodianHealth {
+                limit_view: view.into(),
+                limit_view_written_at: Some(Utc::now()),
+                limit_view_note: note.map(str::to_string),
+                custodian_sync: sync.into(),
+                custodian_sync_succeeded_at: None,
+            });
+            request
+        };
+        let good = health("stale", "failing", Some("sync_server_unreachable"));
+        assert!(validate_registration(&good).is_ok());
+        let row = ProxyRegistrationRow {
+            org_id: "org".into(),
+            url: good.url.clone(),
+            ca_sha256: sha.clone(),
+            not_after: rfc3339(&good.not_after),
+            rotated_at: rfc3339(&good.rotated_at),
+            name_constraints: serde_json::to_string(&good.name_constraints).unwrap(),
+            service_token_id: "svc".into(),
+            updated_at: 0,
+            custody: custody_json(&good).unwrap(),
+        };
+        assert_eq!(registration_of(row).unwrap().custodian, good.custodian);
+        for bad in [
+            health("old", "ok", None),
+            health("fresh", "fine", None),
+            health("fresh", "ok", Some("anything")),
+        ] {
+            assert!(validate_registration(&bad).is_err(), "{:?}", bad.custodian);
+        }
+    }
+
     #[test]
     #[serial_test::parallel(env)]
     fn registration_validation() {
@@ -1263,4 +1340,130 @@ mod tests {
         let text = rfc3339(&time);
         assert_eq!(DateTime::parse_from_rfc3339(&text).unwrap(), time);
     }
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/llm-proxy/usage",
+    request_body = ah_rest_api_contract::LlmProxyUsageBatch,
+    responses(
+        (status = 200, description = "The items the hub forwards", body = ah_rest_api_contract::LlmProxyUsageAccepted),
+        (status = 400, description = "Malformed batch"),
+        (status = 401, description = "Not an active proxy service token"),
+        (status = 403, description = "The service token lacks the llm-usage:write scope")
+    ),
+    tag = "llm-proxy"
+)]
+/// `POST /api/v1/llm-proxy/usage`: the remote proxy's usage records
+/// (`specs/LLM-Request-Capture.md` LRC-AREQ1). Each item announces a capture
+/// session or carries the usage record of one request served under it; the
+/// hub forwards the records on their session's event stream
+/// ([`crate::proxy_usage`]) to callers of the token's organization. The
+/// whole batch is refused when one item is malformed, so a proxy never
+/// learns that part of it was taken.
+pub async fn post_usage(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(batch): Json<ah_rest_api_contract::LlmProxyUsageBatch>,
+) -> ServerResult<Json<ah_rest_api_contract::LlmProxyUsageAccepted>> {
+    let caller = authenticate_service(&state, &headers).await?;
+    if !caller.scopes.iter().any(|scope| scope == ah_local_db::LLM_USAGE_WRITE_SCOPE) {
+        return Err(ServerError::Forbidden(format!(
+            "the proxy service token lacks the {} scope",
+            ah_local_db::LLM_USAGE_WRITE_SCOPE
+        )));
+    }
+    if batch.items.len() > ah_rest_api_contract::LLM_PROXY_USAGE_BATCH_MAX {
+        return Err(ServerError::BadRequest(format!(
+            "a usage batch holds at most {} items",
+            ah_rest_api_contract::LLM_PROXY_USAGE_BATCH_MAX
+        )));
+    }
+    // Validate every item before forwarding any.
+    for item in &batch.items {
+        crate::proxy_usage::validate(item)
+            .map_err(|error| ServerError::BadRequest(error.to_string()))?;
+    }
+    // Each item's owner: the user and device of the device token its capture
+    // session is bound to, which must be a device token of the proxy's own
+    // organization issued for the item's device. The device cannot name
+    // another identity: the proxy took the digest from the token it
+    // authenticated.
+    let mut owners: HashMap<String, Option<crate::proxy_usage::UsageOwner>> = HashMap::new();
+    for item in &batch.items {
+        if owners.contains_key(&item.token_sha256) {
+            continue;
+        }
+        let owner = store(&state).lookup(&item.token_sha256).await?.and_then(|row| {
+            (row.kind == ProxyTokenKind::Device && row.org_id == caller.org_id).then(|| {
+                crate::proxy_usage::UsageOwner {
+                    user_id: row.user_id,
+                    device_id: row.device_id.unwrap_or_default(),
+                }
+            })
+        });
+        owners.insert(item.token_sha256.clone(), owner);
+    }
+    // A session the hub holds a row for takes items only from its launcher on
+    // record (the user who created its task), and is never bound to anyone
+    // else; a session with no row is bound to the owner of its first item
+    // (`crate::proxy_usage`).
+    let mut launchers: HashMap<String, Option<Option<String>>> = HashMap::new();
+    for item in &batch.items {
+        if launchers.contains_key(&item.ah_session_id) {
+            continue;
+        }
+        let launcher = crate::handlers::sessions::session_launcher_in_org(
+            &state,
+            &caller.org_id,
+            &item.ah_session_id,
+        )
+        .await?;
+        launchers.insert(item.ah_session_id.clone(), launcher);
+    }
+    let (mut accepted, mut refused) = (0, 0);
+    for item in batch.items {
+        // An item whose token is no device token of this organization for its
+        // device is not attached (one bad item does not cost the others).
+        let Some(owner) = owners
+            .get(&item.token_sha256)
+            .and_then(Option::as_ref)
+            .filter(|owner| owner.device_id == item.device_id)
+        else {
+            refused += 1;
+            continue;
+        };
+        // The session's launcher replaces a binding anyone else made before
+        // the row existed (`ProxyUsageBus::accept_with`).
+        let launchers_item = matches!(launchers.get(&item.ah_session_id), Some(Some(_)));
+        if let Some(Some(launcher)) = launchers.get(&item.ah_session_id) {
+            if launcher.as_deref() != owner.user_id.as_deref() {
+                tracing::warn!(
+                    target: "ah_audit",
+                    event = "llm_usage_not_the_launcher",
+                    org_id = %caller.org_id,
+                    "refused a usage item for a session another user launched"
+                );
+                refused += 1;
+                continue;
+            }
+        }
+        match state.proxy_usage.accept_with(&caller.org_id, owner, item, launchers_item) {
+            crate::proxy_usage::Accepted::Attached => accepted += 1,
+            crate::proxy_usage::Accepted::OtherOwner => {
+                tracing::warn!(
+                    target: "ah_audit",
+                    event = "llm_usage_other_owner",
+                    org_id = %caller.org_id,
+                    "refused a usage item for a session bound to another owner"
+                );
+                refused += 1;
+            }
+            crate::proxy_usage::Accepted::NoRoom => refused += 1,
+        }
+    }
+    Ok(Json(ah_rest_api_contract::LlmProxyUsageAccepted {
+        accepted,
+        refused,
+    }))
 }

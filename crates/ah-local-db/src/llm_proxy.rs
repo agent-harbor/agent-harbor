@@ -96,8 +96,14 @@ pub struct NewProxyToken<'a> {
 /// (`specs/Account-Limits-Dashboard.md` § REST API; milestone AL15).
 pub const ACCOUNT_LIMITS_WRITE_SCOPE: &str = "account-limits:write";
 
+/// The scope that lets a proxy service token post the usage records of the
+/// requests it serves to `POST /api/v1/llm-proxy/usage`, which the hub
+/// forwards on each session's event stream
+/// (`specs/LLM-Request-Capture.md` LRC-AREQ1).
+pub const LLM_USAGE_WRITE_SCOPE: &str = "llm-usage:write";
+
 /// Every scope a proxy service token may carry.
-pub const SERVICE_TOKEN_SCOPES: &[&str] = &[ACCOUNT_LIMITS_WRITE_SCOPE];
+pub const SERVICE_TOKEN_SCOPES: &[&str] = &[ACCOUNT_LIMITS_WRITE_SCOPE, LLM_USAGE_WRITE_SCOPE];
 
 /// A stored token (never its value).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -347,6 +353,27 @@ impl<'a> LlmProxyStore<'a> {
         .await?;
         let row = sqlx::query(&sql).bind(token_sha256).fetch_optional(self.pool).await?;
         row.as_ref().map(token_row).transpose()
+    }
+
+    /// The user who launched session `session_id` (the creator of its task,
+    /// `tasks.created_by_user_id`): `None` when the database holds no such
+    /// session, `Some(None)` when it does but records no launcher (a session
+    /// with no task, or a task created without a user). The remote proxy's
+    /// usage records of a session with a row are accepted only from that
+    /// user's device (`specs/LLM-Request-Capture.md` LRC-AREQ1).
+    pub async fn session_launcher(&self, session_id: &str) -> Result<Option<Option<String>>> {
+        let sql = portable(
+            self.pool,
+            "SELECT t.created_by_user_id AS user_id FROM sessions s \
+             LEFT JOIN tasks t ON t.id = s.task_id WHERE s.id = ?",
+        )
+        .await?;
+        let row = sqlx::query(&sql).bind(session_id).fetch_optional(self.pool).await?;
+        row.map(|row| {
+            let user: Option<String> = row.try_get("user_id")?;
+            Ok(user.filter(|user| !user.trim().is_empty()))
+        })
+        .transpose()
     }
 
     /// The token `token_id` of `org_id`.

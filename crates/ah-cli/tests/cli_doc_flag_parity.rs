@@ -47,6 +47,7 @@
 //! without blinding the test, while a heading that is *deleted* or duplicated
 //! still fails loudly.
 
+use ah_process_output::ReliableOutput;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -194,6 +195,35 @@ const COMMANDS: &[DocumentedCommand] = &[
     DocumentedCommand {
         heading: "ah agent kill",
         argv: &["agent", "kill"],
+    },
+    // Workspace Templates M5: the terminal org-chart. Pinned so `--json` (the
+    // REST projection) is the flag the document promises and the binary accepts.
+    DocumentedCommand {
+        heading: "ah workspace org-chart",
+        argv: &["workspace", "org-chart"],
+    },
+    // Department SaaS Connectors M3: the proposals queue and the Connector Tool
+    // Gateway. Pinned so the documented filters, `--note` and the gateway's
+    // `--extension`/`--session` are the flags the binary accepts.
+    DocumentedCommand {
+        heading: "ah proposals list",
+        argv: &["proposals", "list"],
+    },
+    DocumentedCommand {
+        heading: "ah proposals show",
+        argv: &["proposals", "show"],
+    },
+    DocumentedCommand {
+        heading: "ah proposals approve",
+        argv: &["proposals", "approve"],
+    },
+    DocumentedCommand {
+        heading: "ah proposals reject",
+        argv: &["proposals", "reject"],
+    },
+    DocumentedCommand {
+        heading: "ah extensions connector-gateway",
+        argv: &["extensions", "connector-gateway"],
     },
     // Account Limits AL4, AL11 and AL18. Pinned so the documented flags (AL11
     // adds `--refresh` and `--timeout-seconds`, AL18 `--history`, `--since`,
@@ -453,7 +483,7 @@ fn accepted_flags(bin: &str, argv: &[&str]) -> BTreeSet<String> {
     let mut cmd = Command::new(bin);
     cmd.args(argv).arg("--help");
     let out = cmd
-        .output()
+        .reliable_output()
         .unwrap_or_else(|e| panic!("running `ah {} --help` failed: {e}", argv.join(" ")));
     assert!(
         out.status.success(),
@@ -519,6 +549,20 @@ const DOCUMENTED_BUT_UNIMPLEMENTED: &[&str] = &[
     // Local-State-Isolation milestones build it.
     "ah db repair",
     "ah db import",
+    // Streaming access to the inbox and its cursors, specified in
+    // specs/CLI/inbox.md ("☐ Proposed (2026-10-23)") and not implemented yet;
+    // FM9 of milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org
+    // builds them (`ah inbox list` shipped with Inbox Prioritization M4).
+    "ah inbox watch",
+    "ah inbox next",
+    "ah inbox prev",
+    // Manager visibility, specified under specs/CLI/session.md § "Planned
+    // Changes: Manager Visibility" ("☐ Proposed (2026-10-21)") and not
+    // implemented yet. FM7 of the Fleet-and-Campaign-Manager milestones
+    // builds `ah session status`; no milestone builds `ah session
+    // transcript`, whose only owner is that spec section.
+    "ah session status",
+    "ah session transcript",
 ];
 
 /// Every command the CLI specs give a heading to must exist.
@@ -546,27 +590,38 @@ fn every_command_the_specs_document_is_a_command_the_binary_accepts() {
                 continue;
             };
             let rest = rest.trim();
-            // Only plain `ah <word> [<word>...]` headings. A heading carrying
-            // prose, a slash, or parentheses is describing a topic rather than
-            // naming one command, and guessing at its argv would invent
-            // subjects the specs never claimed.
-            if !rest.starts_with("ah ") {
+            // Only plain `ah <word> [<word>...]` headings, or several of them
+            // joined with ` / ` (`ah inbox next / ah inbox prev`,
+            // `ah server autostart / ah server remote-tasks`): one block that
+            // documents two full commands documents each of them. A heading
+            // carrying prose or parentheses is describing a topic rather than
+            // naming a command, and the short joined form
+            // (`ah credentials add / import`) is not expanded either: which
+            // words the second part shares with the first is a guess, and
+            // guessing at an argv would invent subjects the specs never
+            // claimed.
+            let commands: Vec<&str> = rest.split(" / ").map(str::trim).collect();
+            if !commands.iter().all(|command| command.starts_with("ah ")) {
                 continue;
             }
             // Every word must be a subcommand word: lowercase, digits and
             // inner dashes. A word starting with `-` is a FLAG the heading is
             // about (`ah task --schedule`), not a command to look up.
-            let words_are_subcommands = rest.split_whitespace().all(|word| {
-                word.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
-                    && word
-                        .chars()
-                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+            let words_are_subcommands = commands.iter().all(|command| {
+                command.split_whitespace().all(|word| {
+                    word.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+                        && word
+                            .chars()
+                            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+                })
             });
             if !words_are_subcommands {
                 continue;
             }
-            if !headings.contains(&rest.to_string()) {
-                headings.push(rest.to_string());
+            for command in commands {
+                if !headings.contains(&command.to_string()) {
+                    headings.push(command.to_string());
+                }
             }
         }
     }
@@ -586,7 +641,7 @@ fn every_command_the_specs_document_is_a_command_the_binary_accepts() {
         let accepted = std::process::Command::new(&bin)
             .args(&argv)
             .arg("--help")
-            .output()
+            .reliable_output()
             .map(|out| out.status.success())
             .unwrap_or(false);
         let known_gap = DOCUMENTED_BUT_UNIMPLEMENTED.contains(&heading.as_str());
@@ -668,7 +723,7 @@ fn every_flag_cli_md_documents_is_accepted_and_every_flag_accepted_is_documented
             let out = Command::new(&bin)
                 .args(command.argv)
                 .arg(flag)
-                .output()
+                .reliable_output()
                 .unwrap_or_else(|e| panic!("running `ah {name} {flag}` failed: {e}"));
             let stderr = String::from_utf8_lossy(&out.stderr);
             if out.status.success() || !stderr.contains(&format!("unexpected argument '{flag}'")) {
@@ -746,7 +801,7 @@ fn both_spellings_of_the_resident_mode_switches_resolve() {
             for group in ["server", "daemon"] {
                 let out = Command::new(&bin)
                     .args([group, mode, verb, "--help"])
-                    .output()
+                    .reliable_output()
                     .unwrap_or_else(|e| panic!("running `ah {group} {mode} {verb} --help`: {e}"));
                 assert!(
                     out.status.success(),

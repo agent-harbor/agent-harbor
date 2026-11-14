@@ -12,6 +12,7 @@ pub mod agent_binary;
 pub mod agent_catalog;
 pub mod agent_executor;
 pub mod agent_paths;
+pub mod agent_selection;
 pub mod agent_tasks;
 pub mod async_entrypoint;
 pub mod audit_manager;
@@ -23,6 +24,7 @@ pub mod child_working_dir;
 pub mod communication;
 pub mod control_plane_wire;
 pub mod db;
+pub mod desktop_input;
 pub mod devshell;
 pub mod editor;
 pub mod email_channel;
@@ -33,6 +35,7 @@ pub mod expected_events;
 pub mod expected_events_client;
 pub mod filtered_snapshot_policy;
 pub mod heartbeat;
+pub mod launch_temp_dir;
 pub mod local_branches_enumerator;
 pub mod local_repositories_enumerator;
 pub mod local_task_manager;
@@ -55,14 +58,18 @@ pub mod rest_task_manager;
 pub mod server_lifecycle;
 pub mod session;
 pub mod session_forker;
+pub mod session_workspace_cleanup;
 pub mod structured_prompt;
 // Compiled on every platform: `ah review` resolves its subject checkout
 // through it everywhere; only the Linux sandbox binds what it discovers.
 pub mod repository_isolation;
 // M13 — the identity an agent session runs as, and the fail-closed guard
 // that keeps a service-hosted daemon from spawning one with its own token.
+pub mod fleet_target;
+pub mod scratch_workspace;
 pub mod session_identity;
 pub mod session_report_file;
+pub mod session_shim_environment;
 pub mod session_writer;
 pub mod shim_event_adapter;
 pub mod slack_channel;
@@ -267,9 +274,9 @@ pub use filtered_snapshot_policy::{
 /// and preparing launch configurations.
 pub use session_forker::{
     AgentLaunchConfig, AgentRestoreSupport, ForkAccountAffinityRequest, ForkChildPolicy, ForkError,
-    ForkedSession, InPlaceForkTarget, ReconstructedFork, RestoreMethod, SessionForker,
-    agent_restore_support, in_place_fork_unsupported_reason, prepare_gemini_session_path,
-    replay_turns, resolve_fork_account_affinity,
+    ForkedSession, InPlaceForkTarget, ReconstructedFork, RestoreMethod, ResumeArgsError,
+    SessionForker, agent_restore_support, in_place_fork_unsupported_reason,
+    prepare_gemini_session_path, replay_turns, resolve_fork_account_affinity, resume_recipe,
 };
 
 /// Audit management for sandbox filesystem access logging.
@@ -328,8 +335,8 @@ pub use server_lifecycle::{
 /// [`NodejsCommand`]: nodejs_interpreter::NodejsCommand
 pub use nodejs_interpreter::{
     ElectronLaunchConfig, NodejsCommand, NodejsInterpreterError, find_electron_binary,
-    find_electron_for_automation, find_nodejs_interpreter, find_system_node,
-    validate_interpreter_path,
+    find_electron_for_automation, find_nodejs_interpreter, find_nodejs_interpreter_async,
+    find_system_node, validate_interpreter_path,
 };
 
 /// Task executor abstraction for native and agent-harbor execution modes.

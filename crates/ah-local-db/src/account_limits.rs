@@ -17,6 +17,12 @@
 //!   synchronization progress: the server's per-device ingest progress
 //!   (AL15) and the device binding of a named client (AL16); a device's
 //!   cursor per server (AL16).
+//! * `account_limit_device_rosters` and `account_limit_device_status`
+//!   (migration `20261031000100_account_limit_hub_view`, milestone AL39): on a
+//!   hub, the latest roster and the latest collector state, in-flight
+//!   refreshes and refresh records each device pushed
+//!   ([`AccountLimitStore::record_batch_with`], [`AccountLimitStore::roster_union`],
+//!   [`AccountLimitStore::device_statuses`]).
 //! * **Device-side skew** (milestone AL16): on a device that synchronizes,
 //!   its own observations (`local_seq` `None`) are corrected by the skew its
 //!   server last acknowledged before they are merged, and
@@ -33,7 +39,7 @@
 //!
 //! * **Deduplication** ([`AccountLimitStore::record_observation`]): an
 //!   observation whose values equal the latest row's (the same
-//!   `used_percent`, `used` and `status`, and `reset_at_ms` within
+//!   `used_percent`, `used` and `status`, the banked-reset count (AL27), and `reset_at_ms` within
 //!   [`DEDUP_RESET_TOLERANCE_MS`]) still takes the latest row when its key is
 //!   greater, advancing its `observed_at_ms`, but it is appended to history
 //!   only when the window's newest history row is at least
@@ -272,6 +278,76 @@ pub enum DeviceClientBinding {
     /// one device's identity (migration 20261025000400, AL16 review). The
     /// batch must be refused, and nothing was bound.
     ClientBoundToAnotherDevice(String),
+}
+
+/// How long a hub serves a device's in-flight refreshes after the device last
+/// stated them (milestone AL39: two minutes). A device restates its running
+/// refreshes while they run, so one that went away leaves no refresh "in
+/// flight" for ever.
+pub const REFRESHING_RESTATE_MS: i64 = 2 * 60_000;
+
+/// One registry account of a device's roster, as a hub stores it
+/// (`account_limit_device_rosters`, milestone AL39): names and agents only.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub struct DeviceRosterAccount {
+    /// `<agent>:<name>`.
+    pub account_id: String,
+    /// The agent's canonical spelling.
+    pub agent: String,
+    /// The registry name.
+    pub name: String,
+    /// When the device's registry added it (Unix milliseconds), when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at_ms: Option<i64>,
+}
+
+/// One device's latest status on a hub (`account_limit_device_status`,
+/// milestone AL39): its collector rows, in-flight refreshes and refresh
+/// records, each a JSON list in the REST contract's shape, which this crate
+/// stores without interpreting (beyond that each is a list).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceStatusRow {
+    /// The device (from its credential, never from a payload).
+    pub device_id: String,
+    /// The collector rows, a JSON list.
+    pub collectors_json: String,
+    /// The in-flight refreshes, a JSON list. As read back
+    /// ([`AccountLimitStore::device_statuses`]), `[]` once the status is
+    /// older than [`REFRESHING_RESTATE_MS`].
+    pub refreshing_json: String,
+    /// The refresh records, a JSON list.
+    pub last_refresh_json: String,
+    /// When this database stored the status.
+    pub received_at_ms: i64,
+}
+
+/// The optional members of an ingested batch (milestone AL39), stored with
+/// its observations in one transaction by [`AccountLimitStore::record_batch_with`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BatchMembers<'a> {
+    /// Credential facts, each already attributed to the sending device.
+    pub facts: &'a [CredentialFacts],
+    /// The sending device's roster, replacing its previous one whole.
+    pub roster: Option<&'a [DeviceRosterAccount]>,
+    /// The sending device's status, replacing its previous one whole. Its
+    /// `received_at_ms` is ignored: the batch's `now_ms` is stored.
+    pub device_status: Option<&'a DeviceStatusRow>,
+    /// The device the roster and status belong to.
+    pub device_id: &'a str,
+}
+
+/// A stored roster's accounts.
+fn roster_of(json: &str) -> Result<Vec<DeviceRosterAccount>> {
+    serde_json::from_str(json)
+        .map_err(|error| crate::Error::generic(format!("account limits roster row: {error}")))
+}
+
+/// Whether `text` is a JSON list, the one shape the status columns hold.
+fn is_json_list(text: &str) -> bool {
+    matches!(
+        serde_json::from_str::<serde_json::Value>(text),
+        Ok(serde_json::Value::Array(_))
+    )
 }
 
 /// A device's synchronization progress against one server
@@ -615,7 +691,29 @@ fn bind_values<'q>(query: AnyQuery<'q>, values: &'q WindowValues) -> AnyQuery<'q
 
 /// Whether `incoming` carries the same values as `current` under the
 /// deduplication rule: equal `used_percent`, `used` and `status`, and
-/// `reset_at_ms` within [`DEDUP_RESET_TOLERANCE_MS`] (or both unknown).
+/// `reset_at_ms` within [`DEDUP_RESET_TOLERANCE_MS`] (or both unknown); and,
+/// for the banked-reset row only, an equal `limit_value` (milestone AL27);
+/// and, for a 5-hour-limit marker row only, an equal `label`, its verdict
+/// (milestone AL48), so that a flip reaches the history and the other
+/// devices at once; and a reading whose probe-ness differs (the setup-token
+/// probe's `source_detail` tag against the proxy's) is never a duplicate, so
+/// that every probe call reaches history, where the operator counts them
+/// (`specs/Account-Limits-Dashboard.md` § "Counting probe calls"). Two probes
+/// of equal values less than [`HISTORY_DEDUP_PERIOD_MS`] apart (a
+/// `min-interval` under ten minutes, or two devices probing one account) are
+/// still one history row, which that section says undercounts. The rule
+/// appends at most one row per window per probe call and one per flip back to
+/// the proxy.
+///
+/// The banked-reset count changes only in `limit_value`, and rarely (a reset
+/// earned or spent), so a changed count is a new value: it reaches the
+/// history, and the sync worker pushes it to other devices, at once. Every
+/// other `limit_value` is left out on purpose. A credits balance can change
+/// with every response (Codex's `x-codex-credits-balance` header rides each
+/// one, and a pay-as-you-go balance falls with each call), so comparing it
+/// would append one history row per LLM response, which is what this rule
+/// exists to prevent. Such a balance still updates the latest row at once and
+/// reaches history at the ten-minute period.
 pub fn same_window_values(current: &WindowValues, incoming: &WindowValues) -> bool {
     let resets_match = match (current.reset_at_ms, incoming.reset_at_ms) {
         (None, None) => true,
@@ -624,8 +722,14 @@ pub fn same_window_values(current: &WindowValues, incoming: &WindowValues) -> bo
     };
     current.used_percent == incoming.used_percent
         && current.used == incoming.used
+        && (!ah_account_limits::is_reset_credits_window(current.window_kind, &current.scope)
+            || current.limit_value == incoming.limit_value)
+        && (!ah_account_limits::is_five_hour_limit_marker(current.window_kind, &current.scope)
+            || current.label == incoming.label)
         && current.status == incoming.status
         && resets_match
+        && ah_account_limits::is_probe_source_detail(current.source_detail.as_deref())
+            == ah_account_limits::is_probe_source_detail(incoming.source_detail.as_deref())
 }
 
 /// Whether `error` is a unique-key violation, the signal of a lost race that
@@ -645,6 +749,21 @@ fn lost_race(what: &str) -> crate::Error {
 
 fn is_retryable(error: &crate::Error) -> bool {
     is_unique_violation(error) || matches!(error, crate::Error::Conflict(_))
+}
+
+/// Whether `error` says a table does not exist (SQLite's "no such table",
+/// PostgreSQL's `undefined_table`, SQLSTATE 42P01). The hub-view tables of
+/// milestone AL39 are read by readers that never migrate (the CLI's offline
+/// reading of a daemon database an older daemon last opened); such a
+/// database has no roster and no device status.
+fn is_missing_table(error: &sqlx::Error) -> bool {
+    match error {
+        sqlx::Error::Database(database) => {
+            database.code().as_deref() == Some("42P01")
+                || database.message().contains("no such table")
+        }
+        _ => false,
+    }
 }
 
 impl<'a> AccountLimitStore<'a> {
@@ -749,18 +868,93 @@ impl<'a> AccountLimitStore<'a> {
         device: Option<&DeviceIngestProgress>,
         now_ms: i64,
     ) -> Result<Vec<RecordOutcome>> {
+        self.record_batch_with(
+            org_id,
+            observations,
+            device,
+            BatchMembers::default(),
+            now_ms,
+        )
+        .await
+    }
+
+    /// [`AccountLimitStore::record_batch`], storing the batch's optional
+    /// members (milestone AL39) in the same transaction: each credential
+    /// facts row as its device's latest unless the stored facts win the
+    /// facts' merge key (a replay is a no-op), the device's roster and its
+    /// status, each replacing the device's previous one whole. Nothing of the
+    /// batch is stored unless all of it is.
+    pub async fn record_batch_with(
+        &self,
+        org_id: &str,
+        observations: &[(WindowObservation, Option<i64>)],
+        device: Option<&DeviceIngestProgress>,
+        members: BatchMembers<'_>,
+        now_ms: i64,
+    ) -> Result<Vec<RecordOutcome>> {
+        if let Some(status) = members.device_status {
+            for list in [
+                &status.collectors_json,
+                &status.refreshing_json,
+                &status.last_refresh_json,
+            ] {
+                if !is_json_list(list) {
+                    return Err(crate::Error::generic(
+                        "a device status column must be a JSON list".to_string(),
+                    ));
+                }
+            }
+        }
+        let roster_json = members
+            .roster
+            .map(|roster| {
+                serde_json::to_string(roster).map_err(|error| {
+                    crate::Error::generic(format!("account limits roster: {error}"))
+                })
+            })
+            .transpose()?;
         let mut attempt = 0;
         loop {
             attempt += 1;
-            match self.record_batch_once(org_id, observations, device, now_ms).await {
+            match self
+                .record_batch_once(
+                    org_id,
+                    observations,
+                    device,
+                    &members,
+                    roster_json.as_deref(),
+                    now_ms,
+                )
+                .await
+            {
                 Err(error) if attempt < WRITE_ATTEMPTS && is_retryable(&error) => {
                     tracing::debug!(attempt, %error, "account limit batch lost a race; retrying");
                 }
-                Ok(outcomes) => {
+                Ok((outcomes, facts_stored)) => {
                     for ((observation, _), outcome) in observations.iter().zip(&outcomes) {
                         if *outcome != RecordOutcome::AlreadyRecorded {
                             self.announce(org_id, &observation.values.account_id);
                         }
+                    }
+                    for (facts, stored) in members.facts.iter().zip(&facts_stored) {
+                        if *stored {
+                            self.announce(org_id, &facts.account_id);
+                        }
+                    }
+                    // A roster or a status may change what is listed for any
+                    // of its accounts.
+                    let mut touched: std::collections::BTreeSet<&str> =
+                        std::collections::BTreeSet::new();
+                    for account in members.roster.unwrap_or_default() {
+                        touched.insert(&account.account_id);
+                    }
+                    for account in &touched {
+                        self.announce(org_id, account);
+                    }
+                    if members.device_status.is_some() {
+                        // The status names its accounts only in its JSON;
+                        // one notification asks every subscriber to re-read.
+                        self.announce(org_id, "");
                     }
                     return Ok(outcomes);
                 }
@@ -774,8 +968,10 @@ impl<'a> AccountLimitStore<'a> {
         org_id: &str,
         observations: &[(WindowObservation, Option<i64>)],
         device: Option<&DeviceIngestProgress>,
+        members: &BatchMembers<'_>,
+        roster_json: Option<&str>,
         now_ms: i64,
-    ) -> Result<Vec<RecordOutcome>> {
+    ) -> Result<(Vec<RecordOutcome>, Vec<bool>)> {
         let mut tx = self.pool.begin().await?;
         if let Some(device) = device {
             // Write first (the SQLite writer lock), as every write here does.
@@ -787,8 +983,168 @@ impl<'a> AccountLimitStore<'a> {
                 record_observation_on(tx.as_mut(), org_id, observation, *local_seq, now_ms).await?,
             );
         }
+        let mut facts_stored = Vec::with_capacity(members.facts.len());
+        for facts in members.facts {
+            let stored = merge_credential_facts_on(
+                tx.as_mut(),
+                org_id,
+                &facts.account_id,
+                &facts.device_id,
+                now_ms,
+                &mut |_| Some(facts.clone()),
+            )
+            .await?;
+            facts_stored.push(stored);
+        }
+        if let Some(accounts_json) = roster_json {
+            let sql = portable_conn(
+                tx.as_mut(),
+                "INSERT INTO account_limit_device_rosters \
+                   (org_id, device_id, accounts_json, received_at_ms, updated_at_ms) \
+                 VALUES (?, ?, ?, ?, ?) \
+                 ON CONFLICT (org_id, device_id) DO UPDATE SET \
+                   accounts_json = excluded.accounts_json, \
+                   received_at_ms = excluded.received_at_ms, \
+                   updated_at_ms = excluded.updated_at_ms",
+            );
+            sqlx::query(&sql)
+                .bind(org_id)
+                .bind(members.device_id)
+                .bind(accounts_json)
+                .bind(now_ms)
+                .bind(now_ms)
+                .execute(tx.as_mut())
+                .await?;
+        }
+        if let Some(status) = members.device_status {
+            let sql = portable_conn(
+                tx.as_mut(),
+                "INSERT INTO account_limit_device_status \
+                   (org_id, device_id, collectors_json, refreshing_json, last_refresh_json, \
+                    received_at_ms, updated_at_ms) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?) \
+                 ON CONFLICT (org_id, device_id) DO UPDATE SET \
+                   collectors_json = excluded.collectors_json, \
+                   refreshing_json = excluded.refreshing_json, \
+                   last_refresh_json = excluded.last_refresh_json, \
+                   received_at_ms = excluded.received_at_ms, \
+                   updated_at_ms = excluded.updated_at_ms",
+            );
+            sqlx::query(&sql)
+                .bind(org_id)
+                .bind(members.device_id)
+                .bind(status.collectors_json.as_str())
+                .bind(status.refreshing_json.as_str())
+                .bind(status.last_refresh_json.as_str())
+                .bind(now_ms)
+                .bind(now_ms)
+                .execute(tx.as_mut())
+                .await?;
+        }
         tx.commit().await?;
-        Ok(outcomes)
+        Ok((outcomes, facts_stored))
+    }
+
+    /// The latest roster of `device_id` in `org_id`
+    /// (`account_limit_device_rosters`, milestone AL39), or `None` when the
+    /// device never sent one.
+    pub async fn device_roster(
+        &self,
+        org_id: &str,
+        device_id: &str,
+    ) -> Result<Option<Vec<DeviceRosterAccount>>> {
+        let sql = portable(
+            self.pool,
+            "SELECT accounts_json FROM account_limit_device_rosters \
+             WHERE org_id = ? AND device_id = ?",
+        )
+        .await?;
+        let row = sqlx::query(&sql).bind(org_id).bind(device_id).fetch_optional(self.pool).await?;
+        row.map(|row| roster_of(&row.try_get::<String, _>("accounts_json")?))
+            .transpose()
+    }
+
+    /// The accounts a hub lists for `org_id` (milestone AL39; spec § "Which
+    /// accounts the hub lists"): the union of every device's latest roster,
+    /// ordered by account id, each with the earliest `created_at_ms` any
+    /// roster states and the agent and name of the first roster that names
+    /// it. `None` when no device has sent a roster (every device predates
+    /// AL39): the hub then lists every account it holds rows for.
+    /// A database migrated before AL39 has no roster table, and so no roster:
+    /// `None` (a reader that never migrates, such as the CLI's offline reading,
+    /// may open one).
+    pub async fn roster_union(&self, org_id: &str) -> Result<Option<Vec<DeviceRosterAccount>>> {
+        let sql = portable(
+            self.pool,
+            "SELECT accounts_json FROM account_limit_device_rosters \
+             WHERE org_id = ? ORDER BY device_id",
+        )
+        .await?;
+        let rows = match sqlx::query(&sql).bind(org_id).fetch_all(self.pool).await {
+            Ok(rows) => rows,
+            Err(error) if is_missing_table(&error) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let mut union: std::collections::BTreeMap<String, DeviceRosterAccount> =
+            std::collections::BTreeMap::new();
+        for row in &rows {
+            for account in roster_of(&row.try_get::<String, _>("accounts_json")?)? {
+                match union.get_mut(&account.account_id) {
+                    Some(listed) => {
+                        listed.created_at_ms = match (listed.created_at_ms, account.created_at_ms) {
+                            (Some(a), Some(b)) => Some(a.min(b)),
+                            (a, b) => a.or(b),
+                        };
+                    }
+                    None => {
+                        union.insert(account.account_id.clone(), account);
+                    }
+                }
+            }
+        }
+        Ok(Some(union.into_values().collect()))
+    }
+
+    /// Every device's latest status in `org_id` (`account_limit_device_status`,
+    /// milestone AL39), ordered by device, as served at `now_ms`: a status
+    /// stored more than [`REFRESHING_RESTATE_MS`] before `now_ms` has its
+    /// in-flight refreshes left out (`[]`), since the device stopped
+    /// restating them; its collector rows and refresh records stay.
+    /// A database migrated before AL39 has no status table: none.
+    pub async fn device_statuses(&self, org_id: &str, now_ms: i64) -> Result<Vec<DeviceStatusRow>> {
+        let sql = portable(
+            self.pool,
+            "SELECT device_id, collectors_json, refreshing_json, last_refresh_json, \
+               received_at_ms \
+             FROM account_limit_device_status WHERE org_id = ? ORDER BY device_id",
+        )
+        .await?;
+        let rows = match sqlx::query(&sql).bind(org_id).fetch_all(self.pool).await {
+            Ok(rows) => rows,
+            Err(error) if is_missing_table(&error) => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        rows.iter()
+            .map(|row| {
+                let received_at_ms: i64 = row.try_get("received_at_ms")?;
+                let refreshing_json: String =
+                    if now_ms.saturating_sub(received_at_ms) > REFRESHING_RESTATE_MS {
+                        "[]".to_string()
+                    } else {
+                        row.try_get("refreshing_json")?
+                    };
+                Ok(DeviceStatusRow {
+                    device_id: row.try_get("device_id")?,
+                    collectors_json: row.try_get("collectors_json")?,
+                    refreshing_json,
+                    last_refresh_json: row.try_get("last_refresh_json")?,
+                    received_at_ms,
+                })
+            })
+            .collect()
     }
 
     /// The ingest progress of `device_id` in `org_id`
@@ -1387,6 +1743,46 @@ impl<'a> AccountLimitStore<'a> {
         rows.iter().map(latest_row).collect()
     }
 
+    /// The primary window utilization of subscription account `account_id`
+    /// of `org_id` at `now_ms`, which the spend circuit-breaker holds against
+    /// `subscription_window_max_percent`
+    /// (`specs/Spend-Circuit-Breakers.md` §"Precision and Accounting Rules",
+    /// item 3).
+    ///
+    /// The primary window is the account's most used account-wide plan
+    /// window: of its latest rows with scope `''` and a period kind
+    /// (`rolling_5h`, `daily`, `weekly`, `monthly`), the highest
+    /// `used_percent` as shown at `now_ms`
+    /// ([`ah_account_limits::peak_used_percent`]: a rolled-over window reads
+    /// 0). Per-model and per-feature windows, per-minute API windows,
+    /// balances, overage and the proxy's load reports are not plan windows of
+    /// the account and are left out. `None` when no such window reports a
+    /// percentage; the caller must not estimate one.
+    pub async fn subscription_window_used_percent(
+        &self,
+        org_id: &str,
+        account_id: &str,
+        now_ms: i64,
+    ) -> Result<Option<f64>> {
+        let windows: Vec<WindowValues> = self
+            .latest_windows(org_id, Some(account_id))
+            .await?
+            .into_iter()
+            .map(|row| row.values)
+            .filter(|window| {
+                window.scope.is_empty()
+                    && matches!(
+                        window.window_kind,
+                        WindowKind::Rolling5h
+                            | WindowKind::Daily
+                            | WindowKind::Weekly
+                            | WindowKind::Monthly
+                    )
+            })
+            .collect();
+        Ok(ah_account_limits::peak_used_percent(&windows, now_ms, None))
+    }
+
     /// The history of one window of `org_id`, oldest first: rows observed at
     /// or after `since_ms` (all when `None`), at most `limit` rows (capped at
     /// [`HISTORY_READ_LIMIT`]). `future_skew` rows are included and flagged.
@@ -1787,106 +2183,11 @@ impl<'a> AccountLimitStore<'a> {
         F: FnMut(Option<&CredentialFacts>) -> Option<CredentialFacts> + Send,
     {
         let mut tx = self.pool.begin().await?;
-        let lock = portable_conn(
-            tx.as_mut(),
-            "UPDATE account_credential_facts SET updated_at_ms = updated_at_ms \
-             WHERE org_id = ? AND account_id = ? AND device_id = ?",
-        );
-        sqlx::query(&lock)
-            .bind(org_id)
-            .bind(account_id)
-            .bind(device_id)
-            .execute(tx.as_mut())
-            .await?;
-        let current_sql = portable_conn(
-            tx.as_mut(),
-            &format!(
-                "SELECT {FACTS_COLUMNS} FROM account_credential_facts \
-                 WHERE org_id = ? AND account_id = ? AND device_id = ?"
-            ),
-        );
-        let current = sqlx::query(&current_sql)
-            .bind(org_id)
-            .bind(account_id)
-            .bind(device_id)
-            .fetch_optional(tx.as_mut())
-            .await?
-            .as_ref()
-            .map(facts_row)
-            .transpose()?;
-        let Some(facts) = merge(current.as_ref()) else {
-            tx.commit().await?;
-            return Ok(false);
-        };
-        if facts.account_id != account_id || facts.device_id != device_id {
-            return Err(crate::Error::Generic(
-                "merged credential facts name another account or device".to_string(),
-            ));
-        }
-        let facts = &facts;
-        if let Some(current) = &current {
-            if !facts_replace(current, facts) {
-                tx.commit().await?;
-                return Ok(false);
-            }
-        }
-        // One statement for both cases: the row is locked (or absent, in
-        // which case a concurrent first insert makes ours a no-op that is
-        // retried as a lost race).
-        let upsert = portable_conn(
-            tx.as_mut(),
-            &format!(
-                "INSERT INTO account_credential_facts (org_id, {FACTS_COLUMNS}, updated_at_ms) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
-                 ON CONFLICT (org_id, account_id, device_id) DO {}",
-                if current.is_some() {
-                    "UPDATE SET signed_in = excluded.signed_in, \
-                       credential_kind = excluded.credential_kind, \
-                       access_expires_at_ms = excluded.access_expires_at_ms, \
-                       refresh_expires_at_ms = excluded.refresh_expires_at_ms, \
-                       issued_token_expires_at_ms = excluded.issued_token_expires_at_ms, \
-                       session_expires_at_ms = excluded.session_expires_at_ms, \
-                       plan_tier = excluded.plan_tier, \
-                       last_verified_at_ms = excluded.last_verified_at_ms, \
-                       last_verify_result = excluded.last_verify_result, \
-                       refresh_urgency = excluded.refresh_urgency, \
-                       factors_json = excluded.factors_json, \
-                       observed_at_ms = excluded.observed_at_ms, source = excluded.source, \
-                       observation_id = excluded.observation_id, \
-                       updated_at_ms = excluded.updated_at_ms"
-                } else {
-                    "NOTHING"
-                }
-            ),
-        );
-        let factors_json = facts.factors_json();
-        let written = sqlx::query(&upsert)
-            .bind(org_id)
-            .bind(facts.account_id.as_str())
-            .bind(facts.device_id.as_str())
-            .bind(facts.signed_in.as_str())
-            .bind(facts.credential_kind.map(|kind| kind.as_str()))
-            .bind(facts.access_expires_at_ms)
-            .bind(facts.refresh_expires_at_ms)
-            .bind(facts.issued_token_expires_at_ms)
-            .bind(facts.session_expires_at_ms)
-            .bind(facts.plan_tier.as_deref())
-            .bind(facts.last_verified_at_ms)
-            .bind(facts.last_verify_result.map(|result| result.as_str()))
-            .bind(facts.refresh_urgency.map(|urgency| urgency.as_str()))
-            .bind(factors_json.as_str())
-            .bind(facts.observed_at_ms)
-            .bind(facts.source.as_str())
-            .bind(facts.observation_id.as_str())
-            .bind(now_ms)
-            .execute(tx.as_mut())
-            .await?
-            .rows_affected();
-        if written != 1 {
-            return Err(lost_race("credential facts"));
-        }
+        let stored =
+            merge_credential_facts_on(tx.as_mut(), org_id, account_id, device_id, now_ms, merge)
+                .await?;
         tx.commit().await?;
-        Ok(true)
+        Ok(stored)
     }
 
     /// The credential facts of `org_id`, of one account or of all, ordered
@@ -2011,6 +2312,124 @@ impl<'a> AccountLimitStore<'a> {
         self.announce(org_id, &state.account_id);
         Ok(())
     }
+}
+
+/// Store what `merge` makes of the stored facts of `account_id` on
+/// `device_id`, inside the caller's transaction on `conn`
+/// ([`AccountLimitStore::merge_credential_facts`], and the facts of an
+/// ingested batch, milestone AL39). Its first statement is a write on the
+/// facts' row, so on SQLite the transaction holds the writer lock before it
+/// reads, and on PostgreSQL the row is locked when it exists. Returns whether
+/// facts were stored; a lost first-insert race is an error the caller
+/// retries.
+async fn merge_credential_facts_on<F>(
+    conn: &mut sqlx::AnyConnection,
+    org_id: &str,
+    account_id: &str,
+    device_id: &str,
+    now_ms: i64,
+    merge: &mut F,
+) -> Result<bool>
+where
+    F: FnMut(Option<&CredentialFacts>) -> Option<CredentialFacts> + Send,
+{
+    let lock = portable_conn(
+        &mut *conn,
+        "UPDATE account_credential_facts SET updated_at_ms = updated_at_ms \
+         WHERE org_id = ? AND account_id = ? AND device_id = ?",
+    );
+    sqlx::query(&lock)
+        .bind(org_id)
+        .bind(account_id)
+        .bind(device_id)
+        .execute(&mut *conn)
+        .await?;
+    let current_sql = portable_conn(
+        &mut *conn,
+        &format!(
+            "SELECT {FACTS_COLUMNS} FROM account_credential_facts \
+             WHERE org_id = ? AND account_id = ? AND device_id = ?"
+        ),
+    );
+    let current = sqlx::query(&current_sql)
+        .bind(org_id)
+        .bind(account_id)
+        .bind(device_id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .as_ref()
+        .map(facts_row)
+        .transpose()?;
+    let Some(facts) = merge(current.as_ref()) else {
+        return Ok(false);
+    };
+    if facts.account_id != account_id || facts.device_id != device_id {
+        return Err(crate::Error::Generic(
+            "merged credential facts name another account or device".to_string(),
+        ));
+    }
+    let facts = &facts;
+    if let Some(current) = &current {
+        if !facts_replace(current, facts) {
+            return Ok(false);
+        }
+    }
+    // One statement for both cases: the row is locked (or absent, in
+    // which case a concurrent first insert makes ours a no-op that is
+    // retried as a lost race).
+    let upsert = portable_conn(
+        &mut *conn,
+        &format!(
+            "INSERT INTO account_credential_facts (org_id, {FACTS_COLUMNS}, updated_at_ms) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT (org_id, account_id, device_id) DO {}",
+            if current.is_some() {
+                "UPDATE SET signed_in = excluded.signed_in, \
+                   credential_kind = excluded.credential_kind, \
+                   access_expires_at_ms = excluded.access_expires_at_ms, \
+                   refresh_expires_at_ms = excluded.refresh_expires_at_ms, \
+                   issued_token_expires_at_ms = excluded.issued_token_expires_at_ms, \
+                   session_expires_at_ms = excluded.session_expires_at_ms, \
+                   plan_tier = excluded.plan_tier, \
+                   last_verified_at_ms = excluded.last_verified_at_ms, \
+                   last_verify_result = excluded.last_verify_result, \
+                   refresh_urgency = excluded.refresh_urgency, \
+                   factors_json = excluded.factors_json, \
+                   observed_at_ms = excluded.observed_at_ms, source = excluded.source, \
+                   observation_id = excluded.observation_id, \
+                   updated_at_ms = excluded.updated_at_ms"
+            } else {
+                "NOTHING"
+            }
+        ),
+    );
+    let factors_json = facts.factors_json();
+    let written = sqlx::query(&upsert)
+        .bind(org_id)
+        .bind(facts.account_id.as_str())
+        .bind(facts.device_id.as_str())
+        .bind(facts.signed_in.as_str())
+        .bind(facts.credential_kind.map(|kind| kind.as_str()))
+        .bind(facts.access_expires_at_ms)
+        .bind(facts.refresh_expires_at_ms)
+        .bind(facts.issued_token_expires_at_ms)
+        .bind(facts.session_expires_at_ms)
+        .bind(facts.plan_tier.as_deref())
+        .bind(facts.last_verified_at_ms)
+        .bind(facts.last_verify_result.map(|result| result.as_str()))
+        .bind(facts.refresh_urgency.map(|urgency| urgency.as_str()))
+        .bind(factors_json.as_str())
+        .bind(facts.observed_at_ms)
+        .bind(facts.source.as_str())
+        .bind(facts.observation_id.as_str())
+        .bind(now_ms)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected();
+    if written != 1 {
+        return Err(lost_race("credential facts"));
+    }
+    Ok(true)
 }
 
 /// Record one window observation on `conn`, inside the caller's transaction
@@ -2594,6 +3013,53 @@ mod tests {
         assert!(same_window_values(
             &values(None, unknown, None),
             &values(None, unknown, None)
+        ));
+        // A changed banked-reset count is a new value (AL27): it lives in
+        // `limit_value` alone.
+        let banked = |count: Option<f64>| WindowValues {
+            window_kind: WindowKind::Credits,
+            scope: "reset_credits".into(),
+            limit_value: count,
+            unit: Some("resets".into()),
+            ..values(None, ok, None)
+        };
+        assert!(same_window_values(&banked(Some(3.0)), &banked(Some(3.0))));
+        assert!(!same_window_values(&banked(Some(3.0)), &banked(Some(2.0))));
+        assert!(!same_window_values(&banked(Some(0.0)), &banked(None)));
+        // A credits balance that moves is not (AL27 review): it may change
+        // with every response, and history keeps it at the period.
+        let balance = |amount: f64| WindowValues {
+            window_kind: WindowKind::Credits,
+            scope: String::new(),
+            limit_value: Some(amount),
+            unit: Some("credits".into()),
+            ..values(None, ok, None)
+        };
+        assert!(same_window_values(&balance(12.5), &balance(12.25)));
+        // Nor is a limit's own size.
+        let sized = |limit: f64| WindowValues {
+            limit_value: Some(limit),
+            ..base.clone()
+        };
+        assert!(same_window_values(&sized(100.0), &sized(200.0)));
+        // A 5-hour-limit marker whose verdict flips is a new value (AL48): it
+        // lives in `label` alone. Another window's label is not compared.
+        let marker = |verdict: &str| WindowValues {
+            window_kind: WindowKind::Other,
+            scope: ah_account_limits::FIVE_HOUR_LIMIT_API_SCOPE.into(),
+            label: Some(verdict.into()),
+            window_seconds: None,
+            ..values(None, ok, None)
+        };
+        assert!(same_window_values(&marker("absent"), &marker("absent")));
+        assert!(!same_window_values(&marker("present"), &marker("absent")));
+        let labelled = |label: &str| WindowValues {
+            label: Some(label.into()),
+            ..base.clone()
+        };
+        assert!(same_window_values(
+            &labelled("five_hour"),
+            &labelled("session")
         ));
     }
 }

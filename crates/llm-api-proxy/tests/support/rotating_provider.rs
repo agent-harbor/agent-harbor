@@ -36,10 +36,16 @@
 //!   (forwarded to the Gemini API backend when one is set,
 //!   [`RotatingProviderSim::set_gemini_api_backend`], else a one-candidate
 //!   answer); the key is recorded ([`RotatingProviderSim::gemini_api_requests`]).
-//! - **OpenCode gateway** (`opencode.ai/zen/...`): a request whose credential
+//! - **OpenCode gateway** (`opencode.ai/zen/...` for OpenCode 1.19.0,
+//!   `opencode.ai/inference/...` for 1.19.4): a request whose credential
 //!   header carries a static key the test accepted
 //!   ([`RotatingProviderSim::add_gateway_key`]) is served like a model
 //!   request; the header and key are recorded.
+//! - **OpenAI API keys** (`api.openai.com/v1/...`): a request whose bearer is
+//!   a static key the test accepted ([`RotatingProviderSim::add_openai_key`])
+//!   is served like a gateway request and recorded
+//!   ([`RotatingProviderSim::openai_api_requests`]); other bearers fall
+//!   through to the token families.
 //! - **Amp style** (`specs/Remote-LLM-Proxy-Coverage.md` G6): `GET
 //!   /api/auth/oauth-config` answers the simulated WorkOS client
 //!   ([`AMP_CLIENT_ID`]) and API URL, as `ampcode.com` does; `POST
@@ -365,10 +371,15 @@ struct State {
     gemini_api_requests: Vec<GatewayRecord>,
     /// Where Gemini API requests with an accepted key go.
     gemini_api_backend: Option<String>,
-    /// The static keys OpenCode's gateway (`/zen/...`) accepts.
+    /// The static keys OpenCode's gateway (`/zen/...`, `/inference/...`)
+    /// accepts.
     gateway_keys: HashSet<String>,
     /// Every gateway request received so far.
     gateway_requests: Vec<GatewayRecord>,
+    /// The static OpenAI API keys `api.openai.com`'s `/v1/...` accepts.
+    openai_keys: HashSet<String>,
+    /// Every request served with an accepted OpenAI API key so far.
+    openai_api_requests: Vec<GatewayRecord>,
     /// The static Amp API keys Amp's API accepts.
     amp_keys: HashSet<String>,
     /// The `apiURL` the simulated `oauth-config` answers (default
@@ -383,9 +394,39 @@ struct State {
     anthropic_backend: Option<String>,
     /// The `scope` of every Claude-style refresh grant received.
     claude_grant_scopes: Vec<String>,
+    /// Families whose model requests are answered with OpenAI's
+    /// `usage_limit_reached`, with the seconds to the reset
+    /// ([`RotatingProviderSim::limit_family`]).
+    limited_families: HashMap<usize, u64>,
+    /// Of [`Self::limited_families`], those limited only for model requests
+    /// whose body contains the text
+    /// ([`RotatingProviderSim::limit_family_requests_containing`]).
+    limited_only_containing: HashMap<usize, String>,
+    /// Families whose model requests are answered with Anthropic's
+    /// organization refusal, with the status it comes as
+    /// ([`RotatingProviderSim::refuse_family_organization`]).
+    organization_refused: HashMap<usize, u16>,
+    /// The content coding model requests' error answers are compressed with
+    /// when the request offers it ([`RotatingProviderSim::compress_errors`]).
+    error_coding: Option<(&'static str, BodyEncoder)>,
+    /// Error answers sent compressed with [`Self::error_coding`].
+    compressed_errors: usize,
 }
 
-/// One request to the simulated OpenCode gateway (`opencode.ai/zen/...`).
+/// An encoder of one HTTP content coding, for
+/// [`RotatingProviderSim::compress_errors`]: the test hands it in, so this
+/// simulator names no compression crate.
+pub type BodyEncoder = fn(&[u8]) -> Vec<u8>;
+
+/// What Anthropic answers to a subscription login of an organization whose
+/// admin turned off Claude Code's subscription access (Claude Code shows it
+/// as "Your organization has disabled Claude subscription access").
+pub const ORGANIZATION_REFUSAL_MESSAGE: &str =
+    "OAuth authentication is currently not allowed for this organization.";
+
+/// One request to the simulated OpenCode gateway (`opencode.ai/zen/...`,
+/// `opencode.ai/inference/...`), to the simulated Gemini API, or to the
+/// simulated OpenAI API with a static key.
 #[derive(Debug, Clone)]
 pub struct GatewayRecord {
     pub method: String,
@@ -827,6 +868,57 @@ impl RotatingProviderSim {
         State::lock(&self.state).inject.entry(style).or_default().push_back(failure);
     }
 
+    /// Answer every model request presenting an access token of `family`
+    /// with a `429` usage limit in OpenAI's shape (`usage_limit_reached`,
+    /// `resets_in_seconds`), as ChatGPT answers a ChatGPT login that hit
+    /// its plan's limit, until [`Self::unlimit_family`].
+    pub fn limit_family(&self, family: usize, resets_in_seconds: u64) {
+        State::lock(&self.state).limited_families.insert(family, resets_in_seconds);
+    }
+
+    /// [`Self::limit_family`] for the model requests whose body contains
+    /// `marker` only (an agent's turn, which carries its `"tools"`, not
+    /// the title request it sends beside it), so a check decides which
+    /// request meets the limit.
+    pub fn limit_family_requests_containing(
+        &self,
+        family: usize,
+        resets_in_seconds: u64,
+        marker: &str,
+    ) {
+        let mut state = State::lock(&self.state);
+        state.limited_families.insert(family, resets_in_seconds);
+        state.limited_only_containing.insert(family, marker.to_string());
+    }
+
+    /// Answer every model request presenting an access token of `family`
+    /// with [`ORGANIZATION_REFUSAL_MESSAGE`] as `status` (`401` or `403`;
+    /// Claude Code recognises it on either), as Anthropic answers a login
+    /// whose organization disabled its subscription access. Its other
+    /// requests (profile, usage) are still served, as Anthropic's are.
+    pub fn refuse_family_organization(&self, family: usize, status: u16) {
+        State::lock(&self.state).organization_refused.insert(family, status);
+    }
+
+    /// Compress every error answer (`4xx`, `5xx`) to a model request with
+    /// `coding` (`br`, `zstd`, `gzip`, `deflate`), through `encode`, when the
+    /// request's `Accept-Encoding` offers it, with its `content-encoding`, as
+    /// Anthropic compresses even a small error with `br` (decision Q116).
+    pub fn compress_errors(&self, coding: &'static str, encode: BodyEncoder) {
+        State::lock(&self.state).error_coding = Some((coding, encode));
+    }
+
+    /// How many error answers were sent compressed
+    /// ([`RotatingProviderSim::compress_errors`]).
+    pub fn compressed_errors(&self) -> usize {
+        State::lock(&self.state).compressed_errors
+    }
+
+    /// Serve `family`'s model requests again.
+    pub fn unlimit_family(&self, family: usize) {
+        State::lock(&self.state).limited_families.remove(&family);
+    }
+
     /// Answer the next inference request of `style` with `401`.
     pub fn force_401(&self, style: Style) {
         *State::lock(&self.state).force_401.entry(style).or_default() += 1;
@@ -921,8 +1013,8 @@ impl RotatingProviderSim {
         )]
     }
 
-    /// Accept `key` at OpenCode's gateway (`/zen/...`): a static key, as a
-    /// Zen or Go key is.
+    /// Accept `key` at OpenCode's gateway (`/zen/...`, `/inference/...`): a
+    /// static key, as a Zen or Go key is.
     pub fn add_gateway_key(&self, key: &str) {
         State::lock(&self.state).gateway_keys.insert(key.to_string());
     }
@@ -932,10 +1024,94 @@ impl RotatingProviderSim {
         State::lock(&self.state).gateway_requests.clone()
     }
 
+    /// Accept `key` as a bearer on the simulated OpenAI API
+    /// (`api.openai.com/v1/...`): a static API key, as an OpenCode account's
+    /// OpenAI key is. A request with another bearer is answered by the token
+    /// families as before.
+    pub fn add_openai_key(&self, key: &str) {
+        State::lock(&self.state).openai_keys.insert(key.to_string());
+    }
+
+    /// Every request served with an accepted OpenAI API key so far.
+    pub fn openai_api_requests(&self) -> Vec<GatewayRecord> {
+        State::lock(&self.state).openai_api_requests.clone()
+    }
+
+    /// The credential header of `request` and the key it carries, the
+    /// gateway's way: `authorization` (a bearer), `x-api-key` or
+    /// `x-goog-api-key`, whichever comes first.
+    fn static_key(request: &ObservedRequest) -> (Option<String>, String) {
+        for name in ["authorization", "x-api-key", "x-goog-api-key"] {
+            if let Some(value) = request.header_values(name).into_iter().next() {
+                let key = value.strip_prefix("Bearer ").unwrap_or(&value).to_string();
+                return (Some(name.to_string()), key);
+            }
+        }
+        (None, String::new())
+    }
+
+    /// The simulated OpenAI API: a `/v1/...` request whose bearer is an
+    /// accepted OpenAI API key is served as the gateway serves a request
+    /// (`.../responses` `POST` with the Responses SSE stream, a model list,
+    /// else a small JSON object) and recorded; `None` for any other request,
+    /// which the token families answer.
+    fn openai_api(
+        state: &Arc<Mutex<State>>,
+        request: &ObservedRequest,
+        path: &str,
+    ) -> Option<(u16, &'static str, String)> {
+        if !path.starts_with("/v1/") {
+            return None;
+        }
+        let (header, key) = Self::static_key(request);
+        let mut state = State::lock(state);
+        if header.as_deref() != Some("authorization") || !state.openai_keys.contains(&key) {
+            return None;
+        }
+        let method = request.request_line().split_whitespace().next().unwrap_or("").to_string();
+        state.openai_api_requests.push(GatewayRecord {
+            method: method.clone(),
+            path: path.to_string(),
+            header,
+            key,
+            status: 200,
+        });
+        Some(Self::static_key_answer(&mut state, &method, path))
+    }
+
+    /// The answer of a request served with an accepted static key: the
+    /// Responses SSE stream for a `.../responses` `POST`, a one-model list
+    /// for a `.../models` `GET`, else a small JSON object.
+    fn static_key_answer(
+        state: &mut State,
+        method: &str,
+        path: &str,
+    ) -> (u16, &'static str, String) {
+        if method == "POST" && path.ends_with("/responses") {
+            state.serial += 1;
+            return (200, "text/event-stream", responses_sse(state.serial));
+        }
+        if method == "GET" && path.ends_with("/models") {
+            return (
+                200,
+                "application/json",
+                serde_json::json!({
+                    "object": "list",
+                    "data": [{ "id": "sim-model", "object": "model", "owned_by": "simulator" }],
+                })
+                .to_string(),
+            );
+        }
+        (
+            200,
+            "application/json",
+            serde_json::json!({ "ok": true, "source": "rotating-provider" }).to_string(),
+        )
+    }
+
     /// OpenCode's gateway: a request whose credential header carries an
-    /// accepted static key is served (a `.../responses` `POST` with the
-    /// Responses SSE stream, a model list with one model, anything else with
-    /// a small JSON object); anything else is `401`.
+    /// accepted static key is served ([`Self::static_key_answer`]); anything
+    /// else is `401`.
     fn gateway(
         state: &Arc<Mutex<State>>,
         request: &ObservedRequest,
@@ -943,15 +1119,7 @@ impl RotatingProviderSim {
     ) -> (u16, &'static str, String) {
         let method = request.request_line().split_whitespace().next().unwrap_or("").to_string();
         let mut state = State::lock(state);
-        let mut header = None;
-        let mut key = String::new();
-        for name in ["authorization", "x-api-key", "x-goog-api-key"] {
-            if let Some(value) = request.header_values(name).into_iter().next() {
-                key = value.strip_prefix("Bearer ").unwrap_or(&value).to_string();
-                header = Some(name.to_string());
-                break;
-            }
-        }
+        let (header, key) = Self::static_key(request);
         let status = if state.gateway_keys.contains(&key) {
             200
         } else {
@@ -965,24 +1133,7 @@ impl RotatingProviderSim {
             status,
         });
         match status {
-            200 if method == "POST" && path.ends_with("/responses") => {
-                state.serial += 1;
-                (200, "text/event-stream", responses_sse(state.serial))
-            }
-            200 if method == "GET" && path.ends_with("/models") => (
-                200,
-                "application/json",
-                serde_json::json!({
-                    "object": "list",
-                    "data": [{ "id": "sim-model", "object": "model", "owned_by": "simulator" }],
-                })
-                .to_string(),
-            ),
-            200 => (
-                200,
-                "application/json",
-                serde_json::json!({ "ok": true, "source": "rotating-provider" }).to_string(),
-            ),
+            200 => Self::static_key_answer(&mut state, &method, path),
             _ => (
                 401,
                 "application/json",
@@ -1151,11 +1302,29 @@ impl RotatingProviderSim {
                     let _ = stream.shutdown().await;
                     return;
                 }
-                let response = format!(
-                    "HTTP/1.1 {status} X\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                let coding = (status >= 400)
+                    .then(|| State::lock(state).error_coding)
+                    .flatten()
+                    .filter(|(coding, _)| {
+                        offers_coding(&observed.header_values("accept-encoding"), coding)
+                    });
+                let (encoding, body) = match coding {
+                    Some((coding, encode)) => {
+                        State::lock(state).compressed_errors += 1;
+                        (
+                            format!("content-encoding: {coding}\r\n"),
+                            encode(body.as_bytes()),
+                        )
+                    }
+                    None => (String::new(), body.into_bytes()),
+                };
+                let mut response = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-type: {content_type}\r\n{encoding}content-length: {}\r\nconnection: close\r\n\r\n",
                     body.len()
-                );
-                let _ = stream.write_all(response.as_bytes()).await;
+                )
+                .into_bytes();
+                response.extend_from_slice(&body);
+                let _ = stream.write_all(&response).await;
                 let _ = stream.shutdown().await;
                 return;
             }
@@ -1253,8 +1422,13 @@ impl RotatingProviderSim {
         request: &ObservedRequest,
         path: &str,
     ) -> (u16, &'static str, String) {
-        if path.starts_with("/zen/") {
+        // OpenCode's gateway: `/zen/...` (1.19.0) and `/inference/...`
+        // (1.19.4), see `llm_api_proxy::remote::path_policy`.
+        if path.starts_with("/zen/") || path.starts_with("/inference/") {
             return Self::gateway(state, request, path);
+        }
+        if let Some(answer) = Self::openai_api(state, request, path) {
+            return answer;
         }
         if path.starts_with("/v1beta/") {
             return Self::gemini_api(state, request, path);
@@ -1287,14 +1461,19 @@ impl RotatingProviderSim {
         let mut state = State::lock(state);
         let now = chrono::Utc::now().timestamp();
         let mut generation = None;
+        let mut token_family = None;
         // An Amp API key is static: valid while the test accepts it.
         let mut valid = (style == Style::Amp && state.amp_keys.contains(&token))
             || (style == Style::Claude
                 && (state.claude_keys.contains(&token) || state.claude_keys.contains(&api_key)));
-        for family in state.families.iter().filter(|family| family.style == style) {
+        for (index, family) in state.families.iter().enumerate() {
+            if family.style != style {
+                continue;
+            }
             if let Some((issued_generation, exp)) = family.access.get(&token) {
                 generation = Some((*issued_generation, family.generation));
                 valid = !family.revoked && *exp > now;
+                token_family = Some(index);
             }
         }
         // A forced 401 answers the next model request (a POST to a
@@ -1314,8 +1493,27 @@ impl RotatingProviderSim {
                 })
             })
             .flatten();
+        let limited = model_request
+            .then(|| token_family.and_then(|family| state.limited_families.get(&family).copied()))
+            .flatten()
+            .filter(|_| {
+                token_family
+                    .and_then(|family| state.limited_only_containing.get(&family))
+                    .is_none_or(|marker| {
+                        String::from_utf8_lossy(&request.body).contains(marker.as_str())
+                    })
+            });
+        let refused = model_request
+            .then(|| {
+                token_family.and_then(|family| state.organization_refused.get(&family).copied())
+            })
+            .flatten();
         let status = if upgrade {
             426
+        } else if let Some(refused) = refused.filter(|_| valid && forced.is_none()) {
+            refused
+        } else if valid && forced.is_none() && limited.is_some() {
+            429
         } else if valid && forced.is_none() {
             200
         } else {
@@ -1331,6 +1529,31 @@ impl RotatingProviderSim {
             path: path.to_string(),
         });
         match status {
+            // The organization refusal, in Anthropic's error envelope.
+            status if refused == Some(status) => (
+                status,
+                "application/json",
+                serde_json::json!({
+                    "type": "error",
+                    "error": {
+                        "type": if status == 401 { "authentication_error" } else { "permission_error" },
+                        "message": ORGANIZATION_REFUSAL_MESSAGE,
+                    }
+                })
+                .to_string(),
+            ),
+            429 => (
+                429,
+                "application/json",
+                serde_json::json!({
+                    "error": {
+                        "type": "usage_limit_reached",
+                        "message": "The usage limit has been reached",
+                        "resets_in_seconds": limited.unwrap_or_default(),
+                    }
+                })
+                .to_string(),
+            ),
             200 if style == Style::Amp => {
                 state.serial += 1;
                 let query = request.target().split_once('?').map(|(_, query)| query.to_string());
@@ -1343,6 +1566,29 @@ impl RotatingProviderSim {
             200 if method == "POST" && path.ends_with("/responses") => {
                 state.serial += 1;
                 (200, "text/event-stream", responses_sse(state.serial))
+            }
+            // grok's main loop runs on chat completions for a model its
+            // catalog lists without a Responses backend (grok 1.0.70 with
+            // the simulated `/v1/models`); a generic JSON answer would make
+            // it retry an "empty response" for minutes.
+            200 if style == Style::Grok
+                && method == "POST"
+                && path.ends_with("/chat/completions") =>
+            {
+                state.serial += 1;
+                (200, "text/event-stream", chat_completions_sse(state.serial))
+            }
+            // xAI's tokenizer (`POST /v1/tokenize-text`), which grok calls
+            // for its context snapshot: one token per call is enough.
+            200 if style == Style::Grok && method == "POST" && path.ends_with("/tokenize-text") => {
+                (
+                    200,
+                    "application/json",
+                    serde_json::json!({
+                        "token_ids": [{ "token_id": 1, "string_token": "x", "token_bytes": [120] }],
+                    })
+                    .to_string(),
+                )
             }
             // Claude Code's profile lookup, as Anthropic answers it for a
             // Max plan (non-personal fake values).
@@ -1548,6 +1794,35 @@ fn responses_sse(serial: usize) -> String {
         out.push_str(&format!("event: {kind}\ndata: {event}\n\n"));
     }
     out
+}
+
+/// A minimal OpenAI chat-completions SSE stream for answer number `serial`:
+/// the assistant role, one content delta, a `stop` chunk with usage and the
+/// `[DONE]` sentinel
+/// (<https://platform.openai.com/docs/api-reference/chat-streaming>).
+fn chat_completions_sse(serial: usize) -> String {
+    let chunk = |delta: serde_json::Value, finish: Option<&str>| {
+        let mut chunk = serde_json::json!({
+            "id": format!("chatcmpl-sim-{serial}"),
+            "object": "chat.completion.chunk",
+            "created": chrono::Utc::now().timestamp(),
+            "model": "sim-model",
+            "choices": [{ "index": 0, "delta": delta, "finish_reason": finish }],
+        });
+        if finish.is_some() {
+            chunk["usage"] = serde_json::json!({ "prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2 });
+        }
+        format!("data: {chunk}\n\n")
+    };
+    format!(
+        "{}{}{}data: [DONE]\n\n",
+        chunk(
+            serde_json::json!({ "role": "assistant", "content": "" }),
+            None
+        ),
+        chunk(serde_json::json!({ "content": SIM_ANSWER_TEXT }), None),
+        chunk(serde_json::json!({}), Some("stop")),
+    )
 }
 
 /// Forward a Cloud Code request to `backend` (plain HTTP) without its

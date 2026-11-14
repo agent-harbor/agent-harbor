@@ -2,11 +2,49 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-10-26
+  :resolved: 2026-10-27
   :observed_in: a local build of `agents` @ 46f229453e0 installed to ~/ah-bin and driving a freshly restarted per-user daemon (same build); Linux, ZFS, slirp4netns rootless networking
+  :resolved_in: `b63c4398c00` ("fix(llm-proxy): sandboxed remote-mode launches reach a proxy named by the host's name service (Q93)"), verified live on the deployed tip `9a1e7945673`
   :area: crates/ah-cli/src/agent/start.rs (sandbox egress plan / llm-proxy wiring), crates/llm-api-proxy, crates/ah-agents (sandbox network namespace ↔ host llm-proxy), specs/Sandboxing/Egress-Broker.md
   :END:
+
+* Resolution (2026-10-27)
+
+  Already fixed on `agents` by =b63c4398c00= — "fix(llm-proxy): sandboxed
+  remote-mode launches reach a proxy named by the host's name service (Q93)",
+  dated 2026-10-26 22:26, which touches =crates/ah-cli/src/agent/remote_llm_proxy.rs=
+  (+299), =start.rs=, =crates/sandbox-core/src/process/*=, =relay.rs= and the
+  remote-proxy e2e tests. The failure here was a **deploy lag, not a live
+  defect**: it was observed on build =46f229453e0= (2026-10-26 11:21), which
+  **predates** =b63c4398c00= — confirmed by ancestry, not by =--version=
+  (=git merge-base --is-ancestor b63c4398c00 46f229453e0= → absent;
+  → =9a1e7945673= present).
+
+  The live deployment names the proxy by an mDNS =.local= host
+  (=high-mem-server.local=; NetBird DNS is not configured on this fleet), and
+  the slirp4netns DNS-informed allowlist never observes a multicast =.local=
+  lookup. Q93's fix resolves the proxy host **on the host** (so nss-mdns
+  answers), dials the relay by the resolved IPv4, and keeps SNI/CA pinned by
+  the name — so the sandboxed client reaches the proxy the host can see.
+
+  **Verified live.** Rebuilt =ah= from the current tip =9a1e7945673= (which
+  carries =b63c4398c00=), redeployed to =~/ah-bin/ah-fixed-9a1e7945673=, DB
+  backed up and the per-user daemon restarted onto it. A DEFAULT-sandbox
+  =ah claude --working-copy in-place --fs-snapshots disable --detach
+  --non-interactive= launch (no =--no-sandbox=; =ah claude --help= confirms
+  "sandbox is enabled by default", =--sandbox-type= default =local=) —
+  session =e55572f5-5367-4356-baa1-403df5fac01a= — **succeeded in 9 s** and
+  returned a model-generated final message (the cwd + =PROXY_OK=), with no
+  =ERR_PROXY_TUNNEL=. The upstream proxy =hms= (=high-mem-server.local=) was
+  online over HTTP/2 in the daemon log. Monitored live via
+  =ah agent monitor=; the only notification was =session.finished … succeeded=.
+
+  The =Suggested direction= items below remain worthwhile independent of this
+  fix — in particular, surfacing the inner launcher's proxy-refusal cause
+  outside the sandbox (today the relay cause does not leave the sandbox, which
+  is why the original diagnosis had to proceed by elimination).
 
 * Observed
 

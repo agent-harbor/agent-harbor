@@ -8,9 +8,9 @@
 #![cfg(unix)]
 
 use ah_activation_store::{ActivationStore, LiveReference, LiveReferenceKind, VersionId};
+use ah_cli::Commands;
 use ah_cli::daemon::InstalledVersionStorageMode;
-use ah_cli::{Cli, Commands};
-use clap::Parser;
+use ah_process_output::ReliableOutput;
 use serde_json::Value;
 use std::env;
 use std::fs::{self, File, OpenOptions};
@@ -24,26 +24,18 @@ static TEST_NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// The machine-wide socket directory the CLI resolves on Linux.
 ///
-/// On Linux this IS `ah_domain_types::LINUX_SYSTEM_SOCKET_DIR`, which is the
-/// point: the assertions below cross-check that the packaged NixOS module
-/// listens exactly where the CLI looks, so reading the constant rather than a
-/// literal is what makes them a check and not a restatement.
-///
-/// The constant is `#[cfg(target_os = "linux")]` — it names a `/run` path that
-/// does not exist elsewhere — so referring to it unconditionally stopped this
-/// whole test binary compiling on macOS. The non-Linux arm repeats the value so
-/// the file builds; it is not a second source of truth, because the arm that
-/// can disagree with the module is the Linux one, and that arm still reads the
-/// constant.
-#[cfg(target_os = "linux")]
+/// This IS `ah_domain_types::LINUX_SYSTEM_SOCKET_DIR`, which is the point: the
+/// assertions below cross-check that the packaged NixOS module listens exactly
+/// where the CLI looks, so reading the constant rather than a literal is what
+/// makes them a check and not a restatement. The constant is defined on every
+/// platform (only its *resolution* is Linux-only), so there is one source of
+/// truth here and no per-platform arm to drift.
 const CLI_SYSTEM_SOCKET_DIR: &str = ah_domain_types::LINUX_SYSTEM_SOCKET_DIR;
-#[cfg(not(target_os = "linux"))]
-const CLI_SYSTEM_SOCKET_DIR: &str = "/run/agentharborfsd";
 
 #[test]
 fn daemon_activate_installed_version_cli_parses_contract_flags() {
     let log = TestLog::new("daemon_activate_installed_version_cli_parses_contract_flags");
-    let cli = Cli::try_parse_from([
+    let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "server",
         "activate-installed-version",
@@ -113,7 +105,7 @@ fn daemon_activate_installed_version_cli_parses_contract_flags() {
 #[test]
 fn daemon_cleanup_installed_version_cli_parses_contract_flags() {
     let log = TestLog::new("daemon_cleanup_installed_version_cli_parses_contract_flags");
-    let cli = Cli::try_parse_from([
+    let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "server",
         "cleanup-installed-version",
@@ -313,7 +305,7 @@ fn daemon_activate_installed_version_managed_updates_current_version() {
             "--pid-file",
             pid_file.to_str().expect("pid file utf8"),
         ])
-        .output()
+        .reliable_output()
         .expect("run old managed ah server activate-installed-version");
     write_output(&mut log, "old_managed", &old_output);
     assert!(
@@ -349,7 +341,7 @@ fn daemon_activate_installed_version_managed_updates_current_version() {
             "--pid-file",
             pid_file.to_str().expect("pid file utf8"),
         ])
-        .output()
+        .reliable_output()
         .expect("run new managed ah server activate-installed-version");
     write_output(&mut log, "new_managed", &new_output);
     assert!(
@@ -640,7 +632,7 @@ fn daemon_activate_root_hidden_alias_remains_compatible() {
     let mut log = TestLog::new("daemon_activate_root_hidden_alias_remains_compatible");
     let help = Command::new(assert_cmd::cargo::cargo_bin!("ah"))
         .args(["server", "--help"])
-        .output()
+        .reliable_output()
         .expect("run ah server --help");
     write_output(&mut log, "help", &help);
     assert!(
@@ -679,7 +671,7 @@ fn daemon_activate_root_hidden_alias_remains_compatible() {
             "--pid-file",
             pid_file.to_str().expect("pid file utf8"),
         ])
-        .output()
+        .reliable_output()
         .expect("run hidden activate-root alias");
     write_output(&mut log, "alias", &alias_output);
     assert!(
@@ -712,7 +704,7 @@ fn home_manager_module_orchestrates_nix_activate_installed_version() {
     let module_parse = Command::new("nix-instantiate")
         .arg("--parse")
         .arg(&module_path)
-        .output()
+        .reliable_output()
         .expect("run nix-instantiate --parse on home-manager module");
     write_output(&mut log, "module_parse", &module_parse);
     assert!(
@@ -728,7 +720,7 @@ fn home_manager_module_orchestrates_nix_activate_installed_version() {
         .arg("--strict")
         .arg("--expr")
         .arg(HOME_MANAGER_EVAL_EXPR)
-        .output()
+        .reliable_output()
         .expect("run nix-instantiate --eval on home-manager module");
     write_output(&mut log, "eval", &eval);
     assert!(
@@ -772,7 +764,7 @@ fn home_manager_module_orchestrates_nix_activate_installed_version() {
     );
     assert_eq!(
         evaluated["service"]["Service"]["ExecStart"],
-        "/nix/store/hash-agent-harbor/bin/ah server start --no-access-point-loop",
+        "/nix/store/hash-agent-harbor/bin/ah server start --no-access-point-loop --at-startup",
         "service ExecStart should use package ah; {}",
         log.failure_hint()
     );
@@ -799,7 +791,7 @@ fn home_manager_module_orchestrates_nix_activate_installed_version() {
     let exports_parse = Command::new("nix-instantiate")
         .arg("--parse")
         .arg(&exports_path)
-        .output()
+        .reliable_output()
         .expect("run nix-instantiate --parse on nixos-modules.nix");
     write_output(&mut log, "exports_parse", &exports_parse);
     assert!(
@@ -850,7 +842,7 @@ fn nixos_module_switch_does_not_restart_live_user_daemon() {
         .arg("--strict")
         .arg("--expr")
         .arg(NIXOS_USER_DAEMON_EVAL_EXPR)
-        .output()
+        .reliable_output()
         .expect("run nix-instantiate --eval on NixOS user daemon module");
     write_output(&mut log, "nixos_user_daemon_eval", &eval);
     assert!(
@@ -903,7 +895,7 @@ fn nixos_module_switch_does_not_restart_live_user_daemon() {
     );
     assert_eq!(
         service["serviceConfig"]["ExecStart"],
-        "/nix/store/hash-agent-harbor/bin/ah server start --no-access-point-loop",
+        "/nix/store/hash-agent-harbor/bin/ah server start --no-access-point-loop --at-startup",
         "NixOS user service ExecStart should use package ah; {}",
         log.failure_hint()
     );
@@ -948,9 +940,209 @@ fn nixos_module_switch_does_not_restart_live_user_daemon() {
     );
 }
 
+/// Evaluate one of the module expressions above to JSON.
+#[cfg(unix)]
+fn eval_module_expr(expr: &str, label: &str, log: &mut TestLog) -> Value {
+    let eval = Command::new("nix-instantiate")
+        .current_dir(repo_root())
+        .arg("--eval")
+        .arg("--json")
+        .arg("--strict")
+        .arg("--expr")
+        .arg(expr)
+        .reliable_output()
+        .unwrap_or_else(|error| panic!("run nix-instantiate --eval for {label}: {error}"));
+    write_output(log, label, &eval);
+    assert!(
+        eval.status.success(),
+        "{label}: module structural eval failed; {}",
+        log.failure_hint()
+    );
+    serde_json::from_slice(&eval.stdout)
+        .unwrap_or_else(|error| panic!("{label}: parse eval JSON: {error}"))
+}
+
+/// The Nix modules install the per-user startup service that
+/// `ah server autostart` manages: one unit, under the CLI's own name and
+/// label, so `ah server autostart status` sees a module-installed unit and the
+/// two never register competing jobs (Auto-Daemonization.md § "Toggling
+/// afterwards"; Packaging.md § "Installed Services vs. Activated Modes";
+/// product-owner decision of 2026-11-04).
+///
+/// Each unit starts `ah server start --at-startup`, which exits 0 both when
+/// "run at startup" (`daemon.autostart`) is off and beside a daemon that is
+/// already running, so a supervisor restarts it only after a crash. On
+/// systemd, 3 (the on-demand "already running" status) stays listed in
+/// `SuccessExitStatus=` for units an earlier release wrote; on launchd the job
+/// is `KeepAlive = { SuccessfulExit = false; }`, as in the CLI's own plist.
+/// Each unit also names the installer that owns it, which is how the CLI knows
+/// not to rewrite it.
+#[cfg(unix)]
+#[test]
+fn nix_modules_install_the_startup_service_the_cli_manages() {
+    use ah_core::resident::DAEMON_APP;
+    let mut log = TestLog::new("nix_modules_install_the_startup_service_the_cli_manages");
+    let already_running = ah_cli::daemon::runtime::DAEMON_ALREADY_RUNNING_EXIT_STATUS.to_string();
+    let unit_attr = DAEMON_APP
+        .systemd_unit_name
+        .strip_suffix(".service")
+        .expect("the CLI's unit name ends in .service");
+    assert_eq!(
+        unit_attr,
+        "agent-harbor-daemon",
+        "the eval expressions select the unit by this attribute name; {}",
+        log.failure_hint()
+    );
+
+    // --- Home Manager (systemd --user unit under ~/.config/systemd/user) ---
+    let hm = eval_module_expr(HOME_MANAGER_EVAL_EXPR, "home_manager_eval", &mut log);
+    let service = &hm["service"]["Service"];
+    assert_eq!(
+        service["ExecStart"],
+        "/nix/store/hash-agent-harbor/bin/ah server start --no-access-point-loop --at-startup",
+        "the Home Manager unit is the startup service; {}",
+        log.failure_hint()
+    );
+    assert_eq!(service["Restart"], "on-failure", "{}", log.failure_hint());
+    assert_eq!(
+        service["SuccessExitStatus"],
+        already_running.as_str(),
+        "the Home Manager unit must count the already-running exit as success, or it restarts \
+         in a loop beside a running daemon; {}",
+        log.failure_hint()
+    );
+    assert_eq!(
+        hm["service"]["Install"]["WantedBy"],
+        serde_json::json!(["default.target"]),
+        "the Home Manager unit is enabled at login; {}",
+        log.failure_hint()
+    );
+    assert!(
+        service["Environment"]
+            .as_array()
+            .expect("service environment array")
+            .iter()
+            .any(|entry| entry.as_str() == Some("AH_STARTUP_SERVICE_MANAGER=home-manager")),
+        "the Home Manager unit names its installer; {}",
+        log.failure_hint()
+    );
+
+    // A user who ran `ah server autostart enable` (or onboarding) before
+    // enabling the module has a regular file at the unit's path; Home Manager
+    // must replace it rather than abort the switch in checkLinkTargets.
+    for path in [
+        "systemd/user/agent-harbor-daemon.service",
+        "systemd/user/default.target.wants/agent-harbor-daemon.service",
+    ] {
+        assert_eq!(
+            hm["configFile"][path]["force"],
+            true,
+            "Home Manager must take over {path} from an earlier CLI registration; {}",
+            log.failure_hint()
+        );
+    }
+
+    // --- NixOS (system-wide systemd user unit) ------------------------------
+    let nixos = eval_module_expr(NIXOS_USER_DAEMON_EVAL_EXPR, "nixos_eval", &mut log);
+    let service = &nixos["service"];
+    assert_eq!(
+        service["serviceConfig"]["ExecStart"],
+        "/nix/store/hash-agent-harbor/bin/ah server start --no-access-point-loop --at-startup",
+        "the NixOS unit is the startup service; {}",
+        log.failure_hint()
+    );
+    assert_eq!(
+        service["serviceConfig"]["Restart"],
+        "on-failure",
+        "{}",
+        log.failure_hint()
+    );
+    assert_eq!(
+        service["serviceConfig"]["SuccessExitStatus"],
+        already_running.as_str(),
+        "the NixOS unit must count the already-running exit as success; {}",
+        log.failure_hint()
+    );
+    assert_eq!(
+        service["wantedBy"],
+        serde_json::json!(["default.target"]),
+        "{}",
+        log.failure_hint()
+    );
+    assert_eq!(
+        service["environment"]["AH_STARTUP_SERVICE_MANAGER"],
+        "nixos",
+        "the NixOS unit names its installer; {}",
+        log.failure_hint()
+    );
+
+    // --- nix-darwin (LaunchAgent) -------------------------------------------
+    let darwin = eval_module_expr(DARWIN_EVAL_EXPR, "darwin_eval", &mut log);
+    let service_config = &darwin["launchAgent"]["serviceConfig"];
+    assert_eq!(
+        service_config["Label"],
+        DAEMON_APP.app_id,
+        "the LaunchAgent uses the CLI's label, so launchd holds one job; {}",
+        log.failure_hint()
+    );
+    assert_eq!(
+        service_config["KeepAlive"],
+        serde_json::json!({ "SuccessfulExit": false }),
+        "launchd restarts the startup service after a crash and never after its \
+         deliberate exit 0; {}",
+        log.failure_hint()
+    );
+    assert_eq!(service_config["RunAtLoad"], true, "{}", log.failure_hint());
+    assert!(
+        service_config["ProgramArguments"]
+            .as_array()
+            .expect("ProgramArguments array")
+            .iter()
+            .any(|entry| entry.as_str() == Some("--at-startup")),
+        "the LaunchAgent is the startup service; {}",
+        log.failure_hint()
+    );
+    assert_eq!(
+        service_config["EnvironmentVariables"]["AH_STARTUP_SERVICE_MANAGER"],
+        "nix-darwin",
+        "the LaunchAgent names its installer; {}",
+        log.failure_hint()
+    );
+
+    // --- Bounded restarts, the same values as the CLI's own unit and plist ---
+    use ah_core::resident::autostart::{
+        LAUNCHD_THROTTLE_INTERVAL_SECS, STARTUP_SERVICE_START_LIMIT_BURST,
+        STARTUP_SERVICE_START_LIMIT_INTERVAL_SECS,
+    };
+    for (installer, unit_section) in [
+        ("Home Manager", &hm["service"]["Unit"]),
+        ("NixOS", &nixos["service"]["unitConfig"]),
+    ] {
+        assert_eq!(
+            unit_section["StartLimitIntervalSec"],
+            STARTUP_SERVICE_START_LIMIT_INTERVAL_SECS,
+            "the {installer} unit bounds Restart=on-failure; {}",
+            log.failure_hint()
+        );
+        assert_eq!(
+            unit_section["StartLimitBurst"],
+            STARTUP_SERVICE_START_LIMIT_BURST,
+            "the {installer} unit bounds Restart=on-failure; {}",
+            log.failure_hint()
+        );
+    }
+    assert_eq!(
+        service_config["ThrottleInterval"],
+        LAUNCHD_THROTTLE_INTERVAL_SECS,
+        "the LaunchAgent paces restarts of a start that keeps failing; {}",
+        log.failure_hint()
+    );
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn darwin_activation_uses_launch_agent_without_rust_nix_logic() {
+    use ah_process_output::ReliableOutput;
     let mut log = TestLog::new("darwin_activation_uses_launch_agent_without_rust_nix_logic");
     let repo = repo_root();
     let module_path = repo.join("nix/darwin-module.nix");
@@ -963,7 +1155,7 @@ fn darwin_activation_uses_launch_agent_without_rust_nix_logic() {
         .arg("--strict")
         .arg("--expr")
         .arg(DARWIN_EVAL_EXPR)
-        .output()
+        .reliable_output()
         .expect("run nix-instantiate --eval on Darwin module");
     write_output(&mut log, "darwin_eval", &eval);
     assert!(
@@ -1028,6 +1220,7 @@ fn darwin_activation_uses_launch_agent_without_rust_nix_logic() {
             "server",
             "start",
             "--no-access-point-loop",
+            "--at-startup",
             "--pid-file",
             "/Users/test/Library/Application Support/Agent Harbor/server.pid",
         ]),
@@ -1049,6 +1242,8 @@ fn darwin_activation_uses_launch_agent_without_rust_nix_logic() {
         "LaunchAgent should load the daemon at login; {}",
         log.failure_hint()
     );
+    // Under `--at-startup` every deliberate end is exit 0, so launchd restarts
+    // only a crash (nix_modules_install_the_startup_service_the_cli_manages).
     assert_eq!(
         service_config["KeepAlive"]["SuccessfulExit"],
         false,
@@ -1229,7 +1424,7 @@ in {
 
     let output = Command::new("nix-instantiate")
         .args(["--eval", "--strict", "--json", "-E", &expr])
-        .output()
+        .reliable_output()
         .unwrap_or_else(|error| panic!("run nix-instantiate: {error}; {}", log.failure_hint()));
     write_output(&mut log, "legacy_package_sets_eval", &output);
     assert!(
@@ -1319,7 +1514,23 @@ fn nix_agent_harbor_package_includes_linux_vm_session_runtime_tools() {
 #[cfg(unix)]
 #[test]
 fn nixpkgs_package_exports_same_activation_contract() {
-    let mut log = TestLog::new("nixpkgs_package_exports_same_activation_contract");
+    const TEST: &str = "nixpkgs_package_exports_same_activation_contract";
+    // The fork checkout is a sibling of this repository, not part of it, so a
+    // clone of agent-harbor alone (a CI runner, a fresh worktree) does not have
+    // it. That is a missing resource, recorded as a skip with ci-skip-tracker
+    // (docs/contributors/how-to-skip-tests-in-CI.md). A checkout the caller
+    // names explicitly that is not there is a misconfiguration and still fails
+    // below.
+    if env::var_os("AGENT_HARBOR_NIXPKGS_CHECKOUT").is_none() && !nixpkgs_checkout().is_dir() {
+        let reason = format!(
+            "agent-harbor/nixpkgs fork checkout is absent at {}; set AGENT_HARBOR_NIXPKGS_CHECKOUT to run it",
+            nixpkgs_checkout().display()
+        );
+        ci_skip_tracker::record_skipped_test(TEST, &reason);
+        let _ = writeln!(std::io::stderr(), "SKIP {TEST}: {reason}");
+        return;
+    }
+    let mut log = TestLog::new(TEST);
     let checkout = nixpkgs_checkout();
     assert!(
         checkout.is_dir(),
@@ -1402,7 +1613,7 @@ fn nixpkgs_package_exports_same_activation_contract() {
         .arg("--strict")
         .arg("--expr")
         .arg(NIXPKGS_NIXOS_EVAL_EXPR)
-        .output()
+        .reliable_output()
         .expect("run nix-instantiate --eval on nixpkgs module");
     write_output(&mut log, "nixpkgs_module_eval", &eval);
     assert!(
@@ -1613,6 +1824,8 @@ let
   };
   pkgs = {
     stdenv.hostPlatform.isLinux = true;
+    # The module picks the hand-over command's PATH by platform (OD-18).
+    stdenv.hostPlatform.isDarwin = false;
     agent-harbor = "/nix/store/hash-agent-harbor";
     ah = "/nix/store/hash-agent-harbor";
     nix = "/nix/store/hash-nix";
@@ -1634,7 +1847,8 @@ in
 {
   activation = result.config.home.activation.agentHarborActivateInstalledVersion;
   env = result.config.home.sessionVariables;
-  service = result.config.systemd.user.services.agent-harbor;
+  configFile = result.config.xdg.configFile;
+  service = result.config.systemd.user.services.agent-harbor-daemon;
 }
 "#;
 
@@ -1677,12 +1891,14 @@ let
 in
 {
   activation = result.config.system.userActivationScripts.agentHarborActivateInstalledVersion.text;
-  service = result.config.systemd.user.services.agent-harbor;
+  service = result.config.systemd.user.services.agent-harbor-daemon;
   systemPackages = result.config.environment.systemPackages;
 }
 "#;
 
-#[cfg(target_os = "macos")]
+// Pure evaluation: nothing here needs macOS, so the startup-service identity
+// test below evaluates it on every Unix host.
+#[cfg(unix)]
 const DARWIN_EVAL_EXPR: &str = r#"
 let
   module = import ./nix/darwin-module.nix;
@@ -1732,7 +1948,7 @@ in
 {
   activation = result.config.system.activationScripts.launchd.text;
   activationNames = builtins.attrNames result.config.system.activationScripts;
-  launchAgent = result.config.launchd.user.agents.agent-harbor;
+  launchAgent = result.config.launchd.user.agents.agent-harbor-daemon;
   systemPackages = result.config.environment.systemPackages;
 }
 "#;
@@ -1819,7 +2035,7 @@ fn run_external_immutable_activation(
             "--pid-file",
             pid_file.to_str().expect("pid file utf8"),
         ])
-        .output()
+        .reliable_output()
         .expect("run ah server activate-installed-version");
     write_output(log, label, &output);
     output
@@ -1843,7 +2059,7 @@ fn run_cleanup_managed(
             "--activation-store",
             activation_store.to_str().expect("activation store utf8"),
         ])
-        .output()
+        .reliable_output()
         .expect("run ah server cleanup-installed-version --storage-mode managed");
     write_output(log, label, &output);
     output
@@ -1867,7 +2083,7 @@ fn run_cleanup_external_immutable(
             "--activation-store",
             activation_store.to_str().expect("activation store utf8"),
         ])
-        .output()
+        .reliable_output()
         .expect("run ah server cleanup-installed-version --storage-mode external-immutable");
     write_output(log, label, &output);
     output
@@ -1902,7 +2118,7 @@ fn assert_nix_file_parses(path: &Path, log: &mut TestLog, label: &str) {
     let output = Command::new("nix-instantiate")
         .arg("--parse")
         .arg(path)
-        .output()
+        .reliable_output()
         .unwrap_or_else(|error| {
             panic!(
                 "run nix-instantiate --parse on {}: {error}; {}",

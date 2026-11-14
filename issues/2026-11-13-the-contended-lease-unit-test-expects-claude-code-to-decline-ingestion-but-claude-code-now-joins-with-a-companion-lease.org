@@ -1,0 +1,55 @@
+#+TITLE: The contended-lease unit test expects Claude Code to decline ingestion, but Claude Code now joins with a companion lease
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-13
+  :observed_in: agent-harbor @ db2b65744f
+  :area: =crates/ah-tui/src/record.rs= (=native_session_lease_tests=), =crates/ah-agents/src/session_watchers/recorder_ingest.rs=
+  :END:
+
+* Observed
+
+  =record::native_session_lease_tests::a_contended_lease_runs_without_ingestion_rather_than_failing_the_launch=
+  fails on a clean =origin/agents= checkout:
+
+  #+begin_example
+  panicked at crates/ah-tui/src/record.rs:20737:9:
+  the second recorder must decline to ingest rather than mis-attribute
+  #+end_example
+
+  The test takes the lease twice for =AgentType::ClaudeCode= on one home and
+  one workspace and asserts that the second =prepare_native_session_lease=
+  returns =None=. It returns =Some=.
+
+* Expected
+
+  =specs/AHR-Event-Fusion.md= § "Native Session Ownership Invariant": when
+  another recording holds the tuple's exclusive lease, an agent that
+  declares a session map takes a *companion lease* and follows only its
+  child's sessions. =native_session_process_map= declares one for Claude
+  Code (=NativeSessionProcessMap::ClaudeRegistry=), so a second Claude Code
+  recorder ingesting with a companion lease is the specified behaviour. The
+  test still asserts the behaviour from before companion leases
+  (b8f83ef467), so the test is stale, not the lease code. This is inferred
+  from reading both; the lease code was not instrumented.
+
+* Evidence
+
+  In a clean worktree at =origin/agents= (=db2b65744f=), inside the dev shell:
+
+  #+begin_example
+  just test-rust-package-focused ah-tui --lib -E 'test(=record::native_session_lease_tests::a_contended_lease_runs_without_ingestion_rather_than_failing_the_launch)'
+  #+end_example
+
+  Summary: 1 test run: 0 passed, 1 failed.
+
+* Suggested direction
+
+  Either run the "declines to ingest" case with an agent that declares no
+  session map (for example Goose), or keep Claude Code and assert that the
+  second plan is a companion. A test for each case would cover both rules.
+
+* Related
+
+  =specs/AHR-Event-Fusion.md= § "Native Session Ownership Invariant".

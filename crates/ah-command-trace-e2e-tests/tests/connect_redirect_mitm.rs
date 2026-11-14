@@ -1,13 +1,7 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::{
-    collections::HashMap,
-    net::SocketAddr,
-    path::PathBuf,
-    process::{Command as StdCommand, Output},
-    sync::Arc,
-};
+use std::{collections::HashMap, net::SocketAddr, path::PathBuf, process::Output, sync::Arc};
 
 use llm_api_proxy::{
     mitm::{
@@ -73,6 +67,7 @@ async fn shim_redirects_https_child_to_raw_tls_mitm_and_local_upstream() {
     let (capture_tx, mut capture_rx) = broadcast::channel(8);
     let (event_tx, mut event_rx) = broadcast::channel(8);
     let mitm = TlsMitmProxy::bind(TlsMitmConfig {
+        spend_gate: None,
         listen_addr: "127.0.0.1:0".parse().expect("listen addr"),
         ca_cert_path: mitm_ca_cert_path.clone(),
         ca_key_path: mitm_ca_key_path,
@@ -89,6 +84,7 @@ async fn shim_redirects_https_child_to_raw_tls_mitm_and_local_upstream() {
         event_tx: Some(event_tx),
         request_shield_runtime: None,
         response_rehydrator: None,
+        telemetry: None,
         shield_event_tx: None,
         pattern_event_tx: None,
         allowlist: None,
@@ -521,31 +517,12 @@ fn node_connect_shim_path() -> PathBuf {
         .join("scripts/ah_node_connect_redirect.cjs")
 }
 
+/// Built for this run by the nextest setup script
+/// (`scripts/build-workspace-binaries-for-tests.sh`): the binary belongs to
+/// another package, which `cargo nextest run -p` of this crate would not
+/// rebuild, so a target-directory lookup could hand back a stale build.
 fn llm_api_proxy_path() -> PathBuf {
-    if let Some(path) = std::env::var_os("CARGO_BIN_EXE_llm-api-proxy") {
-        return PathBuf::from(path);
-    }
-
-    let exe = std::env::current_exe().expect("current test executable");
-    let deps_dir = exe.parent().expect("test executable parent");
-    let profile_dir = deps_dir.parent().expect("profile directory");
-    let name = if cfg!(windows) {
-        "llm-api-proxy.exe"
-    } else {
-        "llm-api-proxy"
-    };
-    let path = profile_dir.join(name);
-    if path.is_file() {
-        return path;
-    }
-
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
-    let status = StdCommand::new(cargo)
-        .args(["build", "-p", "llm-api-proxy", "--bin", "llm-api-proxy"])
-        .status()
-        .expect("failed to invoke cargo build for llm-api-proxy");
-    assert!(status.success(), "failed to build llm-api-proxy");
-    path
+    ah_test_paths::require_workspace_binary("llm-api-proxy")
 }
 
 async fn capture_origin_connect(listener: TcpListener) -> Option<Vec<u8>> {

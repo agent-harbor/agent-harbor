@@ -499,3 +499,37 @@ pub async fn run_codex_device_reauth(
     }
     Ok(())
 }
+
+/// Whether this host's vault holds the custody record for `account`.
+///
+/// Reads only the sealed object's presence, so it needs no passphrase and works on a
+/// replica that has synced the record. A vault that does not exist holds nothing.
+pub fn in_custody_on_this_host(config: &CredentialsConfig, account: &str) -> Result<bool> {
+    let credentials_dir = config
+        .storage_dir()
+        .map_err(|e| anyhow!("resolve credentials storage dir: {e}"))?;
+    let vault = Vault::open(credentials_dir);
+    if !vault.is_initialized() {
+        return Ok(false);
+    }
+    let present = vault
+        .read_sealed_object(&ah_vault::svc_object_id(account, RECORD_SERVICE))
+        .context("check the custody record")?
+        .is_some();
+    Ok(present)
+}
+
+/// Refuses the native `codex login` re-login for a Codex account when the configured
+/// `credentials.codex.reauth-policy` forbids it (default: an account in custody on this host).
+pub fn guard_native_relogin(config: &CredentialsConfig, account: &str) -> Result<()> {
+    use ah_credentials::codex_policy::{
+        CodexReauthPolicy, NativeReloginDecision, native_relogin_decision,
+    };
+    let policy = CodexReauthPolicy::parse(config.codex.reauth_policy.as_deref())
+        .map_err(|e| anyhow!("{e}"))?;
+    let in_custody = in_custody_on_this_host(config, account)?;
+    match native_relogin_decision(policy, account, in_custody) {
+        NativeReloginDecision::Allow => Ok(()),
+        NativeReloginDecision::Refuse { reason } => bail!("{reason}"),
+    }
+}

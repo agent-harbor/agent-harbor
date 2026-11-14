@@ -1,0 +1,107 @@
+#+TITLE: A session-import backfill starves the hub's device-token introspection
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-07
+  :observed_in: the fleet hub on macbook-2012 (agent-harbor-hub.service, ah 0.6.16, the build of dotfiles pin a7caf6fb40a), under the FSA8 backfill from gpu-server-002
+  :area: crates/ah-rest-server (recording append/finalize and upload-time indexing, device-token introspection), crates/ah-local-db (chat_history session index, SQLite pool)
+  :related: [[file:../milestones/2026-10-21-Fleet-Session-Archive.milestones.org][Fleet-Session-Archive FSA8]]
+  :END:
+
+* Observed
+
+  On 2026-11-07, gpu-server-002 ran the first import into the hub,
+  =ah session import --upload --all --server macbook-2012=, at the importer's
+  default limits: 2 concurrent uploads at 4 MiB/s, low priority on the client.
+  The investigation of a fleet LLM proxy outage reported the following, as
+  relayed by the operator:
+  - The hub stalled on device-token introspection. From 00:35 the remote LLM
+    proxy logged 614 "device token verifier unavailable" refusals.
+  - Each stall made the proxy close capture sessions fail-closed, which left
+    agent sessions across the fleet stuck on =ERR_PROXY_TUNNEL=.
+  - By then the hub's database was 19.7 GB, with =chat_blind_index= at about
+    56.5 million rows. About 1,900 of gpu-server-002's 2,279 importable
+    sessions had been uploaded.
+
+  The backfill was restarted at 07:45 under a client-side layer (concurrency 1,
+  1 MiB/s, low priority), and the dotfiles' stowed =config.toml= now carries the
+  same =[import]= limits (dotfiles =f87d4b5=).
+
+* Expected
+
+  Fleet-Session-Archive.md §3 "Bulk import" rate-limits the importer so that
+  a backfill does not disturb the server. The hub's other duties come first
+  and must keep answering while recordings are uploaded and indexed. Its
+  device-token introspection serves the fleet's LLM proxy, and it serves
+  credentials. Today the only protection is a client-side throttle, which
+  each host must be configured with. A host at the defaults, or several
+  hosts backfilling at once, can starve introspection again.
+
+* Causality test (2026-11-07)
+
+  The investigation reran the backfill at 1 upload, 1 MiB/s, low priority:
+  - 4 introspection probes took 1.1-6.9 s (normally about 2 ms);
+  - the hub stalled at 07:58, 08:05, 08:12 and 08:19-08:20, and 24 capture
+    sessions were closed at 07:58;
+  - after the stop at 08:20:29, 0 of about 800 probes were slow, and the
+    proxy logged 0 verifier errors;
+  - hub RSS rose from about 400 MiB to 1.5 GiB during the backfill.
+  Hub requests queue behind the import's write transactions, so the byte
+  rate is not the lever. The fix is tracked as FSA13 of the
+  Fleet-Session-Archive milestones. The backfill and the fleet-wide import
+  stay stopped until the hub serves introspection independently of import
+  writes.
+
+* Found (FSA13, 2026-11-07)
+
+  Reproduced locally by FSA13's load test
+  (=crates/ah-cli/tests/session_import_load.rs=): the real importer at its
+  default limits into a real single-user server on SQLite with upload-time
+  indexing on, with twelve REST clients writing to it meanwhile, as the
+  fleet's devices and executors do.
+  - *Where introspection waited:* for a connection of the server's one shared
+    pool (ten connections). A finalize rebuilt the session's index entry in
+    one transaction, every blind-index row of the session (25,000-69,000 in
+    the test), which held SQLite's only writer for 2-14 s. Every other writer
+    waited behind it (=busy_timeout= 60 s) holding its pooled connection, so
+    the pool ran out and every read through it waited as well. Introspection
+    takes four connections in turn (two token lookups, each with a backend
+    probe). Introspection p99 4.0 s, worst 8.8 s; a read through the shared
+    pool worst 8.7 s; a read on a connection of its own worst 150 ms (SQLite
+    WAL readers do not wait for the writer); =/healthz= worst 250 ms. The
+    30 s stalls of 2026-11-06 match the pool's 30 s acquire timeout.
+  - Introspection does not write; no last-used update.
+  - Secondary: rendering, sealing and tokenizing an entry ran on the async
+    workers (0.5-2.8 s of CPU per large session in a debug build).
+  - =chat_blind_index= growth is as designed per session (distinct tokens
+    only); the bytes per row are not: 339 B over four B-trees. Recorded as
+    =2026-11-07-the-session-index-blind-index-costs-339-bytes-a-row.org=,
+    with the fleet capacity estimate (about 350 GB).
+
+* Fix (FSA13, not yet on the hub)
+
+  - Introspection and the service-token check read through
+    =Database::read_pool=: on SQLite, read-only connections no writer holds.
+  - A rebuild is prepared on the blocking pool, written in transactions of
+    at most 1,000 rows with a 100 ms pause between them (the entry marked
+    pending until they are written),
+    and one rebuild runs at a time per server: the server's admission limit
+    on imports (Fleet-Session-Archive.md §3 "Bulk import", §4 "How a rebuild
+    writes"). A live append to an entry still marked pending keeps it
+    pending (review, 2026-11-11), so catch-up repairs an entry that an
+    append raced.
+  - After it the load test measures introspection at p99 21 ms, worst
+    275 ms (bound: p99 250 ms, worst 2 s); before it, p99 714 ms, worst 7.2 s.
+
+* Next
+
+  The hub on macbook-2012 runs the fix (FSA13 =NEEDS-OPERATOR= hub upgrade),
+  then one throttled host backfills while introspection is watched. FSA8's
+  fleet-wide enable also waits for the blind-index storage decision (the
+  issue above). The hub's RSS growth (400 MiB to 1.5 GiB) is not
+  reproduced locally; one rebuild at a time now bounds the rendered entries
+  in memory, and a heap profile on the hub during a throttled run would
+  explain the rest. Other writers of the hub can still wait seconds for SQLite's
+  writer under a heavy write load (the test's writers: worst 3.7 s, from
+  7.8 s); introspection no longer does.

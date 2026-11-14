@@ -5,6 +5,11 @@
 
 #![allow(clippy::disallowed_methods)] // CLI command intentionally prints to stdout/stderr
 
+use ah_core::desktop_input::DesktopOp;
+#[cfg(target_os = "linux")]
+use ah_process_output::ReliableOutput;
+#[cfg(target_os = "linux")]
+use ah_process_output::ReliableWaitWithOutput;
 use anyhow::{Context, Result};
 use clap::Args;
 
@@ -228,11 +233,32 @@ impl LaunchArgs {
 }
 
 impl ListAppsArgs {
+    /// Print the application list in the verb's two formats. Shared by the
+    /// direct and the daemon-routed paths, so both print the same text.
+    fn print(&self, apps: &[ah_domain_types::desktop_protocol::MacAppSummary]) -> Result<()> {
+        if self.json {
+            println!("{}", serde_json::to_string_pretty(apps)?);
+        } else {
+            for app in apps {
+                println!("{} (pid {})", app.name, app.pid);
+            }
+            println!("\n{} application(s).", apps.len());
+        }
+        Ok(())
+    }
+
     pub async fn run(self) -> Result<()> {
         // GuiAssert desktop substrate (GA3): an explicit selection routes this
         // verb through the binding and never falls back to the native path.
         if let Some(ga) = super::substrate::binding()? {
             return super::substrate::run_list_apps(&ga, &self).await;
+        }
+        // GA7 / DMI-AREQ1: the daemon lists the applications under its own grant.
+        if super::daemon_input::routed() {
+            let apps: Vec<ah_domain_types::desktop_protocol::MacAppSummary> =
+                super::daemon_input::perform_data(DesktopOp::ListApps, "the application list")
+                    .await?;
+            return self.print(&apps);
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -247,17 +273,9 @@ impl ListAppsArgs {
                 // enumerates its own (empty) session rather than the isolated
                 // one — a silently impoverished answer rather than a refusal,
                 // which is precisely why this verb has to be dispatched too.
-                let apps: Vec<super::macos_substrate::MacAppSummary> =
+                let apps: Vec<ah_domain_types::desktop_protocol::MacAppSummary> =
                     super::provider::list_apps().await?;
-                if self.json {
-                    println!("{}", serde_json::to_string_pretty(&apps)?);
-                } else {
-                    for app in &apps {
-                        println!("{} (pid {})", app.name, app.pid);
-                    }
-                    println!("\n{} application(s).", apps.len());
-                }
-                return Ok(());
+                return self.print(&apps);
             }
 
             #[cfg(not(target_os = "macos"))]
@@ -394,7 +412,7 @@ fn spawn_app_via_sway(
         .env("SWAYSOCK", sway_socket)
         .arg("exec")
         .arg(&command_line)
-        .output()
+        .reliable_output()
         .with_context(|| {
             format!(
                 "launch '{command}' through sway IPC {}",
@@ -771,7 +789,9 @@ fn query_at_spi_bus_address(dbus_session_bus_address: &str) -> Result<String> {
             }
         }
 
-        let output = child.wait_with_output().context("collect org.a11y.Bus.GetAddress output")?;
+        let output = child
+            .reliable_wait_with_output()
+            .context("collect org.a11y.Bus.GetAddress output")?;
         if !timed_out && output.status.success() {
             return parse_at_spi_bus_address(&output.stdout);
         }
@@ -997,7 +1017,7 @@ fn list_apps_from_sway(target: &super::session::DesktopTargetSession) -> Result<
     let output = std::process::Command::new("swaymsg")
         .env("SWAYSOCK", &socket)
         .args(["-t", "get_tree"])
-        .output()
+        .reliable_output()
         .with_context(|| format!("query sway tree through {}", socket.display()))?;
     if !output.status.success() {
         anyhow::bail!(

@@ -826,6 +826,7 @@ fn opencode_stores_are_read_where_opencode_keeps_them() {
 
     #[cfg(windows)]
     {
+        use ah_process_output::ReliableOutput;
         // One store, reached through both candidate directories.
         let local_app_data_dir = windows_store.parent().expect("store dir").to_path_buf();
         std::fs::remove_dir_all(&local_app_data_dir).expect("remove the Windows-layout store");
@@ -837,7 +838,7 @@ fn opencode_stores_are_read_where_opencode_keeps_them() {
             .args(["/c", "mklink", "/J"])
             .arg(backslashed(&local_app_data_dir))
             .arg(backslashed(xdg_dir))
-            .output()
+            .reliable_output()
             .expect("run mklink /J");
         log.output("mklink /J", &junction);
         assert!(
@@ -1187,7 +1188,8 @@ fn wer_entries_for_ah() -> std::collections::BTreeSet<PathBuf> {
 /// lines are `    <name>    <type>    <data>`.
 #[cfg(windows)]
 fn registry_string(key: &str, value: &str) -> Option<String> {
-    let output = Command::new("reg").args(["query", key, "/v", value]).output().ok()?;
+    use ah_process_output::ReliableOutput;
+    let output = Command::new("reg").args(["query", key, "/v", value]).reliable_output().ok()?;
     if !output.status.success() {
         return None;
     }
@@ -2761,6 +2763,67 @@ fn class10_records_not_converted_by_design_are_ignored_by_reason() {
     );
 }
 
+/// Claude Code 2.1 sometimes writes a transcript record a second time,
+/// whole (the same `uuid` and `parentUuid`), far after the first copy
+/// (issue 2026-10-22, "A re-appended Claude Code record converts twice").
+/// It is the same message, so the record converts once, at its first place,
+/// and the audit counts the copy as `ignored` under `duplicate-record`.
+/// Before the fix the copies converted again: the result copy as a further
+/// output of its call (the fleet's `call=already-paired`) and the call copy
+/// as a second call, so the AHR held both twice.
+#[test]
+fn a_re_appended_claude_record_is_ignored_as_a_duplicate() {
+    let mut log = FailureLog::new("session_file_audit", "claude_duplicate_record");
+    let mut fixture = Fixture::new();
+    let path = fixture.add_claude(
+        ".claude/projects/-work-proj/0b0e2f8e-1111-4111-8111-0000000000d1.jsonl",
+        "/work/proj",
+        &[],
+    );
+    // Append the call record (c2) and the result record (c3) again, whole,
+    // result first, as the fleet's copies come.
+    let written = std::fs::read_to_string(&path).expect("read the transcript");
+    let lines: Vec<&str> = written.lines().collect();
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .expect("open the transcript");
+    std::io::Write::write_all(
+        &mut file,
+        format!("{}\n{}\n", lines[2], lines[1]).as_bytes(),
+    )
+    .expect("append the copies");
+    drop(file);
+    fixture.settle();
+
+    let (output, report) = fixture.audit_json(&mut log, None);
+    assert_no_content(
+        &output,
+        "audit --json of a re-appended record",
+        &fixture.root,
+    );
+    assert_eq!(report["failures"], 0, "{report:#}");
+    let claude = agent_counts(&report, "claude-code");
+    assert_eq!(claude["records"], 6, "{report:#}");
+    assert_eq!(claude["converted_records"], 4, "{report:#}");
+    assert_eq!(claude["ignored_records"], 2, "{report:#}");
+    assert_eq!(claude["orphan_tool_results"], 0, "{report:#}");
+    assert_eq!(claude["unknown_records"], 0, "{report:#}");
+    assert_eq!(claude["ahr_count_mismatches"], 0, "{report:#}");
+    let ignored: Vec<&str> = report["classes"]
+        .as_array()
+        .expect("classes")
+        .iter()
+        .filter(|class| class["agent"] == "claude-code" && class["kind"] == "ignored")
+        .filter_map(|class| class["signature"].as_str())
+        .collect();
+    assert!(
+        !ignored.is_empty()
+            && ignored.iter().all(|signature| signature.ends_with(" reason=duplicate-record")),
+        "{ignored:?} {report:#}"
+    );
+}
+
 /// FSA2m residuals of the m4 audit (2026-10-23), as synthetic shapes:
 /// - Claude Code 2.1.198–2.1.280 artifact-panel records (`frame-link`,
 ///   `artifact-autoreact-ledger`, `artifact-comment-monitor`) and the
@@ -3103,8 +3166,11 @@ fn opencode_file_parts_convert_as_attachments() {
         opencode["unknown_records"], 0,
         "the file parts convert: {report:#}"
     );
-    assert_eq!(opencode["records"], 6, "{report:#}");
-    assert_eq!(opencode["converted_records"], 6, "{report:#}");
+    // The six parts, and the session itself, which the watcher reads as its
+    // header (the native session id, `specs/LLM-Request-Capture.md`
+    // LRC-AREQ2).
+    assert_eq!(opencode["records"], 7, "{report:#}");
+    assert_eq!(opencode["converted_records"], 7, "{report:#}");
 }
 
 /// FSA2m class M6, through the real audit: Cursor's three stores (the CLI's

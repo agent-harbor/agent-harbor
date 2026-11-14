@@ -191,6 +191,12 @@ interface AutomationRpcTestState {
   // The work areas the Electron `screen` mock reports (forwarding-setup tests).
   displays?: Array<{ x: number; y: number; width: number; height: number }>;
   consoleMessages: string[];
+  // The run-script sandbox windows (script-sandbox.ts), kept apart from the
+  // page windows above so the page assertions are unchanged.
+  sandboxWindows: Array<{ destroyed: boolean; loadedUrls: string[]; sources: string[] }>;
+  // When set, a source matching the pattern is answered with this value
+  // instead of being evaluated (tampered-channel tests).
+  sandboxOverride?: { pattern: RegExp; value: unknown; once?: boolean };
 }
 
 declare global {
@@ -201,6 +207,16 @@ declare global {
 interface AutomationRpcModule {
   AutomationRpcServer: new (options?: Record<string, unknown>) => Record<string, unknown>;
   JsonRpcErrorCode: typeof JsonRpcErrorCode;
+  awaitInPageRealm: (expression: string) => string;
+  screenshotArtifactName: (name: string, keepName: boolean) => string;
+  readInputFiles: (
+    paths: string[],
+  ) => Promise<Array<{ name: string; mimeType: string; base64: string }>>;
+  setInputFilesScript: (
+    selector: string,
+    files: Array<{ name: string; mimeType: string; base64: string }>,
+  ) => string;
+  selectOptionScript: (selector: string, wanted: string[]) => string;
   readFreshDevToolsActivePort: (activePortPath: string, minWrittenAtMs: number) => number | null;
   readFreshDevToolsActivePortWithFs: (
     activePortPath: string,
@@ -236,6 +252,7 @@ function createAutomationRpcTestState(): AutomationRpcTestState {
     textProbeResults: [],
     launchPersistentContextCalls: [],
     consoleMessages: [],
+    sandboxWindows: [],
   };
 }
 
@@ -283,6 +300,8 @@ async function withAutomationRpcModule<T>(
   await writeFile(
     electronMockPath,
     `
+import vm from 'node:vm';
+
 const state = () => {
   if (!globalThis.__automationRpcTestState) {
     throw new Error('automation RPC test state is not installed');
@@ -304,6 +323,12 @@ export const screen = {
 };
 
 export const session = {
+  fromPartition: () => ({
+    isScriptSandbox: true,
+    webRequest: { onBeforeRequest: () => undefined },
+    setPermissionRequestHandler: () => undefined,
+    setPermissionCheckHandler: () => undefined,
+  }),
   fromPath: path => {
     const profileSession = {
       path,
@@ -331,8 +356,61 @@ export const session = {
   },
 };
 
+
+// The run-script sandbox renderer (script-sandbox.ts), simulated: the
+// sources the main process sends are evaluated in a fresh node:vm context
+// with web-like globals. Test-only; the real one is a sandboxed Chromium
+// renderer.
+class SandboxWindow {
+  constructor(options) {
+    this.options = options;
+    this.record = { destroyed: false, loadedUrls: [], sources: [] };
+    state().sandboxWindows.push(this.record);
+    const context = vm.createContext({
+      TextEncoder,
+      TextDecoder,
+      btoa,
+      atob,
+      URL,
+      setTimeout,
+      clearTimeout,
+    });
+    this.webContents = {
+      on: () => undefined,
+      setWindowOpenHandler: () => undefined,
+      isDestroyed: () => this.record.destroyed,
+      getOSProcessId: () => undefined,
+      executeJavaScript: async source => {
+        if (this.record.destroyed) throw new Error('the sandbox is destroyed');
+        this.record.sources.push(String(source));
+        const override = state().sandboxOverride;
+        if (override && override.pattern.test(String(source))) {
+          if (override.once) state().sandboxOverride = undefined;
+          return override.value;
+        }
+        return await vm.runInContext(String(source), context);
+      },
+    };
+  }
+
+  async loadURL(url) {
+    this.record.loadedUrls.push(url);
+  }
+
+  isDestroyed() {
+    return this.record.destroyed;
+  }
+
+  destroy() {
+    this.record.destroyed = true;
+  }
+}
+
 export class BrowserWindow {
   constructor(options) {
+    if (options.webPreferences?.session?.isScriptSandbox) {
+      return new SandboxWindow(options);
+    }
     this.options = options;
     this.loadedUrls = [];
     this.contentSizeCalls = [];
@@ -1868,6 +1946,222 @@ test.describe('modern browser automation path', () => {
     });
   });
 
+  test('sessionOpen with keepOpen shows a headed window that outlives the session timeout', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('keep-open-profile');
+
+      try {
+        const messages = await invokeRpc(
+          server,
+          'sessionOpen',
+          {
+            profile: profilePath,
+            options: {
+              startUrl: 'about:blank',
+              headless: false,
+              // A durable instance must not close on this deadline: wait
+              // well past timeout + grace below and check it is still open.
+              timeout: 20,
+              keepOpen: true,
+            },
+          },
+          1041,
+        );
+
+        const response = rpcResponse(messages, 1041);
+        expect(response.result).toEqual({ instance_id: expect.any(String), keep_open: true });
+        await new Promise(resolve => setTimeout(resolve, 600));
+
+        expect(state.browserWindows).toHaveLength(1);
+        const [window] = state.browserWindows;
+        expect(window.options.show).toBe(true);
+        expect(window.options.webPreferences?.offscreen).toBe(false);
+        expect(window.closed).toBe(false);
+      } finally {
+        await shutdownServer(server);
+      }
+    });
+  });
+
+  test('sessionOpen without keepOpen still closes the page after the session timeout', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('closing-profile');
+
+      try {
+        const messages = await invokeRpc(
+          server,
+          'sessionOpen',
+          { profile: profilePath, options: { startUrl: 'about:blank', timeout: 20 } },
+          1042,
+        );
+
+        expect(rpcResponse(messages, 1042).result).toEqual(expect.any(String));
+        await new Promise(resolve => setTimeout(resolve, 600));
+        expect(state.browserWindows[0].closed).toBe(true);
+      } finally {
+        await shutdownServer(server);
+      }
+    });
+  });
+
+  test('sessionOpen rejects a non-boolean keepOpen', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer, JsonRpcErrorCode }, state) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('bad-keep-open-profile');
+
+      try {
+        const messages = await invokeRpc(
+          server,
+          'sessionOpen',
+          { profile: profilePath, options: { startUrl: 'about:blank', keepOpen: 'yes' } },
+          1043,
+        );
+        expect(rpcResponse(messages, 1043).error).toMatchObject({
+          code: JsonRpcErrorCode.InvalidParams,
+          message: 'options.keepOpen must be a boolean',
+        });
+      } finally {
+        await shutdownServer(server);
+      }
+
+      expect(state.browserWindows).toHaveLength(0);
+    });
+  });
+
+  test('page-realm await settles Zone.js-style thenables instead of returning them', async () => {
+    await withAutomationRpcModule(async ({ awaitInPageRealm }) => {
+      // A ZoneAwarePromise is a thenable that is not a native Promise.
+      const zoneLike = `({
+        __zone_symbol__state: true,
+        __zone_symbol__value: "ignored",
+        then(resolve) { setTimeout(() => resolve({ title: "VIES" }), 5); },
+      })`;
+      const settled = await (0, eval)(awaitInPageRealm(zoneLike));
+      expect(settled).toEqual({ title: 'VIES' });
+      expect(await (0, eval)(awaitInPageRealm('1 + 1'))).toBe(2);
+      // A trailing line comment in the caller's expression stays harmless.
+      expect(await (0, eval)(awaitInPageRealm('"x" // comment'))).toBe('x');
+    });
+  });
+
+  test('screenshot names without an extension get .png', async () => {
+    await withAutomationRpcModule(async ({ screenshotArtifactName }) => {
+      expect(screenshotArtifactName('usage', false)).toBe('usage.png');
+      expect(screenshotArtifactName('usage.png', false)).toBe('usage.png');
+      expect(screenshotArtifactName('shot.jpeg', false)).toBe('shot.jpeg');
+      expect(screenshotArtifactName('exact-name', true)).toBe('exact-name');
+    });
+  });
+
+  test('selectOption selects by value or label, fires change, and leaves a miss untouched', async () => {
+    await withAutomationRpcModule(async ({ selectOptionScript }) => {
+      const makeSelect = () => {
+        const events: string[] = [];
+        const options = [
+          { value: 'BG', label: 'Bulgaria', selected: true },
+          { value: 'DE', label: ' Germany ', selected: false },
+        ];
+        const select = {
+          tagName: 'SELECT',
+          multiple: false,
+          options,
+          dispatchEvent: (event: { type: string }) => events.push(event.type),
+        };
+        return { select, options, events };
+      };
+      const run = (select: unknown, wanted: string[]) => {
+        const document = { querySelector: () => select };
+        const fn = new Function(
+          'document',
+          'Event',
+          `return ${selectOptionScript('#country', wanted)};`,
+        );
+        return fn(
+          document,
+          class {
+            constructor(public type: string) {}
+          },
+        );
+      };
+
+      const byLabel = makeSelect();
+      expect(run(byLabel.select, ['Germany'])).toEqual({ selected: ['DE'], missing: [] });
+      expect(byLabel.options.map(o => o.selected)).toEqual([false, true]);
+      expect(byLabel.events).toEqual(['input', 'change']);
+
+      const miss = makeSelect();
+      expect(run(miss.select, ['FR'])).toEqual({ selected: [], missing: ['FR'] });
+      expect(miss.options.map(o => o.selected)).toEqual([true, false]);
+      expect(miss.events).toEqual([]);
+
+      expect(run(null, ['BG'])).toBeNull();
+    });
+  });
+
+  test('setInputFiles reads absolute files and attaches them through a DataTransfer', async () => {
+    await withAutomationRpcModule(async ({ readInputFiles, setInputFilesScript }) => {
+      const dir = await mkdtemp(join(tmpdir(), 'set-input-files-'));
+      try {
+        const path = join(dir, 'passport.pdf');
+        await writeFile(path, 'PDF-BYTES');
+        const files = await readInputFiles([path]);
+        expect(files).toEqual([
+          {
+            name: 'passport.pdf',
+            mimeType: 'application/pdf',
+            base64: Buffer.from('PDF-BYTES').toString('base64'),
+          },
+        ]);
+        await expect(readInputFiles(['relative.pdf'])).rejects.toThrow('absolute file paths');
+        await expect(readInputFiles([join(dir, 'missing.pdf')])).rejects.toThrow(
+          'not a readable file',
+        );
+
+        const events: string[] = [];
+        const input: Record<string, unknown> = {
+          tagName: 'INPUT',
+          type: 'file',
+          dispatchEvent: (event: { type: string }) => events.push(event.type),
+        };
+        class FakeDataTransfer {
+          files: File[] = [];
+          items = { add: (file: File) => this.files.push(file) };
+        }
+        const fn = new Function(
+          'document',
+          'DataTransfer',
+          'Event',
+          `return ${setInputFilesScript('#upload', files)};`,
+        );
+        const ok = fn(
+          { querySelector: () => input },
+          FakeDataTransfer,
+          class {
+            constructor(public type: string) {}
+          },
+        );
+        expect(ok).toBe(true);
+        const attached = input.files as File[];
+        expect(attached).toHaveLength(1);
+        expect(attached[0].name).toBe('passport.pdf');
+        expect(attached[0].type).toBe('application/pdf');
+        expect(await attached[0].text()).toBe('PDF-BYTES');
+        expect(events).toEqual(['input', 'change']);
+
+        const notFile = fn(
+          { querySelector: () => ({ tagName: 'INPUT', type: 'text' }) },
+          FakeDataTransfer,
+          Object,
+        );
+        expect(notFile).toBe(false);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+  });
+
   test('sessionOpen rejects zero viewport dimensions', async () => {
     await withAutomationRpcModule(async ({ AutomationRpcServer, JsonRpcErrorCode }, state) => {
       const server = new AutomationRpcServer();
@@ -2615,10 +2909,19 @@ test.describe('modern browser automation path', () => {
         await shutdownServer(server);
       }
 
-      const fetchCalls = state.executeJavaScriptCalls.filter(source =>
-        source.includes('fetch({"url":"https://example.com/api"'),
+      // The page receives the URL and the validated init as JSON data it
+      // parses (`browser-automation/page-fetch.ts`), never as object-literal
+      // source.
+      const fetchCalls = state.executeJavaScriptCalls.filter(
+        source =>
+          source.includes('fetch(payload.url, payload.init)') &&
+          source.includes('https://example.com/api'),
       );
       expect(fetchCalls).toHaveLength(2);
+      for (const call of fetchCalls) {
+        expect(call).toContain('JSON.parse(');
+        expect(call).not.toContain('{"url":"https://example.com/api"');
+      }
       expect(fetchCalls[0]).not.toContain('await response.text()');
       expect(fetchCalls[1]).toContain('result.body = await response.text()');
     });
@@ -2686,6 +2989,157 @@ test.describe('modern browser automation path', () => {
       }
 
       expect(state.consoleMessages).toEqual(['repeat-run-marker', 'repeat-run-marker']);
+    });
+  });
+
+  /** Open a page and run `script` in the (simulated) script sandbox. */
+  async function runSandboxedScript(
+    server: Record<string, unknown>,
+    name: string,
+    script: string,
+    id: number,
+  ): Promise<{ result: unknown; error?: { code: string; message: string }; events?: unknown[] }> {
+    const profilePath = testProfilePath(name);
+    const openResponse = rpcResponse(
+      await invokeRpc(
+        server,
+        'sessionOpen',
+        {
+          profile: profilePath,
+          options: { startUrl: 'about:blank', headless: true, timeout: 300000 },
+        },
+        id,
+      ),
+      id,
+    );
+    const evalResponse = rpcResponse(
+      await invokeRpc(
+        server,
+        'sessionEvalScript',
+        {
+          instance_id: openResponse.result,
+          profile: { name, root: profilePath },
+          script,
+          options: { timeoutMs: 2000 },
+        },
+        id + 1,
+      ),
+      id + 1,
+    );
+    return evalResponse.result as {
+      result: unknown;
+      error?: { code: string; message: string };
+      events?: unknown[];
+    };
+  }
+
+  test('sessionEvalScript runs the script outside the host realm, in a destroyed-after-use sandbox window', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+      const server = new AutomationRpcServer();
+      try {
+        const outcome = await runSandboxedScript(
+          server,
+          'sandbox-realm-profile',
+          `const probe = f => { try { const p = f(); return typeof p === 'object' && p !== null && typeof p.pid === 'number' ? 'REACHED' : 'isolated'; } catch { return 'isolated'; } };
+           console.log('in the sandbox');
+           return {
+             buffer: probe(() => Buffer.constructor('return process')()),
+             goto: probe(() => browser.goto.constructor('return process')()),
+             ah: probe(() => ah.requestHumanAttention.constructor('return process')()),
+             console: probe(() => console.log.constructor('return process')()),
+             network: probe(() => browser.network().constructor.constructor('return process')()),
+             hex: Buffer.from('hi').toString('hex'),
+           };`,
+          1400,
+        );
+        expect(outcome.error).toBeUndefined();
+        expect(outcome.result).toEqual({
+          buffer: 'isolated',
+          goto: 'isolated',
+          ah: 'isolated',
+          console: 'isolated',
+          network: 'isolated',
+          hex: '6869',
+        });
+        expect(outcome.events).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ type: 'console', text: 'in the sandbox' }),
+          ]),
+        );
+      } finally {
+        await shutdownServer(server);
+      }
+      // A page window and one sandbox window, which the run destroyed.
+      expect(state.browserWindows).toHaveLength(1);
+      expect(state.sandboxWindows).toHaveLength(1);
+      expect(state.sandboxWindows[0].destroyed).toBe(true);
+      expect(state.sandboxWindows[0].loadedUrls[0]).toMatch(/^data:text\/html/);
+    });
+  });
+
+  test('sessionEvalScript ends the run when the sandbox sends a malformed message', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+      const server = new AutomationRpcServer();
+      try {
+        for (const [index, value] of [
+          'not json',
+          '{"t":"done","ok":true,"result":"1"}',
+          '[{"t":"call","id":-1,"ns":"browser","method":"goto","args":[]}]',
+          '[{"t":"call","id":1,"ns":"process","method":"exit","args":[]}]',
+          '[{"t":"done","ok":true,"result":{}}]',
+          42,
+        ].entries()) {
+          state.sandboxOverride = { pattern: /\.next\(\)$/, value };
+          const outcome = await runSandboxedScript(
+            server,
+            `sandbox-malformed-${index}`,
+            'await new Promise(() => undefined);',
+            1410 + index * 2,
+          );
+          expect(outcome.result).toBeNull();
+          expect(outcome.error?.code).toBe('INTERNAL');
+          expect(outcome.error?.message).toContain('malformed message');
+        }
+      } finally {
+        state.sandboxOverride = undefined;
+        await shutdownServer(server);
+      }
+      expect(state.sandboxWindows.every(window => window.destroyed)).toBe(true);
+    });
+  });
+
+  test('sessionEvalScript refuses a sandbox call outside the script API', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+      const server = new AutomationRpcServer();
+      try {
+        state.sandboxOverride = {
+          pattern: /\.next\(\)$/,
+          value:
+            '[{"t":"call","id":9001,"ns":"browser","method":"constructor","args":[]},' +
+            '{"t":"call","id":9002,"ns":"ah","method":"hasHandoff","args":[]}]',
+          once: true,
+        };
+        const outcome = await runSandboxedScript(
+          server,
+          'sandbox-unknown-method',
+          'return "still running";',
+          1440,
+        );
+        expect(outcome.error).toBeUndefined();
+        expect(outcome.result).toBe('still running');
+      } finally {
+        state.sandboxOverride = undefined;
+        await shutdownServer(server);
+      }
+      const settles = state.sandboxWindows[0].sources.filter(source =>
+        source.includes('.settle(900'),
+      );
+      expect(settles).toHaveLength(2);
+      for (const settle of settles) {
+        expect(settle).toContain(', false, ');
+        expect(settle).toContain('INVALID_ARGUMENT');
+        expect(settle).toContain('is not part of the script API');
+      }
     });
   });
 

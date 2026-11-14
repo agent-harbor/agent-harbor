@@ -1,0 +1,103 @@
+#+TITLE: A session in a repo with a git filter driver is reaped with its uncommitted work silently lost: the working-copy check is "not checked", and nothing preserves the clone
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-02
+  :observed_in: agent-harbor @ =1872a075576= (agents). Launcher: guard =ah= built at =0d2479ae041= (carries =1806e84cdd4=), run as a dedicated isolated instance (=AH_HOME=/run/user/1003/ahgp=) against the system fs-snapshots daemon.
+  :area: session settlement / working-copy observation (=specs/Sub-Session-Reporting.md=) and the session-end reaping of the =--working-copy= ZFS clone; the interaction between the filter-driver "not checked" path and clone destruction
+  :END:
+
+* Observed
+
+  A managed coding session was launched in this repo with
+  =ah claude --no-sandbox --home-isolation host --working-copy auto
+  --fs-snapshots zfs --detach --non-interactive=. It ran, correctly isolated,
+  in a ZFS clone of =/home= (=zfs_root/root/home-ah_branch_branch-2055a31f=)
+  mounted over the canonical checkout path. The agent completed its edits on
+  disk (≈657 insertions across ~31 files) but hit =ENOSPC= before it could run
+  its final tests and =git commit=, so the work stayed as **uncommitted
+  working-tree edits** in the clone.
+
+  The session then settled as:
+  #+begin_example
+  session.finished severity:info
+    "claude <id> succeeded after 1h12m; Agent Harbor notes: working copy not checked"
+  #+end_example
+  and =ah session show= reported =Status: completed=. On completion the clone
+  was destroyed (=zfs list= no longer shows =branch-2055a31f=; =df /home=
+  reclaimed the space). =ah session diff <id>= returns nothing; =ah session
+  report <id>= says:
+  #+begin_example
+  uncommitted changes were not checked: the repository /home/zahary/ah/dev/agent-harbor
+  configures a git filter driver, which Agent Harbor does not run outside the
+  sandbox, so its working copy was not checked
+  #+end_example
+
+  So an hour of agent work was **silently and unrecoverably lost**: not
+  committed (ENOSPC), not captured (=session diff= empty), not annotated (the
+  working-copy check was skipped because this repo configures a git filter
+  driver), and then the only copy — the clone — was reaped. The operator is
+  told only "succeeded ... working copy not checked", which reads as success.
+
+* Root cause
+
+  Two spec'd behaviours combine into a data-loss gap:
+  1. =specs/Sub-Session-Reporting.md:164-172=: AH's settlement-time
+     uncommitted-changes observation runs =git status= of the session's working
+     copy, but "a repository that configures a filter driver is reported as
+     _not checked_ rather than run unsandboxed". This repo configures a filter
+     driver, so the check is skipped by design.
+  2. A =--working-copy= ZFS clone is ephemeral: it is destroyed when the session
+     ends. Nothing copies the clone's dirty working tree anywhere that outlives
+     it (the user-run rescue-loop that mirrors session branches only mirrors
+     *committed* refs, so it cannot catch uncommitted edits either).
+
+  Individually each is intended. Together, for the (common, for this repo)
+  case of a filter-driver repo whose session ends with uncommitted work, AH
+  destroys the only copy of that work while reporting =succeeded=.
+
+* Expected
+
+  =specs/Sub-Session-Reporting.md:34-38= lists precisely this failure as the
+  motivation for the whole feature:
+  #+begin_quote
+  Sessions finished as =succeeded= with their work uncommitted — once because a
+  blocker ... was hit mid-run and never raised while the parent could have
+  fixed it ...
+  #+end_quote
+  and :157-160 says AH "annotates the report ... never silently overriding the
+  agent: uncommitted changes left in the session's working copy". The whole
+  point is that uncommitted work must not vanish unnoticed.
+
+  So when the working copy cannot be checked (filter driver), AH must NOT pair
+  that with silent destruction of the clone. At minimum it must either:
+  - preserve the session's working copy (or a diff of it against its base
+    snapshot — obtainable from ZFS without running the repo's filter driver,
+    e.g. =git diff --no-ext-diff= in an isolated git dir, or a =zfs diff= /
+    snapshot retained for operator recovery) before reaping; or
+  - refuse to classify the session =succeeded= / downgrade it to =partial= and
+    retain the clone for operator inspection when it could not verify the
+    working copy was clean.
+
+  The =not checked= outcome must be treated as "unknown, may contain unsaved
+  work", not as "clean".
+
+* Suggested direction
+
+  - Gate clone destruction on a verified-clean (or committed) working copy.
+    When the working-copy check is =not checked=, retain the clone (or its
+    snapshot) and mark the session =partial= / annotate the report with a
+    recovery path, rather than reaping.
+  - Provide a filter-driver-safe dirtiness probe: =git -c filter.<drv>.* status=
+    with the smudge/clean filters disabled (=GIT_CONFIG_NOSYSTEM=, an isolated
+    git dir, filters unset) counts changed paths without running the driver, so
+    the =not checked= fallback is avoidable for the common case.
+  - Make one-shot "succeeded" conditional on the agent not self-reporting a
+    blocker: the agent's final message here explicitly said it was ENOSPC-blocked
+    and had not committed, yet the session settled =succeeded=.
+
+* Cross-references
+  - =specs/Sub-Session-Reporting.md= (the safety net this gap defeats)
+  - =issues/2026-10-31-the-local-task-manager-never-removes-a-git-task-sessions-worktree.org= (a related workspace-lifecycle gap, opposite direction: a worktree never removed)
+  - =issues/2026-11-01-ah-session-show-labels-an-isolated-mount-over-clone-as-provider-in-place.org= (same run; the isolated clone this session used renders as =in_place=)

@@ -175,6 +175,8 @@ fn create_mock_session(mock_control: &MockControlState, prompt: &str) -> (String
             host: None,
             devcontainer_details: None,
             snapshot_preference: vec![],
+
+            bound_clone: None,
         },
         vcs: VcsInfo {
             repo_url: None,
@@ -197,12 +199,16 @@ fn create_mock_session(mock_control: &MockControlState, prompt: &str) -> (String
         starting_point_fallback_reason: None,
         head_snapshot: None,
         activity: Default::default(),
+        description: None,
+        handle: None,
+        withheld: Vec::new(),
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{}", session_id),
             events: format!("/api/v1/sessions/{}/events", session_id),
             logs: format!("/api/v1/sessions/{}/logs", session_id),
         },
         priority: Default::default(),
+        allowed_tools: None,
     };
 
     let (tx, _) = broadcast::channel(128);
@@ -511,6 +517,7 @@ fn make_task_request() -> CreateTaskRequest {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        allowed_tools: None,
     }
 }
 

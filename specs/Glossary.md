@@ -130,6 +130,32 @@ refer to the canonical term and include the legacy name in parentheses.
   (three rows in the active task card).
 - **Notes**: This is **not** a full card; it is a summary line only.
 
+**Input Command**
+
+- **Definition**: A named command typed into an Agent Harbor input box (the
+  launcher, the WebUI composer, the TUI task entry, or another front-end) that
+  returns results or suggestions while the user is still typing, such as
+  `/search` (`/s`) and `/search-chats` (`/sc`). Built in or contributed by an
+  extension. See [Input-Commands.md](Input-Commands.md).
+- **Notes**: Not a workflow token (a `/` token expanded by the workflow system)
+  and not a prompt sigil's launch option; how the launcher separates them is an
+  open decision in Input-Commands.md.
+
+**Initiative**
+
+- **Definition**: A body of work that has a goal and version-control
+  coordinates where the work happens: a workspace branch, where a workspace may
+  span several repositories (typically managed with `repro workspace`, but not
+  necessarily). Most initiatives land their work in the workspace's agent
+  landing branch. An initiative may have one or more dedicated manager agents,
+  as the main manager agent decides ([Manager-Agent.md](Manager-Agent.md)), and
+  typically one or more milestones files whose milestones are completed through
+  Agent Harbor's implement and review loops ([Milestones-Files.md](Milestones-Files.md)).
+- **Notes**: Defined by the developer on 2026-11-04. A front-end shows the
+  active initiatives, each with its state and its progress (milestones completed
+  of milestones planned) and the sessions working on it. Not a single session,
+  and not a task: an initiative outlives its sessions.
+
 **Hero Card**
 
 - **Definition**: The active, currently-running Activity Card that can dock when scrolling.
@@ -195,12 +221,30 @@ refer to the canonical term and include the legacy name in parentheses.
 
 - **Definition**: A long-lived agent session whose accumulated context is its product, consulted by questions that are answered in short-lived forks. Either **accumulating** (context is the history of a feed, bounded by compaction) or **materialized** (a synthetic session that read one artifact plus an edit log, rebuilt periodically).
 - **Code**: Planned; declared by an Extension's `[[persistent_agents]]` part. No code yet.
-- **Notes**: See [Persistent-Agents.md](Persistent-Agents.md). Addressed by a **Session Alias**. Instances: **Coordinator**, **Spec Index Agent**.
+- **Notes**: See [Persistent-Agents.md](Persistent-Agents.md). Addressed by its **Session Handle**. Instances: **Fleet Manager**, **Spec Index Agent**, and ad-hoc oracles a fleet manager starts. The **Coordinator** was specified as one and is superseded.
+
+**Fleet Manager**
+
+- **Definition**: The Manager in the role of the operator's single point of contact (`@fleet-manager`): it takes requests for new work through the initiative pipeline (spec, operator approval, milestones plan, assigned campaign manager), consumes the **Workspace Feed** of every workspace it manages, detects duplicated or conflicting work, solves problems that affect many sessions, and keeps the fleet used.
+- **Code**: Planned; started by the server under `[fleet_manager]`. No code yet.
+- **Notes**: See [Manager-Agent.md → The fleet manager](Manager-Agent.md#the-fleet-manager). Supersedes the **Coordinator**.
+
+**Campaign Manager**
+
+- **Definition**: The Manager of one milestones campaign (`ah implement` with a `smart`, `agentic` or `program` outer loop), aliased after its plan. Its goal is that every milestone it was given reaches a terminal status; it reaches the whole fleet through sub-sessions placed by requirement.
+- **Code**: The Manager of `ah implement`; the long-lived, aliased form is planned.
+- **Notes**: See [Manager-Agent.md → The campaign manager](Manager-Agent.md#the-campaign-manager). Recorded in its plan's `:manager:` property.
+
+**Workspace Feed**
+
+- **Definition**: The ordered per-workspace log of substrate-recorded facts — session lifecycle, commits on tracked branches, and the issue, plan and spec changes they carry — read by subscribers with durable checkpoints.
+- **Code**: `ah_local_db::workspace_feed` (`workspace_feed_events`, `workspace_feed_checkpoints`); `ah_rest_server::workspace_feed::CommitProducer`.
+- **Notes**: See [Workspace-Feed.md](Workspace-Feed.md). Its consumer is the **Fleet Manager**.
 
 **Coordinator**
 
-- **Definition**: The accumulating persistent agent of a workspace (`@coordinator`): it consumes the wide event feed, answers "what is the state of development here?" with cited overviews, and intervenes only by messaging the sessions concerned.
-- **Code**: Planned; shipped as the `coordinator` built-in practice. No code yet.
+- **Definition**: Superseded (2026-10-21) by the **Fleet Manager**. Was specified as the accumulating persistent agent of a workspace (`@coordinator`) that consumed the wide event feed and intervened by messaging the sessions concerned.
+- **Code**: Never built; the `coordinator` practice is withdrawn.
 - **Notes**: See [Coordinator-Agent.md](Coordinator-Agent.md). **Not** the **Auditor**, which held this name until 2026-09-30.
 
 **Spec Index Agent**
@@ -215,11 +259,11 @@ refer to the canonical term and include the legacy name in parentheses.
 - **Code**: Planned; `ah session prompt --btw`, or any prompt to a session started with `--prompt-mode fork`. Built on `crates/ah-core/src/session_forker.rs` or the agent's native fork.
 - **Notes**: Cheap only when its first request reproduces the parent's prompt-cache prefix; see [Prompt-Caching.md](3rd-Party-Agents/Prompt-Caching.md).
 
-**Session Alias**
+**Session Handle**
 
-- **Definition**: A workspace-unique name, written `@NAME`, that resolves to a session wherever a session ID is accepted, and that the server can re-point atomically to a replacement session.
-- **Code**: Planned; `ah session new --alias`. No code yet.
-- **Notes**: See [CLI/session.md](CLI/session.md#planned-changes-session-aliases-descriptions-and-questions). Distinct from the branch-derived session ID.
+- **Definition**: A session's name (a lowercase slug, unique among the live sessions of its scope) together with that scope: written `<qualifier>:<name>` in full (`nixos-ci-bare-002:webui-term-links@agent-upgrades`) and `@<name>` short. It resolves wherever a session ID is accepted and moves atomically to a replacement session. Formerly planned as the **Session Alias**.
+- **Code**: `ah session new --name`, `ah session rename`; `crates/ah-domain-types/src/session_handle.rs`.
+- **Notes**: See [Session-Handles.md](Session-Handles.md). Distinct from the session ID and from the free-text description.
 
 **Enabled Practice**
 
@@ -261,6 +305,18 @@ refer to the canonical term and include the legacy name in parentheses.
 
 - **Definition**: The process of extracting durable facts, decisions, and procedures from old episode files and merging them into the top-level memory files. Agents perform this as part of regular task execution when the episodes directory grows large.
 - **Notes**: Driven by prompt engineering, not a scheduled job. After consolidation, the original episode files are deleted.
+
+**Workspace Index**
+
+- **Definition**: The file (`workspace-index-path`, default `.ah/workspace-index.md` in the workspace root repository) in the Manager Agent's cached prefix that combines a concise overview of each repository in the workspace with the dense 1-line-per-spec discovery index, kept current in-context via `ah agent monitor` diff hunks (`FM-AREQ22`, `FM-AREQ23`).
+- **Code**: Planned; maintained by `ah spec index-summary` and delivered into `@fleet-manager` / `@campaign-manager:<name>` via `ah agent monitor`.
+- **Notes**: See [Manager-Agent.md](Manager-Agent.md#the-managers-three-part-context-live-monitor-deltas-and-zero-compaction-rollover) and [Spec-Index-Agent.md](Spec-Index-Agent.md). Forms Group 1 of the Manager's three-part context alongside **Manager Behavior Files** (Group 2) and the **Manager Journal** (Group 3).
+
+**Manager Journal**
+
+- **Definition**: The configurable directory (`manager-journal-dir`, default `.ah/manager-journal` in the workspace root repository, which follows the `-pm` / `spec` always-latest `mainline = "latest"` branch model) containing a scalable year/month hierarchy of short (2–6 line), timestamped, pointer-rich Org-mode entry files (`<manager-journal-dir>/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-<slug>.org` plus `<manager-journal-dir>/standing-state.org`) where spawned Manager sessions record significant decisions, progress transitions, and cross-campaign interventions with concrete artifact coordinates (`:REFS:` in the `:PROPERTIES:` drawer naming `repo`, branch, commit SHA, `specs/<Doc>.md#AREQ`, issue/PR ID). Validated by `ah lint`, appended to every spawned Manager session's seed in a fixed order, and moved out of the seed by age at a zero-compaction rolling restart, which shifts the seed's baseline (`FM-AREQ22`..`FM-AREQ26`; operator decision, 2026-11-13).
+- **Code**: Planned; Git-tracked `.org` files under `<manager-journal-dir>/<YYYY>/<MM>/` linted by `ah lint`.
+- **Notes**: See [Manager-Agent.md](Manager-Agent.md#spawn-from-journal-execution-manager-journal-discipline-and-stale-resumption). Not to be confused with `ah session logs` (raw terminal/process output) or the **Workspace Feed** (`workspace_feed_events`, the substrate's raw event stream).
 
 ## Communication
 
@@ -424,7 +480,26 @@ agentic` sits inside.
 
 - **Definition**: A directory containing one or more VCS repositories that are managed together. Auto-detected by walking up from the current directory to find the top-most directory that directly contains VCS-root subdirectories. Can be explicitly marked with a `.ah-workspace` file.
 - **Code**: Auto-detection in `ah-core`; configuration in `.ah-workspace/config.toml`.
-- **Notes**: See [Workspaces.md](Workspaces.md). Each workspace on a server has one Manager Agent. Memory and task state are workspace-scoped. The Semantic Index is per-repository; workspace searches fan out to all constituent repo indexes.
+- **Notes**: See [Workspaces.md](Workspaces.md). Each workspace on a server has one Manager Agent. Memory and task state are workspace-scoped. The Semantic Index is per-repository; workspace searches fan out to all constituent repo indexes. A workspace is a named collection of repositories (around which Agent Harbor may create a synthetic workspace holding workspace-level state such as a journal and a shared `AGENTS.md`), or a repository that declares the collection ([Workspace-Repositories.md](Workspace-Repositories.md)). Agent Harbor does not assume a workspace is a Reprobuild workspace.
+
+**Named Starting Point**
+
+- **Definition**: A named definition of a workspace, or a subset of one (including a subset of a monorepo), that Agent Harbor prepares and keeps current, and that sessions start from. It states the source and selection, materializer, build recipe, cache algebra and tracked refs.
+- **Notes**: See [Named-Starting-Points.md](Named-Starting-Points.md). Extends the single-repository starting point of [Session-Starting-Points.md](Session-Starting-Points.md).
+
+**Contraction**
+
+- **Definition**: Deriving a smaller selection of a starting point's repositories for a session, to focus the agents or to admit an agent that is not admissible on the whole starting point. Removes repositories and, where necessary, cache entries. The result is recorded in the session's contraction record.
+- **Notes**: See [Named-Starting-Points.md](Named-Starting-Points.md#contraction-serves-nsp-areq6). Excluded content must not be reachable from the session; the enforcement strength follows [Workspace-Repositories.md](Workspace-Repositories.md) (access boundary on hosted executors, focus aid on developer machines).
+
+**Cache Algebra**
+
+- **Definition**: The abstract contract by which Agent Harbor treats build caches: `produce` per repository or selection, `combine` (only for composable caches), `compatible`, `contract`, and `export`/`import`. A workspace declares composable caches or whole-workspace caches only; Agent Harbor never decides whether two builds are interchangeable.
+- **Notes**: See [Named-Starting-Points.md](Named-Starting-Points.md#cache-algebra-serves-nsp-areq4).
+
+**Cache Backend**
+
+- **Definition**: The component that implements the cache algebra for a workspace (for example an adapter over Reprobuild; the plain default is whole-workspace). Distinct from the cloud, LLM and snapshot "providers".
 
 **Server**
 
@@ -764,7 +839,8 @@ See [Organizations-and-Teams.md](Organizations-and-Teams.md) for the full model.
 
 - **Definition**: The per-user server process that runs tasks, sessions and
   the REST/SSE API. Started on demand (by the Background Process, the CLI or
-  the GUI) and idles out when unused.
+  the GUI) and idles out when unused (`daemon.idle-timeout-secs`), but not
+  while it keeps this machine enrolled in the user's fleet.
 - **Code**: `ah daemon serve`; `crates/ah-rest-server`.
 - **Notes**: Distinct from the Background Process; the two have separate login
   registrations so either can be disabled alone.

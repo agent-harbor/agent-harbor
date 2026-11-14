@@ -33,6 +33,27 @@ def require(condition: bool, message: str) -> None:
         raise AssertionError(message)
 
 
+# The `just` attributes that can stop a recipe existing on a platform. Nothing
+# else an attribute does is this contract's business, so the platform ones are
+# named and the rest ignored: a counted or exact-list check turns an added
+# `[doc(...)]` into a red required gate, which is how `lint` failed on
+# 2026-10-29.
+PLATFORM_ATTRIBUTES = frozenset({"linux", "macos", "openbsd", "unix", "windows"})
+
+
+def attribute_names(recipe: dict) -> set[str]:
+    """The names of a dumped recipe's attributes.
+
+    `just --dump --dump-format json` prints a valueless attribute as a string
+    (`"positional-arguments"`) and a parameterised one as a single-key object
+    (`{"doc": "..."}`, `{"group": "..."}`).
+    """
+    names: set[str] = set()
+    for attribute in recipe["attributes"]:
+        names.update(attribute.keys() if isinstance(attribute, dict) else {attribute})
+    return names
+
+
 def mandatory(node: dict, name: str) -> None:
     require("if" not in node, f"{name}: cannot conditionally skip coverage")
     require("continue-on-error" not in node, f"{name}: cannot mask failure")
@@ -128,7 +149,12 @@ def main(just: str) -> None:
     focused = recipes["test-rust-package-focused"]
     # `[positional-arguments]` forwards `*args` intact (see `quote-args` in the
     # Justfile); a platform attribute could drop the recipe somewhere.
-    require(focused["attributes"] == ["positional-arguments"], "focused recipe cannot be platform-conditional")
+    focused_attributes = attribute_names(focused)
+    require("positional-arguments" in focused_attributes, "focused recipe must forward *args intact")
+    require(
+        not focused_attributes & PLATFORM_ATTRIBUTES,
+        "focused recipe cannot be platform-conditional",
+    )
     expected = (
         '"{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- '
         '"{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c '
@@ -137,7 +163,10 @@ def main(just: str) -> None:
     )
     require(recipe_body(focused) == expected, "focused recipe must execute the full package via existing guarded nextest wrappers")
     contract = recipes["test-extras-ci-coverage-contract"]
-    require(not contract["attributes"], "contract recipe cannot be platform-conditional")
+    require(
+        not attribute_names(contract) & PLATFORM_ATTRIBUTES,
+        "contract recipe cannot be platform-conditional",
+    )
     require(
         recipe_body(contract) == '@bash "{{root-dir}}/tests/extras-ci-coverage-contract-test" "{{just_executable()}}"',
         "contract recipe must invoke its real checker without masking",

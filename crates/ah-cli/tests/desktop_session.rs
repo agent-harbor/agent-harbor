@@ -8,6 +8,12 @@
 // otherwise its shared imports and helpers are unused on macOS.
 #![cfg(target_os = "linux")]
 
+use ah_process_output::ReliableOutput;
+#[cfg(target_os = "linux")]
+use ah_process_output::ReliableWaitWithOutput;
+#[path = "common/env_snapshot.rs"]
+mod env_snapshot;
+
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -101,7 +107,7 @@ impl TestEnv {
         let output = self
             .command()
             .args(args)
-            .output()
+            .reliable_output()
             .unwrap_or_else(|err| panic!("spawn ah {}: {err}", args.join(" ")));
         self.log_output(label, args, &output);
         output
@@ -291,13 +297,15 @@ impl TestEnv {
 
 impl Drop for TestEnv {
     fn drop(&mut self) {
-        let _ = self.command().args(["desktop", "session", "kill", "--all"]).output();
+        let _ = self.command().args(["desktop", "session", "kill", "--all"]).reliable_output();
     }
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_session_attach_handoff() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("e2e_desktop_session_attach_handoff");
 
     let first = env.output(
@@ -327,7 +335,7 @@ fn e2e_desktop_session_attach_handoff() {
 
     let mut cmd = env.make_shell_command(&shell_script);
     cmd.env("TARGET_SESSION", &first_id);
-    let output = cmd.output().expect("run attach shell");
+    let output = cmd.reliable_output().expect("run attach shell");
     env.log_output("attach-shell", &["/bin/sh", "attach-shell.sh"], &output);
     env.assert_success("attach shell", &output);
 
@@ -346,13 +354,15 @@ fn e2e_desktop_session_attach_handoff() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_session_idle_reaped_at_default() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("e2e_desktop_session_idle_reaped_at_default");
 
     let mut cmd = env.command();
     cmd.env("AH_DESKTOP_TEST_DEFAULT_IDLE_TIMEOUT_SECS", "1");
-    let output = cmd.args(["desktop", "session", "new"]).output().expect("session new");
+    let output = cmd.args(["desktop", "session", "new"]).reliable_output().expect("session new");
     env.log_output("new-default-short", &["desktop", "session", "new"], &output);
     env.assert_success("new default short", &output);
     let session_id = String::from_utf8(output.stdout).unwrap().trim().to_string();
@@ -384,8 +394,10 @@ fn e2e_desktop_session_idle_reaped_at_default() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_session_agent_owned_not_reaped() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("e2e_desktop_session_agent_owned_not_reaped");
 
     let mut child = env.command();
@@ -413,7 +425,7 @@ fn e2e_desktop_session_agent_owned_not_reaped() {
         "agent-owned desktop sessions must disable idle reaping"
     );
 
-    let output = child.wait_with_output().expect("wait agent start probe");
+    let output = child.reliable_wait_with_output().expect("wait agent start probe");
     env.log_output(
         "agent-start-probe",
         &["agent", "start", "--agent", "acp", "--with-desktop"],
@@ -423,8 +435,10 @@ fn e2e_desktop_session_agent_owned_not_reaped() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_session_ancestor_walk_resolves() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("e2e_desktop_session_ancestor_walk_resolves");
 
     let other = env.output(
@@ -451,7 +465,10 @@ fn e2e_desktop_session_ancestor_walk_resolves() {
     )
     .expect("shell script");
 
-    let output = env.make_shell_command(&shell_script).output().expect("run ancestor shell");
+    let output = env
+        .make_shell_command(&shell_script)
+        .reliable_output()
+        .expect("run ancestor shell");
     env.log_output("ancestor-shell", &["/bin/sh", "ancestor-shell.sh"], &output);
     env.assert_success("ancestor shell", &output);
 
@@ -478,8 +495,10 @@ fn e2e_desktop_session_ancestor_walk_resolves() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_lifecycle_host_detaches_from_invoking_shell_process_group() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("e2e_desktop_lifecycle_host_detaches_from_invoking_shell_process_group");
 
     let shell_script = env._tmp.path().join("detached-shell.sh");
@@ -495,7 +514,10 @@ fn e2e_desktop_lifecycle_host_detaches_from_invoking_shell_process_group() {
     )
     .expect("shell script");
 
-    let output = env.make_shell_command(&shell_script).output().expect("run detached shell");
+    let output = env
+        .make_shell_command(&shell_script)
+        .reliable_output()
+        .expect("run detached shell");
     env.log_output("detached-shell", &["/bin/sh", "detached-shell.sh"], &output);
     env.assert_success("detached shell", &output);
 
@@ -528,8 +550,10 @@ fn e2e_desktop_lifecycle_host_detaches_from_invoking_shell_process_group() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_lifecycle_host_reuses_existing_atspi_bus_for_webdriver() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("e2e_desktop_lifecycle_host_reuses_existing_atspi_bus_for_webdriver");
     let fake_bin = env._tmp.path().join("fake-bin");
     fs::create_dir_all(&fake_bin).expect("fake bin dir");
@@ -561,7 +585,7 @@ fn e2e_desktop_lifecycle_host_reuses_existing_atspi_bus_for_webdriver() {
             "DBUS_SESSION_BUS_ADDRESS",
             "unix:path=/tmp/ah-test-existing-bus",
         )
-        .output()
+        .reliable_output()
         .expect("run desktop session new");
     env.log_output(
         "desktop-session-existing-atspi-bus",
@@ -596,7 +620,7 @@ fn e2e_desktop_lifecycle_host_reuses_existing_atspi_bus_for_webdriver() {
     let kill = env
         .real_desktop_command()
         .args(["desktop", "session", "kill", session_id])
-        .output()
+        .reliable_output()
         .expect("kill reused-host desktop session");
     env.log_output(
         "kill-desktop-session-existing-atspi-bus",
@@ -625,8 +649,10 @@ fn e2e_desktop_lifecycle_host_reuses_existing_atspi_bus_for_webdriver() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_sessions_isolate_runtime_and_reap_owned_processes() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("e2e_desktop_sessions_isolate_runtime_and_reap_owned_processes");
     let fake_bin = env._tmp.path().join("fake-managed-stack");
     let metadata_dir = env._tmp.path().join("metadata");
@@ -663,7 +689,7 @@ fn e2e_desktop_sessions_isolate_runtime_and_reap_owned_processes() {
             .env_remove("DISPLAY")
             .env_remove("DBUS_SESSION_BUS_ADDRESS")
             .env_remove("AT_SPI_BUS_ADDRESS")
-            .output()
+            .reliable_output()
             .expect("create managed desktop session");
         env.log_output(
             &format!("create-{name}"),
@@ -763,7 +789,7 @@ fn e2e_desktop_sessions_isolate_runtime_and_reap_owned_processes() {
         .real_desktop_command()
         .args(["desktop", "session", "kill", &first_id])
         .env("AH_DESKTOP_SESSION_METADATA_DIR", &metadata_dir)
-        .output()
+        .reliable_output()
         .expect("kill first managed session");
     env.log_output(
         "kill-first-managed",
@@ -794,7 +820,7 @@ fn e2e_desktop_sessions_isolate_runtime_and_reap_owned_processes() {
         .real_desktop_command()
         .args(["desktop", "session", "kill", &second_id])
         .env("AH_DESKTOP_SESSION_METADATA_DIR", &metadata_dir)
-        .output()
+        .reliable_output()
         .expect("kill second managed session");
     env.log_output(
         "kill-second-managed",
@@ -813,8 +839,10 @@ fn e2e_desktop_sessions_isolate_runtime_and_reap_owned_processes() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_lifecycle_registration_timeout_terminates_process_group() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("e2e_desktop_lifecycle_registration_timeout_terminates_process_group");
     let fake_bin = env._tmp.path().join("fake-bin");
     fs::create_dir_all(&fake_bin).expect("fake bin dir");
@@ -844,7 +872,7 @@ fn e2e_desktop_lifecycle_registration_timeout_terminates_process_group() {
             "DBUS_SESSION_BUS_ADDRESS",
             "unix:path=/tmp/ah-test-existing-bus",
         )
-        .output()
+        .reliable_output()
         .expect("run desktop session new");
     env.log_output(
         "desktop-session-registration-timeout",
@@ -896,8 +924,10 @@ fn e2e_desktop_lifecycle_registration_timeout_terminates_process_group() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_launch_json_timeout_exits_nonzero() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("e2e_desktop_launch_json_timeout_exits_nonzero");
     let (session_id, mut session_host) = env.register_mock_desktop_session("launch-timeout");
 
@@ -936,8 +966,10 @@ fn e2e_desktop_launch_json_timeout_exits_nonzero() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_find_scopes_friendly_running_app_without_launching_it() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("e2e_desktop_find_scopes_friendly_running_app_without_launching_it");
     let (endpoint, server) = spawn_running_app_webdriver_server();
     let (session_id, mut session_host) =
@@ -1041,8 +1073,10 @@ fn e2e_desktop_find_scopes_friendly_running_app_without_launching_it() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_launch_real_session_spawns_with_session_metadata_env() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("e2e_desktop_launch_real_session_spawns_with_session_metadata_env");
     let (endpoint, server) = spawn_tree_webdriver_server("Chromium");
     let fake_bin = env._tmp.path().join("fake-bin");
@@ -1141,7 +1175,7 @@ fn e2e_desktop_launch_real_session_spawns_with_session_metadata_env() {
         .env("DISPLAY", ":42")
         .env("DBUS_SESSION_BUS_ADDRESS", "host-dbus")
         .env("AT_SPI_BUS_ADDRESS", "unix:path=/tmp/host-at-spi-bus")
-        .output()
+        .reliable_output()
         .expect("run desktop launch");
     env.log_output(
         "launch-real-session-metadata-env",
@@ -1262,9 +1296,9 @@ fn e2e_desktop_launch_real_session_spawns_with_session_metadata_env() {
     let _ = env
         .real_desktop_command()
         .args(["desktop", "session", "kill", &session_id])
-        .output();
+        .reliable_output();
     if let Some(pid) = report["data"]["pid"].as_u64() {
-        let _ = Command::new("kill").arg(pid.to_string()).output();
+        let _ = Command::new("kill").arg(pid.to_string()).reliable_output();
     }
     if session_host.try_wait().expect("query fake host").is_none() {
         let _ = session_host.kill();
@@ -1273,8 +1307,10 @@ fn e2e_desktop_launch_real_session_spawns_with_session_metadata_env() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_launch_tree_timeout_succeeds_when_process_is_running() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("e2e_desktop_launch_tree_timeout_succeeds_when_process_is_running");
     let (endpoint, server) = spawn_empty_tree_webdriver_server();
     let fake_bin = env._tmp.path().join("fake-bin");
@@ -1343,7 +1379,7 @@ fn e2e_desktop_launch_tree_timeout_succeeds_when_process_is_running() {
         .env("PATH", &path)
         .env("WAYLAND_DISPLAY", "host-wayland")
         .env("DISPLAY", ":42")
-        .output()
+        .reliable_output()
         .expect("run desktop launch");
     env.log_output(
         "launch-tree-timeout-running-process",
@@ -1403,11 +1439,11 @@ fn e2e_desktop_launch_tree_timeout_succeeds_when_process_is_running() {
     let requests = server.join().expect("join fake WebDriver").expect("server ok");
     assert_eq!(requests.len(), 4, "unexpected requests: {requests:#?}");
 
-    let _ = Command::new("kill").arg(pid.to_string()).output();
+    let _ = Command::new("kill").arg(pid.to_string()).reliable_output();
     let _ = env
         .real_desktop_command()
         .args(["desktop", "session", "kill", &session_id])
-        .output();
+        .reliable_output();
     if session_host.try_wait().expect("query fake host").is_none() {
         let _ = session_host.kill();
     }
@@ -1415,8 +1451,10 @@ fn e2e_desktop_launch_tree_timeout_succeeds_when_process_is_running() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_launch_uses_sway_exec_for_managed_session() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("e2e_desktop_launch_uses_sway_exec_for_managed_session");
     let fake_bin = env._tmp.path().join("fake-bin");
     fs::create_dir_all(&fake_bin).expect("fake bin dir");
@@ -1502,7 +1540,7 @@ fn e2e_desktop_launch_uses_sway_exec_for_managed_session() {
         .env("DISPLAY", ":42")
         .env("DBUS_SESSION_BUS_ADDRESS", "host-dbus")
         .env("AT_SPI_BUS_ADDRESS", "unix:path=/tmp/host-at-spi-bus")
-        .output()
+        .reliable_output()
         .expect("run desktop launch");
     env.log_output(
         "launch-managed-session-swaymsg",
@@ -1621,9 +1659,9 @@ fn e2e_desktop_launch_uses_sway_exec_for_managed_session() {
     let _ = env
         .real_desktop_command()
         .args(["desktop", "session", "kill", &session_id])
-        .output();
+        .reliable_output();
     if let Some(pid) = report["data"]["pid"].as_u64() {
-        let _ = Command::new("kill").arg(pid.to_string()).output();
+        let _ = Command::new("kill").arg(pid.to_string()).reliable_output();
     }
     if session_host.try_wait().expect("query fake host").is_none() {
         let _ = session_host.kill();
@@ -1632,8 +1670,10 @@ fn e2e_desktop_launch_uses_sway_exec_for_managed_session() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_launch_fails_closed_when_atspi_service_is_unavailable() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("e2e_desktop_launch_fails_closed_when_atspi_service_is_unavailable");
     let fake_bin = env._tmp.path().join("fake-bin");
     fs::create_dir_all(&fake_bin).expect("fake bin dir");
@@ -1682,7 +1722,7 @@ fn e2e_desktop_launch_fails_closed_when_atspi_service_is_unavailable() {
         .env("PATH", &path)
         .env("DBUS_SESSION_BUS_ADDRESS", "host-dbus")
         .env("AT_SPI_BUS_ADDRESS", "unix:path=/tmp/host-atspi")
-        .output()
+        .reliable_output()
         .expect("run desktop launch");
     let elapsed = started.elapsed();
     env.log_output(
@@ -1732,8 +1772,10 @@ fn e2e_desktop_launch_fails_closed_when_atspi_service_is_unavailable() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_launch_rejects_non_unix_atspi_address_before_spawn() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("e2e_desktop_launch_rejects_non_unix_atspi_address_before_spawn");
     let fake_bin = env._tmp.path().join("fake-bin");
     fs::create_dir_all(&fake_bin).expect("fake bin dir");
@@ -1775,7 +1817,7 @@ fn e2e_desktop_launch_rejects_non_unix_atspi_address_before_spawn() {
         .env("FAKE_DBUS_SEND_LOG", &dbus_send_log)
         .env("FAKE_AT_SPI_BUS_ADDRESS", "tcp:host=127.0.0.1,port=1")
         .env("PATH", &path)
-        .output()
+        .reliable_output()
         .expect("run desktop launch");
     env.log_output(
         "launch-invalid-atspi-address",
@@ -1807,8 +1849,10 @@ fn e2e_desktop_launch_rejects_non_unix_atspi_address_before_spawn() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_launch_terminates_timed_out_atspi_queries() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("e2e_desktop_launch_terminates_timed_out_atspi_queries");
     let fake_bin = env._tmp.path().join("fake-bin");
     fs::create_dir_all(&fake_bin).expect("fake bin dir");
@@ -1853,7 +1897,7 @@ fn e2e_desktop_launch_terminates_timed_out_atspi_queries() {
         .env("FAKE_LAUNCH_MARKER", &launch_marker)
         .env("FAKE_DBUS_SEND_PID_LOG", &dbus_send_pid_log)
         .env("PATH", &path)
-        .output()
+        .reliable_output()
         .expect("run desktop launch");
     let elapsed = started.elapsed();
     env.log_output(
@@ -1907,8 +1951,10 @@ fn e2e_desktop_launch_terminates_timed_out_atspi_queries() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_action_uses_fresh_tree_path_without_synthesized_ancestor_indices() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new(
         "e2e_desktop_action_uses_fresh_tree_path_without_synthesized_ancestor_indices",
     );
@@ -1959,7 +2005,7 @@ fn e2e_desktop_action_uses_fresh_tree_path_without_synthesized_ancestor_indices(
         .env("WAYLAND_DISPLAY", "host-wayland")
         .env("DISPLAY", ":42")
         .env("DBUS_SESSION_BUS_ADDRESS", "host-dbus");
-    let output = command.output().expect("run desktop action with fresh tree path");
+    let output = command.reliable_output().expect("run desktop action with fresh tree path");
     env.log_output(
         "desktop-action-fresh-tree-path",
         &[
@@ -2007,7 +2053,8 @@ fn e2e_desktop_action_uses_fresh_tree_path_without_synthesized_ancestor_indices(
         .env("WAYLAND_DISPLAY", "host-wayland")
         .env("DISPLAY", ":42")
         .env("DBUS_SESSION_BUS_ADDRESS", "host-dbus");
-    let clear_output = clear_command.output().expect("run desktop clear with fresh tree path");
+    let clear_output =
+        clear_command.reliable_output().expect("run desktop clear with fresh tree path");
     env.log_output(
         "desktop-clear-fresh-tree-path",
         &[
@@ -2101,7 +2148,7 @@ fn e2e_desktop_action_uses_fresh_tree_path_without_synthesized_ancestor_indices(
     let _ = env
         .real_desktop_command()
         .args(["desktop", "session", "kill", &session_id])
-        .output();
+        .reliable_output();
     if session_host.try_wait().expect("query fake host").is_none() {
         let _ = session_host.kill();
     }
@@ -2109,8 +2156,10 @@ fn e2e_desktop_action_uses_fresh_tree_path_without_synthesized_ancestor_indices(
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_click_uses_virtual_pointer_for_managed_session() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("e2e_desktop_click_uses_virtual_pointer_for_managed_session");
     let endpoint = "http://127.0.0.1:9";
     let fake_bin = env._tmp.path().join("fake-bin");
@@ -2160,7 +2209,7 @@ fn e2e_desktop_click_uses_virtual_pointer_for_managed_session() {
         .env("FAKE_SWAYMSG_LOG", &sway_log)
         .env("FAKE_WLRCTL_LOG", &wlrctl_log)
         .env("DISPLAY", ":99")
-        .output()
+        .reliable_output()
         .expect("run desktop click");
     env.log_output(
         "desktop-click-virtual-pointer",
@@ -2191,7 +2240,7 @@ fn e2e_desktop_click_uses_virtual_pointer_for_managed_session() {
     let _ = env
         .real_desktop_command()
         .args(["desktop", "session", "kill", &session_id])
-        .output();
+        .reliable_output();
     if session_host.try_wait().expect("query fake host").is_none() {
         let _ = session_host.kill();
     }
@@ -2199,8 +2248,10 @@ fn e2e_desktop_click_uses_virtual_pointer_for_managed_session() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_element_click_uses_geometry_then_virtual_pointer() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("e2e_desktop_element_click_uses_geometry_then_virtual_pointer");
     let element_path = "/desktop_frame/application/frame/panel/panel/button[0]";
     let expected_xpath = "/desktop_frame/application/frame/panel/panel/button[1]".to_string();
@@ -2252,7 +2303,7 @@ fn e2e_desktop_element_click_uses_geometry_then_virtual_pointer() {
         .env("FAKE_SWAYMSG_LOG", &sway_log)
         .env("FAKE_WLRCTL_LOG", &wlrctl_log)
         .env("DISPLAY", ":99")
-        .output()
+        .reliable_output()
         .expect("run desktop element click");
     env.log_output(
         "desktop-element-click-virtual-pointer",
@@ -2310,7 +2361,7 @@ fn e2e_desktop_element_click_uses_geometry_then_virtual_pointer() {
     let _ = env
         .real_desktop_command()
         .args(["desktop", "session", "kill", &session_id])
-        .output();
+        .reliable_output();
     if session_host.try_wait().expect("query fake host").is_none() {
         let _ = session_host.kill();
     }
@@ -2318,8 +2369,10 @@ fn e2e_desktop_element_click_uses_geometry_then_virtual_pointer() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_click_propagates_virtual_pointer_failure() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("e2e_desktop_click_propagates_virtual_pointer_failure");
     let endpoint = "http://127.0.0.1:9";
     let fake_bin = env._tmp.path().join("fake-bin");
@@ -2369,7 +2422,7 @@ fn e2e_desktop_click_propagates_virtual_pointer_failure() {
         .env("AH_DESKTOP_SESSION_METADATA_DIR", &metadata_dir)
         .env("FAKE_SWAYMSG_LOG", &sway_log)
         .env("FAKE_WLRCTL_LOG", &wlrctl_log)
-        .output()
+        .reliable_output()
         .expect("run desktop click with stalled Appium");
     env.log_output(
         "desktop-click-stalled-appium-fallback",
@@ -2411,7 +2464,7 @@ fn e2e_desktop_click_propagates_virtual_pointer_failure() {
     let _ = env
         .real_desktop_command()
         .args(["desktop", "session", "kill", &session_id])
-        .output();
+        .reliable_output();
     if session_host.try_wait().expect("query fake host").is_none() {
         let _ = session_host.kill();
     }
@@ -2419,8 +2472,10 @@ fn e2e_desktop_click_propagates_virtual_pointer_failure() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_click_bounds_virtual_pointer_timeout() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("e2e_desktop_click_bounds_virtual_pointer_timeout");
     let endpoint = "http://127.0.0.1:9";
     let fake_bin = env._tmp.path().join("fake-bin");
@@ -2469,7 +2524,7 @@ fn e2e_desktop_click_bounds_virtual_pointer_timeout() {
         .env("XDG_RUNTIME_DIR", &env.runtime_dir)
         .env("AH_DESKTOP_SESSION_METADATA_DIR", &metadata_dir)
         .env("FAKE_SWAYMSG_LOG", &sway_log)
-        .output()
+        .reliable_output()
         .expect("run desktop click with stalled virtual pointer");
     let elapsed = started.elapsed();
     env.log_output(
@@ -2502,7 +2557,7 @@ fn e2e_desktop_click_bounds_virtual_pointer_timeout() {
     let _ = env
         .real_desktop_command()
         .args(["desktop", "session", "kill", &session_id])
-        .output();
+        .reliable_output();
     if session_host.try_wait().expect("query fake host").is_none() {
         let _ = session_host.kill();
     }
@@ -2510,8 +2565,10 @@ fn e2e_desktop_click_bounds_virtual_pointer_timeout() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_click_preserves_modifiers_with_virtual_pointer() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("e2e_desktop_click_preserves_modifiers_with_virtual_pointer");
     let endpoint = "http://127.0.0.1:9";
     let fake_bin = env._tmp.path().join("fake-bin");
@@ -2563,7 +2620,7 @@ fn e2e_desktop_click_preserves_modifiers_with_virtual_pointer() {
         .env("AH_DESKTOP_SESSION_METADATA_DIR", &metadata_dir)
         .env("FAKE_SWAYMSG_LOG", &sway_log)
         .env("FAKE_WLRCTL_LOG", &wlrctl_log)
-        .output()
+        .reliable_output()
         .expect("run desktop click with modifiers");
     env.log_output(
         "desktop-click-modifiers-no-sway-fallback",
@@ -2593,7 +2650,7 @@ fn e2e_desktop_click_preserves_modifiers_with_virtual_pointer() {
     let _ = env
         .real_desktop_command()
         .args(["desktop", "session", "kill", &session_id])
-        .output();
+        .reliable_output();
     if session_host.try_wait().expect("query fake host").is_none() {
         let _ = session_host.kill();
     }
@@ -2601,8 +2658,10 @@ fn e2e_desktop_click_preserves_modifiers_with_virtual_pointer() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_click_keeps_non_managed_appium_cleanup_bounded() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("e2e_desktop_click_keeps_non_managed_appium_cleanup_bounded");
     let (endpoint, server) = spawn_cleanup_stalling_webdriver_server();
 
@@ -2619,7 +2678,7 @@ fn e2e_desktop_click_keeps_non_managed_appium_cleanup_bounded() {
             "90",
             "91",
         ])
-        .output()
+        .reliable_output()
         .expect("run desktop click with stalled Appium cleanup");
     env.log_output(
         "desktop-click-stalled-cleanup",
@@ -2662,7 +2721,7 @@ fn e2e_desktop_click_keeps_non_managed_appium_cleanup_bounded() {
     let _ = env
         .real_desktop_command()
         .args(["desktop", "session", "kill", &session_id])
-        .output();
+        .reliable_output();
     if session_host.try_wait().expect("query fake host").is_none() {
         let _ = session_host.kill();
     }
@@ -2670,8 +2729,10 @@ fn e2e_desktop_click_keeps_non_managed_appium_cleanup_bounded() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_scroll_and_drag_use_virtual_pointer() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("e2e_desktop_scroll_and_drag_use_virtual_pointer");
     let fake_bin = env._tmp.path().join("fake-bin");
     fs::create_dir_all(&fake_bin).expect("fake bin dir");
@@ -2725,7 +2786,7 @@ fn e2e_desktop_scroll_and_drag_use_virtual_pointer() {
         .env("AH_DESKTOP_SESSION_METADATA_DIR", &metadata_dir)
         .env("FAKE_SWAYMSG_LOG", &sway_log)
         .env("FAKE_WLRCTL_LOG", &wlrctl_log)
-        .output()
+        .reliable_output()
         .expect("run desktop scroll with unrepresentable reversed amount");
     env.log_output(
         "desktop-scroll-rejects-overflow",
@@ -2772,7 +2833,7 @@ fn e2e_desktop_scroll_and_drag_use_virtual_pointer() {
         .env("AH_DESKTOP_SESSION_METADATA_DIR", &metadata_dir)
         .env("FAKE_SWAYMSG_LOG", &sway_log)
         .env("FAKE_WLRCTL_LOG", &wlrctl_log)
-        .output()
+        .reliable_output()
         .expect("run desktop scroll");
     env.log_output(
         "desktop-scroll-virtual-pointer",
@@ -2809,7 +2870,7 @@ fn e2e_desktop_scroll_and_drag_use_virtual_pointer() {
         .env("AH_DESKTOP_SESSION_METADATA_DIR", &metadata_dir)
         .env("FAKE_SWAYMSG_LOG", &sway_log)
         .env("FAKE_WLRCTL_LOG", &wlrctl_log)
-        .output()
+        .reliable_output()
         .expect("run desktop drag");
     env.log_output(
         "desktop-drag-virtual-pointer",
@@ -2841,7 +2902,7 @@ fn e2e_desktop_scroll_and_drag_use_virtual_pointer() {
     let _ = env
         .real_desktop_command()
         .args(["desktop", "session", "kill", &session_id])
-        .output();
+        .reliable_output();
     if session_host.try_wait().expect("query fake host").is_none() {
         let _ = session_host.kill();
     }
@@ -2849,8 +2910,10 @@ fn e2e_desktop_scroll_and_drag_use_virtual_pointer() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_key_and_type_use_wtype_directly_for_managed_sway() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("e2e_desktop_key_and_type_use_wtype_directly_for_managed_sway");
     let fake_bin = env._tmp.path().join("fake-bin");
     fs::create_dir_all(&fake_bin).expect("fake bin dir");
@@ -2919,7 +2982,7 @@ fn e2e_desktop_key_and_type_use_wtype_directly_for_managed_sway() {
         .env("WAYLAND_DISPLAY", "host-wayland")
         .env("DISPLAY", ":42")
         .env("DBUS_SESSION_BUS_ADDRESS", "host-dbus")
-        .output()
+        .reliable_output()
         .expect("run desktop key");
     env.log_output(
         "desktop-key-wtype-managed",
@@ -2954,7 +3017,7 @@ fn e2e_desktop_key_and_type_use_wtype_directly_for_managed_sway() {
         .env("WAYLAND_DISPLAY", "host-wayland")
         .env("DISPLAY", ":42")
         .env("DBUS_SESSION_BUS_ADDRESS", "host-dbus")
-        .output()
+        .reliable_output()
         .expect("run desktop type");
     env.log_output(
         "desktop-type-wtype-managed",
@@ -3016,7 +3079,7 @@ fn e2e_desktop_key_and_type_use_wtype_directly_for_managed_sway() {
         .env("AH_DESKTOP_SESSION_METADATA_DIR", &metadata_dir)
         .env("FAKE_WTYPE_LOG", &wtype_log)
         .env("FAKE_SWAYMSG_LOG", &sway_log)
-        .output()
+        .reliable_output()
         .expect("run managed key without seat0");
     env.log_output(
         "desktop-key-managed-preflight-failure",
@@ -3056,7 +3119,7 @@ fn e2e_desktop_key_and_type_use_wtype_directly_for_managed_sway() {
         .env("FAKE_WTYPE_LOG", &wtype_log)
         .env("FAKE_SWAYMSG_LOG", &sway_log)
         .env("FAKE_SWAYMSG_PID", &stalled_sway_pid)
-        .output()
+        .reliable_output()
         .expect("run managed key with stalled seat inspection");
     let elapsed = started.elapsed();
     env.log_output(
@@ -3106,7 +3169,7 @@ fn e2e_desktop_key_and_type_use_wtype_directly_for_managed_sway() {
     let _ = env
         .real_desktop_command()
         .args(["desktop", "session", "kill", &session_id])
-        .output();
+        .reliable_output();
     if session_host.try_wait().expect("query fake host").is_none() {
         let _ = session_host.kill();
     }
@@ -3114,8 +3177,10 @@ fn e2e_desktop_key_and_type_use_wtype_directly_for_managed_sway() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_screenshot_falls_back_to_ffmpeg_when_grim_fails() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("e2e_desktop_screenshot_falls_back_to_ffmpeg_when_grim_fails");
     let fake_bin = env._tmp.path().join("fake-bin");
     fs::create_dir_all(&fake_bin).expect("fake bin dir");
@@ -3195,7 +3260,7 @@ fn e2e_desktop_screenshot_falls_back_to_ffmpeg_when_grim_fails() {
         )
         .env("DISPLAY", ":42")
         .env("FAKE_CAPTURE_LOG", &capture_log)
-        .output()
+        .reliable_output()
         .expect("run desktop screenshot");
     env.log_output(
         "screenshot-fallback",
@@ -3233,7 +3298,7 @@ fn e2e_desktop_screenshot_falls_back_to_ffmpeg_when_grim_fails() {
     let _ = env
         .real_desktop_command()
         .args(["desktop", "session", "kill", &session_id])
-        .output();
+        .reliable_output();
     if session_host.try_wait().expect("query fake host").is_none() {
         let _ = session_host.kill();
     }
@@ -3241,8 +3306,10 @@ fn e2e_desktop_screenshot_falls_back_to_ffmpeg_when_grim_fails() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_screenshot_uses_session_metadata_environment() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("e2e_desktop_screenshot_uses_session_metadata_environment");
     let fake_bin = env._tmp.path().join("fake-bin");
     fs::create_dir_all(&fake_bin).expect("fake bin dir");
@@ -3344,7 +3411,7 @@ fn e2e_desktop_screenshot_uses_session_metadata_environment() {
         .env("DISPLAY", ":42")
         .env("DBUS_SESSION_BUS_ADDRESS", "host-dbus")
         .env("FAKE_CAPTURE_LOG", &capture_log)
-        .output()
+        .reliable_output()
         .expect("run desktop screenshot");
     env.log_output(
         "screenshot-session-metadata-env",
@@ -3375,7 +3442,7 @@ fn e2e_desktop_screenshot_uses_session_metadata_environment() {
     let _ = env
         .real_desktop_command()
         .args(["desktop", "session", "kill", &session_id])
-        .output();
+        .reliable_output();
     if session_host.try_wait().expect("query fake host").is_none() {
         let _ = session_host.kill();
     }
@@ -3383,8 +3450,10 @@ fn e2e_desktop_screenshot_uses_session_metadata_environment() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_doctor_reports_packaged_linux_webdriver_runtime() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("e2e_desktop_doctor_reports_packaged_linux_webdriver_runtime");
     let fake_bin = env._tmp.path().join("fake-bin");
     fs::create_dir_all(&fake_bin).expect("fake bin dir");
@@ -3434,7 +3503,7 @@ fn e2e_desktop_doctor_reports_packaged_linux_webdriver_runtime() {
         .args(["desktop", "doctor", "--json"])
         .env("PATH", path)
         .env("DISPLAY", ":99")
-        .output()
+        .reliable_output()
         .expect("run desktop doctor");
     env.log_output(
         "desktop-doctor-packaged-runtime",
@@ -3511,7 +3580,7 @@ fn require_capture_tools(env: &TestEnv) {
             "-c",
             "import gi; gi.require_version('Gtk', '4.0'); from gi.repository import Gtk",
         ])
-        .output()
+        .reliable_output()
         .map(|output| output.status.success())
         .unwrap_or(false);
     env.log_child_line(
@@ -3585,7 +3654,7 @@ impl<'a> RealSession<'a> {
             .env_remove("SWAYSOCK")
             .env_remove("DBUS_SESSION_BUS_ADDRESS")
             .env_remove("AT_SPI_BUS_ADDRESS")
-            .output()
+            .reliable_output()
             .expect("create a real managed desktop session");
         env.log_output(
             &format!("session-new-{label}"),
@@ -3619,7 +3688,7 @@ impl<'a> RealSession<'a> {
         let output = self
             .command()
             .args(args)
-            .output()
+            .reliable_output()
             .unwrap_or_else(|err| panic!("spawn ah {}: {err}", args.join(" ")));
         self.env.log_output(label, args, &output);
         output
@@ -3645,7 +3714,7 @@ impl<'a> RealSession<'a> {
             .arg("-s")
             .arg(self.sway_ipc())
             .args(["-t", "get_tree", "--raw"])
-            .output()
+            .reliable_output()
             .expect("swaymsg get_tree");
         let tree: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
         fn walk(node: &Value, out: &mut Vec<(String, bool)>) {
@@ -3713,7 +3782,7 @@ impl<'a> RealSession<'a> {
 #[cfg(target_os = "linux")]
 impl Drop for RealSession<'_> {
     fn drop(&mut self) {
-        let _ = self.command().args(["desktop", "session", "kill", &self.id]).output();
+        let _ = self.command().args(["desktop", "session", "kill", &self.id]).reliable_output();
     }
 }
 
@@ -3751,8 +3820,10 @@ fn png_size_and_variety(bytes: &[u8]) -> ((u32, u32), bool) {
 /// @spec specs/Computer-Use/Skills/Desktop-Automation.md
 /// @spec specs/Design-First-Product-Development.md
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn test_a_capture_pass_records_screens_with_their_navigation() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("test_a_capture_pass_records_screens_with_their_navigation");
     require_capture_tools(&env);
     let session = RealSession::start(&env, "capture-pass");
@@ -3903,8 +3974,10 @@ fn test_a_capture_pass_records_screens_with_their_navigation() {
 /// @tag computer-use
 /// @spec specs/Computer-Use/Skills/Desktop-Automation.md
 #[test]
+#[serial_test::serial(env)]
 #[cfg(target_os = "linux")]
 fn test_capture_fails_loudly_rather_than_returning_blank_images() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("test_capture_fails_loudly_rather_than_returning_blank_images");
     require_capture_tools(&env);
     let plan_path = env._tmp.path().join("desktop-plan.json");
@@ -4008,7 +4081,7 @@ fn test_capture_fails_loudly_rather_than_returning_blank_images() {
             gone_dir.to_str().unwrap(),
         ])
         .env("AH_DESKTOP_SESSION_METADATA_DIR", &metadata_dir)
-        .output()
+        .reliable_output()
         .expect("run the capture pass against a gone display");
     env.log_output(
         "capture-pass-gone-display",

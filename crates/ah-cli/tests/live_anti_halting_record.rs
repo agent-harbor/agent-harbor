@@ -31,9 +31,16 @@
 //!   the way agents spawn them (Node.js `child_process.spawn`);
 //! * commands whose shell does **not** load the shim — `/bin/dash`, which the
 //!   kernel runs with pointer authentication enabled, so the shim is withheld
-//!   from it: the position every system shell is in on a SIP-enabled Mac —
-//!   whose start and end (with its exit code) come from the parent's spawn and
-//!   wait hooks, after `posix_spawn` and after `fork`+`exec`.
+//!   from it: the position every protected system binary without a drop-in
+//!   replacement is in on macOS (`/bin/zsh` among them) — whose start and end
+//!   (with its exit code) come from the parent's spawn and wait hooks, after
+//!   `posix_spawn` and after `fork`+`exec`;
+//! * what the agent runs through `/bin/sh` and `/bin/bash` on macOS: those
+//!   are executed as the drop-in replacements Agent Harbor ships (the
+//!   `sandbox-tools` package), which keep the shim, so a server the agent
+//!   starts with `/bin/bash -c 'exec …'` and an agent launched through
+//!   `/bin/sh -c 'exec …'` are traced
+//!   (specs/Command-Execution-Tracing.md § 7).
 //!
 //! Every process a test starts — the recorder and everything below it,
 //! including what leaves the recorder's process group or outlives its parent
@@ -51,6 +58,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::ffi::OsString;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -80,23 +88,106 @@ fn js(path: &Path) -> String {
     serde_json::to_string(&path.to_string_lossy()).expect("a JSON string")
 }
 
+/// `path` as one single-quoted `sh` word.
+fn sh_quote(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
+}
+
+/// The variable naming the file a [`sleep_pid_shim`] writes its PID to.
+const SLEEP_PID_FILE_VAR: &str = "AH_TEST_SLEEP_PID_FILE";
+
+/// A directory beside `unblock` holding a `sleep` that records its own PID in
+/// the file `$AH_TEST_SLEEP_PID_FILE` names, then `exec`s the real `sleep`
+/// (so the recorded PID *is* the `sleep`).
+///
+/// The stand-in agents end a stalled `{shell} -c 'sleep 600; :'` by killing
+/// that shell's `sleep`, so the shell goes on to finish with exit code 0. The
+/// shell forks the `sleep` itself, so the stand-in never learns its PID; it
+/// used to find it with `pkill -P <shell>`. A test kills only the PIDs it
+/// started, never by name, pattern or parentage, so each stand-in puts this
+/// directory first on its command's `PATH` and kills exactly the PID its
+/// command's `sleep` recorded. The command string the monitor reports is
+/// unchanged.
+fn sleep_pid_shim(unblock: &Path) -> PathBuf {
+    let dir = unblock.with_file_name("sleep-pid-shim");
+    std::fs::create_dir_all(&dir).expect("create the sleep PID shim directory");
+    ah_test_process_tree::write_executable(
+        dir.join("sleep"),
+        format!(
+            "#!{bash}\n\
+             if [ -n \"${{{var}:-}}\" ]; then echo \"$$\" > \"${var}\"; fi\n\
+             exec {sleep} \"$@\"\n",
+            bash = tool_from_path("bash").display(),
+            var = SLEEP_PID_FILE_VAR,
+            sleep = sh_quote(&tool_from_path("sleep")),
+        ),
+    )
+    .expect("write the sleep PID shim");
+    dir
+}
+
+/// Node.js helpers for a stand-in that runs commands through
+/// [`sleep_pid_shim`]: `recordingSleep(name, env)` is the environment that
+/// makes the command's `sleep` record its PID under `name`, and
+/// `endRecordedSleep(name, fallback)` kills exactly that PID once it is
+/// recorded (waiting up to 10 s for it), or calls `fallback` if it never is.
+fn node_sleep_pid_helpers(shim: &Path) -> String {
+    format!(
+        "const SLEEP_SHIM = {shim};\n\
+         const sleepPidFile = (name) => SLEEP_SHIM + '/' + name + '.pid';\n\
+         const recordingSleep = (name, env) => ({{ ...(env || process.env), PATH: SLEEP_SHIM + ':' + (process.env.PATH || ''), {var}: sleepPidFile(name) }});\n\
+         const recordedSleep = (name) => {{ try {{ return Number(require('fs').readFileSync(sleepPidFile(name), 'utf8').trim()) || 0; }} catch {{ return 0; }} }};\n\
+         const endRecordedSleep = (name, fallback) => {{\n\
+         \x20 const deadline = Date.now() + 10000;\n\
+         \x20 const attempt = () => {{\n\
+         \x20   const pid = recordedSleep(name);\n\
+         \x20   if (pid > 0) {{ try {{ process.kill(pid, 'SIGTERM'); }} catch {{}} return; }}\n\
+         \x20   if (Date.now() < deadline) {{ setTimeout(attempt, 50); return; }}\n\
+         \x20   console.error(`no sleep recorded its PID in ${{sleepPidFile(name)}}`);\n\
+         \x20   if (fallback) fallback();\n\
+         \x20 }};\n\
+         \x20 attempt();\n\
+         }};\n",
+        shim = js(shim),
+        var = SLEEP_PID_FILE_VAR,
+    )
+}
+
+/// The `sh` lines that kill exactly the `sleep` a [`sleep_pid_shim`] recorded
+/// in `pid_file` (waiting up to 10 s for it), or, if none is recorded, the
+/// command `$stuck` itself.
+fn sh_end_recorded_sleep(pid_file: &Path, signal: &str) -> String {
+    let pid_file = sh_quote(pid_file);
+    format!(
+        "for _ in $(seq 1 100); do [ -s {pid_file} ] && break; sleep 0.1; done\n\
+         if [ -s {pid_file} ]; then kill -{signal} \"$(cat {pid_file})\"; \
+         else echo 'no sleep recorded its PID' >&2; kill -{signal} \"$stuck\"; fi\n"
+    )
+}
+
 /// The bash stand-in agent: it runs one command, `{shell} -c 'sleep 600; :'`
 /// in the background (`fork`+`exec`), waits until the test has seen the stall
-/// reported, then unblocks it — kills the shell's child (by parent: a
-/// multi-call coreutils `sleep` is not named `sleep`), so the shell goes on to
-/// finish with exit code 0 — and exits.
+/// reported, then unblocks it — kills the shell's `sleep` by the PID it
+/// recorded (see [`sleep_pid_shim`]), so the shell goes on to finish with
+/// exit code 0 — and exits.
 fn write_bash_agent(dir: &Path, unblock: &Path, shell: &str) -> PathBuf {
     let path = dir.join("agent.sh");
+    let shim = sleep_pid_shim(unblock);
+    let pid_file = shim.join("stalled.pid");
     std::fs::write(
         &path,
         format!(
             "set -u\n\
-             {shell} -c '{STALLED_SCRIPT}' &\n\
+             PATH={shim}:\"$PATH\" {var}={pid} {shell} -c '{STALLED_SCRIPT}' &\n\
              stuck=$!\n\
              for _ in $(seq 1 1800); do [ -e '{unblock}' ] && break; sleep 0.1; done\n\
-             pkill -P \"$stuck\"\n\
+             {end}\
              wait \"$stuck\"\n\
              echo agent-done\n",
+            shim = sh_quote(&shim),
+            var = SLEEP_PID_FILE_VAR,
+            pid = sh_quote(&pid_file),
+            end = sh_end_recorded_sleep(&pid_file, "TERM"),
             unblock = unblock.display()
         ),
     )
@@ -210,12 +301,27 @@ fn write_npm_wrapped_native_agent(dir: &Path, unblock: &Path, shell: &str) -> Pa
         &native,
         format!(
             "#!{python}\n\
-             import os, subprocess, sys, time\n\
+             import os, signal, subprocess, sys, time\n\
+             # The command's `sleep` records its PID (the test's sleep PID shim);\n\
+             # it is killed by that PID, never by name or parentage.\n\
+             pid_file = os.path.join({shim}, 'stalled.pid')\n\
+             env = dict(os.environ, PATH={shim} + ':' + os.environ.get('PATH', ''), {var}=pid_file)\n\
              stalled = subprocess.Popen([{shell}, '-c', {script}], stdin=subprocess.DEVNULL,\n\
-             \x20   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n\
+             \x20   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)\n\
              while not os.path.exists({unblock}):\n\
              \x20   time.sleep(0.1)\n\
-             subprocess.run(['/usr/bin/pkill', '-P', str(stalled.pid)])\n\
+             def recorded():\n\
+             \x20   try:\n\
+             \x20       with open(pid_file) as f: return int(f.read().strip() or 0)\n\
+             \x20   except (OSError, ValueError): return 0\n\
+             deadline = time.monotonic() + 10\n\
+             while not recorded() and time.monotonic() < deadline:\n\
+             \x20   time.sleep(0.05)\n\
+             if recorded():\n\
+             \x20   os.kill(recorded(), signal.SIGTERM)\n\
+             else:\n\
+             \x20   print('no sleep recorded its PID', file=sys.stderr)\n\
+             \x20   stalled.terminate()\n\
              code = stalled.wait()\n\
              print(f'stalled command exit {{code}}')\n\
              sys.exit(0 if code == 0 else 1)\n",
@@ -223,6 +329,8 @@ fn write_npm_wrapped_native_agent(dir: &Path, unblock: &Path, shell: &str) -> Pa
             shell = serde_json::to_string(shell).expect("JSON"),
             script = serde_json::to_string(STALLED_SCRIPT).expect("JSON"),
             unblock = js(unblock),
+            shim = js(&sleep_pid_shim(unblock)),
+            var = SLEEP_PID_FILE_VAR,
         ),
     )
     .expect("write the native stand-in");
@@ -262,6 +370,7 @@ fn node_agent_body(unblock: &Path, shell: &str, mcp: Option<&Path>) -> String {
     format!(
         "const {{ spawn }} = require('child_process');\n\
              const fs = require('fs');\n\
+             {sleep_helpers}\
              if (process.argv.includes('--version')) {{ console.log('2.1.272 (Claude Code)'); process.exit(0); }}\n\
              const UNBLOCK = {unblock};\n\
              const MCP_PROJECT = {mcp_project};\n\
@@ -282,24 +391,34 @@ fn node_agent_body(unblock: &Path, shell: &str, mcp: Option<&Path>) -> String {
              \x20 // Shells the agent runs for itself, idling past every deadline:\n\
              \x20 // Agent Harbor's notification hook, a Claude Code harness hook\n\
              \x20 // and its shell-environment snapshot.\n\
-             \x20 idlers.push(spawn('/bin/sh', ['-c', \"'/nonexistent/ah' agent notification-hook --format codex || sleep 600\"], {{ stdio: 'ignore' }}));\n\
-             \x20 idlers.push(spawn('/bin/sh', ['-c', 'sleep 600'], {{ stdio: 'ignore', env: {{ ...process.env, AI_AGENT: 'claude-code_2-1-300_harness' }} }}));\n\
-             \x20 idlers.push(spawn('/bin/zsh', ['-c', '-l', 'SNAPSHOT_FILE=/dev/null\\nsleep 600'], {{ stdio: 'ignore' }}));\n\
+             \x20 // Each idler's `sleep` records its PID under the idler's name.\n\
+             \x20 idlers.push(['idler-hook', spawn('/bin/sh', ['-c', \"'/nonexistent/ah' agent notification-hook --format codex || sleep 600\"], {{ stdio: 'ignore', env: recordingSleep('idler-hook') }})]);\n\
+             \x20 idlers.push(['idler-harness', spawn('/bin/sh', ['-c', 'sleep 600'], {{ stdio: 'ignore', env: recordingSleep('idler-harness', {{ ...process.env, AI_AGENT: 'claude-code_2-1-300_harness' }}) }})]);\n\
+             \x20 idlers.push(['idler-snapshot', spawn('/bin/zsh', ['-c', '-l', 'SNAPSHOT_FILE=/dev/null\\nsleep 600'], {{ stdio: 'ignore', env: recordingSleep('idler-snapshot') }})]);\n\
              }}\n\
-             const stalled = spawn({shell}, ['-c', {script}], {{ stdio: 'ignore' }});\n\
+             const stalled = spawn({shell}, ['-c', {script}], {{ stdio: 'ignore', env: recordingSleep('stalled') }});\n\
              const timer = setInterval(() => {{\n\
              \x20 if (!fs.existsSync(UNBLOCK)) return;\n\
              \x20 clearInterval(timer);\n\
-             \x20 spawn('/usr/bin/pkill', ['-P', String(stalled.pid)], {{ stdio: 'ignore' }});\n\
+             \x20 endRecordedSleep('stalled', () => stalled.kill());\n\
              }}, 100);\n\
              stalled.on('exit', (code, signal) => {{\n\
              \x20 for (const helper of helpers) {{ helper.stdin.end(); }}\n\
-             \x20 for (const idler of idlers) {{ spawn('/usr/bin/pkill', ['-P', String(idler.pid)], {{ stdio: 'ignore' }}); }}\n\
+             \x20 // Exactly the PIDs this agent started or its idlers' `sleep`s recorded:\n\
+             \x20 // the `sleep` (if its shell forked one), then the shell itself (which\n\
+             \x20 // is the `sleep` when the shell `exec`ed it, or a login profile put the\n\
+             \x20 // system `sleep` ahead of the recording one).\n\
+             \x20 for (const [name, idler] of idlers) {{\n\
+             \x20   const pid = recordedSleep(name);\n\
+             \x20   if (pid > 0) {{ try {{ process.kill(pid, 'SIGTERM'); }} catch {{}} }}\n\
+             \x20   idler.kill('SIGTERM');\n\
+             \x20 }}\n\
              \x20 console.log(`stalled command exit ${{code}} ${{signal}}`);\n\
              \x20 setTimeout(() => process.exit(code === 0 ? 0 : 1), 300);\n\
              }});\n",
         node_js = js(&node),
         npx = js(&npx),
+        sleep_helpers = node_sleep_pid_helpers(&sleep_pid_shim(unblock)),
         unblock = js(unblock),
         shell = serde_json::to_string(shell).expect("JSON"),
         script = serde_json::to_string(STALLED_SCRIPT).expect("JSON"),
@@ -413,10 +532,19 @@ async fn records_a_live_monitor(fixture: &mut Fixture, scenario: Scenario<'_>) {
         .env_remove("AH_CMDTRACE_SOCKET")
         .env_remove("AH_RECORDINGS_DIR")
         .env_remove("AH_NOTIFICATION_QUEUE_UNAVAILABLE")
-        // A recorded agent's environment has no sandbox-tools directory: the
-        // agent runs the system's own tools and shells, which the shim must
-        // leave runnable (and trace where it can load).
+        // The recorder is given no sandbox-tools directory: it finds the
+        // drop-in replacements for the protected system shells itself (as an
+        // installed `ah` does) and hands them to the agent, and the shim
+        // leaves runnable whatever system tool has no replacement (and traces
+        // what it can load into).
         .env_remove("AH_SANDBOX_TOOLS_DIR")
+        // The request-capture wrapper the launcher starts the Claude Code
+        // stand-ins under is this checkout's, built for this run, not one
+        // installed on the host (`build-workspace-bin-llm-api-proxy`).
+        .env(
+            "AH_LLM_API_PROXY_BIN",
+            ah_test_paths::require_workspace_binary("llm-api-proxy"),
+        )
         .envs(scenario.env.iter().map(|(key, value)| (key, value)))
         .stdin(Stdio::null())
         .stdout(File::create(&stdout).expect("recorder stdout"))
@@ -758,7 +886,7 @@ async fn executor_launch_shape(mut fixture: Fixture, abort_mid_flight: bool) {
                 // The launcher marked what it started as the agent's.
                 "an Agent Harbor launcher started the agent",
                 // The `sh -c` npm ran the npx-launched server with.
-                "it is a package runner's script starting a package's program",
+                "a package runner's script starting a package's program",
                 // The server the agent launched through a shell.
                 "it speaks JSON-RPC on its standard output",
                 // The shells the agent runs for itself.
@@ -1007,6 +1135,7 @@ fn write_acp_agent(dir: &Path, unblock: &Path, shell: &str) -> PathBuf {
              const {{ spawn }} = require('child_process');\n\
              const fs = require('fs');\n\
              const UNBLOCK = {unblock};\n\
+             {sleep_helpers}\
              const send = (message) => process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', ...message }}) + '\\n');\n\
              require('readline').createInterface({{ input: process.stdin }}).on('line', (line) => {{\n\
              \x20 let message; try {{ message = JSON.parse(line); }} catch {{ return; }}\n\
@@ -1016,11 +1145,11 @@ fn write_acp_agent(dir: &Path, unblock: &Path, shell: &str) -> PathBuf {
              \x20 }} else if (message.method === 'session/new') {{\n\
              \x20   send({{ id: message.id, result: {{ sessionId: 'acp-stand-in' }} }});\n\
              \x20 }} else if (message.method === 'session/prompt') {{\n\
-             \x20   const stalled = spawn({shell}, ['-c', {script}], {{ stdio: 'ignore' }});\n\
+             \x20   const stalled = spawn({shell}, ['-c', {script}], {{ stdio: 'ignore', env: recordingSleep('stalled') }});\n\
              \x20   const timer = setInterval(() => {{\n\
              \x20     if (!fs.existsSync(UNBLOCK)) return;\n\
              \x20     clearInterval(timer);\n\
-             \x20     spawn('/usr/bin/pkill', ['-P', String(stalled.pid)], {{ stdio: 'ignore' }});\n\
+             \x20     endRecordedSleep('stalled', () => stalled.kill());\n\
              \x20   }}, 100);\n\
              \x20   stalled.on('exit', () => send({{ id: message.id, result: {{ stopReason: 'end_turn' }} }}));\n\
              \x20 }} else {{\n\
@@ -1029,6 +1158,7 @@ fn write_acp_agent(dir: &Path, unblock: &Path, shell: &str) -> PathBuf {
              }}).on('close', () => process.exit(0));\n",
             node = node.display(),
             unblock = js(unblock),
+            sleep_helpers = node_sleep_pid_helpers(&sleep_pid_shim(unblock)),
             shell = serde_json::to_string(shell).expect("JSON"),
             script = serde_json::to_string(STALLED_SCRIPT).expect("JSON"),
         ),
@@ -1171,7 +1301,7 @@ async fn test_an_agent_started_through_npx_is_monitored() {
                 ("npm_config_offline", "true".into()),
             ],
             stalled_command: "/bin/zsh -c",
-            monitor_said: &["it is a package runner's script starting a package's program"],
+            monitor_said: &["a package runner's script starting a package's program"],
             abort_mid_flight: false,
         },
     )
@@ -1309,20 +1439,27 @@ async fn test_a_stalled_commands_reminders_back_off_on_a_live_monitor_until_it_i
     )
     .expect("write the configuration");
     // The stand-in agent: one stalled command; once unblocked it kills it
-    // (SIGKILL — no exit code reaches anyone) and then its orphaned `sleep`.
+    // (SIGKILL — no exit code reaches anyone) and then its orphaned `sleep`,
+    // by the PID that `sleep` recorded (see `sleep_pid_shim`).
     let agent = fixture.dir().join("agent.sh");
+    let shim = sleep_pid_shim(&fixture.unblock);
+    let pid_file = shim.join("stalled.pid");
     std::fs::write(
         &agent,
         format!(
             "set -u\n\
-             \"$BASH\" -c '{STALLED_SCRIPT}' &\n\
+             PATH={shim}:\"$PATH\" {var}={pid} \"$BASH\" -c '{STALLED_SCRIPT}' &\n\
              stuck=$!\n\
              for _ in $(seq 1 1800); do [ -e '{unblock}' ] && break; sleep 0.1; done\n\
-             child=$(pgrep -P \"$stuck\")\n\
+             for _ in $(seq 1 100); do [ -s {pid} ] && break; sleep 0.1; done\n\
+             child=$(cat {pid} 2>/dev/null)\n\
              kill -KILL \"$stuck\"\n\
              wait \"$stuck\"\n\
-             [ -n \"$child\" ] && kill $child\n\
+             [ -n \"$child\" ] && kill \"$child\"\n\
              echo agent-done\n",
+            shim = sh_quote(&shim),
+            var = SLEEP_PID_FILE_VAR,
+            pid = sh_quote(&pid_file),
             unblock = fixture.unblock.display()
         ),
     )
@@ -1774,6 +1911,296 @@ async fn test_a_loop_the_agent_falls_into_reaches_a_live_monitor_once_and_is_ret
 }
 
 // ---------------------------------------------------------------------------
+// The live monitor reads arbitrary UTF-8 — what the agent's commands print,
+// the commands themselves — and must never panic on it: the release profile
+// is `panic = "abort"`, so a panic anywhere on this path ends `ah` and the
+// agent with it (an interactive `ai --ah-lite claude` session did, on an em
+// dash, 2026-10-31; `specs/Agent-Anti-Halting.md` § "Safety Invariants" 1).
+// ---------------------------------------------------------------------------
+
+/// Multi-byte characters of every width: an em dash (3 bytes), a CJK
+/// ideograph (3), an emoji (4), and a letter with a combining acute accent
+/// (1 + 2, two `char`s).
+const MULTI_BYTE: [&str; 4] = ["—", "中", "😀", "e\u{301}"];
+
+/// The line the agent's command was printing when the output guard's
+/// analysis sliced it at byte 10, inside its em dash, and aborted the session.
+const EM_DASH_LINE: &str =
+    "> issuer — under `services.isonim-web.*`. The two can run on one machine and";
+
+/// How a recording that ran to the agent's exit went.
+struct RecordedToTheEnd {
+    status: Option<std::process::ExitStatus>,
+    /// Whether the agent ran to its last line (`: > "$AGENT_DONE"`): the
+    /// passthrough recorder does not copy the agent's output to its own.
+    agent_done: bool,
+    stderr: String,
+    log: String,
+}
+
+impl RecordedToTheEnd {
+    /// The recorder's output, for an assertion message.
+    fn diagnostics(&self, log: &TestLog) -> String {
+        let tail = |text: &str| {
+            let lines: Vec<&str> = text.lines().collect();
+            lines[lines.len().saturating_sub(60)..].join("\n")
+        };
+        format!(
+            "{log}\n--- recorder exit: {:?} ---\n--- recorder stderr ---\n{}\n--- recorder log ---\n{}",
+            self.status,
+            tail(&self.stderr),
+            tail(&self.log)
+        )
+    }
+
+    /// The session survived its agent: the recording ended with the agent
+    /// (which reached its last line), successfully, and nothing on the way
+    /// panicked. A caught panic counts too: containment
+    /// (`run_output_guard`) only exists where panics unwind, and a shipped
+    /// build would have aborted at it.
+    fn assert_the_session_survived(&self, log: &TestLog) {
+        assert!(
+            self.status.is_some_and(|status| status.success()),
+            "the recording ends with the agent, successfully: {}",
+            self.diagnostics(log)
+        );
+        assert!(
+            self.agent_done,
+            "the agent ran to its end: {}",
+            self.diagnostics(log)
+        );
+        for (name, text) in [("stderr", &self.stderr), ("log", &self.log)] {
+            assert!(
+                !text.contains("panicked") && !text.contains("is not a char boundary"),
+                "nothing panicked (recorder {name}): {}",
+                self.diagnostics(log)
+            );
+        }
+    }
+}
+
+/// Record `agent` (a bash script) with `config` and wait for the recording
+/// to end, which it does when the agent exits.
+async fn record_to_the_end(
+    fixture: &mut Fixture,
+    session_id: &str,
+    config: &Path,
+    agent: &Path,
+) -> RecordedToTheEnd {
+    let stdout = fixture.dir().join("recorder.stdout");
+    let stderr = fixture.dir().join("recorder.stderr");
+    let recorder_log = fixture.dir().join("recorder.log");
+    let agent_done = fixture.dir().join("agent-done");
+    let recorder = fixture
+        .tree
+        .spawn(
+            Command::new(env!("CARGO_BIN_EXE_ah"))
+                .arg("--config")
+                .arg(config)
+                .args([
+                    "agent",
+                    "record",
+                    "--headless",
+                    "--passthrough",
+                    "--session-id",
+                    session_id,
+                ])
+                .arg("--repo")
+                .arg(&fixture.work)
+                .arg("--out-file")
+                .arg(fixture.dir().join("recording.ahr"))
+                .arg("--")
+                .arg(tool_from_path("bash"))
+                .arg(agent)
+                .current_dir(&fixture.work)
+                .env("AH_HOME", &fixture.ah_home)
+                .env("AH_TENANT_ID", ORG)
+                .env("AH_LOG_FILE", &recorder_log)
+                .env("RUST_LOG", "ah_agents=debug,ah_cli=debug,info")
+                .env_remove("AH_DAEMON_DB_PATH")
+                .env_remove("AH_SESSION_ID")
+                .env_remove("AH_TASK_MANAGER_SOCKET")
+                .env_remove("AH_CMDTRACE_SOCKET")
+                .env_remove("AH_RECORDINGS_DIR")
+                .env_remove("AH_NOTIFICATION_QUEUE_UNAVAILABLE")
+                .env("AGENT_DONE", &agent_done)
+                .env_remove("AH_SANDBOX_TOOLS_DIR")
+                .stdin(Stdio::null())
+                .stdout(File::create(&stdout).expect("recorder stdout"))
+                .stderr(File::create(&stderr).expect("recorder stderr")),
+        )
+        .expect("spawn ah agent record");
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let status = loop {
+        if let Some(status) = recorder.try_wait().expect("poll the recorder") {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            break None;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let read = |path: &Path| strip_ansi(&std::fs::read_to_string(path).unwrap_or_default());
+    RecordedToTheEnd {
+        status,
+        agent_done: agent_done.exists(),
+        stderr: read(&stderr),
+        log: read(&recorder_log),
+    }
+}
+
+/// A configuration under which no command is concluded stalled (whatever
+/// the test is about, it is not the hang ladder), with `extra` appended.
+fn write_quiet_config(fixture: &Fixture, extra: &str) -> PathBuf {
+    let config = fixture.dir().join("config.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[anti_halting.timeouts]\n\
+             base_timeout = \"10m\"\n\
+             max_extended_timeout = \"10m\"\n\
+             extension_increment = \"10m\"\n\
+             sample_interval = \"100ms\"\n\
+             min_runtime_before_stuck_check = \"10m\"\n\
+             \n\
+             [anti_halting.diagnostics]\n\
+             artifacts_dir = \"{}\"\n\
+             \n\
+             [anti_halting.thinking_stall]\n\
+             enabled = false\n\
+             {extra}",
+            fixture.evidence.display()
+        ),
+    )
+    .expect("write the configuration");
+    config
+}
+
+/// The 2026-10-31 abort, reproduced through the production path: the agent's
+/// command prints the line that aborted the session, and lines that put a
+/// multi-byte character of every width at every offset around the
+/// ten-character timestamp prefix the guard's log detection inspects (with
+/// and without a date before it). The shim reports the output to the
+/// recorder's bridge, the command's monitor feeds it to its output guard,
+/// and the command's end runs the guard's content analysis over it — where
+/// `is_log_line` sliced `&trimmed[..10]`.
+///
+/// The session must survive with no panic at all, caught or not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_multi_byte_command_output_does_not_end_the_session() {
+    let test = "multi_byte_command_output";
+    let mut fixture = Fixture::new(test);
+    let log = TestLog::new(test);
+    let session_id = format!("ses_{test}");
+    let _store = prepare_session_database(&fixture.ah_home, &session_id).await;
+    // Every line printed is in the guard's head, which is what it analyses.
+    let config = write_quiet_config(
+        &fixture,
+        "\n[anti_halting.output_guard]\npreview_head_lines = 500\n",
+    );
+
+    let mut lines = vec![EM_DASH_LINE.to_owned()];
+    for ch in MULTI_BYTE {
+        for offset in 0..=14 {
+            lines.push(format!("{}{ch}{}", "x".repeat(offset), "y".repeat(16)));
+            lines.push(format!(
+                "2024-01-{}{ch}{}",
+                "1".repeat(offset),
+                "z".repeat(4)
+            ));
+        }
+    }
+    let output = fixture.dir().join("output.txt");
+    std::fs::write(&output, format!("{}\n", lines.join("\n"))).expect("write the output");
+    // `cat` writes the lines with `write(2)` through libc, which is what the
+    // shim reports (a shell builtin such as `printf` writes from inside libc
+    // and is not seen), and joins the command's tree, so its output is the
+    // command's; the `sleep` lets the shim report the command first.
+    let agent = fixture.dir().join("agent.sh");
+    std::fs::write(
+        &agent,
+        format!(
+            "set -u\n\
+             \"$BASH\" -c 'sleep 1; cat \"$0\"' '{output}'\n\
+             : > \"$AGENT_DONE\"\n",
+            output = output.display()
+        ),
+    )
+    .expect("write the stand-in agent");
+
+    let recorded = record_to_the_end(&mut fixture, &session_id, &config, &agent).await;
+    recorded.assert_the_session_survived(&log);
+    // The command was monitored to its end, which is where the analysis runs.
+    assert!(
+        recorded
+            .log
+            .lines()
+            .any(|line| line.contains("a monitored command ended")
+                && line.contains("exit_code=Some(0)")),
+        "the printing command's end reached its monitor: {}",
+        recorded.diagnostics(&log)
+    );
+    drop(fixture.tree.teardown());
+}
+
+/// A loop over a command quoting multi-byte text — the agent searching for
+/// an em dash, say — through the production path: the session's loop
+/// detector concludes a `command_loop`, and the monitor builds the loop's
+/// feedback, whose display text cuts the command after 47 characters (where
+/// `ah-loop-detector` used to slice `&command[..47]`).
+///
+/// The loop is published, and the session survives with no panic.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_a_loop_over_a_multi_byte_command_does_not_end_the_session() {
+    let test = "multi_byte_command_loop";
+    let mut fixture = Fixture::new(test);
+    let mut log = TestLog::new(test);
+    let session_id = format!("ses_{test}");
+    let store = prepare_session_database(&fixture.ah_home, &session_id).await;
+    let config = write_quiet_config(
+        &fixture,
+        "\n[anti_halting.loop_detector]\n\
+         enabled = true\n\
+         window_size = 20\n\
+         command_repeat_threshold = 2\n\
+         min_diff_percent = 5\n",
+    );
+
+    // The monitor describes the command by its argv: `bash -c '<script>'`
+    // (argv[0] set with `exec -a`), so the script's em dashes start at byte
+    // 27 and the feedback's cut after 47 bytes lands inside one.
+    let script = format!("sleep 1; exit 1 # {}", "—".repeat(20));
+    let described = format!("bash -c '{script}'");
+    assert!(
+        !described.is_char_boundary(47),
+        "the test's command straddles byte 47: {described}"
+    );
+    let agent = fixture.dir().join("agent.sh");
+    std::fs::write(
+        &agent,
+        format!(
+            "set -u\n\
+             (exec -a bash \"$BASH\" -c '{script}') || true\n\
+             (exec -a bash \"$BASH\" -c '{script}') || true\n\
+             sleep 3\n\
+             : > \"$AGENT_DONE\"\n"
+        ),
+    )
+    .expect("write the stand-in agent");
+
+    let recorded = record_to_the_end(&mut fixture, &session_id, &config, &agent).await;
+    let queue = queue_events(&store, &session_id).await;
+    log.line(format!("queue: {queue:#?}"));
+    recorded.assert_the_session_survived(&log);
+    assert!(
+        queue.iter().any(|event| event.kind.as_str() == "loop.detected"),
+        "the loop was concluded: {}",
+        recorded.diagnostics(&log)
+    );
+    drop(fixture.tree.teardown());
+}
+
+// ---------------------------------------------------------------------------
 // Agent Notification Channel M11 phase 2b: the `auto_background` takeover
 // through the real recorder, the real command-trace shim and the real
 // `ah-command-relay` transport, against stand-in harnesses that spawn, wait
@@ -1941,7 +2368,7 @@ async fn records_a_takeover(fixture: &mut Fixture, shape: HarnessShape) {
     );
     let session = Command::new("/bin/ps")
         .args(["-o", "sess=", "-p", &command_pid.to_string()])
-        .output()
+        .reliable_output()
         .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
         .unwrap_or_default();
     log.line(format!("its session: {session:?}"));

@@ -133,11 +133,12 @@ impl PassthroughConfig {
     fn from_env_impl(consume_marker: bool) -> Option<Self> {
         // Test-only decisiveness hatch: fully disable the passthrough rewrite so
         // the command runs locally (uninterceptable), bypassing remote routing.
-        if is_truthy(std::env::var(ENV_DISABLE_SHIM).ok().as_deref()) {
+        if is_truthy(crate::fork_window::var(ENV_DISABLE_SHIM).as_deref()) {
             passthrough_debug_log("config-disabled", None);
             return None;
         }
-        let passthrough = is_truthy(std::env::var(ENV_PASSTHROUGH).ok().as_deref().or(Some("0")));
+        let passthrough =
+            is_truthy(crate::fork_window::var(ENV_PASSTHROUGH).as_deref().or(Some("0")));
         if !passthrough {
             passthrough_debug_log("config-no-passthrough", None);
             return None;
@@ -159,10 +160,10 @@ impl PassthroughConfig {
         //
         // Allowlist mode is active when the service socket
         // (`ENV_ALLOWLIST_SOCKET`) is configured.
-        let allowlist_env = std::env::var_os(ENV_ALLOWLIST_SOCKET);
-        if is_truthy(std::env::var(ENV_SKIP).ok().as_deref()) {
+        let allowlist_env = crate::fork_window::var_os(ENV_ALLOWLIST_SOCKET);
+        if is_truthy(crate::fork_window::var(ENV_SKIP).as_deref()) {
             if allowlist_env.is_some() && current_executable_is_not_ah() {
-                std::env::remove_var(ENV_SKIP);
+                crate::fork_window::remove_var(ENV_SKIP);
                 passthrough_debug_log("cleared-stale-skip-guard", None);
             } else {
                 passthrough_debug_log(
@@ -182,14 +183,14 @@ impl PassthroughConfig {
         // children fall back to capture-only semantics. Skipped in allowlist mode
         // (see above) so the marker persists across the agent's many execs.
         if consume_marker && allowlist_env.is_none() {
-            std::env::remove_var(ENV_PASSTHROUGH);
+            crate::fork_window::remove_var(ENV_PASSTHROUGH);
         }
 
-        let Some(session) = std::env::var(ENV_SESSION_SOCKET).ok() else {
+        let Some(session) = crate::fork_window::var(ENV_SESSION_SOCKET) else {
             passthrough_debug_log("config-missing-session-socket", None);
             return None;
         };
-        let ah = std::env::var(ENV_AH_PATH).ok().unwrap_or_else(|| "ah".into());
+        let ah = crate::fork_window::var(ENV_AH_PATH).unwrap_or_else(|| "ah".into());
 
         let Some(ah_path) = CString::new(ah).ok() else {
             passthrough_debug_log("config-invalid-ah-path", None);
@@ -200,20 +201,20 @@ impl PassthroughConfig {
             return None;
         };
         let parent_socket =
-            std::env::var(ENV_PARENT_SOCKET).ok().and_then(|p| CString::new(p).ok());
+            crate::fork_window::var(ENV_PARENT_SOCKET).and_then(|p| CString::new(p).ok());
 
         // Under SSH-Remote-Sessions in-place routing the rewrite must run headless
         // so it reaches the remote command-exec selection hook (see
         // `ENV_REMOTE_COMMAND_EXEC_SOCKET`).
-        let headless =
-            std::env::var_os(ENV_REMOTE_COMMAND_EXEC_SOCKET).is_some_and(|v| !v.is_empty());
+        let headless = crate::fork_window::var_os(ENV_REMOTE_COMMAND_EXEC_SOCKET)
+            .is_some_and(|v| !v.is_empty());
 
         // Allowlist mode transport: the server-owned allowlist SERVICE. We capture
         // the socket path (cheap) and defer the actual routing decision to a
         // per-exec `AllowlistMatchConsume` RPC (see `command_is_allowed`), which the
         // server answers atomically with consume-on-match.
         let allowlist_socket =
-            std::env::var(ENV_ALLOWLIST_SOCKET).ok().and_then(|p| CString::new(p).ok());
+            crate::fork_window::var(ENV_ALLOWLIST_SOCKET).and_then(|p| CString::new(p).ok());
 
         passthrough_debug_log(
             "config-ready",
@@ -296,6 +297,23 @@ impl PassthroughConfig {
     ) -> Option<RewriteBuffers> {
         let original_args = collect_args(argv);
         if is_already_wrapped(&original_args) {
+            return None;
+        }
+
+        // A launch whose OWN environment carries the skip guard is one Agent
+        // Harbor marked as not to be rewritten: `ah agent start`'s launch of
+        // the capture wrapper, the wrapper's launch of `ah tui acp-client`
+        // (both carry the guard so the agent itself runs locally, SSH-Remote-
+        // Sessions §4.5). `from_env` sees only the CALLING process's
+        // environment, which for a parent-side `posix_spawn` hook is the
+        // launcher's, not the launch's: without this check a mark set on the
+        // launched program's environment was missed, and on macOS, where Rust
+        // launches with `posix_spawn`, `ah agent start` routed the whole agent
+        // launch to the remote command-exec service. Allowlist mode keeps its
+        // own handling: there a guard in a child's environment is a leak from a
+        // denied helper (`env_without_rewrite_skip`), not a mark.
+        if !self.allowlist_mode() && envp_carries_skip_guard(envp) {
+            passthrough_debug_log("rewrite-skip-child-guard", None);
             return None;
         }
 
@@ -455,18 +473,16 @@ impl PassthroughConfig {
 }
 
 fn passthrough_debug_log(event: &str, fields: Option<&str>) {
-    let path = std::env::var(ENV_CONNECT_REDIRECT_LOG)
-        .ok()
+    let path = crate::fork_window::var(ENV_CONNECT_REDIRECT_LOG)
         .filter(|path| !path.trim().is_empty())
         .or_else(|| {
-            let enabled = std::env::var(ENV_CONNECT_REDIRECT_DEBUG)
+            let enabled = crate::fork_window::var(ENV_CONNECT_REDIRECT_DEBUG)
                 .map(|value| value != "0" && !value.eq_ignore_ascii_case("false"))
                 .unwrap_or(false);
             if !enabled {
                 return None;
             }
-            std::env::var("AH_RAW_TLS_MITM_OUT_DIR")
-                .ok()
+            crate::fork_window::var("AH_RAW_TLS_MITM_OUT_DIR")
                 .filter(|outdir| !outdir.trim().is_empty())
                 .map(|outdir| format!("{outdir}/native-connect-redirect.log"))
         });
@@ -620,18 +636,18 @@ impl SudoInterceptConfig {
     /// client itself — and the real `sudo` it ultimately execs — is never
     /// re-intercepted.
     pub fn from_env() -> Option<Self> {
-        if is_truthy(std::env::var(ENV_SUDO_INTERCEPT_SKIP).ok().as_deref()) {
+        if is_truthy(crate::fork_window::var(ENV_SUDO_INTERCEPT_SKIP).as_deref()) {
             return None;
         }
-        if !is_truthy(std::env::var(ENV_SUDO_INTERCEPT).ok().as_deref()) {
+        if !is_truthy(crate::fork_window::var(ENV_SUDO_INTERCEPT).as_deref()) {
             return None;
         }
         // The broker must be armed (socket exported into the agent env).
-        let socket = std::env::var(ENV_SUDO_SOCKET).ok()?;
+        let socket = crate::fork_window::var(ENV_SUDO_SOCKET)?;
         if socket.is_empty() {
             return None;
         }
-        let client = std::env::var(ENV_SUDO_BROKER_CLIENT).ok()?;
+        let client = crate::fork_window::var(ENV_SUDO_BROKER_CLIENT)?;
         let broker_client = CString::new(client).ok()?;
         Some(Self { broker_client })
     }
@@ -858,6 +874,19 @@ pub(crate) unsafe fn collect_env(envp: *const *mut c_char) -> Vec<Vec<u8>> {
     out
 }
 
+/// Whether the environment a launch is given (`envp`; null means this
+/// process's `environ`) sets the rewrite skip guard to a truthy value.
+///
+/// # Safety
+///
+/// As for [`collect_env`].
+unsafe fn envp_carries_skip_guard(envp: *const *mut c_char) -> bool {
+    collect_env(envp).iter().any(|entry| {
+        env_key_matches(entry, ENV_SKIP)
+            && is_truthy(std::str::from_utf8(&entry[ENV_SKIP.len() + 1..]).ok())
+    })
+}
+
 fn env_key_matches(env: &[u8], key: &str) -> bool {
     env.strip_prefix(key.as_bytes()).is_some_and(|rest| rest.first() == Some(&b'='))
 }
@@ -914,6 +943,45 @@ mod tests {
         let cfg = cfg_with_allowlist_socket(Some("/nonexistent/ah-allowlist-does-not-exist.sock"));
         assert!(!cfg.command_is_allowed("/usr/bin/node index.js"));
         assert!(!cfg.command_is_allowed("git config --get remote.origin.url"));
+    }
+
+    /// A launch given the skip guard in its own environment is not rewritten
+    /// outside allowlist mode (`ah agent start` launching the capture wrapper
+    /// with `posix_spawn`, whose hook reads the parent's environment), and the
+    /// guard reaches the child unchanged; a launch without it is rewritten.
+    #[test]
+    fn a_launch_given_the_skip_guard_is_not_rewritten() {
+        let cfg = cfg_with_allowlist_socket(None);
+        let program = CString::new("/bin/sh").unwrap();
+        let arg0 = CString::new("sh").unwrap();
+        let argv: Vec<*mut c_char> = vec![arg0.as_ptr() as *mut c_char, std::ptr::null_mut()];
+        let guard = CString::new(format!("{}=1", ENV_SKIP)).unwrap();
+        let path = CString::new("PATH=/usr/bin").unwrap();
+        let guarded: Vec<*mut c_char> = vec![
+            path.as_ptr() as *mut c_char,
+            guard.as_ptr() as *mut c_char,
+            std::ptr::null_mut(),
+        ];
+        let plain: Vec<*mut c_char> = vec![path.as_ptr() as *mut c_char, std::ptr::null_mut()];
+
+        assert!(
+            unsafe { cfg.rewrite(program.as_ptr(), argv.as_ptr(), guarded.as_ptr()) }.is_none(),
+            "a launch carrying {ENV_SKIP}=1 must run as given"
+        );
+        assert!(
+            unsafe { cfg.env_without_rewrite_skip(guarded.as_ptr()) }.is_none(),
+            "outside allowlist mode the guard is passed on, not scrubbed"
+        );
+        let off = CString::new(format!("{}=0", ENV_SKIP)).unwrap();
+        let disabled: Vec<*mut c_char> = vec![off.as_ptr() as *mut c_char, std::ptr::null_mut()];
+        assert!(
+            unsafe { cfg.rewrite(program.as_ptr(), argv.as_ptr(), disabled.as_ptr()) }.is_some(),
+            "a falsy guard does not stop the rewrite"
+        );
+        assert!(
+            unsafe { cfg.rewrite(program.as_ptr(), argv.as_ptr(), plain.as_ptr()) }.is_some(),
+            "a launch without the guard is rewritten"
+        );
     }
 
     #[test]

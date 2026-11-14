@@ -250,6 +250,14 @@ pub struct CollectedLimits {
     /// collector's `last_variant`; `None` when nothing was parsed (a page
     /// with no limit source).
     pub variant: Option<&'static str>,
+    /// The drift of each optional member the answer carried in an unknown
+    /// shape, each a [`CollectError::Drift`] naming that member alone (the
+    /// usage bodies' "Optional members", milestone AL27: a reshaped
+    /// `rate_limit_reset_credits`). The collection still succeeded and its
+    /// windows are recorded; the scheduler hands each to the breakage
+    /// reporting as it hands a failed collection's drift. Empty for every
+    /// other answer.
+    pub member_drifts: Vec<CollectError>,
 }
 
 /// The class of an HTTP status a provider answered instead of a usage body

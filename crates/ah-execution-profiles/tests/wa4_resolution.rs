@@ -761,3 +761,35 @@ fn test_trigger_credential_and_credential_refs_not_interchangeable() {
     assert_eq!(refusal.code, DiagnosticCode::CredentialNotInterchangeable);
     assert!(contract.is_launchable(), "the run itself is fine");
 }
+
+/// A task's tool allow-list survives admission: the request is split into a
+/// profile and caller input and rebuilt from them, and the rebuilt request is
+/// what the server launches. Dropping the list there would launch the agent
+/// with every tool of its CLI while the caller believed it bounded; an empty
+/// list (no tools) and an absent one (no bound) stay distinct.
+#[test]
+fn test_allowed_tools_survive_the_admission_rebuild() {
+    for allowed in [
+        Some(vec![
+            "Read".to_string(),
+            "Edit(//srv/report/**)".to_string(),
+        ]),
+        Some(Vec::new()),
+        None,
+    ] {
+        let mut launch = inline_request(json!({}));
+        launch.allowed_tools = allowed.clone();
+        let normalized =
+            normalize_create_task_request(&launch, Tenancy::SingleTenant).expect("normalizes");
+        assert_eq!(normalized.input.allowed_tools, allowed);
+        let contract = resolve_contract(&LaunchSettings {
+            inline: Some(normalized.profile.clone()),
+            ..LaunchSettings::default()
+        });
+        let rebuilt = contract.launch_request(&normalized.input).expect("launches");
+        assert_eq!(
+            rebuilt.allowed_tools, allowed,
+            "the rebuilt request dropped the list"
+        );
+    }
+}

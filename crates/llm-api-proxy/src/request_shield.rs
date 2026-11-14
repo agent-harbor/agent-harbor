@@ -289,6 +289,18 @@ impl RequestShielder {
         result
     }
 
+    /// Replace every known value in a plain string with its placeholder.
+    ///
+    /// Used by the telemetry scrubber (`specs/OpenTelemetry-Observability-Export.md`
+    /// § "Outbound Secret Shielding Guarantee"), which maps a secret to the
+    /// same placeholder the provider saw. `None` when nothing matched, else the
+    /// rewritten text and the number of replacements.
+    pub fn shield_text(&self, text: &str) -> Option<(String, usize)> {
+        let mut counts = vec![0usize; self.placeholders.len()];
+        let replaced = self.shield_str_into(text, &mut counts)?;
+        Some((replaced, counts.iter().sum()))
+    }
+
     /// Recursively shield every string leaf of `value` in place.
     fn shield_value(&self, value: &mut serde_json::Value, counts: &mut [usize]) {
         match value {

@@ -92,6 +92,58 @@ describe('ApiClient', () => {
     );
   });
 
+  // NI-OD6 (specs/Session-Activity-States.md § Abandoning a session is
+  // deleting it): the deletion carries the operator's reason as its JSON body,
+  // and sends no body without one.
+  it('sends the reason of a session deletion as its DELETE body', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      text: async () => '',
+    });
+    const client = new ApiClient({
+      baseUrl: 'http://example.test/api/v1',
+      fetch: fetchMock as unknown as typeof fetch,
+    });
+
+    await client.cancelSession('child-1', 'superseded by the other attempt');
+    await client.cancelSession('child-2');
+
+    const [withUrl, withInit] = fetchMock.mock.calls[0] ?? [];
+    expect(withUrl).toBe('http://example.test/api/v1/sessions/child-1');
+    expect(withInit?.method).toBe('DELETE');
+    expect(JSON.parse(String(withInit?.body))).toEqual({
+      reason: 'superseded by the other attempt',
+    });
+    const [withoutUrl, withoutInit] = fetchMock.mock.calls[1] ?? [];
+    expect(withoutUrl).toBe('http://example.test/api/v1/sessions/child-2');
+    expect(withoutInit?.method).toBe('DELETE');
+    expect(withoutInit?.body).toBeUndefined();
+  });
+
+  // specs/REST-Service/API.md § Viewing heartbeat: a PUT to the session's
+  // `viewing` path with no body, answered `204 No Content`.
+  it('sends the viewing heartbeat as a bodiless PUT', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 204,
+      headers: new Headers(),
+      text: async () => '',
+    });
+    const client = new ApiClient({
+      baseUrl: 'http://example.test/api/v1',
+      fetch: fetchMock as unknown as typeof fetch,
+    });
+
+    await expect(client.putSessionViewing('sess/1')).resolves.toBeUndefined();
+
+    const [url, init] = fetchMock.mock.calls[0] ?? [];
+    expect(url).toBe('http://example.test/api/v1/sessions/sess%2F1/viewing');
+    expect(init?.method).toBe('PUT');
+    expect(init?.body).toBeUndefined();
+  });
+
   it('serializes listTasks filters with REST query names', async () => {
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,
@@ -542,6 +594,10 @@ describe('ApiClient', () => {
     expect(terminalUrl.protocol).toBe('wss:');
     expect(terminalUrl.searchParams.get('mode')).toBe('observer');
     expect(terminalUrl.searchParams.get(SELECTED_TEAM_QUERY_PARAM)).toBe(team);
+    // Interactive unless the viewer may only watch, which the server decides.
+    const interactiveUrl = new URL(client.getSessionTerminalWsUrl('session/cross'));
+    expect(interactiveUrl.searchParams.get('mode')).toBe('auto');
+    expect(interactiveUrl.searchParams.get(SELECTED_TEAM_QUERY_PARAM)).toBe(team);
 
     const usageUrl = new URL(
       client.getUsageExportUrl('org-cross', {
@@ -1222,6 +1278,28 @@ describe('ApiClient account limits', () => {
     ]);
   });
 
+  it('reads the account picker items with the REST query names', async () => {
+    const items = { agent: 'claude', pinned: false, strategies: [], accounts: [] };
+    const fetchMock = jsonFetch(items);
+    const client = new ApiClient({
+      baseUrl: 'http://example.test/api/v1',
+      fetch: fetchMock as unknown as typeof fetch,
+    });
+
+    expect(await client.getAccountPicker({ agent: 'claude' })).toEqual(items);
+    await client.getAccountPicker({
+      agent: 'codex',
+      sessionId: 'sess 1',
+      repo: 'https://github.com/example/repo.git',
+    });
+
+    const urls = fetchMock.mock.calls.map(([url]) => url);
+    expect(urls).toEqual([
+      'http://example.test/api/v1/account-picker?agent=claude',
+      'http://example.test/api/v1/account-picker?agent=codex&sessionId=sess+1&repo=https%3A%2F%2Fgithub.com%2Fexample%2Frepo.git',
+    ]);
+  });
+
   it('reads one window history with the REST query names (AL18)', async () => {
     const history = {
       now_ms: 5,
@@ -1346,15 +1424,46 @@ describe('ApiClient account limits', () => {
       'refresh_finished',
       'refresh_recorded',
       'sync_status',
+      'device_status_updated',
+      'view',
+      'refresh_pushed',
     ]);
 
     handlers.get('snapshot')?.({ data: '{"now_ms":5,"accounts":[]}' } as MessageEvent<string>);
     handlers.get('window_updated')?.({
       data: '{"account_id":"codex:work-b","now_ms":6}',
     } as MessageEvent<string>);
+    // AL41: the hub view's events reach the page too.
+    handlers.get('view')?.({
+      data: '{"origin":"local_fallback","hub":"hub-a","as_of_ms":4,"reason":"unreachable","scope":"fleet"}',
+    } as MessageEvent<string>);
+    handlers.get('device_status_updated')?.({
+      data: '{"device_id":"device-b","accounts":["codex:work-b"],"now_ms":7}',
+    } as MessageEvent<string>);
+    handlers.get('refresh_pushed')?.({
+      data: '{"refresh_id":"r-1","account_id":"codex:work-b","acked":true,"now_ms":8}',
+    } as MessageEvent<string>);
     expect(received).toEqual([
       { type: 'snapshot', data: { now_ms: 5, accounts: [] } },
       { type: 'window_updated', data: { account_id: 'codex:work-b', now_ms: 6 } },
+      {
+        type: 'view',
+        data: {
+          origin: 'local_fallback',
+          hub: 'hub-a',
+          as_of_ms: 4,
+          reason: 'unreachable',
+          scope: 'fleet',
+        },
+      },
+      {
+        type: 'device_status_updated',
+        data: { device_id: 'device-b', accounts: ['codex:work-b'], now_ms: 7 },
+      },
+      {
+        type: 'refresh_pushed',
+        data: { refresh_id: 'r-1', account_id: 'codex:work-b', acked: true, now_ms: 8 },
+      },
     ]);
   });
 });

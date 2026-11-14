@@ -10,9 +10,12 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+ah-process-output = { workspace = true }
 
 # Anti-halting diagnostic crates
 ah-background-proc = { path = "../ah-background-proc" }
+# Public-telemetry-badge attribution: commit and forge-request recognition.
+ah-badge-attribution = { workspace = true }
 ah-cmdtrace-allowlist = { workspace = true }
 ah-command-trace-proto = { workspace = true }
 ah-hang-diag = { path = "../ah-hang-diag" }

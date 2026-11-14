@@ -7,6 +7,9 @@
 //!
 //! - [`ca`]: the proxy's name-constrained CA — generation, fingerprinting,
 //!   inspection and the check a device runs before trusting a fetched CA.
+//!   Also holds a second, narrowly-scoped CA's generation and checks
+//!   (decision Q113, `specs/Remote-LLM-Proxy-Trust.md` § Per-host CA
+//!   selection).
 //! - [`state`]: the CA state directory (`ca.pem`, `ca-key.pem`, `ca.json`),
 //!   generated once and replaced by rotation.
 //! - [`auth`]: device-token authentication ([`auth::DeviceTokenVerifier`]).
@@ -14,6 +17,10 @@
 //!   held logins (placeholder refreshes, issuer discovery, refusals).
 //! - [`capture`]: capture sessions — their bound account, policy and the
 //!   per-session request logs.
+//! - [`health`]: account health, when `401`s mark an account unhealthy
+//!   (decision Q95).
+//! - [`recheck`]: the re-check of an account its organization refuses, until
+//!   its access returns (RLP-AREQ7).
 //! - [`selection`]: proxy-side account selection, the limit book and the
 //!   selection settings (`specs/Remote-LLM-Proxy-Account-Selection.md`).
 //! - [`path_policy`]: the requests of an injected host that may carry the
@@ -21,8 +28,13 @@
 //! - [`injection`]: upstream credential injection from the proxy host's own
 //!   credential registry ([`injection::UpstreamCredentialSource`]).
 //! - [`server`]: the TLS-first `serve-remote` listener.
+//! - [`observability`]: the admin surface's status document and Prometheus
+//!   exposition (`crate::admin` decides who may read them).
 //! - [`relay`]: the device relay a remote-proxy launch starts its agent behind
 //!   (`raw-tls-mitm-launch --remote-proxy`).
+//! - [`shim_link`]: the credential shim's link from the device relay to the
+//!   proxy's switch coordinator
+//!   (`specs/3rd-Party-Agents/Credential-Switching-Shim.md`).
 //! - [`server_verifier`]: the Agent Harbor server link — token introspection
 //!   ([`server_verifier::ServerIntrospectionVerifier`]) and the CA fingerprint
 //!   registration push.
@@ -33,18 +45,33 @@ pub mod auth;
 pub mod auth_host;
 pub mod ca;
 pub mod capture;
+pub mod credential_pipe;
 pub mod custody;
+pub mod fd_limit;
+pub mod health;
 pub mod injection;
+pub mod observability;
 pub mod path_policy;
+pub(crate) mod recheck;
 pub mod relay;
+pub mod relay_dial;
+pub mod relay_log;
 pub mod selection;
 pub mod server;
 pub mod server_verifier;
+pub mod shim_link;
 pub mod state;
+pub(crate) mod switch_coordinator;
+#[cfg(all(test, unix))]
+pub(crate) mod test_process;
+pub mod token_answers;
+pub mod traffic_report;
+pub mod transient;
+pub mod usage_feed;
 
 pub use auth::{
     AuthenticatedDevice, DeviceIdentity, DeviceToken, DeviceTokenVerifier, StaticTokenVerifier,
-    TokenRejection, TokenVerdict, VerifierError,
+    TokenRejection, TokenVerdict, VerifierError, VerifierStatus,
 };
 pub use capture::{
     AccountEventLine, Binding, CaptureSession, CaptureSessionError, CaptureSessionIssued,
@@ -52,10 +79,11 @@ pub use capture::{
     WELL_KNOWN_CAPTURE_SESSIONS,
 };
 pub use custody::{CustodyTracker, RegistrationCustody, mark_store};
+pub use health::AccountHealthMonitor;
 pub use injection::{
-    AccountSelection, CredentialAudience, InjectionError, ROTATING_CREDENTIAL_UNSUPPORTED,
-    RegistryCredentialSource, SelectedCredential, SelectionRequest, UpstreamCredential,
-    UpstreamCredentialSource,
+    AccountSelection, CredentialAudience, HELD_CREDENTIAL_MISSING, InjectionError,
+    ROTATING_CREDENTIAL_UNSUPPORTED, RegistryCredentialSource, SelectedCredential,
+    SelectionRequest, UpstreamCredential, UpstreamCredentialSource,
 };
 pub use selection::{LimitBook, SelectionReason, SelectionSettings};
 pub use server::{RemoteProxyConfig, RemoteProxyError, RemoteProxyServer, RouteOverride};
@@ -67,3 +95,4 @@ pub use state::{
     CaCustody, CaMetadata, CaStateDir, CredentialEvidence, KeyLocation, KeySource, KeySourceRecord,
     ProxyCa,
 };
+pub use usage_feed::{UsageForwarder, UsagePoster, UsageSink};

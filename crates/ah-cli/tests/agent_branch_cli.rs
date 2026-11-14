@@ -6,7 +6,7 @@
 //! CLI parsing tests run without a daemon. AgentHarborFS integration tests
 //! require a running daemon and are gated on the `agentharborfs` feature.
 
-use ah_cli::{AgentCommands, Cli, Commands, Parser};
+use ah_cli::{AgentCommands, Commands};
 
 // ---------------------------------------------------------------------------
 // CLI parsing tests (no daemon required)
@@ -15,7 +15,7 @@ use ah_cli::{AgentCommands, Cli, Commands, Parser};
 #[test]
 fn test_cli_parsing_branch_list() {
     let args = vec!["ah", "agent", "branch", "list"];
-    let cli = Cli::try_parse_from(args).unwrap();
+    let cli = ah_cli::try_parse_on_ah_main_stack(args).unwrap();
     assert!(matches!(
         cli.command,
         Some(Commands::Agent { subcommand })
@@ -33,7 +33,7 @@ fn test_cli_parsing_branch_list() {
 #[test]
 fn test_cli_parsing_branch_list_json() {
     let args = vec!["ah", "agent", "branch", "list", "--json"];
-    let cli = Cli::try_parse_from(args).unwrap();
+    let cli = ah_cli::try_parse_on_ah_main_stack(args).unwrap();
     assert!(matches!(
         cli.command,
         Some(Commands::Agent { subcommand })
@@ -60,7 +60,7 @@ fn test_cli_parsing_branch_create() {
         "--name",
         "test-branch",
     ];
-    let cli = Cli::try_parse_from(args).unwrap();
+    let cli = ah_cli::try_parse_on_ah_main_stack(args).unwrap();
     assert!(matches!(
         cli.command,
         Some(Commands::Agent { subcommand })
@@ -80,7 +80,7 @@ fn test_cli_parsing_branch_create() {
 #[test]
 fn test_cli_parsing_branch_create_dry_run() {
     let args = vec!["ah", "agent", "branch", "create", "--dry-run"];
-    let cli = Cli::try_parse_from(args).unwrap();
+    let cli = ah_cli::try_parse_on_ah_main_stack(args).unwrap();
     assert!(matches!(
         cli.command,
         Some(Commands::Agent { subcommand })
@@ -99,7 +99,7 @@ fn test_cli_parsing_branch_create_dry_run() {
 #[test]
 fn test_cli_parsing_branch_create_no_enter() {
     let args = vec!["ah", "agent", "branch", "create", "SNAP123", "--no-enter"];
-    let cli = Cli::try_parse_from(args).unwrap();
+    let cli = ah_cli::try_parse_on_ah_main_stack(args).unwrap();
     assert!(matches!(
         cli.command,
         Some(Commands::Agent { subcommand })
@@ -118,7 +118,7 @@ fn test_cli_parsing_branch_create_no_enter() {
 #[test]
 fn test_cli_parsing_branch_enter() {
     let args = vec!["ah", "agent", "branch", "enter", "0000000000000042"];
-    let cli = Cli::try_parse_from(args).unwrap();
+    let cli = ah_cli::try_parse_on_ah_main_stack(args).unwrap();
     assert!(matches!(
         cli.command,
         Some(Commands::Agent { subcommand })
@@ -146,7 +146,7 @@ fn test_cli_parsing_branch_enter_with_command() {
         "ls",
         "-la",
     ];
-    let cli = Cli::try_parse_from(args).unwrap();
+    let cli = ah_cli::try_parse_on_ah_main_stack(args).unwrap();
     assert!(matches!(
         cli.command,
         Some(Commands::Agent { subcommand })
@@ -173,7 +173,7 @@ fn test_cli_parsing_branch_delete() {
         "--force",
         "--yes",
     ];
-    let cli = Cli::try_parse_from(args).unwrap();
+    let cli = ah_cli::try_parse_on_ah_main_stack(args).unwrap();
     assert!(matches!(
         cli.command,
         Some(Commands::Agent { subcommand })
@@ -193,7 +193,7 @@ fn test_cli_parsing_branch_delete() {
 fn test_cli_parsing_branch_default_subcommand() {
     // Bare `ah agent branch` should parse successfully (no subcommand = fuzzy enter)
     let args = vec!["ah", "agent", "branch"];
-    let cli = Cli::try_parse_from(args).unwrap();
+    let cli = ah_cli::try_parse_on_ah_main_stack(args).unwrap();
     assert!(matches!(
         cli.command,
         Some(Commands::Agent { subcommand })
@@ -208,7 +208,7 @@ fn test_cli_parsing_branch_default_subcommand() {
 #[test]
 fn test_cli_parsing_branch_with_global_mount() {
     let args = vec!["ah", "agent", "branch", "--mount", "/custom/mount", "list"];
-    let cli = Cli::try_parse_from(args).unwrap();
+    let cli = ah_cli::try_parse_on_ah_main_stack(args).unwrap();
     assert!(matches!(
         cli.command,
         Some(Commands::Agent { subcommand })

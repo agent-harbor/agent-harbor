@@ -95,8 +95,9 @@ pub fn session_credentials_from(
     let Some(url) = url.map(|url| url.trim().to_string()).filter(|url| !url.is_empty()) else {
         bail!(
             "this session holds a capability token ({SESSION_TOKEN_ENV}) but no daemon session \
-             listener ({SESSION_URL_ENV}); the history is reachable from a session only through \
-             the daemon, so the session needs a network uplink to its session listener"
+             listener ({SESSION_URL_ENV}); a session reaches the daemon (its history, its \
+             browser handoffs) only through that listener, so the session needs a network uplink \
+             to it"
         );
     };
     let parsed =

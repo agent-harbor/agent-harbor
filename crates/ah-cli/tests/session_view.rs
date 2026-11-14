@@ -31,6 +31,9 @@
 
 #![cfg(unix)]
 
+#[path = "common/env_snapshot.rs"]
+mod env_snapshot;
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -63,6 +66,7 @@ fn drain_until(rx: crossbeam_channel::Receiver<Vec<u8>>, needle: &'static [u8]) 
 /// 1. The follower bridge decodes a recorder's `PtyData` frame and delivers the
 ///    bytes onto the crossbeam channel the viewer's select loop feeds from.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn follower_streams_recorder_pty_to_viewer_channel() {
     let tmp = tempfile::tempdir().unwrap();
     let sock = tmp.path().join("session.sock");
@@ -112,17 +116,23 @@ async fn follower_streams_recorder_pty_to_viewer_channel() {
 /// 2. Bytes pushed to the keystroke sink reach the recorder as a
 ///    `FollowerToServer::Keystrokes` frame (the interactive back-channel).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn follower_forwards_keystrokes_to_recorder() {
     let tmp = tempfile::tempdir().unwrap();
     let sock = tmp.path().join("session.sock");
 
-    let (got_tx, got_rx) = tokio::sync::oneshot::channel::<FollowerToServer>();
+    let (got_tx, got_rx) = tokio::sync::oneshot::channel::<(FollowerToServer, FollowerToServer)>();
     let listener = UnixListener::bind(&sock).unwrap();
     tokio::spawn(async move {
         if let Ok((stream, _)) = listener.accept().await {
             let (mut r, _w) = tokio::io::split(stream);
-            if let Ok(frame) = FollowerToServer::read_from(&mut r).await {
-                let _ = got_tx.send(frame);
+            // The view asks for the screen first (it paints from its own
+            // model), then forwards what is typed.
+            if let (Ok(first), Ok(second)) = (
+                FollowerToServer::read_from(&mut r).await,
+                FollowerToServer::read_from(&mut r).await,
+            ) {
+                let _ = got_tx.send((first, second));
             }
         }
     });
@@ -147,10 +157,15 @@ async fn follower_forwards_keystrokes_to_recorder() {
     // The TUI's native-key path would push these encoded bytes; simulate that.
     keystroke_tx.send(b"ls -la\r".to_vec()).unwrap();
 
-    let frame = tokio::time::timeout(Duration::from_secs(5), got_rx)
+    let (first, frame) = tokio::time::timeout(Duration::from_secs(5), got_rx)
         .await
-        .expect("recorder received a follower frame in time")
+        .expect("recorder received the follower's frames in time")
         .expect("oneshot delivered");
+    assert_eq!(
+        first,
+        FollowerToServer::RequestScreenBacklog,
+        "the view must ask for the screen snapshot before anything else"
+    );
     assert_eq!(
         frame,
         FollowerToServer::Keystrokes(b"ls -la\r".to_vec()),
@@ -162,6 +177,7 @@ async fn follower_forwards_keystrokes_to_recorder() {
 /// 3. The deps builder threads the REST client in as the live Share-popup seam
 ///    and binds the session id, keeping Ctrl+Alt+S wired to the server.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn deps_builder_threads_share_client_and_session_id() {
     let client = RestClient::from_url("http://127.0.0.1:1", AuthConfig::default())
         .expect("build rest client");
@@ -204,7 +220,9 @@ async fn deps_builder_threads_share_client_and_session_id() {
 ///    `ah-sess/<short>/<exec>.sock` topology and the follower round-trips PtyData
 ///    through the tunnel.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
 async fn remote_via_daemon_resolves_via_runtime_resolver() {
+    let _env = env_snapshot::EnvSnapshot::take();
     use ah_server::rpc::server::serve_control_socket_with_remote_and_tunnel;
 
     let tmp = tempfile::tempdir().unwrap();
@@ -342,4 +360,94 @@ impl ah_core::task_manager::TaskManager for NoopTaskManager {
     ) -> Vec<ah_core::task_manager::TaskLaunchCommand> {
         Vec::new()
     }
+}
+
+/// The agent's terminal size reaches the viewer at its place in the output.
+/// The viewer's grid is the agent's: before the follower reported the
+/// stream's `Resize` frames, the viewer drew a 197-column agent into a fixed
+/// 120-column grid, wrapping and scrambling every line (2026-11-05). Each
+/// size names how many output chunks precede it, so the viewer sizes its
+/// grid exactly there, whichever of the two channels it reads first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn follower_reports_the_agents_size_in_order_with_its_output() {
+    use ah_tui::follower_updates::{AgentGridResize, FollowerUpdate};
+
+    let (mut server, client) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(async move {
+        for frame in [
+            ServerToFollower::Resize {
+                cols: 197,
+                rows: 42,
+            },
+            ServerToFollower::PtyData(b"first".to_vec()),
+            ServerToFollower::PtyData(b"second".to_vec()),
+            ServerToFollower::Resize {
+                cols: 100,
+                rows: 30,
+            },
+            ServerToFollower::PtyData(b"third".to_vec()),
+        ] {
+            frame.write_to(&mut server).await.unwrap();
+        }
+        // Keep the stream open while the follower drains it.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    });
+
+    let (pty_tx, pty_rx) = crossbeam_channel::unbounded::<Vec<u8>>();
+    let (_keystroke_tx, keystroke_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let (floor_tx, _floor_rx) = crossbeam_channel::unbounded::<u64>();
+    let (updates_tx, updates_rx) = crossbeam_channel::unbounded::<FollowerUpdate>();
+    let follower = tokio::spawn(ah_cli::session_cmd::follow_session_view_stream(
+        Box::new(client),
+        ah_cli::show_execution::PredictionTransport::Local,
+        PredictionMode::Never,
+        Duration::from_millis(15),
+        ah_cli::session_cmd::SessionViewChannels {
+            pty_tx,
+            keystroke_rx,
+            backlog_floor_tx: floor_tx,
+            updates_tx: Some(updates_tx),
+        },
+    ));
+
+    let chunks = tokio::task::spawn_blocking(move || {
+        let mut chunks = Vec::new();
+        while chunks.len() < 3 {
+            match pty_rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(chunk) => chunks.push(chunk),
+                Err(error) => panic!("only {chunks:?} arrived: {error}"),
+            }
+        }
+        chunks
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        chunks,
+        vec![b"first".to_vec(), b"second".to_vec(), b"third".to_vec()]
+    );
+
+    let resizes: Vec<AgentGridResize> = updates_rx
+        .try_iter()
+        .map(|update| match update {
+            FollowerUpdate::AgentGridResize(resize) => resize,
+            other => panic!("only sizes are reported here: {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        resizes,
+        vec![
+            AgentGridResize {
+                cols: 197,
+                rows: 42,
+                before_chunk: 0,
+            },
+            AgentGridResize {
+                cols: 100,
+                rows: 30,
+                before_chunk: 2,
+            },
+        ]
+    );
+    follower.abort();
 }

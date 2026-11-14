@@ -262,7 +262,7 @@ pub struct InVmLocalServices {
     /// session being uploaded, instead of a REST credential from the
     /// environment (`AH_REST_TOKEN` / `AH_REST_BEARER`).
     pub recording_credentials:
-        Option<crate::server::recording_credentials::FleetRecordingCredentials>,
+        Option<Arc<dyn crate::server::recording_credentials::RecordingCredentialSource>>,
     /// The hosted workspace verb's state: per-file write locks and this
     /// executor's AgentHarborFS snapshot service
     /// ([`crate::server::executor_workspace`]). Shared by every clone, so the
@@ -436,9 +436,9 @@ impl InVmLocalServices {
     /// ([`Self::recording_credentials`]).
     pub fn with_recording_credentials(
         mut self,
-        credentials: crate::server::recording_credentials::FleetRecordingCredentials,
+        credentials: impl crate::server::recording_credentials::RecordingCredentialSource + 'static,
     ) -> Self {
-        self.recording_credentials = Some(credentials);
+        self.recording_credentials = Some(Arc::new(credentials));
         self
     }
 
@@ -527,15 +527,21 @@ impl InVmLocalServices {
 }
 
 /// The Node.js interpreter that runs the manager harness on this executor.
-fn manager_harness_node(
+///
+/// Looked up on Tokio's blocking pool: the lookup probes each runtime it
+/// finds, and waits up to 20 s for one that hangs, which must not hold the
+/// executor's async worker.
+async fn manager_harness_node(
     interpreter: &ah_domain_types::NodejsInterpreter,
 ) -> Result<ah_core::nodejs_interpreter::NodejsCommand, PullRpcError> {
-    ah_core::nodejs_interpreter::find_nodejs_interpreter(interpreter).map_err(|err| {
-        PullRpcError::internal(format!(
-            "execute_agent: the manager-harness agent needs a Node.js interpreter on this \
-             executor: {err}"
-        ))
-    })
+    ah_core::nodejs_interpreter::find_nodejs_interpreter_async(interpreter)
+        .await
+        .map_err(|err| {
+            PullRpcError::internal(format!(
+                "execute_agent: the manager-harness agent needs a Node.js interpreter on this \
+                 executor: {err}"
+            ))
+        })
 }
 
 /// The command that runs the manager harness for a hosted
@@ -791,6 +797,123 @@ fn build_agent_arg_plan(
         stdin_prompt,
         prompt_dir,
     }
+}
+
+/// The capability this executor advertises in its `Hello` because
+/// [`InVmLocalServices::execute_agent`] delivers an `ExecuteAgent`'s
+/// `prompt_snapshot` (`sessions.prompt_snapshot`, Executor-Enrollment.md
+/// §6.8): the hub places a session whose prompt it assembles only on an
+/// executor that advertises it, `Available`. The enrollment daemon adds it
+/// before the manifest merge, so a manifest override can force-disable it.
+pub fn prompt_snapshot_feature() -> ah_domain_types::executor_features::FeatureDescriptor {
+    use ah_domain_types::executor_features::{
+        FeatureDescriptor, FeatureHealth, FeatureScope, canonical,
+    };
+    FeatureDescriptor {
+        name: canonical::SESSIONS_PROMPT_SNAPSHOT.clone(),
+        version: ah_executor_control_proto::PROMPT_SNAPSHOT_FEATURE_VERSION.to_string(),
+        attributes: std::collections::BTreeMap::new(),
+        scope: FeatureScope::SystemWide,
+        health: FeatureHealth::Available,
+    }
+}
+
+/// What an agent receives of the session's server-assembled prompt
+/// (Enabled-Practices EP2, `specs/Enabled-Practices.md` § "Prompt
+/// assembly"): the system text for the agent's own system-prompt channel,
+/// and its first user turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DeliveredPrompt {
+    /// The system text and whether it is appended (`--append-system-prompt`)
+    /// rather than replacing the agent's own (`--system-prompt`); `None` when
+    /// the agent has no such channel, or there is no snapshot.
+    system_prompt: Option<(String, bool)>,
+    /// The first user turn: the task prompt, preceded by the system text when
+    /// the agent has no channel for it and by the task fragments.
+    prompt: Option<String>,
+}
+
+/// Deliver `snapshot` (the JSON document `ExecuteAgent.prompt_snapshot`
+/// carries) to `agent` with the task `prompt`, exactly as a local launcher's
+/// `--prompt-snapshot` does (`ah_cli::agent::start`'s `build_agent_config`):
+/// the system text on the channel the agent has, else in front of the first
+/// user turn, and the task fragments in front of the first user turn. With no
+/// snapshot the prompt is delivered as given.
+///
+/// # Errors
+///
+/// [`PullRpcError::prompt_snapshot_refused`] when the snapshot does not
+/// verify (malformed, an unknown format or delivery, a system text that does
+/// not match its hash), when the agent cannot be identified (so no one can
+/// tell which channel carries the text), and when the snapshot has text for a
+/// first user turn the run does not have: an agent started without its
+/// instructions is what assembly exists to prevent.
+fn deliver_prompt_snapshot(
+    snapshot: Option<&str>,
+    agent: Option<AgentSoftware>,
+    prompt: Option<&str>,
+) -> Result<DeliveredPrompt, PullRpcError> {
+    let Some(snapshot) = snapshot else {
+        return Ok(DeliveredPrompt {
+            system_prompt: None,
+            prompt: prompt.map(str::to_string),
+        });
+    };
+    let refused = |detail: String| {
+        PullRpcError::prompt_snapshot_refused(format!(
+            "execute_agent: the session's assembled prompt cannot be delivered: {detail}"
+        ))
+    };
+    let snapshot = ah_prompt_assembly::PromptSnapshot::from_json(snapshot)
+        .map_err(|err| refused(format!("{err:#}")))?;
+    let agent = agent.ok_or_else(|| {
+        refused("the agent is not one whose system-prompt channel is known".to_string())
+    })?;
+    let system_prompt =
+        snapshot.system_prompt_for(agent).map_err(|err| refused(format!("{err:#}")))?;
+    let prompt = match prompt {
+        Some(prompt) => Some(
+            snapshot
+                .compose_first_turn_for(agent, prompt)
+                .map_err(|err| refused(format!("{err:#}")))?,
+        ),
+        None => {
+            if snapshot
+                .first_turn_preamble_for(agent)
+                .map_err(|err| refused(format!("{err:#}")))?
+                .is_some()
+            {
+                return Err(refused(
+                    "the run has no first user turn to carry the session's instructions"
+                        .to_string(),
+                ));
+            }
+            None
+        }
+    };
+    Ok(DeliveredPrompt {
+        system_prompt,
+        prompt,
+    })
+}
+
+/// `plan` with the session's system text on the agent's own channel, in front
+/// of every other argument (the flags of `AgentSoftware::
+/// supports_{append,replace}_system_prompt`, as the Claude Code adapter passes
+/// them: `crates/ah-agents/src/claude.rs`).
+fn with_system_prompt(
+    mut plan: AgentArgPlan,
+    system_prompt: Option<&(String, bool)>,
+) -> AgentArgPlan {
+    if let Some((text, append)) = system_prompt {
+        let flag = if *append {
+            "--append-system-prompt"
+        } else {
+            "--system-prompt"
+        };
+        plan.args.splice(0..0, [flag.to_string(), text.clone()]);
+    }
+    plan
 }
 
 fn wrap_agent_command_with_prompt_stdin(
@@ -1114,6 +1237,165 @@ fn session_run_as_on_unix(
             })
         }
     }
+}
+
+/// The account this executor runs its agent sessions as when no request
+/// decides it, and how to run a command as it: the subject of the
+/// session-root probe (`crate::server::session_root_probe`,
+/// `specs/Executor-Enrollment.md` §3.1.1).
+///
+/// Decided exactly as [`session_run_as`] decides it with no workspace (so a
+/// workspace-scoped `agent-session-user` is not seen), but without its
+/// fail-closed warning: a host whose session account depends on the request
+/// is reported as such, not logged as a refused session.
+pub(crate) struct SessionAccountForReport {
+    account: String,
+    superuser: bool,
+    /// Unix: how to run a command as the account. `None`: the daemon's own
+    /// user is the account.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    wrapper: Option<AgentPrivilegeWrapper>,
+}
+
+impl SessionAccountForReport {
+    /// The account's name.
+    pub(crate) fn account(&self) -> &str {
+        &self.account
+    }
+
+    /// Whether the account is the superuser (uid 0) under any name.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn is_superuser(&self) -> bool {
+        self.superuser
+    }
+
+    /// The `sudo` binary, when this host has one.
+    #[cfg(unix)]
+    pub(crate) fn sudo_binary(&self) -> Option<String> {
+        select_sudo_binary(SUDO_BINARY_CANDIDATES).map(|path| path.display().to_string())
+    }
+
+    /// The command that lists the account's `sudo` rules without prompting:
+    /// `sudo -n -l` as the account itself (directly when it is the daemon's
+    /// own user, through the privilege-drop wrapper from the `ah-enroll`
+    /// service account), or `sudo -n -l -U <account>` from a root daemon,
+    /// which may list any account's rules.
+    #[cfg(unix)]
+    pub(crate) fn sudo_listing_argv(&self, sudo: &str) -> (String, Vec<String>) {
+        let own = vec![sudo.to_string(), "-n".to_string(), "-l".to_string()];
+        match &self.wrapper {
+            Some(AgentPrivilegeWrapper::DirectDrop { user, .. }) => (
+                sudo.to_string(),
+                vec![
+                    "-n".to_string(),
+                    "-l".to_string(),
+                    "-U".to_string(),
+                    user.clone(),
+                ],
+            ),
+            Some(_) | None => self.as_account(own),
+        }
+    }
+
+    /// `argv` run as the account.
+    #[cfg(unix)]
+    pub(crate) fn as_account(&self, mut argv: Vec<String>) -> (String, Vec<String>) {
+        match &self.wrapper {
+            Some(target) => drop_privs_command_for(target, argv),
+            None => {
+                let program = argv.remove(0);
+                (program, argv)
+            }
+        }
+    }
+}
+
+/// Resolve [`SessionAccountForReport`]; the error explains why no account
+/// resolves without a request.
+pub(crate) fn session_account_for_report() -> Result<SessionAccountForReport, String> {
+    let configured = session_identity::configured_agent_session_user(None);
+    #[cfg(unix)]
+    {
+        let daemon = session_identity::unix_daemon_account();
+        let decision = session_identity::decide_unix_session_account(
+            daemon,
+            configured.as_deref(),
+            session_identity::unix_account_named,
+            || {
+                Err(
+                    ah_core::session_identity::SessionIdentityError::Unresolvable {
+                        reason: "it is the requesting user or the workspace owner".to_string(),
+                    },
+                )
+            },
+            |_, _| Ok(()),
+        )
+        .map_err(|err| err.to_string())?;
+        match decision {
+            session_identity::UnixSessionAccount::DaemonUser => {
+                let uid = nix::unistd::geteuid();
+                let name = nix::unistd::User::from_uid(uid)
+                    .ok()
+                    .flatten()
+                    .map(|user| user.name)
+                    .unwrap_or_else(|| uid.to_string());
+                Ok(SessionAccountForReport {
+                    account: name,
+                    superuser: uid.is_root(),
+                    wrapper: None,
+                })
+            }
+            session_identity::UnixSessionAccount::Switch { account, .. } => {
+                Ok(SessionAccountForReport {
+                    superuser: account.is_superuser,
+                    wrapper: agent_privilege_wrapper_for(daemon, &account),
+                    account: account.name,
+                })
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let configured = configured.map(|name| name.trim().to_string()).filter(|n| !n.is_empty());
+        let account = match configured {
+            Some(name) => name,
+            None if !session_identity::daemon_service_account().is_service() => {
+                current_windows_account()
+                    .ok_or_else(|| "this process's account name is unknown".to_string())?
+            }
+            None => {
+                return Err(
+                    "this daemon is a machine service and `agent-session-user` is not set, so \
+                     it is the requesting user or the workspace owner"
+                        .to_string(),
+                );
+            }
+        };
+        Ok(SessionAccountForReport {
+            account,
+            superuser: false,
+            wrapper: None,
+        })
+    }
+}
+
+/// This process's account, as `DOMAIN\name` when it is not a local account.
+#[cfg(not(unix))]
+fn current_windows_account() -> Option<String> {
+    let name = std::env::var("USERNAME").ok().filter(|n| !n.is_empty())?;
+    let domain = std::env::var("USERDOMAIN").ok().filter(|d| !d.is_empty());
+    let computer = std::env::var("COMPUTERNAME").ok();
+    // A local account's domain is the computer name, which Windows compares
+    // case-insensitively.
+    let local = |domain: &str| {
+        computer
+            .as_deref()
+            .is_some_and(|computer| computer.eq_ignore_ascii_case(domain))
+    };
+    Some(match domain {
+        Some(domain) if !local(&domain) => format!("{domain}\\{name}"),
+        _ => name,
+    })
 }
 
 /// The drop-privs target for the ancillary Unix helpers (`git`, session-file
@@ -2023,6 +2305,41 @@ fn ensure_launch_env(env_vars: &mut Vec<(String, String)>, key: &str, value: &st
     env_vars.push((key.to_string(), value.to_string()));
 }
 
+/// Bind the agent to the session this executor runs it as, and return the
+/// variables its recorder must withhold (`PassthroughRecorderConfig::env_remove`).
+///
+/// The recorder's child starts from this daemon's own environment, and the
+/// daemon may have been started from inside another Agent Harbor session (an
+/// agent that ran `ah login` spawned it), so it can carry that session's
+/// `AH_SESSION_ID`, fork endpoint, supervisor socket, task-manager socket and
+/// notification endpoints. An agent's `ah` commands default to them
+/// (`specs/Agent-Notification-Channel.md`), so inherited ones would make them
+/// act on another session. A placed agent is therefore given what a local
+/// `ah agent start` gives its agent: every variable that launch scrubs
+/// ([`crate::agent::start::INTERNAL_ENV_VARS`], the daemon locators such as
+/// `AH_HOME` included, for the same reasons — DS-159/DS-167: an agent's test
+/// suite must not reach the daemon running it) is withheld. `session_id`, when
+/// the request names one, is set explicitly as `AH_SESSION_ID`, which wins
+/// over the withholding; a request that names no session (the VM fallback id
+/// names none) gets no `AH_SESSION_ID` at all.
+fn bind_placed_session_identity_env(
+    env_vars: &mut Vec<(String, String)>,
+    session_id: Option<&str>,
+) -> Vec<String> {
+    if let Some(session_id) = session_id {
+        upsert_launch_env(env_vars, "AH_SESSION_ID", session_id.to_string());
+    }
+    crate::agent::start::INTERNAL_ENV_VARS
+        .iter()
+        // The fork endpoint is not in that list (a local launch sets its own),
+        // but an inherited one is the launching session's just the same.
+        .chain(std::iter::once(
+            &crate::session_fork::ENV_SESSION_FORK_SOCKET,
+        ))
+        .map(|key| (*key).to_string())
+        .collect()
+}
+
 fn ensure_agent_git_identity_env(env_vars: &mut Vec<(String, String)>) {
     ensure_launch_env(env_vars, "GIT_AUTHOR_NAME", "Agent Harbor Agent");
     ensure_launch_env(env_vars, "GIT_AUTHOR_EMAIL", "agent@agent-harbor.local");
@@ -2448,6 +2765,120 @@ const INVALID_SESSION_ID_PLACEHOLDER: &str = "__invalid_session_id__";
 /// Kept as a local helper (rather than importing the equivalent from
 /// `ah_rest_server::ahr_events`) so the in-VM daemon does not have to pull
 /// the REST server crate into its runtime graph solely for a validator.
+/// Create the scratch workspace of a session the hub names no working
+/// directory for ([`ah_core::scratch_workspace`]): `<scratch root>/<session>`
+/// owned by this daemon's account, or, for a session that drops to another
+/// account, under that account's own data directory
+/// (`~/.local/share/agent-harbor/scratch-workspaces/<session>`), created
+/// through the same drop-privs wrapper the agent runs under so the agent
+/// owns it.
+async fn create_executor_scratch_workspace(
+    session_id: &str,
+    drop_target: Option<&AgentPrivilegeWrapper>,
+) -> Result<PathBuf, PullRpcError> {
+    let Some(target) = drop_target else {
+        let root = ah_core::scratch_workspace::scratch_workspaces_root();
+        return ah_core::scratch_workspace::create_scratch_workspace(&root, session_id).map_err(
+            |err| {
+                PullRpcError::internal(format!(
+                    "create a scratch workspace for session '{session_id}' under {}: {err}",
+                    root.display()
+                ))
+            },
+        );
+    };
+    if !is_safe_session_id_component(session_id) {
+        return Err(PullRpcError::bad_request(format!(
+            "session id '{session_id}' is not a safe path component"
+        )));
+    }
+    let home = match target {
+        AgentPrivilegeWrapper::DirectDrop { home, .. }
+        | AgentPrivilegeWrapper::SudoDrop { home, .. } => home,
+    };
+    let path = home.join(".local/share/agent-harbor/scratch-workspaces").join(session_id);
+    let child_command = vec![
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        "umask 077; mkdir -p -- \"$1\"".to_string(),
+        "ah-create-scratch-workspace".to_string(),
+        path.display().to_string(),
+    ];
+    let (program, args) = drop_privs_command_for(target, child_command);
+    let output = tokio::process::Command::new(&program)
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .await
+        .map_err(|err| {
+            PullRpcError::internal(format!(
+                "spawn the scratch workspace creation through drop-privs-exec: {err}"
+            ))
+        })?;
+    if !output.status.success() {
+        return Err(PullRpcError::internal(format!(
+            "create the scratch workspace {} as the session account failed ({}): {}",
+            path.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(path)
+}
+
+/// The recorder socket a session this executor runs listens on, so the
+/// terminal attach the daemon serves on its fleet connection reaches it
+/// (`crate::agent::enroll::executor_session_socket_path`, the path the attach
+/// stream looks up).
+///
+/// `None` — the session runs without an attach socket, and an attach is
+/// answered "no session here" — when no socket directory is known, when the
+/// directory cannot be created owner-only, or when the path would not fit a
+/// Unix socket address (`sun_path`, 104 bytes on macOS, 108 on Linux): a
+/// socket the recorder could not bind would fail the whole session, and
+/// attach is not worth that.
+fn attachable_session_socket(session_id: &str) -> Option<PathBuf> {
+    /// The smaller of the platforms' `sun_path` sizes, less its terminator.
+    const MAX_SOCKET_PATH_BYTES: usize = 103;
+    let path = crate::agent::enroll::executor_session_socket_path(session_id)?;
+    if path.as_os_str().len() > MAX_SOCKET_PATH_BYTES {
+        warn!(
+            component = "in-vm-local-services",
+            session_id = %session_id,
+            path = %path.display(),
+            "the session's attach socket path is too long for a Unix socket; \
+             the session runs without one and cannot be attached to"
+        );
+        return None;
+    }
+    let dir = path.parent()?;
+    let created = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir_all(dir)
+        }
+    };
+    if let Err(error) = created {
+        warn!(
+            component = "in-vm-local-services",
+            session_id = %session_id,
+            dir = %dir.display(),
+            error = %error,
+            "cannot create the session socket directory; the session runs without an \
+             attach socket"
+        );
+        return None;
+    }
+    Some(path)
+}
+
 fn is_safe_session_id_component(session_id: &str) -> bool {
     if session_id.is_empty() {
         return false;
@@ -2471,6 +2902,23 @@ fn is_safe_session_id_component(session_id: &str) -> bool {
     matches!(first, Some(std::path::Component::Normal(_)))
 }
 
+/// The recordings root a guest runner set for this process
+/// ([`set_recordings_root_override`]).
+static RECORDINGS_ROOT_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Keep every session recording of this process below `root` (Batch K2c): a
+/// guest runner (`ah server guest-runner serve`) keeps its session's recording
+/// on the guest's own disk, never where a host daemon would. Only the first
+/// call takes effect; a host daemon never makes one.
+pub fn set_recordings_root_override(root: PathBuf) {
+    let _ = RECORDINGS_ROOT_OVERRIDE.set(root);
+}
+
+/// The recordings root a guest runner set ([`set_recordings_root_override`]).
+pub fn recordings_root_override() -> Option<&'static std::path::Path> {
+    RECORDINGS_ROOT_OVERRIDE.get().map(PathBuf::as_path)
+}
+
 /// SC8: best-effort recordings directory inside the VM.
 ///
 /// Prefers `/var/lib/ah/recordings/<session_id>` so the recordings
@@ -2485,12 +2933,20 @@ fn is_safe_session_id_component(session_id: &str) -> bool {
 /// [`is_safe_session_id_component`]; this fallback exists so a bug or
 /// misrouted RPC that reaches this helper still cannot cause the daemon to
 /// create directories or read files outside the recordings root.
+///
+/// A guest runner's override ([`set_recordings_root_override`]) replaces
+/// both roots.
 fn pick_recordings_dir(session_id: &str) -> PathBuf {
     let safe_component: &str = if is_safe_session_id_component(session_id) {
         session_id
     } else {
         INVALID_SESSION_ID_PLACEHOLDER
     };
+    if let Some(root) = recordings_root_override() {
+        let dir = root.join(safe_component);
+        let _ = std::fs::create_dir_all(&dir);
+        return dir;
+    }
     let canonical = PathBuf::from("/var/lib/ah/recordings").join(safe_component);
     if std::fs::create_dir_all(&canonical).is_ok() {
         return canonical;
@@ -3853,15 +4309,22 @@ fn native_session_file_matches_launch_filters(
     expected_cwd: Option<&Path>,
     session_start_cutoff: Option<std::time::SystemTime>,
 ) -> bool {
-    let agent_type = match agent {
-        AgentSoftware::Claude => ah_core::observed_events::AgentType::ClaudeCode,
-        AgentSoftware::Codex => ah_core::observed_events::AgentType::Codex,
-        AgentSoftware::Goose => ah_core::observed_events::AgentType::Goose,
-        AgentSoftware::Opencode => ah_core::observed_events::AgentType::OpenCode,
-        AgentSoftware::Grok => ah_core::observed_events::AgentType::Grok,
-        AgentSoftware::Copilot => ah_core::observed_events::AgentType::Copilot,
-        AgentSoftware::AntiGravity => ah_core::observed_events::AgentType::AntiGravity,
-        _ => return expected_cwd.is_none() && session_start_cutoff.is_none(),
+    // The canonical conversion, for the agents whose native session files
+    // this upload discovers (`native_session_file_belongs_to_agent`).
+    use ah_core::observed_events::AgentType;
+    let Some(agent_type) = AgentType::from_software(agent).filter(|agent_type| {
+        matches!(
+            agent_type,
+            AgentType::ClaudeCode
+                | AgentType::Codex
+                | AgentType::Goose
+                | AgentType::OpenCode
+                | AgentType::Grok
+                | AgentType::Copilot
+                | AgentType::AntiGravity
+        )
+    }) else {
+        return expected_cwd.is_none() && session_start_cutoff.is_none();
     };
     match (expected_cwd, session_start_cutoff) {
         (Some(expected_cwd), Some(cutoff)) => {
@@ -4383,6 +4846,7 @@ fn rest_session_event_kind_tag(event: &RestSessionEvent) -> u8 {
         | RestSessionEvent::SessionEnded(_)
         | RestSessionEvent::ProxyCredentialRotated(_)
         | RestSessionEvent::ProxyRateLimitAbsorbed(_)
+        | RestSessionEvent::SpendWarning(_)
         | RestSessionEvent::DispatcherRestarted(_)
         | RestSessionEvent::AntiHaltingResumeConfirmed(_)
         | RestSessionEvent::SessionLeadershipMigrated(_)
@@ -4390,10 +4854,26 @@ fn rest_session_event_kind_tag(event: &RestSessionEvent) -> u8 {
         | RestSessionEvent::Participant(_)
         | RestSessionEvent::ContextInjection(_)
         | RestSessionEvent::LoginRequired(_)
+        | RestSessionEvent::ApprovalRequired(_)
         | RestSessionEvent::SessionWaitingForRateLimitReset(_)
         | RestSessionEvent::SessionRateLimitWaitCompleted(_)
         | RestSessionEvent::SessionAccountSwitched(_)
-        | RestSessionEvent::PriorityChanged(_) => EVENT_TAG_SESSION_INFO,
+        | RestSessionEvent::PriorityChanged(_)
+        | RestSessionEvent::LlmTrafficCapReached(_)
+        | RestSessionEvent::ProxySilence(_)
+        | RestSessionEvent::InvestigationVerdict(_)
+        | RestSessionEvent::SessionAwaitingInputKind(_)
+        | RestSessionEvent::SessionActivityObservation(_)
+        | RestSessionEvent::SessionGitCommitAttributed(_)
+        | RestSessionEvent::SessionPullRequestAttributed(_)
+        | RestSessionEvent::SessionRepoInventorySample(_)
+        | RestSessionEvent::SessionGitCommitPatchId(_)
+        | RestSessionEvent::SessionGitCommitMessageDigest(_)
+        | RestSessionEvent::SessionDeepResearchCompleted(_)
+        | RestSessionEvent::AgentSessionReport(_)
+        | RestSessionEvent::LlmUsageTiming(_)
+        | RestSessionEvent::AgentCacheReport(_) => EVENT_TAG_SESSION_INFO,
+        RestSessionEvent::LlmTraffic(_) => EVENT_TAG_AGENT_MESSAGE,
         RestSessionEvent::LinkSpans(_) => EVENT_TAG_LINK_SPANS,
         RestSessionEvent::SubAgent(_) | RestSessionEvent::Delegation(_) => EVENT_TAG_SESSION_INFO,
         RestSessionEvent::Log(_)
@@ -4401,6 +4881,7 @@ fn rest_session_event_kind_tag(event: &RestSessionEvent) -> u8 {
         | RestSessionEvent::Thought(_)
         | RestSessionEvent::Plan(_)
         | RestSessionEvent::LlmRequest(_)
+        | RestSessionEvent::LlmUsage(_)
         | RestSessionEvent::ContextFiles(_) => EVENT_TAG_AGENT_MESSAGE,
     }
 }
@@ -4452,7 +4933,7 @@ impl LocalServices for InVmLocalServices {
         let context = crate::server::archived_resume_executor::ExecutorResumeContext {
             executor: &executor,
             server_url: self.server_url.as_deref(),
-            credentials: self.recording_credentials.as_ref(),
+            credentials: self.recording_credentials.as_deref(),
             check_cwd: &check_cwd,
             runs_as_daemon: &runs_as_daemon,
         };
@@ -4483,21 +4964,35 @@ impl LocalServices for InVmLocalServices {
         }
     }
 
+    /// Host mode's answer to `EndSession` (D8): nothing on disk is released.
+    /// The session's per-run state (its working-directory registration, its
+    /// AgentHarborFS branch handle, its recorder) is released when its agent
+    /// exits, and a run still going keeps it. Its workspace, its snapshots and
+    /// its recording are kept exactly as before `EndSession` existed: a host
+    /// that runs sessions itself never deletes a user's workspace when the
+    /// server says the session ended.
+    async fn end_session(&self, session_id: &str) -> Result<(), PullRpcError> {
+        debug!(
+            component = "in-vm-local-services",
+            session_id, "the server ended the session; host mode keeps its workspace"
+        );
+        Ok(())
+    }
+
     async fn get_session_diff(&self, session_id: &str) -> Result<SessionDiffPayload, PullRpcError> {
         // SC9: resolve the session's working directory. The map is
-        // populated by `execute_agent`; sessions that never invoked
-        // execute_agent on THIS dispatcher (e.g. an SC8 host-side
-        // session that uploaded recordings only) fall back to the
-        // daemon's configured default cwd.
+        // populated by `execute_agent`. A session that never ran on THIS
+        // executor has no workspace here: answering the diff of the default
+        // workspace would report another session's changes as its own
+        // (Self-Hosted-Fleet M20), so it is not found.
         let cwd = {
             let guard = self.session_workdirs.read().await;
             guard.get(session_id).cloned()
         }
-        .or_else(|| self.default_cwd.clone())
         .ok_or_else(|| {
             PullRpcError::not_found(format!(
-                "in-VM diff: no working directory registered for session_id={session_id} \
-                 and no default_cwd configured"
+                "in-VM diff: session_id={session_id} did not run on this executor, so it has \
+                 no workspace here"
             ))
         })?;
 
@@ -5032,9 +5527,11 @@ impl LocalServices for InVmLocalServices {
         // A hosted deployment places `taskExecutor.engine: "manager-harness"`
         // work here as the `manager-harness` agent: this executor runs the
         // harness, never the hosted server.
-        let manager_harness = (request.agent == ah_executor_control_proto::MANAGER_HARNESS_AGENT)
-            .then(|| manager_harness_node(&ah_domain_types::NodejsInterpreter::Auto))
-            .transpose()?;
+        let manager_harness = if request.agent == ah_executor_control_proto::MANAGER_HARNESS_AGENT {
+            Some(manager_harness_node(&ah_domain_types::NodejsInterpreter::Auto).await?)
+        } else {
+            None
+        };
         let binary = if acp_agent_cmd.is_some() {
             locate_ah_binary().display().to_string()
         } else if let Some(nodejs) = manager_harness.as_ref() {
@@ -5042,7 +5539,24 @@ impl LocalServices for InVmLocalServices {
         } else {
             resolve_agent_binary(request.agent)
         };
+        // Enabled-Practices EP2: the session's server-assembled prompt,
+        // verified and delivered unchanged before anything is prepared. An
+        // external ACP agent has no system-prompt channel (the snapshot rides
+        // its first user turn, as `ah acp client --prompt-snapshot` delivers
+        // it); the manager harness is never sent one.
+        let delivery_agent = if acp_agent_cmd.is_some() {
+            Some(AgentSoftware::Acp)
+        } else if manager_harness.is_some() {
+            None
+        } else {
+            agent_software_from_binary(&binary).or_else(|| request.agent.parse().ok())
+        };
+        let delivered =
+            deliver_prompt_snapshot(request.prompt_snapshot, delivery_agent, request.prompt)?;
         let vm_id = self.vm_id.clone().unwrap_or_else(|| "unknown-vm".to_string());
+        // The session the request names, if any: the fallback id below names
+        // no real session, so it is never bound as the agent's `AH_SESSION_ID`.
+        let requested_session_id = request.session_id.as_ref().map(ToString::to_string);
         let session_id = request
             .session_id
             .map(ToString::to_string)
@@ -5164,7 +5678,8 @@ impl LocalServices for InVmLocalServices {
                     Some(credentials) => {
                         let credential = credentials.for_session(&session_id);
                         let initial = credential.initial().await;
-                        AhrUploader::new_with_renewal(url, recordings_root, initial, credential)
+                        let renewal: Arc<dyn ah_rest_client::CredentialRenewal> = credential;
+                        AhrUploader::new_with_renewal(url, recordings_root, initial, renewal)
                     }
                     None => AhrUploader::new(url, recordings_root),
                 };
@@ -5268,6 +5783,25 @@ impl LocalServices for InVmLocalServices {
             env_vars.push(("LOGNAME".to_string(), user.clone()));
         }
 
+        // Self-Hosted-Fleet M14: a session the hub names no working directory
+        // for (a task without a repository) and that this executor has no
+        // default checkout for runs in a scratch workspace of its own,
+        // created now as the identity the session runs as, rather than in
+        // whatever directory this daemon happens to run in.
+        if cwd_override.is_none() {
+            let scratch =
+                create_executor_scratch_workspace(&session_id, drop_target.as_ref()).await?;
+            info!(
+                component = "in-vm-local-services",
+                session_id = %session_id,
+                workspace = %scratch.display(),
+                "the session names no working directory; it runs in a scratch workspace"
+            );
+            env_vars.push(("PWD".to_string(), scratch.display().to_string()));
+            self.session_workdirs.write().await.insert(session_id.clone(), scratch.clone());
+            cwd_override = Some(scratch);
+        }
+
         let agent_home = agent_home_for_credentials(drop_target.as_ref());
         if !request.credential_files.is_empty() {
             install_remote_credential_files(
@@ -5318,6 +5852,8 @@ impl LocalServices for InVmLocalServices {
             );
         }
         ensure_agent_git_identity_env(&mut env_vars);
+        let withheld_env =
+            bind_placed_session_identity_env(&mut env_vars, requested_session_id.as_deref());
         apply_agent_launch_env_overrides(&mut env_vars, &binary, request.non_interactive);
         if self.agentharborfs_sessions.read().await.contains_key(&session_id) {
             propagate_agentharborfs_interpose_launch_env(&mut env_vars, &session_id);
@@ -5534,7 +6070,7 @@ impl LocalServices for InVmLocalServices {
                 binary.clone(),
                 build_acp_client_arg_plan(
                     acp_agent_cmd,
-                    request.prompt,
+                    delivered.prompt.as_deref(),
                     request.model,
                     request.non_interactive,
                     request.fs_snapshots,
@@ -5545,7 +6081,7 @@ impl LocalServices for InVmLocalServices {
             let launch = manager_harness_launch(
                 nodejs,
                 &ah_core::task_executor::resolve_manager_harness_script(),
-                request.prompt,
+                delivered.prompt.as_deref(),
                 cwd_override.as_deref(),
                 request.credential_env,
                 std::env::var("AH_MANAGER_HARNESS_LLM_ENDPOINT").ok().as_deref(),
@@ -5553,11 +6089,14 @@ impl LocalServices for InVmLocalServices {
             env_vars.extend(launch.env);
             (launch.program.display().to_string(), launch.args)
         } else {
-            let agent_plan = build_agent_arg_plan(
-                &binary,
-                request.model,
-                request.prompt,
-                request.non_interactive,
+            let agent_plan = with_system_prompt(
+                build_agent_arg_plan(
+                    &binary,
+                    request.model,
+                    delivered.prompt.as_deref(),
+                    request.non_interactive,
+                ),
+                delivered.system_prompt.as_ref(),
             );
             if let Some(prompt) = agent_plan.stdin_prompt.as_deref() {
                 let prompt_dir = agent_plan.prompt_dir.ok_or_else(|| {
@@ -5690,11 +6229,16 @@ impl LocalServices for InVmLocalServices {
         };
 
         let output_buffer: Arc<StdMutex<Vec<u8>>> = Arc::new(StdMutex::new(Vec::new()));
+        // Self-Hosted-Fleet M14: the session's recorder listens where the
+        // attach stream this daemon serves on its fleet connection looks for
+        // it, so `ah session attach` through the hub reaches the session's PTY.
+        let session_socket_path = attachable_session_socket(&session_id);
         let config = PassthroughRecorderConfig {
             command: spawn_command,
             args: spawn_args,
             spawn_identity,
             env_vars,
+            env_remove: withheld_env,
             // M12: an unattended launch gets the proactive non-interactive
             // defaults, so every command the agent runs in the VM inherits
             // the prompt-suppressing environment
@@ -5703,7 +6247,15 @@ impl LocalServices for InVmLocalServices {
             // rather than going through `ah agent record`, so it carries the
             // request's own answer.
             non_interactive: request.non_interactive,
-            session_socket_path: None,
+            // The agent starts in its working directory. A session that drops
+            // to another account is moved there by the drop-privs wrapper,
+            // which this daemon's own account may not be able to enter.
+            cwd: if drop_target.is_none() {
+                cwd_override.clone()
+            } else {
+                None
+            },
+            session_socket_path,
             pty_cols: cols,
             pty_rows: rows,
             out_file: Some(ahr_path.clone()),
@@ -6762,6 +7314,7 @@ pub(crate) async fn spawn_session_mitm_proxy(
             profile: None,
             plaintext_artifacts: Some(true),
             record_llm_bodies: None,
+            ..Default::default()
         },
         ca_dir.join("plaintext"),
         Some("the in-VM local MITM capture service"),
@@ -6769,6 +7322,7 @@ pub(crate) async fn spawn_session_mitm_proxy(
     .map_err(|refusal| anyhow::anyhow!("SC21 A1: {refusal}"))?;
 
     let config = TlsMitmConfig {
+        spend_gate: None,
         listen_addr,
         ca_cert_path: ca_cert_path.clone(),
         ca_key_path: ca_key_path.clone(),
@@ -6779,6 +7333,7 @@ pub(crate) async fn spawn_session_mitm_proxy(
         event_tx: None,
         request_shield_runtime: None,
         response_rehydrator: None,
+        telemetry: None,
         shield_event_tx: None,
         pattern_event_tx: None,
         allowlist: None,
@@ -7699,6 +8254,7 @@ fn parse_unified_diff_files(diff: &str) -> Vec<serde_json::Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_process_output::ReliableOutput;
     use ah_rest_api_contract::SessionToolStatus;
 
     fn harness_credentials(entries: &[(&str, &str)]) -> Vec<AgentCredentialEnv> {
@@ -10160,6 +10716,155 @@ mod tests {
         );
     }
 
+    /// A prompt snapshot as the server records one (Enabled-Practices EP2):
+    /// the system text on `delivery`, and a task fragment.
+    fn ep2_snapshot(delivery: &str) -> String {
+        const SYSTEM: &str = "# EP2 base\n\nEP2-SYSTEM-TEXT";
+        serde_json::json!({
+            "format": ah_prompt_assembly::snapshot::PROMPT_SNAPSHOT_FORMAT,
+            "role": "implementation",
+            "tier": "lite",
+            "delivery": delivery,
+            "system_text": SYSTEM,
+            "system_sha256": ah_prompt_assembly::sha256_hex(SYSTEM),
+            "task_text": "EP2-TASK-FRAGMENT",
+            "base_reference": "ah-lib://AH-lite-system-prompt.md",
+            "role_reference": "ah-lib://roles/implementation/lite-prompt.md",
+        })
+        .to_string()
+    }
+
+    /// An executor delivers a server-assembled prompt as a local launcher's
+    /// `--prompt-snapshot` does: Claude Code gets the system text on its own
+    /// channel (`--append-system-prompt`, ahead of every other argument) and
+    /// the task fragment in front of its first user turn, which it reads from
+    /// standard input; an external ACP agent, which has no channel, gets the
+    /// system text and the task fragment in front of its first turn.
+    ///
+    /// @tag enabled-practices
+    /// @tag unit
+    #[test]
+    #[serial_test::parallel(env)]
+    fn execute_agent_delivers_the_prompt_snapshot_unchanged() {
+        let log_path = create_test_log("execute-agent-delivers-the-prompt-snapshot");
+        let snapshot = ep2_snapshot("append");
+
+        let claude = deliver_prompt_snapshot(
+            Some(&snapshot),
+            Some(AgentSoftware::Claude),
+            Some("Implement it."),
+        )
+        .unwrap_or_else(|err| panic!("delivery refused: {err:?}; log={}", log_path.display()));
+        let plan = with_system_prompt(
+            build_agent_arg_plan("claude", None, claude.prompt.as_deref(), true),
+            claude.system_prompt.as_ref(),
+        );
+        std::fs::write(
+            &log_path,
+            format!("claude={claude:?}\nargs={:?}\n", plan.args),
+        )
+        .expect("write the delivery test log");
+        assert_eq!(
+            &plan.args[..3],
+            [
+                "--append-system-prompt",
+                "# EP2 base\n\nEP2-SYSTEM-TEXT",
+                "--print"
+            ],
+            "log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            plan.stdin_prompt.as_deref(),
+            Some("EP2-TASK-FRAGMENT\n\nImplement it."),
+            "log={}",
+            log_path.display()
+        );
+
+        let replace = deliver_prompt_snapshot(
+            Some(&ep2_snapshot("replace")),
+            Some(AgentSoftware::Claude),
+            Some("Implement it."),
+        )
+        .expect("a replace delivery");
+        assert_eq!(
+            replace.system_prompt,
+            Some(("# EP2 base\n\nEP2-SYSTEM-TEXT".to_string(), false))
+        );
+
+        let acp = deliver_prompt_snapshot(
+            Some(&snapshot),
+            Some(AgentSoftware::Acp),
+            Some("Implement it."),
+        )
+        .expect("an ACP delivery");
+        assert_eq!(acp.system_prompt, None, "log={}", log_path.display());
+        let args = build_acp_client_arg_plan(
+            "claude-agent-acp",
+            acp.prompt.as_deref(),
+            None,
+            true,
+            None,
+            Path::new("/home/agent"),
+        )
+        .expect("the ACP bridge argv");
+        let prompt_at = args.iter().position(|arg| arg == "--prompt").expect("--prompt");
+        assert_eq!(
+            args[prompt_at + 1],
+            "# EP2 base\n\nEP2-SYSTEM-TEXT\n\nEP2-TASK-FRAGMENT\n\nImplement it.",
+            "log={}",
+            log_path.display()
+        );
+
+        let none = deliver_prompt_snapshot(None, None, Some("Implement it."))
+            .expect("no snapshot is delivered as given");
+        assert_eq!(none.system_prompt, None);
+        assert_eq!(none.prompt.as_deref(), Some("Implement it."));
+    }
+
+    /// A snapshot the executor cannot verify or deliver refuses the run with
+    /// `prompt_snapshot_refused` rather than start the agent without its
+    /// instructions: a system text that does not match its hash, an agent
+    /// whose channel is unknown, and a run with no first user turn to carry
+    /// the task fragment.
+    ///
+    /// @tag enabled-practices
+    /// @tag unit
+    #[test]
+    #[serial_test::parallel(env)]
+    fn execute_agent_refuses_a_prompt_snapshot_it_cannot_deliver() {
+        let log_path = create_test_log("execute-agent-refuses-a-prompt-snapshot");
+        let snapshot = ep2_snapshot("append");
+        let tampered = snapshot.replace("EP2-SYSTEM-TEXT", "EP2-TAMPERED");
+        let cases = [
+            (
+                "tampered",
+                tampered.as_str(),
+                Some(AgentSoftware::Claude),
+                Some("go"),
+            ),
+            ("unknown agent", snapshot.as_str(), None, Some("go")),
+            (
+                "no first turn",
+                snapshot.as_str(),
+                Some(AgentSoftware::Claude),
+                None,
+            ),
+        ];
+        for (case, json, agent, prompt) in cases {
+            let error = deliver_prompt_snapshot(Some(json), agent, prompt)
+                .expect_err("an undeliverable snapshot is refused");
+            std::fs::write(&log_path, format!("{case}: {error:?}\n"))
+                .expect("write the refusal test log");
+            assert_eq!(
+                error.code,
+                ah_executor_control_proto::PROMPT_SNAPSHOT_REFUSED_CODE,
+                "{case}; log={}",
+                log_path.display()
+            );
+        }
+    }
+
     #[test]
     #[serial_test::parallel(env)]
     fn build_agent_args_codex_disables_inner_sandbox() {
@@ -10282,6 +10987,7 @@ mod tests {
             credential_files: &[],
             credential_env: &[],
             output_files: &[],
+            prompt_snapshot: None,
         };
 
         let err = acp_agent_cmd_for_request(&request)
@@ -10816,8 +11522,12 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[serial_test::parallel(env)]
+    #[serial_test::serial(env)]
     async fn execute_agent_nonzero_exit_returns_captured_pty_tail() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        // A session given no working directory gets a scratch workspace under
+        // the user's Agent Harbor data directory: this test's own.
+        let _profile = crate::test_env::TestUserProfile::enter();
         let log_path = create_test_log("execute-agent-nonzero-pty-tail");
         let script_dir = tempfile::tempdir().expect("temp dir should be created");
         let script = script_dir.path().join("failing-agent.sh");
@@ -10841,6 +11551,7 @@ mod tests {
             credential_files: &[],
             credential_env: &[],
             output_files: &[],
+            prompt_snapshot: None,
         };
 
         let result = svc.execute_agent(req).await.expect("execute_agent should complete");
@@ -10879,11 +11590,12 @@ mod tests {
         std::os::unix::fs::symlink(&daemon, &link).expect("link");
         #[cfg(windows)]
         {
+            use ah_process_output::ReliableOutput;
             let made = std::process::Command::new("cmd")
                 .args(["/C", "mklink", "/J"])
                 .arg(&link)
                 .arg(&daemon)
-                .output()
+                .reliable_output()
                 .expect("run mklink");
             assert!(made.status.success(), "mklink /J failed");
         }
@@ -10921,6 +11633,7 @@ touch '{}'
                 credential_files: &[],
                 credential_env: &[],
                 output_files: &[],
+                prompt_snapshot: None,
             };
             let refused = svc.execute_agent(req).await.expect_err("an unserved cwd is refused");
             std::fs::write(
@@ -10993,6 +11706,7 @@ touch '{}'
             credential_files: &[],
             credential_env: &[],
             output_files: &[],
+            prompt_snapshot: None,
         };
         let refused = svc
             .execute_agent(req)
@@ -11062,6 +11776,7 @@ touch '{}'
             credential_files: &[],
             credential_env: &[],
             output_files: &[],
+            prompt_snapshot: None,
         };
         let svc = InVmLocalServices::new();
         let refused = {
@@ -11130,6 +11845,64 @@ touch '{}'
                 None
             );
         }
+    }
+
+    /// K2a: the session-root probe asks about the session account with
+    /// exactly that account's view: a root daemon lists its `sudo` rules with
+    /// `-U`, the `ah-enroll` service runs `sudo -n -l` as the account through
+    /// the drop-privs bridge, a user's own daemon (which is the account) runs
+    /// it directly, and the `doas` check always runs as the account.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_session_root_probe_asks_as_the_session_account() {
+        let report = |wrapper| SessionAccountForReport {
+            account: "agent".to_string(),
+            superuser: false,
+            wrapper,
+        };
+        let direct = || {
+            Some(AgentPrivilegeWrapper::DirectDrop {
+                user: "agent".to_string(),
+                home: PathBuf::from("/home/agent"),
+            })
+        };
+        let bridged = Some(AgentPrivilegeWrapper::SudoDrop {
+            user: "agent".to_string(),
+            home: PathBuf::from("/home/agent"),
+        });
+        let tail = |args: &[String], want: &[&str]| {
+            args.len() >= want.len() && args[args.len() - want.len()..] == *want
+        };
+
+        let (program, args) = report(direct()).sudo_listing_argv("/usr/bin/sudo");
+        assert_eq!(program, "/usr/bin/sudo");
+        assert_eq!(args, ["-n", "-l", "-U", "agent"]);
+
+        let (_, args) = report(bridged.clone()).sudo_listing_argv("/usr/bin/sudo");
+        assert!(
+            args.iter().any(|arg| arg == "drop-privs-exec")
+                && tail(&args, &["/usr/bin/sudo", "-n", "-l"]),
+            "{args:?}"
+        );
+
+        let (program, args) = report(None).sudo_listing_argv("/usr/bin/sudo");
+        assert_eq!(program, "/usr/bin/sudo");
+        assert_eq!(args, ["-n", "-l"]);
+
+        let doas =
+            || ["/usr/bin/doas", "-C", "/etc/doas.conf", "true"].map(str::to_string).to_vec();
+        for wrapper in [direct(), bridged] {
+            let (_, args) = report(wrapper).as_account(doas());
+            assert!(
+                args.iter().any(|arg| arg == "drop-privs-exec")
+                    && tail(&args, &["/usr/bin/doas", "-C", "/etc/doas.conf", "true"]),
+                "{args:?}"
+            );
+        }
+        let (program, args) = report(None).as_account(doas());
+        assert_eq!(program, "/usr/bin/doas");
+        assert_eq!(args, ["-C", "/etc/doas.conf", "true"]);
     }
 
     #[cfg(unix)]
@@ -12110,7 +12883,7 @@ diff --git a/y b/y
         // git, but dev sandboxes may not.
         if std::process::Command::new("git")
             .arg("--version")
-            .output()
+            .reliable_output()
             .map(|out| !out.status.success())
             .unwrap_or(true)
         {
@@ -12129,7 +12902,7 @@ diff --git a/y b/y
                 .arg("-C")
                 .arg(&cwd)
                 .args(args)
-                .output()
+                .reliable_output()
                 .expect("run git");
             assert!(
                 out.status.success(),
@@ -12211,7 +12984,7 @@ diff --git a/y b/y
             .arg("-C")
             .arg(&cwd)
             .args(["status", "--porcelain", "--", new_rel])
-            .output()
+            .reliable_output()
             .expect("git status");
         assert!(
             status.status.success(),
@@ -12485,7 +13258,7 @@ diff --git a/y b/y
                 .arg("-C")
                 .arg(&cwd)
                 .args(args)
-                .output()
+                .reliable_output()
                 .expect("run git");
             assert!(
                 out.status.success(),
@@ -12720,7 +13493,7 @@ diff --git a/y b/y
     fn make_repo() -> Option<(tempfile::TempDir, std::path::PathBuf)> {
         if std::process::Command::new("git")
             .arg("--version")
-            .output()
+            .reliable_output()
             .map(|out| !out.status.success())
             .unwrap_or(true)
         {
@@ -12733,7 +13506,7 @@ diff --git a/y b/y
                 .arg("-C")
                 .arg(&cwd)
                 .args(args)
-                .output()
+                .reliable_output()
                 .expect("run git");
             assert!(
                 out.status.success(),
@@ -12750,6 +13523,25 @@ diff --git a/y b/y
         Some((tmp, cwd))
     }
 
+    /// Self-Hosted-Fleet M20: a session that never ran on this executor (a
+    /// direct launch of the same host, or another executor's session) has no
+    /// workspace here. Its diff is not found — never the diff of the default
+    /// workspace, which would report another session's changes as its own.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn get_session_diff_of_a_session_that_did_not_run_here_is_not_found() {
+        let Some((_keep, cwd)) = make_repo() else {
+            return;
+        };
+        std::fs::write(cwd.join("README.md"), "someone else's change\n").expect("modify");
+        let services = InVmLocalServices::default().with_default_cwd(cwd.clone());
+        let err = services
+            .get_session_diff("a-session-launched-elsewhere")
+            .await
+            .expect_err("no workspace for a session that did not run here");
+        assert_eq!(err.code, "not_found", "{err:?}");
+    }
+
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn sc21_list_branches_enumerates_local_heads() {
@@ -12762,7 +13554,7 @@ diff --git a/y b/y
             .arg("-C")
             .arg(&cwd)
             .args(["branch", "feature-a"])
-            .output()
+            .reliable_output()
             .expect("branch");
         let payload = services.list_branches(None).await.expect("list ok");
         let names: Vec<&str> = payload.branches.iter().map(|b| b.id.as_str()).collect();
@@ -12921,7 +13713,7 @@ diff --git a/y b/y
             .arg("-C")
             .arg(&cwd)
             .args(["add", "other.txt"])
-            .output()
+            .reliable_output()
             .expect("git add");
         let payload = services.get_session_diff_path(session_id, "README.md").await.expect("diff");
         assert!(
@@ -12970,7 +13762,7 @@ diff --git a/y b/y
             .arg("-C")
             .arg(&cwd)
             .args(["status", "--porcelain", "--", new_rel])
-            .output()
+            .reliable_output()
             .expect("git status");
         assert!(
             status.status.success(),
@@ -13344,6 +14136,46 @@ diff --git a/y b/y
         assert_eq!(env.len(), 2);
     }
 
+    /// issues/2026-11-02-a-placed-agent-inherits-the-executor-daemons-ah-session-id.org:
+    /// the placed agent's `AH_SESSION_ID` is its own session (set explicitly,
+    /// so it wins over the withholding), the per-session variables a local
+    /// launch scrubs are withheld from what it inherits, the daemon locators
+    /// are not, and a request that names no session binds none.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_placed_agent_is_bound_to_its_own_session_not_an_inherited_one() {
+        let get = |env: &[(String, String)], key: &str| {
+            env.iter().filter(|(k, _)| k == key).map(|(_, v)| v.clone()).collect::<Vec<_>>()
+        };
+        let mut env = vec![(
+            "AH_SESSION_ID".to_string(),
+            "someone-elses-session".to_string(),
+        )];
+        let withheld = super::bind_placed_session_identity_env(&mut env, Some("placed-session-1"));
+        assert_eq!(get(&env, "AH_SESSION_ID"), ["placed-session-1"]);
+        // The per-session variables, and the daemon locators a local launch
+        // scrubs as well.
+        for key in [
+            "AH_SESSION_ID",
+            crate::session_fork::ENV_SESSION_FORK_SOCKET,
+            crate::supervisor_notify::ENV_SUPERVISOR_NOTIFY_SOCKET,
+            "AH_TASK_MANAGER_SOCKET",
+            "AH_HOME",
+            "AH_DAEMON_DB_PATH",
+        ] {
+            assert!(
+                withheld.iter().any(|k| k == key),
+                "{key} must be withheld: {withheld:?}"
+            );
+        }
+
+        // A request that names no session (the VM fallback id names none).
+        let mut env = Vec::new();
+        let withheld = super::bind_placed_session_identity_env(&mut env, None);
+        assert!(get(&env, "AH_SESSION_ID").is_empty());
+        assert!(withheld.iter().any(|k| k == "AH_SESSION_ID"));
+    }
+
     #[test]
     #[serial_test::parallel(env)]
     fn agent_git_identity_env_sets_defaults_without_overriding_launch_env() {
@@ -13550,8 +14382,12 @@ diff --git a/y b/y
     /// isn't running, but the no-daemon contract is what `execute_agent`
     /// relies on.
     #[test]
-    #[serial_test::parallel(env)]
+    #[serial_test::serial(env)]
     fn sc31_prepare_agentharborfs_session_falls_back_when_daemon_absent() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        // The provider takes the AgentHarborFS spawn lock beside the per-user
+        // mount point (`%LOCALAPPDATA%\AgentHarbor`): this test's own.
+        let _profile = crate::test_env::TestUserProfile::enter();
         let tmp = tempfile::tempdir().expect("tempdir");
         // Force a clean env: nothing in env should make the provider
         // accidentally see a daemon. On a host where the developer

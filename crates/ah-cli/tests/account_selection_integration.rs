@@ -25,6 +25,7 @@ use ah_credentials::{
     storage::save_registry,
     types::{Account, AccountRegistry, AccountStatus, AgentSoftware, RateLimitInfo},
 };
+use ah_process_output::ReliableOutput;
 use assert_cmd::prelude::*;
 use std::path::PathBuf;
 use std::process::Command;
@@ -84,6 +85,7 @@ fn config_for(home: &TempDir) -> CredentialsConfig {
         proxy_auto_switch: false,
         codex: Default::default(),
         entitlement: Default::default(),
+        minting: Default::default(),
         base_config_dir: None,
         ah_home_override: None,
     }
@@ -100,6 +102,7 @@ fn config_with_strategy(home: &TempDir, strategy: SelectionStrategy) -> Credenti
         proxy_auto_switch: false,
         codex: Default::default(),
         entitlement: Default::default(),
+        minting: Default::default(),
         base_config_dir: None,
         ah_home_override: None,
     }
@@ -152,28 +155,80 @@ fn agent_start_help_contains_account_flag() {
     }
 }
 
-/// Tests `ah agent start --account nonexistent` fails with appropriate error.
+/// A Git repository with one commit under `root`, for a launch that prepares
+/// a worktree of it.
+fn scratch_repository(root: &std::path::Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let repo = root.join("repo");
+    std::fs::create_dir_all(&repo)?;
+    std::fs::write(repo.join("README.md"), "scratch\n")?;
+    for args in [
+        &["init", "-q"][..],
+        &["add", "README.md"],
+        &[
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-q",
+            "-m",
+            "scratch",
+        ],
+    ] {
+        let output = Command::new("git").args(args).current_dir(&repo).reliable_output()?;
+        if !output.status.success() {
+            return Err(format!(
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+            .into());
+        }
+    }
+    Ok(repo)
+}
+
+/// Tests `ah agent start --account nonexistent` fails with appropriate error,
+/// and removes the Git worktree it prepared before the account lookup failed.
+///
+/// The launch prepares its workspace before it resolves the account. It runs
+/// in a scratch repository with its cache root (`AH_CACHE_HOME`,
+/// `XDG_CACHE_HOME`) in the same temporary directory, so the worktree is
+/// never registered in the agent-harbor checkout nor written into the
+/// developer's `~/.cache/ah/git-worktrees`, and the temporary directory
+/// removes both on any exit, a panic included. Before the launch removed its
+/// worktree on an early return, every run of this test left one there.
 #[test]
 fn agent_start_account_not_found_error() -> Result<(), Box<dyn std::error::Error>> {
     let home = TempDir::new()?;
     let cfg = config_for(&home);
+    let scratch = TempDir::new()?;
+    let repo = scratch_repository(scratch.path())?;
+    let cache = scratch.path().join("cache");
 
     // Create empty registry
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async { save_registry(&cfg, &AccountRegistry::new()).await.unwrap() });
 
     let mut cmd = ah_bin();
-    cmd.env("AH_HOME", home.path()).args([
-        "agent",
-        "start",
-        "--agent",
-        "codex", // Use a real agent type
-        "--account",
-        "nonexistent-account",
-        "--prompt",
-        "test",
-        "--non-interactive",
-    ]);
+    cmd.current_dir(&repo)
+        .env("AH_HOME", home.path())
+        .env("AH_CACHE_HOME", &cache)
+        .env("XDG_CACHE_HOME", &cache)
+        .args([
+            "agent",
+            "start",
+            "--agent",
+            "codex", // Use a real agent type
+            "--account",
+            "nonexistent-account",
+            "--fs-snapshots",
+            "git",
+            "--working-copy",
+            "worktree",
+            "--prompt",
+            "test",
+            "--non-interactive",
+        ]);
     let output = cmd.assert().failure().get_output().clone();
 
     let log_path = write_test_log("agent_start_account_not_found", &output.stderr);
@@ -184,6 +239,24 @@ fn agent_start_account_not_found_error() -> Result<(), Box<dyn std::error::Error
         panic!(
             "Missing account should report 'not found' error, got:\n{}",
             stderr
+        );
+    }
+
+    let worktrees = cache.join("ah").join("git-worktrees");
+    let left: Vec<PathBuf> = std::fs::read_dir(&worktrees)
+        .map(|entries| entries.filter_map(|entry| entry.ok().map(|entry| entry.path())).collect())
+        .unwrap_or_default();
+    let registered = Command::new("git")
+        .args(["worktree", "list", "--porcelain"])
+        .current_dir(&repo)
+        .reliable_output()?;
+    let registered = String::from_utf8_lossy(&registered.stdout);
+    let registered = registered.lines().filter(|line| line.starts_with("worktree ")).count();
+    if !left.is_empty() || registered != 1 {
+        report_log_on_failure(&log_path);
+        panic!(
+            "a launch that failed after preparing its Git worktree must remove it: \
+             left={left:?} registered_worktrees={registered}"
         );
     }
 

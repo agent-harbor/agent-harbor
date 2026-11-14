@@ -110,6 +110,7 @@ impl Mitm {
             event_tx: None,
             request_shield_runtime: None,
             response_rehydrator: None,
+            telemetry: None,
             shield_event_tx: None,
             pattern_event_tx: None,
             allowlist: None,
@@ -119,6 +120,7 @@ impl Mitm {
             capture_attribution: Default::default(),
             account_cache: Default::default(),
             monitor_bootstrap: None,
+            spend_gate: None,
             notification_injector: None,
             task_tracker: None,
             collection_mode: guard,
@@ -135,6 +137,9 @@ impl Mitm {
 
     fn client(&self, hosts: &[&str], http1_only: bool) -> reqwest::Client {
         let mut builder = reqwest::Client::builder()
+            // Connect straight to the local listener: an ambient HTTPS_PROXY must
+            // not intercept the client.
+            .no_proxy()
             .use_rustls_tls()
             .tls_built_in_root_certs(false)
             .add_root_certificate(
@@ -289,6 +294,73 @@ async fn collection_mode_forwards_only_the_allow_list() {
     assert_eq!(read_report(&report).expect("report"), expected);
     let text = std::fs::read_to_string(&report).expect("report text");
     assert!(!text.contains("beta=true") && !text.contains(ACCESS_TOKEN));
+}
+
+/// Send Codex's usage GET with its Luna Reserve opt-in, over HTTP/2 and
+/// HTTP/1.1, as the Codex TUI's `/status` does (it sets
+/// `supports_luna_reserve`), and return whether the fixture provider received
+/// the opt-in on each request (`None` when the request did not reach it).
+async fn codex_usage_with_the_opt_in(mitm: &Mitm, provider: &Provider) -> Vec<Option<bool>> {
+    use ah_account_limits::screens::CODEX_LUNA_RESERVE_HEADER;
+    use ah_cred_test_server::usage::UsageFixture;
+
+    let mut received = Vec::new();
+    for http1_only in [false, true] {
+        let before = provider.usage_calls("chatgpt");
+        let response = mitm
+            .client(HOSTS, http1_only)
+            .get("https://chatgpt.com/backend-api/wham/usage")
+            .bearer_auth(ACCESS_TOKEN)
+            .header("chatgpt-account-id", "account-fixture-al27-0002")
+            .header("X-OpenAI-Codex-Luna-Reserve", "1")
+            .send()
+            .await
+            .expect("usage call");
+        assert_eq!(response.status(), 200, "http1={http1_only}");
+        received.push((provider.usage_calls("chatgpt") > before).then(|| {
+            let headers = provider
+                .state
+                .usage_request_headers(UsageFixture::Chatgpt)
+                .expect("the fixture recorded the call");
+            // The other account-bound header still goes out unchanged.
+            assert!(
+                headers.iter().any(|header| header.name == "chatgpt-account-id"
+                    && header.value.as_deref() == Some("account-fixture-al27-0002")),
+                "{headers:?}"
+            );
+            headers.iter().any(|header| header.name == CODEX_LUNA_RESERVE_HEADER)
+        }));
+    }
+    received
+}
+
+/// AL27 (issue 2026-10-26, the Codex `/status` route): collection mode strips
+/// Codex's Luna Reserve opt-in from the usage GET the driven agent sends, on
+/// both HTTP versions, so a passive collection never opts the account in
+/// (`MAS-INV22`). The falsifying control: the same requests through the same
+/// MITM setup without collection mode, an agent's ordinary session, reach
+/// the provider with the agent's own header unchanged.
+#[tokio::test]
+async fn collection_mode_strips_the_reserve_opt_in_and_an_ordinary_session_keeps_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let provider = Provider::start().await;
+    let guard = Arc::new(CollectionGuard::new("codex", None).expect("guard"));
+    let collection = Mitm::start(dir.path(), &provider.url, HOSTS, Some(guard.clone())).await;
+    assert_eq!(
+        codex_usage_with_the_opt_in(&collection, &provider).await,
+        vec![Some(false), Some(false)],
+        "the usage GET is forwarded without the opt-in"
+    );
+    assert!(guard.refused().is_empty(), "the GET itself is allowed");
+    drop(collection);
+
+    let ordinary_dir = tempfile::tempdir().expect("tempdir");
+    let ordinary = Mitm::start(ordinary_dir.path(), &provider.url, HOSTS, None).await;
+    assert_eq!(
+        codex_usage_with_the_opt_in(&ordinary, &provider).await,
+        vec![Some(true), Some(true)],
+        "outside collection mode the agent's own header passes"
+    );
 }
 
 /// The falsifying control: the same session without collection mode reaches

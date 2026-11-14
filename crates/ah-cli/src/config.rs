@@ -195,11 +195,18 @@ pub struct Config {
 
     /// Manager Agent autonomy surface (`[manager]` section).
     ///
-    /// Today the only knob is `auto-answer`, the user-facing surface over the
-    /// Manager's internal `ConsentBoundary`. See
+    /// `auto-answer`, the user-facing surface over the Manager's internal
+    /// `ConsentBoundary`, and `auto-answer-timing`, when it evaluates. See
     /// `specs/Configuration.md` §"[manager] Section" and
     /// `specs/Agent-Question-Automation.md` §"Answering Policy".
     pub manager: Option<ManagerConfig>,
+
+    /// Three-part context and campaign Manager settings.
+    #[serde(default)]
+    pub manager_agent: Option<ah_config_types::llm_policy::ManagerAgentConfig>,
+    /// Server-started fleet Manager settings.
+    #[serde(default)]
+    pub fleet_manager: Option<ah_config_types::manager::FleetManagerConfig>,
 
     /// Named bundle declarations (`[bundles.<name>]` sections).
     ///
@@ -250,6 +257,16 @@ pub struct ManagerConfig {
     /// TOML: `[manager] auto-answer = ["questions", "permissions"]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_answer: Option<Vec<ah_domain_types::AutoAnswerCategory>>,
+
+    /// When the Manager evaluates a waiting item (`elapsed`,
+    /// `cache-deadline` or `earliest`).
+    ///
+    /// TOML: `[manager] auto-answer-timing = "cache-deadline"`. A plain
+    /// string, so a misspelled mode reaches
+    /// [`crate::auto_answer_timing::resolve_auto_answer_timing`], which names
+    /// the layer, instead of failing the whole document's deserialization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_answer_timing: Option<String>,
 }
 
 /// Default remote-session configuration for `ah task --remote`.
@@ -649,6 +666,16 @@ pub fn load_config_with_injected(
     load_config_in_workspace(repo_path, cli_config, cli_overrides, injected, workspace)
 }
 
+/// The configuration of the host's own layers — system, user, environment —
+/// with no workspace and no repository: what a process shared by every
+/// repository on the host (the daemon) reads its own settings from, so that
+/// the directory it happened to be started in decides nothing
+/// (`daemon.idle-timeout-secs`, the daemon's `[telemetry.otel]`).
+/// [`load_config`] would detect a workspace from the working directory.
+pub fn load_host_config() -> Result<ConfigResult> {
+    load_config_in_workspace(None, None, None, &[], None)
+}
+
 /// [`load_config_with_injected`] in an already-resolved workspace.
 ///
 /// The one resolution path. The workspace file of the selected source — and only
@@ -910,6 +937,16 @@ impl Config {
     /// Get Manager Agent configuration (`[manager]` section), if present.
     pub fn manager(&self) -> Option<&ManagerConfig> {
         self.manager.as_ref()
+    }
+
+    /// Three-part context and persistent campaign Manager settings.
+    pub fn manager_agent(&self) -> Option<&ah_config_types::llm_policy::ManagerAgentConfig> {
+        self.manager_agent.as_ref()
+    }
+
+    /// Server-started fleet Manager settings.
+    pub fn fleet_manager(&self) -> Option<&ah_config_types::manager::FleetManagerConfig> {
+        self.fleet_manager.as_ref()
     }
 
     /// The `manager.auto-answer` set from the merged config, if any layer set
@@ -1223,6 +1260,8 @@ mod tests {
             ah_lib_config: None,
             remote: None,
             manager: None,
+            manager_agent: None,
+            fleet_manager: None,
             bundles: None,
             extensions: None,
             branch: None,
@@ -2240,6 +2279,8 @@ editor = "vim"
             fuse_preflight: false,
             caches: false,
             proxy_state_dir: None,
+            skip_desktop: false,
+            checks: None,
             command: None,
         };
 
@@ -2820,6 +2861,380 @@ editor = "vim"
             match value {
                 Some(value) => std::env::set_var(key, value),
                 None => std::env::remove_var(key),
+            }
+        }
+    }
+
+    mod otel_presets {
+        //! OpenTelemetry-Observability-Export M4: the turnkey vendor presets
+        //! on the wire.
+        //!
+        //! Each preset's `[telemetry.otel]` table is read from a real user
+        //! configuration file (a trusted layer: OpenTelemetry M6 honours the
+        //! export settings only from trusted layers) through the layered
+        //! loader, its
+        //! credentials from an explicit environment, and a synthetic campaign
+        //! trace (`ah.campaign` -> `ah.session` -> `gen_ai.chat`, plus the
+        //! token and cost metrics measured inside the LLM span) runs through
+        //! the real exporter, shield and vendor mapping.
+        //!
+        //! Mocks, and why: `ah_otel::test_support::OtlpHttpReceiver` and
+        //! `OtlpGrpcReceiver`, in-process OTLP/HTTP and OTLP/gRPC collectors
+        //! (the two the milestone allows). The assertions are about the exact
+        //! headers, gRPC metadata, spans and metric exemplars a vendor's
+        //! endpoint would receive, and tests never contact a vendor.
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use ah_config_types::telemetry::OtelConfig;
+        use ah_otel::proto::tonic::trace::v1::Span;
+        use ah_otel::test_support::{
+            OtlpGrpcReceiver, OtlpHttpReceiver, exemplars_of, span_attribute, span_string_attribute,
+        };
+        use ah_otel::{ContentPolicy, KnownValueScanner, TelemetryEmitter, TelemetryShield};
+
+        /// The table the user's own configuration file resolves to through
+        /// the layered loader.
+        fn table_from_user(toml_text: &str) -> OtelConfig {
+            crate::telemetry::otel_table_from_resolved(
+                &crate::telemetry::tests::resolve_user_config(toml_text),
+            )
+            .expect("a valid table")
+            .expect("[telemetry.otel] is set")
+        }
+
+        type Lookup = Box<dyn Fn(&str) -> Option<String>>;
+
+        fn lookup(pairs: &[(&str, &str)]) -> Lookup {
+            let pairs: Vec<(String, String)> =
+                pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            Box::new(move |name| pairs.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone()))
+        }
+
+        /// Run the synthetic campaign trace through `table`'s exporter;
+        /// returns the LLM span's context.
+        async fn export_synthetic_trace(
+            table: &OtelConfig,
+            env: &dyn Fn(&str) -> Option<String>,
+        ) -> ah_otel::TraceContext {
+            let pipeline = ah_otel::launch::start_pipeline(table, "ah-cli", env)
+                .expect("the preset resolves")
+                .expect("enabled");
+            let canary = crate::telemetry::canary_secret();
+            let shield = TelemetryShield::ready(vec![Arc::new(
+                KnownValueScanner::new([(canary.clone(), "[REDACTED]".to_string())]).unwrap(),
+            )]);
+            let emitter = TelemetryEmitter::new(
+                Arc::clone(&pipeline),
+                shield,
+                ContentPolicy::from_config(table),
+            );
+            let (context, _) = crate::telemetry::emit_synthetic_campaign_trace(&emitter, &canary);
+            assert!(pipeline.flush(Duration::from_secs(20)).await, "flush");
+            let stats = pipeline.stats();
+            assert_eq!(stats.dropped_total(ah_otel::Signal::Spans), 0, "{stats:?}");
+            assert!(stats.exported_spans >= 3, "{stats:?}");
+            context
+        }
+
+        fn chat(spans: &[Span]) -> &Span {
+            spans
+                .iter()
+                .find(|s| s.name.starts_with("chat "))
+                .expect("the gen_ai.chat span")
+        }
+
+        fn string_array(span: &Span, key: &str) -> Vec<String> {
+            use ah_otel::proto::tonic::common::v1::any_value::Value;
+            match span_attribute(span, key) {
+                Some(Value::ArrayValue(array)) => array
+                    .values
+                    .iter()
+                    .filter_map(|v| match &v.value {
+                        Some(Value::StringValue(s)) => Some(s.clone()),
+                        _ => None,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            }
+        }
+
+        fn double(span: &Span, key: &str) -> Option<f64> {
+            use ah_otel::proto::tonic::common::v1::any_value::Value;
+            match span_attribute(span, key) {
+                Some(Value::DoubleValue(d)) => Some(*d),
+                _ => None,
+            }
+        }
+
+        fn header(headers: &axum::http::HeaderMap, name: &str) -> Option<String> {
+            headers.get(name).and_then(|v| v.to_str().ok()).map(str::to_string)
+        }
+
+        fn assert_exemplars_name(
+            requests: &[ah_otel::proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest],
+            context: &ah_otel::TraceContext,
+        ) {
+            for metric in ["gen_ai.client.token.usage", "ah.llm.cost.usd"] {
+                let exemplars = exemplars_of(requests, metric);
+                assert!(!exemplars.is_empty(), "{metric} carries no exemplar");
+                for exemplar in exemplars {
+                    assert_eq!(
+                        exemplar.trace_id,
+                        context.trace_id.to_bytes().to_vec(),
+                        "{metric}"
+                    );
+                    assert_eq!(
+                        exemplar.span_id,
+                        context.span_id.to_bytes().to_vec(),
+                        "{metric}"
+                    );
+                }
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn test_otel_vendor_presets_langfuse_datadog_grafana_honeycomb_wire_format() {
+            let status = tempfile::tempdir().unwrap();
+            let status_dir = status.path().to_string_lossy().into_owned();
+            let status_env = ("AH_TELEMETRY_STATUS_DIR", status_dir.as_str());
+
+            // --- Langfuse: OTLP/HTTP under `LANGFUSE_HOST`, Basic auth ---------
+            let langfuse = OtlpHttpReceiver::start().await;
+            let table = table_from_user(
+                "[telemetry.otel]\nenabled = true\npreset = \"langfuse\"\n\
+                 public_key_env = \"LANGFUSE_PUBLIC_KEY\"\nsecret_key_env = \"LANGFUSE_SECRET_KEY\"\n\
+                 include_prompts = true\nscheduled_delay_ms = 50\n",
+            );
+            let env = lookup(&[
+                ("LANGFUSE_PUBLIC_KEY", "pk-lf-wire"),
+                ("LANGFUSE_SECRET_KEY", "sk-lf-wire"),
+                ("LANGFUSE_HOST", langfuse.endpoint()),
+                status_env,
+            ]);
+            let context = export_synthetic_trace(&table, &env).await;
+            let paths = langfuse.request_paths();
+            assert!(
+                paths.iter().any(|p| p == "/api/public/otel/v1/traces"),
+                "{paths:?}"
+            );
+            for headers in langfuse.trace_request_headers() {
+                // base64("pk-lf-wire:sk-lf-wire")
+                assert_eq!(
+                    header(&headers, "authorization").as_deref(),
+                    Some("Basic cGstbGYtd2lyZTpzay1sZi13aXJl")
+                );
+            }
+            let spans = langfuse.spans();
+            let llm = chat(&spans);
+            let campaign = span_string_attribute(llm, "ah.campaign_id").unwrap().to_string();
+            assert_eq!(
+                span_string_attribute(llm, "langfuse.session.id"),
+                Some(campaign.as_str())
+            );
+            assert_eq!(double(llm, "langfuse.cost.total"), Some(0.00864));
+            let tags = string_array(llm, "langfuse.trace.tags");
+            assert!(tags.contains(&"implementer".to_string()) && tags.contains(&"M4".to_string()));
+            // The Generation's input: shielded like the event it copies.
+            let input = span_string_attribute(llm, "langfuse.observation.input").unwrap();
+            assert!(
+                input.contains("[REDACTED]") && !input.contains("ghp_ahcanary"),
+                "{input}"
+            );
+            for span in &spans {
+                assert_eq!(span.trace_id, context.trace_id.to_bytes().to_vec());
+            }
+            // Exemplars are the Grafana preset's, not Langfuse's.
+            let metrics = langfuse.metrics_requests();
+            assert!(exemplars_of(&metrics, "gen_ai.client.token.usage").is_empty());
+
+            // --- Datadog: direct intake key, LLM Observability mappings -------
+            for grpc in [false, true] {
+                let (endpoint, http, rpc) = if grpc {
+                    let receiver = OtlpGrpcReceiver::start().await;
+                    (receiver.endpoint().to_string(), None, Some(receiver))
+                } else {
+                    let receiver = OtlpHttpReceiver::start().await;
+                    (receiver.endpoint().to_string(), Some(receiver), None)
+                };
+                let protocol = if grpc { "otlp-grpc" } else { "otlp-http" };
+                let table = table_from_user(&format!(
+                    "[telemetry.otel]\nenabled = true\npreset = \"datadog\"\nprotocol = \"{protocol}\"\n\
+                     endpoint = \"{endpoint}\"\napi_key_env = \"DD_API_KEY\"\n\
+                     service_name = \"ah-wire-test\"\nscheduled_delay_ms = 50\n"
+                ));
+                let env = lookup(&[("DD_API_KEY", "dd-wire-key"), status_env]);
+                export_synthetic_trace(&table, &env).await;
+                let spans = match (&http, &rpc) {
+                    (Some(http), _) => {
+                        for headers in http.trace_request_headers() {
+                            assert_eq!(
+                                header(&headers, "dd-api-key").as_deref(),
+                                Some("dd-wire-key")
+                            );
+                        }
+                        http.spans()
+                    }
+                    (_, Some(rpc)) => {
+                        for request in rpc.trace_requests() {
+                            assert_eq!(
+                                request.metadata.get("dd-api-key").map(String::as_str),
+                                Some("dd-wire-key")
+                            );
+                        }
+                        rpc.spans()
+                    }
+                    _ => unreachable!(),
+                };
+                let llm = chat(&spans);
+                let campaign = span_string_attribute(llm, "ah.campaign_id").unwrap();
+                assert_eq!(
+                    span_string_attribute(llm, "dd.llmobs.ml_app"),
+                    Some("ah-wire-test")
+                );
+                assert_eq!(span_string_attribute(llm, "dd.session_id"), Some(campaign));
+                assert_eq!(
+                    span_string_attribute(llm, "dd.llmobs.agent_role"),
+                    Some("implementer")
+                );
+                assert_eq!(
+                    span_string_attribute(llm, "gen_ai.system"),
+                    Some("anthropic")
+                );
+            }
+
+            // --- Grafana: OTLP/gRPC with `X-Scope-OrgID`, trace exemplars -----
+            let grafana = OtlpGrpcReceiver::start().await;
+            let table = table_from_user(&format!(
+                "[telemetry.otel]\nenabled = true\npreset = \"grafana\"\nendpoint = \"{}\"\n\
+                 tenant_id = \"4242\"\nscheduled_delay_ms = 50\n",
+                grafana.endpoint()
+            ));
+            let context = export_synthetic_trace(&table, &lookup(&[status_env])).await;
+            for request in grafana.trace_requests() {
+                assert_eq!(
+                    request.metadata.get("x-scope-orgid").map(String::as_str),
+                    Some("4242")
+                );
+            }
+            let metrics: Vec<_> =
+                grafana.metrics_requests().into_iter().map(|r| r.message).collect();
+            assert_exemplars_name(&metrics, &context);
+            // Grafana Cloud over OTLP/HTTP: Basic auth from the instance id.
+            let cloud = OtlpHttpReceiver::start().await;
+            let table = table_from_user(&format!(
+                "[telemetry.otel]\nenabled = true\npreset = \"grafana\"\nprotocol = \"otlp-http\"\n\
+                 endpoint = \"{}\"\napi_key_env = \"GRAFANA_CLOUD_TOKEN\"\nscheduled_delay_ms = 50\n",
+                cloud.endpoint()
+            ));
+            let env = lookup(&[
+                ("GRAFANA_CLOUD_TOKEN", "glc-wire"),
+                ("GRAFANA_INSTANCE_ID", "77"),
+                status_env,
+            ]);
+            let context = export_synthetic_trace(&table, &env).await;
+            for headers in cloud.metric_request_headers() {
+                // base64("77:glc-wire")
+                assert_eq!(
+                    header(&headers, "authorization").as_deref(),
+                    Some("Basic Nzc6Z2xjLXdpcmU=")
+                );
+            }
+            assert_exemplars_name(&cloud.metrics_requests(), &context);
+
+            // --- Honeycomb: team and dataset headers, flat bubble-up columns --
+            for grpc in [false, true] {
+                let (endpoint, http, rpc) = if grpc {
+                    let receiver = OtlpGrpcReceiver::start().await;
+                    (receiver.endpoint().to_string(), None, Some(receiver))
+                } else {
+                    let receiver = OtlpHttpReceiver::start().await;
+                    (receiver.endpoint().to_string(), Some(receiver), None)
+                };
+                let protocol = if grpc { "otlp-grpc" } else { "otlp-http" };
+                let table = table_from_user(&format!(
+                    "[telemetry.otel]\nenabled = true\npreset = \"honeycomb\"\nprotocol = \"{protocol}\"\n\
+                     endpoint = \"{endpoint}\"\ndataset = \"agent-harbor\"\nscheduled_delay_ms = 50\n"
+                ));
+                let env = lookup(&[("HONEYCOMB_API_KEY", "hc-wire-key"), status_env]);
+                export_synthetic_trace(&table, &env).await;
+                let spans = match (&http, &rpc) {
+                    (Some(http), _) => {
+                        for headers in http.trace_request_headers() {
+                            assert_eq!(
+                                header(&headers, "x-honeycomb-team").as_deref(),
+                                Some("hc-wire-key")
+                            );
+                            assert_eq!(
+                                header(&headers, "x-honeycomb-dataset").as_deref(),
+                                Some("agent-harbor")
+                            );
+                        }
+                        http.spans()
+                    }
+                    (_, Some(rpc)) => {
+                        for request in rpc.trace_requests() {
+                            assert_eq!(
+                                request.metadata.get("x-honeycomb-team").map(String::as_str),
+                                Some("hc-wire-key")
+                            );
+                            assert_eq!(
+                                request.metadata.get("x-honeycomb-dataset").map(String::as_str),
+                                Some("agent-harbor")
+                            );
+                        }
+                        rpc.spans()
+                    }
+                    _ => unreachable!(),
+                };
+                let llm = chat(&spans);
+                assert_eq!(
+                    span_string_attribute(llm, "ah.cost.miss_reason"),
+                    Some("cold_start")
+                );
+                for key in [
+                    "ah.campaign_id",
+                    "ah.milestone_id",
+                    "ah.session_id",
+                    "ah.snapshot_provider",
+                ] {
+                    assert!(
+                        span_string_attribute(llm, key).is_some(),
+                        "{key} is a flat string column"
+                    );
+                }
+            }
+
+            // --- Negative control: a missing API-key variable fails validation,
+            // naming it ---------------------------------------------------------
+            for (toml_text, variable) in [
+                (
+                    "[telemetry.otel]\nenabled = true\npreset = \"langfuse\"\n\
+                     public_key_env = \"LANGFUSE_PUBLIC_KEY\"\nsecret_key_env = \"LANGFUSE_SECRET_KEY\"\n",
+                    "LANGFUSE_SECRET_KEY",
+                ),
+                (
+                    "[telemetry.otel]\nenabled = true\npreset = \"datadog\"\napi_key_env = \"DD_API_KEY\"\n",
+                    "DD_API_KEY",
+                ),
+                (
+                    "[telemetry.otel]\nenabled = true\npreset = \"honeycomb\"\napi_key_env = \"HONEYCOMB_API_KEY\"\n",
+                    "HONEYCOMB_API_KEY",
+                ),
+            ] {
+                let table = table_from_user(toml_text);
+                let env = lookup(&[("LANGFUSE_PUBLIC_KEY", "pk-only"), status_env]);
+                let error = ah_otel::ExporterSettings::from_config(&table, &env).unwrap_err();
+                assert!(error.to_string().contains(variable), "{error}");
+                // The recorder installs nothing, and `ah telemetry status` says why.
+                let refused = crate::telemetry::recorder_otel_setup_for(&table, &env).unwrap_err();
+                assert!(refused.to_string().contains(variable), "{refused}");
+                let described = ah_otel::status::ConfiguredExporter::describe(
+                    &table,
+                    ah_otel::launch::TableSource::Configured,
+                    &env,
+                );
+                assert!(described.error.unwrap_or_default().contains(variable));
             }
         }
     }

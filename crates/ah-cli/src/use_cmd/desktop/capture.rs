@@ -20,9 +20,11 @@
 
 #![allow(clippy::disallowed_methods)] // CLI command intentionally prints to stdout/stderr
 
+use ah_core::desktop_input::DesktopOp;
 use ah_domain_types::desktop_artifacts::{ArtifactEntry, ArtifactManifest, ArtifactType};
 #[cfg(target_os = "linux")]
 use ah_domain_types::desktop_session::DesktopSession;
+use ah_process_output::ReliableOutput;
 use anyhow::{Context, Result};
 use clap::Args;
 
@@ -335,7 +337,7 @@ fn detect_screen_dimensions(capture_env: &DesktopCaptureEnv) -> Option<[u32; 2]>
     // Try swaymsg first
     let mut command = std::process::Command::new("swaymsg");
     capture_env.apply_to_command(&mut command);
-    if let Ok(output) = command.args(["-t", "get_outputs", "--raw"]).output() {
+    if let Ok(output) = command.args(["-t", "get_outputs", "--raw"]).reliable_output() {
         if output.status.success() {
             if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
                 if let Some(arr) = val.as_array() {
@@ -379,6 +381,10 @@ impl ScreenshotArgs {
         if let Some(ga) = super::substrate::binding()? {
             return super::substrate::run_screenshot(&ga, &self).await;
         }
+        // GA7 / DMI-AREQ1: the daemon captures the screen under its own grant.
+        if super::daemon_input::routed() {
+            return self.run_routed().await;
+        }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = &self;
@@ -394,6 +400,31 @@ impl ScreenshotArgs {
         {
             self.run_linux().await
         }
+    }
+
+    /// GA7 / DMI-AREQ1: the capture is made by the daemon, which holds the
+    /// Screen Recording grant; this process only names the output file. The
+    /// output path is made absolute here, because the daemon's working
+    /// directory is not the caller's.
+    async fn run_routed(&self) -> Result<()> {
+        let output = super::daemon_input::absolute_output_path(&resolve_output(
+            &self.output,
+            "screenshot",
+            "png",
+        ))?;
+        let manifest: ArtifactManifest = super::daemon_input::perform_data(
+            DesktopOp::Screenshot {
+                region: self.region.clone(),
+                output: Some(output),
+            },
+            "the screenshot",
+        )
+        .await?;
+        manifest
+            .validate()
+            .map_err(|e| anyhow::anyhow!("the capture manifest is invalid: {e}"))?;
+        print_capture_manifest(&manifest, self.json, "Screenshot");
+        Ok(())
     }
 
     /// macOS — Computer-Use **M3.d**; see [`macos_capture_still`].
@@ -642,6 +673,53 @@ pub(crate) async fn macos_capture_still(
     Ok(manifest)
 }
 
+/// macOS — Computer-Use **M3.d**: make a recording and describe it as a manifest.
+///
+/// Both the CLI's direct path and the daemon's routed path (GA7) call this, so
+/// the manifest is the same whichever process made the recording. The duration
+/// and dimensions are read back out of the movie that was written.
+#[cfg(target_os = "macos")]
+pub(crate) async fn macos_record_manifest(
+    output: Option<&str>,
+    duration: f64,
+) -> Result<ArtifactManifest> {
+    let manifest = match super::macos_isolated::active()? {
+        Some(isolated) if !isolated.running_inside() => {
+            let output = super::macos_capture::dispatch_output_path(output)?;
+            isolated.record(&output, duration).await?
+        }
+        isolated => {
+            let output = match &isolated {
+                Some(_) => super::macos_capture::dispatch_output_path(output)?,
+                None => resolve_output(&output.map(str::to_string), "recording", "mov"),
+            };
+            let session_id = isolated
+                .as_ref()
+                .map(|s| format!("macos-isolated-{}", s.account))
+                .unwrap_or_else(|| {
+                    format!("capture-{}", chrono::Utc::now().format("%Y%m%dT%H%M%S"))
+                });
+            let path = output.clone();
+            let properties = tokio::task::spawn_blocking(move || {
+                super::macos_capture::capture_video(&path, duration)
+            })
+            .await??;
+            let entry = build_video_artifact_measured(
+                &output,
+                super::macos_capture::video_mime_for(&output),
+                properties.dimensions,
+                properties.duration_secs,
+            )?;
+            single_artifact_manifest_for_session(session_id, entry)
+        }
+    };
+
+    manifest
+        .validate()
+        .map_err(|e| anyhow::anyhow!("the capture manifest is invalid: {e}"))?;
+    Ok(manifest)
+}
+
 /// Render a capture manifest the way the rest of `ah desktop` renders results.
 ///
 /// The human rendering reports the *measured* properties rather than what was
@@ -676,6 +754,10 @@ impl RecordArgs {
         if let Some(ga) = super::substrate::binding()? {
             return super::substrate::run_record(&ga, &self).await;
         }
+        // GA7 / DMI-AREQ1: the daemon records the screen under its own grant.
+        if super::daemon_input::routed() {
+            return self.run_routed().await;
+        }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = &self;
@@ -701,38 +783,27 @@ impl RecordArgs {
     /// header with no movie in it fails instead of reporting success.
     #[cfg(target_os = "macos")]
     async fn run_macos(&self) -> Result<()> {
-        let manifest = match super::macos_isolated::active()? {
-            Some(isolated) if !isolated.running_inside() => {
-                let output = super::macos_capture::dispatch_output_path(self.output.as_deref())?;
-                isolated.record(&output, self.duration).await?
-            }
-            isolated => {
-                let output = match &isolated {
-                    Some(_) => super::macos_capture::dispatch_output_path(self.output.as_deref())?,
-                    None => resolve_output(&self.output, "recording", "mov"),
-                };
-                let session_id = isolated
-                    .as_ref()
-                    .map(|s| format!("macos-isolated-{}", s.account))
-                    .unwrap_or_else(|| {
-                        format!("capture-{}", chrono::Utc::now().format("%Y%m%dT%H%M%S"))
-                    });
-                let path = output.clone();
-                let duration = self.duration;
-                let properties = tokio::task::spawn_blocking(move || {
-                    super::macos_capture::capture_video(&path, duration)
-                })
-                .await??;
-                let entry = build_video_artifact_measured(
-                    &output,
-                    super::macos_capture::video_mime_for(&output),
-                    properties.dimensions,
-                    properties.duration_secs,
-                )?;
-                single_artifact_manifest_for_session(session_id, entry)
-            }
-        };
+        let manifest = macos_record_manifest(self.output.as_deref(), self.duration).await?;
+        print_capture_manifest(&manifest, self.json, "Recording");
+        Ok(())
+    }
 
+    /// GA7 / DMI-AREQ1: the recording is made by the daemon. The output path is
+    /// made absolute here, for the same reason as the screenshot's.
+    async fn run_routed(&self) -> Result<()> {
+        let output = super::daemon_input::absolute_output_path(&resolve_output(
+            &self.output,
+            "recording",
+            "mov",
+        ))?;
+        let manifest: ArtifactManifest = super::daemon_input::perform_data(
+            DesktopOp::Record {
+                duration_secs: self.duration,
+                output: Some(output),
+            },
+            "the recording",
+        )
+        .await?;
         manifest
             .validate()
             .map_err(|e| anyhow::anyhow!("the capture manifest is invalid: {e}"))?;
@@ -1902,7 +1973,7 @@ fn run_desktop_verb(argv: &[String]) -> Result<()> {
     let output = std::process::Command::new(&exe)
         .args(argv)
         .stdin(std::process::Stdio::null())
-        .output()
+        .reliable_output()
         .with_context(|| format!("run ah {}", argv.join(" ")))?;
     if output.status.success() {
         return Ok(());
@@ -2020,7 +2091,7 @@ impl CaptureDriver for LiveCaptureDriver {
                 .is_some_and(|isolated| !isolated.running_inside());
             let manager = std::process::Command::new("/bin/launchctl")
                 .arg("managername")
-                .output()
+                .reliable_output()
                 .ok()
                 .filter(|output| output.status.success())
                 .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string());

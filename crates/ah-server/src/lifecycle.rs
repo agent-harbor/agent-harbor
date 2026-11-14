@@ -57,12 +57,24 @@ impl SocketCleanup {
     fn for_bound_path(path: PathBuf) -> std::io::Result<Self> {
         #[cfg(target_os = "linux")]
         {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            let pin: std::os::fd::OwnedFd = std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_PATH | libc::O_CLOEXEC)
-                .open(&path)?
-                .into();
+            use std::ffi::CString;
+            use std::os::fd::{FromRawFd, OwnedFd};
+            use std::os::unix::ffi::OsStrExt as _;
+
+            // OpenOptions masks custom flags with !O_ACCMODE. On musl that
+            // mask includes O_PATH, turning this into an ordinary socket open
+            // (ENXIO). Pass the flags directly so the inode stays pinned on
+            // both libcs; O_CLOEXEC must be set atomically with the open.
+            let c_path = CString::new(path.as_os_str().as_bytes())?;
+            // SAFETY: c_path is a live NUL-terminated pathname. Neither flag
+            // creates a file, so open requires no variadic mode argument.
+            let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+            if fd == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // SAFETY: a successful open returns a fresh descriptor that we
+            // exclusively own. OwnedFd closes it on every subsequent error.
+            let pin = unsafe { OwnedFd::from_raw_fd(fd) };
             let metadata = std::fs::File::from(pin.try_clone()?).metadata()?;
             Ok(Self {
                 path,
@@ -379,9 +391,11 @@ pub async fn run_bound_with_handlers(
 
 /// Run the accept loop until its owning task is aborted or a listener errors.
 ///
-/// REST-enabled daemons use this path because REST requests do not touch the
-/// IPC control/task sockets and therefore cannot safely participate in
-/// the IPC idle timer.
+/// The unified daemon uses this path: its idle shutdown also has to see REST
+/// requests, running sessions and fleet enrollments, none of which touch the
+/// IPC sockets, so it runs its own idle watcher and records each connection as
+/// activity in the handlers it passes here (Auto-Daemonization.md §_Activity
+/// and idle shutdown_).
 pub async fn run_bound_with_handlers_without_idle(
     handlers: Vec<BoundListenerWithHandler>,
     cleanups: PreBoundListeners,
@@ -640,6 +654,154 @@ mod tests {
             b"new",
             "old daemon cleanup must not unlink a newer daemon socket path"
         );
+    }
+
+    // Exercise the production guard with real Linux sockets and descriptors.
+    // No syscall or filesystem is mocked: musl's OpenOptions flag masking is
+    // observable only at the actual open boundary, not in a metadata fixture.
+    #[cfg(target_os = "linux")]
+    mod socket_cleanup_linux {
+        use super::*;
+        use std::io::Write as _;
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::FileTypeExt as _;
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        struct TestLog {
+            file: std::fs::File,
+            path: PathBuf,
+        }
+
+        impl TestLog {
+            fn new(name: &str) -> Self {
+                // A dev shell may remove TMPDIR when it exits. Keep evidence
+                // in the workspace (also retained by Nix's --keep-failed), or
+                // in the test runner's explicitly retained log directory.
+                let log_dir =
+                    std::env::var_os("AH_TEST_LOG_DIR").map(PathBuf::from).unwrap_or_else(|| {
+                        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.result/test-logs")
+                    });
+                std::fs::create_dir_all(&log_dir).unwrap();
+                let (file, path) = tempfile::Builder::new()
+                    .prefix(&format!("ah-server-{name}-"))
+                    .suffix(".log")
+                    .tempfile_in(log_dir)
+                    .unwrap()
+                    .keep()
+                    .unwrap();
+                Self { file, path }
+            }
+
+            fn note(&mut self, message: impl std::fmt::Display) {
+                writeln!(self.file, "{message}").unwrap();
+            }
+        }
+
+        impl Drop for TestLog {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    let size = self.file.metadata().map(|m| m.len()).unwrap_or(0);
+                    // Do not double-panic if the runner has closed stderr.
+                    let _ = writeln!(
+                        std::io::stderr().lock(),
+                        "test log: {} ({size} bytes)",
+                        self.path.display()
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn socket_cleanup_pins_real_socket_with_cloexec() {
+            let mut log = TestLog::new("socket-pin");
+            // Linux paths are bytes: a direct libc open must not lose them.
+            // tmpfs permits arbitrary filename bytes; the user's home mount
+            // may enforce UTF-8 (for example ZFS with utf8only enabled).
+            let dir = tempfile::tempdir_in("/dev/shm").unwrap();
+            let sock = dir.path().join(std::ffi::OsStr::from_bytes(b"daemon-\xff.sock"));
+            log.note(format!("binding {}", sock.display()));
+            let listener = UnixListener::bind(&sock).unwrap();
+            log.note(format!("bound {}", sock.display()));
+            let guard = SocketCleanup::for_bound_path(sock.clone()).unwrap();
+            let fd = guard._pin.as_raw_fd();
+            // SAFETY: the guard owns this live fd; both fcntl queries take no
+            // third argument and do not mutate its ownership or flags.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            let descriptor_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            log.note(format!(
+                "pin fd={fd}, flags={flags:#x}, fd_flags={descriptor_flags:#x}"
+            ));
+            assert_ne!(flags, -1);
+            assert_ne!(descriptor_flags, -1);
+            assert_ne!(flags & libc::O_PATH, 0, "pin must be an O_PATH descriptor");
+            assert_ne!(descriptor_flags & libc::FD_CLOEXEC, 0);
+            let metadata = std::fs::File::from(guard._pin.try_clone().unwrap()).metadata().unwrap();
+            assert!(metadata.file_type().is_socket());
+            assert_eq!((metadata.dev(), metadata.ino()), (guard.dev, guard.ino));
+            assert!(guard.still_owns_path());
+            drop(listener);
+            drop(guard);
+            assert!(!sock.exists(), "original socket must be removed on drop");
+            log.note("original socket removed after listener and guard dropped");
+        }
+
+        #[test]
+        fn socket_cleanup_pin_prevents_aba_and_preserves_replacement_socket() {
+            let mut log = TestLog::new("socket-replacement");
+            let dir = tempdir().unwrap();
+            let sock = dir.path().join("daemon.sock");
+            let listener = UnixListener::bind(&sock).unwrap();
+            let guard = SocketCleanup::for_bound_path(sock.clone()).unwrap();
+            let original = (guard.dev, guard.ino);
+            log.note(format!("original identity {original:?}"));
+            drop(listener);
+            std::fs::remove_file(&sock).unwrap();
+            assert!(!guard.still_owns_path());
+
+            // The guard must retain the now-unlinked inode even with no live
+            // listener. Otherwise inode-number reuse can create an ABA match.
+            // Do not keep a cloned fd alive across the churn: that would pin
+            // the inode on the test's behalf and hide a broken guard.
+            let metadata = std::fs::File::from(guard._pin.try_clone().unwrap()).metadata().unwrap();
+            assert_eq!((metadata.dev(), metadata.ino()), original);
+            assert_eq!(metadata.nlink(), 0);
+            for generation in 0..64 {
+                let replacement = UnixListener::bind(&sock).unwrap();
+                let metadata = std::fs::metadata(&sock).unwrap();
+                let identity = (metadata.dev(), metadata.ino());
+                log.note(format!("replacement {generation}: {identity:?}"));
+                assert_ne!(identity, original, "pinned inode cannot be recycled");
+                assert!(!guard.still_owns_path());
+                drop(replacement);
+                std::fs::remove_file(&sock).unwrap();
+            }
+            let replacement = UnixListener::bind(&sock).unwrap();
+            drop(guard);
+            let _connection = UnixStream::connect(&sock)
+                .expect("old guard must leave the replacement listener reachable");
+            let _accepted = replacement.accept().unwrap();
+            log.note("replacement accepts a real connection after original guard drops");
+        }
+
+        #[test]
+        fn socket_cleanup_reports_path_open_errors() {
+            let mut log = TestLog::new("socket-open-errors");
+            let dir = tempdir().unwrap();
+            let missing = dir.path().join("missing.sock");
+            let error = SocketCleanup::for_bound_path(missing).err().unwrap();
+            log.note(format!("missing path: {error}"));
+            assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+            let sock = dir.path().join("daemon.sock");
+            let _listener = UnixListener::bind(&sock).unwrap();
+            let mut bytes = sock.as_os_str().as_bytes().to_vec();
+            bytes.extend_from_slice(b"\0suffix");
+            let invalid = PathBuf::from(std::ffi::OsStr::from_bytes(&bytes));
+            let error = SocketCleanup::for_bound_path(invalid).err().unwrap();
+            log.note(format!("embedded NUL: {error}"));
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(sock.exists(), "a NUL path must not open its valid prefix");
+        }
     }
 
     /// `run_multi` accepts on multiple sockets, dispatches to the right

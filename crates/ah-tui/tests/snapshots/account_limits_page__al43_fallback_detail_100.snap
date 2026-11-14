@@ -1,0 +1,52 @@
+---
+source: crates/ah-tui/tests/account_limits_page.rs
+expression: text
+---
+┌ Account limits ──────────────────────────────────────────────────────────────────────────────────┐
+│⚠ Hub hub-al43 unreachable since 11:59; showing this device's local copy as of 11:56              │
+│Sort: 5h underutilization                                                                         │
+│  Account               5h limit          Weekly limit      Resets in  Resets    Data             │
+│  claude:v03            │░░░░░░░░░ under  -                 5h 5h      —         fresh · 2m       │
+│  anthropic             idle                                wk -                                  │
+│  claude:v11            reset at 11:50    -                 5h -       —         reset since · 2h │
+│  anthropic                                                 wk -                                  │
+│  claude:v01            ██░░░│░░░░ under  ████░│░░░░ under  5h 2h30m   —         fresh · 2m       │
+│  anthropic             ok until reset    ok until reset    wk 3d                                 │
+│  claude:stale          █▎│░░░░░░░ under  -                 5h 4h      —         stale · 3h       │
+│  anthropic             ok until reset                      wk -                                  │
+│  claude:v05            ███░░│░░░░ under  -                 5h 2h30m   —         fresh · 2m       │
+│  anthropic             ok until reset                      wk -                                  │
+│  claude:v13            ███░░│░░░░ under  -                 5h 2h30m   —         fresh · 2m       │
+│  anthropic             ok until reset                      wk -                                  │
+│  claude:v12            ███████░░│ under  -                 5h -       —         fresh · 10m      │
+│  anthropic             ok until reset                      wk -                                  │
+│▶ codex:banked          ███░│░░░░░ under  ███████░│░ under  5h 3h      3 banked  fresh · 2m       │
+│  openai-chatgpt · pro  ok until reset    ok until reset    wk 1d6h                               │
+│    5h: 30% used · status ok · resets 15:00 (in 3h) · fresh 2m ago via api on dev-al43-b          │
+│    Weekly: 70% used · status warning · resets Thu 18:00 (in 1d6h) · fresh 2m ago via api on      │
+│    dev-al43-b                                                                                    │
+│    5h pace: 0.75× ideal pace                                                                     │
+│    Resets: 3 banked                                                                              │
+│    Availability: available now                                                                   │
+│    Signed in: signed in                                                                          │
+│  claude:v00            █████│░░░░ under  -                 5h 2h30m   —         fresh · 2m       │
+│  anthropic             ok until reset                      wk -                                  │
+│  claude:v04            │░░░░░░░░░ over   -                 5h 5h      —         fresh · 2m       │
+│  anthropic             limit in ~1h40m                     wk -                                  │
+│  claude:v02            ██│██████░ over   -                 5h 4h      —         fresh · 2m       │
+│  anthropic             limit in ~6m                        wk -                                  │
+│  claude:fresh          —                 —                 —          —         no data yet      │
+│  anthropic                                                                                       │
+│  claude:v08            -                 ███░░░░│░░ under  5h -       —         fresh · 2m       │
+│  anthropic                               ok until reset    wk 2d                                 │
+│  claude:v09            ████░░░░░░        -                 5h -       —         fresh · 2m       │
+│  anthropic                                                 wk -                                  │
+│  claude:v10            -                 -                 5h -       —         fresh · 2m       │
+│  anthropic                                                 wk -                                  │
+│  opencode:kimi         -                 -                 -          -         no limit source  │
+│  kimi-code                                                                                       │
+│  opencode:mm           ░░░░░░│░░░ ?      -                 5h 2h      -         fresh · 2m       │
+│  minimax                                                   wk -                                  │
+│  claude:v07            █░░░░░░░│░ under  ███████│██ full   5h 1h      —         held · 2m        │
+│↑↓ j/k move · Enter details · s sort · Esc back                                                   │
+└──────────────────────────────────────────────────────────────────────────────────────────────────┘

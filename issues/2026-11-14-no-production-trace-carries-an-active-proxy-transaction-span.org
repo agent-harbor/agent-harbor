@@ -1,0 +1,69 @@
+#+TITLE: No production trace carries an ah.active_proxy.transaction span, because the Active Proxy is not in llm-api-proxy's request path
+
+* Issue
+  :PROPERTIES:
+  :status: open (dropped from OpenTelemetry M5's verification by operator decision on 2026-11-12, relayed by fm-mgr; the fix is Active-Proxy M5)
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor otel-export eecb04199 (= origin/agents); code reading, Linux
+  :area: crates/llm-api-proxy (request path: proxy.rs, mitm.rs), crates/ah-active-proxy (feature otel, telemetry::settle_item_traced); cross-reference Active-Proxy M5
+  :related: [[file:../milestones/Active-Proxy.milestones.org][Active-Proxy M5]] (the integration, status planned), [[file:../milestones/2026-10-22-OpenTelemetry-Observability-Export.milestones.org][OpenTelemetry-Observability-Export M5]], [[file:../specs/OpenTelemetry-Observability-Export.md][OpenTelemetry-Observability-Export.md]], [[file:../specs/Active-Proxy.md][Active-Proxy.md]]
+  :END:
+
+* Observed
+
+  =crates/ah-active-proxy= builds the =ah.active_proxy.transaction= span
+  (=telemetry::settle_item_traced=, feature =otel=) as a child of the
+  exchange's LLM span, and M2 verified it in that crate. No production
+  process ever runs it: =crates/llm-api-proxy/Cargo.toml= does not depend on
+  =ah-active-proxy=, nothing under =crates/llm-api-proxy/src= names
+  =ah_active_proxy=, and no crate outside =ah-active-proxy= calls
+  =settle_item_traced= (searched on eecb04199). So neither the base-URL proxy
+  (=proxy.rs=) nor the transparent capture (=mitm.rs=) every REST session
+  uses runs an item transaction, and no session's trace carries the span or
+  its =ah.active_proxy.*= attributes. The OpenTelemetry M5 end-to-end
+  campaign test
+  (=e2e_multi_agent_campaign_trace_tree_and_shielding_verified_at_otlp_collector=,
+  =crates/ah-rest-server/tests/verification.rs=) therefore does not assert
+  it; nothing synthesises it.
+
+  Bringing the Active Proxy into =llm-api-proxy='s request path is
+  [[file:../milestones/Active-Proxy.milestones.org][Active-Proxy]] M5
+  ("OpenAI observe-only adapter and production-path scenario harness"),
+  status =planned= on 2026-11-14.
+
+* Expected
+
+  =specs/OpenTelemetry-Observability-Export.md= § "Child spans of an LLM
+  generation span": one =ah.active_proxy.transaction= (=SpanKind::Internal=)
+  per item transaction the Active Proxy runs, a child of the exchange's LLM
+  span, from the start of the decision pipeline to the settle, with
+  =ah.active_proxy.status=, =ah.active_proxy.decision=,
+  =ah.active_proxy.rule_id= / =rule_revision= (when a stage applied a
+  proposal) and =ah.active_proxy.pipeline_revision=. The same passage states
+  that no production trace carries it until Active-Proxy M5 lands, and
+  § "Architecture & Distributed Trace Hierarchy" draws it under =gen_ai.chat=
+  "when deterministic tool repair runs".
+
+* Acceptance (the trace check the fix must add)
+
+  When Active-Proxy M5 puts the Active Proxy in =llm-api-proxy='s request
+  path, the end-to-end campaign test
+  =e2e_multi_agent_campaign_trace_tree_and_shielding_verified_at_otlp_collector=
+  (=crates/ah-rest-server/tests/verification.rs=) — or a test named in its
+  place in OpenTelemetry M5's record — runs at least one session with an
+  Active Proxy rule selected and asserts at the OTLP collector an
+  =ah.active_proxy.transaction= span whose parent is that session's
+  =gen_ai= LLM span (so it shares the campaign =trace_id= and sits under
+  =ah.turn= -> =ah.session= -> =ah.campaign=), carrying
+  =ah.active_proxy.status= and =ah.active_proxy.rule_id= of the selected
+  rule. Its negative control: a session whose Active Proxy mode is =off=
+  emits no such span.
+
+* Related
+
+  - OpenTelemetry M5 dropped this item from its deliverable and verification
+    by operator decision on 2026-11-12, relayed by fm-mgr; this issue keeps it.
+  - Sibling gaps of the same M5 test:
+    =issues/2026-11-10-credential-rotation-never-reaches-a-rest-sessions-trace.org=
+    and
+    =issues/2026-11-14-no-test-shows-a-rest-sessions-command-spans-carry-snapshot-ids.org=.

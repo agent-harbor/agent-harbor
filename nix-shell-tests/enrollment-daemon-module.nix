@@ -23,6 +23,14 @@
 #   7. Executor-Enrollment.md §2.3.3: the module provisions the `agent`
 #      session account, and the unit declares the account it runs the daemon
 #      as (AH_ENROLLMENT_SERVICE_USER), also under a `user =` override.
+#   8. Self-Hosted-Fleet.md §3.2 declarative enrollments: each
+#      `bootstrapTokenFile` is loaded as a systemd credential and the
+#      provisioning script reads it from $CREDENTIALS_DIRECTORY via
+#      `--bootstrap-token-file`, so the token's path never reaches ExecStart
+#      or the script.
+#   9. Login-First-Onboarding M6: each declarative enrollment runs the
+#      unattended `ah login --server … --enrollment … --unless-enrolled`,
+#      never the retired `ah enroll`.
 #
 # Run with:
 #
@@ -164,6 +172,48 @@ let
       )
     ];
   };
+
+  # Self-Hosted-Fleet.md §3.2: two declarative enrollments, one with a fleet
+  # URL and one without.
+  enrollmentsEval =
+    enrollments:
+    import (pkgsPath + "/nixos/lib/eval-config.nix") {
+      system = builtins.currentSystem;
+      modules = [
+        ../nix/nixos-modules/ah-enrollment-daemon.nix
+        (
+          { ... }:
+          {
+            system.stateVersion = "24.11";
+            services.agent-harbor.enrollment-daemon = {
+              package = stubAh;
+              inherit enrollments;
+            };
+          }
+        )
+      ];
+    };
+  tokenKeyPath = "/run/secrets/example-bootstrap-token";
+  edgeTokenPath = "/run/secrets/example-edge-bootstrap-token";
+  credsConfig =
+    (enrollmentsEval {
+      hub = {
+        remoteServer = "https://hub.example.test:3001";
+        fleetUrl = "https://fleet.example.test:4433";
+        bootstrapTokenFile = tokenKeyPath;
+      };
+      edge = {
+        remoteServer = "https://edge.example.test:3001";
+        bootstrapTokenFile = edgeTokenPath;
+      };
+    }).config;
+  # This module's failed assertions (the bare test system also fails NixOS's
+  # own fileSystems/bootloader assertions, which are not under test here).
+  failedAssertions =
+    config:
+    lib.filter (lib.hasPrefix "services.agent-harbor.enrollment-daemon") (
+      map (a: a.message) (lib.filter (a: !a.assertion) config.assertions)
+    );
 
   unit = evalConfig.config.systemd.services.ah-enrollment-daemon;
   rootsUnit = rootsEvalConfig.config.systemd.services.ah-enrollment-daemon;
@@ -332,7 +382,76 @@ let
     then
       true
     else
-      throw "E2 assertion failed: the unit must declare the account it runs the daemon as in AH_ENROLLMENT_SERVICE_USER; got ${builtins.toJSON (unit.environment.AH_ENROLLMENT_SERVICE_USER or null)} and, with user = svc-ah, ${builtins.toJSON (userUnit.environment.AH_ENROLLMENT_SERVICE_USER or null)}";
+      throw "E2 assertion failed: the unit must declare the account it runs the daemon as in AH_ENROLLMENT_SERVICE_USER; got ${
+        builtins.toJSON (unit.environment.AH_ENROLLMENT_SERVICE_USER or null)
+      } and, with user = svc-ah, ${
+        builtins.toJSON (userUnit.environment.AH_ENROLLMENT_SERVICE_USER or null)
+      }";
+
+  assertEnrollmentCredentials =
+    let
+      credsUnit = credsConfig.systemd.services.ah-enrollment-daemon;
+      sc = credsUnit.serviceConfig;
+      # The provisioning script's text (the `writeShellScript` derivation's
+      # `text`, so no build is needed): check the flags it passes and that
+      # neither secret path is spelled in it.
+      script = builtins.unsafeDiscardStringContext (builtins.head sc.ExecStartPre).text;
+      execStart = builtins.unsafeDiscardStringContext sc.ExecStart;
+    in
+    if
+      failedAssertions credsConfig == [ ]
+      && builtins.elem "bootstrap-token-hub:${tokenKeyPath}" sc.LoadCredential
+      && builtins.elem "bootstrap-token-edge:${edgeTokenPath}" sc.LoadCredential
+      && builtins.length sc.LoadCredential == 2
+      && lib.hasInfix "--bootstrap-token-file \"$CREDENTIALS_DIRECTORY\"/bootstrap-token-hub" script
+      && lib.hasInfix "--bootstrap-token-file \"$CREDENTIALS_DIRECTORY\"/bootstrap-token-edge" script
+      && !(lib.hasInfix tokenKeyPath script)
+      && !(lib.hasInfix edgeTokenPath script)
+      && !(lib.hasInfix tokenKeyPath execStart)
+      && !(lib.hasInfix edgeTokenPath execStart)
+      # A headless host holding a long-lived API key enrolls through the
+      # per-user daemon, not this module (Self-Hosted-Fleet.md §3.2).
+      && !(lib.hasInfix "--api-key-file" script)
+    then
+      true
+    else
+      throw "§3.2 assertion failed: each enrollment's token must reach the unit only as a LoadCredential entry read through $CREDENTIALS_DIRECTORY (--bootstrap-token-file), never by path in ExecStart or the provisioning script; got LoadCredential ${builtins.toJSON sc.LoadCredential}, failed assertions ${builtins.toJSON (failedAssertions credsConfig)}, script:\n${script}";
+
+  # Login-First-Onboarding M6: every declarative enrollment is made by the
+  # unattended form of `ah login` (CLI/login.md § Unattended enrollment and
+  # enrollment management), with the retired `ah enroll` nowhere in it.
+  assertEnrollmentsUseLogin =
+    let
+      sc = credsConfig.systemd.services.ah-enrollment-daemon.serviceConfig;
+      # Quoting is the shell's business; compare the words.
+      script = lib.replaceStrings [ "'" ] [ "" ] (
+        builtins.unsafeDiscardStringContext (builtins.head sc.ExecStartPre).text
+      );
+      invocations = lib.filter (lib.hasInfix "/bin/ah ") (lib.splitString "\n" script);
+      enrolls =
+        name: server: credential:
+        lib.any (
+          line:
+          lib.hasInfix "/bin/ah login --state-dir " line
+          && lib.hasInfix " --server ${server} --enrollment ${name} " line
+          && lib.hasInfix " --identity-provider spiffe --unless-enrolled" line
+          && lib.hasInfix credential line
+        ) invocations;
+    in
+    if
+      builtins.length invocations == 2
+      &&
+        enrolls "hub" "https://hub.example.test:3001"
+          "--bootstrap-token-file \"$CREDENTIALS_DIRECTORY\"/bootstrap-token-hub"
+      &&
+        enrolls "edge" "https://edge.example.test:3001"
+          "--bootstrap-token-file \"$CREDENTIALS_DIRECTORY\"/bootstrap-token-edge"
+      && !(lib.any (lib.hasInfix "/bin/ah enroll") invocations)
+      && !(lib.any (lib.hasInfix " --remote-server ") invocations)
+    then
+      true
+    else
+      throw "M6 assertion failed: each declarative enrollment must run `ah login --state-dir … --server <remoteServer> --enrollment <name> --identity-provider spiffe --unless-enrolled` with its credential flag, and never `ah enroll`; script:\n${script}";
 
   allChecks = [
     assertWantedByEmpty
@@ -348,6 +467,8 @@ let
     assertServiceUserDeclared
     assertSessionUserDeclared
     assertServiceAccountDeclared
+    assertEnrollmentCredentials
+    assertEnrollmentsUseLogin
   ];
 
 in

@@ -17,14 +17,14 @@ use crate::view::HitTestRegistry;
 use crate::view::session_viewer::render_session_viewer;
 use crate::view_model::autocomplete::AutocompleteDependencies;
 use crate::view_model::session_viewer_model::{
-    GutterConfig, GutterPosition, SESSION_VIEWER_MODE, SessionViewerMode, SessionViewerMouseAction,
-    SessionViewerMsg, SessionViewerViewModel,
+    SESSION_VIEWER_MODE, SessionViewerMode, SessionViewerMouseAction, SessionViewerMsg,
+    SessionViewerViewModel,
 };
 use ah_core::TaskManager;
 use ah_domain_types::AgentSoftware;
 use ah_recorder::TerminalState;
 use ah_repo;
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, MouseButton, MouseEvent};
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, MouseEvent};
 use ratatui::{Frame, Terminal, backend::CrosstermBackend};
 use std::cell::RefCell;
 use std::io;
@@ -41,8 +41,6 @@ pub struct ViewerConfig {
     pub terminal_rows: u16,
     /// Scrollback buffer size (lines)
     pub scrollback: usize,
-    /// Gutter display configuration
-    pub gutter: GutterConfig,
     /// Whether this viewer is in replay mode (vs live recording)
     pub is_replay_mode: bool,
 }
@@ -84,7 +82,6 @@ pub(crate) fn build_session_viewer_view_model(
     let mut view_model = SessionViewerViewModel::new(
         task_entry,
         recording_terminal_state,
-        config.gutter,
         config.terminal_cols,
         config.terminal_rows,
         deps,
@@ -211,44 +208,287 @@ pub(crate) fn render_view_frame(
     render_session_viewer(frame, view_model, &mut hit_registry, theme);
 }
 
-pub(crate) fn handle_mouse_click_for_view(
-    view_model: &mut SessionViewerViewModel,
-    config: &ViewerConfig,
-    col: u16,
-    row: u16,
+/// The standalone viewer's usage segments and their popups
+/// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ3, SVSB-AREQ6,
+/// SVSB-AREQ10, § Context breakdown, § Cost popup, § Popups), for the `.ahr`
+/// replay viewer (`ah agent replay --viewer`).
+///
+/// It owns the view's usage source (the recording's records, counted by
+/// [`SessionUsage`], the one place a viewer counts them) and the status row's
+/// hit zones of the last frame, as the row registered them
+/// (`render_session_viewer`), so a click on `N% ctx`, the cost or the
+/// spending rate lands on exactly the cells they are drawn in. The popups
+/// are the ones the switchable views draw
+/// ([`crate::view::context_breakdown::render_context_popup`],
+/// [`crate::view::cost_popup::render_cost_popup`]) from the same view
+/// models: while one is open it takes every key, and `Esc` or a click
+/// outside closes it.
+#[derive(Debug)]
+pub struct ViewerContextBreakdown {
+    usage: crate::view_model::context_breakdown::SessionUsage,
+    hits: HitTestRegistry<SessionViewerMouseAction>,
+    popup: bool,
+    popup_rect: Option<ratatui::layout::Rect>,
+    cost_popup: bool,
+    cost_rects: Option<crate::view::cost_popup::CostPopupRects>,
+    /// Where the cost popup's checkbox persists its choice
+    /// (`tui.status-bar.cost`); `None` keeps it for this viewer only.
+    cost_config_path: Option<std::path::PathBuf>,
+    /// `tui.status-bar.gutter`: the row's gutter measured from the recorded
+    /// agent's screen, or set (`specs/Session-Viewer-Status-Bar.md`
+    /// SVSB-AREQ5).
+    gutter: crate::view::status_bar::GutterSetting,
+    /// `tui.status-bar.template`, the native views' templates and
+    /// `drop-order` (SVSB-AREQ8).
+    layout: crate::view::status_bar::StatusBarLayout,
+    /// The status row widgets Extensions contribute and the popup of the one
+    /// whose panel is open (SVSB-AREQ9).
+    widgets: crate::status_widgets::StatusWidgetHost,
+    /// The template the last frame laid the row out from, which a click on
+    /// a contributed widget resolves its index against.
+    last_template: Option<crate::view::status_bar::StatusTemplate>,
+}
+
+/// The one-row status bar of a standalone viewer whose session uses the
+/// settings of `settings`: the shown figure and the rate window, applied to
+/// `usage`.
+fn apply_cost_settings(
+    usage: &mut crate::view_model::context_breakdown::SessionUsage,
+    settings: &Settings,
 ) {
-    let gutter_width = view_model.gutter_config.width();
-    let recorded_cols = view_model.display_cols() as usize;
-    let available_width: usize = view_model.terminal_cols as usize;
-    let viewport_cols =
-        recorded_cols.min(available_width.saturating_sub(gutter_width).saturating_sub(2));
+    usage.set_cost_choice(settings.status_bar_cost());
+    usage.set_cost_rate_window(settings.status_bar_cost_rate_window_minutes());
+}
 
-    let total_width = viewport_cols as u16 + 2 + gutter_width as u16;
-    let x_offset = (view_model.terminal_cols.saturating_sub(total_width)) / 2;
+impl Default for ViewerContextBreakdown {
+    /// No usage source: no `N% ctx`, no cost, no popup.
+    fn default() -> Self {
+        Self::new(Default::default())
+    }
+}
 
-    let is_in_gutter = match config.gutter.position {
-        GutterPosition::Left => col >= x_offset && col < x_offset + gutter_width as u16,
-        GutterPosition::Right => {
-            col >= x_offset + viewport_cols as u16 + 2
-                && col < x_offset + viewport_cols as u16 + 2 + gutter_width as u16
+impl ViewerContextBreakdown {
+    /// The segments of the view whose usage source is `usage`, with the
+    /// default cost settings.
+    pub fn new(usage: crate::view_model::context_breakdown::SessionUsage) -> Self {
+        Self::with_settings(usage, &Settings::default())
+    }
+
+    /// [`Self::new`] showing the figure and rate window `settings` configure;
+    /// the cost popup's checkbox writes to their configuration file.
+    pub fn with_settings(
+        mut usage: crate::view_model::context_breakdown::SessionUsage,
+        settings: &Settings,
+    ) -> Self {
+        apply_cost_settings(&mut usage, settings);
+        Self {
+            usage,
+            hits: HitTestRegistry::new(),
+            popup: false,
+            popup_rect: None,
+            cost_popup: false,
+            cost_rects: None,
+            cost_config_path: settings.status_bar_config_path.clone(),
+            gutter: settings.status_bar_gutter(),
+            layout: settings.status_bar_layout.clone(),
+            widgets: crate::status_widgets::StatusWidgetHost::from_env(),
+            last_template: None,
         }
-        GutterPosition::None => false,
-    };
+    }
 
-    let visible_start = view_model.scroll_offset.as_usize();
-    let clicked_row = visible_start + row as usize;
+    /// The view's usage source.
+    pub fn usage(&self) -> &crate::view_model::context_breakdown::SessionUsage {
+        &self.usage
+    }
 
-    if clicked_row < view_model.total_rows() && is_in_gutter {
-        // Clicking the gutter near a snapshot opens the instruction overlay
-        // for branching/continuing from that snapshot point.
-        // Clicking on the terminal content area does NOT open the overlay —
-        // this prevents accidental modal popups from single/double clicks
-        // in agent panes (e.g. Codex, Claude Code). The overlay is accessible
-        // via keyboard (Up arrow) or gutter snapshot clicks.
-        if let Some(snapshot) = view_model.find_nearest_snapshot(clicked_row) {
-            tracing::debug!("Clicked gutter snapshot marker: {}", snapshot.anchor_byte);
-            view_model.start_instruction_overlay(&clicked_row.to_string(), None);
+    /// See [`Self::usage`] (a pinned clock in tests).
+    pub fn usage_mut(&mut self) -> &mut crate::view_model::context_breakdown::SessionUsage {
+        &mut self.usage
+    }
+
+    /// Show the usage source's `N% ctx` and cost segments in `view_model`'s
+    /// status row (none when no source is attached), in the configured
+    /// gutter.
+    pub fn apply_to(&self, view_model: &mut SessionViewerViewModel) {
+        view_model.set_footer_context_percent(self.usage.context_percent());
+        view_model.set_footer_cost(self.usage.cost_segment());
+        view_model.set_status_row_gutter_setting(self.gutter);
+        view_model.set_status_bar_layout(self.layout.clone());
+    }
+
+    /// The contributed status row widgets and their popup (SVSB-AREQ9).
+    pub fn status_widgets(&self) -> &crate::status_widgets::StatusWidgetHost {
+        &self.widgets
+    }
+
+    /// Replace the contributed widgets' host (a test's own feed).
+    pub fn set_status_widgets(&mut self, widgets: crate::status_widgets::StatusWidgetHost) {
+        self.widgets = widgets;
+    }
+
+    /// Whether the context breakdown popup is open.
+    pub fn popup_open(&self) -> bool {
+        self.popup
+    }
+
+    /// Whether the cost popup is open.
+    pub fn cost_popup_open(&self) -> bool {
+        self.cost_popup
+    }
+
+    /// Draw `view_model`'s frame, keeping its status row's hit zones, then
+    /// the open popup above its segment. The segments are refreshed first:
+    /// the spending rate moves with the clock.
+    pub fn render(
+        &mut self,
+        frame: &mut Frame,
+        view_model: &mut SessionViewerViewModel,
+        theme: &Theme,
+    ) {
+        self.apply_to(view_model);
+        let now = std::time::Instant::now();
+        self.widgets.pump(now);
+        view_model.set_contributed_widgets(self.widgets.widgets().clone());
+        self.last_template = Some(
+            view_model
+                .status_template()
+                .resolve(
+                    view_model.status_view(),
+                    view_model.contributed_widgets(),
+                    now,
+                )
+                .0,
+        );
+        self.hits.clear();
+        render_session_viewer(frame, view_model, &mut self.hits, theme);
+        self.popup_rect = None;
+        self.cost_rects = None;
+        let anchor = |action: fn(&SessionViewerMouseAction) -> bool| {
+            self.hits.zones().iter().find(|zone| action(&zone.action)).map(|zone| zone.rect)
+        };
+        if self.popup {
+            let anchor =
+                anchor(|action| matches!(action, SessionViewerMouseAction::OpenContextBreakdown));
+            self.popup_rect = Some(crate::view::context_breakdown::render_context_popup(
+                frame,
+                frame.area(),
+                anchor,
+                self.usage.breakdown(),
+                theme,
+            ));
+        } else if self.cost_popup {
+            let anchor = anchor(|action| matches!(action, SessionViewerMouseAction::OpenCostPopup));
+            let model = crate::view_model::cost_popup::CostPopupViewModel::from_usage(&self.usage);
+            self.cost_rects = Some(crate::view::cost_popup::render_cost_popup(
+                frame,
+                frame.area(),
+                anchor,
+                &model,
+                theme,
+            ));
+        } else if self.widgets.popup_open() {
+            self.widgets.render_popup(frame, frame.area(), theme);
         }
+    }
+
+    /// The cost popup's **Show real cost** checkbox: switch the shown figure
+    /// and persist it when the settings came from configuration.
+    pub fn toggle_real_cost(&mut self) {
+        let choice = self.usage.cost_view().choice.other();
+        self.usage.set_cost_choice(choice);
+        if let Some(path) = &self.cost_config_path {
+            if let Err(error) = crate::settings::persist_status_bar_cost(path, choice) {
+                tracing::warn!(%error, path = %path.display(), "could not persist tui.status-bar.cost");
+            }
+        }
+    }
+
+    /// A left click at (`column`, `row`): on `N% ctx` it opens the
+    /// breakdown, on the cost or the spending rate the cost popup, on a
+    /// contributed widget its action (SVSB-AREQ9); while a popup is open, a
+    /// click outside it closes it, one on the cost popup's checkbox toggles
+    /// it, and any other inside does nothing else. Returns whether the click
+    /// was taken.
+    pub fn handle_click(&mut self, column: u16, row: u16) -> bool {
+        let contains = |r: ratatui::layout::Rect| {
+            column >= r.x && column < r.x + r.width && row >= r.y && row < r.y + r.height
+        };
+        if self.popup {
+            if !self.popup_rect.is_some_and(contains) {
+                self.close();
+            }
+            return true;
+        }
+        if self.cost_popup {
+            match self.cost_rects {
+                Some(rects) if rects.checkbox.is_some_and(contains) => self.toggle_real_cost(),
+                Some(rects) if contains(rects.popup) => {}
+                _ => self.close(),
+            }
+            return true;
+        }
+        // A contributed widget's panel popup: a click outside closes it.
+        if self.widgets.click(column, row) {
+            return true;
+        }
+        let hit = self.hits.hit_test(column, row);
+        if let Some(hit) = &hit {
+            if let SessionViewerMouseAction::ContributedWidget(index) = hit.action {
+                if let Some(template) = &self.last_template {
+                    self.widgets.activate(template, index, hit.rect);
+                }
+                return true;
+            }
+        }
+        match hit.map(|hit| hit.action) {
+            Some(SessionViewerMouseAction::OpenContextBreakdown) => {
+                self.popup = true;
+                true
+            }
+            Some(SessionViewerMouseAction::OpenCostPopup) => {
+                self.cost_popup = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// A key: while a popup is open it takes every key and `Esc` closes it
+    /// (`Space` or `Enter` toggles the cost popup's checkbox); otherwise
+    /// `keys:toggle-context-sidebar` (`F2`) opens the breakdown when the row
+    /// shows `N% ctx` (the post-record viewer keeps its bare keys,
+    /// `specs/ah-agent-record.md` §6.0.5). Returns whether the key was taken.
+    pub fn handle_key(&mut self, key: &KeyEvent) -> bool {
+        if self.widgets.popup_open() {
+            if key.code == KeyCode::Esc {
+                self.widgets.close_popup();
+            }
+            return true;
+        }
+        if self.popup || self.cost_popup {
+            match key.code {
+                KeyCode::Esc => self.close(),
+                KeyCode::Char(' ') | KeyCode::Enter if self.cost_popup => self.toggle_real_cost(),
+                _ => {}
+            }
+            return true;
+        }
+        let opens = Settings::default().keymap().matches(
+            crate::settings::KeyboardOperation::ToggleContextSidebar,
+            key,
+        );
+        if opens && self.usage.attached() {
+            self.popup = true;
+            return true;
+        }
+        false
+    }
+
+    fn close(&mut self) {
+        self.popup = false;
+        self.popup_rect = None;
+        self.cost_popup = false;
+        self.cost_rects = None;
     }
 }
 
@@ -352,6 +592,8 @@ pub struct ViewerEventLoop {
     session_launcher:
         Option<std::sync::Arc<crate::view_model::dashboard_model::DashboardSessionLauncher>>,
     theme: Theme,
+    /// `N% ctx` and its breakdown popup (SVSB-AREQ3).
+    context: ViewerContextBreakdown,
 }
 
 impl ViewerEventLoop {
@@ -394,7 +636,27 @@ impl ViewerEventLoop {
             task_manager,
             session_launcher: None,
             theme,
+            context: ViewerContextBreakdown::default(),
         })
+    }
+
+    /// Attach the view's usage source (the recording's usage records): the
+    /// status row shows its `N% ctx`, which opens the breakdown.
+    pub fn set_session_usage(&mut self, usage: crate::view_model::context_breakdown::SessionUsage) {
+        self.set_session_usage_with_settings(usage, &Settings::default());
+    }
+
+    /// [`Self::set_session_usage`] showing the cost figure and rate window
+    /// `settings` configure (`tui.status-bar.cost`,
+    /// `tui.status-bar.cost-rate-window`), with the status-row gutter they
+    /// configure (`tui.status-bar.gutter`, see [`ViewerContextBreakdown`]).
+    pub fn set_session_usage_with_settings(
+        &mut self,
+        usage: crate::view_model::context_breakdown::SessionUsage,
+        settings: &Settings,
+    ) {
+        self.context = ViewerContextBreakdown::with_settings(usage, settings);
+        self.context.apply_to(&mut self.view_model);
     }
 
     /// Configure the multiplexer-backed session launcher used by the
@@ -413,21 +675,10 @@ impl ViewerEventLoop {
             update_row_metadata_with_autofollow(&mut self.view_model, &self.config);
 
             // Draw the UI
-            let config_ref = &self.config;
-            let exit_confirmation = self.view_model.exit_confirmation_armed;
-            let recorded_dims = self.view_model.recording_dims();
             let view_model_ptr = &mut self.view_model;
             let theme = &self.theme;
-            self.terminal.draw(|f| {
-                render_view_frame(
-                    f,
-                    view_model_ptr,
-                    config_ref,
-                    exit_confirmation,
-                    recorded_dims,
-                    theme,
-                );
-            })?;
+            let context = &mut self.context;
+            self.terminal.draw(|f| context.render(f, view_model_ptr, theme))?;
 
             // Handle input with timeout
             if event::poll(Duration::from_millis(100))? {
@@ -488,6 +739,10 @@ impl ViewerEventLoop {
 
     /// Handle keyboard input, returns true if should quit
     async fn handle_key(&mut self, key: KeyEvent) -> io::Result<bool> {
+        // The context breakdown popup takes every key while open (§ Popups).
+        if self.context.handle_key(&key) {
+            return Ok(false);
+        }
         // Clear exit confirmation on any non-ESC key
         if !matches!(key.code, ratatui::crossterm::event::KeyCode::Esc) {
             self.view_model.exit_confirmation_armed = false;
@@ -596,16 +851,11 @@ impl ViewerEventLoop {
         Ok(false)
     }
 
-    /// Handle mouse input (clicks and scroll wheel)
+    /// Handle mouse input (the scroll wheel)
     fn handle_mouse(&mut self, mouse: MouseEvent) {
         match mouse.kind {
-            event::MouseEventKind::Down(MouseButton::Left) => {
-                handle_mouse_click_for_view(
-                    &mut self.view_model,
-                    &self.config,
-                    mouse.column,
-                    mouse.row,
-                );
+            event::MouseEventKind::Down(event::MouseButton::Left) => {
+                self.context.handle_click(mouse.column, mouse.row);
             }
             event::MouseEventKind::ScrollUp | event::MouseEventKind::ScrollLeft => {
                 // ScrollLeft included: Ghostty+tmux 3.6 encodes vertical wheel as

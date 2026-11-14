@@ -18,6 +18,7 @@
 //! every agent name was a copy of one shim, the per-agent matrix had one
 //! agent's worth of coverage. It is gone.
 
+use ah_process_output::ReliableOutput;
 pub mod proxy;
 
 use ah_server::pidfile::{DaemonPidFile, read_pid_file};
@@ -627,7 +628,7 @@ fn init_git_repo(workspace: &Path) -> Result<()> {
         let output = std::process::Command::new("git")
             .args(args)
             .current_dir(workspace)
-            .output()
+            .reliable_output()
             .with_context(|| format!("running `git {}`", args.join(" ")))?;
         anyhow::ensure!(
             output.status.success(),
@@ -877,6 +878,47 @@ impl LoopModeTest {
 
     pub fn workspace(&self) -> &Path {
         &self.workspace
+    }
+
+    /// The mocked provider's base URL for this test's agent, as an
+    /// operator would configure it ([`provider_base_url`]).
+    pub fn provider_url(&self) -> String {
+        provider_base_url(&self.agent, self.proxy.root_url())
+    }
+
+    /// The `ah` binary every process of this test runs.
+    pub fn ah_binary_path(&self) -> &Path {
+        &self.ah
+    }
+
+    /// The environment of a further `ah` process of this test that runs agents
+    /// of its own — an enrollment daemon serving as an organization's
+    /// executor, say: the same provider pinning and agent home as every other
+    /// agent of this test ([`hermetic_agent_env`]) and this test's `PATH`, with
+    /// `ah_home` and `socket_dir` its own, so it shares no daemon state with
+    /// this test's private daemon.
+    pub fn agent_process_env(&self, ah_home: &Path, socket_dir: &Path) -> HashMap<String, String> {
+        let ipc_id = format!(
+            "{}-{}",
+            self.ipc_id,
+            ah_home.file_name().map(|name| name.to_string_lossy()).unwrap_or_default()
+        );
+        let mut env = hermetic_agent_env(
+            &self.agent,
+            self.proxy.root_url(),
+            &self.agent_home,
+            ah_home,
+            socket_dir,
+            &ipc_id,
+        );
+        let inherited = std::env::var_os("PATH").unwrap_or_default();
+        let path = std::env::join_paths(
+            std::iter::once(self.bin_dir.clone()).chain(std::env::split_paths(&inherited)),
+        )
+        .expect("the loop-mode binary directory is a valid PATH entry");
+        env.insert("PATH".to_string(), path.to_string_lossy().into_owned());
+        env.insert("AH_BIN".to_string(), self.ah.display().to_string());
+        env
     }
 
     /// Everything the agents actually sent upstream, one entry per REQUEST.
@@ -1289,7 +1331,7 @@ impl LoopModeTest {
         for (key, value) in extra {
             command.env(key, value);
         }
-        let output = command.output().expect("spawn ah");
+        let output = command.reliable_output().expect("spawn ah");
         (
             String::from_utf8_lossy(&output.stdout).into_owned(),
             String::from_utf8_lossy(&output.stderr).into_owned(),
@@ -1345,7 +1387,7 @@ impl LoopModeTest {
             let output = std::process::Command::new("git")
                 .args(args)
                 .current_dir(&self.workspace)
-                .output()
+                .reliable_output()
                 .with_context(|| format!("running `git {}`", args.join(" ")))?;
             anyhow::ensure!(
                 output.status.success(),
@@ -1385,6 +1427,59 @@ impl LoopModeTest {
                 Ok((code, response.into_json().unwrap_or_default()))
             }
             Err(error) => Err(error).with_context(|| format!("POST {path}")),
+        }
+    }
+
+    /// The private daemon's REST base URL (`http://127.0.0.1:<port>`), for a
+    /// command that names it as its server (`ah agent start --server <url>`).
+    pub fn daemon_base_url(&self) -> Result<String> {
+        self.daemon_rest_base_url()
+    }
+
+    /// `PUT /api/v1{path}` with a JSON body, returning status and JSON body as
+    /// [`Self::rest_get`] does.
+    pub fn rest_put(
+        &self,
+        path: &str,
+        body: serde_json::Value,
+    ) -> Result<(u16, serde_json::Value)> {
+        match ureq::put(&self.rest_url(path)?).send_json(body) {
+            Ok(response) => Ok((response.status(), response.into_json().unwrap_or_default())),
+            Err(ureq::Error::Status(code, response)) => {
+                Ok((code, response.into_json().unwrap_or_default()))
+            }
+            Err(error) => Err(error).with_context(|| format!("PUT {path}")),
+        }
+    }
+
+    /// `POST /api/v1{path}` as `task_id`'s SDK: a task-scoped token minted the
+    /// way `ah exec` mints one (`POST /tasks/{id}/sdk-token`), presented as
+    /// `Authorization: AhSdkToken <token>` — the credential an `ah-lib` loop's
+    /// `sdk.spawnSession` carries.
+    pub fn sdk_post(
+        &self,
+        task_id: &str,
+        path: &str,
+        body: serde_json::Value,
+    ) -> Result<(u16, serde_json::Value)> {
+        let (status, minted) = self.rest_post(
+            &format!("/tasks/{task_id}/sdk-token"),
+            serde_json::json!({}),
+        )?;
+        anyhow::ensure!(
+            status < 300,
+            "minting an SDK token for {task_id} answered {status}: {minted}"
+        );
+        let token = minted["token"].as_str().context("a minted SDK token")?.to_string();
+        match ureq::post(&self.rest_url(path)?)
+            .set("Authorization", &format!("AhSdkToken {token}"))
+            .send_json(body)
+        {
+            Ok(response) => Ok((response.status(), response.into_json().unwrap_or_default())),
+            Err(ureq::Error::Status(code, response)) => {
+                Ok((code, response.into_json().unwrap_or_default()))
+            }
+            Err(error) => Err(error).with_context(|| format!("SDK POST {path}")),
         }
     }
 

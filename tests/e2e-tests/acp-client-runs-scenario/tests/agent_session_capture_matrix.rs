@@ -26,6 +26,7 @@ use acp_client_runs_scenario::agent_types::AgentType;
 use acp_client_runs_scenario::orchestrator::TestOrchestrator;
 use acp_client_runs_scenario::timing_analyzer::TimingAnalyzer;
 use ah_domain_types::{AgentSoftware, AgentSoftwareBuild};
+use ah_process_output::ReliableOutput;
 use ah_rest_api_contract::{
     AcpLaunchCommand, AgentChoice, CreateTaskRequest, LlmApiStyle, LlmProviderConfig, OutputConfig,
     OutputFlavorConfig, OutputFormatConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
@@ -266,7 +267,7 @@ fn init_git_repo(dir: &Path) -> Result<()> {
     std::process::Command::new("git")
         .args(["init", "--initial-branch=main"])
         .current_dir(dir)
-        .output()
+        .reliable_output()
         .context("git init failed")?;
     std::process::Command::new("git")
         .args([
@@ -280,7 +281,7 @@ fn init_git_repo(dir: &Path) -> Result<()> {
             "init",
         ])
         .current_dir(dir)
-        .output()
+        .reliable_output()
         .context("git commit failed")?;
     Ok(())
 }
@@ -359,6 +360,7 @@ async fn create_task_with_scenario(
         origin: None,
         sub_session_launch: None,
         priority: None,
+        allowed_tools: None,
     };
 
     let response = client.create_task(&request).await.context("Failed to create task")?;
@@ -1288,6 +1290,7 @@ async fn run_real_agent_session_capture(config: RealAgentTestConfig) -> Result<(
         origin: None,
         sub_session_launch: None,
         priority: None,
+        allowed_tools: None,
     };
 
     let response = client.create_task(&request).await.context("Failed to create task")?;

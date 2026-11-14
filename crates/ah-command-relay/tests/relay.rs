@@ -21,6 +21,8 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
+use ah_process_output::ReliableWaitWithOutput;
 use std::fs::File;
 use std::io::{Read as _, Write as _};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -150,7 +152,9 @@ fn spawn_detached(tree: &mut ProcessTree, command: &mut Command) -> std::process
 /// from `/dev/null`).
 fn output_detached(tree: &mut ProcessTree, command: &mut Command) -> std::process::Output {
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    spawn_detached(tree, command).wait_with_output().expect("wait for the output")
+    spawn_detached(tree, command)
+        .reliable_wait_with_output()
+        .expect("wait for the output")
 }
 
 /// The first `name` on `PATH` outside the system directories: the development
@@ -185,7 +189,7 @@ fn gone(pid: u32) -> bool {
     }
     let state = Command::new("/bin/ps")
         .args(["-o", "stat=", "-p", &pid.to_string()])
-        .output()
+        .reliable_output()
         .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
         .unwrap_or_default();
     state.is_empty() || state.starts_with('Z')
@@ -878,7 +882,7 @@ fn test_a_takeover_on_a_terminal_hands_over_the_command_s_terminal() {
                 "-g",
                 &child.id().to_string(),
             ])
-            .output()
+            .reliable_output()
             .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
             .unwrap_or_default();
         log.line(format!("the relay did not exit: {ps}"));
@@ -935,7 +939,7 @@ fn test_a_takeover_on_a_terminal_hands_over_the_command_s_terminal() {
                 "-p",
                 &command_pid.to_string(),
             ])
-            .output()
+            .reliable_output()
             .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
             .unwrap_or_default();
         log.line(format!("typed {typed}; the command after Ctrl-C: {ps}"));
@@ -993,6 +997,41 @@ fn test_a_failed_takeover_leaves_the_command_relayed() {
     assert!(
         ended.is_err(),
         "a command that ended cannot be taken over: {log}"
+    );
+}
+
+/// A command the relay runs in its own place carries a marker, so a process
+/// listing can tell it from any other process once its argv no longer names the
+/// relay; a command the relay takes over does not (it runs below the relay,
+/// which the listing already recognises by its argv).
+#[test]
+fn test_a_command_run_in_place_carries_the_in_place_marker() {
+    let log = TestLog::new("relay_in_place_marker");
+    let mut tree = ProcessTree::new("relay_in_place_marker");
+    let recorder = Recorder::new();
+    let say = |command: &mut Command, tree: &mut ProcessTree| -> String {
+        command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = spawn_detached(tree, command);
+        let stdout: OwnedFd = child.stdout.take().expect("stdout").into();
+        let _ = child.wait();
+        String::from_utf8_lossy(&read_all(stdout)).trim().to_string()
+    };
+    let argv = [
+        "sh",
+        "-c",
+        "printf %s \"${AH_COMMAND_RELAY_IN_PLACE-unset}\"",
+    ];
+    assert_eq!(
+        say(&mut relayed(None, "/bin/sh", &argv, &log), &mut tree),
+        "1",
+        "no takeover socket: in place, marked: {log}"
+    );
+    let mut interposed = relayed(Some(&recorder.socket), "/bin/sh", &argv, &log);
+    interposed.env("AI_AGENT", "claude-code_2-1-272_harness");
+    assert_eq!(
+        say(&mut interposed, &mut tree),
+        "unset",
+        "a command the relay took over is not marked: {log}"
     );
 }
 
@@ -1455,5 +1494,39 @@ fn test_a_goose_shaped_call_without_a_terminal_is_released_by_the_takeover() {
     assert!(
         poll_until(Duration::from_secs(5), || gone(command_pid)),
         "{log}"
+    );
+}
+
+/// A relay that runs inside a command another relay ran in place inherits the
+/// marker; it must not pass that on, or everything below the inner relay would
+/// read as inside one command, and exactly one marker reaches a command run in
+/// place.
+#[test]
+fn test_an_inherited_in_place_marker_does_not_reach_the_next_command() {
+    let log = TestLog::new("relay_in_place_marker_inherited");
+    let mut tree = ProcessTree::new("relay_in_place_marker_inherited");
+    let recorder = Recorder::new();
+    let count = |command: &mut Command, tree: &mut ProcessTree| -> String {
+        command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = spawn_detached(tree, command);
+        let stdout: OwnedFd = child.stdout.take().expect("stdout").into();
+        let _ = child.wait();
+        String::from_utf8_lossy(&read_all(stdout)).trim().to_string()
+    };
+    let argv = ["sh", "-c", "env | grep -c '^AH_COMMAND_RELAY_IN_PLACE='"];
+    let mut in_place = relayed(None, "/bin/sh", &argv, &log);
+    in_place.env("AH_COMMAND_RELAY_IN_PLACE", "1");
+    assert_eq!(
+        count(&mut in_place, &mut tree),
+        "1",
+        "one marker, not the inherited one and a new one: {log}"
+    );
+    let mut interposed = relayed(Some(&recorder.socket), "/bin/sh", &argv, &log);
+    interposed.env("AI_AGENT", "claude-code_2-1-272_harness");
+    interposed.env("AH_COMMAND_RELAY_IN_PLACE", "1");
+    assert_eq!(
+        count(&mut interposed, &mut tree),
+        "0",
+        "a command the relay took over does not inherit it either: {log}"
     );
 }

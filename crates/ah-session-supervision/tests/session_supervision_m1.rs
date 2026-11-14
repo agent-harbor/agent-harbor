@@ -301,6 +301,40 @@ async fn test_session_supervision_delegated_handoff_is_nonce_bound_and_one_shot(
     result.with_context(|| log.hint())
 }
 
+/// A daemon a source-built `ah` spawned is a development runtime even though
+/// its environment carries `AH_DAEMON_PAYLOAD_VERSION`.
+///
+/// Every CLI spawn of a daemon stamps that variable with the daemon's PID-file
+/// identity (`specs/Live-Upgrades.md` § "Daemon identity"), installed or not.
+/// When the resolver counted it as an installed-runtime marker, the REST
+/// executor's admission refused every session such a daemon launched, so
+/// `ah review` failed every reviewer on a source build.
+#[test]
+fn test_session_supervision_daemon_payload_identity_is_not_an_installed_marker() -> Result<()> {
+    let log =
+        TestLog::new("test_session_supervision_daemon_payload_identity_is_not_an_installed_marker");
+    let _lock = RUNTIME_ENV_LOCK.get_or_init(|| Mutex::new(())).blocking_lock();
+    let _restore = RuntimeEnvironmentRestore::clear();
+    RuntimeEnvironmentRestore::set(
+        "AH_DAEMON_PAYLOAD_VERSION",
+        "0.0.0|bin:/build/ah:1:2:3:4:5|tools:ssh=<missing>",
+    );
+    let runtime = resolve_current_managed_runtime("cli-spawned-daemon-session", "ah-runtime")
+        .with_context(|| log.hint())?;
+    assert!(runtime.store().is_none(), "{}", log.hint());
+    assert!(runtime.payloads().is_empty(), "{}", log.hint());
+    assert!(
+        matches!(
+            runtime.classification(),
+            RuntimePayloadClassification::DevelopmentSource { .. }
+        ),
+        "{}",
+        log.hint()
+    );
+    log.record("daemon payload identity alone resolves to a development runtime");
+    Ok(())
+}
+
 #[test]
 fn test_session_supervision_installed_runtime_marker_omission_fails_closed() -> Result<()> {
     let log =
@@ -694,6 +728,147 @@ async fn test_session_supervision_runtime_payload_pinned_while_dormant() -> Resu
         log.record(
             "persisted capsule pins were complete before launch and protected until terminal",
         );
+        Ok(())
+    }
+    .await;
+    result.with_context(|| log.hint())
+}
+
+/// The production admission sequence persists the redacted capsule and the
+/// consumed launch fence *before* the spawn callback runs: the callback itself
+/// reads the durable row and finds `launching` with a consumed fence. A planted
+/// credential never reaches the stored capsule, and a failed spawn leaves the
+/// outstanding fence that forbids a second launch.
+#[tokio::test]
+async fn test_session_supervision_local_launch_persists_capsule_before_spawn() -> Result<()> {
+    let log = TestLog::new("test_session_supervision_local_launch_persists_capsule_before_spawn");
+    let result: Result<()> = async {
+        let _lock = RUNTIME_ENV_LOCK.get_or_init(|| Mutex::new(())).lock().await;
+        let _restore = RuntimeEnvironmentRestore::clear();
+        let secret = "sk-planted-launch-secret-7a6b5c4d3e2f";
+        let runtime = resolve_current_managed_runtime("local-launch-session", "ah-runtime")?;
+        let database = Database::open_in_memory().await.context("open SQLite")?;
+        let obligations = SessionObligationStore::new(database.pool(), &TenantContext::default());
+        let coordinator = ManagedLaunchCoordinator::for_development(&obligations);
+
+        let mut intent = canonical_development_intent("local-launch-session", &runtime);
+        intent.arguments = ah_session_supervision::redact_launch_arguments(&[
+            "codex".to_string(),
+            "--llm-api-key".to_string(),
+            secret.to_string(),
+            "--model".to_string(),
+            "fixture".to_string(),
+        ]);
+        intent.environment_key_allowlist = ah_session_supervision::environment_key_allowlist([
+            "OPENAI_API_KEY",
+            "PATH",
+            "OPENAI_API_KEY",
+        ]);
+        let admission = intent.build()?;
+        assert_eq!(
+            admission.launch_capsule.arguments,
+            ["codex", "--model", "fixture"],
+            "the credential option leaves the capsule with its value"
+        );
+        assert_eq!(
+            admission.launch_capsule.environment_key_allowlist,
+            ["OPENAI_API_KEY", "PATH"]
+        );
+
+        // A command substituted after admission is refused before any fence is consumed.
+        let mut substituted = prepared(&admission);
+        substituted.arguments.push("--substituted".to_string());
+        assert!(
+            coordinator
+                .admit_local_launch(admission.clone(), &[], &substituted, "executor:local")
+                .await
+                .is_err()
+        );
+        let planned = obligations.get("local-launch-session").await?.expect("admitted intent");
+        assert_eq!(planned.start_phase, ah_local_db::StartPhase::Allocated);
+        assert!(
+            planned.launch_fence.is_none(),
+            "nothing may be consumed for a refused command"
+        );
+
+        let attested = coordinator
+            .admit_local_launch(
+                admission.clone(),
+                &[],
+                &prepared(&admission),
+                "executor:local",
+            )
+            .await?;
+        let observed_at_spawn = coordinator
+            .run_attested_spawn_with_identity(attested, |authorization| {
+                let obligations = &obligations;
+                async move {
+                    let row = obligations
+                        .get("local-launch-session")
+                        .await?
+                        .context("the obligation must exist when the spawn runs")?;
+                    let fence = row.launch_fence.clone().context("a durable launch fence")?;
+                    assert_eq!(row.start_phase, ah_local_db::StartPhase::Launching);
+                    assert!(fence.is_consumed() && fence.is_outstanding());
+                    let capsule_json = serde_json::to_string(&row.launch_capsule)?;
+                    assert!(!capsule_json.contains(secret));
+                    let identity = ExecutionIdentity {
+                        execution_id: authorization.allocation().execution_id.clone(),
+                        runner_manifest_id: "manifest:test".to_string(),
+                        native_execution_id: Some("native:test".to_string()),
+                        process_id: None,
+                        process_birth_identity: None,
+                        unix_process_group_id: None,
+                        unix_cgroup_id: None,
+                        vm_id: None,
+                        container_id: None,
+                        windows_creation_time: None,
+                        windows_job_object_id: None,
+                        executor_id: authorization.allocation().executor_id.clone(),
+                        daemon_boot_id: "daemon-boot:test".to_string(),
+                        host_boot_id: "host-boot:test".to_string(),
+                        execution_started_at: "2026-11-12T00:00:00.000Z".to_string(),
+                    };
+                    Ok((row.start_phase, identity))
+                }
+            })
+            .await?;
+        assert_eq!(observed_at_spawn, ah_local_db::StartPhase::Launching);
+        let live = obligations.get("local-launch-session").await?.expect("live obligation");
+        assert_eq!(live.start_phase, ah_local_db::StartPhase::Live);
+
+        // A spawn that fails leaves the consumed, outstanding fence.
+        let failing = canonical_development_intent("failing-launch-session", &runtime).build()?;
+        let attested = coordinator
+            .admit_local_launch(failing.clone(), &[], &prepared(&failing), "executor:local")
+            .await?;
+        let failed = coordinator
+            .run_attested_spawn_with_identity(attested, |_authorization| async move {
+                Err::<((), ExecutionIdentity), _>(anyhow::anyhow!("exec refused"))
+            })
+            .await;
+        assert!(failed.is_err());
+        let row = obligations.get("failing-launch-session").await?.expect("reconcilable intent");
+        assert_eq!(row.start_phase, ah_local_db::StartPhase::Launching);
+        let fence = row.launch_fence.expect("outstanding launch fence");
+        assert!(fence.is_consumed() && fence.is_outstanding());
+        let retry = coordinator
+            .admit_local_launch(failing.clone(), &[], &prepared(&failing), "executor:local")
+            .await?;
+        let spawned_again = AtomicUsize::new(0);
+        let second = coordinator
+            .run_attested_spawn_with_identity(retry, |_authorization| async {
+                spawned_again.fetch_add(1, Ordering::SeqCst);
+                Err::<((), ExecutionIdentity), _>(anyhow::anyhow!("must not run"))
+            })
+            .await;
+        assert!(second.is_err());
+        assert_eq!(
+            spawned_again.load(Ordering::SeqCst),
+            0,
+            "an ambiguous consumed fence must never authorize a second spawn"
+        );
+        log.record("capsule and consumed fence precede the spawn; failure leaves the fence");
         Ok(())
     }
     .await;

@@ -600,6 +600,20 @@ pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) ->
             tool_execution_id: None,
             ts: datetime_ts,
         },
+        ah_rest_api_contract::SessionEvent::SpendWarning(event) => SessionEvent::Log {
+            level: LogLevel::Warn,
+            message: format!(
+                "spend warning: {} {} at {}% of {} {} limit (spent {})",
+                String::from_utf8_lossy(&event.scope),
+                String::from_utf8_lossy(&event.window),
+                event.soft_warn_percent,
+                String::from_utf8_lossy(&event.unit),
+                event.limit,
+                event.spent
+            ),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
         ah_rest_api_contract::SessionEvent::DispatcherRestarted(event) => SessionEvent::Log {
             level: LogLevel::Info,
             message: format!(
@@ -689,6 +703,20 @@ pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) ->
             tool_execution_id: None,
             ts: datetime_ts,
         },
+        // An approval-required park (APR-AREQ1) is bridged to an informational
+        // log, as a login park is; the inbox card is built from the event by the
+        // server's inbox fold, not from this projection.
+        ah_rest_api_contract::SessionEvent::ApprovalRequired(event) => SessionEvent::Log {
+            level: LogLevel::Info,
+            message: format!(
+                "approval required ({}): {} (request {})",
+                String::from_utf8_lossy(&event.category),
+                String::from_utf8_lossy(&event.summary),
+                String::from_utf8_lossy(&event.request)
+            ),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
         // Click-to-open link spans are a client-side source map (M4); the core
         // task-manager model has no visible card for them. Represent them as a
         // trace-level log so hydration stays lossless without cluttering the
@@ -747,6 +775,126 @@ pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) ->
                 ts: datetime_ts,
             }
         }
+        // Captured LLM traffic (HD-AREQ5) is evidence read from the AHR file,
+        // not an Activity card: a trace-level line keeps hydration lossless.
+        ah_rest_api_contract::SessionEvent::LlmTraffic(event) => SessionEvent::Log {
+            level: LogLevel::Trace,
+            message: format!(
+                "llm-traffic({} {} chunk {}/{})",
+                String::from_utf8_lossy(&event.exchange_id),
+                String::from_utf8_lossy(&event.part),
+                event.chunk_index + 1,
+                event.chunk_count
+            ),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
+        ah_rest_api_contract::SessionEvent::LlmTrafficCapReached(event) => SessionEvent::Log {
+            level: LogLevel::Warn,
+            message: format!(
+                "LLM traffic capture stopped at its cap ({} of {} bytes)",
+                event.captured_bytes, event.max_bytes
+            ),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
+        // A session-silence incident (HD-AREQ2): a warning line, so a reader
+        // hydrating the session sees that the proxy stopped hearing from it.
+        ah_rest_api_contract::SessionEvent::ProxySilence(event) => SessionEvent::Log {
+            level: LogLevel::Warn,
+            message: format!(
+                "proxy-silence({} {} after {} ms)",
+                String::from_utf8_lossy(&event.state),
+                String::from_utf8_lossy(&event.class),
+                event.silent_ms
+            ),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
+        // The verdict an investigation reached (HD-AREQ3): the answer to
+        // the line above, so it is hydrated beside it. Every field is from
+        // a closed vocabulary.
+        ah_rest_api_contract::SessionEvent::InvestigationVerdict(event) => SessionEvent::Log {
+            level: LogLevel::Warn,
+            message: format!(
+                "silence-investigation({}{})",
+                String::from_utf8_lossy(&event.verdict),
+                match String::from_utf8_lossy(&event.mechanism) {
+                    mechanism if mechanism.is_empty() => String::new(),
+                    mechanism => format!(":{mechanism}"),
+                }
+            ),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
+        // The kind of the wait the park above opened (LU-M5). It refines that park,
+        // so it is logged at debug level beside it rather than as a timeline item.
+        ah_rest_api_contract::SessionEvent::SessionActivityObservation(event) => {
+            SessionEvent::Log {
+                level: LogLevel::Info,
+                message: format!(
+                    "{}: {}",
+                    String::from_utf8_lossy(&event.name),
+                    String::from_utf8_lossy(&event.payload)
+                ),
+                tool_execution_id: None,
+                ts: datetime_ts,
+            }
+        }
+        ah_rest_api_contract::SessionEvent::SessionAwaitingInputKind(event) => SessionEvent::Log {
+            level: LogLevel::Debug,
+            message: format!("session awaiting input kind: {:?}", event.kind),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
+        // Badge attribution facts (Public-Telemetry-Badges) feed analytics,
+        // not the timeline; they are logged at debug level.
+        ah_rest_api_contract::SessionEvent::SessionGitCommitAttributed(_)
+        | ah_rest_api_contract::SessionEvent::SessionPullRequestAttributed(_)
+        | ah_rest_api_contract::SessionEvent::SessionRepoInventorySample(_)
+        | ah_rest_api_contract::SessionEvent::SessionGitCommitPatchId(_)
+        | ah_rest_api_contract::SessionEvent::SessionGitCommitMessageDigest(_)
+        | ah_rest_api_contract::SessionEvent::SessionDeepResearchCompleted(_) => {
+            SessionEvent::Log {
+                level: LogLevel::Debug,
+                message: "session badge attribution recorded".to_string(),
+                tool_execution_id: None,
+                ts: datetime_ts,
+            }
+        }
+        // The agent's prompt-cache report feeds the warmth estimate, not the
+        // timeline.
+        ah_rest_api_contract::SessionEvent::AgentCacheReport(_) => SessionEvent::Log {
+            level: LogLevel::Debug,
+            message: "the agent reported its prompt cache".to_string(),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
+        // A usage record (LRC-AREQ1) is bridged 1:1: every view that reads the
+        // session's events feeds its usage ledger from it (the status row's
+        // `N% ctx`, LRC-AREQ3). It is not a timeline item.
+        ah_rest_api_contract::SessionEvent::LlmUsage(event) => SessionEvent::LlmUsage {
+            record: Box::new(ah_domain_types::LlmUsageRecord::from(&event)),
+            ts: datetime_ts,
+        },
+        // The agent's report of its own session (LRC-AREQ2: the lineage and
+        // the cost popup's cross-check), bridged 1:1 for the views' usage
+        // source. Not a timeline item.
+        ah_rest_api_contract::SessionEvent::AgentSessionReport(event) => {
+            SessionEvent::AgentSessionReport {
+                report: ah_domain_types::AgentSessionReport::from(&event),
+                ts: datetime_ts,
+            }
+        }
+        // A task-manager connection's carrier (`usage_timing_carrier`),
+        // folded into its usage record by the connection's reader; one that
+        // reaches a client is only noted.
+        ah_rest_api_contract::SessionEvent::LlmUsageTiming(_) => SessionEvent::Log {
+            level: LogLevel::Debug,
+            message: "a usage record's first-usage time".to_string(),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
     }
 }
 
@@ -764,6 +912,135 @@ pub(crate) fn session_event_timestamp_to_datetime(timestamp: u64) -> chrono::Dat
     parsed.unwrap_or_else(chrono::Utc::now)
 }
 
+/// The `POST /api/v1/tasks` request a task launch sends: the REST task
+/// manager's, and (Self-Hosted-Fleet M14) the daemon's when it creates a
+/// launch with a fleet target on a connected server
+/// (`ah_server::fleet_tasks`), so both describe a launch the same way.
+#[must_use]
+pub fn create_task_request_for_launch(
+    params: &TaskLaunchParams,
+) -> ah_rest_api_contract::CreateTaskRequest {
+    let selector_repo = starting_point_selector_repo(params.starting_point());
+    let repository = selector_repo.as_deref().or_else(|| {
+        let repository = params.repository();
+        (!repository.is_empty()).then_some(repository)
+    });
+    let repo_url = repository.and_then(|repository| url::Url::parse(repository).ok());
+    let workspace_path = repository.filter(|_| repo_url.is_none()).map(str::to_string);
+
+    // Use agents directly from parameters
+    let agents: Vec<ah_domain_types::AgentChoice> = params.models().to_vec();
+
+    let repo = ah_rest_api_contract::RepoConfig {
+        mode: if repo_url.is_some() {
+            ah_rest_api_contract::RepoMode::Git
+        } else {
+            ah_rest_api_contract::RepoMode::None
+        },
+        url: repo_url,
+        branch: Some(params.branch().to_string()),
+        commit: None,
+    };
+
+    let runtime = ah_rest_api_contract::RuntimeConfig {
+        runtime_type: ah_rest_api_contract::RuntimeType::Local,
+        devcontainer_path: None,
+        resources: None,
+    };
+
+    // Convert AgentOutputConfig to REST API OutputConfig
+    let output_config = params.output_config();
+    let output = ah_rest_api_contract::OutputConfig {
+        format: match output_config.output_format {
+            ah_domain_types::OutputFormat::Text => ah_rest_api_contract::OutputFormatConfig::Text,
+            ah_domain_types::OutputFormat::BasicText => {
+                ah_rest_api_contract::OutputFormatConfig::BasicText
+            }
+            ah_domain_types::OutputFormat::Json => ah_rest_api_contract::OutputFormatConfig::Json,
+            ah_domain_types::OutputFormat::StreamJson => {
+                ah_rest_api_contract::OutputFormatConfig::StreamJson
+            }
+        },
+        flavor: match output_config.agent_ui_style {
+            ah_domain_types::AgentUiStyle::Native => {
+                ah_rest_api_contract::OutputFlavorConfig::Native
+            }
+            ah_domain_types::AgentUiStyle::Ah => ah_rest_api_contract::OutputFlavorConfig::Ah,
+        },
+        non_interactive: output_config.non_interactive,
+    };
+
+    // Build sandbox configuration from task launch parameters.
+    // Only include sandbox config if any sandbox-related options are specified.
+    let sandbox = if params.allow_egress().is_some()
+        || params.allow_containers().is_some()
+        || params.allow_vms().is_some()
+    {
+        let mut sandbox_config = ah_rest_api_contract::SandboxConfig::default();
+
+        // Map individual options to SandboxConfig fields
+        if let Some(allow_egress) = params.allow_egress() {
+            sandbox_config.allow_network = Some(allow_egress);
+        }
+        if let Some(allow_containers) = params.allow_containers() {
+            sandbox_config.containers = Some(allow_containers);
+        }
+        if let Some(allow_vms) = params.allow_vms() {
+            sandbox_config.vm = Some(allow_vms);
+            // If VMs are allowed, also allow KVM for hardware acceleration
+            if allow_vms {
+                sandbox_config.allow_kvm = Some(true);
+            }
+        }
+
+        Some(sandbox_config)
+    } else {
+        None
+    };
+
+    ah_rest_api_contract::CreateTaskRequest {
+        execution_profile: None,
+        budget: None,
+        org_id: None,
+        project_id: None,
+        prompt: params.description().to_string(),
+        repo,
+        runtime,
+        workspace: None,
+        workspace_path,
+        working_copy_mode: None,
+        sandbox,
+        secret_shielding: None,
+        sudo: None,
+        agents,
+        llm_provider: None,
+        statistics: None,
+        delivery: None,
+        output,
+        task_executor: None, // Uses default (native for API)
+        extras: None,
+        manager: None,
+        labels: std::collections::HashMap::new(),
+        webhooks: vec![],
+        fleet: None, // No fleet configuration
+        from_snapshot: starting_point_snapshot_selector(params.starting_point()),
+        context_files: None,
+        task_context_files: None,
+        with_desktop: None,
+        allow_desktop_sharing: false,
+        parent_session_id: None,
+        requires: Vec::new(),
+        // Tasks started here arrived on the CLI channel, so their
+        // feedback requests return to it (Communication-Channels.md).
+        origin: Some(ah_rest_api_contract::ChannelOrigin::surface(
+            ah_rest_api_contract::builtin_channel::CLI,
+        )),
+        sub_session_launch: None,
+        priority: None,
+        allowed_tools: None,
+    }
+}
+
 #[async_trait]
 impl<C> TaskManager for GenericRestTaskManager<C>
 where
@@ -774,128 +1051,7 @@ where
     }
 
     async fn launch_task(&self, params: TaskLaunchParams) -> TaskLaunchResult {
-        let selector_repo = starting_point_selector_repo(params.starting_point());
-        let repository = selector_repo.as_deref().or_else(|| {
-            let repository = params.repository();
-            (!repository.is_empty()).then_some(repository)
-        });
-        let repo_url = repository.and_then(|repository| url::Url::parse(repository).ok());
-        let workspace_path = repository.filter(|_| repo_url.is_none()).map(str::to_string);
-
-        // Use agents directly from parameters
-        let agents: Vec<ah_domain_types::AgentChoice> = params.models().to_vec();
-
-        let repo = ah_rest_api_contract::RepoConfig {
-            mode: if repo_url.is_some() {
-                ah_rest_api_contract::RepoMode::Git
-            } else {
-                ah_rest_api_contract::RepoMode::None
-            },
-            url: repo_url,
-            branch: Some(params.branch().to_string()),
-            commit: None,
-        };
-
-        let runtime = ah_rest_api_contract::RuntimeConfig {
-            runtime_type: ah_rest_api_contract::RuntimeType::Local,
-            devcontainer_path: None,
-            resources: None,
-        };
-
-        // Convert AgentOutputConfig to REST API OutputConfig
-        let output_config = params.output_config();
-        let output = ah_rest_api_contract::OutputConfig {
-            format: match output_config.output_format {
-                ah_domain_types::OutputFormat::Text => {
-                    ah_rest_api_contract::OutputFormatConfig::Text
-                }
-                ah_domain_types::OutputFormat::BasicText => {
-                    ah_rest_api_contract::OutputFormatConfig::BasicText
-                }
-                ah_domain_types::OutputFormat::Json => {
-                    ah_rest_api_contract::OutputFormatConfig::Json
-                }
-                ah_domain_types::OutputFormat::StreamJson => {
-                    ah_rest_api_contract::OutputFormatConfig::StreamJson
-                }
-            },
-            flavor: match output_config.agent_ui_style {
-                ah_domain_types::AgentUiStyle::Native => {
-                    ah_rest_api_contract::OutputFlavorConfig::Native
-                }
-                ah_domain_types::AgentUiStyle::Ah => ah_rest_api_contract::OutputFlavorConfig::Ah,
-            },
-            non_interactive: output_config.non_interactive,
-        };
-
-        // Build sandbox configuration from task launch parameters.
-        // Only include sandbox config if any sandbox-related options are specified.
-        let sandbox = if params.allow_egress().is_some()
-            || params.allow_containers().is_some()
-            || params.allow_vms().is_some()
-        {
-            let mut sandbox_config = ah_rest_api_contract::SandboxConfig::default();
-
-            // Map individual options to SandboxConfig fields
-            if let Some(allow_egress) = params.allow_egress() {
-                sandbox_config.allow_network = Some(allow_egress);
-            }
-            if let Some(allow_containers) = params.allow_containers() {
-                sandbox_config.containers = Some(allow_containers);
-            }
-            if let Some(allow_vms) = params.allow_vms() {
-                sandbox_config.vm = Some(allow_vms);
-                // If VMs are allowed, also allow KVM for hardware acceleration
-                if allow_vms {
-                    sandbox_config.allow_kvm = Some(true);
-                }
-            }
-
-            Some(sandbox_config)
-        } else {
-            None
-        };
-
-        let request = ah_rest_api_contract::CreateTaskRequest {
-            execution_profile: None,
-            budget: None,
-            org_id: None,
-            project_id: None,
-            prompt: params.description().to_string(),
-            repo,
-            runtime,
-            workspace: None,
-            workspace_path,
-            working_copy_mode: None,
-            sandbox,
-            secret_shielding: None,
-            sudo: None,
-            agents,
-            llm_provider: None,
-            statistics: None,
-            delivery: None,
-            output,
-            task_executor: None, // Uses default (native for API)
-            extras: None,
-            manager: None,
-            labels: std::collections::HashMap::new(),
-            webhooks: vec![],
-            fleet: None, // No fleet configuration
-            from_snapshot: starting_point_snapshot_selector(params.starting_point()),
-            context_files: None,
-            task_context_files: None,
-            with_desktop: None,
-            allow_desktop_sharing: false,
-            parent_session_id: None,
-            requires: Vec::new(),
-            // Tasks started here arrived on the CLI channel, so their
-            // feedback requests return to it (Communication-Channels.md).
-            origin: Some(ah_rest_api_contract::ChannelOrigin::surface(
-                ah_rest_api_contract::builtin_channel::CLI,
-            )),
-            sub_session_launch: None,
-            priority: None,
-        };
+        let request = create_task_request_for_launch(&params);
 
         // Make the API call
         match self.client.create_task(&request).await {
@@ -1194,6 +1350,7 @@ mod tests {
                 phase: None,
                 executive_summary: None,
                 elapsed_ms: None,
+                origins: Vec::new(),
             })
         }
 
@@ -1760,6 +1917,7 @@ mod tests {
                 items: vec![],
                 next_page: None,
                 total: Some(0),
+                offset: None,
             })
         }
 

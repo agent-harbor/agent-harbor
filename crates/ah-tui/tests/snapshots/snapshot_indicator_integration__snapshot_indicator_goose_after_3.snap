@@ -1,8 +1,0 @@
----
-source: crates/ah-tui/tests/snapshot_indicator_integration.rs
-assertion_line: 924
-expression: normalized
----
-  Done. Created test.txt, appended the Goose line, and copied the final file.
-
-  [STATUS BAR]

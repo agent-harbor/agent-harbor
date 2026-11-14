@@ -44,27 +44,20 @@ const OPPONENT_ORDER_GENERIC: &[AgentSoftware] = &[
     AgentSoftware::Acp,
 ];
 
-/// Automatic opponents use the launch policy even when discovery returned a
-/// stale catalog. A provider rejection is preferable to silently downgrading.
+/// An automatic opponent runs the agent's own default model, even when
+/// discovery returned a stale catalog entry: Agent Harbor does not choose a
+/// model for the user (specs/Model-Selection.md).
 fn pick_best_candidate_for_software(
     available_models: &[AgentChoice],
     software: AgentSoftware,
 ) -> Option<AgentChoice> {
-    let model = ah_domain_types::model_defaults::agent_model(software);
-    let candidates: Vec<_> = available_models
+    let mut opponent = available_models
         .iter()
-        .filter(|candidate| candidate.agent.software == software)
-        .collect();
-    let candidate = candidates
-        .iter()
-        .find(|candidate| model.as_deref() == Some(candidate.model.as_str()))
-        .or_else(|| candidates.first())?;
-    let mut opponent = (**candidate).clone();
-    if let Some(model) = model {
-        if opponent.model != model {
-            opponent.model = model;
-            opponent.display_name = None;
-        }
+        .find(|candidate| candidate.agent.software == software)?
+        .clone();
+    if opponent.model != "default" {
+        opponent.model = "default".to_string();
+        opponent.display_name = None;
     }
     opponent.count = 1;
     Some(opponent)
@@ -156,10 +149,7 @@ mod model_policy_tests {
         choice.display_name = Some("Stale model".into());
         let selected = pick_best_candidate_for_software(&[choice], AgentSoftware::Claude).unwrap();
         std::fs::write(log, format!("{selected:?}")).unwrap();
-        assert_eq!(
-            selected.model,
-            ah_domain_types::model_defaults::provider_model("claude")
-        );
+        assert_eq!(selected.model, "default");
         assert_eq!(selected.display_name, None);
     }
 }

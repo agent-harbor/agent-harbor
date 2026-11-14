@@ -28,6 +28,7 @@
 #![cfg(unix)]
 #![allow(clippy::disallowed_methods)] // tests write diagnostics to their logs
 
+use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -40,6 +41,10 @@ use tempfile::TempDir;
 
 #[path = "common/failure_log.rs"]
 mod failure_log;
+#[path = "common/isolated_keychain.rs"]
+mod isolated_keychain;
+#[path = "common/source_chrome.rs"]
+mod source_chrome;
 use failure_log::FailureLog;
 
 #[path = "common/mock_vault_relay.rs"]
@@ -66,9 +71,13 @@ impl Device {
             root: TempDir::new().expect("device tempdir"),
         };
         std::fs::create_dir_all(device.home()).expect("mkdir home");
+        // macOS keeps the history key in the login Keychain only; give this
+        // home one of its own (see the module).
+        isolated_keychain::provision(&device.home());
         std::fs::create_dir_all(device.profiles_dir()).expect("mkdir profiles");
-        // A pre-provisioned chat history master key keeps the store off the OS
-        // keychain, which a headless test host may not have.
+        // A pre-provisioned chat history master key: on Linux it keeps the
+        // store off the Secret Service, which a headless test host may not
+        // have; on macOS the first `ah` imports it into the test keychain.
         std::fs::write(
             device.root.path().join("chat-history.master.key"),
             [7u8; 32],
@@ -120,7 +129,7 @@ impl Device {
     }
 
     fn run_command(&self, log: &mut FailureLog, label: &str, mut command: Command) -> Output {
-        let output = command.output().expect("spawn ah");
+        let output = command.reliable_output().expect("spawn ah");
         log.output(label, &output);
         output
     }
@@ -136,7 +145,7 @@ impl Device {
     /// Install a source "Google Chrome" whose `Default` profile is signed in to
     /// ChatGPT, where `ah browser-profiles import-cookies` discovers it.
     fn install_source_chrome(&self) {
-        let default_profile = self.home().join(".config/google-chrome/Default");
+        let default_profile = source_chrome::default_profile(&self.home());
         std::fs::create_dir_all(&default_profile).expect("mkdir chrome profile");
         ChromiumCookieStore::new(&default_profile)
             .write_cookies(&[session_cookie(".chatgpt.com", SESSION_TOKEN)])
@@ -217,6 +226,13 @@ fn strings(value: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The invented ChatGPT account the stand-in host reports with every result.
+/// The real host reports the session's provider account id on every result
+/// and a sweep records nothing without one
+/// (`specs/Chat-History-Sync-State.md` §4.1.1; HBR8). The shape is ChatGPT's,
+/// `user-` and 24 alphanumerics (`is_valid_provider_account_id`).
+const PROVIDER_ACCOUNT_ID: &str = "user-EmailNamedProfile00000aa";
+
 /// Write the stand-in Electron automation host (see the module docs). It only
 /// answers requests whose `profilePath` is `profile_dir`, in one session as
 /// the real host does (`specs/Chat-History-Sync-State.md` §5.7): the listing
@@ -243,13 +259,13 @@ while IFS= read -r request; do
   test -n "$id" || exit 13
   case "$request" in
     *'"method":"fetchConversations"'*)
-      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"threads":[{{"id":"{conv}","title":"Email-named profile","turns":[{{"role":"user","content":"hello from an email-named profile"}},{{"role":"assistant","content":"stored for the email-named profile"}}],"source":{{"provider":"chatgpt","schema":"chatgpt.backend-api.conversation/v1","capturedAt":"2026-10-18T09:00:00Z","body":"{{}}"}}}}],"empty":[],"failures":[],"deferred":[]}}}}\n' "$id"
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"providerAccountId":"{account}","threads":[{{"id":"{conv}","title":"Email-named profile","turns":[{{"role":"user","content":"hello from an email-named profile"}},{{"role":"assistant","content":"stored for the email-named profile"}}],"source":{{"provider":"chatgpt","schema":"chatgpt.backend-api.conversation/v1","capturedAt":"2026-10-18T09:00:00Z","body":"{{}}"}}}}],"empty":[],"failures":[],"deferred":[]}}}}\n' "$id"
       ;;
     *'"archived":true'*)
-      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"items":[],"end":true,"total":0,"listingSource":"api"}}}}\n' "$id"
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"providerAccountId":"{account}","items":[],"end":true,"total":0,"listingSource":"api"}}}}\n' "$id"
       ;;
     *)
-      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"accountEmail":"{email}","contexts":["default"],"items":[{{"id":"{conv}","title":"Email-named profile","updatedAt":"2026-10-18T08:00:00.000Z","archived":false,"accountContext":"default"}}],"end":true,"total":1,"listingSource":"api"}}}}\n' "$id"
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"providerAccountId":"{account}","accountEmail":"{email}","contexts":["default"],"items":[{{"id":"{conv}","title":"Email-named profile","updatedAt":"2026-10-18T08:00:00.000Z","archived":false,"accountContext":"default"}}],"end":true,"total":1,"listingSource":"api"}}}}\n' "$id"
       ;;
   esac
 done
@@ -257,6 +273,7 @@ done
         profile = profile_dir.display(),
         email = EMAIL_PROFILE,
         conv = CONVERSATION_ID,
+        account = PROVIDER_ACCOUNT_ID,
     );
     ah_test_process_tree::write_executable(&host, script).expect("write fake automation host");
     host

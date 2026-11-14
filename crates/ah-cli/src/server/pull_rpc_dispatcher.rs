@@ -24,12 +24,13 @@ use ah_executor_control_proto::{
     BranchFilePayload, BranchFileWrittenPayload, BranchStatusPayload, BranchesPayload,
     CredentialBundle, FencedPullRpcRequest, PullRpcError, PullRpcRequest, PullRpcResponse,
     RpcFencing, SealedCredentialProjection, SessionDiffPathPayload, SessionDiffPayload,
-    SessionFilePayload, SessionLogsPayload, read_frame_bytes, read_message, write_message,
+    SessionFilePayload, SessionLogsPayload, write_message,
 };
 use ah_local_db::{
     AnyPool, CommandJournalStore, DeliveryDecision, EpochCheck, ExecutorEpochStore, JournalState,
 };
 use async_trait::async_trait;
+use tokio::io::AsyncReadExt as _;
 use tokio::sync::Mutex;
 use tracing::{debug, warn};
 
@@ -471,6 +472,27 @@ async fn redeem_execute_agent_credentials(
     command_id: &str,
     redeemer: Option<&dyn CredentialRedeemer>,
 ) -> Result<PullRpcRequest, PullRpcError> {
+    // A registered workflow command's execution references the SDK token
+    // bound to its operation (Graph-Workflows GW4), redeemed the same way.
+    if let PullRpcRequest::ExecuteOperation(execution) = &mut request {
+        if let Some(reference) = execution.credential_reference.take() {
+            let redeemer = redeemer.ok_or_else(|| {
+                PullRpcError::credentials_refused(format!(
+                    "command {command_id} references its credentials, and this executor has no \
+                     connection to redeem them over"
+                ))
+            })?;
+            let bundle = redeemer.redeem(command_id, &reference).await?;
+            debug!(
+                component = "pull-rpc-dispatcher",
+                command_id = %command_id,
+                credential_env = bundle.credential_env.len(),
+                "redeemed the execution's credential reference"
+            );
+            execution.credential_env.extend(bundle.credential_env);
+        }
+        return Ok(request);
+    }
     let PullRpcRequest::ExecuteAgent {
         agent,
         credential_env,
@@ -753,6 +775,16 @@ pub trait LocalServices: Send + Sync {
             "resume_agent not implemented in this LocalServices",
         ))
     }
+
+    /// The server says `session_id` ended
+    /// ([`PullRpcRequest::EndSession`], `specs/Executor-Enrollment.md`
+    /// §3.1.1, D8): release what this executor holds for it. Idempotent. The
+    /// default holds nothing per session and releases nothing; a wrapper must
+    /// pass it on to what it wraps.
+    async fn end_session(&self, session_id: &str) -> Result<(), PullRpcError> {
+        let _ = session_id;
+        Ok(())
+    }
 }
 
 /// LR3: borrowed view of the [`PullRpcRequest::ExecuteAgent`] payload
@@ -770,6 +802,11 @@ pub struct ExecuteAgentRequest<'a> {
     pub credential_files: &'a [AgentCredentialFile],
     pub credential_env: &'a [AgentCredentialEnv],
     pub output_files: &'a [String],
+    /// The session's server-assembled prompt, as the JSON
+    /// `ah_prompt_assembly::PromptSnapshot` document `ExecuteAgent` carries
+    /// (Enabled-Practices EP2); the executor delivers it to the agent
+    /// unchanged.
+    pub prompt_snapshot: Option<&'a str>,
 }
 
 /// Owned counterpart of [`ExecuteAgentRequest`].
@@ -791,6 +828,7 @@ pub struct OwnedExecuteAgentRequest {
     pub credential_files: Vec<AgentCredentialFile>,
     pub credential_env: Vec<AgentCredentialEnv>,
     pub output_files: Vec<String>,
+    pub prompt_snapshot: Option<String>,
 }
 
 impl OwnedExecuteAgentRequest {
@@ -807,6 +845,7 @@ impl OwnedExecuteAgentRequest {
             credential_files: request.credential_files.to_vec(),
             credential_env: request.credential_env.to_vec(),
             output_files: request.output_files.to_vec(),
+            prompt_snapshot: request.prompt_snapshot.map(ToString::to_string),
         }
     }
 
@@ -823,17 +862,89 @@ impl OwnedExecuteAgentRequest {
             credential_files: self.credential_files.as_slice(),
             credential_env: self.credential_env.as_slice(),
             output_files: self.output_files.as_slice(),
+            prompt_snapshot: self.prompt_snapshot.as_deref(),
         }
     }
 }
 
+/// What an inbound bidi stream on the fleet connection carries, as its first
+/// bytes tell.
+///
+/// The hub opens two kinds of stream on an executor's enrollment connection:
+/// pull-RPC requests, framed as a 4-byte little-endian length and a JSON body
+/// ([`ah_executor_control_proto::write_message`]), and — Self-Hosted-Fleet
+/// M14 — the terminal attach (`AttachSessionTerminal`), a bare JSON control
+/// message with no length prefix (`ah_connectivity::attach_client`). They
+/// cannot be confused: a bare JSON object starts with `{` followed by
+/// printable ASCII, whose first four bytes read as a little-endian length are
+/// at least `0x2000_0000` (512 MiB), far above the largest pull-RPC frame
+/// ([`ah_executor_control_proto::MAX_MESSAGE_BYTES`], 8 MiB), so no valid
+/// frame starts that way.
+#[derive(Debug, PartialEq, Eq)]
+enum InboundStream {
+    /// A pull-RPC frame's body (the length prefix consumed).
+    PullRpcFrame(Vec<u8>),
+    /// A control-message stream; the bytes already read off it.
+    ControlMessage(Vec<u8>),
+}
+
+/// Read the first bytes of an inbound stream and tell which kind it is
+/// ([`InboundStream`]); for a pull-RPC frame, read the whole frame.
+async fn read_inbound_stream<R>(
+    recv: &mut R,
+) -> Result<InboundStream, ah_executor_control_proto::CodecError>
+where
+    R: tokio::io::AsyncRead + Unpin + ?Sized,
+{
+    use ah_executor_control_proto::{CodecError, MAX_MESSAGE_BYTES};
+    let mut prefix = [0u8; 4];
+    recv.read_exact(&mut prefix).await.map_err(|err| {
+        if err.kind() == std::io::ErrorKind::UnexpectedEof {
+            CodecError::Truncated
+        } else {
+            CodecError::Io(err)
+        }
+    })?;
+    let len = u32::from_le_bytes(prefix) as usize;
+    if len > MAX_MESSAGE_BYTES {
+        if prefix[0] == b'{' {
+            return Ok(InboundStream::ControlMessage(prefix.to_vec()));
+        }
+        return Err(CodecError::TooLarge(len));
+    }
+    let mut body = vec![0u8; len];
+    recv.read_exact(&mut body).await.map_err(|err| {
+        if err.kind() == std::io::ErrorKind::UnexpectedEof {
+            CodecError::Truncated
+        } else {
+            CodecError::Io(err)
+        }
+    })?;
+    Ok(InboundStream::PullRpcFrame(body))
+}
+
+/// Serve a control-message stream that arrived on the fleet connection: the
+/// terminal attach, served by the code `ah agent enroll` executors serve it
+/// with ([`crate::agent::enroll::serve_fleet_attach_stream`]).
+async fn serve_control_stream(send: quinn::SendStream, recv: quinn::RecvStream, prefix: Vec<u8>) {
+    if let Err(err) = crate::agent::enroll::serve_fleet_attach_stream(send, recv, prefix).await {
+        warn!(
+            component = "pull-rpc-dispatcher",
+            error = %err,
+            "control stream on the fleet connection failed"
+        );
+    }
+}
+
 /// Accept and serve one inbound bidi stream. Decodes the request,
-/// runs the matching `LocalServices` method, encodes the response.
+/// runs the matching `LocalServices` method, encodes the response; a
+/// control-message stream (the terminal attach) is handed to
+/// [`serve_control_stream`].
 async fn serve_one_stream(
     conn: quinn::Connection,
     services: Arc<dyn LocalServices>,
-    send: &mut quinn::SendStream,
-    recv: &mut quinn::RecvStream,
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
     activity: Option<Arc<Mutex<EnrollmentActivity>>>,
 ) {
     with_pull_rpc_activity(activity, async move {
@@ -865,10 +976,25 @@ where
 async fn serve_one_stream_inner(
     conn: quinn::Connection,
     services: Arc<dyn LocalServices>,
-    send: &mut quinn::SendStream,
-    recv: &mut quinn::RecvStream,
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
 ) {
-    let request: PullRpcRequest = match read_message(recv).await {
+    let bytes = match read_inbound_stream(&mut recv).await {
+        Ok(InboundStream::PullRpcFrame(bytes)) => bytes,
+        Ok(InboundStream::ControlMessage(prefix)) => {
+            serve_control_stream(send, recv, prefix).await;
+            return;
+        }
+        Err(err) => {
+            warn!(
+                component = "pull-rpc-dispatcher",
+                error = %err,
+                "failed to read inbound pull-RPC frame; dropping stream"
+            );
+            return;
+        }
+    };
+    let request: PullRpcRequest = match serde_json::from_slice(&bytes) {
         Ok(req) => req,
         Err(err) => {
             warn!(
@@ -884,6 +1010,7 @@ async fn serve_one_stream_inner(
         method = request.method_name(),
         "dispatching pull-RPC"
     );
+    let send = &mut send;
     let peer_closed = async {
         tokio::select! {
             stopped = send.stopped() => {
@@ -1089,6 +1216,7 @@ pub async fn dispatch(services: &dyn LocalServices, request: PullRpcRequest) -> 
             credential_reference: None,
             credential_projection: None,
             output_files,
+            prompt_snapshot,
         } => {
             let req = ExecuteAgentRequest {
                 session_id: session_id.as_deref(),
@@ -1102,6 +1230,7 @@ pub async fn dispatch(services: &dyn LocalServices, request: PullRpcRequest) -> 
                 credential_files: credential_files.as_slice(),
                 credential_env: credential_env.as_slice(),
                 output_files: output_files.as_slice(),
+                prompt_snapshot: prompt_snapshot.as_deref(),
             };
             match services.execute_agent(req).await {
                 Ok(p) => PullRpcResponse::AgentExited(p),
@@ -1143,6 +1272,12 @@ pub async fn dispatch(services: &dyn LocalServices, request: PullRpcRequest) -> 
             Ok(p) => PullRpcResponse::AgentResumed(p),
             Err(e) => PullRpcResponse::Error(e),
         },
+        PullRpcRequest::EndSession { session_id } => {
+            match services.end_session(&session_id).await {
+                Ok(()) => PullRpcResponse::Ack,
+                Err(e) => PullRpcResponse::Error(e),
+            }
+        }
     }
 }
 
@@ -1154,15 +1289,21 @@ async fn serve_one_fenced_stream(
     services: Arc<dyn LocalServices>,
     fence: ExecutorEpochFence,
     redeemer: Arc<dyn CredentialRedeemer>,
-    send: &mut quinn::SendStream,
-    recv: &mut quinn::RecvStream,
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
 ) {
     // Read the raw frame once, then prefer the fenced envelope. A legacy
     // sender that still writes a bare `PullRpcRequest` (e.g. the Hello
     // handshake path or an older client) is dispatched UNFENCED so the
     // serving side is always fenced-capable without breaking existing peers.
-    let bytes = match read_frame_bytes(recv).await {
-        Ok(b) => b,
+    // A control-message stream (the terminal attach) is not a pull RPC and
+    // carries no fencing tuple; it is served as `ah agent enroll` serves it.
+    let bytes = match read_inbound_stream(&mut recv).await {
+        Ok(InboundStream::PullRpcFrame(b)) => b,
+        Ok(InboundStream::ControlMessage(prefix)) => {
+            serve_control_stream(send, recv, prefix).await;
+            return;
+        }
         Err(err) => {
             warn!(
                 component = "pull-rpc-dispatcher",
@@ -1209,7 +1350,7 @@ async fn serve_one_fenced_stream(
             }
         },
     };
-    if let Err(err) = write_message(send, &response).await {
+    if let Err(err) = write_message(&mut send, &response).await {
         warn!(component = "pull-rpc-dispatcher", error = %err, "failed to write fenced pull-RPC response");
         return;
     }
@@ -1245,15 +1386,14 @@ pub async fn serve_connection_fenced_with_activity(
         Arc::new(ConnectionCredentialRedeemer::new(conn.clone()));
     loop {
         match conn.accept_bi().await {
-            Ok((mut send, mut recv)) => {
+            Ok((send, recv)) => {
                 let services = services.clone();
                 let fence = fence.clone();
                 let activity = activity.clone();
                 let redeemer = redeemer.clone();
                 tokio::spawn(async move {
                     with_pull_rpc_activity(activity, async move {
-                        serve_one_fenced_stream(services, fence, redeemer, &mut send, &mut recv)
-                            .await;
+                        serve_one_fenced_stream(services, fence, redeemer, send, recv).await;
                     })
                     .await;
                 });
@@ -1282,12 +1422,12 @@ pub async fn serve_connection_with_activity(
 ) {
     loop {
         match conn.accept_bi().await {
-            Ok((mut send, mut recv)) => {
+            Ok((send, recv)) => {
                 let services = services.clone();
                 let stream_conn = conn.clone();
                 let activity = activity.clone();
                 tokio::spawn(async move {
-                    serve_one_stream(stream_conn, services, &mut send, &mut recv, activity).await;
+                    serve_one_stream(stream_conn, services, send, recv, activity).await;
                 });
             }
             Err(err) => {
@@ -1575,6 +1715,72 @@ mod tests {
         path
     }
 
+    /// Self-Hosted-Fleet M14: the fleet connection's two stream kinds are told
+    /// apart by their first bytes. A length-prefixed pull-RPC frame (of any
+    /// length, including one whose low length byte is `{`) is read whole; a
+    /// bare JSON control message (the terminal attach the hub opens) is
+    /// handed on with the bytes already read; a prefix that is neither is
+    /// refused as too large rather than allocated.
+    #[tokio::test]
+    async fn inbound_streams_are_told_apart_by_their_first_bytes() {
+        let log = create_test_log("inbound_streams_are_told_apart_by_their_first_bytes");
+        let mut framed = Vec::new();
+        write_message(
+            &mut framed,
+            &PullRpcRequest::GetSessionDiff {
+                session_id: "s-1".into(),
+            },
+        )
+        .await
+        .expect("frame a pull-RPC request");
+        let body = framed[4..].to_vec();
+        let mut reader = framed.as_slice();
+        assert_eq!(
+            read_inbound_stream(&mut reader).await.expect("read the frame"),
+            InboundStream::PullRpcFrame(body),
+            "log={}",
+            log.display()
+        );
+
+        // A frame whose low length byte happens to be `{` (0x7b) is still a
+        // frame: its length is within the frame limit.
+        let mut brace_len = vec![b'{', 0, 0, 0];
+        brace_len.extend(std::iter::repeat_n(b'x', usize::from(b'{')));
+        let mut reader = brace_len.as_slice();
+        assert!(matches!(
+            read_inbound_stream(&mut reader).await,
+            Ok(InboundStream::PullRpcFrame(body)) if body.len() == usize::from(b'{')
+        ));
+
+        let attach = serde_json::to_vec(
+            &ah_connectivity::control_messages::ControlMessage::AttachSessionTerminal(
+                ah_connectivity::control_messages::AttachSessionTerminal {
+                    session_id: "s-1".into(),
+                    execution_id: None,
+                    mode: "rw".into(),
+                    backlog: None,
+                    cols: 80,
+                    rows: 24,
+                    connection_epoch: None,
+                },
+            ),
+        )
+        .expect("encode an attach request");
+        let mut reader = attach.as_slice();
+        assert_eq!(
+            read_inbound_stream(&mut reader).await.expect("classify the attach stream"),
+            InboundStream::ControlMessage(attach[..4].to_vec()),
+            "log={}",
+            log.display()
+        );
+
+        let mut reader: &[u8] = &[0xff, 0xff, 0xff, 0x7f];
+        assert!(matches!(
+            read_inbound_stream(&mut reader).await,
+            Err(ah_executor_control_proto::CodecError::TooLarge(_))
+        ));
+    }
+
     /// Records the credentials each `ExecuteAgent` reached the agent with.
     #[derive(Default)]
     struct CredentialCapturingService {
@@ -1666,6 +1872,7 @@ mod tests {
             credential_reference: reference.map(str::to_string),
             credential_projection: None,
             output_files: Vec::new(),
+            prompt_snapshot: None,
         }
     }
 
@@ -2024,6 +2231,7 @@ mod tests {
                 credential_reference: None,
                 credential_projection: None,
                 output_files: Vec::new(),
+                prompt_snapshot: None,
             },
         )
         .await;
@@ -2062,6 +2270,7 @@ mod tests {
             credential_reference: None,
             credential_projection: None,
             output_files: Vec::new(),
+            prompt_snapshot: None,
         };
         let peer_closed = async move {
             started.notified().await;
@@ -2105,6 +2314,7 @@ mod tests {
             credential_reference: None,
             credential_projection: None,
             output_files: Vec::new(),
+            prompt_snapshot: None,
         };
         let activity_for_task = activity.clone();
         let task = tokio::spawn(async move {

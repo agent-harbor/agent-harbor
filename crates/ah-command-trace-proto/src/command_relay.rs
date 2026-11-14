@@ -45,6 +45,15 @@ pub const RELAY_PATH_ENV: &str = "AH_COMMAND_RELAY";
 /// are never interposed on.
 pub const RELAY_SELECTION_ENV: [&str; 2] = [TAKEOVER_SOCKET_ENV, RELAY_PATH_ENV];
 
+/// Set in the environment of a command the relay runs in its own place
+/// (`execve` in the same process, because it could not take the command over).
+/// After the `execve` the process shows the command's argv, so this is what
+/// tells a process listing that the command is one the agent waits on
+/// (`/proc/<pid>/environ` keeps the exec-time environment). The command's own
+/// descendants inherit it, which the "outermost" rule of the activity record's
+/// tool executions already excludes.
+pub const IN_PLACE_ENV: &str = "AH_COMMAND_RELAY_IN_PLACE";
+
 /// The relay binary's file name (without a platform suffix).
 pub const RELAY_BINARY_NAME: &str = "ah-command-relay";
 
@@ -141,6 +150,22 @@ pub fn parse_relay_argv<S: AsRef<[u8]>>(args: &[S]) -> Option<(Vec<u8>, Vec<Vec<
     Some((program, argv))
 }
 
+/// The argument the command supervisor is re-executed with: the recorder runs
+/// its launch through `ah __ah-supervise-command-tree <command…>`, and the
+/// monitor takes everything behind that process as launch plumbing, not as the
+/// agent's commands. `ah_proc_contain::command_supervisor::ARGUMENT` is the
+/// same string (an `ah-agents` test asserts it).
+pub const COMMAND_SUPERVISOR_ARGUMENT: &str = "__ah-supervise-command-tree";
+
+/// Whether an argument vector is the command supervisor's re-execution
+/// ([`COMMAND_SUPERVISOR_ARGUMENT`]). Such a spawn is Agent Harbor's own
+/// plumbing: interposing on it makes the relay execute `/proc/self/exe`, which
+/// resolves to the relay itself, and the supervisor never starts.
+#[must_use]
+pub fn is_command_supervisor(args: &[String]) -> bool {
+    args.iter().any(|arg| arg == COMMAND_SUPERVISOR_ARGUMENT)
+}
+
 /// Whether a process is the relay, by its executable or `argv[0]` file name.
 ///
 /// The relay is Agent Harbor's launch plumbing between the agent and a
@@ -177,6 +202,7 @@ pub fn interposes_on(program: &[u8], argv: &[Vec<u8>], env: &[Vec<u8>], spawner:
         argv.iter().map(|arg| String::from_utf8_lossy(arg).into_owned()).collect();
     invokes_shell_command(&program, &args)
         && !is_command_relay(&program, &args)
+        && !is_command_supervisor(&args)
         && !crate::is_launched_agent(env, spawner)
         && agent_internal_shell(argv, env).is_none()
         && !is_package_script(argv, env)
@@ -369,5 +395,16 @@ mod tests {
             &words(&["sh", "-c", "x"]),
         );
         assert!(!interposes_on(b"/x/ah-command-relay", &relay, &env, 10));
+        // The command supervisor's own re-execution is launch plumbing, not a
+        // command the agent waits on: interposing on it makes the relay run
+        // `/proc/self/exe`, which is the relay itself.
+        let supervisor = words(&[
+            "/proc/self/exe",
+            COMMAND_SUPERVISOR_ARGUMENT,
+            "sh",
+            "-c",
+            "agent",
+        ]);
+        assert!(!interposes_on(b"/proc/self/exe", &supervisor, &env, 10));
     }
 }

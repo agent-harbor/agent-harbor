@@ -47,6 +47,7 @@
 //!   the envelope stored on the task row ([`launch_plan`]); a session record
 //!   carries only the name of its slot.
 
+use ah_process_output::ReliableOutput;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -343,7 +344,7 @@ fn worktree_roots(
 ) -> Option<(Option<PathBuf>, Vec<PathBuf>)> {
     let output = git_invocation
         .std_command(dir, &["worktree", "list", "--porcelain", "-z"])
-        .output()
+        .reliable_output()
         .ok()?;
     if !output.status.success() {
         return None;
@@ -498,7 +499,7 @@ fn read_head(dir: &Path) -> Option<String> {
         .arg("-C")
         .arg(dir)
         .args(["rev-parse", "HEAD"])
-        .output()
+        .reliable_output()
         .ok()?;
     if !output.status.success() {
         return None;
@@ -773,7 +774,7 @@ pub(crate) mod tests {
             .arg("-C")
             .arg(dir)
             .args(args)
-            .output()
+            .reliable_output()
             .expect("run git");
         assert!(output.status.success(), "git {args:?}: {output:?}");
     }
@@ -990,6 +991,7 @@ pub(crate) mod tests {
         assert_eq!(
             no_slot.env,
             vec![
+                ("AH_NOTIFY_SESSION_ID".to_string(), "ses_parent".to_string()),
                 (
                     "AH_SUPERVISOR_SESSION_ID".to_string(),
                     "ses_parent".to_string()

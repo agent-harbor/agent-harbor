@@ -31,8 +31,12 @@ pub mod event_fusion;
 /// @spec specs/Agent-Safety-Prompts.md § "Auto-accepting safety prompts"
 pub mod filesystem_sandbox;
 pub mod format;
+pub mod handover;
+pub mod input_gate;
 pub mod ipc;
 pub mod link_resolver;
+/// A session's captured LLM traffic (HD-AREQ5), reassembled from its AHR file.
+pub mod llm_traffic;
 pub mod non_interactive;
 pub mod passthrough_recorder;
 pub mod pty;
@@ -41,23 +45,41 @@ pub mod pty_utils;
 #[cfg(windows)]
 #[path = "pty_utils_windows.rs"]
 pub mod pty_utils;
+/// A writer that never blocks its caller and never drops what it accepted:
+/// the live recorder's PTY input and terminal output.
+pub mod queued_writer;
 // session_moments is a Unix-domain-socket IPC server (tokio UnixListener/
 // UnixStream), so it is Unix-only. Nothing references it on Windows.
 /// The gate that decides whether Agent Harbor may answer a third-party
 /// agent's own safety confirmation for a destructive command.
 /// @spec specs/Agent-Safety-Prompts.md § "Auto-accepting safety prompts"
 pub mod safety_prompt_gate;
+/// The gutter an agent keeps at the edges of its screen, measured from it.
+/// @spec specs/Session-Viewer-Status-Bar.md SVSB-AREQ5
+pub mod screen_gutter;
+/// The terminal model and screen snapshot a late-attaching follower is
+/// painted from.
+/// @spec specs/REST-Service/API.md § "Attach Session Terminal"
+pub mod screen_snapshot;
 #[cfg(unix)]
 pub mod session_moments;
 pub mod snapshot_association;
 pub mod snapshot_payload;
 pub mod snapshots;
+/// OpenTelemetry `ah.session` / `ah.turn` / `ah.command_exec` spans and the
+/// turn hand-off to the request capture
+/// (`specs/OpenTelemetry-Observability-Export.md`).
+pub mod telemetry;
 pub mod terminal_size;
 pub mod terminal_state;
+/// W3C trace context propagation for OpenTelemetry export
+/// (`specs/OpenTelemetry-Observability-Export.md`).
+pub mod trace_context;
+pub mod viewer_grid;
 pub mod writer;
 
 // Re-export key types for convenience
-pub use command_exec::{EnvVar, SpawnAck, SpawnRequest};
+pub use command_exec::{CommandExecution, EnvVar, SpawnAck, SpawnRequest};
 pub use enforcement_self_test::{
     EnforcementSelfTest, SelfTestOutcome, session_is_veto_live, session_veto_status,
 };
@@ -79,8 +101,9 @@ pub use link_resolver::{
     scan_path_tokens,
 };
 pub use pty::{
-    PtyEvent, PtyRecorder, PtyRecorderConfig, RECORDED_CHILD_DEFAULT_RUST_BACKTRACE,
-    RECORDED_CHILD_DEFAULT_RUST_LOG, RecordingSession, apply_recorded_child_logging_defaults,
+    PtyEvent, PtyInputModeProbe, PtyRecorder, PtyRecorderConfig,
+    RECORDED_CHILD_DEFAULT_RUST_BACKTRACE, RECORDED_CHILD_DEFAULT_RUST_LOG, RecordingSession,
+    apply_recorded_child_logging_defaults,
 };
 pub use pty_utils::{
     // SCM_RIGHTS helpers for FD transfer
@@ -103,7 +126,9 @@ pub use safety_prompt_gate::{
     DecisionRecord, GateDecision, GateEvidence, GateRefusal, SafetyPromptFacts, SafetyPromptGate,
     VetoEndpoint,
 };
-pub use snapshot_association::{NO_EXPECTED_EVENT, SnapshotEventAssociation};
+pub use snapshot_association::{
+    CommandSnapshotAssociation, NO_EXPECTED_EVENT, SnapshotEventAssociation,
+};
 pub use snapshot_payload::{
     AhrSnapshotPayload, AhrSnapshotPayloadReader, SnapshotBlobPayload, SnapshotPayloadIndex,
     SnapshotPayloadReadEvidence, SnapshotPayloadWriter, append_snapshot_payload,
@@ -112,11 +137,13 @@ pub use snapshot_payload::{
 pub use snapshots::{
     SharedSnapshotsWriter, Snapshot, SnapshotsReader, SnapshotsWriter, create_shared_writer,
 };
+pub use telemetry::{RecorderTelemetry, SessionAttributes};
 pub use terminal_size::{
     InvalidTerminalDimensions, usable_terminal_dimensions, validate_terminal_dimensions,
 };
 pub use terminal_state::{
-    ColumnIndex, InMemoryLineIndex, LineIndex, ScreenLineIndex, TermFeatures, TerminalState,
+    ColumnIndex, InMemoryLineIndex, LineIndex, ProgramCursor, SavedMainScreen, ScreenLineIndex,
+    TermFeatures, TerminalState,
 };
 pub use writer::{AhrWriter, WriterConfig, now_ns};
 
@@ -128,12 +155,14 @@ pub use non_interactive::{
 
 pub mod ahr_events;
 pub mod reader;
+pub mod recording_seal;
 pub mod replay;
 pub use ahr_events::{AhrEvent, AhrSnapshot};
 pub use reader::AhrReader;
 pub use replay::{
-    BranchPointsResult, InterleavedItem, ReplayResult, create_branch_points,
-    interleave_with_terminal_state, replay_ahr_events, replay_ahr_file,
+    BranchPointsResult, InterleavedItem, ReplayResult, TerminalMoment, create_branch_points,
+    interleave_with_terminal_state, replay_ahr_events, replay_ahr_file, terminal_lines,
+    terminal_state_at,
 };
 
 #[cfg(all(test, unix))]

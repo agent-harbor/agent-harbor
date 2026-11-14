@@ -250,8 +250,21 @@
         }) agentVersions.codex
       );
 
+      # The declared floor (`claude-code-minimum`, nix/agent-versions.nix): the
+      # oldest Claude Code the current models accept. `null` when the pin is
+      # at or above it, else the message both the assertion below and the
+      # `claude-code-default-floor` check report.
+      claudeCodeDefaultBelowFloor =
+        if
+          builtins.compareVersions agentVersions.claude-code-default agentVersions.claude-code-minimum < 0
+        then
+          "claude-code-default = ${agentVersions.claude-code-default} is below claude-code-minimum = ${agentVersions.claude-code-minimum} in nix/agent-versions.nix: current models reject that Claude Code. Move the default to an in-window release at or above the floor."
+        else
+          null;
+
       claude-code-default-package =
         assert builtins.elem agentVersions.claude-code-default agentVersions.claude-code;
+        assert lib.assertMsg (claudeCodeDefaultBelowFloor == null) claudeCodeDefaultBelowFloor;
         claude-code-versions.${agentVersions.claude-code-default};
       codex-default-package =
         assert builtins.elem agentVersions.codex-default agentVersions.codex;
@@ -1219,6 +1232,12 @@
         inherit
           agentVersions
           claude-code-versions
+          claude-code-default-package
+          # The one claude-agent-acp adapter (and its alias) every package
+          # installs; nix/packages.nix reuses these rather than wrapping its own.
+          claude-code-acp-upstream
+          claude-code-acp-package
+          claude-code-acp-alias
           codex-versions
           goose-versions
           goose-default-package
@@ -1358,6 +1377,7 @@
         guiTestTools = pkgs.lib.optionals isLinux [
           pkgs.xorg.xorgserver # Xvfb for virtual display
           pkgs.xorg.xdpyinfo # Display info for verifying X11 is working
+          pkgs.xwininfo # Assert the real background-launcher window is viewable.
           pkgs.mesa # Software OpenGL (llvmpipe) — provides GLX for kitty in Xvfb
           pkgs.libglvnd # GL vendor-neutral dispatch library
           pkgs.weston # Wayland compositor for headless testing
@@ -1495,5 +1515,20 @@
       };
 
       checks.agent-version-packaging = agentVersionPackagingCheck;
+
+      # The pinned default is not below the declared floor. Evaluates without
+      # building any Claude Code, so it is cheap enough for every check run;
+      # the assertion on `claude-code-default-package` stops every consumer
+      # of the pin too, but only once something evaluates it.
+      checks.claude-code-default-floor =
+        pkgs.runCommand "claude-code-default-floor-check"
+          { message = if claudeCodeDefaultBelowFloor == null then "" else claudeCodeDefaultBelowFloor; }
+          ''
+            if [ -n "$message" ]; then
+              echo "$message" >&2
+              exit 1
+            fi
+            echo "claude-code-default ${agentVersions.claude-code-default} >= claude-code-minimum ${agentVersions.claude-code-minimum}" > "$out"
+          '';
     };
 }

@@ -44,6 +44,11 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
+use ah_process_output::ReliableWaitWithOutput;
+#[path = "common/env_snapshot.rs"]
+mod env_snapshot;
+
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
@@ -258,7 +263,7 @@ fn await_worker_exit(mut worker: Child) -> (bool, String) {
     loop {
         match worker.try_wait().expect("poll the owner-liveness worker") {
             Some(status) => {
-                let output = worker.wait_with_output().expect("collect worker output");
+                let output = worker.reliable_wait_with_output().expect("collect worker output");
                 return (
                     status.success(),
                     format!(
@@ -295,7 +300,9 @@ async fn reread(store: &ResourceIntentStore, intent: &ResourceIntent) -> Resourc
 /// there after its owner dies, and the worker that noticed the death says so and
 /// exits cleanly instead of tearing it down.
 #[tokio::test]
+#[serial_test::serial(env)]
 async fn a_preserved_workspace_survives_its_owners_death() {
+    let _env = env_snapshot::EnvSnapshot::take();
     point_at_test_ledger();
     let db = open_ledger().await;
     let store = ResourceIntentStore::new(db.pool());
@@ -315,7 +322,7 @@ async fn a_preserved_workspace_survives_its_owners_death() {
             "--exec-path",
         ])
         .arg(workspace.path())
-        .output()
+        .reliable_output()
         .expect("run `ah agent workspace preserve`");
     assert!(
         preserved.status.success(),
@@ -361,7 +368,9 @@ async fn a_preserved_workspace_survives_its_owners_death() {
 /// ordinary session-owned workspace is still torn down when its owner dies:
 /// making preservation work must not make everything persistent.
 #[tokio::test]
+#[serial_test::serial(env)]
 async fn a_session_owned_workspace_is_still_released_when_its_owner_dies() {
+    let _env = env_snapshot::EnvSnapshot::take();
     point_at_test_ledger();
     let db = open_ledger().await;
     let store = ResourceIntentStore::new(db.pool());
@@ -399,7 +408,9 @@ async fn a_session_owned_workspace_is_still_released_when_its_owner_dies() {
 /// untouched, the reaper holds it instead of reclaiming it however long its
 /// owner has been gone, and an explicit removal still reclaims it.
 #[tokio::test]
+#[serial_test::serial(env)]
 async fn a_preserved_workspace_stays_discoverable_and_reclaimable() {
+    let _env = env_snapshot::EnvSnapshot::take();
     point_at_test_ledger();
     let db = open_ledger().await;
     let store = ResourceIntentStore::new(db.pool());
@@ -435,7 +446,7 @@ async fn a_preserved_workspace_stays_discoverable_and_reclaimable() {
     // Still listed, with its ownership root intact.
     let listing = ah_command()
         .args(["branch", "resources", "--json"])
-        .output()
+        .reliable_output()
         .expect("run `ah branch resources`");
     assert!(
         listing.status.success(),
@@ -489,7 +500,9 @@ async fn a_preserved_workspace_stays_discoverable_and_reclaimable() {
 /// workspaces outlive the run, and the run's teardown is the last moment it can
 /// act: keeping them means promoting them, not just declining to release them.
 #[tokio::test]
+#[serial_test::serial(env)]
 async fn keep_workspaces_is_honoured_past_process_exit() {
+    let _env = env_snapshot::EnvSnapshot::take();
     point_at_test_ledger();
     let db = open_ledger().await;
     let store = ResourceIntentStore::new(db.pool());
@@ -533,7 +546,9 @@ async fn keep_workspaces_is_honoured_past_process_exit() {
 /// and that refusal has to reach the owner-liveness worker too, or the run
 /// refuses, exits, and the worker destroys the commits anyway.
 #[tokio::test]
+#[serial_test::serial(env)]
 async fn a_refused_teardown_preserves_the_workspace_past_process_exit() {
+    let _env = env_snapshot::EnvSnapshot::take();
     point_at_test_ledger();
     let db = open_ledger().await;
     let store = ResourceIntentStore::new(db.pool());
@@ -609,7 +624,7 @@ fn git(dir: &Path, args: &[&str]) {
         .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
         .env("GIT_COMMITTER_NAME", "ah test")
         .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
-        .output()
+        .reliable_output()
         .unwrap_or_else(|error| {
             panic!("git {args:?} in {} failed to start: {error}", dir.display())
         });

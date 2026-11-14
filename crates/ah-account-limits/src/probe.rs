@@ -14,9 +14,12 @@
 //! records for the account's own traffic. So the probe sends **one minimal
 //! inference request** and reads those headers through the proxy capture's
 //! own path, [`crate::headers::read_limit_headers`] and
-//! [`crate::headers::HeaderWindow::into_observation`]: its windows are
-//! `proxy_header` observations of the `anthropic-ratelimit-unified` family,
-//! exactly what the proxy would have recorded.
+//! [`crate::headers::HeaderWindow::into_observation_tagged`]: its windows are
+//! `proxy_header` observations of the `anthropic-ratelimit-unified` family
+//! exactly as the proxy would record them, except that their `source_detail`
+//! is [`SETUP_TOKEN_PROBE_SOURCE_DETAIL`], so the probe's calls (the only
+//! quota the dashboard spends) can be counted apart from the account's
+//! traffic.
 //!
 //! It is the one collector that spends model quota (the spec's single,
 //! bounded exception to AL-AREQ11), so:
@@ -25,7 +28,7 @@
 //!   kind `long-lived-issued-token`, with an `authorization` header), never a
 //!   Claude OAuth login (whose usage API is free) or an API key;
 //! * the request is the smallest there is, and fixed
-//!   ([`PROBE_REQUEST_BODY`]): `max_tokens` 1, one message with a fixed
+//!   ([`probe_request_body`]): `max_tokens` 1, one message with a fixed
 //!   trivial prompt, the model `ah_credentials::cdp_mint::probe_organization`
 //!   uses, and the client identity a Claude subscription credential is
 //!   served with (Claude Code's system prompt, betas and agent string, as
@@ -57,6 +60,20 @@ use crate::headers::{HeaderFamily, read_limit_headers};
 use crate::model::{CredentialKindFact, LimitProvider, WindowKind};
 use crate::schedule::parse_retry_after;
 
+/// The `source_detail` of every window the probe records. The probe reads the
+/// proxy's header family through the proxy's own parser, so without a tag of
+/// its own its rows are indistinguishable from the account's real traffic and
+/// its quota spend cannot be counted. The source stays `proxy_header`; the
+/// operator's counting query is in `specs/Account-Limits-Dashboard.md`
+/// § "Counting probe calls". Rows recorded before this tag existed carry the
+/// header family and are not reclassified.
+pub const SETUP_TOKEN_PROBE_SOURCE_DETAIL: &str = "setup-token-probe";
+
+/// Whether a stored `source_detail` is the probe's tag.
+pub fn is_probe_source_detail(source_detail: Option<&str>) -> bool {
+    source_detail == Some(SETUP_TOKEN_PROBE_SOURCE_DETAIL)
+}
+
 /// The `anthropic.unified_probe` collector id.
 pub const ANTHROPIC_UNIFIED_PROBE: CollectorId = CollectorId("anthropic.unified_probe");
 
@@ -64,8 +81,9 @@ pub const ANTHROPIC_UNIFIED_PROBE: CollectorId = CollectorId("anthropic.unified_
 pub const PROBE_PATH: &str = "/v1/messages";
 
 /// The model the probe asks for: the smallest current Claude model, the one
-/// `ah_credentials::cdp_mint::probe_organization` uses.
-pub const PROBE_MODEL: &str = "claude-haiku-4-5";
+/// `ah_credentials::cdp_mint::probe_organization` uses
+/// ([`ah_domain_types::model_defaults::ANTHROPIC_PROBE`]).
+pub const PROBE_MODEL: &str = ah_domain_types::model_defaults::ANTHROPIC_PROBE;
 
 /// The probe's fixed, trivial prompt.
 pub const PROBE_PROMPT: &str = "ping";
@@ -84,8 +102,17 @@ pub const PROBE_MAX_TOKENS: u32 = 1;
 /// The fixed request body: the smallest Messages API request
 /// (<https://docs.anthropic.com/en/api/messages>) a Claude subscription
 /// credential is served with, [`PROBE_MODEL`], [`PROBE_MAX_TOKENS`],
-/// [`PROBE_SYSTEM`] and [`PROBE_PROMPT`].
-pub const PROBE_REQUEST_BODY: &str = r#"{"model":"claude-haiku-4-5","max_tokens":1,"system":"You are Claude Code, Anthropic's official CLI for Claude.","messages":[{"role":"user","content":"ping"}]}"#;
+/// [`PROBE_SYSTEM`] and [`PROBE_PROMPT`]. Built from those constants, so the
+/// model has its one source (`ah_domain_types::model_defaults`).
+pub fn probe_request_body() -> String {
+    serde_json::json!({
+        "model": PROBE_MODEL,
+        "max_tokens": PROBE_MAX_TOKENS,
+        "system": PROBE_SYSTEM,
+        "messages": [{"role": "user", "content": PROBE_PROMPT}],
+    })
+    .to_string()
+}
 
 /// The Anthropic API version every Messages request names
 /// (<https://docs.anthropic.com/en/api/versioning>).
@@ -221,7 +248,7 @@ impl AccountLimitCollector for AnthropicUnifiedProbeCollector {
         let mut request = self
             .client
             .post(format!("{}{PROBE_PATH}", self.base_url))
-            .body(PROBE_REQUEST_BODY);
+            .body(probe_request_body());
         for (name, value) in PROBE_CLIENT_HEADERS {
             request = request.header(*name, *value);
         }
@@ -292,13 +319,21 @@ impl AccountLimitCollector for AnthropicUnifiedProbeCollector {
         let windows = reading
             .windows
             .into_iter()
-            .map(|window| window.into_observation(&observed, &ctx.device_id, ctx.now_ms))
+            .map(|window| {
+                window.into_observation_tagged(
+                    &observed,
+                    &ctx.device_id,
+                    ctx.now_ms,
+                    SETUP_TOKEN_PROBE_SOURCE_DETAIL,
+                )
+            })
             .collect();
         Ok(CollectedLimits {
             windows,
             facts: None,
             retry_after,
             variant: None,
+            member_drifts: Vec::new(),
         })
     }
 }
@@ -323,7 +358,7 @@ mod tests {
     /// message, the smallest model.
     #[test]
     fn the_probe_body_is_minimal() {
-        let body: serde_json::Value = serde_json::from_str(PROBE_REQUEST_BODY).expect("json");
+        let body: serde_json::Value = serde_json::from_str(&probe_request_body()).expect("json");
         assert_eq!(body["max_tokens"], PROBE_MAX_TOKENS);
         assert_eq!(body["model"], PROBE_MODEL);
         assert_eq!(body["messages"].as_array().map(Vec::len), Some(1));

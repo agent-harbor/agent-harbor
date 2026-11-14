@@ -55,6 +55,7 @@ fn config(dir: &Path) -> CredentialsConfig {
         codex: ah_credentials::config::CodexCredentialsConfig {
             form_automation: false,
             host_id: Some("high-mem-server".into()),
+            reauth_policy: None,
         },
         ..Default::default()
     }

@@ -1,0 +1,617 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Unit tests of the session cost ledger (LRC-AREQ2, "Spending rate",
+//! § Pricing parity). No mocks: the records are typed usage records built
+//! from provider usage objects by the one normaliser, as the live feed
+//! delivers them, priced with the built-in price table.
+//!
+//! Every expected dollar figure is computed in the test, independently of
+//! the code under test: the per-multiplier tests from the provider's
+//! published rates written out as literals (the pricing page quoted in
+//! `data/price-table.toml`), the session test from the price table's rows
+//! read as plain TOML values, never through `PriceTable`.
+
+use super::*;
+use crate::live_usage::{RequestRole, UsageLedger, UsageRecord, UsageSource};
+use crate::usage::{UsageDialect, normalize_usage};
+use ah_domain_types::TokenUsageSource;
+use serde_json::{Value, json};
+
+fn table() -> PriceTable {
+    PriceTable::builtin().expect("builtin table")
+}
+
+fn close(actual: f64, expected: f64) -> bool {
+    (actual - expected).abs() < 1e-9
+}
+
+/// A proxy's record of one Anthropic request whose response reported
+/// `usage` (the provider's usage object, kept verbatim as the live feed
+/// keeps it), sent at `started_at_ms` and completed at `completed_at_ms`.
+fn anthropic(
+    id: &str,
+    role: RequestRole,
+    model: &str,
+    usage: Value,
+    (started_at_ms, completed_at_ms): (u64, u64),
+) -> UsageRecord {
+    UsageRecord {
+        request_id: id.to_string(),
+        role,
+        model: model.to_string(),
+        usage: Some(normalize_usage(
+            UsageDialect::AnthropicMessages,
+            &usage,
+            TokenUsageSource::ProxyResponse,
+        )),
+        estimated: false,
+        source: UsageSource::RemoteProxy,
+        account: Some("work-api".to_string()),
+        window_headers: None,
+        provider_host: Some("api.anthropic.com".to_string()),
+        started_at_ms,
+        completed_at_ms,
+        first_usage_at_ms: 0,
+    }
+}
+
+fn api_cost(record: &UsageRecord) -> f64 {
+    request_cost(record, &table()).api_equivalent.expect("priced")
+}
+
+fn simple(model: &str, usage: Value) -> UsageRecord {
+    anthropic("r", RequestRole::Main, model, usage, (1_000, 2_000))
+}
+
+// --- § Pricing parity, one multiplier at a time ------------------------------
+
+/// 1-hour cache writes at 2x base input, 5-minute ones at 1.25x; an untiered
+/// write is a 5-minute one. Opus 5.5 ($4 input): $5 / $8 per MTok.
+#[test]
+fn one_hour_and_five_minute_writes_have_their_own_rates() {
+    let record = simple(
+        "claude-opus-5-5",
+        json!({"input_tokens": 0, "output_tokens": 0, "cache_creation_input_tokens": 3_000_000,
+               "cache_creation": {"ephemeral_5m_input_tokens": 1_000_000,
+                                  "ephemeral_1h_input_tokens": 2_000_000}}),
+    );
+    assert!(close(api_cost(&record), 1.0 * 5.0 + 2.0 * 8.0));
+    let untiered = simple(
+        "claude-opus-5-5",
+        json!({"input_tokens": 0, "output_tokens": 0, "cache_creation_input_tokens": 1_000_000}),
+    );
+    assert!(close(api_cost(&untiered), 5.0));
+}
+
+/// Haiku 5.5 above 100,000 prompt tokens (cache reads and writes counted)
+/// pays $0.50 / $2.50 instead of $0.10 / $0.50, for every token of the
+/// request; at exactly 100,000 it does not.
+#[test]
+fn the_long_prompt_tier_prices_the_whole_request() {
+    let at = simple(
+        "claude-haiku-5-5",
+        json!({"input_tokens": 50_000, "cache_read_input_tokens": 50_000, "output_tokens": 1_000}),
+    );
+    let expected_at = 50_000.0 * 0.10 / 1e6 + 50_000.0 * 0.01 / 1e6 + 1_000.0 * 0.50 / 1e6;
+    assert!(close(api_cost(&at), expected_at), "{}", api_cost(&at));
+    let over = simple(
+        "claude-haiku-5-5",
+        json!({"input_tokens": 50_000, "cache_read_input_tokens": 50_000,
+               "cache_creation_input_tokens": 1, "output_tokens": 1_000}),
+    );
+    let expected_over =
+        50_000.0 * 0.50 / 1e6 + 50_000.0 * 0.05 / 1e6 + 0.625 / 1e6 + 1_000.0 * 2.50 / 1e6;
+    assert!(close(api_cost(&over), expected_over), "{}", api_cost(&over));
+}
+
+/// `inference_geo = "us"` multiplies every token category by 1.1, the
+/// long-prompt rates included; "global" or none is standard.
+#[test]
+fn us_inference_costs_one_point_one_times() {
+    let usage = |geo: Value| {
+        json!({"input_tokens": 1_000_000, "output_tokens": 1_000_000,
+               "cache_read_input_tokens": 1_000_000, "inference_geo": geo})
+    };
+    // Sonnet 5.5: $2 in, $10 out, $0.10 cache hits.
+    let standard = 2.0 + 10.0 + 0.10;
+    assert!(close(
+        api_cost(&simple("claude-sonnet-5-5", usage(json!("global")))),
+        standard
+    ));
+    assert!(close(
+        api_cost(&simple("claude-sonnet-5-5", usage(Value::Null))),
+        standard
+    ));
+    assert!(close(
+        api_cost(&simple("claude-sonnet-5-5", usage(json!("us")))),
+        standard * 1.1
+    ));
+    // Haiku 5.5 over the threshold: 1.1 x the higher prices.
+    let haiku = simple(
+        "claude-haiku-5-5",
+        json!({"input_tokens": 200_000, "output_tokens": 0, "inference_geo": "us"}),
+    );
+    assert!(close(api_cost(&haiku), 200_000.0 * 0.50 / 1e6 * 1.1));
+}
+
+/// `speed = "fast"`: Opus 5.5 at $8 / $40 with the caching multipliers on
+/// top (hits 0.05x: $0.40; 5m writes 1.25x: $10; 1h 2x: $16) and US
+/// inference on top of that; Opus 4.8 at $10 / $50. A model without fast
+/// rates keeps its standard ones, as Claude Code's pricer does.
+#[test]
+fn fast_mode_has_its_own_rates_and_the_multipliers_stack() {
+    let usage = |extra: Value| {
+        let mut usage = json!({"input_tokens": 1_000_000, "output_tokens": 1_000_000,
+               "cache_read_input_tokens": 1_000_000, "cache_creation_input_tokens": 2_000_000,
+               "cache_creation": {"ephemeral_5m_input_tokens": 1_000_000,
+                                  "ephemeral_1h_input_tokens": 1_000_000},
+               "speed": "fast"});
+        if let (Value::Object(usage), Value::Object(extra)) = (&mut usage, extra) {
+            usage.extend(extra);
+        }
+        usage
+    };
+    let fast = 8.0 + 40.0 + 0.40 + 10.0 + 16.0;
+    assert!(close(
+        api_cost(&simple("claude-opus-5-5", usage(json!({})))),
+        fast
+    ));
+    assert!(close(
+        api_cost(&simple(
+            "claude-opus-5-5",
+            usage(json!({"inference_geo": "us"}))
+        )),
+        fast * 1.1
+    ));
+    // Opus 4.8 fast: $10 / $50, hits 0.1x ($1), writes $12.50 / $20.
+    assert!(close(
+        api_cost(&simple("claude-opus-4-8", usage(json!({})))),
+        10.0 + 50.0 + 1.0 + 12.5 + 20.0
+    ));
+    // Opus 4.6 fast (Claude Code 2.1.312's table): $30 / $150.
+    assert!(close(
+        api_cost(&simple("claude-opus-4-6", usage(json!({})))),
+        30.0 + 150.0 + 3.0 + 37.5 + 60.0
+    ));
+    // Sonnet 5.5 has no fast rates: standard ($2, $10, $0.10, $2.50, $4).
+    assert!(close(
+        api_cost(&simple("claude-sonnet-5-5", usage(json!({})))),
+        2.0 + 10.0 + 0.10 + 2.5 + 4.0
+    ));
+    // A standard request of a model that has fast rates is standard.
+    assert!(close(
+        api_cost(&simple(
+            "claude-opus-5-5",
+            usage(json!({"speed": "standard"}))
+        )),
+        4.0 + 20.0 + 0.20 + 5.0 + 8.0
+    ));
+}
+
+/// Web searches cost $10 per 1,000 on top of the tokens, and US inference
+/// does not multiply them.
+#[test]
+fn web_searches_are_billed_per_search() {
+    let record = simple(
+        "claude-sonnet-5-5",
+        json!({"input_tokens": 1_000_000, "output_tokens": 0, "inference_geo": "us",
+               "server_tool_use": {"web_search_requests": 7}}),
+    );
+    let cost = request_cost(&record, &table());
+    assert!(close(cost.breakdown.web_search, 0.07));
+    assert!(close(
+        cost.api_equivalent.expect("priced"),
+        2.0 * 1.1 + 0.07
+    ));
+}
+
+/// A provider's own dollars (OpenRouter's `usage.cost`) are used verbatim;
+/// a model the table does not price is unpriced, never $0; `[1m]` is the
+/// model's own price.
+#[test]
+fn provider_dollars_are_verbatim_and_unknown_models_unpriced() {
+    let reported = UsageRecord {
+        model: "some/unlisted-model".to_string(),
+        usage: Some(normalize_usage(
+            UsageDialect::OpenAiChatCompletions,
+            &json!({"prompt_tokens": 100, "completion_tokens": 10, "cost": 0.012_345}),
+            TokenUsageSource::ProxyResponse,
+        )),
+        ..simple("x", json!({}))
+    };
+    let cost = request_cost(&reported, &table());
+    assert_eq!(cost.api_source, ApiCostSource::ProviderReported);
+    assert!(close(cost.api_equivalent.expect("reported"), 0.012_345));
+    let unknown = simple(
+        "claude-opus-9",
+        json!({"input_tokens": 10, "output_tokens": 1}),
+    );
+    assert_eq!(request_cost(&unknown, &table()).api_equivalent, None);
+    let one_m = simple(
+        "claude-sonnet-4-5[1m]",
+        json!({"input_tokens": 1_000_000, "output_tokens": 0}),
+    );
+    assert!(close(api_cost(&one_m), 3.0));
+}
+
+// --- LRC-AREQ2: one monotone total ------------------------------------------
+
+/// The price table's row for `model`, read as plain TOML, never through
+/// `PriceTable`: (input, output, cache-read multiplier, 5m and 1h write
+/// multipliers), the row's own multipliers over its provider's.
+fn row_rates(model: &str) -> (f64, f64, f64, f64, f64) {
+    let document: toml::Value =
+        toml::from_str(crate::prices::BUILTIN_PRICE_TABLE).expect("table parses");
+    for provider in document["provider"].as_array().expect("providers") {
+        for row in provider.get("model").and_then(toml::Value::as_array).into_iter().flatten() {
+            if row["id"].as_str() != Some(model) {
+                continue;
+            }
+            let number = |value: &toml::Value| {
+                value
+                    .as_float()
+                    .or_else(|| value.as_integer().map(|i| i as f64))
+                    .expect("number")
+            };
+            let read =
+                row.get("cache_read_multiplier").unwrap_or(&provider["cache_read_multiplier"]);
+            let writes = |tier: &str| {
+                row.get("cache_write_multipliers")
+                    .and_then(|m| m.get(tier))
+                    .unwrap_or(&provider["cache_write_multipliers"][tier])
+                    .clone()
+            };
+            return (
+                number(&row["input"]),
+                number(&row["output"]),
+                number(read),
+                number(&writes("5m")),
+                number(&writes("1h")),
+            );
+        }
+    }
+    panic!("no row {model}");
+}
+
+/// `[input, read, write_5m, write_1h, output]` at `model`'s row.
+fn expected_usd(model: &str, [input, read, write_5m, write_1h, output]: [u64; 5]) -> f64 {
+    let (rate_in, rate_out, read_m, w5, w1) = row_rates(model);
+    (input as f64 * rate_in
+        + read as f64 * rate_in * read_m
+        + write_5m as f64 * rate_in * w5
+        + write_1h as f64 * rate_in * w1
+        + output as f64 * rate_out)
+        / 1e6
+}
+
+fn tokens_usage([input, read, write_5m, write_1h, output]: [u64; 5]) -> Value {
+    json!({"input_tokens": input, "output_tokens": output, "cache_read_input_tokens": read,
+           "cache_creation_input_tokens": write_5m + write_1h,
+           "cache_creation": {"ephemeral_5m_input_tokens": write_5m,
+                              "ephemeral_1h_input_tokens": write_1h}})
+}
+
+/// A session as a recording replays it: the main conversation and a
+/// subagent, then a `/clear` (the agent's own ledger restarts: the next main
+/// request's context is small again), a compaction and an auxiliary title
+/// call, then the agent crashes and is restarted with `--resume` (its
+/// requests continue; its transcript repeats an earlier request, and a
+/// retried request reaches the feed twice). The session's total after every
+/// record never decreases and ends at the sum of its requests, computed
+/// here from the price table's rows.
+fn resumed_session() -> (Vec<UsageRecord>, f64) {
+    let requests: &[(&str, RequestRole, &str, [u64; 5])] = &[
+        (
+            "req_01",
+            RequestRole::Main,
+            "claude-opus-5-5",
+            [1_200, 0, 18_000, 0, 900],
+        ),
+        (
+            "req_02",
+            RequestRole::Subagent,
+            "claude-sonnet-5-5",
+            [3_000, 0, 9_000, 0, 2_000],
+        ),
+        (
+            "req_03",
+            RequestRole::Main,
+            "claude-opus-5-5",
+            [400, 18_000, 3_000, 0, 1_500],
+        ),
+        // `/clear`: a fresh, small context.
+        (
+            "req_04",
+            RequestRole::Main,
+            "claude-opus-5-5",
+            [900, 0, 0, 12_000, 300],
+        ),
+        (
+            "req_05",
+            RequestRole::Compaction,
+            "claude-opus-5-5",
+            [200, 12_000, 0, 0, 4_000],
+        ),
+        (
+            "req_06",
+            RequestRole::Auxiliary,
+            "claude-haiku-4-5",
+            [600, 0, 0, 0, 20],
+        ),
+        // The agent crashed; `--resume` restores the conversation.
+        (
+            "req_07",
+            RequestRole::Main,
+            "claude-opus-5-5",
+            [1_000, 0, 30_000, 0, 700],
+        ),
+        (
+            "req_08",
+            RequestRole::Main,
+            "claude-opus-5-5",
+            [300, 30_000, 2_000, 0, 1_100],
+        ),
+    ];
+    let mut records = Vec::new();
+    let mut expected = 0.0;
+    for (index, &(id, role, model, tokens)) in requests.iter().enumerate() {
+        let completed = 1_700_000_000_000 + (index as u64 + 1) * 30_000;
+        records.push(anthropic(
+            id,
+            role,
+            model,
+            tokens_usage(tokens),
+            (completed - 8_000, completed),
+        ));
+        expected += expected_usd(model, tokens);
+    }
+    // The resumed agent's transcript repeats req_07 (de-duplicated by its
+    // request id), and req_08 was retried through the proxy.
+    let mut transcript = records[6].clone();
+    transcript.source = UsageSource::Transcript;
+    records.push(transcript);
+    records.push(records[7].clone());
+    (records, expected)
+}
+
+#[test]
+fn a_session_with_a_clear_and_a_resume_has_one_monotone_total() {
+    let (records, expected) = resumed_session();
+    let table = table();
+    let mut ledger = UsageLedger::new();
+    let mut previous = 0.0;
+    for record in &records {
+        ledger.ingest(record.clone());
+        let total = SessionCost::from_ledger(&ledger, &table).total(CostChoice::ApiEquivalent).usd;
+        assert!(
+            total + 1e-12 >= previous,
+            "the total decreased: {previous} -> {total}"
+        );
+        previous = total;
+    }
+    let cost = SessionCost::from_ledger(&ledger, &table);
+    assert!(
+        close(cost.total(CostChoice::ApiEquivalent).usd, expected),
+        "{} != {expected}",
+        cost.total(CostChoice::ApiEquivalent).usd
+    );
+    assert_eq!(cost.requests().len(), 8);
+    // API-key account: the real cost is the API-equivalent one, exact.
+    assert_eq!(
+        cost.total(CostChoice::Real),
+        CostFigure {
+            usd: cost.total(CostChoice::ApiEquivalent).usd,
+            approximate: false
+        }
+    );
+    // Every role is counted.
+    assert_eq!(
+        cost.by_role().keys().copied().collect::<Vec<_>>(),
+        ["auxiliary", "compaction", "main", "subagent"]
+    );
+    let by_role: f64 = cost.by_role().values().map(|pair| pair.api_equivalent).sum();
+    assert!(close(by_role, expected));
+    let by_kind = cost.by_kind();
+    assert!(close(by_kind.total(), expected));
+}
+
+/// Negative control: the same recording read twice (a replayed feed) counts
+/// each request once.
+#[test]
+fn replaying_the_requests_does_not_change_the_total() {
+    let (records, expected) = resumed_session();
+    let mut ledger = UsageLedger::new();
+    for record in records.iter().chain(records.iter()) {
+        ledger.ingest(record.clone());
+    }
+    let total = SessionCost::from_ledger(&ledger, &table()).total(CostChoice::ApiEquivalent).usd;
+    assert!(close(total, expected), "{total} != {expected}");
+}
+
+/// A subscription request has no real cost before the plan-cost estimate
+/// exists: the real figure is the API-equivalent one, marked approximate;
+/// a transcript record cannot tell either. A lineage prior adds the
+/// earlier sessions.
+#[test]
+fn subscription_requests_make_the_real_figure_approximate() {
+    let api = anthropic(
+        "a",
+        RequestRole::Main,
+        "claude-opus-5-5",
+        tokens_usage([1_000_000, 0, 0, 0, 0]),
+        (0, 1_000),
+    );
+    let mut plan = anthropic(
+        "b",
+        RequestRole::Main,
+        "claude-opus-5-5",
+        tokens_usage([0, 0, 0, 0, 1_000_000]),
+        (0, 2_000),
+    );
+    plan.account = Some("max".to_string());
+    plan.window_headers = Some(
+        [(
+            "anthropic-ratelimit-unified-5h-utilization".to_string(),
+            json!("0.2"),
+        )]
+        .into_iter()
+        .collect(),
+    );
+    let mut transcript = api.clone();
+    transcript.request_id = "c".to_string();
+    transcript.source = UsageSource::Transcript;
+    assert_eq!(RealCostBasis::of(&api), RealCostBasis::ApiKey);
+    assert_eq!(RealCostBasis::of(&plan), RealCostBasis::PlanWithoutEstimate);
+    assert_eq!(RealCostBasis::of(&transcript), RealCostBasis::Unknown);
+
+    let mut ledger = UsageLedger::new();
+    ledger.ingest(api);
+    let only_api = SessionCost::from_ledger(&ledger, &table());
+    assert!(!only_api.total(CostChoice::Real).approximate);
+    ledger.ingest(plan);
+    let cost = SessionCost::from_ledger(&ledger, &table());
+    assert_eq!(
+        cost.total(CostChoice::Real),
+        CostFigure {
+            usd: 4.0 + 20.0,
+            approximate: true
+        }
+    );
+    assert!(!cost.total(CostChoice::ApiEquivalent).approximate);
+    assert_eq!(cost.by_account()["max"].without_real, 1);
+    assert_eq!(cost.lineage_total(CostChoice::Real), None);
+    let prior = LineagePrior {
+        totals: CostPair {
+            api_equivalent: 10.0,
+            real: 10.0,
+            without_real: 0,
+            requests: 3,
+        },
+        sessions: 1,
+        partial: false,
+    };
+    let lineage = cost.with_lineage(prior).lineage_total(CostChoice::ApiEquivalent);
+    assert_eq!(
+        lineage,
+        Some(CostFigure {
+            usd: 34.0,
+            approximate: false
+        })
+    );
+}
+
+// --- LRC-AREQ2 "Spending rate" ------------------------------------------------
+
+/// One request of `usd` API-equivalent dollars ($1 per MTok of Opus 5.5
+/// output costs $20, so `usd / 20` MTok), running from `start` to `end`
+/// seconds.
+fn costing(id: &str, usd: f64, start_s: u64, end_s: u64) -> UsageRecord {
+    let output = (usd / 20.0 * 1e6).round() as u64;
+    anthropic(
+        id,
+        RequestRole::Main,
+        "claude-opus-5-5",
+        tokens_usage([0, 0, 0, 0, output]),
+        (start_s * 1_000, end_s * 1_000),
+    )
+}
+
+fn cost_of(records: impl IntoIterator<Item = UsageRecord>) -> SessionCost {
+    let mut ledger = UsageLedger::new();
+    for record in records {
+        ledger.ingest(record);
+    }
+    SessionCost::from_ledger(&ledger, &table())
+}
+
+/// Each request's cost is spread over its span; the rate is the window's
+/// cost over the window, the session's age (at least a minute) while it is
+/// younger, and falls to zero one window after the last response.
+#[test]
+fn the_rate_spreads_each_request_over_its_span() {
+    let rate = |cost: &SessionCost, now_s: u64, window: u64| {
+        cost.rate_per_hour(CostChoice::ApiEquivalent, now_s * 1_000, window, Some(0))
+    };
+    // $6 over 10 minutes (600 s to 1,200 s): $36/h while it runs.
+    let cost = cost_of([costing("a", 6.0, 600, 1_200)]);
+    // Half-way: a 5-minute window holds 5 minutes of it, $3 -> $36/h.
+    assert!(close(rate(&cost, 900, 5), 36.0), "{}", rate(&cost, 900, 5));
+    // A 1-minute window: $0.60 in one minute -> $36/h as well.
+    assert!(close(rate(&cost, 900, 1), 36.0));
+    // 2 minutes after it ended a 5-minute window holds 3 of its minutes.
+    assert!(close(rate(&cost, 1_320, 5), 1.8 * 12.0));
+    // One window after the last response the rate is zero.
+    assert!(close(rate(&cost, 1_500, 5), 0.0));
+    // The window is at most 5 minutes and at least 1.
+    assert!(close(rate(&cost, 900, 60), rate(&cost, 900, 5)));
+    assert!(close(rate(&cost, 900, 0), rate(&cost, 900, 1)));
+
+    // A session 30 s old divides by its age floored at one minute: a $1
+    // point-in-time request at 20 s is $60/h, not $12/h over 5 minutes.
+    let young = cost_of([costing("b", 1.0, 20, 20)]);
+    assert!(close(rate(&young, 30, 5), 60.0));
+    // At 3 minutes old: $1 over 3 minutes is $20/h.
+    assert!(close(rate(&young, 180, 5), 20.0));
+}
+
+/// The history keeps one bucket per minute over the session's life, each
+/// request's cost spread over the minutes it ran.
+#[test]
+fn the_rate_history_has_one_bucket_per_minute() {
+    // $3 from 30 s to 150 s: $0.75 in minute 0, $1.50 in minute 1, $0.75
+    // in minute 2; then a $1 point at 250 s, in minute 4.
+    let cost = cost_of([costing("a", 3.0, 30, 150), costing("b", 1.0, 250, 250)]);
+    let history = cost.rate_history(CostChoice::ApiEquivalent, 330_000, Some(0));
+    let expected = [0.75 * 60.0, 1.5 * 60.0, 0.75 * 60.0, 0.0, 60.0, 0.0];
+    assert_eq!(history.len(), expected.len(), "{history:?}");
+    for (actual, expected) in history.iter().zip(expected) {
+        assert!(close(*actual, expected), "{history:?}");
+    }
+    // The buckets hold the whole session's cost.
+    let sum: f64 = history.iter().map(|rate| rate / 60.0).sum();
+    assert!(close(sum, 4.0));
+}
+
+/// LRC-AREQ2 "Spending rate": a request's cost is spread from its
+/// response's first usage event to its completion when the record says when
+/// that was; from its send otherwise; a point when it says neither.
+#[test]
+fn the_span_starts_at_the_first_usage_event() {
+    let mut record = costing("a", 6.0, 0, 600);
+    record.first_usage_at_ms = 540_000;
+    let cost = request_cost(&record, &table());
+    assert_eq!(cost.span_ms(), (540_000, 600_000));
+    // Over the last minute all $6 were incurred: $360/h.
+    let ledger = {
+        let mut ledger = UsageLedger::new();
+        ledger.ingest(record.clone());
+        ledger
+    };
+    let rate = SessionCost::from_ledger(&ledger, &table()).rate_per_hour(
+        CostChoice::ApiEquivalent,
+        600_000,
+        1,
+        Some(0),
+    );
+    assert!(close(rate, 360.0), "{rate}");
+    // Without it: from the send (here the session's start, 0, which counts
+    // as unknown, so a point at the completion) ...
+    record.first_usage_at_ms = 0;
+    assert_eq!(
+        request_cost(&record, &table()).span_ms(),
+        (600_000, 600_000)
+    );
+    // ... and from a real send time.
+    record.started_at_ms = 300_000;
+    assert_eq!(
+        request_cost(&record, &table()).span_ms(),
+        (300_000, 600_000)
+    );
+    // A first usage event after the completion is not believed.
+    record.first_usage_at_ms = 700_000;
+    assert_eq!(
+        request_cost(&record, &table()).span_ms(),
+        (300_000, 600_000)
+    );
+}

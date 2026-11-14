@@ -1,6 +1,6 @@
 /**
  * Copyright 2026 Schelling Point Labs Inc
- * SPDX-License-Identifier: AGPL-3.0-only
+ * SPDX-License-Identifier: Apache-2.0
  *
  * The embed SDK's **typed state machine and error taxonomy** (TPWI M13
  * deliverable 1; spec lines 3229-3239).

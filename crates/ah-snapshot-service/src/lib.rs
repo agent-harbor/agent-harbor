@@ -37,6 +37,9 @@ use ah_fs_snapshots::{
 /// (DNS resolver chain via `/etc/resolv.conf`) stay reachable inside
 /// the sandbox.
 pub const SANDBOX_CONTEXT_PATH: &str = "/run/ah/sandbox-context";
+
+#[cfg(unix)]
+pub mod leak_gc_pass;
 use ah_recorder::IpcClient;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
@@ -219,16 +222,47 @@ pub async fn take_snapshot(req: SnapshotRequest) -> Result<SnapshotResult> {
 
     if let Some(socket) = recorder_socket {
         let client = IpcClient::new(socket);
-        if let Err(err) = client
-            .notify_snapshot(0, label.clone().unwrap_or_else(|| snapshot.id.clone()))
-            .await
-        {
+        let label = label.clone().unwrap_or_else(|| snapshot.id.clone());
+        // The recorder stamps the reclaimable bytes on the command spans this
+        // snapshot closes (`ah.snapshot.reclaimable_bytes`,
+        // `specs/OpenTelemetry-Observability-Export.md`).
+        let sent = client
+            .notify_snapshot_taken(
+                label.clone(),
+                snapshot.id.clone(),
+                reclaimable_bytes(&usage),
+            )
+            .await;
+        let sent = match sent {
+            // A recorder that predates `SnapshotTaken` cannot decode it and
+            // closes the connection unanswered; it still takes the legacy
+            // notification, which it never received.
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::InvalidData
+                ) =>
+            {
+                client.notify_snapshot(0, label).await
+            }
+            other => other,
+        };
+        if let Err(err) = sent {
             // Recorder notification is best-effort; warn and continue.
             warn!(error = %err, "failed to notify recorder about snapshot");
         }
     }
 
     Ok(SnapshotResult { snapshot, usage })
+}
+
+/// The bytes deleting the snapshot would free, as the recorder reports them
+/// (`ah.snapshot.reclaimable_bytes`): the provider's exclusive bytes of a
+/// snapshot that captures content. A metadata-only snapshot reports none,
+/// since a byte count for it would be misleading
+/// (`ah_fs_snapshots::SnapshotUsage::captures_content`).
+fn reclaimable_bytes(usage: &ah_fs_snapshots::SnapshotUsage) -> Option<u64> {
+    usage.used_bytes.filter(|_| usage.captures_content)
 }
 
 /// Explicitly delete a snapshot through the provider's production lifecycle.
@@ -248,6 +282,9 @@ pub async fn delete_snapshot(workspace: &Path, snapshot: &SnapshotRef) -> Result
                 .delete_retained_snapshot_after_intent(&store, snapshot)
                 .await
                 .context("delete retained ZFS snapshot after durable intent")?;
+            if let Some(branch) = snapshot.meta.get("resource_branch_id") {
+                ah_fs_snapshots::leak_gc::forget_branch(branch);
+            }
             return Ok(());
         }
         #[cfg(not(all(feature = "zfs", unix)))]
@@ -288,10 +325,30 @@ async fn take_durable_zfs_snapshot(
         .context("open resource-intent ledger for retained ZFS snapshot")?;
     let store = ah_local_db::ResourceIntentStore::new(db.pool());
     let provider = ah_fs_snapshots::ZfsProvider::new();
+    // Register the snapshot in the per-user owner registry *before* it exists,
+    // so the leak GC can bound its retention even if this process dies right
+    // after allocating it (`specs/Task-Resource-Management.md` § "Owner death
+    // and the leak GC"). Best effort: a snapshot without a record is never
+    // reclaimed automatically, only reported by `ah health`.
+    if let Err(error) =
+        ah_fs_snapshots::leak_gc::register_retained_snapshot(plan.branch_id(), plan.planned_name())
+    {
+        tracing::warn!(error = %error, "could not register the retained snapshot for the leak GC");
+    }
+    // A failed allocation keeps the record on purpose: the snapshot may exist
+    // anyway (an uncertain daemon response), and a record whose snapshot does
+    // not exist is pruned by the next sweep once this process is gone.
     let (snapshot, _intent) = provider
         .allocate_retained_snapshot_after_intent(&store, &plan)
         .await
         .context("allocate retained ZFS snapshot after durable intent")?;
+
+    // Collect what the bounds allow, here and not only in the `ah` daemon:
+    // the processes that take retained snapshots are often hooks of launches
+    // that never start one. Rate-limited per user, and it never fails this
+    // snapshot (`specs/Task-Resource-Management.md` § "Owner death and the
+    // leak GC").
+    leak_gc_pass::opportunistic_retention_pass(&db).await;
 
     let usage_provider = provider.clone();
     let usage_snapshot = snapshot.clone();
@@ -353,6 +410,23 @@ mod tests {
             )
         });
         log_path
+    }
+
+    /// What the recorder is told a snapshot would free: the provider's
+    /// exclusive bytes of a content-capturing snapshot, and nothing for a
+    /// metadata-only one or a provider that cannot tell (never a false 0).
+    #[test]
+    fn reclaimable_bytes_reported_only_for_content_snapshots_with_known_usage() {
+        let usage = |used_bytes, captures_content| ah_fs_snapshots::SnapshotUsage {
+            used_bytes,
+            referenced_bytes: None,
+            captures_content,
+            notes: None,
+        };
+        assert_eq!(reclaimable_bytes(&usage(Some(8192), true)), Some(8192));
+        assert_eq!(reclaimable_bytes(&usage(Some(0), true)), Some(0));
+        assert_eq!(reclaimable_bytes(&usage(None, true)), None);
+        assert_eq!(reclaimable_bytes(&usage(Some(8192), false)), None);
     }
 
     /// Source-state callers must opt in before ignored or untracked files can

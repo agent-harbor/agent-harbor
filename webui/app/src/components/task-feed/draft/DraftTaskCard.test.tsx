@@ -200,9 +200,12 @@ describe('M8: Draft Card Component Tests', () => {
             draft.agents.length > 0,
         ),
       isSubmitting: () => false,
+      interaction: () => ({}),
       submit,
       removeDraft,
       launchExtras: () => [],
+      launchFleet: () => undefined,
+      launchAccounts: () => undefined,
       applyLaunchOptions: vi.fn(),
       specSuggestionsProps: () => ({
         items: [],
@@ -497,7 +500,7 @@ describe('M8: Draft Card Component Tests', () => {
       const { container } = render(() => <DraftTaskCard draft={draft} />);
 
       // SaveStatus positioned absolutely in lower-right corner
-      const indicator = container.querySelector('.absolute.right-1.bottom-1');
+      const indicator = container.querySelector('.absolute.right-3.bottom-2');
       expect(indicator).toBeTruthy();
 
       // Should contain SaveStatus component
@@ -641,6 +644,38 @@ describe('M8: Draft Card Component Tests', () => {
     });
   });
 
+  describe('The compact look keeps every control (WTA-AREQ9, slice 3c)', () => {
+    it('wta_areq9_draft_card_keeps_repository_branch_arena_and_models_in_the_compact_look', () => {
+      // The reviewed design's draft box is simpler than this card: no repository or
+      // branch selector, no Arena. They are kept deliberately ("they didn't ask for
+      // features to go", manager, 2026-11-05) and restyled to the compact look.
+      const draft = createDraft();
+      setupMocks({ drafts: [draft] });
+
+      render(() => <DraftTaskCard draft={draft} />);
+
+      const card = screen.getByTestId('draft-task-card');
+      // The compact look: the story box's surface, named for assistive technology
+      // now that the legend on its border is gone.
+      expect(card.classList.contains('bg-surface-overlay')).toBe(true);
+      expect(card.getAttribute('aria-label')).toBe('New task');
+      // The prompt, then a divided toolbar below it.
+      const toolbar = card.querySelector('.border-t');
+      expect(toolbar).toBeTruthy();
+
+      // Every control the card had is in that toolbar.
+      for (const testId of ['repo-selector', 'branch-selector', 'model-selector']) {
+        expect(toolbar!.querySelector(`[data-testid="${testId}"]`), testId).toBeTruthy();
+      }
+      expect(toolbar!.querySelector('[aria-label="Toggle arena mode"]')).toBeTruthy();
+      expect(toolbar!.querySelector('[aria-label="Launch options"]')).toBeTruthy();
+      expect(toolbar!.querySelector('[aria-label="Create task"]')).toBeTruthy();
+      // The prompt and the remove button stay on the card.
+      expect(card.querySelector('[data-testid="draft-task-textarea"]')).toBeTruthy();
+      expect(card.querySelector('[aria-label="Remove draft"]')).toBeTruthy();
+    });
+  });
+
   describe('Visual Selection Styling', () => {
     it('test_draft_card_keyboard_selected_cyan_border', () => {
       // Verifies cyan/brand border and ring when keyboard-selected (dark theme)
@@ -651,9 +686,9 @@ describe('M8: Draft Card Component Tests', () => {
 
       const card = screen.getByTestId('draft-task-card');
 
-      // When selected: border-2 + ring-2 with cyan/brand accent
-      expect(card.classList.contains('border-2')).toBe(true);
-      expect(card.classList.contains('ring-2')).toBe(true);
+      // When selected (the compact look): a brand border and a cyan ring
+      expect(card.classList.contains('border-brand/50')).toBe(true);
+      expect(card.classList.contains('ring-1')).toBe(true);
     });
 
     it('test_draft_card_keyboard_not_selected_dark_background', () => {
@@ -665,9 +700,10 @@ describe('M8: Draft Card Component Tests', () => {
 
       const card = screen.getByTestId('draft-task-card');
 
-      // When not selected: single border with brand accent on dark background
-      expect(card.classList.contains('bg-surface-card')).toBe(true);
+      // When not selected: the story box's surface and a quiet border, no ring
+      expect(card.classList.contains('bg-surface-overlay')).toBe(true);
       expect(card.classList.contains('border')).toBe(true);
+      expect(card.classList.contains('ring-1')).toBe(false);
     });
   });
 });

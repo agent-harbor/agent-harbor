@@ -142,6 +142,8 @@ export interface ActivityTimelineProps {
   enableVirtualScroll?: boolean;
   /** Threshold for enabling virtual scrolling (default: 50 cards) */
   virtualScrollThreshold?: number;
+  /** Focus the first card at or after this moment (Unix ms); see the view's prop. */
+  focusTimestampMs?: number;
 }
 
 /**
@@ -192,6 +194,12 @@ export interface ActivityTimelineViewProps {
   onAnswerQuestion?: (requestId: string, answer: AgentQuestionAnswer) => void | Promise<void>;
   /** Click-to-open handler for detected file-path links in activity text. */
   onOpenFileLink?: OpenFileLinkHandler;
+  /**
+   * Focus the first card at or after this moment (Unix milliseconds) once it
+   * has arrived: the LLM traffic page's "Show in session timeline" link
+   * (`/tasks/{id}?at=<ms>`, `specs/LLM-Traffic-Visualizer.md` § "WebUI page").
+   */
+  focusTimestampMs?: number;
   /** Whether branching is disabled (e.g., during processing) */
   branchingDisabled?: boolean;
 }
@@ -219,6 +227,20 @@ const VIRTUAL_SCROLL_OVERSCAN = 5;
  * @param date - The date to format
  * @returns Formatted time string (HH:MM:SS)
  */
+/**
+ * The first card at or after `moment` (Unix ms), or `undefined` while none
+ * has arrived. Event times have whole-second resolution, so the moment is
+ * compared at that resolution.
+ */
+export function cardIndexAtMoment(
+  cards: readonly { timestamp: Date }[],
+  moment: number,
+): number | undefined {
+  const second = Math.floor(moment / 1000) * 1000;
+  const index = cards.findIndex(card => card.timestamp.getTime() >= second);
+  return index === -1 ? undefined : index;
+}
+
 function formatTimestamp(date: Date): string {
   return date.toLocaleTimeString('en-US', {
     hour12: false,
@@ -693,6 +715,21 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
     estimatedItemHeight: ESTIMATED_CARD_HEIGHT,
     overscan: VIRTUAL_SCROLL_OVERSCAN,
     containerRef: scrollContainerRef,
+  });
+
+  // `?at=<ms>`: focus (and scroll to) the first card at or after the moment,
+  // once one has arrived. Applied once per moment, so later events do not
+  // pull the view back.
+  let focusedMoment: number | undefined;
+  createEffect(() => {
+    void props.updateTrigger;
+    const moment = props.focusTimestampMs;
+    if (moment === undefined || focusedMoment === moment) return;
+    const index = cardIndexAtMoment(props.timeline.cards, moment);
+    if (index === undefined) return;
+    focusedMoment = moment;
+    focusManager.setFocusedIndex(index);
+    virtualScroll.scrollToIndex(index, 'auto');
   });
 
   let isProgrammaticAutoScroll = false;
@@ -1442,7 +1479,14 @@ export function ActivityTimeline(props: ActivityTimelineProps): JSX.Element {
         <ActivityTimelineView
           sessionId={props.sessionId}
           timeline={timeline()}
-          questionsResolved={isTerminalStatus(props.sessionStatus ?? '')}
+          // A stopped or interrupted (dormant) session's question stays
+          // answerable: answering resumes it (Agent-Question-Automation,
+          // inbox-on-stop).
+          questionsResolved={
+            isTerminalStatus(props.sessionStatus ?? '') &&
+            props.sessionStatus !== 'stopped' &&
+            props.sessionStatus !== 'interrupted'
+          }
           updateTrigger={updateTrigger()}
           isLoading={isLoading()}
           connectionState={connectionState()}
@@ -1463,6 +1507,9 @@ export function ActivityTimeline(props: ActivityTimelineProps): JSX.Element {
             : {})}
           {...(props.virtualScrollThreshold !== undefined
             ? { virtualScrollThreshold: props.virtualScrollThreshold }
+            : {})}
+          {...(props.focusTimestampMs !== undefined
+            ? { focusTimestampMs: props.focusTimestampMs }
             : {})}
           {...(heroCardId() !== null
             ? {

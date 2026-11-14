@@ -12,8 +12,8 @@ use ah_agents::{
     codex::CodexAgent, cursor::CursorAgent, gemini::GeminiAgent, grok::GrokAgent,
 };
 use ah_credentials::{
-    AccountHealthResult, AccountRegistry, AccountStatus, AgentSoftware, CredentialsConfig,
-    HealthCheckOptions, check_account_health,
+    Account, AccountHealthResult, AccountRegistry, AccountStatus, AgentSoftware, CredentialKind,
+    CredentialsConfig, HealthCheckOptions, check_account_health,
     storage::{
         cleanup_temp_dirs, credential_file_path, read_account_credentials,
         write_account_credentials,
@@ -102,6 +102,8 @@ pub enum CredentialCommands {
         profile_dir: Option<PathBuf>,
         #[command(flatten)]
         cdp: crate::credentials::cdp_consent::CdpMintSettings,
+        #[command(flatten)]
+        into: MintIntoArgs,
     },
     /// Log in to a provider in a real browser and seal what the login yields
     /// (Credential-Automation M2): `codex`, `grok`, `gemini`, `copilot` or
@@ -160,6 +162,11 @@ pub enum CredentialCommands {
         /// Vault passphrase for the service-credential seal (flag → AH_VAULT_PASSPHRASE → prompt).
         #[arg(long)]
         vault_passphrase: Option<String>,
+        /// OAuth sign-in options for the OAuth connector services (with `--service`).
+        #[command(flatten)]
+        oauth: crate::credentials::service_oauth::OAuthAcquireArgs,
+        #[command(flatten)]
+        same_account: SameAccountArg,
     },
     /// Import existing credentials from the system (home directory, keychain,
     /// etc.), or (with `--service`) seal a named service credential read from a
@@ -208,9 +215,10 @@ pub enum CredentialCommands {
         services: bool,
     },
     /// Show usage-limit windows, reset times, availability and credential
-    /// expiry for every account (or one), from the daemon's account limits
-    /// store. Never prints a secret. With no daemon reachable it reads the
-    /// stored observations (`specs/Account-Limits-Dashboard.md` § CLI).
+    /// expiry for every account (or one): the hub's fleet view, or this
+    /// device's local copy, marked, when the hub cannot be read (exit status
+    /// 3); without a hub, the local daemon's store. Never prints a secret
+    /// (`specs/Account-Limits-Dashboard.md` § CLI).
     Status {
         /// One account: `<agent>:<name>`, a registry name or an alias.
         account: Option<String>,
@@ -223,6 +231,9 @@ pub enum CredentialCommands {
         /// The order of the accounts.
         #[arg(long, value_enum, default_value_t = crate::credentials::status::StatusSort::Provider)]
         sort: crate::credentials::status::StatusSort,
+        /// The hub and the local copy (milestone AL42).
+        #[command(flatten)]
+        hub: crate::credentials::hub_view::HubArgs,
         /// Machine-readable output (the REST list shape); with `--watch`, one
         /// JSON event per line (NDJSON).
         #[arg(long)]
@@ -271,16 +282,32 @@ pub enum CredentialCommands {
     /// first; a failed revoke stops the removal unless `--force`.
     #[command(visible_alias = "delete")]
     Remove {
-        /// Account name or alias (or, with `--service`, the service credential name)
+        /// Account name or alias, `<agent>:<name>`, or one credential of an
+        /// account `<agent>:<name>/<credential>` (label or id); with
+        /// `--service`, the service credential name
         account: String,
         /// Remove the named service credential for this service from the vault.
         #[arg(long)]
         service: Option<String>,
         /// Remove the account even when its login mailbox cannot be revoked
-        /// (prints the `revoke` command to run later).
+        /// (prints the `revoke` command to run later), and a login another
+        /// device holds without a confirmation on a terminal.
         #[arg(long)]
         force: bool,
+        /// Emit JSON (also accepted before the subcommand).
+        #[arg(long)]
+        json: bool,
     },
+    /// Retire an account, or one credential of it (`<agent>:<name>/<credential>`),
+    /// from any device: it stays listed, and no device keeps its secret (each
+    /// holder deletes it at its next sync). A login held by another device is
+    /// destroyed only after a confirmation on a terminal, or with `--force`.
+    Retire(RetireArgs),
+    /// Merge two accounts the operator confirms are one provider account
+    /// (never done automatically): ACCOUNT's credentials move into `--into`,
+    /// and its name becomes an alias of it. Refused when their identities,
+    /// read from claims, differ.
+    Merge(MergeArgs),
     /// Verify an account by reading its stored credentials
     Verify {
         /// Account name or alias
@@ -301,6 +328,11 @@ pub enum CredentialCommands {
         #[arg(long, default_value_t = 1800)]
         timeout_seconds: u64,
     },
+    /// Store a short note on an account of this host's registry (typically
+    /// why the provider refuses it and who resolves it), or remove it with
+    /// `--clear`. `ah credentials status` shows it. At most 500 characters;
+    /// never put a secret in it.
+    Note(NoteArgs),
     /// Refresh the usage limits of every account (or one) now: an alias of
     /// `ah credentials status --refresh [ACCOUNT]`.
     #[command(name = "refresh-usage")]
@@ -337,6 +369,15 @@ pub enum CredentialCommands {
         /// Maximum time to wait for the login flow
         #[arg(long, default_value_t = 1800)]
         timeout_seconds: u64,
+        /// Replace a Claude setup token with a regular Claude login (a
+        /// rotating, executor-scoped credential that cannot be shared).
+        /// Without it a setup-token account is re-minted as a setup token.
+        #[arg(long)]
+        allow_kind_change: bool,
+        /// Claude Code binary for the setup-token mint and the Claude login
+        /// (defaults to `claude` on PATH).
+        #[arg(long, default_value = "claude")]
+        claude_bin: String,
     },
     /// Refresh an account's credential by driving its provider-login adapter (M8).
     ///
@@ -588,6 +629,94 @@ pub enum CredentialCommands {
 
 /// The options of `ah credentials import`.
 ///
+/// `ah credentials retire` (`specs/Vault-Account-Credentials-Operations.md`
+/// § Retire and remove at both levels, decision Q89). Its own struct, so
+/// that clap builds it in a separate stack frame.
+#[derive(Debug, Clone, Args)]
+pub struct RetireArgs {
+    /// `<agent>:<name>` (or `<name>`, an alias too) for an account,
+    /// `<agent>:<name>/<credential>` (its label or id) for one credential.
+    pub selector: String,
+    /// Retire a login another device holds without a confirmation on a
+    /// terminal.
+    #[arg(long)]
+    pub force: bool,
+    /// Emit JSON (also accepted before the subcommand).
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// `ah credentials note` (RLP-AREQ7, `specs/CLI/credentials.md` § `ah
+/// credentials note`). Its own struct, so that clap builds it in a separate
+/// stack frame: the derived `augment_subcommands` of `CredentialCommands` is
+/// the largest frame of the whole-CLI parse, and every option added inline to
+/// it spends the debug test thread's 2 MiB stack budget
+/// (`issues/2026-10-22-ah-cli-parsing-tests-overflow-their-test-thread-stack.org`).
+#[derive(Debug, Clone, Args)]
+pub struct NoteArgs {
+    /// Account: `<agent>:<name>`, a registry name or an alias
+    pub account: String,
+    /// The note: one line of at most 500 characters. A new note replaces the
+    /// old one.
+    #[arg(required_unless_present = "clear", conflicts_with = "clear")]
+    pub text: Option<String>,
+    /// Remove the account's note
+    #[arg(long)]
+    pub clear: bool,
+    /// Emit JSON instead of human output
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// `ah credentials merge` (`specs/Vault-Account-Credentials.md` § Account
+/// identity, rule 5 of decision Q82). Its own struct, so that clap builds it
+/// in a separate stack frame.
+#[derive(Debug, Clone, Args)]
+pub struct MergeArgs {
+    /// The account that is absorbed (`<agent>:<name>`); its name becomes an
+    /// alias of the other.
+    pub account: String,
+    /// The account it is merged into.
+    #[arg(long, value_name = "ACCOUNT")]
+    pub into: String,
+    /// Assert, without a terminal, that the two are one account when the
+    /// identity of either is not read from claims.
+    #[arg(long)]
+    pub same_account: bool,
+    /// Emit JSON (also accepted before the subcommand).
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// `--same-account` of `add` and `login`
+/// (`specs/Vault-Account-Credentials.md` § Account identity, rule 3 of
+/// decision Q82), flattened so that clap builds it in a frame of its own.
+#[derive(Debug, Clone, Default, Args)]
+pub struct SameAccountArg {
+    /// When NAME is an existing account and its identity, or the new
+    /// login's, is not read from claims: assert, without a terminal, that
+    /// the login is a sign-in to that account.
+    #[arg(long)]
+    pub same_account: bool,
+}
+
+/// What `mint` adds for an existing account (decision Q85), flattened so
+/// that clap builds it in a frame of its own.
+#[derive(Debug, Clone, Default, Args)]
+pub struct MintIntoArgs {
+    /// When `--account` is an existing account and its identity, or the new
+    /// login's, is not read from claims: assert, without a terminal, that
+    /// the login is a sign-in to that account.
+    #[arg(long)]
+    pub same_account: bool,
+    /// Sign in with Codex's device-code flow (`--provider codex`): prints a
+    /// verification URL and a one-time code to confirm on any device with a
+    /// browser, and the token is issued to this device (for a device without
+    /// a browser, the proxy host above all).
+    #[arg(long)]
+    pub device_code: bool,
+}
+
 /// A struct of its own, not inline variant fields, so that clap builds these
 /// options in a separate stack frame (see the comment on `CredentialCommands`).
 #[derive(Debug, Clone, Args)]
@@ -623,6 +752,9 @@ pub struct ImportArgs {
     /// Vault passphrase for the service-credential seal (flag → AH_VAULT_PASSPHRASE → prompt).
     #[arg(long)]
     pub vault_passphrase: Option<String>,
+    /// OAuth sign-in options for the OAuth connector services (with `--service`).
+    #[command(flatten)]
+    pub oauth: crate::credentials::service_oauth::OAuthAcquireArgs,
 
     /// Bulk-import authenticated personal browser profiles into distinct
     /// Agent Harbor accounts and managed Agent Browser Profiles (M20).
@@ -1002,18 +1134,96 @@ impl From<ReauthMethod> for crate::credentials::refresh_adapter::RefreshMode {
     }
 }
 
+/// The credentials configuration of a resolved CLI configuration, shared by
+/// `ah credentials` and `ah accounts`.
+pub(crate) fn credentials_config_for(config: &ConfigResult) -> Result<CredentialsConfig> {
+    let mut credentials_config = CredentialsConfig::from_resolved_config(
+        &config.resolved_json,
+        config::base_config_dir(&config.paths),
+    )?;
+
+    // Ensure AH_HOME override in tests still works for storage resolution
+    if credentials_config.base_config_dir.is_none() {
+        credentials_config.base_config_dir = Some(config::base_config_dir(&config.paths));
+    }
+
+    refuse_real_credential_store_under_test_harness(&config.paths, &credentials_config)?;
+
+    Ok(credentials_config)
+}
+
+/// CRED-AREQ10 (`specs/Credential-Automation.md`), extended to the CLI entry
+/// point `ah_credentials::CredentialsConfig::storage_dir()`'s own guard
+/// cannot see.
+///
+/// That guard only fires on `storage_dir()`'s *fourth* priority branch,
+/// reached only when nothing at all (no `storage_path`, no `AH_HOME`, no
+/// `base_config_dir`) was supplied. [`credentials_config_for`] — every real
+/// `ah credentials`/`ah accounts` invocation's entry point — always supplies
+/// a `base_config_dir` ([`config::base_config_dir`], derived from
+/// config-core's resolved user config path), so it always lands on the
+/// *third* priority instead and never reaches that guard. This was CSTI1's
+/// own documented gap
+/// (`milestones/2026-11-05-Fleet-Credential-Store-Test-Isolation.milestones.org`):
+/// closing it from inside `ah-credentials` itself would need a literal
+/// comparison against the real OS user's home, which that crate cannot reach
+/// without a dependency cycle on `ah-core` (`ah-core` already depends on
+/// `ah-credentials`). No such cycle exists here: `ah-cli` already depends on
+/// both `ah-domain-types` (the harness detection) and `config-core` (the
+/// classification of *why* the user config path resolved where it did), so
+/// the same refusal can be applied at this call site instead.
+///
+/// Refuses exactly when nothing redirected the resolution away from the real,
+/// on-device default: no `credentials.storage-path`, no `AH_HOME`, and
+/// config-core's own reason for `paths`'s user config location is
+/// [`PlatformDefault`][config_core::paths::UserConfigLocationReason::PlatformDefault]
+/// — neither `AH_USER_CONFIG_LOCATION` nor the system config's
+/// `user-config-location` key chose it. That mirrors exactly what
+/// `storage_dir()`'s own guard means by "nothing isolated this call": a
+/// caller that redirected any one of these made a deliberate resolution
+/// decision this does not second-guess, same as the narrower branch.
+fn refuse_real_credential_store_under_test_harness(
+    paths: &config_core::paths::Paths,
+    credentials_config: &CredentialsConfig,
+) -> Result<()> {
+    if !ah_domain_types::test_harness::under_test_harness() {
+        return Ok(());
+    }
+    if std::env::var(ah_credentials::config::REAL_CREDENTIAL_STORE_TEST_OVERRIDE_ENV).as_deref()
+        == Ok(ah_credentials::config::REAL_CREDENTIAL_STORE_TEST_OVERRIDE_SENTINEL)
+    {
+        return Ok(());
+    }
+    if credentials_config.storage_path.is_some() {
+        return Ok(()); // an explicit storage path is a deliberate redirect
+    }
+    if std::env::var("AH_HOME").is_ok_and(|v| !v.is_empty()) {
+        return Ok(()); // AH_HOME already redirects storage_dir() itself
+    }
+    let (_, reason) = config_core::paths::resolve_user_config_path_with_reason(&paths.system);
+    if !matches!(
+        reason,
+        config_core::paths::UserConfigLocationReason::PlatformDefault
+    ) {
+        return Ok(()); // AH_USER_CONFIG_LOCATION / the system key redirected it
+    }
+    anyhow::bail!(
+        "refusing to resolve the real, on-device credential store \
+         (~/.config/agent-harbor/credentials or its platform equivalent) from what looks like a \
+         test/automation harness (CRED-AREQ10, specs/Credential-Automation.md). Nothing isolated \
+         this call: set `credentials.storage-path`, `AH_HOME`, or `AH_USER_CONFIG_LOCATION` so the \
+         real on-device store is never touched by an unattended run. If this run genuinely means to \
+         use the real on-device store, set \
+         `{env}={sentinel}`.",
+        env = ah_credentials::config::REAL_CREDENTIAL_STORE_TEST_OVERRIDE_ENV,
+        sentinel = ah_credentials::config::REAL_CREDENTIAL_STORE_TEST_OVERRIDE_SENTINEL,
+    )
+}
+
 impl CredentialsArgs {
     /// Execute the credential command set.
     pub async fn run(self, config: &ConfigResult) -> Result<()> {
-        let mut credentials_config = CredentialsConfig::from_resolved_config(
-            &config.resolved_json,
-            config::base_config_dir(&config.paths),
-        )?;
-
-        // Ensure AH_HOME override in tests still works for storage resolution
-        if credentials_config.base_config_dir.is_none() {
-            credentials_config.base_config_dir = Some(config::base_config_dir(&config.paths));
-        }
+        let credentials_config = credentials_config_for(config)?;
 
         match self.command {
             CredentialCommands::Mint {
@@ -1028,6 +1238,7 @@ impl CredentialsArgs {
                 browser_profile,
                 profile_dir,
                 cdp,
+                into,
             } => {
                 let cdp = match (browser_profile, profile_dir) {
                     (Some(name), _) => Some(crate::credentials::mint::CdpMintRequest {
@@ -1052,6 +1263,9 @@ impl CredentialsArgs {
                         encrypted,
                         browser_cmd,
                         cdp,
+                        same_account: into.same_account,
+                        device_code: into.device_code,
+                        ui_to_stderr: false,
                     },
                 )
                 .await?;
@@ -1080,13 +1294,28 @@ impl CredentialsArgs {
                 kind,
                 secret,
                 vault_passphrase,
+                oauth,
+                same_account,
             } => {
                 if let Some(service) = service {
+                    if crate::credentials::service_credentials::is_oauth_sign_in(
+                        &service, kind, &secret, &None,
+                    ) {
+                        return crate::credentials::service_credentials::acquire_oauth_service_credential(
+                            &credentials_config,
+                            oauth_request(service, credential, oauth)?,
+                            vault_passphrase,
+                            self.json,
+                            "added",
+                        )
+                        .await;
+                    }
                     let input = resolve_service_input(
                         service,
                         credential,
                         kind,
                         resolve_service_secret(secret, None)?,
+                        oauth.egress_hosts,
                     )?;
                     crate::credentials::service_credentials::add_service_credential(
                         &credentials_config,
@@ -1111,6 +1340,7 @@ impl CredentialsArgs {
                         vault_passphrase,
                         &credentials_config,
                         self.json,
+                        same_account.same_account,
                     )
                     .await
                 }
@@ -1128,6 +1358,7 @@ impl CredentialsArgs {
                         secret_file,
                         secret,
                         vault_passphrase,
+                        oauth,
                         from_browser,
                         all_profiles,
                         provider,
@@ -1167,11 +1398,27 @@ impl CredentialsArgs {
                     .await;
                 }
                 if let Some(service) = service {
+                    if crate::credentials::service_credentials::is_oauth_sign_in(
+                        &service,
+                        kind,
+                        &secret,
+                        &secret_file,
+                    ) {
+                        return crate::credentials::service_credentials::acquire_oauth_service_credential(
+                            &credentials_config,
+                            oauth_request(service, credential, oauth)?,
+                            vault_passphrase,
+                            self.json,
+                            "imported",
+                        )
+                        .await;
+                    }
                     let input = resolve_service_input(
                         service,
                         credential,
                         kind,
                         resolve_service_secret(secret, secret_file)?,
+                        oauth.egress_hosts,
                     )?;
                     crate::credentials::service_credentials::add_service_credential(
                         &credentials_config,
@@ -1232,6 +1479,7 @@ impl CredentialsArgs {
                 provider,
                 agent,
                 sort,
+                hub,
                 json,
                 watch,
                 refresh,
@@ -1258,7 +1506,9 @@ impl CredentialsArgs {
                         account,
                         provider,
                         agent,
-                        sort,
+                        sort: sort.into(),
+                        hub,
+                        dense: false,
                         json: json || self.json,
                         watch,
                         refresh,
@@ -1272,13 +1522,14 @@ impl CredentialsArgs {
                 account,
                 service,
                 force,
+                json,
             } => {
                 if let Some(service) = service {
                     crate::credentials::service_credentials::remove_service_credential(
                         &credentials_config,
                         &account,
                         &service,
-                        self.json,
+                        self.json || json,
                     )
                 } else {
                     remove_account_revoking_first(
@@ -1286,10 +1537,40 @@ impl CredentialsArgs {
                         &credentials_config,
                         &account,
                         force,
-                        self.json,
+                        self.json || json,
                     )
                     .await
                 }
+            }
+            CredentialCommands::Retire(RetireArgs {
+                selector,
+                force,
+                json,
+            }) => {
+                crate::credentials::vault_accounts::run_lifecycle_command(
+                    &credentials_config,
+                    &selector,
+                    ah_credentials::vault_account::EntryState::Retired,
+                    force,
+                    self.json || json,
+                )
+                .await?;
+                Ok(())
+            }
+            CredentialCommands::Merge(MergeArgs {
+                account,
+                into,
+                same_account,
+                json,
+            }) => {
+                crate::credentials::vault_accounts::run_merge_command(
+                    &credentials_config,
+                    &account,
+                    &into,
+                    same_account,
+                    self.json || json,
+                )
+                .await
             }
             CredentialCommands::EmailForwarding(command) => {
                 crate::credentials::email_forwarding::run_email_forwarding(
@@ -1323,6 +1604,20 @@ impl CredentialsArgs {
                 )
                 .await
             }
+            CredentialCommands::Note(NoteArgs {
+                account,
+                text,
+                clear,
+                json,
+            }) => {
+                note_account(
+                    &credentials_config,
+                    &account,
+                    if clear { None } else { text.as_deref() },
+                    self.json || json,
+                )
+                .await
+            }
             CredentialCommands::RefreshUsage {
                 account,
                 // Accepted and ignored (`specs/Account-Limits-Dashboard.md`
@@ -1348,7 +1643,9 @@ impl CredentialsArgs {
                             account,
                             provider: None,
                             agent: None,
-                            sort: crate::credentials::status::StatusSort::Provider,
+                            sort: crate::credentials::status::LimitsSort::Provider,
+                            hub: Default::default(),
+                            dense: false,
                             json: self.json || json,
                             watch: false,
                             refresh: true,
@@ -1365,6 +1662,8 @@ impl CredentialsArgs {
                 method,
                 browser_profile,
                 timeout_seconds,
+                allow_kind_change,
+                claude_bin,
             } => {
                 reauth_account(
                     &credentials_config,
@@ -1373,7 +1672,11 @@ impl CredentialsArgs {
                     method,
                     &browser_profile,
                     timeout_seconds,
-                    self.json,
+                    ReauthOptions {
+                        allow_kind_change,
+                        claude_bin: &claude_bin,
+                        json: self.json,
+                    },
                 )
                 .await
             }
@@ -2663,6 +2966,7 @@ fn resolve_service_input(
     credential: Option<String>,
     kind: Option<crate::credentials::service_credentials::ServiceKindArg>,
     secret: String,
+    allowed_egress_hosts: Vec<String>,
 ) -> Result<crate::credentials::service_credentials::ServiceCredentialInput> {
     let name = credential.ok_or_else(|| {
         anyhow::anyhow!("--service requires --credential <name> (e.g. --credential figma-pat)")
@@ -2670,14 +2974,30 @@ fn resolve_service_input(
     let kind = kind.ok_or_else(|| {
         anyhow::anyhow!("--service requires --kind <bearer_token|oauth_subscription|api_key>")
     })?;
-    Ok(
-        crate::credentials::service_credentials::ServiceCredentialInput {
-            name,
-            service,
-            kind: kind.into(),
-            secret,
-        },
-    )
+    let mut input = crate::credentials::service_credentials::ServiceCredentialInput::new(
+        name,
+        service,
+        kind.into(),
+        secret,
+    );
+    input.allowed_egress_hosts = allowed_egress_hosts;
+    Ok(input)
+}
+
+/// The request for an OAuth sign-in from the `--service` path's flags.
+fn oauth_request(
+    service: String,
+    credential: Option<String>,
+    args: crate::credentials::service_oauth::OAuthAcquireArgs,
+) -> Result<crate::credentials::service_credentials::OAuthRequest> {
+    let credential = credential.ok_or_else(|| {
+        anyhow::anyhow!("--service requires --credential <name> (e.g. --credential qbo-oauth)")
+    })?;
+    Ok(crate::credentials::service_credentials::OAuthRequest {
+        service,
+        credential,
+        args,
+    })
 }
 
 /// Resolve the service secret material: `--secret` → `--secret-file` →
@@ -2753,16 +3073,54 @@ async fn add_account(
     vault_passphrase: Option<String>,
     config: &CredentialsConfig,
     json_output: bool,
+    same_account: bool,
 ) -> Result<()> {
-    let registry = AccountRegistry::new(config.clone());
-    registry.load().await?;
-
+    use crate::credentials::vault_accounts::MintTarget;
+    let explicit_name = name.is_some();
     let account_name = name.unwrap_or_else(|| auto_name(&agent));
     validate_account_name(&account_name)
         .map_err(|e| anyhow::anyhow!("Invalid account name '{}': {}", account_name, e))?;
 
     // Convert AgentKind to AgentSoftware for validation
     let agent_software = agent_kind_to_software(&agent);
+
+    // A name the vault lists as an active account mints a credential in it
+    // (decision Q85); a retired or removed one starts a new generation.
+    if explicit_name {
+        match crate::credentials::vault_accounts::mint_target(
+            config,
+            &account_name,
+            agent_software,
+            vault_passphrase.clone(),
+        )
+        .await?
+        {
+            MintTarget::Existing(existing) => {
+                return add_into_existing(
+                    agent,
+                    *existing,
+                    encrypted,
+                    vault_passphrase,
+                    config,
+                    json_output,
+                    same_account,
+                )
+                .await;
+            }
+            MintTarget::HeldHere => anyhow::bail!(
+                "Account '{}' already exists for {} agent, and this device holds a credential of \
+                 it (`ah credentials reauth {}` replaces it)",
+                account_name,
+                agent_software.cli_arg(),
+                account_name
+            ),
+            MintTarget::New => {
+                forget_listing_of_inactive_account(config, &account_name, agent_software).await?
+            }
+        }
+    }
+    let registry = AccountRegistry::new(config.clone());
+    registry.load().await?;
 
     // Check for (name, agent) conflict - same name allowed for different agents
     if !registry.is_name_available_for_agent(&account_name, &agent_software).await {
@@ -2912,12 +3270,47 @@ async fn add_account(
         }
     };
 
+    // Decision Q82 rule 2: a sign-in to an account the vault records under
+    // another name is minted in that account, never made a second account
+    // whose limits would be counted twice. Nothing of this one stays.
+    if let Ok(payload) = read_account_credentials(config, &acquisition.account, passphrase).await {
+        if let Err(error) =
+            crate::credentials::vault_accounts::refuse_new_account_of_existing_identity(
+                config,
+                &account_name,
+                agent_software,
+                &payload,
+                vault_passphrase.clone(),
+            )
+            .await
+        {
+            vault_bridge::remove_local_account(config, &acquisition.account).await?;
+            return Err(error);
+        }
+        // The credential is recorded as this device's sign-in (Q83).
+        crate::credentials::vault_accounts::record_minted_in_registry(
+            config,
+            &account_name,
+            agent_software,
+            &payload,
+            ah_credentials::vault_account::MintedBy::SignIn,
+        )
+        .await?;
+    }
+
     if let Some(device) = proxy_device.as_deref() {
         let payload = read_account_credentials(config, &acquisition.account, passphrase).await?;
         if crate::credentials::custody::holdable_login(agent_software, &payload) {
+            let mut account = acquisition.account.clone();
+            crate::credentials::vault_accounts::record_minted_here(
+                config,
+                &mut account,
+                &payload,
+                ah_credentials::vault_account::MintedBy::SignIn,
+            );
             return finish_with_custody(
                 config,
-                acquisition.account.clone(),
+                account,
                 payload,
                 device,
                 vault_passphrase,
@@ -2984,6 +3377,203 @@ async fn add_account(
                 &account.name,
                 &account.agent
             ))
+        );
+    }
+    Ok(())
+}
+
+/// Remove this device's listing of `(name, agent)` when it is a metadata
+/// entry of a retired or removed account: a new login under that name starts
+/// a new generation (decision Q73), and the listing is only the vault's.
+async fn forget_listing_of_inactive_account(
+    config: &CredentialsConfig,
+    name: &str,
+    agent: AgentSoftware,
+) -> Result<()> {
+    let mut registry = ah_credentials::storage::load_registry(config).await?;
+    let inactive_listing =
+        registry.find_account_by_name_and_agent(name, &agent).is_some_and(|account| {
+            account.is_metadata_entry()
+                && account.vault.as_ref().is_some_and(|view| {
+                    view.state != ah_credentials::vault_account::EntryState::Active
+                })
+        });
+    if inactive_listing {
+        registry.remove_account_by_name_and_agent(name, &agent);
+        ah_credentials::storage::save_registry(config, &registry).await?;
+    }
+    Ok(())
+}
+
+/// Run `agent`'s own sign-in in an isolated temporary HOME and return the
+/// login, storing nothing (minting a credential in an existing account,
+/// decision Q85: nothing is stored before the account's checks pass).
+async fn acquire_login_only(
+    agent: AgentKind,
+    config: &CredentialsConfig,
+) -> Result<serde_json::Value> {
+    let options = AcquisitionOptions::with_temp_root(config.temp_dir()?);
+    let result = match agent {
+        AgentKind::Codex => ah_agents::run_acquisition(&CodexAgent::new(), options).await,
+        AgentKind::Claude => ah_agents::run_acquisition(&ClaudeAgent::new(), options).await,
+        AgentKind::Grok => ah_agents::run_acquisition(&GrokAgent::new(), options).await,
+        AgentKind::Cursor => ah_agents::run_acquisition(&CursorAgent::new(), options).await,
+        other => anyhow::bail!(
+            "`ah credentials add {}` stores a shareable credential, which this release does not \
+             mint into an existing account; add it under another name (nothing was stored)",
+            agent_kind_to_software(&other).cli_arg()
+        ),
+    }?;
+    let _ = cleanup_temp_dirs(config, 24 * 3600).await;
+    Ok(result.credentials)
+}
+
+/// `ah credentials add <AGENT> <EXISTING-ACCOUNT>`: run the agent's own
+/// sign-in and mint a credential of this device in the account the vault
+/// already lists (`specs/Vault-Account-Credentials-Operations.md` § Minting a
+/// credential in an existing account, decision Q85, path 1). The identity in
+/// the new login's claims must be the account's (`account_identity_mismatch`
+/// otherwise; an unknown one needs the assertion, `--same-account` without a
+/// terminal), and its refresh token must not be one the account records.
+/// On the LLM proxy's store the credential is held for the proxy.
+#[allow(clippy::too_many_arguments)]
+async fn add_into_existing(
+    agent: AgentKind,
+    existing: crate::credentials::vault_accounts::ExistingAccount,
+    encrypted: bool,
+    vault_passphrase: Option<String>,
+    config: &CredentialsConfig,
+    json_output: bool,
+    same_account: bool,
+) -> Result<()> {
+    use ah_credentials::vault_account::{HolderServes, MintedBy};
+    if encrypted {
+        anyhow::bail!(
+            "'{}' is an existing account; a credential minted in it is stored like its others, \
+             never encrypted at rest (omit --encrypted)",
+            existing.name
+        );
+    }
+    let label = vault_bridge::account_label(&existing.name, &existing.agent);
+    eprintln!(
+        "{label} is an account of the vault; signing in mints a credential of it on this device \
+         (a new token family, shared limits)."
+    );
+    let payload = acquire_login_only(agent, config).await?;
+    store_in_existing(
+        config,
+        &existing,
+        payload,
+        MintedBy::SignIn,
+        same_account,
+        vault_passphrase,
+        json_output,
+        "added",
+        HolderServes::Device,
+    )
+    .await
+}
+
+/// Check `payload` against `existing`, store it as a new credential of the
+/// account on this device (held for the proxy on its store), record it in
+/// the vault when the vault opens, and report it. Shared by `add`, `import`
+/// and `mint` into an existing account (decision Q85).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn store_in_existing(
+    config: &CredentialsConfig,
+    existing: &crate::credentials::vault_accounts::ExistingAccount,
+    payload: serde_json::Value,
+    minted_by: ah_credentials::vault_account::MintedBy,
+    same_account: bool,
+    vault_passphrase: Option<String>,
+    json_output: bool,
+    action: &str,
+    serves: ah_credentials::vault_account::HolderServes,
+) -> Result<()> {
+    use crate::credentials::vault_accounts as accounts;
+    use ah_credentials::vault_account::{HolderServes, MintedBy};
+    let authorization = accounts::authorize_attach(existing, &payload, minted_by, same_account)?;
+    let proxy_device = proxy_store_device_for(config, existing.agent)
+        .filter(|_| crate::credentials::custody::holdable_login(existing.agent, &payload));
+    let serves = if proxy_device.is_some() {
+        HolderServes::LlmProxy
+    } else {
+        serves
+    };
+    let account = accounts::attached_account(
+        config,
+        existing,
+        &payload,
+        minted_by,
+        &authorization,
+        serves,
+    );
+    if let Some(device) = proxy_device {
+        return finish_with_custody(
+            config,
+            account,
+            payload,
+            &device,
+            vault_passphrase,
+            action,
+            json_output,
+        )
+        .await;
+    }
+    // An import retires the agent's own copy, as every import of a rotating
+    // login does (Q85 path 4): the agent's native home and Agent Harbor never
+    // refresh one family twice. Native files move only on confirmation.
+    let copies = if minted_by == MintedBy::Import && !authorization.refresh_sha.is_empty() {
+        let copies = crate::credentials::custody::find_local_copies(
+            existing.agent,
+            &authorization.refresh_sha,
+        );
+        crate::credentials::custody::confirm_native_copies(&copies, "ah credentials import")?;
+        copies
+    } else {
+        Vec::new()
+    };
+    let (credential_file, recorded) =
+        accounts::store_attached(config, &account, &payload, vault_passphrase).await?;
+    let retired = crate::credentials::custody::retire_copies(&copies)?;
+    let credential_id = account
+        .credentials
+        .iter()
+        .find(|credential| credential.key_path.is_some())
+        .map(|credential| credential.id.clone())
+        .unwrap_or_default();
+    let label = vault_bridge::account_label(&account.name, &account.agent);
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "action": action,
+                "account": account.name,
+                "agent": account.agent.cli_arg(),
+                "encrypted": false,
+                "credential_file": credential_file.display().to_string(),
+                "credential_kind": account.credential_kind.map(|kind| kind.as_str()),
+                "credential": credential_id,
+                "minted_by": minted_by.as_str(),
+                "existing_account": true,
+                "identity_asserted": authorization.asserted,
+                "in_vault": recorded,
+                "vault_object": serde_json::Value::Null,
+            }))?
+        );
+    } else {
+        println!(
+            "Minted credential {credential_id} of the existing account {label} on this device \
+             ({})",
+            credential_file.display()
+        );
+    }
+    for (from, to) in &retired {
+        eprintln!("  Retired {} -> {}", from.display(), to.display());
+    }
+    if !recorded {
+        eprintln!(
+            "  Not yet in the vault: the next unlocked `ah credentials push` or `sync` records it."
         );
     }
     Ok(())
@@ -3087,6 +3677,51 @@ fn agent_kind_to_software(agent: &AgentKind) -> ah_credentials::AgentSoftware {
     }
 }
 
+/// `ah credentials import <agent> <name>` for the onboarding backend: the same
+/// import, which seals the stored credential into the vault.
+pub(crate) async fn import_for_onboarding(
+    config: &CredentialsConfig,
+    agent: AgentKind,
+    account_name: &str,
+) -> Result<()> {
+    // Onboarding reports through its own response, so the JSON form keeps the
+    // daemon's stdout free of the text rendering.
+    import_account(
+        agent,
+        Some(account_name.to_owned()),
+        false,
+        None,
+        None,
+        config,
+        true,
+    )
+    .await
+}
+
+/// `ah credentials reauth <account> --method web` for the onboarding backend.
+/// `account` is an account selector (`<agent>:<name>` or a bare name).
+pub(crate) async fn reauth_for_onboarding(
+    config: &CredentialsConfig,
+    account: &str,
+    browser_profile: &str,
+    timeout_seconds: u64,
+) -> Result<()> {
+    reauth_account(
+        config,
+        account,
+        None,
+        ReauthMethod::Web,
+        browser_profile,
+        timeout_seconds,
+        ReauthOptions {
+            allow_kind_change: false,
+            claude_bin: "claude",
+            json: true,
+        },
+    )
+    .await
+}
+
 /// Import existing credentials from the system without re-authenticating.
 ///
 /// This reads credentials from the user's home directory, keychain, or environment
@@ -3115,9 +3750,7 @@ async fn import_account(
         .await;
     }
 
-    let registry = AccountRegistry::new(config.clone());
-    registry.load().await?;
-
+    let explicit_name = name.is_some();
     let account_name = name.unwrap_or_else(|| auto_name(&agent));
     validate_account_name(&account_name)
         .map_err(|e| anyhow::anyhow!("Invalid account name '{}': {}", account_name, e))?;
@@ -3125,20 +3758,52 @@ async fn import_account(
     // Convert AgentKind to AgentSoftware for validation
     let agent_software = agent_kind_to_software(&agent);
 
-    // Check for (name, agent) conflict - same name allowed for different agents
-    if !registry.is_name_available_for_agent(&account_name, &agent_software).await {
-        anyhow::bail!(
-            "Account '{}' already exists for {} agent",
-            account_name,
-            agent_software.cli_arg()
-        );
+    // An import into an account the vault already lists records the login
+    // as a new credential of it, on the operator's confirmation that it was
+    // signed in on this device (decisions Q84, Q85, path 4).
+    let mut existing = None;
+    if explicit_name {
+        match crate::credentials::vault_accounts::mint_target(
+            config,
+            &account_name,
+            agent_software,
+            vault_passphrase.clone(),
+        )
+        .await?
+        {
+            crate::credentials::vault_accounts::MintTarget::Existing(account) => {
+                existing = Some(*account);
+            }
+            crate::credentials::vault_accounts::MintTarget::HeldHere => anyhow::bail!(
+                "Account '{}' already exists for {} agent, and this device holds a credential of \
+                 it",
+                account_name,
+                agent_software.cli_arg()
+            ),
+            crate::credentials::vault_accounts::MintTarget::New => {
+                forget_listing_of_inactive_account(config, &account_name, agent_software).await?;
+            }
+        }
     }
 
-    // Check if the name is used as an alias (aliases must be globally unique)
-    if registry.is_alias_taken(&account_name).await {
-        anyhow::bail!("'{}' is already used as an alias", account_name);
+    let registry = AccountRegistry::new(config.clone());
+    registry.load().await?;
+    if existing.is_none() {
+        // Check for (name, agent) conflict - same name allowed for different agents
+        if !registry.is_name_available_for_agent(&account_name, &agent_software).await {
+            anyhow::bail!(
+                "Account '{}' already exists for {} agent",
+                account_name,
+                agent_software.cli_arg()
+            );
+        }
+
+        // Check if the name is used as an alias (aliases must be globally unique)
+        if registry.is_alias_taken(&account_name).await {
+            anyhow::bail!("'{}' is already used as an alias", account_name);
+        }
+        refuse_family_name_conflict(&registry, &account_name, agent_software).await?;
     }
-    refuse_family_name_conflict(&registry, &account_name, agent_software).await?;
 
     // Read credentials from the system using agent-specific logic
     let proxy_device = proxy_store_device_for(config, agent_software);
@@ -3276,6 +3941,46 @@ async fn import_account(
         );
     }
 
+    if let Some(existing) = existing {
+        if existing.agent != agent_software {
+            anyhow::bail!(
+                "the login found is a {} login, and '{}' is an account of {}; nothing was stored",
+                agent_software.cli_arg(),
+                existing.name,
+                existing.agent.cli_arg()
+            );
+        }
+        if encrypted {
+            anyhow::bail!(
+                "'{}' is an existing account; a credential imported into it is stored like its \
+                 others, never encrypted at rest (omit --encrypted)",
+                existing.name
+            );
+        }
+        return store_in_existing(
+            config,
+            &existing,
+            credentials,
+            ah_credentials::vault_account::MintedBy::Import,
+            false,
+            vault_passphrase,
+            json_output,
+            "imported",
+            ah_credentials::vault_account::HolderServes::Device,
+        )
+        .await;
+    }
+    // Decision Q82 rule 2: a login of an account the vault records under
+    // another name is imported there, never as a second account.
+    crate::credentials::vault_accounts::refuse_new_account_of_existing_identity(
+        config,
+        &account_name,
+        agent_software,
+        &credentials,
+        vault_passphrase.clone(),
+    )
+    .await?;
+
     // Create account metadata
     let mut account = Account::new(account_name.clone(), agent_software);
     account.encrypted = encrypted;
@@ -3285,6 +3990,13 @@ async fn import_account(
     // unrecorded kind (see `recorded_login_kind`).
     account.credential_kind =
         crate::credentials::acquisition_service::recorded_login_kind(&agent_software, &credentials);
+    // The credential is recorded as an import (Q83).
+    crate::credentials::vault_accounts::record_minted_here(
+        config,
+        &mut account,
+        &credentials,
+        ah_credentials::vault_account::MintedBy::Import,
+    );
     // On the remote LLM proxy's credential store a Codex ChatGPT or Grok
     // OIDC login is taken into custody instead of being stored for sync. The
     // file it was imported from is the other copy: it is moved aside only on
@@ -3557,9 +4269,21 @@ fn join_or_dash(values: &[String]) -> String {
 
 async fn list_accounts(config: &CredentialsConfig, json: bool, compact: bool) -> Result<()> {
     let registry = load_registry(config).await?;
-    let accounts = registry.all_accounts().await;
+    // An account merged into another (decision Q82 rule 5) is listed under
+    // that account: its entry here only keeps the key file where it is.
+    let accounts: Vec<_> = registry
+        .all_accounts()
+        .await
+        .into_iter()
+        .filter(|account| account.vault.as_ref().is_none_or(|view| view.merged_into.is_none()))
+        .collect();
+    let this_device = ah_credentials::held::this_host_device_id(config);
 
     if json {
+        let accounts = accounts
+            .iter()
+            .map(|account| list_account_json(config, account, this_device.as_deref()))
+            .collect::<Result<Vec<_>>>()?;
         let payload = json!({ "accounts": accounts });
         println!("{}", serde_json::to_string_pretty(&payload)?);
         return Ok(());
@@ -3570,6 +4294,12 @@ async fn list_accounts(config: &CredentialsConfig, json: bool, compact: bool) ->
         return Ok(());
     }
 
+    // The custodian holds the logins the LLM proxy serves; one it holds
+    // without serving it is listed "not served" (migration step 4).
+    let custodians = ah_credentials::vault_account::custodian_devices(
+        accounts.iter(),
+        ah_credentials::proxy_store::proxy_store_device(config).as_deref(),
+    );
     let mut grouped: BTreeMap<String, Vec<_>> = BTreeMap::new();
     for acct in &accounts {
         let key = format!("{:?}", acct.agent);
@@ -3582,16 +4312,49 @@ async fn list_accounts(config: &CredentialsConfig, json: bool, compact: bool) ->
             if compact {
                 println!("- {} [{}]", acct.name, list_status_label(acct, true));
             } else {
+                let fields = ah_credentials::vault_account::AccountListFields::of(acct);
+                let mut notes = Vec::new();
+                if let Some(plan) = &fields.plan {
+                    notes.push(plan.clone());
+                }
+                if fields.unclaimed {
+                    notes.push(
+                        "unclaimed (sealed by an older release; no holder recorded)".to_string(),
+                    );
+                }
+                if !fields.in_vault {
+                    notes.push("not yet in the vault".to_string());
+                }
+                if !fields.identity_shared_with.is_empty() {
+                    notes.push(format!(
+                        "shares its identity with {} (`ah credentials merge` joins them)",
+                        fields.identity_shared_with.join(", ")
+                    ));
+                }
                 println!(
-                    "  {} {} (aliases: {})",
+                    "  {} {} (aliases: {}){}",
                     acct.name,
                     list_status_label(acct, false),
                     if acct.aliases.is_empty() {
                         "-".to_string()
                     } else {
                         acct.aliases.join(", ")
+                    },
+                    if notes.is_empty() {
+                        String::new()
+                    } else {
+                        format!("  {}", notes.join(" · "))
                     }
                 );
+                let legacy = legacy_key_present(config, acct);
+                let on_disk = with_secrets_on_disk(config, acct);
+                for credential in ah_credentials::vault_account::credential_list_entries(
+                    &on_disk,
+                    this_device.as_deref(),
+                    legacy,
+                ) {
+                    println!("     {}", credential_line(&credential, &custodians));
+                }
             }
         }
         println!();
@@ -3600,26 +4363,178 @@ async fn list_accounts(config: &CredentialsConfig, json: bool, compact: bool) ->
     Ok(())
 }
 
+/// `account` as listed: a credential whose secret file is no longer in the
+/// store (deleted by hand, lost with a restored backup) has no secret here,
+/// whatever its recorded `key_path` says (Q76: `secret missing`).
+fn with_secrets_on_disk(
+    config: &CredentialsConfig,
+    account: &ah_credentials::Account,
+) -> ah_credentials::Account {
+    let mut listed = account.clone();
+    let Ok(dir) = config.storage_dir() else {
+        return listed;
+    };
+    for credential in &mut listed.credentials {
+        let gone = credential.key_path.as_deref().is_some_and(|path| {
+            let path = std::path::Path::new(path);
+            let encrypted = path.with_extension("enc");
+            !dir.join(path).is_file() && !dir.join(encrypted).is_file()
+        });
+        if gone {
+            credential.key_path = None;
+        }
+    }
+    listed
+}
+
+/// Whether the login a registry entry stores before the vault recorded it
+/// (`keys/<name>/<agent>.{json,enc}`) is on this device.
+fn legacy_key_present(config: &CredentialsConfig, account: &ah_credentials::Account) -> bool {
+    credential_file_path(config, &account.name, &account.agent, account.encrypted)
+        .is_ok_and(|path| path.is_file())
+}
+
+/// One account of `ah credentials list --json`: the registry fields it
+/// always had, and the fields of the vault account registry
+/// (`specs/Vault-Account-Credentials-Operations.md` § CLI presentation,
+/// decision Q90): `state`, `identity` (its source, never the hash), `plan`,
+/// `limits`, `in_vault`, `identity_shared_with` and `credentials`. No field
+/// carries a secret.
+fn list_account_json(
+    config: &CredentialsConfig,
+    account: &ah_credentials::Account,
+    this_device: Option<&str>,
+) -> Result<serde_json::Value> {
+    let mut value = serde_json::to_value(account)?;
+    let fields = ah_credentials::vault_account::AccountListFields::of(account);
+    let credentials = ah_credentials::vault_account::credential_list_entries(
+        &with_secrets_on_disk(config, account),
+        this_device,
+        legacy_key_present(config, account),
+    );
+    if let Some(object) = value.as_object_mut() {
+        // The registry's own view tables are rendered below, not as stored.
+        object.remove("vault");
+        object.insert("state".into(), serde_json::to_value(fields.state)?);
+        object.insert("identity".into(), serde_json::to_value(fields.identity)?);
+        object.insert("plan".into(), serde_json::to_value(&fields.plan)?);
+        object.insert("limits".into(), serde_json::to_value(&fields.limits)?);
+        object.insert("in_vault".into(), serde_json::to_value(fields.in_vault)?);
+        object.insert(
+            "identity_shared_with".into(),
+            serde_json::to_value(&fields.identity_shared_with)?,
+        );
+        object.insert("credentials".into(), serde_json::to_value(&credentials)?);
+    }
+    Ok(value)
+}
+
+/// The indented line of one credential in `ah credentials list`: label,
+/// kind, holder (and whether the proxy serves it), state, and whether its
+/// secret is here (`specs/Vault-Account-Credentials-Operations.md` § CLI
+/// presentation).
+fn credential_line(
+    credential: &ah_credentials::vault_account::CredentialListEntry,
+    custodians: &std::collections::BTreeSet<String>,
+) -> String {
+    use ah_credentials::vault_account::{CredentialReuse, EntryState, HolderServes};
+    let holder = match (&credential.holder, credential.kind) {
+        (_, CredentialReuse::Reusable) => "every device".to_string(),
+        (Some(holder), _) => {
+            let mut phrase = if holder.this_device {
+                "held here".to_string()
+            } else {
+                format!(
+                    "held by {}",
+                    holder.device_name.as_deref().unwrap_or(&holder.device)
+                )
+            };
+            if holder.serves == HolderServes::LlmProxy {
+                phrase.push_str(", served by the LLM proxy");
+            } else if custodians.contains(&holder.device) {
+                phrase.push_str(", not served");
+            }
+            phrase
+        }
+        (None, _) => "no holder recorded".to_string(),
+    };
+    let state = match (&credential.holder_state, credential.state) {
+        (_, EntryState::Retired) => "retired".to_string(),
+        (_, EntryState::Removed) => "removed".to_string(),
+        (Some(reported), _) => reported.state.replace('_', " "),
+        (None, _) => "active".to_string(),
+    };
+    let secret = if credential.state != EntryState::Active {
+        "none"
+    } else if credential.secret_here {
+        "here"
+    } else {
+        "not here"
+    };
+    let mut line = format!(
+        "{:<14} {:<13} {holder} · {state}   secret: {secret}",
+        if credential.label.is_empty() {
+            "-"
+        } else {
+            &credential.label
+        },
+        credential.kind.as_str()
+    );
+    if !credential.in_vault {
+        line.push_str("   (not yet in the vault)");
+    }
+    if credential.local_copy.is_some() {
+        line.push_str("   retired copy here (`ah credentials remove` deletes it)");
+    }
+    if let Some(conflict) = &credential.conflict {
+        line.push_str(&format!("   conflict: {conflict}"));
+    }
+    line
+}
+
 /// `ah credentials remove <ACCOUNT>`: revoke the account's login mailbox on
 /// its recorded server first — a registration left behind would never expire
 /// on the server (`specs/Email-Login-Link-Forwarding.md` § "CLI") — then
 /// remove the account. A failed revoke stops here unless `force`.
-async fn remove_account_revoking_first(
+pub(crate) async fn remove_account_revoking_first(
     cli_config: &ConfigResult,
     config: &CredentialsConfig,
     identifier: &str,
     force: bool,
     json: bool,
 ) -> Result<()> {
+    use crate::credentials::vault_accounts::{LifecycleCommandOutcome, run_lifecycle_command};
+    use ah_credentials::vault_account::{EntryState, Selector};
+    let selector = Selector::parse(identifier).map_err(|error| anyhow::anyhow!("{error}"))?;
+    // The registry entry this device keeps of the account (a name, an alias,
+    // or `<agent>:<name>`), when it has one.
     let registry = AccountRegistry::new(config.clone());
     registry.load().await?;
-    let target = registry
-        .find_account(identifier)
-        .await
-        .ok_or_else(|| anyhow::anyhow!("Account '{}' not found", identifier))?;
-    crate::credentials::email_forwarding::revoke_before_remove(cli_config, config, &target, force)
-        .await?;
-    remove_account(config, identifier, json).await
+    let local = match selector.agent {
+        Some(agent) => registry
+            .all_accounts()
+            .await
+            .into_iter()
+            .find(|account| selector.matches_account(account) && account.agent == agent),
+        None => registry.find_account(&selector.account).await,
+    };
+    if !selector.is_credential() {
+        if let Some(target) = &local {
+            crate::credentials::email_forwarding::revoke_before_remove(
+                cli_config, config, target, force,
+            )
+            .await?;
+        }
+    }
+    // An account of the vault, or one credential of it, is removed from any
+    // device (decision Q89); anything else as before.
+    match run_lifecycle_command(config, identifier, EntryState::Removed, force, json).await? {
+        LifecycleCommandOutcome::Done => Ok(()),
+        LifecycleCommandOutcome::RetiredCopy | LifecycleCommandOutcome::NotInVault => {
+            let name = local.as_ref().map_or(selector.account.as_str(), |account| &account.name);
+            remove_account(config, name, json).await
+        }
+    }
 }
 
 async fn remove_account(config: &CredentialsConfig, identifier: &str, json: bool) -> Result<()> {
@@ -3637,6 +4552,9 @@ async fn remove_account(config: &CredentialsConfig, identifier: &str, json: bool
     // held login's refresh journal goes with it; its vault tombstone stays.
     let mut removed_retired = Vec::new();
     if target.status == AccountStatus::Retired {
+        // The retired copy is the restorable one while a handover of it from
+        // this device is under way (decision Q72).
+        crate::credentials::vault_accounts::refuse_retired_copy_removal(config, &target).await?;
         let mut files = ah_credentials::custody::retired_key_files(config, &target);
         if let (Some(holder), Some(managed)) = (
             target.holder.as_ref(),
@@ -3713,6 +4631,142 @@ async fn remove_account(config: &CredentialsConfig, identifier: &str, json: bool
     Ok(())
 }
 
+/// The registry account `reauth` or `verify` (`verb`) acts on for
+/// `identifier`: an account name or alias, `<agent>:<name>`, or a credential
+/// selector `[<agent>:]<name>/<credential>` (decision Q89 of
+/// `specs/Vault-Account-Credentials-Operations.md`; the label or id of one
+/// credential of the account). Both act on a credential on its holder: a
+/// credential whose secret is not on this device is refused, naming its
+/// holder.
+pub(crate) async fn account_for_credential_command(
+    config: &CredentialsConfig,
+    registry: &AccountRegistry,
+    identifier: &str,
+    verb: &str,
+) -> Result<ah_credentials::Account> {
+    use ah_credentials::vault_account::Selector;
+    let not_found = || anyhow::anyhow!("Account '{}' not found", identifier);
+    let Ok(selector) = Selector::parse(identifier) else {
+        return registry.find_account(identifier).await.ok_or_else(not_found);
+    };
+    if selector.agent.is_none() && selector.credential.is_none() {
+        return registry.find_account(identifier).await.ok_or_else(not_found);
+    }
+    let accounts: Vec<ah_credentials::Account> = registry
+        .all_accounts()
+        .await
+        .into_iter()
+        .filter(|account| selector.matches_account(account))
+        .collect();
+    let Some(wanted) = selector.credential.as_deref() else {
+        return match accounts.as_slice() {
+            [account] => Ok(account.clone()),
+            [] => Err(not_found()),
+            _ => anyhow::bail!(
+                "`{identifier}` names {} accounts; name the agent (`<agent>:<name>`)",
+                accounts.len()
+            ),
+        };
+    };
+    let this_device = ah_credentials::held::this_host_device_id(config);
+    let mut held_elsewhere = Vec::new();
+    for account in &accounts {
+        for credential in account
+            .credentials
+            .iter()
+            .filter(|credential| credential.label == wanted || credential.id == wanted)
+        {
+            if credential.secret_here() {
+                return Ok(account.clone());
+            }
+            if let Some(holder) = credential
+                .holder
+                .as_ref()
+                .filter(|holder| Some(holder.device.as_str()) != this_device.as_deref())
+            {
+                held_elsewhere.push(holder.device_name.clone().unwrap_or(holder.device.clone()));
+            }
+        }
+    }
+    if !held_elsewhere.is_empty() {
+        anyhow::bail!(
+            "`ah credentials {verb} {identifier}` acts on a credential on its holder, and that \
+             credential is held by {}: run it there",
+            held_elsewhere.join(", ")
+        );
+    }
+    anyhow::bail!(
+        "no credential of this device matches `{identifier}` (`ah credentials list` shows each \
+         account's credentials by label)"
+    )
+}
+
+/// `ah credentials note <ACCOUNT> <TEXT>` / `--clear` (RLP-AREQ7,
+/// `specs/CLI/credentials.md` § `ah credentials note`): set, replace or
+/// remove the operator's note on one account of this host's registry. The
+/// registry holds it (not the proxy's health file, which the proxy alone
+/// writes), stamped with the time it was written.
+async fn note_account(
+    config: &CredentialsConfig,
+    identifier: &str,
+    text: Option<&str>,
+    json: bool,
+) -> Result<()> {
+    let registry = AccountRegistry::new(config.clone());
+    registry.load().await?;
+    let account = account_for_note(&registry, identifier).await?;
+    let at_ms = chrono::Utc::now().timestamp_millis();
+    registry.set_note(&account.name, &account.agent, text, at_ms).await?;
+    registry.save().await?;
+    let id = format!("{}:{}", account.agent.cli_arg(), account.name);
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "account": id,
+                "note": text.map(str::trim),
+                "note_at_ms": text.map(|_| at_ms),
+            })
+        );
+    } else if text.is_some() {
+        println!("Noted {id}");
+    } else {
+        println!("Cleared the note of {id}");
+    }
+    Ok(())
+}
+
+/// The one registry account `ah credentials note` acts on for `identifier`:
+/// `<agent>:<name>`, a name or an alias. A note belongs to an account, so a
+/// credential selector is refused, and a name several agents share asks for
+/// the `<agent>:` prefix.
+async fn account_for_note(
+    registry: &AccountRegistry,
+    identifier: &str,
+) -> Result<ah_credentials::Account> {
+    use ah_credentials::vault_account::Selector;
+    let selector = Selector::parse(identifier)?;
+    if selector.is_credential() {
+        anyhow::bail!(
+            "`{identifier}` names a credential; a note belongs to an account \
+             (`<agent>:<name>`)"
+        );
+    }
+    let mut matching: Vec<ah_credentials::Account> = registry
+        .all_accounts()
+        .await
+        .into_iter()
+        .filter(|account| selector.matches_account(account))
+        .collect();
+    match matching.len() {
+        1 => Ok(matching.remove(0)),
+        0 => anyhow::bail!("Account '{identifier}' not found"),
+        count => anyhow::bail!(
+            "`{identifier}` names {count} accounts; name the agent (`<agent>:<name>`)"
+        ),
+    }
+}
+
 async fn verify_account(
     config: &CredentialsConfig,
     identifier: &str,
@@ -3725,10 +4779,8 @@ async fn verify_account(
     let registry = AccountRegistry::new(config.clone());
     registry.load().await?;
 
-    let mut account = registry
-        .find_account(identifier)
-        .await
-        .ok_or_else(|| anyhow::anyhow!("Account '{}' not found", identifier))?;
+    let mut account =
+        account_for_credential_command(config, &registry, identifier, "verify").await?;
 
     if method == ReauthMethod::Web {
         crate::credentials::web_reauth::build_web_acquisition_options(
@@ -3804,6 +4856,47 @@ async fn verify_account(
     Ok(())
 }
 
+/// What `ah credentials reauth` takes beyond the account and the workflow.
+#[derive(Debug, Clone, Copy)]
+struct ReauthOptions<'a> {
+    /// `--allow-kind-change`: replace a Claude setup token with a regular
+    /// Claude login (a rotating, executor-scoped credential).
+    allow_kind_change: bool,
+    /// `--claude-bin`: the Claude Code binary for the setup-token mint and
+    /// the regular login.
+    claude_bin: &'a str,
+    /// `--json`: print a JSON object instead of text.
+    json: bool,
+}
+
+/// The kind the stored credential has: the registry's label, else what the
+/// stored payload classifies as (`None` when it cannot be read).
+async fn stored_credential_kind(
+    config: &CredentialsConfig,
+    account: &Account,
+    passphrase: Option<&str>,
+) -> Option<CredentialKind> {
+    if let Some(kind) = account.credential_kind {
+        return Some(kind);
+    }
+    let payload = read_account_credentials(config, account, passphrase).await.ok()?;
+    Some(CredentialKind::classify_deep(&account.agent, &payload))
+}
+
+/// Re-authenticate an account, choosing the acquirer by the credential kind it
+/// holds (`specs/Credentials-Management.md`, `ah credentials reauth`).
+///
+/// * A Claude account holding a setup token (`LongLivedIssuedToken`) is
+///   re-minted as a setup token through the `ah credentials mint` path, so the
+///   kind, the shared sync tier and the file shape are kept. A regular Claude
+///   login would replace the shareable token with a rotating, executor-scoped
+///   one, so that needs `--allow-kind-change`, and a warning is printed before
+///   anything is driven.
+/// * Every other account re-runs its agent's login. The registry then records
+///   the kind of the login that was stored, so the label and the payload agree.
+///
+/// A failed or cancelled mint or login stores nothing: the credential file and
+/// the registry entry stay as they were.
 async fn reauth_account(
     config: &CredentialsConfig,
     identifier: &str,
@@ -3811,15 +4904,40 @@ async fn reauth_account(
     method: ReauthMethod,
     browser_profile: &str,
     timeout_seconds: u64,
-    json: bool,
+    options: ReauthOptions<'_>,
 ) -> Result<()> {
+    let json = options.json;
     let registry = AccountRegistry::new(config.clone());
     registry.load().await?;
 
-    let existing = registry
-        .find_account(identifier)
-        .await
-        .ok_or_else(|| anyhow::anyhow!("Account '{}' not found", identifier))?;
+    let existing = account_for_credential_command(config, &registry, identifier, "reauth").await?;
+
+    let holds_setup_token = existing.agent == AgentSoftware::Claude
+        && stored_credential_kind(config, &existing, passphrase).await
+            == Some(CredentialKind::LongLivedIssuedToken);
+    if holds_setup_token {
+        if !options.allow_kind_change {
+            if method == ReauthMethod::Web {
+                anyhow::bail!(
+                    "account '{}' holds a Claude setup token (long-lived-issued-token); \
+                     `--method web` would replace it with a regular Claude login \
+                     (rotating-token) that cannot be shared across executors. Run `ah credentials \
+                     reauth {}` to mint a new setup token, or pass --allow-kind-change to replace \
+                     it with a regular login on purpose",
+                    existing.name,
+                    existing.name
+                );
+            }
+            return reauth_setup_token(config, &existing, options.claude_bin, json).await;
+        }
+        eprintln!(
+            "warning: replacing the Claude setup token of '{}' (long-lived-issued-token) with a \
+             regular Claude login (rotating-token): the account stops being shareable across \
+             executors, and only one executor may hold the login. `ah credentials reauth {}` \
+             without --allow-kind-change mints a new setup token instead.",
+            existing.name, existing.name
+        );
+    }
 
     if matches!(method, ReauthMethod::CodexDevice) {
         if existing.agent != AgentSoftware::Codex {
@@ -3829,6 +4947,11 @@ async fn reauth_account(
             config, identifier, passphrase, None, json,
         )
         .await;
+    }
+    // A native re-login of a Codex account in custody would split its token family, so the
+    // configured reauth policy decides (default: refused; `--method codex-device` instead).
+    if matches!(method, ReauthMethod::Native) && existing.agent == AgentSoftware::Codex {
+        crate::credentials::codex_refresh::guard_native_relogin(config, &existing.name)?;
     }
     // O2: the browser login (`web`) is form automation; keep it off for Codex.
     if matches!(method, ReauthMethod::Web) {
@@ -3851,10 +4974,9 @@ async fn reauth_account(
 
     let acq = match existing.agent {
         AgentSoftware::Codex => {
-            acquire_reauth(
+            reacquire_reauth(
                 &CodexAgent::new(),
-                &existing.name,
-                existing.encrypted,
+                &existing,
                 passphrase,
                 config,
                 web_options.clone(),
@@ -3862,21 +4984,17 @@ async fn reauth_account(
             .await?
         }
         AgentSoftware::Claude => {
-            acquire_reauth(
-                &ClaudeAgent::new(),
-                &existing.name,
-                existing.encrypted,
-                passphrase,
-                config,
-                web_options.clone(),
-            )
-            .await?
+            let claude = if options.claude_bin == "claude" {
+                ClaudeAgent::new()
+            } else {
+                ClaudeAgent::with_binary_path(options.claude_bin)
+            };
+            reacquire_reauth(&claude, &existing, passphrase, config, web_options.clone()).await?
         }
         AgentSoftware::CursorCli => {
-            acquire_reauth(
+            reacquire_reauth(
                 &CursorAgent::new(),
-                &existing.name,
-                existing.encrypted,
+                &existing,
                 passphrase,
                 config,
                 web_options.clone(),
@@ -3884,10 +5002,9 @@ async fn reauth_account(
             .await?
         }
         AgentSoftware::Gemini => {
-            acquire_reauth(
+            reacquire_reauth(
                 &GeminiAgent::new(),
-                &existing.name,
-                existing.encrypted,
+                &existing,
                 passphrase,
                 config,
                 web_options.clone(),
@@ -3895,10 +5012,9 @@ async fn reauth_account(
             .await?
         }
         AgentSoftware::Grok => {
-            acquire_reauth(
+            reacquire_reauth(
                 &GrokAgent::new(),
-                &existing.name,
-                existing.encrypted,
+                &existing,
                 passphrase,
                 config,
                 web_options.clone(),
@@ -3906,10 +5022,9 @@ async fn reauth_account(
             .await?
         }
         AgentSoftware::AntiGravity | AgentSoftware::Antigravity => {
-            acquire_reauth(
+            reacquire_reauth(
                 &AntiGravityAgent::new(),
-                &existing.name,
-                existing.encrypted,
+                &existing,
                 passphrase,
                 config,
                 web_options.clone(),
@@ -3931,6 +5046,16 @@ async fn reauth_account(
         AccountStatus::Active
     };
     updated.last_used = Utc::now();
+    // The registry records the kind of the credential file just written. A
+    // confirmed change from a setup token takes the new login's kind outright;
+    // otherwise a shared kind the new login does not contradict is kept, and
+    // a stale executor-scoped label is dropped when the new login is not one.
+    let recorded = acq.account.credential_kind;
+    updated.credential_kind = if holds_setup_token {
+        recorded
+    } else {
+        recorded.or(existing.credential_kind.filter(|kind| !kind.requires_executor_scope()))
+    };
     if method == ReauthMethod::Web {
         updated.browser_profile = Some(browser_profile.to_string());
     }
@@ -3953,6 +5078,17 @@ async fn reauth_account(
         .await?;
     registry.add_account(updated.clone()).await?;
     registry.save().await?;
+    // The credential keeps its id and label; its new token family is recorded
+    // by the next publish (Q85, "Re-authentication").
+    if let Ok(payload) = read_account_credentials(config, &updated, passphrase).await {
+        crate::credentials::vault_accounts::record_new_family_here(
+            config,
+            &updated.name,
+            updated.agent,
+            &payload,
+        )
+        .await?;
+    }
 
     if json {
         println!(
@@ -3961,6 +5097,7 @@ async fn reauth_account(
                 "account": updated.name,
                 "status": format!("{:?}", updated.status),
                 "method": format!("{:?}", method),
+                "credential_kind": updated.credential_kind.map(|kind| kind.as_str()),
                 "browser_profile": if method == ReauthMethod::Web { Some(browser_profile) } else { None }
             }))?
         );
@@ -3976,20 +5113,62 @@ async fn reauth_account(
     Ok(())
 }
 
-async fn acquire_reauth<A: CredentialAcquirer>(
+/// Re-mint the setup token of a Claude account through the `ah credentials
+/// mint` path (`mint.rs`): the same `claude setup-token` run, the same
+/// `LongLivedIssuedToken` payload and the same store step, which replaces the
+/// old token only after the new one parsed. A mint that fails, is cancelled or
+/// yields no token returns before anything is written.
+async fn reauth_setup_token(
+    config: &CredentialsConfig,
+    existing: &Account,
+    claude_bin: &str,
+    json: bool,
+) -> Result<()> {
+    crate::credentials::mint::run_mint(
+        config,
+        crate::credentials::mint::MintArgs::claude_setup_token(&existing.name, claude_bin, json),
+    )
+    .await?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "account": existing.name,
+                "status": "Active",
+                "method": "SetupToken",
+                "credential_kind": CredentialKind::LongLivedIssuedToken.as_str(),
+                "browser_profile": serde_json::Value::Null,
+            }))?
+        );
+    } else {
+        println!(
+            "Re-minted the setup token of {}",
+            existing.name.as_str().green()
+        );
+    }
+    Ok(())
+}
+
+/// Run `acquirer`'s login for `existing` and store it as that account's
+/// credential file; the registry is left to the caller
+/// ([`AcquisitionService::reacquire_and_store`]).
+async fn reacquire_reauth<A: CredentialAcquirer>(
     acquirer: &A,
-    account_name: &str,
-    encrypted: bool,
+    existing: &Account,
     passphrase: Option<&str>,
     config: &CredentialsConfig,
     options: Option<AcquisitionOptions>,
 ) -> Result<crate::credentials::StoredAcquisition> {
-    match options {
-        Some(opts) => {
-            acquire_with_options(acquirer, account_name, encrypted, passphrase, config, opts).await
-        }
-        None => acquire(acquirer, account_name, encrypted, passphrase, config).await,
-    }
+    let options = match options {
+        Some(options) => options,
+        None => AcquisitionOptions::with_temp_root(config.temp_dir()?),
+    };
+    let stored = crate::credentials::AcquisitionService::new(config.clone())
+        .reacquire_and_store(acquirer, existing, passphrase, Some(options))
+        .await?;
+    // Cleanup stale temp dirs opportunistically
+    let _ = cleanup_temp_dirs(config, 24 * 3600).await;
+    Ok(stored)
 }
 
 async fn encrypt_account(
@@ -4198,6 +5377,12 @@ fn status_label(status: &AccountStatus, compact: bool) -> String {
 /// surfaces").
 fn list_status_label(account: &ah_credentials::Account, compact: bool) -> String {
     let status = status_label(&account.status, compact);
+    // An account listed from the vault shows its holders on its credential
+    // lines; its compatibility holder record is not a custody of this
+    // device's.
+    if account.is_metadata_entry() {
+        return status;
+    }
     match ah_credentials::held::custody_label(account) {
         // A retired account's label already says it.
         Some(custody) if account.status == AccountStatus::Retired => {
@@ -4368,6 +5553,7 @@ mod tests {
             proxy_auto_switch: false,
             codex: Default::default(),
             entitlement: Default::default(),
+            minting: Default::default(),
             base_config_dir: None,
             // Isolates the daemon database `verify` records in
             // ([`verify_database_path`]) from the developer's own.
@@ -4550,6 +5736,7 @@ mod tests {
     /// spend quota), so verify succeeds, the registry records `success` and
     /// status `active`, and `ah credentials list` no longer shows `[error]`.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn verify_of_a_setup_token_succeeds_without_a_request_and_clears_error() -> Result<()> {
         let temp_dir = tempfile::TempDir::new().expect("temp credentials dir");
         let config = test_credentials_config(&temp_dir);
@@ -4611,6 +5798,7 @@ mod tests {
     /// success line says "not probed (setup token)" rather than claiming the
     /// provider verified it; a provider-verified account keeps the old line.
     #[test]
+    #[serial_test::parallel(env)]
     fn verify_success_line_says_a_setup_token_was_not_probed() {
         let mut account = Account::new("invented-setup".to_string(), AgentSoftware::Claude);
         account.credential_kind = Some(ah_credentials::CredentialKind::LongLivedIssuedToken);
@@ -5078,8 +6266,20 @@ pub(crate) async fn finish_with_custody(
         _ => "ah credentials import",
     };
     custody::confirm_native_copies(&copies, command)?;
-    let (held, report) =
-        custody::take_custody(config, account, &payload, device, &copies, vault_passphrase).await?;
+    let (held, report) = custody::take_custody(
+        config,
+        account,
+        &payload,
+        device,
+        &copies,
+        vault_passphrase,
+        if action == "imported" {
+            ah_credentials::vault_account::MintedBy::Import
+        } else {
+            ah_credentials::vault_account::MintedBy::SignIn
+        },
+    )
+    .await?;
     let credential_file =
         credential_file_path(config, &held.name, &held.agent, false).context("credential path")?;
     if json_output {

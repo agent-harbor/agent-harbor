@@ -1,0 +1,63 @@
+#+TITLE: Gemini's in-page login classifier throws =ReferenceError: __name is not defined= when the adapter runs under =tsx=, so =verifyLogin= silently falls back to its selector lists
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-03
+  :observed_in: agent-harbor @ ee4ffcfae (=adapters/gemini/login-check.ts= last changed in 0cfc2e654; the =tsx= driver =electron-app/scripts/browser-voice-turn.ts= since 2c853b658, both on origin/agents), node_modules/.bin/tsx of the repository's yarn install, Playwright's chromium_headless_shell-1228, on m4
+  :area: electron-app/src/main/browser-automation/adapters/gemini/login-check.ts (=classifyGeminiLoginPage=), adapters/gemini/index.ts (=GeminiAdapter.verifyLogin=); every adapter function passed to =frame.evaluate= as a function object
+  :END:
+
+* Observed
+
+  =GeminiAdapter.verifyLogin= evaluates =classifyGeminiLoginPage= in the page
+  by passing the function object to =frame.evaluate=. Playwright sends the
+  function's source text. Under =tsx= (esbuild with names kept), that source
+  contains calls to esbuild's =__name= helper, which exists only in the Node
+  module, not in the page, so the evaluation throws. =verifyLogin= catches the
+  error (=.catch(() => undefined)=) and goes on to the coarser
+  =geminiAuthSelectors= lists, without saying so.
+
+  A minimal reproduction (a script under electron-app/scripts/, run with
+  =node_modules/.bin/tsx=, deleted afterwards) that evaluated
+  =classifyGeminiLoginPage= on a page holding a single "Sign in" link
+  printed:
+
+  #+begin_example
+  THROWS Error: frame.evaluate: ReferenceError: __name is not defined
+  #+end_example
+
+  The browser voice backend's bench driver runs the adapters under =tsx=
+  (=browser_bench.py= → =tsx electron-app/scripts/browser-voice-turn.ts=), so
+  its Gemini login check never uses the classifier. The VMP-M7 review-fix
+  agent saw the same thing on the live page. Whether the Electron build of
+  =ah ask= is affected depends on its bundler's name-keeping setting; that was
+  not determined.
+
+* Expected
+
+  Not specified. Proposed: the adapters' login checks give the same answer
+  whatever TypeScript runner loads them. Their in-page code is self-contained,
+  as the voice backend already requires of its own in-page code (=audio-tap.ts=
+  and =provider-probe.ts= keep it as plain ES2020 strings for this reason;
+  milestones/2026-11-02-Voice-Mode-Prototypes.milestones.org, VMP-M7
+  Implementation Details, "Output capture"). A failed in-page evaluation is
+  reported, not silently replaced by a coarser check.
+
+* Evidence
+
+  The reproduction above. It reads nothing from any profile; the page was set
+  with =page.setContent=.
+
+* Suggested direction
+
+  Keep =classifyGeminiLoginPage= (and any other function the adapters pass to
+  =evaluate=) as a source string, or define it without named inner
+  functions. Alternatively, run the driver with esbuild's =keepNames= off;
+  that is more fragile, because any runner change brings the problem back.
+  Make =verifyLogin= log or return why it fell back.
+
+* Related
+
+  - milestones/2026-11-02-Voice-Mode-Prototypes.milestones.org, VMP-M7
+    (Gemini's voice runs are blocked on =consent_required= in any case).

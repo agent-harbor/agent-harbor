@@ -1,7 +1,7 @@
 ---
 title: Agent Question Automation & Test Design
 status: Draft
-last_updated: 2026-10-20
+last_updated: 2026-10-21
 ---
 
 # Agent Question Automation & Test Design
@@ -227,27 +227,101 @@ being veto-live and sandboxed. The recognizers, the gate, and the logging are sp
 
 The resolved set is compiled into a `ConsentBoundary` and fed into `DecisionFramework::decide`:
 
-| Category                           | `ConsentBoundary` flag   |
-| ---------------------------------- | ------------------------ |
-| `questions` **or** `permissions`   | `allow_answer_blocking`  |
-| `feedback`                         | `allow_async_feedback`   |
-| `product-decisions`                | `allow_product_decision` |
-| `safety-prompts`                   | _(none — see below)_     |
-| _(always, independent of the set)_ | `allow_continue = true`  |
+| Category                           | `ConsentBoundary` flag    |
+| ---------------------------------- | ------------------------- |
+| `questions`                        | `allow_answer_blocking`   |
+| `permissions`                      | `allow_answer_permission` |
+| `feedback`                         | `allow_async_feedback`    |
+| `product-decisions`                | `allow_product_decision`  |
+| `safety-prompts`                   | _(none — see below)_      |
+| _(always, independent of the set)_ | `allow_continue = true`   |
 
-`all` sets every flag; `none` sets all three gated flags `false` while leaving
+`all` sets every flag; `none` sets all four gated flags `false` while leaving
 `allow_continue = true` — i.e. even with `--auto-answer none` the Manager may still urge the
 implementer to continue / steer it (the safest action), but it will **not** answer questions,
-approve gates, resolve feedback, or make product decisions on the user's behalf. `questions` and
-`permissions` both map to `allow_answer_blocking` because both are synchronous, blocking gates
-released the same way (`Session::deliver`); they are kept as **separate knob values** so a user
-can reason about them independently even though today they share one boundary flag (a future
-`ConsentBoundary` split can separate them without changing the knob's surface).
+approve gates, resolve feedback, or make product decisions on the user's behalf.
+
+`questions` and `permissions` are separate flags (operator decision, 2026-11-11). Both are
+synchronous, blocking waits released the same way (`Session::deliver`), and both are the
+Manager's `answer_blocking_question` action, but answering a permission gate decides whether a
+gated operation runs. So answering a **permission gate** needs `permissions` in the set
+(`allow_answer_permission`), and `questions` alone never permits it; answering a **question**
+needs `questions` (`allow_answer_blocking`), and `permissions` alone does not permit that either.
+`DecisionFramework::decide` clamps an answer against the flag of the wait it answers, and the
+boundary the Manager's prompt shows is the one for that wait. Which waits are permission gates
+is in [Answering a permission gate](#answering-a-permission-gate).
 
 `safety-prompts` maps to **no** `ConsentBoundary` flag. The boundary's four flags mirror the
 Manager's four actions, and accepting an agent's own safety confirmation is none of them — it is
 not a decision made from a question's text. Code therefore reads the category directly, with
 `ah_domain_types::safety_prompts_enabled`, and `consent_boundary_from_categories` ignores it.
+
+<a id="delivering-to-a-held-question"></a>
+
+### Delivering to a held question
+
+A session **held on its question** (a blocking `request_permission` or question RPC
+the agent is waiting on) takes whatever is delivered to it as the question's reply:
+the release bridge resolves the held RPC with the first message that arrives, and
+on an approval gate it selects the allow option. A Manager steer to such a session
+would therefore decide the question, and on an approval gate approve the gated
+operation, although `continue` is allowed under every `--auto-answer` set.
+
+So a session held on its question receives **only an answer to the question**
+(`answer_blocking_question`, and only when the boundary allows it). Every other
+action — `continue`, `continue_while_asking_async`, `make_product_decision` — is
+refused at the delivery seam (`ManagerDelivery::carry_out` returns
+`HeldOnQuestion`), whichever Manager chose it and whenever it was evaluated, and the
+question stays open for the operator. The
+[evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler) applies the same
+rule before it delivers, so it records such an evaluation as deferred. This is the
+rule [Inbox-Prioritization.md → Deadline-anchored timing](Inbox-Prioritization.md#deadline-anchored-timing)
+states for the deadline evaluation, applied to every Manager delivery.
+
+<a id="answering-a-permission-gate"></a>
+
+### Answering a permission gate
+
+Operator decision, 2026-11-11.
+
+**What is a permission gate.** An approval the agent waits on before it runs an operation: an
+ACP `session/request_permission`, and any other wait the server cannot tell apart from one.
+
+- A gate reaches the timeline as an `agentQuestion` whose options each carry the ACP
+  `PermissionOptionKind` they were offered as (`permission`: `allow_once`, `allow_always`,
+  `reject_once` or `reject_always`). An `agentQuestion` with such options is a permission gate,
+  and the inbox lists it as `permission_gate`.
+- A wait known only as a pending question (`SessionAwaitingInputKind::QuestionPending` with no
+  `agentQuestion` saying what it asks) may be a gate, so the Manager treats it as one: answering
+  it needs `permissions`.
+- A native agent's tool-approval dialog that the recorder's screen recognizers turn into an
+  `agentQuestion` (OpenCode's "Allow once / Allow always / Reject", Cursor's "Run (once)", and the
+  like) is a gate too, and its options must carry their permission kinds as an ACP gate's do. ☐
+  Not built: the recognizers do not mark them yet. Until they do, the Manager does not deliver to
+  native-TUI questions at all (their request ids are not feedback requests), so no such dialog is
+  answered under `questions`; marking them is a precondition of that delivery.
+
+**How an answer releases it.** The Manager's answer to a gate is text, and a gate takes an
+option. The release maps one onto the other, and never approves what it cannot read as an
+approval:
+
+1. An answer that names an offered option, by its id or its label (case and surrounding
+   whitespace ignored), selects that option.
+2. Otherwise an answer whose first word is a refusal (`no`, `deny`, `reject`, `don't`,
+   `do not`, `never`, `stop`, `cancel`) **denies the gate**: it selects the `reject_once` option,
+   else another reject option, and cancels the request when none is offered.
+3. Otherwise an answer whose first word is an approval (`yes`, `allow`, `approve`, `proceed`,
+   `ok`, `okay`, `go`, `sure`, `confirm`) approves it once: it selects the `allow_once` option.
+   An approval never selects `allow_always`, which grants more than this gate, unless the answer
+   names it (rule 1), so at a gate that offers no `allow_once` it falls to rule 4.
+4. Any other answer releases nothing. The delivery fails, the gate stays open for the operator,
+   and the scheduler retries the evaluation later as one that did not decide.
+
+The answer mapped is what the answerer wrote: a Manager answer arrives framed for the agent
+(`[from: Manager]`, perhaps after the multi-participant preamble), and the framing is removed
+before the mapping, while an untrusted sender's envelope is never read as an answer. The same
+mapping applies to the operator's answer delivered as text, so a "No" typed into the inline card
+denies the gate too.
 
 ### Surfaces (standard precedence chain)
 
@@ -319,6 +393,109 @@ _when_ to walk through it. ☐ A proposed timing mode also evaluates the decisio
 the session's prompt cache expires
 ([Inbox Prioritization → Cost-Aware Auto-Answer Timing](Inbox-Prioritization.md#cost-aware-auto-answer-timing)).
 
+### Question automation mode: who answers
+
+`--auto-answer` decides **whether** a category may be answered without a human.
+`question_automation.mode` decides **who** answers when it may. It is a workspace
+configuration key (`ah workspace init --template zero-human-*` writes it) and a
+per-task REST field (`manager.questionAutomation`), and it has two values:
+
+| Value              | Meaning                                                                                                                                                                                                                     |
+| ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `manager`          | The default. The Manager Agent answers when `--auto-answer` allows `questions`; otherwise the question waits in the human Inbox.                                                                                            |
+| `oracle-consensus` | The zero-human mode. The persistent oracles `@spec-index` and `@coordinator` answer from existing textual artifacts and at least `min_review_vendors` independent model families must agree. The human Inbox is never used. |
+
+`oracle-consensus` is not subject to the `--auto-answer` set: it compiles
+`questions` into the effective set (`QuestionAutomationMode::apply_to`), so an
+explicit `--auto-answer none` is replaced by `questions` and every other named
+category is kept. The CLI applies this when it builds the task request and the
+server applies it again to `manager.autoAnswer`, so a REST client cannot route a
+question to the human Inbox in a zero-human workspace. An empty `autoAnswer`
+still means "no explicit set", and the engine-derived default (`all`) already
+covers `questions`. `ah-cli` exposes the routing decision as
+`route_blocking_question` (human Inbox, Manager, or oracle consensus). Because replacing an
+explicit operator choice must not be silent, `ah task` logs a warning
+when the mode overrides an explicit `--auto-answer` set that did not cover
+`questions`.
+
+> [!NOTE]
+> Forking the persistent oracle sessions and tallying the vendor consensus is
+> not implemented: no persistent oracle session exists yet. Until it does, the
+> Manager Agent answers the question the mode has taken out of the human Inbox.
+
+### The answering timeline
+
+☐ Proposed (2026-10-21). Every item that waits for the operator — a blocking
+question, a permission gate, an ended turn, an async feedback request — follows one
+timeline, measured from the moment it entered the inbox:
+
+| Time                    | What happens                                                                                                                               | Gated by                                                    |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------- |
+| 0                       | The item enters the [inbox](Inbox-Prioritization.md) and the operator is notified through [Notification Routing](Notification-Routing.md). | —                                                           |
+| `time-to-prepare-draft` | A manager prepares a **draft answer**, shown on the item with a one-click **Send draft** (editable before sending).                        | the item's category in `auto-draft`                         |
+| `time-to-answer`        | The manager **answers** on the operator's behalf, following its draft when it has one.                                                     | the item's category in `auto-answer`, and the autonomy bias |
+
+- **Drafting without answering is a supported configuration**, and the expected one
+  for an operator who wants every decision to pass through their hands but not to
+  write every answer: `auto-draft = ["all"]`, `auto-answer = ["none"]`.
+- **The operator's answer ends the timeline.** Sending the draft, editing it, or
+  answering directly cancels every later step. A draft that arrives after the
+  operator answered is discarded.
+- **An item on the operator's screen is not answered for them.** While the operator
+  has the item open (its task-details page shows it), the `time-to-answer` timer is
+  held; it resumes, with the time already elapsed, when they navigate away. Drafting
+  is not held: a draft appearing while they read is help, not a race.
+- **Who drafts** is `manager.drafter`: `campaign-manager` (the default) drafts in a
+  short-lived fork of the session's campaign manager, which already knows the
+  campaign; `fresh-agent` starts a new session told to read the specs and the
+  session's status. A session with no campaign manager, or whose manager's agent
+  cannot fork, is drafted by a fresh agent. See
+  [Manager-Agent-Invocations.md → Draft answer](Manager-Agent-Invocations.md#-draft-answer).
+- **The answer step is the existing decision.** At `time-to-answer` the Manager runs
+  [Answer implementer question](Manager-Agent-Invocations.md#answer-implementer-question)
+  with the draft injected as its recommendation; `--auto-answer` remains the hard
+  gate, and a category outside it is never answered, whatever the timer says. The
+  `continue` action stays always allowed, as `ConsentBoundary` already makes it.
+- **Timing modes compose.** `time-to-answer` is the `elapsed` arm of
+  `--auto-answer-timing`. Under `cache-deadline` the answer fires at the cache
+  deadline minus the fire margin instead, when that deadline applies; under
+  `earliest`, at whichever of the two comes first
+  ([Inbox Prioritization → Deadline-anchored timing](Inbox-Prioritization.md#deadline-anchored-timing)).
+  An explicitly configured autonomy curve overrides `time-to-answer` for the
+  categories it covers.
+- **Defaults** follow `--auto-answer`'s engine-derived default: under the
+  `agent-harbor` and `manager-harness` engines `auto-draft` defaults to `all`; under
+  `native`, to `none`. `time-to-prepare-draft` defaults to 1 minute and
+  `time-to-answer` to 10 minutes.
+
+| Key                             | CLI / env                                                         | Type                           | Default            |
+| ------------------------------- | ----------------------------------------------------------------- | ------------------------------ | ------------------ |
+| `manager.auto-draft`            | `--auto-draft <comma-set>` / `AH_AUTO_DRAFT`                      | category set, as `auto-answer` | engine-derived     |
+| `manager.time-to-prepare-draft` | `--time-to-prepare-draft <DURATION>` / `AH_TIME_TO_PREPARE_DRAFT` | duration or `off`              | `1m`               |
+| `manager.time-to-answer`        | `--time-to-answer <DURATION>` / `AH_TIME_TO_ANSWER`               | duration or `off`              | `10m`              |
+| `manager.drafter`               | `--drafter <campaign-manager\|fresh-agent>` / `AH_DRAFTER`        | enum                           | `campaign-manager` |
+
+All four are precedence-participating, with defaults applied after the layers merge,
+and are carried per task on `CreateTaskRequest` beside `autoAnswer`
+(`{ "manager": { "autoDraft": [...], "timeToPrepareDraft": "1m", "timeToAnswer": "10m", "drafter": "campaign-manager" } }`).
+
+`manager.auto-answer-timing` (Inbox Prioritization M6) chooses
+when the decision is evaluated, as the bullet above describes. It is resolved
+like the keys in the table: `--auto-answer-timing <elapsed|cache-deadline|earliest>`,
+then `AH_AUTO_ANSWER_TIMING`, then the repo-user, repo, user and system
+`[manager] auto-answer-timing`, with `elapsed` applied after the layers merge. An
+invalid value is an error naming its layer. It is carried per task as
+`{ "manager": { "autoAnswerTiming": "cache-deadline" } }`. The schedule, the fire
+margin and what the Manager may do at the deadline are specified in
+[Inbox Prioritization → Deadline-anchored timing](Inbox-Prioritization.md#deadline-anchored-timing).
+The setting is resolved, validated and carried to the task executor, and stored
+with the session. The REST server's
+[evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler) fires evaluations
+at the scheduled time. It starts only on a server given a Manager LLM, and no
+production configuration gives one yet, so in a shipped daemon or hub the setting
+still does not change when a running session is answered
+([issue](../issues/2026-11-05-manager-has-no-evaluation-scheduler.org)).
+
 ## Human Fallback: Inline Card + Inbox-on-Stop
 
 When a blocking question's category is **not** in `--auto-answer` (so Agent Harbor will not
@@ -338,6 +515,14 @@ answer it automatically), the question must reach a human:
   Input-Required inbox in [`WebUI-PRD.md`](WebUI-PRD.md). The blocked question sorts into the
   **blocked (agent stopped)** bucket, ahead of async feedback requests. Answering it from the
   inbox delivers through the same `Session::deliver` path (resuming the session if dormant).
+  Until then the session view (on a hub too) shows the session as waiting as well
+  (`awaiting_input: true`, state `waiting_on_operator`), even after its agent process has
+  exited: [Session-Activity-States.md § A question outlives its agent](Session-Activity-States.md#a-question-outlives-its-agent)
+  (operator decision, 2026-11-10).
+
+☐ When a draft exists ([The answering timeline](Manager-Agent.md#the-answering-timeline)), the card
+shows it pre-selected or pre-filled, marked as the manager's draft with its
+rationale and confidence, and a **Send draft** button beside **Submit**.
 
 This is the human half of the same mechanism the Manager uses when a category **is** in
 `--auto-answer`: the answer transport (`Session::deliver`) and the originating request's

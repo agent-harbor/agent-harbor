@@ -86,6 +86,7 @@ mod personal_assistant;
 mod prompt;
 mod recommendation;
 mod situation;
+pub mod timing;
 
 pub use action::{ManagerAction, ManagerActionKind, ParseActionError};
 pub use authoritative::{AuthoritativeRequirements, AuthoritativeRequirementsError};
@@ -96,7 +97,9 @@ pub use channel::{
     ChannelDecisionOutcome, ChannelRouting, ChannelSharedContext, ConversationUnit,
     OutboundAffordance, ReachableWorkspace, RelatedSession, WorkspacePin,
 };
-pub use context::{DecisionContext, DecisionPoint, ImplementerState, OutstandingRequest};
+pub use context::{
+    DecisionContext, DecisionPoint, ImplementerState, OutstandingRequest, QuestionGate,
+};
 pub use framework::{DecisionError, DecisionFramework, DecisionOutcome};
 pub use llm::{HttpManagerLlm, ManagerLlm, ManagerLlmError, ScriptedManagerLlm};
 pub use personal_assistant::{
@@ -110,3 +113,8 @@ pub use recommendation::{
     ResearchQuery, ScriptedWebResearch, WebResearch, WebResearchError,
 };
 pub use situation::ManagerSituation;
+pub use timing::{
+    AutoAnswerTiming, CacheDeadline, DeadlineConfidence, DeadlineEvaluation, DeadlineStep,
+    DecisionTimes, Evaluation, EvaluationReason, UnknownAutoAnswerTiming, deadline_step,
+    evaluation_at, fire_margin,
+};

@@ -41,6 +41,12 @@ import { useTokenUsageContext, type TokenUsageSnapshot } from '~/contexts/TokenU
  */
 export interface UseTokenUsageOptions {
   /**
+   * The session event subscription. Defaults to the app's SSE manager; the task
+   * details page passes its services' subscription (WTA-AREQ4) so a story or a
+   * test can supply a fake.
+   */
+  subscribe?: typeof subscribeToSession;
+  /**
    * Maximum context window size in tokens.
    *
    * Defaults to DEFAULT_MAX_TOKENS (200,000).
@@ -76,6 +82,7 @@ export function useTokenUsage(
   sessionId: Accessor<string | undefined>,
   options: UseTokenUsageOptions = {},
 ): void {
+  const subscribeToEvents = options.subscribe ?? subscribeToSession;
   const { maxTokens = DEFAULT_MAX_TOKENS, autoSubscribe = true } = options;
   const { setTokenUsage } = useTokenUsageContext();
 
@@ -150,7 +157,7 @@ export function useTokenUsage(
       // Subscribe to SSE events for this session.
       // The SSE manager deduplicates connections, so this shares the
       // EventSource with useActivityTimeline and useModifiedFiles.
-      unsubscribe = subscribeToSession(id, handleEvent);
+      unsubscribe = subscribeToEvents(id, handleEvent);
     });
   }
 

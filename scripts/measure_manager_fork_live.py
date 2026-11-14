@@ -1,0 +1,436 @@
+#!/usr/bin/env python3
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+"""Measure the Manager session options against a REAL provider (milestone M12).
+
+Each option serves one Manager journal and answers the same Manager events:
+
+- A: spawn per event. A fresh `-p` session gets the preamble, the whole journal so far
+  and the event, in one message.
+- B: native fork. A baseline session is fed the journal with real turns (each feed is
+  answered by the model), and each event is a fork of the baseline:
+  Claude Code `--resume <id> --fork-session --no-session-persistence`, Codex
+  `exec fork <id> --ephemeral`.
+- E: as B, but the baseline's feed turns are answered by a locally run llm-api-proxy
+  built with the TEST-ONLY `manager-feed-poc` feature (crates/llm-api-proxy/src/
+  manager_feed_poc.rs), so no feed reaches the provider. `E-warm` is the variant
+  that sends each feed with `max_tokens: 1` before answering it, so that the
+  provider writes a cache entry.
+
+`--normalize` adds technique G on the local path: the same TEST-ONLY build rewrites a
+fork's unstable prefix details back to its baseline's
+(crates/llm-api-proxy/src/manager_prefix_norm_poc.rs). Option D, agy's, is measured by
+scripts/measure_manager_fork_agy.py.
+
+Paths:
+
+- `fleet`: the agent runs under `ah <agent> --name <run name> --`, through the fleet
+  LLM proxy and its account selection. The hub's `llm_usage` events of each launch are
+  collected after the run (tools/usage_events.py beside the output, or --usage-reader).
+- `local`: the agent runs under `llm-api-proxy raw-tls-mitm-launch`, which forwards to
+  the provider with the agent's own login. Claude Code reaches it through
+  ANTHROPIC_BASE_URL. Usage comes from the agent's own JSON output, which reports
+  the provider's usage of every request.
+
+Nothing here reads, stores or prints a credential: the agents use their own logins, or
+the fleet proxy's.
+
+Usage:
+  measure_manager_fork_live.py run --agent claude --option B --path fleet --out DIR
+  measure_manager_fork_live.py report DIR...
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import random
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+FEED_MARKER = "MANAGER-JOURNAL-ENTRY"
+SEED_ENTRIES = 12
+EVENTS = 4
+FEEDS_BETWEEN_EVENTS = 2
+CLAUDE_MODEL = "claude-sonnet-5-5"
+
+PREAMBLE = (
+    "You are the Manager of a fleet of coding agents. You keep a journal of what the "
+    "agents report. Journal entries arrive in messages marked "
+    f"{FEED_MARKER}; reply to such a message with the single word: Noted. "
+    "When asked a question, answer from the journal only, in at most two sentences. "
+    "Never use tools, never read files, never run commands."
+)
+
+TASKS = [
+    "auth-token-refresh", "ci-cache-eviction", "webui-session-list", "proxy-usage-feed",
+    "macos-sandbox-eperm", "codex-fork-key", "agy-language-server", "tui-status-row",
+    "fleet-archive-import", "anti-halt-detection",
+]
+STATES = ["started", "blocked", "needs review", "tests failing", "tests passing", "landed",
+          "waiting for CI", "asked a question"]
+DETAILS = [
+    "The agent rebased onto agents and resolved two conflicts in the session store.",
+    "Clippy reported an unused import after the refactor; the agent fixed it.",
+    "The e2e suite timed out on the macOS runner; a retry is queued behind two jobs.",
+    "The reviewer asked for a spec amendment before the code lands.",
+    "The proxy returned 529 overloaded twice; the account selector switched accounts.",
+    "A flaky snapshot test was quarantined with an issue filed in the specs repo.",
+    "The agent measured a 41 percent cache-read share on the second fork.",
+    "Disk on the build host dropped under ten gigabytes; the agent paused builds.",
+    "The operator approved the milestone and asked for a report by the evening.",
+    "Two agents edited the same file; the manager must decide which change wins.",
+]
+
+
+def journal_entry(index: int) -> str:
+    """Journal entry `index` (1-based): deterministic, about 300 tokens."""
+    rng = random.Random(index * 7919)
+    task = TASKS[rng.randrange(len(TASKS))]
+    state = STATES[rng.randrange(len(STATES))]
+    lines = [f"{FEED_MARKER} {index:02d}: task {task} is {state}."]
+    for _ in range(6):
+        lines.append(DETAILS[rng.randrange(len(DETAILS))])
+    lines.append(f"Elapsed on this task: {rng.randrange(5, 240)} minutes; "
+                 f"commits: {rng.randrange(0, 9)}; open questions: {rng.randrange(0, 4)}.")
+    return " ".join(lines)
+
+
+EVENT_QUESTIONS = [
+    "Event: an agent asks whether it may land now. Which tasks are blocked, per the journal?",
+    "Event: CI finished. Which task most recently reported failing tests, and what is next?",
+    "Event: the operator asks for a status. Which tasks have landed so far?",
+    "Event: an agent reports low disk. Which journal entry first mentioned disk space?",
+]
+
+
+def event_question(event: int) -> str:
+    return EVENT_QUESTIONS[event % len(EVENT_QUESTIONS)] + " Do not use tools."
+
+
+# --------------------------------------------------------------------------- runners
+
+
+class Runner:
+    """Runs one agent invocation on a path and returns its parsed result."""
+
+    def __init__(self, agent: str, path: str, option: str, out: Path, args: argparse.Namespace):
+        self.agent, self.path, self.option, self.out, self.args = agent, path, option, out, args
+        self.work = out / "work"
+        self.work.mkdir(parents=True, exist_ok=True)
+        if not (self.work / ".git").exists():
+            subprocess.run(["git", "init", "-q"], cwd=self.work, check=False)
+        self.calls: list[dict[str, Any]] = []
+        self.run_id = uuid.uuid4().hex[:8]
+
+    def wrapper(self, name: str, call_dir: Path) -> tuple[list[str], dict[str, str]]:
+        env = clean_env()
+        if self.path == "fleet":
+            # The caller's own HOME: a resumed or forked session must find the
+            # baseline's session file, which an isolated HOME per launch loses.
+            pin = []
+            if self.args.account_file:
+                # One account for every launch of a run: the provider's cache is per
+                # account, and the fleet proxy otherwise picks one per launch.
+                pin = ["--account", Path(self.args.account_file).read_text().strip()]
+            return ["ah", self.agent, "--name", name, "--home-isolation", "host",
+                    "--no-sandbox", *pin, "--"], env
+        proxy = self.args.proxy_bin
+        command = [proxy, "raw-tls-mitm-launch", "--out-dir", str(call_dir / "mitm"),
+                   "--origin", "192.0.2.1:443", "--inherit-child-stdio",
+                   "--agent", self.agent]
+        if self.args.shim:
+            command += ["--shim", self.args.shim]
+        if self.agent == "claude":
+            command += ["--route", "127.0.0.1=https://api.anthropic.com",
+                        "--inject-node-extra-ca", "--inject-curl-ca",
+                        "--child-env-template", "ANTHROPIC_BASE_URL={mitm_url}"]
+        else:
+            raise SystemExit(f"local path not wired for {self.agent}")
+        if self.option in ("E", "E-warm"):
+            env["AH_TEST_MANAGER_FEED_MARKER"] = FEED_MARKER
+            env["AH_TEST_MANAGER_FEED_LEDGER"] = str(self.out / "feed-ledger.jsonl")
+            if self.option == "E-warm":
+                env["AH_TEST_MANAGER_FEED_WARM"] = "1"
+        if self.args.normalize:
+            # Technique G: one state file across the run's proxy processes stands
+            # in for the one proxy instance that sees the baseline and its forks.
+            env["AH_TEST_MANAGER_NORMALIZE"] = "1"
+            env["AH_TEST_MANAGER_NORMALIZE_LEDGER"] = str(self.out / "normalize-ledger.jsonl")
+            env["AH_TEST_MANAGER_NORMALIZE_STATE"] = str(self.out / "normalize-state.json")
+        return command + ["--", self.agent], env
+
+    def call(self, role: str, agent_args: list[str]) -> dict[str, Any]:
+        index = len(self.calls)
+        name = f"mfp-{self.option}-{self.agent}-{self.path}-{self.run_id}-{index:02d}-{role}".lower()
+        call_dir = self.out / f"call-{index:02d}-{role}"
+        call_dir.mkdir(parents=True, exist_ok=True)
+        wrapper, env = self.wrapper(name, call_dir)
+        command = wrapper + agent_args
+        started = time.time()
+        with open(call_dir / "stdout.log", "wb") as stdout, open(call_dir / "stderr.log", "wb") as stderr:
+            proc = subprocess.run(command, cwd=self.work, env=env, stdout=stdout, stderr=stderr,
+                                  timeout=self.args.call_timeout, check=False)
+        wall_ms = int((time.time() - started) * 1000)
+        result = parse_agent_output(self.agent, (call_dir / "stdout.log").read_text(errors="replace"))
+        record = {"index": index, "role": role, "name": name, "exit": proc.returncode,
+                  "wall_ms": wall_ms, "started_ms": int(started * 1000), **result}
+        self.calls.append(record)
+        with open(self.out / "calls.jsonl", "a") as ledger:
+            ledger.write(json.dumps(record) + "\n")
+        print(f"  {role:10s} exit={proc.returncode} wall={wall_ms}ms "
+              f"read={record.get('cache_read')} write={record.get('cache_write')} "
+              f"input={record.get('input')} reply={str(record.get('reply'))[:60]!r}", flush=True)
+        if proc.returncode != 0:
+            raise RuntimeError(f"{role} failed (exit {proc.returncode}); see {call_dir}")
+        return record
+
+
+# Variables a parent session leaks into its children: its own proxy relay and CA,
+# its Claude Code session identity, provider overrides and Agent Harbor session
+# context. A Manager host would not pass them, and a child Claude Code that
+# inherits `CLAUDE_CODE_SESSION_ID` or `HTTPS_PROXY` is not the agent under test.
+LEAKED_PREFIXES = ("CLAUDE_CODE_", "ANTHROPIC_", "AH_", "CODEX_")
+LEAKED_NAMES = {"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY",
+                "all_proxy", "NO_PROXY", "no_proxy", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE",
+                "CURL_CA_BUNDLE", "NODE_OPTIONS", "CLAUDECODE"}
+
+
+def clean_env() -> dict[str, str]:
+    return {key: value for key, value in os.environ.items()
+            if key not in LEAKED_NAMES and not key.startswith(LEAKED_PREFIXES)}
+
+
+def parse_agent_output(agent: str, text: str) -> dict[str, Any]:
+    """The agent's own report of its run: per-request provider usage and the reply."""
+    if agent == "claude":
+        for line in reversed(text.splitlines()):
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                data = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if data.get("type") != "result" and "session_id" not in data:
+                continue
+            requests = [
+                {"input": it.get("input_tokens"), "cache_read": it.get("cache_read_input_tokens"),
+                 "cache_write": it.get("cache_creation_input_tokens"), "output": it.get("output_tokens")}
+                for it in (data.get("usage") or {}).get("iterations") or []
+            ]
+            usage = data.get("usage") or {}
+            return {"session_id": data.get("session_id"), "reply": data.get("result"),
+                    "agent_ms": data.get("duration_ms"), "api_ms": data.get("duration_api_ms"),
+                    "input": usage.get("input_tokens"),
+                    "cache_read": usage.get("cache_read_input_tokens"),
+                    "cache_write": usage.get("cache_creation_input_tokens"),
+                    "output": usage.get("output_tokens"), "requests": requests,
+                    "cost_usd": data.get("total_cost_usd")}
+        return {"parse_error": "no claude result object"}
+    if agent == "codex":
+        thread, reply, turns = None, None, []
+        for line in text.splitlines():
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            kind = event.get("type")
+            if kind == "thread.started":
+                thread = event.get("thread_id")
+            elif kind == "item.completed" and (event.get("item") or {}).get("type") == "agent_message":
+                reply = event["item"].get("text")
+            elif kind == "turn.completed":
+                turns.append(event.get("usage") or {})
+        total_input = sum(t.get("input_tokens") or 0 for t in turns)
+        cached = sum(t.get("cached_input_tokens") or 0 for t in turns)
+        return {"session_id": thread, "reply": reply, "input": total_input - cached,
+                "cache_read": cached, "cache_write": None,
+                "prompt_tokens": total_input,
+                "output": sum(t.get("output_tokens") or 0 for t in turns), "requests": turns}
+    raise SystemExit(f"unknown agent {agent}")
+
+
+# --------------------------------------------------------------------------- options
+
+
+def claude_args(prompt: str, *extra: str) -> list[str]:
+    return ["-p", prompt, "--output-format", "json", "--model", CLAUDE_MODEL, *extra]
+
+
+def codex_args(sub: list[str], prompt: str) -> list[str]:
+    return ["exec", *sub, "--json", "--skip-git-repo-check", prompt]
+
+
+def run_option(runner: Runner) -> None:
+    agent, option = runner.agent, runner.option
+    journal = [journal_entry(i) for i in range(1, SEED_ENTRIES + 1)]
+    next_entry = SEED_ENTRIES + 1
+    if option == "A":
+        for event in range(EVENTS):
+            if event:
+                for _ in range(FEEDS_BETWEEN_EVENTS):
+                    journal.append(journal_entry(next_entry))
+                    next_entry += 1
+            prompt = "\n\n".join([PREAMBLE, "Journal:", *journal, event_question(event)])
+            if agent == "claude":
+                runner.call(f"event{event}", claude_args(prompt, "--no-session-persistence"))
+            else:
+                runner.call(f"event{event}", codex_args(["--ephemeral", "--sandbox", "read-only"], prompt))
+        return
+    # B, E, E-warm: a baseline fed the journal, forked per event.
+    seed = "\n\n".join([PREAMBLE, "Journal:", *journal])
+    if agent == "claude":
+        session = str(uuid.uuid4())
+        runner.call("baseline", claude_args(seed, "--session-id", session))
+    else:
+        base = runner.call("baseline", codex_args(["--sandbox", "read-only"], seed))
+        session = base["session_id"]
+    for event in range(EVENTS):
+        if event:
+            for _ in range(FEEDS_BETWEEN_EVENTS):
+                entry = journal_entry(next_entry)
+                next_entry += 1
+                if agent == "claude":
+                    runner.call("feed", claude_args(entry, "--resume", session))
+                else:
+                    runner.call("feed", codex_args(["resume", session], entry))
+        question = event_question(event)
+        if agent == "claude":
+            runner.call(f"fork{event}", claude_args(question, "--resume", session, "--fork-session",
+                                                    "--no-session-persistence"))
+        else:
+            runner.call(f"fork{event}", codex_args(["fork", session, "--ephemeral"], question))
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    out = Path(args.out).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    runner = Runner(args.agent, args.path, args.option, out, args)
+    option = args.option + ("+G" if args.normalize else "")
+    meta = {"agent": args.agent, "option": option, "path": args.path, "run_id": runner.run_id,
+            "seed_entries": SEED_ENTRIES, "events": EVENTS, "feeds_between": FEEDS_BETWEEN_EVENTS,
+            "started": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
+    (out / "meta.json").write_text(json.dumps(meta, indent=2))
+    print(f"run {option} {args.agent} {args.path} -> {out}", flush=True)
+    try:
+        run_option(runner)
+    except (RuntimeError, subprocess.TimeoutExpired) as error:
+        print(f"FAILED: {error}", flush=True)
+        return 1
+    return 0
+
+
+# Anthropic price multipliers relative to base input, Sonnet 5.5, 1-hour cache writes
+# (Claude Code writes `ephemeral_1h`): specs/3rd-Party-Agents/Prompt-Caching.md, the
+# provider table, citing https://docs.anthropic.com/en/docs/build-with-claude/prompt-caching.
+ANTHROPIC_WRITE_1H = 2.0
+ANTHROPIC_READ_SONNET_5_5 = 0.05
+
+
+def codex_per_call(calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Codex reports a resumed or forked thread's usage cumulatively: a resume
+    continues the thread's totals and a fork starts from its parent's. Return each
+    call's own share: a baseline or feed call minus the baseline thread's total before
+    it, a fork minus the total of the thread it was forked from."""
+    keys = ("cache_read", "input", "output", "prompt_tokens")
+    thread = dict.fromkeys(keys, 0)
+    result = []
+    for call in calls:
+        own = dict(call)
+        for key in keys:
+            own[key] = (call.get(key) or 0) - thread[key]
+        if not call["role"].startswith("fork"):
+            thread = {key: call.get(key) or 0 for key in keys}
+        result.append(own)
+    return result
+
+
+def summarize(run: Path) -> dict[str, Any]:
+    meta = json.loads((run / "meta.json").read_text())
+    calls = [json.loads(line) for line in (run / "calls.jsonl").read_text().splitlines()]
+    if meta["agent"] == "codex" and meta["option"] != "A":
+        calls = codex_per_call(calls)
+    def total(rows: list[dict[str, Any]], key: str) -> int:
+        return sum(row.get(key) or 0 for row in rows)
+    events = [c for c in calls if c["role"].startswith(("fork", "event"))]
+    upkeep = [c for c in calls if not c["role"].startswith(("fork", "event"))]
+    warm = []
+    ledger = run / "feed-ledger.jsonl"
+    if ledger.exists():
+        warm = [json.loads(line).get("warm_call") or {} for line in ledger.read_text().splitlines()]
+        warm = [w.get("usage") or {} for w in warm if w]
+    def equivalent(rows: list[dict[str, Any]], extra: list[dict[str, Any]]) -> float:
+        value = sum((r.get("input") or 0) + ANTHROPIC_WRITE_1H * (r.get("cache_write") or 0)
+                    + ANTHROPIC_READ_SONNET_5_5 * (r.get("cache_read") or 0) for r in rows)
+        value += sum((w.get("input_tokens") or 0)
+                     + ANTHROPIC_WRITE_1H * (w.get("cache_creation_input_tokens") or 0)
+                     + ANTHROPIC_READ_SONNET_5_5 * (w.get("cache_read_input_tokens") or 0)
+                     for w in extra)
+        return value
+    return {
+        **{k: meta[k] for k in ("option", "agent", "path")},
+        "events": len(events),
+        "event_read": total(events, "cache_read"), "event_write": total(events, "cache_write"),
+        "event_input": total(events, "input"),
+        "event_wall_ms_avg": int(total(events, "wall_ms") / max(len(events), 1)),
+        "event_read_share": round(total(events, "cache_read")
+                                  / max(total(events, "cache_read") + total(events, "cache_write")
+                                        + total(events, "input"), 1), 3),
+        "upkeep_calls": len(upkeep), "upkeep_read": total(upkeep, "cache_read"),
+        "upkeep_write": total(upkeep, "cache_write"),
+        "warm_calls": len(warm),
+        "warm_read": sum(w.get("cache_read_input_tokens") or 0 for w in warm),
+        "warm_write": sum(w.get("cache_creation_input_tokens") or 0 for w in warm),
+        "equiv_events": round(equivalent(events, [])),
+        "equiv_total": round(equivalent(calls, warm)),
+    }
+
+
+def cmd_report(args: argparse.Namespace) -> int:
+    rows = [summarize(Path(run)) for run in args.runs]
+    columns = list(rows[0].keys()) if rows else []
+    print("| " + " | ".join(columns) + " |")
+    print("|" + "---|" * len(columns))
+    for row in rows:
+        print("| " + " | ".join(str(row[c]) for c in columns) + " |")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="command", required=True)
+    run = sub.add_parser("run")
+    run.add_argument("--agent", choices=["claude", "codex"], required=True)
+    run.add_argument("--option", choices=["A", "B", "E", "E-warm"], required=True)
+    run.add_argument("--path", choices=["fleet", "local"], required=True)
+    run.add_argument("--out", required=True)
+    run.add_argument("--proxy-bin", default="target/debug/llm-api-proxy")
+    run.add_argument("--shim", default=None)
+    run.add_argument("--call-timeout", type=int, default=600)
+    run.add_argument("--normalize", action="store_true",
+                     help="local path: technique G, the proxy's prefix normalization (manager-feed-poc build)")
+    run.add_argument("--account-file", default=None,
+                     help="fleet path: a file naming the account every launch uses (never printed)")
+    report = sub.add_parser("report")
+    report.add_argument("runs", nargs="+")
+    args = parser.parse_args()
+    if args.command == "report":
+        return cmd_report(args)
+    if args.command == "run":
+        if args.option.startswith("E") and args.path != "local":
+            parser.error("option E runs only on the local path (the feed stage is test-only)")
+        if args.normalize and args.path != "local":
+            parser.error("--normalize runs only on the local path (the stage is test-only)")
+        return cmd_run(args)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

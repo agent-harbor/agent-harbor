@@ -274,6 +274,197 @@ fn headers_with_credential(
     headers
 }
 
+/// The code the base-URL proxy refuses a subscription request with when the
+/// session lacks the cloaking permission
+/// (`specs/3rd-Party-Agents/Credential-Switching.md` § Configuration flags
+/// (ACS-M2), decision Q3). `ah agent start` refuses such a launch with the
+/// same code before the agent starts.
+pub const LLM_PROXY_CLOAKING_DISABLED: &str = "llm_proxy_cloaking_disabled";
+
+/// Whether `name` is a header of the client's connection to the proxy or of
+/// its body's framing, which never describes the request to the provider:
+/// the hop-by-hop headers of RFC 9110 § 7.6.1
+/// (<https://www.rfc-editor.org/rfc/rfc9110#section-7.6.1>), `host`, the
+/// WebSocket handshake (RFC 6455 § 4.1), the body's `content-length` and
+/// `content-type` (the proxy sets its own for the body it sends), and
+/// `accept-encoding`: forwarding the client's would make the proxy's HTTP
+/// client stop decoding the answer, which the proxy then reads as text.
+pub fn is_connection_or_framing_header(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "host"
+            | "connection"
+            | "keep-alive"
+            | "te"
+            | "trailer"
+            | "trailers"
+            | "transfer-encoding"
+            | "upgrade"
+            | "expect"
+            | "content-length"
+            | "content-type"
+            | "content-encoding"
+            | "accept-encoding"
+    ) || name.starts_with("proxy-")
+        || name.starts_with("sec-websocket-")
+}
+
+/// Whether `name` is an account the agent claims or a session it carries
+/// that is not the proxy's to send on: the OpenAI account, organization and
+/// project (`chatgpt-account-id`, `openai-organization`, `openai-project`;
+/// <https://platform.openai.com/docs/api-reference/authentication>) and
+/// `cookie`. The proxy sends its own account's credential, so the agent's
+/// claims would describe another account beside it.
+fn is_agent_account_claim(name: &str) -> bool {
+    [
+        "chatgpt-account-id",
+        "openai-organization",
+        "openai-project",
+        "cookie",
+    ]
+    .iter()
+    .any(|claim| claim.eq_ignore_ascii_case(name))
+}
+
+/// Whether `name` is one of the proxy's own control headers (`x-ah-*`,
+/// `x-scenario-*`), which scenario playback and the proxy's handlers set and
+/// read internally and which describe nothing to a provider or a backend.
+pub fn is_proxy_control_header(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.starts_with("x-ah-") || name.starts_with("x-scenario-")
+}
+
+/// Whether two wire formats are the same API, so that a request in the one
+/// is the agent's own request to a provider of the other. OpenAI's Chat
+/// Completions and Responses APIs are one provider API family.
+fn same_wire_family(left: ApiFormat, right: ApiFormat) -> bool {
+    matches!(
+        (left, right),
+        (ApiFormat::Anthropic, ApiFormat::Anthropic)
+            | (
+                ApiFormat::OpenAI | ApiFormat::OpenAIResponses,
+                ApiFormat::OpenAI | ApiFormat::OpenAIResponses,
+            )
+    )
+}
+
+/// The agent's own request headers that the base-URL proxy forwards to
+/// `provider` (decision Q6; review row 10 of
+/// `specs/3rd-Party-Agents/Credential-Substitution-Review.md`).
+///
+/// The proxy replaces only the credential, so it drops what is the agent's
+/// credential or account here (its key is the session key, and the account
+/// it claims is not the one the proxy sends): every account-bound header
+/// ([`is_account_bound_header`]) and every account claim
+/// ([`is_agent_account_claim`]). It drops the connection's and the body's
+/// own headers ([`is_connection_or_framing_header`]) and the proxy's own
+/// control headers ([`is_proxy_control_header`]). It drops every W3C trace
+/// context header, Agent Harbor's internal `ah-traceparent` included
+/// ([`ah_otel::trace_context::is_trace_context_header`]): the proxy consumes
+/// the internal one to parent its LLM span, and neither Agent Harbor's trace
+/// ids nor the agent's own may reach a provider
+/// (`specs/OpenTelemetry-Observability-Export.md` § "Trace Context Isolation
+/// from Upstream LLM Providers").
+///
+/// Nothing is forwarded when the request is not the agent's own for this
+/// provider: a different wire format (the proxy then sends a request the
+/// agent did not shape), or a credential the proxy sends by its own path
+/// (a subscription login is cloaked, a browser backend has no HTTP request).
+fn forwardable_client_headers(
+    client_headers: &HashMap<String, String>,
+    client_format: ApiFormat,
+    provider: &ProviderInfo,
+) -> Vec<(String, String)> {
+    if !same_wire_family(client_format, provider.api_format)
+        || !matches!(provider.auth_mode, AuthMode::ApiKey | AuthMode::BearerToken)
+    {
+        return Vec::new();
+    }
+    let mut forwarded: Vec<(String, String)> = client_headers
+        .iter()
+        .filter(|(name, _)| {
+            !is_account_bound_header(name)
+                && !is_agent_account_claim(name)
+                && !is_connection_or_framing_header(name)
+                && !is_proxy_control_header(name)
+                && !ah_otel::trace_context::is_trace_context_header(name)
+        })
+        .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
+        .collect();
+    // A stable order, so the same request is sent the same way each time.
+    forwarded.sort();
+    forwarded
+}
+
+/// The headers of a request to `provider`: the agent's forwarded headers,
+/// then the provider's configured headers over them, then `credential` over
+/// both. A later layer **replaces** a same-named header of an earlier one,
+/// so the request carries exactly one credential, the account's, and the
+/// configured headers win over the agent's (decision Q6). A header that is
+/// not a valid HTTP header is skipped.
+fn outbound_provider_headers(
+    provider: &ProviderInfo,
+    credential: Option<(&str, String)>,
+) -> reqwest::header::HeaderMap {
+    use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
+
+    fn parse(name: &str, value: &str) -> Option<(HeaderName, HeaderValue)> {
+        Some((
+            HeaderName::from_bytes(name.as_bytes()).ok()?,
+            HeaderValue::from_str(value).ok()?,
+        ))
+    }
+
+    let mut headers = HeaderMap::new();
+    for (name, value) in &provider.client_headers {
+        if let Some((name, value)) = parse(name, value) {
+            headers.append(name, value);
+        }
+    }
+    for (name, value) in &provider.headers {
+        if let Some((name, value)) = parse(name, value) {
+            headers.insert(name, value);
+        }
+    }
+    if let Some((name, value)) = credential {
+        if let Some((name, value)) = parse(name, &value) {
+            headers.insert(name, value);
+        }
+    }
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    headers
+}
+
+/// The proxy's answer to a subscription request of a session without the
+/// cloaking permission: `403` with [`LLM_PROXY_CLOAKING_DISABLED`], in the
+/// client's own error shape, so the agent reports it instead of retrying.
+/// It names no credential.
+fn cloaking_disabled_response(provider: &ProviderInfo, client_format: ApiFormat) -> ProxyResponse {
+    let message = format!(
+        "{LLM_PROXY_CLOAKING_DISABLED}: provider {} is configured with a subscription login, \
+         which this proxy can send only by making the request look like another client \
+         (cloaking), and the session does not allow cloaking",
+        provider.name
+    );
+    let payload = match client_format {
+        ApiFormat::Anthropic => serde_json::json!({
+            "type": "error",
+            "error": {"type": "permission_error", "message": message}
+        }),
+        ApiFormat::OpenAI | ApiFormat::OpenAIResponses => serde_json::json!({
+            "error": {
+                "message": message,
+                "type": "permission_error",
+                "code": LLM_PROXY_CLOAKING_DISABLED
+            }
+        }),
+    };
+    let mut headers = HashMap::new();
+    headers.insert("content-type".to_string(), "application/json".to_string());
+    ProxyResponse::with_defaults(403, payload, headers, None)
+}
+
 fn provider_with_credential_set(
     provider: &ProviderInfo,
     credential: &CredentialSet,
@@ -323,6 +514,13 @@ pub struct ProviderDefinition {
     /// extracts `Authorization: Bearer` from configured credential headers.
     #[serde(default)]
     pub auth_mode: AuthMode,
+    /// Whether the session may send an `OAuthSubscription` credential under
+    /// the forged client identity of [`crate::subscription_mode`]
+    /// (cloaking; `specs/3rd-Party-Agents/Credential-Switching.md`
+    /// § Configuration flags (ACS-M2), decision Q3). Absent, the proxy
+    /// refuses such a request with `llm_proxy_cloaking_disabled`.
+    #[serde(default)]
+    pub cloaking: bool,
     /// Browser backend configuration (required when auth_mode is BrowserBackend).
     #[serde(default)]
     pub browser_backend: Option<BrowserBackendConfig>,
@@ -1282,6 +1480,7 @@ impl SessionManager {
                 rate_limit_rpm: None,
                 timeout_seconds: None,
                 auth_mode: provider_def.auth_mode,
+                cloaking: provider_def.cloaking,
                 browser_backend: provider_def.browser_backend,
             };
 
@@ -1545,18 +1744,24 @@ impl SessionManager {
         provider_name: &str,
         same_account: SameAccount,
     ) -> bool {
-        let Some(config_hash) =
-            self.sessions.read().await.get(api_key).map(|session| session.config_hash)
-        else {
-            return false;
-        };
+        self.peek_permitted_credential(api_key, provider_name, same_account)
+            .await
+            .is_some()
+    }
+
+    /// The credential [`Self::switch_to_next_permitted_credential`] would
+    /// switch to, without switching: the session's state is unchanged. A
+    /// detour (decision Q95) sends one request with it.
+    pub async fn peek_permitted_credential(
+        &self,
+        api_key: &str,
+        provider_name: &str,
+        same_account: SameAccount,
+    ) -> Option<CredentialSet> {
+        let config_hash = self.sessions.read().await.get(api_key)?.config_hash;
         let config_cache = self.config_cache.read().await;
-        let Some((config, _)) = config_cache.get(&config_hash) else {
-            return false;
-        };
-        let Some(state) = config.credential_state.get(provider_name) else {
-            return false;
-        };
+        let (config, _) = config_cache.get(&config_hash)?;
+        let state = config.credential_state.get(provider_name)?;
         let active_label = config.active_account_label(provider_name);
         // The serving credential itself is no candidate.
         let mut failed = state.failed_credential_ids.clone();
@@ -1566,7 +1771,7 @@ impl SessionManager {
             failed.insert(credential_attempt_id(&active_label, &provider.headers));
         }
         Self::next_permitted_alternate(config, provider_name, &failed, &active_label, same_account)
-            .is_some()
+            .map(|(_, credential)| credential)
     }
 
     /// SDS7: add the session row's data-source governing set to the proxy
@@ -1788,6 +1993,12 @@ impl SessionManager {
             }
         }
         Ok(())
+    }
+
+    /// How many sessions are prepared now (expired ones count until the
+    /// next cleanup).
+    pub async fn session_count(&self) -> usize {
+        self.sessions.read().await.len()
     }
 
     /// Clean up expired sessions
@@ -2174,6 +2385,86 @@ fn session_parked_response(
     )
 }
 
+/// Account health of the local proxy's credential switcher (decision Q95,
+/// `specs/Remote-LLM-Proxy-Account-Selection.md` § Account health, § Local
+/// mode): the same state machine as the remote proxy's
+/// ([`ah_credentials::account_health::AccountHealthBook`]), so a single
+/// provider `401` never moves a session here either. Shared by every session
+/// of the process, keyed `<provider>:<account>` (the local switcher knows an
+/// account by its provider and name, not always by its agent). Kept in
+/// memory: the local proxy writes no health file.
+#[derive(Debug, Default)]
+struct LocalAccountHealth {
+    book: std::sync::Mutex<ah_credentials::account_health::AccountHealthBook>,
+    /// Added to the health clock: moved by tests only, so the rules are
+    /// exercised without waiting minutes.
+    clock_offset_ms: std::sync::atomic::AtomicI64,
+}
+
+impl LocalAccountHealth {
+    fn key(provider: &str, account: &str) -> String {
+        format!("{provider}:{account}")
+    }
+
+    fn now_ms(&self) -> i64 {
+        ah_credentials::account_health::health_now_ms()
+            .saturating_add(self.clock_offset_ms.load(Ordering::Relaxed))
+    }
+
+    fn book(&self) -> std::sync::MutexGuard<'_, ah_credentials::account_health::AccountHealthBook> {
+        self.book.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// A provider `401` to `account` of `provider`, whose body was `body`
+    /// (only its error code is kept).
+    fn record_auth_failure(
+        &self,
+        provider: &str,
+        account: &str,
+        body: &str,
+    ) -> ah_credentials::account_health::HealthTransition {
+        use ah_credentials::account_health::{
+            HealthSettings, HealthTransition, auth_failure_class,
+        };
+        let key = Self::key(provider, account);
+        let class = auth_failure_class(body.as_bytes());
+        let transition = self.book().record_auth_failure(
+            &key,
+            &class,
+            self.now_ms(),
+            &HealthSettings::default(),
+        );
+        match transition {
+            HealthTransition::BecameSuspect => info!(
+                account = %key,
+                class = %class,
+                "upstream answered 401; the account is suspect (not marked unhealthy unless 401s \
+                 persist)"
+            ),
+            HealthTransition::BecameUnhealthy => warn!(
+                account = %key,
+                class = %class,
+                "401s persisted past the window; the account is unhealthy and sessions move off it"
+            ),
+            _ => {}
+        }
+        transition
+    }
+
+    /// A successful answer with `account`'s credential: it is healthy again.
+    fn record_success(&self, provider: &str, account: &str) {
+        let key = Self::key(provider, account);
+        let now_ms = self.now_ms();
+        if self.book().record_success(&key, now_ms).changed_record() {
+            info!(account = %key, "the account answered successfully; healthy again");
+        }
+    }
+
+    fn is_unhealthy(&self, provider: &str, account: &str) -> bool {
+        self.book().is_unhealthy(&Self::key(provider, account))
+    }
+}
+
 /// Main LLM API proxy struct
 pub struct LlmApiProxy {
     config: Arc<RwLock<ProxyConfig>>,
@@ -2215,6 +2506,23 @@ pub struct LlmApiProxy {
     /// Provider overload absorption for OpenAI Responses traffic
     /// ([`crate::overload`]), fixed at construction from [`ProxyConfig::overload`].
     overload_policy: crate::overload::OverloadPolicy,
+    /// Decision Q95: when provider `401`s move a session to another account.
+    account_health: Arc<LocalAccountHealth>,
+    /// What observes every exchange this proxy serves: the session's full
+    /// LLM traffic capture for its AHR file (HD-AREQ5, installed when
+    /// `--record-llm-traffic-in-ahr` resolved for a trusted session) and the
+    /// session-silence watch (HD-AREQ2, installed when
+    /// `--proxy-silence-threshold` was given). Two independent opt-ins
+    /// ([`Self::set_exchange_monitors`]).
+    monitors: crate::traffic_capture::ExchangeMonitors,
+    /// OpenTelemetry export of this proxy's LLM spans, when configured
+    /// ([`Self::set_telemetry`]).
+    telemetry: Option<Arc<crate::otel::ProxyTelemetry>>,
+    /// Spend circuit-breaker: each prepared session's turn gate, keyed by the
+    /// session's API key (`specs/Spend-Circuit-Breakers.md` §"Boundary 1").
+    /// Installed by [`Self::install_session_spend_gate`]; a session without one
+    /// is not gated.
+    spend_gates: Arc<RwLock<HashMap<String, Arc<ah_spend_gate::SpendGate>>>>,
 }
 
 impl LlmApiProxy {
@@ -2283,8 +2591,31 @@ impl LlmApiProxy {
             limit_recorders: Arc::new(RwLock::new(HashMap::new())),
             limit_windows: Arc::new(RwLock::new(HashMap::new())),
             note_injectors: Arc::new(RwLock::new(HashMap::new())),
+            spend_gates: Arc::new(RwLock::new(HashMap::new())),
             overload_policy,
+            account_health: Arc::default(),
+            monitors: crate::traffic_capture::ExchangeMonitors::default(),
+            telemetry: None,
         })
+    }
+
+    /// Export an LLM generation span for every request this proxy serves
+    /// (`specs/OpenTelemetry-Observability-Export.md`).
+    pub fn set_telemetry(&mut self, telemetry: Arc<crate::otel::ProxyTelemetry>) {
+        self.telemetry = Some(telemetry);
+    }
+
+    /// Observe every exchange this proxy serves with `monitors`: the AHR
+    /// traffic capture (HD-AREQ5, `specs/Halt-Discovery.md` § "LLM traffic
+    /// capture in AHR") and the session-silence watch (HD-AREQ2, § "Session
+    /// silence detection").
+    pub fn set_exchange_monitors(&mut self, monitors: crate::traffic_capture::ExchangeMonitors) {
+        self.monitors = monitors;
+    }
+
+    /// What observes this proxy's exchanges.
+    pub fn exchange_monitors(&self) -> &crate::traffic_capture::ExchangeMonitors {
+        &self.monitors
     }
 
     /// Check if scenario mode is enabled
@@ -2300,6 +2631,28 @@ impl LlmApiProxy {
             .scenarios
             .first()
             .and_then(|record| record.scenario.effective_initial_prompt())
+    }
+
+    /// The model catalog the first loaded scenario declares (`acp.models`), as
+    /// `(model id, display name)` pairs in declaration order; empty when it
+    /// declares none or scenario mode is off. The Muse catalog route serves it.
+    pub async fn first_scenario_models(&self) -> Vec<(String, Option<String>)> {
+        let Some(player) = self.scenario_player.as_ref() else {
+            return Vec::new();
+        };
+        let player = player.read().await;
+        player
+            .scenarios
+            .first()
+            .and_then(|record| record.scenario.acp.as_ref())
+            .and_then(|acp| acp.models.as_ref())
+            .map(|models| {
+                models
+                    .iter()
+                    .map(|model| (model.model_id.clone(), model.name.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Prepare a session with custom routing configuration
@@ -2345,6 +2698,7 @@ impl LlmApiProxy {
         self.limit_recorders.write().await.remove(api_key);
         self.limit_windows.write().await.remove(api_key);
         self.note_injectors.write().await.remove(api_key);
+        self.spend_gates.write().await.remove(api_key);
         self.session_manager.end_session(api_key).await
     }
 
@@ -2406,6 +2760,33 @@ impl LlmApiProxy {
 
     /// Install (or, with `None`, remove) the passive limit-header recorder of
     /// the session whose API key is `api_key` (Account Limits Dashboard AL2).
+    /// Install (or, with `None`, remove) the spend gate of the session whose
+    /// API key is `api_key` (spec §"Boundary 1").
+    pub async fn install_session_spend_gate(
+        &self,
+        api_key: &str,
+        gate: Option<ah_spend_gate::SpendGate>,
+    ) {
+        let mut gates = self.spend_gates.write().await;
+        match gate {
+            Some(gate) => {
+                gates.insert(api_key.to_string(), Arc::new(gate));
+            }
+            None => {
+                gates.remove(api_key);
+            }
+        }
+    }
+
+    /// The spend gate of the session `request` belongs to, if one is installed.
+    async fn session_spend_gate(
+        &self,
+        request: &ProxyRequest,
+    ) -> Option<Arc<ah_spend_gate::SpendGate>> {
+        let api_key = self.extract_api_key_from_request(request).ok().flatten()?;
+        self.spend_gates.read().await.get(&api_key).cloned()
+    }
+
     pub async fn install_account_limit_recorder(
         &self,
         api_key: &str,
@@ -2699,13 +3080,47 @@ impl LlmApiProxy {
         // history, and decide whether the response may carry one.
         let note = self.note_request_stage(&mut request).await;
 
+        // Spend circuit-breaker (`specs/Spend-Circuit-Breakers.md` §"Boundary
+        // 1"): a refused turn never reaches a provider, so it is answered
+        // before the request metrics, as a synthesized bootstrap turn is.
+        let spend_gate = self.session_spend_gate(&request).await;
+        if let Some(gate) = &spend_gate {
+            let model = request
+                .payload
+                .get("model")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            if let Some(refusal) = crate::spend_gate::admit(gate, model).await? {
+                return Ok(crate::spend_gate::refusal_response(refusal));
+            }
+        }
+
+        // OpenTelemetry: the LLM span parents under the request's internal
+        // `ah-traceparent` (the recorder's current turn) or the session
+        // context. The header itself never leaves: `forwardable_client_headers`
+        // strips every trace-context header before the provider request.
+        let otel_span = self.telemetry.as_ref().map(|telemetry| {
+            let parent =
+                telemetry.parent_for(request.headers.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+            let operation = match request.client_format {
+                ApiFormat::OpenAIResponses => "responses",
+                ApiFormat::OpenAI | ApiFormat::Anthropic => "chat",
+            };
+            let model = request.payload.get("model").and_then(|m| m.as_str());
+            telemetry.start_llm_span(parent.as_ref(), operation, model)
+        });
+
         let start_time = std::time::Instant::now();
 
         // Record request metrics
         self.metrics.record_request_start(&request).await;
 
+        // The waits the proxy absorbs inside this request, kept here (not in
+        // the response) so a request that ends in an error still reports
+        // them on its span.
+        let mut wait_timing = RequestWaitTiming::default();
         let result = match request.mode {
-            ProxyMode::Live => self.handle_live_request(&request).await,
+            ProxyMode::Live => self.handle_live_request(&request, &mut wait_timing).await,
             ProxyMode::Scenario => self.handle_scenario_request(&request).await,
         };
 
@@ -2720,6 +3135,80 @@ impl LlmApiProxy {
             }
         }
 
+        if let (Some(telemetry), Some(mut span)) = (self.telemetry.as_ref(), otel_span) {
+            match &result {
+                Ok(response) if response.status >= 400 => {
+                    span.set_error(format!("provider responded with HTTP {}", response.status));
+                }
+                Ok(_) => {}
+                Err(error) => span.set_error(error.to_string()),
+            }
+            if let Ok(response) = &result {
+                span.set_attribute("http.response.status_code", i64::from(response.status));
+            }
+            // What the provider answered, before any note was added: the
+            // streamed events, or the JSON document.
+            let response_body = match &result {
+                Ok(response) => match response.provider_sse_data() {
+                    Some(sse) => sse.as_bytes().to_vec(),
+                    None => serde_json::to_vec(response.provider_payload()).unwrap_or_default(),
+                },
+                Err(_) => Vec::new(),
+            };
+            // The session's prompt-cache stream, keyed by a hash of its key:
+            // the key itself never sits in telemetry state.
+            let cache_stream = Self::extract_api_key_from_headers(&request.headers)
+                .map(|key| crate::metrics::credential_account_attribute(&key, true))
+                .unwrap_or_default();
+            let exchange = crate::metrics::LlmExchange {
+                dialect: match request.client_format {
+                    ApiFormat::Anthropic => ah_llm_cost::UsageDialect::AnthropicMessages,
+                    ApiFormat::OpenAI => ah_llm_cost::UsageDialect::OpenAiChatCompletions,
+                    ApiFormat::OpenAIResponses => ah_llm_cost::UsageDialect::OpenAiResponses,
+                },
+                provider_host: None,
+                request: Some(&request.payload),
+                request_model: request.payload.get("model").and_then(|m| m.as_str()),
+                response_body: &response_body,
+                latency: duration,
+                waits: &wait_timing.intervals,
+                credential_account: result
+                    .as_ref()
+                    .ok()
+                    .and_then(|response| response.serving_credential_account.as_deref()),
+                cache_stream: &cache_stream,
+            };
+            self.metrics.export(telemetry, span, &exchange);
+        }
+
+        // Settlement reads the provider's response, so it runs before a note
+        // is added: the usage recorded is the provider's own.
+        let result = match (result, spend_gate) {
+            (Ok(mut response), Some(gate)) => {
+                let body = match response.provider_sse_data() {
+                    Some(sse) => sse.as_bytes().to_vec(),
+                    None => serde_json::to_vec(response.provider_payload()).unwrap_or_default(),
+                };
+                let model = request
+                    .payload
+                    .get("model")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                let turn = crate::spend_gate::WireTurn {
+                    request_id: &request.request_id,
+                    dialect: crate::spend_gate::dialect_of(request.client_format),
+                    provider: crate::spend_gate::provider_of(request.client_format),
+                    model,
+                    credential_account: response.serving_credential_account.as_deref(),
+                    body: &body,
+                };
+                let signals = crate::spend_gate::settle(&gate, &turn, response.status).await;
+                response.spend_signals = signals;
+                Ok(response)
+            }
+            (result, _) => result,
+        };
+
         // The metrics above describe the provider's response; the note is
         // added after them.
         match (result, note) {
@@ -2731,7 +3220,11 @@ impl LlmApiProxy {
     }
 
     /// Handle a live API request (route to real providers)
-    async fn handle_live_request(&self, request: &ProxyRequest) -> Result<ProxyResponse> {
+    async fn handle_live_request(
+        &self,
+        request: &ProxyRequest,
+        wait_timing: &mut RequestWaitTiming,
+    ) -> Result<ProxyResponse> {
         // Try local backends first (if configured).
         if let Some(backend_router) = &self.backend_router {
             if let Some(model) = request.payload.get("model").and_then(|m| m.as_str()) {
@@ -2780,7 +3273,7 @@ impl LlmApiProxy {
             None
         };
 
-        let provider = if let Some(session_config) = &session_config {
+        let mut provider = if let Some(session_config) = &session_config {
             // Use session-specific routing
             let session_router = DynamicRouter::new_from_session(session_config.clone()).await?;
             session_router.select_provider(request).await?
@@ -2795,6 +3288,26 @@ impl LlmApiProxy {
             "Routing request to provider"
         );
 
+        // ACS-M2, decision Q3: a subscription login goes out under a forged
+        // client identity, so only a session with the cloaking permission
+        // may take that path. Refused here, before any send, so neither the
+        // credential switch nor the limit recording sees a request that was
+        // never made.
+        if provider.auth_mode == AuthMode::OAuthSubscription && !provider.cloaking {
+            warn!(
+                request_id = %request.request_id,
+                provider = %provider.name,
+                code = LLM_PROXY_CLOAKING_DISABLED,
+                "Refusing a subscription request: the session does not allow cloaking"
+            );
+            return Ok(cloaking_disabled_response(&provider, request.client_format));
+        }
+        // Decision Q6: the agent's own headers go to the provider, with only
+        // the credential replaced; a credential switch keeps them, since it
+        // re-points only the provider's headers.
+        provider.client_headers =
+            forwardable_client_headers(&request.headers, request.client_format, &provider);
+
         // Convert request format if needed
         let converted_request = self.convert_request_for_provider(request, &provider).await?;
 
@@ -2803,7 +3316,6 @@ impl LlmApiProxy {
         // credential/rate-limit wait durations the proxy absorbs transparently
         // are accumulated here so model-wait vs proxy-wait is derivable
         // downstream (Session-Analytics M0 agent-wait-time capture).
-        let mut wait_timing = RequestWaitTiming::default();
         // Track the credentials account that actually served the request so PM1
         // per-subscription attribution is per-request (reflecting any mid-request
         // switch). Only the auto-switch path resolves an account.
@@ -2815,7 +3327,7 @@ impl LlmApiProxy {
                         &provider,
                         converted_request,
                         request.client_format,
-                        &mut wait_timing,
+                        wait_timing,
                     )
                     .await
                 {
@@ -2826,7 +3338,7 @@ impl LlmApiProxy {
                         wait,
                         ..
                     }) => {
-                        self.metrics.record_request_wait(request, &wait_timing).await;
+                        self.metrics.record_request_wait(request, wait_timing).await;
                         return Ok(session_parked_response(
                             request.client_format,
                             &account,
@@ -2846,7 +3358,7 @@ impl LlmApiProxy {
                         request.client_format,
                         OverloadAccounting {
                             budget: &mut crate::overload::OverloadRetry::new(self.overload_policy),
-                            timing: &mut wait_timing,
+                            timing: wait_timing,
                         },
                     )
                     .await?,
@@ -2857,14 +3369,15 @@ impl LlmApiProxy {
         // Surface the structured proxy-wait so it is captured (not discarded to
         // logs, the prior behavior). The metrics collector is the proxy-side
         // sink; the emitted `LlmApiCallData` carries the same fields.
-        self.metrics.record_request_wait(request, &wait_timing).await;
+        self.metrics.record_request_wait(request, wait_timing).await;
 
         // Convert response back to client's expected format
         let mut final_response = self.convert_response_for_client(response, request).await?;
         // Stamp the serving account onto the response so the capture layer can
         // emit it on the `LlmApiCallData` (Platform-Analytics PM1).
         final_response.serving_credential_account = serving_credential_account;
-        final_response.rate_limit_absorbed = wait_timing.prevented_halts.rate_limit_absorbed;
+        final_response.rate_limit_absorbed =
+            wait_timing.prevented_halts.rate_limit_absorbed.clone();
 
         Ok(final_response)
     }
@@ -2893,12 +3406,19 @@ impl LlmApiProxy {
             .timeout(std::time::Duration::from_secs(300));
 
         for (key, value) in &request.headers {
-            match key.as_str() {
-                "host" | "connection" | "content-length" | "transfer-encoding" => continue,
-                _ => {
-                    req_builder = req_builder.header(key.as_str(), value.as_str());
-                }
+            // Not the connection's or the body's own headers (the client's
+            // `accept-encoding` in particular would stop reqwest decoding
+            // the backend's answer), nor an account the agent claims or the
+            // proxy's own control headers. The session key the backend has
+            // always received is kept.
+            if is_connection_or_framing_header(key)
+                || is_agent_account_claim(key)
+                || is_proxy_control_header(key)
+                || ah_otel::trace_context::is_trace_context_header(key)
+            {
+                continue;
             }
+            req_builder = req_builder.header(key.as_str(), value.as_str());
         }
 
         let result = req_builder.send().await;
@@ -3240,27 +3760,22 @@ impl LlmApiProxy {
             format!("{}/v1/{}", provider.base_url, path_suffix)
         };
 
-        let mut request_builder =
-            self.http_client.post(&url).header("Content-Type", "application/json");
-
-        // Add authentication
-        if let Some(api_key) = &provider.api_key {
-            match provider.api_format {
-                ApiFormat::OpenAI | ApiFormat::OpenAIResponses => {
-                    request_builder = request_builder.bearer_auth(api_key);
-                }
-                ApiFormat::Anthropic => {
-                    request_builder = request_builder.header("x-api-key", api_key);
-                }
+        // The agent's headers, the configured ones and the credential, each
+        // replacing a same-named header of the one before, so exactly one
+        // credential is sent (decision Q6).
+        let credential = provider.api_key.as_ref().map(|api_key| match provider.api_format {
+            ApiFormat::OpenAI | ApiFormat::OpenAIResponses => {
+                ("authorization", format!("Bearer {api_key}"))
             }
-        }
-
-        // Add any additional headers
-        for (key, value) in &provider.headers {
-            request_builder = request_builder.header(key, value);
-        }
-
-        let response = request_builder.json(&request).send().await?;
+            ApiFormat::Anthropic => ("x-api-key", api_key.clone()),
+        });
+        let response = self
+            .http_client
+            .post(&url)
+            .headers(outbound_provider_headers(provider, credential))
+            .json(&request)
+            .send()
+            .await?;
 
         let status = response.status();
         let captured_headers = capture_response_headers(response.headers());
@@ -3655,6 +4170,10 @@ impl LlmApiProxy {
                 // The account currently active is the one that served this
                 // successful response (including after any prior switch below).
                 Ok(response) => {
+                    // Decision Q95: a success heals a suspect or unhealthy
+                    // account.
+                    let health_account = self.health_account(api_key, &active_provider.name).await;
+                    self.account_health.record_success(&active_provider.name, &health_account);
                     if let Some(account) = holding_on.take() {
                         self.record_wait_completed(
                             ledger.as_deref(),
@@ -3696,6 +4215,18 @@ impl LlmApiProxy {
                     retry_after,
                     headers,
                 });
+            }
+
+            // Decision Q95: every provider `401` is evidence about the
+            // account's health, recorded before anything decides. Only an
+            // unhealthy account's `401` moves the session (below).
+            let health_account = self.health_account(api_key, &active_provider.name).await;
+            if status == 401 {
+                self.account_health.record_auth_failure(
+                    &active_provider.name,
+                    &health_account,
+                    &message,
+                );
             }
 
             let account_label = self
@@ -3878,6 +4409,96 @@ impl LlmApiProxy {
                 active_provider = provider_with_credential_set(&active_provider, &credential);
                 transient_retries = 0;
                 continue;
+            }
+            // Decision Q95: a `401` to an account that is not (yet)
+            // unhealthy moves nothing. The session keeps its account; this
+            // one request is sent once more on a permitted alternate (a
+            // detour), so the agent does not see a fault that may be
+            // transient. The detour's answer, success or fault, goes to the
+            // agent. With no alternate the `401` goes to the agent. An
+            // unhealthy account's `401` falls through to the switch below.
+            if status == 401
+                && !self.account_health.is_unhealthy(&active_provider.name, &health_account)
+            {
+                timing.add_credential_wait(credential_switch_started.elapsed());
+                // SDS7: an unread governing set cannot vouch for another
+                // account, so no detour either.
+                let alternate = if governing_set_unread {
+                    None
+                } else {
+                    self.session_manager
+                        .peek_permitted_credential(
+                            api_key,
+                            &active_provider.name,
+                            SameAccount::Exclude,
+                        )
+                        .await
+                };
+                let Some(alternate) = alternate else {
+                    info!(
+                        provider = %active_provider.name,
+                        account = %account_label,
+                        "the account answered 401 but is not unhealthy and no permitted \
+                         alternate exists; passing the 401 to the agent"
+                    );
+                    return Err(Error::Provider {
+                        provider: active_provider.name,
+                        status,
+                        message,
+                        retry_after,
+                        headers,
+                    });
+                };
+                info!(
+                    provider = %active_provider.name,
+                    from = %account_label,
+                    to = %alternate.account_name,
+                    "the account answered 401 but is not unhealthy; detouring this request once"
+                );
+                let detour_provider = provider_with_credential_set(&active_provider, &alternate);
+                let result = self
+                    .send_provider_request_absorbing_overload(
+                        Some(api_key),
+                        Some(&alternate.account_name),
+                        &detour_provider,
+                        request.clone(),
+                        client_format,
+                        OverloadAccounting {
+                            budget: &mut overload_retry,
+                            timing: &mut *timing,
+                        },
+                    )
+                    .await;
+                if let Some(account) = holding_on.take() {
+                    self.record_wait_completed(
+                        ledger.as_deref(),
+                        &account,
+                        ah_domain_types::RateLimitWaitOutcome::SwitchedAfterRetryFailure,
+                    )
+                    .await;
+                }
+                return match result {
+                    Ok(response) => {
+                        self.account_health
+                            .record_success(&active_provider.name, &alternate.account_name);
+                        Ok((response, Some(alternate.account_name)))
+                    }
+                    Err(error) => {
+                        if let Error::Provider {
+                            status: 401,
+                            message,
+                            ..
+                        } = &error
+                        {
+                            self.account_health.record_auth_failure(
+                                &active_provider.name,
+                                &alternate.account_name,
+                                message,
+                            );
+                        }
+                        Err(error)
+                    }
+                };
             }
             let has_permitted_alternate = self
                 .session_manager
@@ -4148,6 +4769,29 @@ impl LlmApiProxy {
         }
     }
 
+    /// The name account health (decision Q95) knows the account serving
+    /// `provider_name` for the session by: its name
+    /// ([`SessionManager::serving_account`]), shared by every session using
+    /// it. An account the launcher did not name gets a name of its own
+    /// session (a hash of the session key, which never leaves the process),
+    /// so the `401`s of two sessions' unnamed accounts are never pooled.
+    async fn health_account(&self, api_key: &str, provider_name: &str) -> String {
+        if let Some(account) = self.session_manager.serving_account(api_key, provider_name).await {
+            return account;
+        }
+        use std::hash::{Hash as _, Hasher as _};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        api_key.hash(&mut hasher);
+        format!("unnamed-{:016x}", hasher.finish())
+    }
+
+    /// Advance the health clock of decision Q95 by `ms` (tests: the
+    /// persistence window is minutes long).
+    #[cfg(test)]
+    fn advance_account_health_clock(&self, ms: i64) {
+        self.account_health.clock_offset_ms.fetch_add(ms, Ordering::Relaxed);
+    }
+
     /// Record `SessionRateLimitWaitCompleted` (best effort: the request goes
     /// on whether or not the event could be written).
     async fn record_wait_completed(
@@ -4176,6 +4820,17 @@ impl LlmApiProxy {
         provider: &ProviderInfo,
         mut request: serde_json::Value,
     ) -> Result<ProviderResponse> {
+        // `handle_live_request` refuses such a session before it gets here;
+        // this keeps the forged path closed for any other caller (ACS-M2,
+        // decision Q3).
+        if !provider.cloaking {
+            return Err(Error::Authentication {
+                message: format!(
+                    "{LLM_PROXY_CLOAKING_DISABLED}: provider {} does not allow cloaking",
+                    provider.name
+                ),
+            });
+        }
         let api_key = provider.api_key.as_deref().unwrap_or("");
 
         match provider.api_format {
@@ -4303,21 +4958,19 @@ impl LlmApiProxy {
     ) -> Result<ProviderResponse> {
         let url = format!("{}/chat/completions", provider.base_url);
 
-        let mut request_builder =
-            self.http_client.post(&url).header("Content-Type", "application/json").header(
-                "Authorization",
-                format!(
-                    "Bearer {}",
-                    provider.api_key.as_ref().unwrap_or(&"".to_string())
-                ),
-            );
-
-        // Add OpenRouter-specific headers
-        for (key, value) in &provider.headers {
-            request_builder = request_builder.header(key, value);
-        }
-
-        let response = request_builder.json(&request).send().await?;
+        // As in `send_provider_request`: the agent's headers, then
+        // OpenRouter's configured ones, then the one credential.
+        let credential = (
+            "authorization",
+            format!("Bearer {}", provider.api_key.as_deref().unwrap_or("")),
+        );
+        let response = self
+            .http_client
+            .post(&url)
+            .headers(outbound_provider_headers(provider, Some(credential)))
+            .json(&request)
+            .send()
+            .await?;
 
         let status = response.status();
         let captured_headers = capture_response_headers(response.headers());
@@ -4648,6 +5301,19 @@ impl LlmApiProxy {
         &self.metrics
     }
 
+    /// How many sessions `/prepare-session` prepared and are still held.
+    pub async fn prepared_session_count(&self) -> usize {
+        self.session_manager.session_count().await
+    }
+
+    /// The local inference backends, when `--backends` configured any.
+    pub fn local_backends(&self) -> &[Arc<crate::backends::backend::Backend>] {
+        self.backend_router
+            .as_ref()
+            .map(|router| router.registry.backends())
+            .unwrap_or(&[])
+    }
+
     /// Check if scenario playback is enabled
     pub fn scenario_enabled(&self) -> bool {
         self.scenario_player.is_some()
@@ -4711,6 +5377,12 @@ pub struct ProxyResponse {
     /// when there were none. The transport handler turns it into the
     /// prevented-halt notification the recorder writes to the AHR file.
     pub rate_limit_absorbed: Option<RateLimitAbsorbed>,
+    /// The spend signals of the turn this response settled
+    /// (`specs/Spend-Circuit-Breakers.md` §"Boundary 1", item 3): a warning
+    /// at the soft threshold, a breaker trip at the hard one. Empty when the
+    /// session is not gated or nothing crossed. The transport forwards them
+    /// to the session's recorder and supervisor.
+    pub spend_signals: Vec<crate::spend_gate::SpendSignal>,
 }
 
 /// The provider's own response beside a noted one
@@ -4741,6 +5413,7 @@ impl ProxyResponse {
             sse_data,
             serving_credential_account: None,
             provider_original: None,
+            spend_signals: Vec::new(),
             rate_limit_absorbed: None,
         }
     }
@@ -4780,6 +5453,15 @@ pub struct ProviderInfo {
     /// When set to `BearerToken`, leaves routing unchanged and injects an
     /// opaque provider-native bearer credential.
     pub auth_mode: AuthMode,
+    /// Whether an `OAuthSubscription` credential may be sent under the
+    /// forged client identity of [`crate::subscription_mode`] (ACS-M2,
+    /// decision Q3); see [`ProviderDefinition::cloaking`].
+    pub cloaking: bool,
+    /// The agent's own request headers that are forwarded to this provider
+    /// (decision Q6), as [`forwardable_client_headers`] selected them for
+    /// the request being served; empty outside a request. The provider's
+    /// configured headers and the credential are set over them.
+    pub client_headers: Vec<(String, String)>,
     /// Browser backend configuration (when auth_mode is BrowserBackend).
     pub browser_backend: Option<BrowserBackendConfig>,
 }
@@ -4817,6 +5499,10 @@ pub struct RequestWaitTiming {
     /// counts (Session-Analytics M1, see
     /// `specs/Prevented-Halts-Metric.md`).
     pub prevented_halts: PreventedHaltEvidence,
+    /// Each wait above as a wall-clock interval, in the order it happened:
+    /// the `ah.proxy.credential_wait` / `ah.proxy.rate_limit_wait` child
+    /// spans of the request's LLM span (`specs/OpenTelemetry-Observability-Export.md`).
+    pub intervals: Vec<crate::metrics::WaitInterval>,
 }
 
 /// Objective prevented-halt evidence the proxy accumulates while recovering a
@@ -4859,14 +5545,24 @@ pub struct RateLimitAbsorbed {
 }
 
 impl RequestWaitTiming {
-    /// Record additional credential-rotation wait.
+    /// Record additional credential-rotation wait that has just ended (the
+    /// switch paths call this with the elapsed time of the switch).
     pub fn add_credential_wait(&mut self, d: Duration) {
         self.credential_wait_ms = self.credential_wait_ms.saturating_add(d.as_millis() as u64);
+        self.intervals.push(crate::metrics::WaitInterval::ended_now(
+            crate::metrics::WaitPhase::Credential,
+            d,
+        ));
     }
 
-    /// Record additional rate-limit-absorb wait.
+    /// Record additional rate-limit-absorb wait that starts now: every
+    /// caller records the hold and then sleeps for exactly `d`.
     pub fn add_rate_limit_wait(&mut self, d: Duration) {
         self.rate_limit_wait_ms = self.rate_limit_wait_ms.saturating_add(d.as_millis() as u64);
+        self.intervals.push(crate::metrics::WaitInterval::starting_now(
+            crate::metrics::WaitPhase::RateLimit,
+            d,
+        ));
     }
 
     /// Record a successful transparent credential rotation (objective evidence
@@ -5878,6 +6574,7 @@ mod tests {
                 h
             },
             auth_mode: AuthMode::default(),
+            cloaking: false,
             browser_backend: None,
         };
 
@@ -6134,6 +6831,7 @@ mod tests {
                             headers
                         },
                         auth_mode,
+                        cloaking: false,
                         browser_backend: None,
                     },
                     alternate_credentials: vec![CredentialSet {
@@ -6234,6 +6932,7 @@ mod tests {
                             headers
                         },
                         auth_mode: AuthMode::ApiKey,
+                        cloaking: false,
                         browser_backend: None,
                     },
                     alternate_credentials,
@@ -6362,6 +7061,170 @@ mod tests {
                 "Bearer alt-token".to_string()
             ]
         );
+    }
+
+    /// A provider that answers `401` (Anthropic's `authentication_error`) to
+    /// the primary token while `fail_primary` is set, and `200` otherwise.
+    async fn spawn_auth_failure_provider(
+        fail_primary: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::response::IntoResponse;
+        use axum::{Json, Router, routing::post};
+
+        let seen_authorizations = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let handler_seen = seen_authorizations.clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |headers: HeaderMap| {
+                let handler_seen = handler_seen.clone();
+                let fail_primary = fail_primary.clone();
+                async move {
+                    let authorization = headers
+                        .get("authorization")
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    handler_seen.lock().unwrap().push(authorization.clone());
+                    if authorization == "Bearer primary-token"
+                        && fail_primary.load(Ordering::SeqCst)
+                    {
+                        (
+                            StatusCode::UNAUTHORIZED,
+                            Json(serde_json::json!({
+                                "type": "error",
+                                "error": {
+                                    "type": "authentication_error",
+                                    "message": "invalid x-api-key"
+                                }
+                            })),
+                        )
+                            .into_response()
+                    } else {
+                        (StatusCode::OK, Json(openai_success_payload())).into_response()
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        (format!("http://{}/v1", address), seen_authorizations)
+    }
+
+    /// The authorizations the provider saw since the last call.
+    fn drain_seen(seen: &std::sync::Mutex<Vec<String>>) -> Vec<String> {
+        std::mem::take(&mut *seen.lock().unwrap())
+    }
+
+    /// Decision Q95 in local mode (spec § Account health, § Local mode): a
+    /// single `401` moves no session. The request is detoured once to the
+    /// permitted alternate and the session stays on its account, whose next
+    /// success heals it; `401`s persisting past the window (+0, +2m, +3m10s
+    /// on the injected health clock) mark it unhealthy, and only then is the
+    /// session switched, after which the account costs it no attempt.
+    #[tokio::test]
+    async fn test_local_switcher_moves_a_session_only_when_401s_persist() {
+        let fail_primary = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (base_url, seen) = spawn_auth_failure_provider(fail_primary.clone()).await;
+        let (proxy, session_api_key) = proxy_with_switching_session(base_url).await;
+        let primary = "Bearer primary-token".to_string();
+        let alt = "Bearer alt-token".to_string();
+
+        // One 401: detoured, not switched (twice: the session stays).
+        for attempt in ["first", "second"] {
+            let response =
+                proxy.proxy_request(switch_test_request(&session_api_key)).await.unwrap();
+            assert_eq!(
+                response.status, 200,
+                "{attempt}: the agent does not see the 401"
+            );
+            assert_eq!(
+                drain_seen(&seen),
+                [primary.clone(), alt.clone()],
+                "{attempt}: the request is detoured once; the session keeps its account"
+            );
+        }
+        // The account's next success heals it.
+        fail_primary.store(false, Ordering::SeqCst);
+        proxy.proxy_request(switch_test_request(&session_api_key)).await.unwrap();
+        assert_eq!(drain_seen(&seen), [primary.as_str()]);
+
+        // 401s that persist past the window.
+        fail_primary.store(true, Ordering::SeqCst);
+        for advance in [0, 2 * 60_000] {
+            proxy.advance_account_health_clock(advance);
+            proxy.proxy_request(switch_test_request(&session_api_key)).await.unwrap();
+            assert_eq!(
+                drain_seen(&seen),
+                [primary.clone(), alt.clone()],
+                "+{advance} ms: still detoured, not switched"
+            );
+        }
+        proxy.advance_account_health_clock(70_000);
+        let response = proxy.proxy_request(switch_test_request(&session_api_key)).await.unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(
+            drain_seen(&seen),
+            [primary.clone(), alt.clone()],
+            "the 401 that met the rule switches the session"
+        );
+        proxy.proxy_request(switch_test_request(&session_api_key)).await.unwrap();
+        assert_eq!(
+            drain_seen(&seen),
+            [alt.as_str()],
+            "the session was switched: the unhealthy account costs it nothing"
+        );
+    }
+
+    /// Decision Q95 in local mode: a single `401` with no permitted
+    /// alternate goes to the agent as the provider's `401` (no switch was
+    /// due, so it is not reported as exhausted credentials).
+    #[tokio::test]
+    async fn test_local_switcher_passes_a_single_401_on_without_an_alternate() {
+        let fail_primary = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (base_url, seen) = spawn_auth_failure_provider(fail_primary).await;
+        let proxy = LlmApiProxy::new(ProxyConfig::default()).await.unwrap();
+        let session_api_key = "sk-session-no-alternate".to_string();
+        proxy
+            .prepare_session_extended(
+                session_api_key.clone(),
+                vec![ExtendedProviderDefinition {
+                    provider: ProviderDefinition {
+                        name: "openai".to_string(),
+                        base_url,
+                        headers: HashMap::from([(
+                            "authorization".to_string(),
+                            "Bearer primary-token".to_string(),
+                        )]),
+                        auth_mode: AuthMode::ApiKey,
+                        cloaking: false,
+                        browser_backend: None,
+                    },
+                    alternate_credentials: Vec::new(),
+                    dynamic_credential_source: None,
+                }],
+                vec![ModelMapping {
+                    source_pattern: "gpt".to_string(),
+                    provider: "openai".to_string(),
+                    model: "gpt-4o".to_string(),
+                }],
+                "openai".to_string(),
+                true,
+            )
+            .await
+            .unwrap();
+
+        let error = proxy.proxy_request(switch_test_request(&session_api_key)).await.unwrap_err();
+        assert!(
+            matches!(error, Error::Provider { status: 401, .. }),
+            "the provider's 401 is passed on: {error:?}"
+        );
+        assert_eq!(drain_seen(&seen), ["Bearer primary-token".to_string()]);
     }
 
     /// Test: transient provider faults are retried without switching credentials.
@@ -6558,6 +7421,7 @@ mod tests {
                             "Bearer primary-token".to_string(),
                         )]),
                         auth_mode: AuthMode::ApiKey,
+                        cloaking: false,
                         browser_backend: None,
                     },
                     alternate_credentials: Vec::new(),
@@ -7324,5 +8188,583 @@ mod tests {
         );
         assert_eq!(absorbed_ev.attempts, 2);
         assert_eq!(absorbed_ev.cumulative_wait_ms, 3000);
+    }
+}
+
+#[cfg(test)]
+mod otel_trace_propagation_tests {
+    //! OpenTelemetry export M1: W3C trace context propagation from the task
+    //! executor through the recorder into the proxy, and its isolation from
+    //! the upstream provider
+    //! (`specs/OpenTelemetry-Observability-Export.md` § "W3C Trace Context
+    //! Propagation Across Process Boundaries").
+    //!
+    //! Mocks, and why:
+    //! - a local mock LLM upstream (an axum route answering an OpenAI Chat
+    //!   Completions body): the negative control is about the raw headers a
+    //!   provider *receives*, so the test needs the far side of the proxy's
+    //!   egress, and real providers are not reachable from tests;
+    //! - `ah_otel::test_support::OtlpHttpReceiver`, an in-process OTLP/HTTP
+    //!   collector: the assertions are about the spans actually serialized on
+    //!   the wire, decoded with the official protobuf messages.
+    //!
+    //! The executor and recorder hops run the same functions their crates run
+    //! in production (`ah_otel::SessionTraceIds::derive`, which
+    //! `TaskExecutor::session_trace_env` calls, and
+    //! `ah_recorder::trace_context::SessionTrace`); the proxy hop is the real
+    //! `LlmApiProxy::proxy_request` path.
+    use super::*;
+    use crate::config::ProxyConfig;
+    use ah_otel::test_support::{OtlpHttpReceiver, TestLog, span_string_attribute};
+    use ah_otel::{
+        ContentPolicy, ExportPipeline, ExporterSettings, SpanKind, SpanRecord, TelemetryEmitter,
+    };
+    use ah_recorder::trace_context::SessionTrace;
+
+    /// A provider that answers every Chat Completions request with a fixed
+    /// completion and records the raw request headers it received.
+    async fn spawn_header_recording_upstream()
+    -> (String, Arc<std::sync::Mutex<Vec<axum::http::HeaderMap>>>) {
+        use axum::http::HeaderMap;
+        use axum::{Json, Router, routing::post};
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let handler_seen = Arc::clone(&seen);
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |headers: HeaderMap| {
+                let handler_seen = Arc::clone(&handler_seen);
+                async move {
+                    handler_seen.lock().unwrap().push(headers);
+                    Json(serde_json::json!({
+                        "id": "chatcmpl-otel",
+                        "object": "chat.completion",
+                        "created": 0,
+                        "model": "gpt-4o",
+                        "choices": [{
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "ok"},
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4}
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{address}/v1"), seen)
+    }
+
+    async fn proxy_for(base_url: String) -> (LlmApiProxy, String) {
+        let proxy = LlmApiProxy::new(ProxyConfig::default()).await.unwrap();
+        let session_api_key = "sk-session-otel-test".to_string();
+        proxy
+            .prepare_session_extended(
+                session_api_key.clone(),
+                vec![ExtendedProviderDefinition {
+                    provider: ProviderDefinition {
+                        name: "openai".to_string(),
+                        base_url,
+                        headers: HashMap::from([(
+                            "authorization".to_string(),
+                            "Bearer provider-token".to_string(),
+                        )]),
+                        auth_mode: AuthMode::ApiKey,
+                        cloaking: false,
+                        browser_backend: None,
+                    },
+                    alternate_credentials: Vec::new(),
+                    dynamic_credential_source: None,
+                }],
+                vec![ModelMapping {
+                    source_pattern: "gpt".to_string(),
+                    provider: "openai".to_string(),
+                    model: "gpt-4o".to_string(),
+                }],
+                "openai".to_string(),
+                false,
+            )
+            .await
+            .unwrap();
+        (proxy, session_api_key)
+    }
+
+    fn chat_request(session_api_key: &str, headers: &[(&str, String)]) -> ProxyRequest {
+        let mut map = HashMap::from([(
+            "authorization".to_string(),
+            format!("Bearer {session_api_key}"),
+        )]);
+        for (name, value) in headers {
+            map.insert(name.to_string(), value.clone());
+        }
+        ProxyRequest {
+            client_format: ApiFormat::OpenAI,
+            mode: ProxyMode::Live,
+            payload: serde_json::json!({
+                "model": "gpt-4o",
+                "messages": [{"role": "user", "content": "hello"}]
+            }),
+            headers: map,
+            request_id: "otel-trace-test".to_string(),
+            streaming: false,
+        }
+    }
+
+    fn find<'a>(
+        spans: &'a [ah_otel::proto::tonic::trace::v1::Span],
+        name: &str,
+    ) -> &'a ah_otel::proto::tonic::trace::v1::Span {
+        spans
+            .iter()
+            .find(|span| span.name == name)
+            .unwrap_or_else(|| panic!("no span named {name}"))
+    }
+
+    #[tokio::test]
+    async fn test_w3c_traceparent_propagates_across_server_recorder_and_proxy_without_leaking_upstream()
+     {
+        let mut log = TestLog::new("w3c-traceparent-propagation");
+        let receiver = OtlpHttpReceiver::start().await;
+        let pipeline = ExportPipeline::start(ExporterSettings {
+            protocol: ah_config_types::telemetry::OtelProtocol::OtlpHttp,
+            endpoint: receiver.endpoint().to_string(),
+            headers: Vec::new(),
+            service_name: "agent-harbor".into(),
+            environment: None,
+            max_queue_size: 64,
+            max_export_batch_size: 64,
+            scheduled_delay: std::time::Duration::from_millis(50),
+            export_timeout: std::time::Duration::from_secs(5),
+            vendor: ah_otel::VendorProfile::Generic,
+            status: None,
+        })
+        .unwrap();
+        let emitter = TelemetryEmitter::new(
+            Arc::clone(&pipeline),
+            crate::secret_shielding::telemetry_shield(None),
+            ContentPolicy::default(),
+        );
+
+        // Hop 1 — task executor: the campaign root and the session span, and
+        // the `AH_TRACEPARENT` it exports to the recorder.
+        let ids = ah_otel::SessionTraceIds::derive("root-session-0001", "child-session-0002");
+        let executor_env = ids.session.env_pairs();
+        log.record("executor env", &executor_env);
+        emitter.emit(SpanRecord::with_context(
+            "ah.campaign",
+            SpanKind::Internal,
+            ids.campaign.clone(),
+            None,
+        ));
+        emitter.emit(SpanRecord::with_context(
+            "ah.session",
+            SpanKind::Internal,
+            ids.session.clone(),
+            Some(ids.campaign.span_id),
+        ));
+
+        // Hop 2 — recorder: parse the inherited value, re-export it to the
+        // proxy, and derive the turn whose `ah-traceparent` the proxy sees.
+        let traceparent = &executor_env.iter().find(|(k, _)| k == "AH_TRACEPARENT").unwrap().1;
+        let recorder = SessionTrace::from_traceparent(traceparent, None).unwrap();
+        let turn = recorder.turn(1);
+        emitter.emit(SpanRecord::with_context(
+            "ah.turn",
+            SpanKind::Internal,
+            turn.clone(),
+            Some(recorder.session_context().span_id),
+        ));
+        let proxy_env = recorder.child_env();
+        let proxy_session =
+            context_from_env(&proxy_env).expect("recorder re-exports AH_TRACEPARENT");
+
+        // Hop 3 — proxy: the real request path, with the turn's internal
+        // header, an agent-native `traceparent`/`tracestate`, and an ordinary
+        // agent header that must still be forwarded (the positive control).
+        let (upstream, seen_headers) = spawn_header_recording_upstream().await;
+        let (mut proxy, key) = proxy_for(upstream).await;
+        proxy.set_telemetry(Arc::new(crate::otel::ProxyTelemetry::new(
+            emitter.clone(),
+            Some(proxy_session),
+        )));
+        let (header_name, header_value) = SessionTrace::turn_header(&turn);
+        let agent_trace = "00-11111111111111111111111111111111-2222222222222222-01".to_string();
+        let response = proxy
+            .proxy_request(chat_request(
+                &key,
+                &[
+                    (header_name, header_value.clone()),
+                    ("ah-tracestate", "ah=internal".to_string()),
+                    ("traceparent", agent_trace.clone()),
+                    ("tracestate", "agent=1".to_string()),
+                    ("x-agent-probe", "forwarded".to_string()),
+                ],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status, 200);
+        // Without the internal header the LLM span parents under the session.
+        proxy.proxy_request(chat_request(&key, &[])).await.unwrap();
+        assert!(pipeline.flush(std::time::Duration::from_secs(10)).await);
+
+        // Negative control: the raw headers the provider received.
+        let seen = seen_headers.lock().unwrap().clone();
+        log.record("upstream headers", &seen);
+        assert_eq!(seen.len(), 2);
+        let first = &seen[0];
+        assert_eq!(
+            first.get("x-agent-probe").and_then(|v| v.to_str().ok()),
+            Some("forwarded"),
+            "agent headers are forwarded at all (else the absence below proves nothing)"
+        );
+        for header in [
+            "ah-traceparent",
+            "ah-tracestate",
+            "traceparent",
+            "tracestate",
+        ] {
+            assert!(
+                first.get(header).is_none(),
+                "{header} leaked upstream: {first:?}"
+            );
+        }
+        let rendered = format!("{seen:?}");
+        assert!(
+            !rendered.contains(&ids.session.trace_id.to_string()),
+            "trace id leaked upstream"
+        );
+
+        // Vacuity guard: one tree, one trace id, parent linkage at every hop.
+        let spans = receiver.spans();
+        log.record("exported spans", &spans);
+        let campaign = find(&spans, "ah.campaign");
+        let session = find(&spans, "ah.session");
+        let turn_span = find(&spans, "ah.turn");
+        let llm: Vec<_> = spans
+            .iter()
+            .filter(|span| span_string_attribute(span, "gen_ai.operation.name") == Some("chat"))
+            .collect();
+        assert_eq!(llm.len(), 2, "one gen_ai.chat span per request");
+        let trace_id = ids.campaign.trace_id.to_bytes().to_vec();
+        for span in [campaign, session, turn_span, llm[0], llm[1]] {
+            assert_eq!(
+                span.trace_id, trace_id,
+                "span {} is in another trace",
+                span.name
+            );
+        }
+        assert!(campaign.parent_span_id.is_empty());
+        assert_eq!(session.parent_span_id, campaign.span_id);
+        assert_eq!(turn_span.parent_span_id, session.span_id);
+        assert_eq!(llm[0].parent_span_id, turn_span.span_id);
+        assert_eq!(llm[1].parent_span_id, session.span_id);
+        assert_eq!(llm[0].name, "chat gpt-4o");
+        assert_eq!(
+            span_string_attribute(llm[0], "gen_ai.request.model"),
+            Some("gpt-4o")
+        );
+        assert_eq!(
+            llm[0].kind,
+            ah_otel::proto::tonic::trace::v1::span::SpanKind::Client as i32
+        );
+        // The agent's own trace never became a parent.
+        assert!(
+            spans
+                .iter()
+                .all(|s| s.trace_id != hex::decode("11111111111111111111111111111111").unwrap())
+        );
+    }
+
+    /// The proxy's half of `TraceContext::from_env`, over the environment the
+    /// recorder hands its child.
+    fn context_from_env(env: &[(String, String)]) -> Option<ah_otel::TraceContext> {
+        ah_otel::TraceContext::from_env_lookup(|name| {
+            env.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())
+        })?
+        .ok()
+    }
+}
+
+/// Spend circuit-breaker M3 verification (`specs/Spend-Circuit-Breakers.md`
+/// §"Boundary 1"). The proxy is a real prepared session; the upstream is a
+/// local TCP server that answers with a provider-shaped Anthropic SSE stream
+/// and counts the requests it receives. The spend ledger is a real on-disk
+/// SQLite database migrated by `ah_local_db`, read back through its own
+/// `SpendLedgerStore`.
+#[cfg(test)]
+mod spend_turn_tests {
+    use super::*;
+    use crate::converters::ApiFormat;
+    use crate::spend_gate::SpendSignal;
+    use std::net::SocketAddr;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    const MODEL: &str = "claude-sonnet-5-5";
+    const SESSION: &str = "ses-spend-turn";
+    const ROLE: &str = "implementer";
+
+    /// One Anthropic turn: 100,000 uncached input tokens (`message_start`) and
+    /// 20,000 output tokens (`message_delta`). At `claude-sonnet-5-5`'s $2 and
+    /// $10 per million tokens that is exactly 400,000 microdollars.
+    const TURN_STREAM: &str = "event: message_start\n\
+data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_spend\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-5-5\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":100000,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0,\"output_tokens\":1}}}\n\n\
+event: content_block_start\n\
+data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n\
+event: content_block_delta\n\
+data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Done.\"}}\n\n\
+event: content_block_stop\n\
+data: {\"type\":\"content_block_stop\",\"index\":0}\n\n\
+event: message_delta\n\
+data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":20000}}\n\n\
+event: message_stop\n\
+data: {\"type\":\"message_stop\"}\n\n";
+
+    /// A local upstream that streams [`TURN_STREAM`] for every request and
+    /// counts them.
+    struct SseUpstream {
+        addr: SocketAddr,
+        requests: Arc<AtomicUsize>,
+    }
+
+    impl SseUpstream {
+        async fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind upstream");
+            let addr = listener.local_addr().expect("upstream address");
+            let requests = Arc::new(AtomicUsize::new(0));
+            let counter = requests.clone();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut socket, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let counter = counter.clone();
+                    tokio::spawn(async move {
+                        // Read the request head, then its declared body.
+                        let mut buffer = Vec::new();
+                        let mut chunk = [0u8; 8192];
+                        let header_end = loop {
+                            let read = match socket.read(&mut chunk).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(read) => read,
+                            };
+                            buffer.extend_from_slice(&chunk[..read]);
+                            if let Some(at) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break at + 4;
+                            }
+                        };
+                        let head = String::from_utf8_lossy(&buffer[..header_end]).into_owned();
+                        let length: usize = head
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse().ok())?
+                            })
+                            .unwrap_or(0);
+                        while buffer.len() < header_end + length {
+                            match socket.read(&mut chunk).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+                            }
+                        }
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                             content-length: {}\r\nconnection: close\r\n\r\n{TURN_STREAM}",
+                            TURN_STREAM.len()
+                        );
+                        let _ = socket.write_all(response.as_bytes()).await;
+                        let _ = socket.shutdown().await;
+                    });
+                }
+            });
+            Self { addr, requests }
+        }
+
+        fn upstream_requests(&self) -> usize {
+            self.requests.load(Ordering::SeqCst)
+        }
+    }
+
+    /// A proxy session whose turns are gated by one role-per-branch USD cap of
+    /// `cap_microdollars`, over a fresh ledger in `dir`. The returned database
+    /// keeps the ledger open for the test's duration.
+    async fn gated_session(
+        dir: &std::path::Path,
+        upstream: &SseUpstream,
+        cap_microdollars: u64,
+    ) -> (LlmApiProxy, ah_local_db::Database, String) {
+        let database = ah_local_db::Database::open_sqlite_path(
+            &dir.join("daemon.sqlite"),
+            &ah_local_db::PoolConfig::default(),
+        )
+        .await
+        .expect("the spend ledger database opens");
+        let proxy = LlmApiProxy::new(ProxyConfig::default()).await.expect("proxy");
+        let api_key = format!("sk-spend-{cap_microdollars}");
+        proxy
+            .prepare_session_extended(
+                api_key.clone(),
+                vec![ExtendedProviderDefinition {
+                    provider: ProviderDefinition {
+                        name: "anthropic".into(),
+                        base_url: format!("http://{}", upstream.addr),
+                        headers: HashMap::from([("x-api-key".into(), "sk-ant-upstream".into())]),
+                        auth_mode: Default::default(),
+                        cloaking: false,
+                        browser_backend: None,
+                    },
+                    alternate_credentials: vec![],
+                    dynamic_credential_source: None,
+                }],
+                vec![],
+                "anthropic".into(),
+                false,
+            )
+            .await
+            .expect("prepare the session");
+        let gate = ah_spend_gate::SpendGate::new(
+            database.pool().clone(),
+            Arc::new(ah_llm_cost::PriceTable::builtin().expect("the built-in price table")),
+            ah_llm_cost::SpendEnforcerPolicy::default(),
+            vec![ah_llm_cost::SpendLimit {
+                scope_kind: ah_domain_types::spend::SpendScopeKind::Role,
+                scope_id: ROLE.to_string(),
+                window: ah_domain_types::spend::SpendWindowKind::PerBranch,
+                usd_microdollars: Some(cap_microdollars),
+                tokens: None,
+                soft_warn_percent: 80,
+                hard_limit_percent: 100,
+            }],
+            ah_local_db::SpendTurnScopes {
+                org_id: "org-spend-turn".to_string(),
+                team_id: None,
+                campaign_id: None,
+                session_id: SESSION.to_string(),
+                role: ROLE.to_string(),
+            },
+        );
+        proxy.install_session_spend_gate(&api_key, Some(gate)).await;
+        (proxy, database, api_key)
+    }
+
+    /// A streaming Anthropic turn of the session `api_key`.
+    fn turn(api_key: &str, request_id: &str) -> ProxyRequest {
+        ProxyRequest {
+            client_format: ApiFormat::Anthropic,
+            mode: ProxyMode::Live,
+            streaming: true,
+            payload: serde_json::json!({
+                "model": MODEL,
+                "stream": true,
+                "max_tokens": 1024,
+                "messages": [{ "role": "user", "content": "run the next step" }],
+            }),
+            headers: HashMap::from([("x-api-key".to_string(), api_key.to_string())]),
+            request_id: request_id.to_string(),
+        }
+    }
+
+    /// The Spend Circuit-Breakers M3 verification: a streaming turn that
+    /// pushes the role's per-branch spend past its cap streams to completion,
+    /// and the next turn is refused before it reaches the upstream.
+    #[tokio::test]
+    async fn test_proxy_finishes_in_flight_turn_then_trips_breaker_on_next_turn() {
+        // 300,000 microdollars: turn 1 costs 400,000 (133%), so it trips.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let upstream = SseUpstream::start().await;
+        let (proxy, database, api_key) = gated_session(dir.path(), &upstream, 300_000).await;
+
+        // Turn 1 is admitted (nothing committed yet) and streams fully.
+        let first = proxy
+            .proxy_request(turn(&api_key, "req-turn-1"))
+            .await
+            .expect("turn 1 is served");
+        assert_eq!(first.status, 200, "turn 1 is admitted and answered");
+        let streamed = first.sse_data.as_deref().expect("turn 1 streams SSE");
+        assert_eq!(
+            streamed, TURN_STREAM,
+            "the client receives every chunk of turn 1"
+        );
+        assert!(
+            first.spend_signals.iter().any(|signal| matches!(
+                signal,
+                SpendSignal::BreakerTripped { event, .. } if event.utilization.spent == 400_000
+                    && event.utilization.limit == 300_000
+            )),
+            "turn 1 arms the breaker: {:?}",
+            first.spend_signals
+        );
+        assert_eq!(
+            upstream.upstream_requests(),
+            1,
+            "turn 1 reached the upstream once"
+        );
+
+        // Turn 2 is refused before it is sent: the upstream sees no second request.
+        let second = proxy
+            .proxy_request(turn(&api_key, "req-turn-2"))
+            .await
+            .expect("turn 2 is answered");
+        assert_eq!(second.status, 429, "turn 2 is refused with 429");
+        assert_eq!(
+            upstream.upstream_requests(),
+            1,
+            "turn 2 never reached the upstream"
+        );
+        let error = &second.payload["error"];
+        assert_eq!(error["type"], "budget_circuit_breaker_tripped");
+        assert_eq!(error["code"], "budget_exhausted");
+        assert_eq!(error["scope"], "role:implementer");
+        assert_eq!(error["window"], "per_branch");
+        assert_eq!(error["unit"], "usd");
+        assert_eq!(error["limit"], 0.3);
+        assert_eq!(error["spent"], 0.4);
+        assert_eq!(error["sessionId"], SESSION);
+
+        // The ledger holds exactly turn 1, at its exact microdollar cost.
+        let store = ah_local_db::SpendLedgerStore::new(database.pool());
+        let entries = store
+            .session_entries("org-spend-turn", SESSION)
+            .await
+            .expect("the session's entries read");
+        assert_eq!(entries.len(), 1, "only the admitted turn is recorded");
+        assert_eq!(entries[0].turn.cost_microdollars, Some(400_000));
+        assert_eq!(entries[0].turn.usage.uncached_input, 100_000);
+        assert_eq!(entries[0].turn.usage.output, 20_000);
+        assert_eq!(entries[0].turn.request_id, "req-turn-1");
+    }
+
+    /// Negative control: a cap above turn 1 and turn 2 combined admits both
+    /// turns, and neither raises a signal.
+    #[tokio::test]
+    async fn test_proxy_finishes_in_flight_turn_then_trips_breaker_on_next_turn_negative_control() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let upstream = SseUpstream::start().await;
+        let (proxy, _database, api_key) = gated_session(dir.path(), &upstream, 10_000_000).await;
+        for request_id in ["req-wide-1", "req-wide-2"] {
+            let response = proxy
+                .proxy_request(turn(&api_key, request_id))
+                .await
+                .expect("the turn is served");
+            assert_eq!(
+                response.status, 200,
+                "{request_id} is admitted under the cap"
+            );
+            assert!(
+                response.spend_signals.is_empty(),
+                "{request_id} raises no signal"
+            );
+        }
+        assert_eq!(
+            upstream.upstream_requests(),
+            2,
+            "both turns reached the upstream"
+        );
     }
 }

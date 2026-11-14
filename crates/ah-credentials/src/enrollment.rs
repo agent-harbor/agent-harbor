@@ -1023,6 +1023,7 @@ mod tests {
             autonomy: AutonomyLevel::StoredFactors,
             enroll: vec![EnrollFactor::Totp],
         };
+        #[cfg_attr(not(unix), allow(unused_variables))]
         let path = persist_intent(dir.path(), &intent).unwrap();
         #[cfg(unix)]
         {

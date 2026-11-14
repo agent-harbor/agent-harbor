@@ -31,9 +31,12 @@ ah-ipc = { workspace = true }
 ah-llm-cost = { workspace = true }
 ah-local-db = { workspace = true }
 ah-proc-contain = { workspace = true }
+ah-process-output = { workspace = true }
+ah-recovery-capability = { workspace = true }
 ah-repo = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 ah-rest-client = { workspace = true }
+ah-vault = { workspace = true }
 ah-workflows = { workspace = true }
 anyhow = { workspace = true }
 async-stream = "0.3"

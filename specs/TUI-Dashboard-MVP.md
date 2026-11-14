@@ -1,7 +1,7 @@
 ---
 title: TUI Dashboard MVP
 status: draft
-last_updated: 2026-02-19
+last_updated: 2026-10-21
 ---
 
 # TUI Dashboard MVP
@@ -110,12 +110,14 @@ Implementation tracking and verification live in `TUI-Dashboard-UX.plan.org`.
 
 ### R8: Repository path selector clarity
 
-✅ **Implemented (core)** — `RepositorySelectorViewModel` with fuzzy search, sort orders, and virtual scrolling.
+The repository dialog is an instance of the [picker dialog](TUI-PRD.md#picker-dialog); its filter, keys, mouse and disabled items are the picker's (TPK-AREQ1 to TPK-AREQ5), and the requirements below are what it adds.
+
+✅ **Implemented (core)** — the repository dialog as a picker instance (`repository_picker`) with fuzzy search, sort orders, and virtual scrolling.
 
 - Repository selection MUST accept manually typed directory paths.
 - While typing a filesystem path, the modal SHOULD show available child directories for the current path level.
 - Temporary/stale path noise (for example under `/tmp`) SHOULD be filtered from default enumerated repository lists.
-- ✅ **Implemented**: Fuzzy search across repository name, path, and remote URL with exact-substring and character-by-character matching. Sort orders: RecentFirst (default), Alphabetical, ByPath, ByRelevance.
+- ✅ **Implemented**: Fuzzy search across repository name, path, and remote URL (matching as TPK-AREQ2 defines it). Sort orders: RecentFirst (default), Alphabetical, ByPath, ByRelevance.
 - Pin-first sorting is implemented in metadata-backed selector paths; current dashboard integration
   uses the simple repository enumerator path where pin metadata is not yet surfaced.
 
@@ -134,6 +136,28 @@ Implementation tracking and verification live in `TUI-Dashboard-UX.plan.org`.
 - Stop action MUST send an interrupt (Ctrl+C) only; it must not hard-terminate sessions.
 - Clear action MUST force-terminate task sessions/windows and remove the card.
 - Clearing tasks and exiting the dashboard MUST best-effort clean up AH tmux windows and AH task sessions to prevent orphan buildup.
+
+### R11: Managers row and inbox navigation (☐ proposed 2026-10-21)
+
+- A one-line row above the cards lists the live manager sessions — the fleet manager
+  first, then each campaign manager — with alias, plan progress and state, as the
+  WebUI [managers strip](WebUI-PRD.md#managers-strip). Enter on a manager opens its
+  session; `a` attaches to it in a new multiplexer window
+  (`ah session attach @<alias> --split none`).
+- `keys:inbox-next` / `keys:inbox-prev` (`Alt+]` / `Alt+[`) walk the inbox order
+  (Next / Prev) through the waiting items, focusing or following each item's session
+  at its question, as the session TUI does
+  ([Inbox-Prioritization.md → Navigation](Inbox-Prioritization.md#navigation-prev-and-next-beside-the-bell)).
+
+### R12: Tree view of live work (☐ proposed 2026-10-23)
+
+- A dashboard view toggle (`keys:toggle-tree-view`, `F5`) replaces the card grid
+  with the tree of live work: managers, the fleet agents they started, their
+  sub-sessions, and observed third-party sub-agents
+  ([CLI/session.md → Observed sub-agents](CLI/session.md#observed-sub-agents)).
+  Each row shows state and an inbox badge; Enter follows that session, per the
+  session TUI's navigation order
+  ([Agent-Activity-TUI-PRD.md → Inbox and progress in the status line](Agent-Activity-TUI-PRD.md#inbox-and-progress-in-the-status-line)).
 
 ## Verification
 

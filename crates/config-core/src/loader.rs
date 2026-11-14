@@ -20,32 +20,45 @@ fn toml_to_json(t: toml::Value) -> J {
     serde_json::to_value(t).expect("TOML->JSON conversion should not fail")
 }
 
+/// The configuration schema as JSON, built once per process: the document
+/// [`compiled_schema`] validates with, and the one [`crate::cli_value`] reads a
+/// key's value types from.
+pub(crate) fn schema_json() -> &'static J {
+    use std::sync::OnceLock;
+
+    static SCHEMA: OnceLock<J> = OnceLock::new();
+    SCHEMA.get_or_init(|| {
+        let rs = schemars::schema_for!(crate::schema::SchemaRoot);
+        serde_json::to_value(rs).unwrap()
+    })
+}
+
 /// The compiled configuration schema, built once per process.
 fn compiled_schema() -> &'static jsonschema::JSONSchema {
     use jsonschema::{Draft, JSONSchema};
     use std::sync::OnceLock;
 
-    static SCHEMA: OnceLock<J> = OnceLock::new();
-    let schema = SCHEMA.get_or_init(|| {
-        let rs = schemars::schema_for!(crate::schema::SchemaRoot);
-        serde_json::to_value(rs).unwrap()
-    });
-
     static VALIDATOR: OnceLock<JSONSchema> = OnceLock::new();
     VALIDATOR.get_or_init(|| {
         JSONSchema::options()
             .with_draft(Draft::Draft202012)
-            .compile(schema)
+            .compile(schema_json())
             .expect("Schema compilation should not fail")
     })
 }
 
-/// Validate JSON against the configuration schema
+/// Validate JSON against the configuration schema.
+///
+/// The error is built from [`schema_faults`], so it names each failing key and
+/// a schema-derived reason and never quotes a value: `jsonschema`'s own
+/// `Display` embeds the instance, which is where a secret would be.
 pub fn validate_against_schema(v: &J) -> Result<()> {
-    let validation_result = compiled_schema().validate(v);
-    if let Err(errors) = validation_result {
-        let error_msg = errors.map(|e| e.to_string()).collect::<Vec<_>>().join("\n  - ");
-        anyhow::bail!("Config schema validation failed:\n  - {}", error_msg);
+    let faults = schema_faults(v);
+    if !faults.is_empty() {
+        anyhow::bail!(
+            "Config schema validation failed: {}",
+            crate::LayerFault::join(&faults)
+        );
     }
 
     Ok(())
@@ -177,6 +190,7 @@ pub fn parse_layer(content: &str, scope: crate::Scope) -> Result<Layer, Vec<crat
 
     let mut faults = retired_key_faults(&json);
     faults.extend(reserved_extension_name_faults(&json));
+    faults.extend(status_bar_template_faults(&json));
     faults.extend(schema_faults(&json));
     if !faults.is_empty() {
         return Err(faults);
@@ -244,6 +258,18 @@ fn collect_leaf_paths(value: &J, prefix: String, out: &mut Vec<String>) {
 /// that does not say why, or configure nothing at all.
 pub fn reserved_extension_name_faults(json: &J) -> Vec<crate::LayerFault> {
     ah_config_types::extensions::reserved_name_faults(json)
+        .into_iter()
+        .map(|(key, problem)| crate::LayerFault::Key { key, problem })
+        .collect()
+}
+
+/// Faults for the status row's templates and drop order
+/// (`ah_config_types::status_bar_template::layer_faults`,
+/// `specs/Session-Viewer-Status-Bar.md` SVSB-AREQ8): a template naming an
+/// unknown widget, a second `{spacer}` or text outside braces is a
+/// configuration error the layer's warning names, with its file.
+pub fn status_bar_template_faults(json: &J) -> Vec<crate::LayerFault> {
+    ah_config_types::status_bar_template::layer_faults(json)
         .into_iter()
         .map(|(key, problem)| crate::LayerFault::Key { key, problem })
         .collect()

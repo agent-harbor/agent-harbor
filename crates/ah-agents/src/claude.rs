@@ -212,6 +212,19 @@ async fn materialize_macos_keychain_credentials(session_home: &Path) -> AgentRes
     Ok(true)
 }
 
+/// How Claude Code records an approved `ANTHROPIC_API_KEY` in
+/// `customApiKeyResponses.approved`: the trimmed key's last 20 characters
+/// (`e.trim().slice(-20)`, Claude Code 2.1.300). An approval holding the whole
+/// key matches only keys of at most 20 characters. `None` for a blank key.
+fn claude_api_key_approval(key: &str) -> Option<String> {
+    let key = key.trim();
+    if key.is_empty() {
+        return None;
+    }
+    let skip = key.chars().count().saturating_sub(20);
+    Some(key.chars().skip(skip).collect())
+}
+
 fn launch_env_value(config: &AgentLaunchConfig, key: &str) -> Option<String> {
     config
         .env_vars
@@ -295,6 +308,36 @@ pub fn stored_claude_setup_token() -> Option<String> {
     let token = raw.trim().to_string();
     (!token.is_empty()).then_some(token)
 }
+
+/// The access token of the stored claude.ai account a launch selected and
+/// projected for a process that is not Claude Code itself (an ACP adapter such
+/// as `claude-agent-acp`, which runs Claude Code with its own environment and
+/// does not read [`AH_CLAUDE_CREDENTIALS_JSON_FILE_ENV`];
+/// `specs/ACP.md` § "Credentials").
+///
+/// `None` when `config` names no projected credential file in its own
+/// environment. The token is refreshed first when it has expired, as for
+/// Claude Code's own launch. The caller hands it to the process as
+/// `ANTHROPIC_AUTH_TOKEN` and removes every other spelling of the credential
+/// ([`crate::llm_credentials::CLAUDE_API_KEY_ROLE`]), as
+/// [`ClaudeAgent::prepare_launch`] does for a selected account; the refresh
+/// token stays in the projection home and never reaches the process.
+pub async fn selected_account_access_token(
+    config: &AgentLaunchConfig,
+) -> AgentResult<Option<String>> {
+    let selected = config
+        .env_vars
+        .iter()
+        .any(|(key, value)| key == AH_CLAUDE_CREDENTIALS_JSON_FILE_ENV && !value.trim().is_empty());
+    if !selected {
+        return Ok(None);
+    }
+    projected_claude_auth_token(config).await
+}
+
+/// The variable naming a selected account's projected Claude credential file
+/// ([`selected_account_access_token`]).
+pub const PROJECTED_CREDENTIALS_FILE_ENV: &str = AH_CLAUDE_CREDENTIALS_JSON_FILE_ENV;
 
 async fn projected_claude_auth_token(config: &AgentLaunchConfig) -> AgentResult<Option<String>> {
     let Some(path) = launch_env_value(config, AH_CLAUDE_CREDENTIALS_JSON_FILE_ENV) else {
@@ -520,7 +563,8 @@ async fn refresh_oauth_token_if_expired_at(
 
 impl ClaudeAgent {
     pub fn new() -> Self {
-        let resolved = binary_resolver::resolve_preferred_binary("claude", "AH_CLAUDE_BINARY");
+        let resolved =
+            binary_resolver::resolve_agent_binary(ah_domain_types::AgentSoftware::Claude);
         match resolved.source {
             ResolvedBinarySource::EnvOverride | ResolvedBinarySource::UserPreferred => {
                 info!(
@@ -654,7 +698,12 @@ impl ClaudeAgent {
     /// Set up Claude Code configuration to skip onboarding screens
     /// This creates a comprehensive .claude.json configuration file based on
     /// scripts/manual-test-agent-start.py _create_claude_config function
-    async fn setup_onboarding_skip(&self, home_dir: &Path, repo_dir: &Path) -> AgentResult<()> {
+    async fn setup_onboarding_skip(
+        &self,
+        home_dir: &Path,
+        repo_dir: &Path,
+        api_key: Option<&str>,
+    ) -> AgentResult<()> {
         use std::time::SystemTime;
 
         debug!("Setting up Claude onboarding skip configuration");
@@ -689,13 +738,12 @@ impl ClaudeAgent {
         // dialog still appears. See `claude_project_key`.
         let project_key = claude_project_key(repo_dir);
 
-        // Include the actual API key in the approved list so Claude Code
-        // doesn't show the "Do you want to use this API key?" dialog.
-        let config_api_key_approved: Vec<String> = std::env::var("ANTHROPIC_API_KEY")
-            .ok()
-            .filter(|k| !k.is_empty())
-            .map(|k| vec![k])
-            .unwrap_or_default();
+        // Approve the launch's API key so Claude Code doesn't show the "Do you
+        // want to use this API key?" dialog. This home is AH-owned (isolated
+        // launches only), and the approval is recorded the way Claude Code
+        // records it itself (`claude_api_key_approval`).
+        let config_api_key_approved: Vec<String> =
+            api_key.and_then(claude_api_key_approval).into_iter().collect();
 
         // Create comprehensive configuration matching manual-test-agent-start.py
         let config = serde_json::json!({
@@ -962,7 +1010,16 @@ impl AgentExecutor for ClaudeAgent {
                 "Creating Claude configuration to skip onboarding in {:?}",
                 config.home_dir
             );
-            self.setup_onboarding_skip(&config.home_dir, &config.working_dir).await?;
+            // The key the launch hands Claude Code as `ANTHROPIC_API_KEY`: a
+            // configured one (applied at the command boundary below), else
+            // one in the launch or inherited environment. A placeholder goes
+            // to `ANTHROPIC_AUTH_TOKEN` instead, which needs no approval.
+            let api_key = match config.credential() {
+                crate::llm_credentials::AgentCredential::Configured(key) => Some(key),
+                _ => launch_env_value(&config, "ANTHROPIC_API_KEY"),
+            };
+            self.setup_onboarding_skip(&config.home_dir, &config.working_dir, api_key.as_deref())
+                .await?;
         }
 
         // If a snapshot hook is requested, give Claude a PostToolUse hook that
@@ -984,10 +1041,19 @@ impl AgentExecutor for ClaudeAgent {
         // document with the snapshot hook.
         let mut session_only_settings: Option<String> = None;
         let mut hook_settings: Option<serde_json::Value> = None;
-        if let Some(snapshot_cmd) = &config.snapshot_cmd {
-            // Build the snapshot command with recorder socket parameter if available
-            let full_snapshot_cmd = crate::snapshot::build_snapshot_command(snapshot_cmd);
-            hook_settings = Some(snapshot_hook_settings(&full_snapshot_cmd));
+        // The turn-boundary hooks only notify the recorder; the PostToolUse
+        // snapshot hook exists only when continuous snapshots were opted into
+        // (`config.snapshot_cmd`), so a launch with `--fs-snapshots disable`
+        // or none never snapshots from a hook.
+        let activity_cmd =
+            config.activity_cmd.as_deref().map(crate::snapshot::build_snapshot_command);
+        let snapshot_cmd =
+            config.snapshot_cmd.as_deref().map(crate::snapshot::build_snapshot_command);
+        if activity_cmd.is_some() || snapshot_cmd.is_some() {
+            hook_settings = Some(snapshot_hook_settings(
+                activity_cmd.as_deref(),
+                snapshot_cmd.as_deref(),
+            ));
         }
         if let Some(compaction) = &config.compaction {
             let observer =
@@ -1003,8 +1069,13 @@ impl AgentExecutor for ClaudeAgent {
         // the hooks above in host-home mode, and the monitor bootstrap's allow
         // rule below in every mode.
         let mut process_settings: Option<serde_json::Value> = None;
+        // A launch with a tool allow-list loads NO settings file
+        // (`--setting-sources ""`, below), so its hooks travel with the
+        // process settings like a host-home launch's do.
+        let tool_allow_list =
+            config.allowed_tools.as_deref().map(ClaudeToolAllowList::new).transpose()?;
         if let Some(settings) = hook_settings {
-            if using_custom_home {
+            if using_custom_home && tool_allow_list.is_none() {
                 let settings_json = serde_json::to_string_pretty(&settings).map_err(|e| {
                     AgentError::ConfigCreationFailed(format!(
                         "Failed to serialize Claude settings.json: {}",
@@ -1057,6 +1128,12 @@ impl AgentExecutor for ClaudeAgent {
                 rule,
             );
         }
+        // The per-task tool allow-list's rules and refusing default mode
+        // (`ClaudeToolAllowList`), for this process only.
+        if let Some(allow_list) = &tool_allow_list {
+            allow_list
+                .apply_to_settings(process_settings.get_or_insert_with(|| serde_json::json!({})));
+        }
         // A remote-mode launch on a login the proxy holds (decision Q44):
         // Claude Code prefers an `apiKeyHelper` to its stored claude.ai login
         // (2.1.300 drops the stored login whenever a helper is configured),
@@ -1066,6 +1143,42 @@ impl AgentExecutor for ClaudeAgent {
         // helper as none, so an empty one here unsets theirs for this
         // process only. A managed (policy) helper still wins; the proxy
         // replaces whatever credential it produces.
+        // The agent-reported cache source (`specs/Inbox-Prioritization.md`
+        // § "Sources, in order of precedence"): Claude Code 2.1.251 and
+        // later reports its main conversation's prompt cache to its status
+        // line, so the launch runs Agent Harbor's status-line command, which
+        // forwards the report and prints the user's own status line. It goes
+        // in the process settings, which outrank the user's, the project's
+        // and the local ones, so a status line configured there cannot hide
+        // it; that one is handed to ours to run. An older Claude Code reports
+        // nothing and is launched unchanged.
+        let mut status_line_chain: Option<String> = None;
+        if let Some(status_line_cmd) = &config.status_line_cmd {
+            if self.reports_prompt_cache().await {
+                // A tool allow-list launch loads no settings file
+                // (`--setting-sources ""`), so Claude Code would run no status
+                // line of the user's there, and none is chained.
+                let user = tool_allow_list.is_none().then(|| user_status_line(&config)).flatten();
+                let mut setting = serde_json::json!({
+                    "type": "command",
+                    "command": status_line_cmd,
+                });
+                if let Some(user) = &user {
+                    for key in ["padding", "refreshInterval"] {
+                        if let Some(value) = user.get(key) {
+                            setting[key] = value.clone();
+                        }
+                    }
+                }
+                status_line_chain = user
+                    .as_ref()
+                    .and_then(|user| user.get("command"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string);
+                process_settings.get_or_insert_with(|| serde_json::json!({}))["statusLine"] =
+                    setting;
+            }
+        }
         if config.credential_helpers_disabled {
             process_settings.get_or_insert_with(|| serde_json::json!({}))["apiKeyHelper"] =
                 serde_json::json!("");
@@ -1099,10 +1212,7 @@ impl AgentExecutor for ClaudeAgent {
         // directory of this launch (`crate::resumed_session`).
         if let Some(source) = crate::resumed_session::seeded_session_file(&config)? {
             let source = source.as_path();
-            let claude_dir = crate::resumed_session::child_env(&config, "CLAUDE_CONFIG_DIR")
-                .unwrap_or_else(|| {
-                    crate::resumed_session::child_home(&config, using_custom_home).join(".claude")
-                });
+            let claude_dir = crate::resumed_session::claude_config_dir(&config, using_custom_home);
             let carried = crate::resumed_session::carry_claude_session(
                 source,
                 &claude_dir,
@@ -1129,6 +1239,11 @@ impl AgentExecutor for ClaudeAgent {
             cmd.env("HOME", &config.home_dir);
             cmd.env("USERPROFILE", &config.home_dir);
             cmd.env("XDG_CONFIG_HOME", config.home_dir.join(".config"));
+            // The isolated home's `.claude` is the agent's configuration, not
+            // an inherited `CLAUDE_CONFIG_DIR` (the operator's); a launch that
+            // names one in its own environment still sets it below.
+            // `resumed_session::claude_config_dir` makes the same choice.
+            cmd.env_remove("CLAUDE_CONFIG_DIR");
         }
 
         // Set current directory — as the OS cwd AND as `$PWD`, because Claude
@@ -1252,7 +1367,10 @@ impl AgentExecutor for ClaudeAgent {
             }
         }
 
-        if config.unrestricted
+        if let Some(allow_list) = &tool_allow_list {
+            allow_list.refuse_widening_passthrough(&config.passthrough_args)?;
+            allow_list.push_args(&mut cmd);
+        } else if config.unrestricted
             && !crate::passthrough_args::contains_option(
                 &config.passthrough_args,
                 &crate::passthrough_args::DANGEROUSLY_SKIP_PERMISSIONS,
@@ -1286,8 +1404,20 @@ impl AgentExecutor for ClaudeAgent {
             .as_ref()
             .and_then(|launch| launch.conversation_id.as_deref())
         {
-            cmd.arg("--session-id");
-            cmd.arg(conversation_id);
+            // A launch that resumes this very conversation (a live agent
+            // upgrade restarting the agent on a newer executable,
+            // `specs/Live-Upgrades.md` § Stop and resume) pins and forks
+            // nothing: `claude --resume <id>` continues the session under the
+            // id the launcher already pinned, which is what the proxy's
+            // `X-Claude-Code-Session-Id` correlation needs.
+            let resumes_this_conversation =
+                crate::passthrough_args::claude_in_place_resume_id(&config.passthrough_args)
+                    .as_deref()
+                    == Some(conversation_id);
+            if !resumes_this_conversation {
+                cmd.arg("--session-id");
+                cmd.arg(conversation_id);
+            }
 
             // Claude Code refuses `--session-id` together with a passthrough
             // `--resume`/`--continue` unless `--fork-session` is also given
@@ -1299,7 +1429,8 @@ impl AgentExecutor for ClaudeAgent {
             // session's id and the LLM proxy's `X-Claude-Code-Session-Id`
             // correlation is preserved. Skip it if the operator already passed
             // `--fork-session`.
-            if crate::passthrough_args::claude_resumes_or_continues(&config.passthrough_args)
+            if !resumes_this_conversation
+                && crate::passthrough_args::claude_resumes_or_continues(&config.passthrough_args)
                 && !crate::passthrough_args::contains_option(
                     &config.passthrough_args,
                     &crate::passthrough_args::CLAUDE_FORK_SESSION,
@@ -1356,6 +1487,12 @@ impl AgentExecutor for ClaudeAgent {
             cmd.arg("--settings");
             cmd.arg(settings_json);
         }
+        // The user's status line for ours to run; never one inherited from an
+        // enclosing launch.
+        match &status_line_chain {
+            Some(chain) => cmd.env(STATUS_LINE_CHAIN_ENV, chain),
+            None => cmd.env_remove(STATUS_LINE_CHAIN_ENV),
+        };
 
         // The operator's arguments after `--`, verbatim. They must precede the
         // `-- <prompt>` below, past which Claude parses nothing as an option.
@@ -1844,6 +1981,163 @@ impl CredentialAcquirer for ClaudeAgent {
 /// document (<https://code.claude.com/docs/en/settings>, "Permission settings"),
 /// creating the list when absent and never adding a rule twice. Only the allow
 /// list is touched: no permission mode, deny or ask rule changes.
+/// A per-task tool allow-list (`AgentLaunchConfig::allowed_tools`) as Claude
+/// Code enforces it.
+///
+/// Claude Code has three knobs, and the list needs all three
+/// (<https://docs.claude.com/en/docs/claude-code/iam#configuring-permissions>,
+/// `claude --help`), because none of them alone bounds a session:
+///
+/// - `--tools <names>` sets which BUILT-IN tools exist at all. A built-in that
+///   is not named is not offered to the model and a call to it answers "No
+///   such tool available". It does not cover MCP tools and takes no rule.
+/// - `permissions.allow` rules (in the `--settings` document, not
+///   `--allowedTools`, whose parser cuts a rule at a `)` inside its content)
+///   say which calls are allowed: a tool name, a path-scoped rule such as
+///   `Edit(./report/**)`, or an MCP tool `mcp__<server>__<tool>`.
+/// - `--permission-mode dontAsk` refuses every call no rule allows, without
+///   asking anyone. Without it the default mode would prompt, and under
+///   `--print` a prompt is a denial only by accident.
+///
+/// And one closure: `--setting-sources ""` loads no settings FILE. Allow rules
+/// from every source are merged, so a user-level or project-level
+/// `permissions.allow` (a developer's own home in host-home mode, or a
+/// `.claude/settings.json` committed to the repository the agent works on)
+/// would otherwise widen the list. Measured with Claude Code 2.1.310: a user
+/// settings file allowing `Write` let a dontAsk session with
+/// `Edit(./report/**)` write outside `report/`; with `--setting-sources ""` the
+/// same write was refused. Managed (policy) settings still apply; they are the
+/// host administrator's.
+///
+/// A path-scoped `Edit(...)` rule governs every built-in that edits files
+/// (Claude Code checks a `Write` against `Edit` rules: a `Write(...)` rule
+/// never matched in the same measurement), so an `Edit` entry makes both
+/// `Edit` and `Write` exist while the rule decides where they may write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ClaudeToolAllowList {
+    /// Every entry, verbatim, as an allow rule.
+    rules: Vec<String>,
+    /// The built-in tools `--tools` makes exist, in first-mention order.
+    builtins: Vec<String>,
+}
+
+/// The passthrough options a tool allow-list refuses: each one can widen
+/// what the session may do past the list (bypass the prompts, change the
+/// mode, add allow rules or tools, or load settings files).
+const CLAUDE_ALLOW_LIST_WIDENING_OPTIONS: &[&str] = &[
+    "dangerously-skip-permissions",
+    "permission-mode",
+    "allowedTools",
+    "allowed-tools",
+    "disallowedTools",
+    "disallowed-tools",
+    "tools",
+    "settings",
+    "setting-sources",
+    "add-dir",
+    "mcp-config",
+    "agents",
+    "plugin-dir",
+];
+
+impl ClaudeToolAllowList {
+    fn new(entries: &[String]) -> AgentResult<Self> {
+        let mut builtins: Vec<String> = Vec::new();
+        let mut push = |name: &str| {
+            if !builtins.iter().any(|known| known == name) {
+                builtins.push(name.to_string());
+            }
+        };
+        for entry in entries {
+            let entry = entry.trim();
+            if entry.starts_with("mcp__") {
+                // An MCP tool: allowed by its rule alone; `--tools` does not
+                // govern MCP servers. A name with nothing after the server
+                // (`mcp__codetracer`) allows every tool of that server.
+                if entry.len() == "mcp__".len()
+                    || !entry.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                {
+                    return Err(AgentError::ConfigurationError(format!(
+                        "allowed tool {entry:?} is not an MCP tool name (mcp__<server>__<tool>)"
+                    )));
+                }
+                continue;
+            }
+            let name = entry.split_once('(').map_or(entry, |(name, _)| name);
+            let well_formed = !name.is_empty()
+                && name.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+                && name.chars().all(|c| c.is_ascii_alphanumeric())
+                && (name.len() == entry.len() || entry.ends_with(')'));
+            if !well_formed {
+                return Err(AgentError::ConfigurationError(format!(
+                    "allowed tool {entry:?} is neither a Claude Code tool name, a rule \
+                     `Tool(specifier)`, nor an MCP tool name"
+                )));
+            }
+            push(name);
+            if name == "Edit" {
+                push("Write");
+            }
+        }
+        Ok(Self {
+            rules: entries.iter().map(|entry| entry.trim().to_string()).collect(),
+            builtins,
+        })
+    }
+
+    /// Add the list's allow rules and the refusing default mode to the
+    /// process settings document (`--settings`).
+    fn apply_to_settings(&self, settings: &mut serde_json::Value) {
+        for rule in &self.rules {
+            add_permission_allow_rule(settings, rule.clone());
+        }
+        if let Some(settings) = settings.as_object_mut() {
+            let permissions =
+                settings.entry("permissions").or_insert_with(|| serde_json::json!({}));
+            if let Some(permissions) = permissions.as_object_mut() {
+                permissions.insert("defaultMode".to_string(), serde_json::json!("dontAsk"));
+            }
+        }
+    }
+
+    /// The command-line half: the built-ins that exist, the refusing mode,
+    /// no settings file, and no MCP server but the session's own.
+    ///
+    /// `--strict-mcp-config` makes Claude Code load MCP servers from the
+    /// `--mcp-config` file the launcher writes under the session's home (the
+    /// task's Extensions and Agent Harbor's own servers) and from nowhere else:
+    /// not the user-scope servers of the home's `.claude.json`, not a
+    /// repository's `.mcp.json`. With Claude Code 2.1.310 `--setting-sources
+    /// ""` happened to keep those servers out too, and either flag alone did
+    /// (measured by `tests/extension-mcp-session-config`, with both removed
+    /// they started and were offered); this one states the intent directly, so
+    /// the bound does not rest on how a later Claude Code scopes its settings
+    /// sources.
+    fn push_args(&self, cmd: &mut tokio::process::Command) {
+        cmd.arg("--tools").arg(self.builtins.join(","));
+        cmd.arg("--permission-mode").arg("dontAsk");
+        cmd.arg("--setting-sources").arg("");
+        cmd.arg("--strict-mcp-config");
+    }
+
+    /// Refuse operator passthrough that would widen the list.
+    fn refuse_widening_passthrough(&self, passthrough: &[String]) -> AgentResult<()> {
+        for arg in passthrough {
+            let Some(option) = arg.strip_prefix("--") else {
+                continue;
+            };
+            let option = option.split_once('=').map_or(option, |(name, _)| name);
+            if CLAUDE_ALLOW_LIST_WIDENING_OPTIONS.contains(&option) {
+                return Err(AgentError::ConfigurationError(format!(
+                    "--{option} cannot be passed to Claude Code with a tool allow-list: \
+                     it can widen what the session may do past the list"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 fn add_permission_allow_rule(settings: &mut serde_json::Value, rule: String) {
     let Some(settings) = settings.as_object_mut() else {
         return;
@@ -1861,18 +2155,144 @@ fn add_permission_allow_rule(settings: &mut serde_json::Value, rule: String) {
     }
 }
 
-/// The Claude Code settings that run `snapshot_cmd` after every file-changing
-/// tool call. `|| true` keeps a failed snapshot from failing the tool call.
-fn snapshot_hook_settings(snapshot_cmd: &str) -> serde_json::Value {
-    serde_json::json!({
-        "hooks": {
-            "Stop": [{ "hooks": [{ "type": "command",
-                "command": format!("{} --activity awaiting-input || true", snapshot_cmd),
-                "timeout": 10 }] }],
-            "UserPromptSubmit": [{ "hooks": [{ "type": "command",
-                "command": format!("{} --activity resumed || true", snapshot_cmd),
-                "timeout": 10 }] }],
-            "PostToolUse": [
+/// The environment variable that hands the user's own status-line command to
+/// Agent Harbor's (`ah agent status-line`), which runs it and prints its
+/// output: a variable rather than an argument, so the command needs no
+/// quoting for the shell Claude Code runs the status line in.
+pub const STATUS_LINE_CHAIN_ENV: &str = "AH_CLAUDE_STATUS_LINE_CHAIN";
+
+/// The first Claude Code release whose status-line input carries
+/// `prompt_cache` (<https://code.claude.com/docs/en/statusline#prompt-cache-fields>).
+const PROMPT_CACHE_STATUS_LINE_SINCE: semver::Version = semver::Version::new(2, 1, 251);
+
+impl ClaudeAgent {
+    /// Whether this Claude Code reports its prompt cache to its status line.
+    /// A version that cannot be read is not assumed to.
+    async fn reports_prompt_cache(&self) -> bool {
+        match self.detect_version().await {
+            Ok(version) => semver::Version::parse(&version.version)
+                .is_ok_and(|version| version >= PROMPT_CACHE_STATUS_LINE_SINCE),
+            Err(error) => {
+                debug!(%error, "Claude Code's version is unknown; no status-line cache report");
+                false
+            }
+        }
+    }
+}
+
+/// The status line Claude Code would run without Agent Harbor's: the
+/// `statusLine` of the local settings, else the project's, else the user's
+/// (each later one overriding the earlier, as Claude Code merges them,
+/// <https://code.claude.com/docs/en/settings#settings-precedence>). The
+/// documents are those [`ah_recorder::claude_code_settings`] enumerates for
+/// the launch's home and working directory. A managed (policy) status line
+/// outranks the process settings, so Claude Code runs that one and never
+/// ours; it is not chained.
+fn user_status_line(
+    config: &AgentLaunchConfig,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    use ah_recorder::claude_code_settings as settings;
+    let home = config.home_dir.clone();
+    // The environment Claude Code will see: the launch's own variables over
+    // this process's, except that an isolated launch drops an inherited
+    // `CLAUDE_CONFIG_DIR` (`prepare_launch`), so only one the launch names
+    // itself counts there.
+    let isolated = config.uses_isolated_home();
+    let env = |name: &str| -> Option<std::ffi::OsString> {
+        let own = config
+            .env_vars
+            .iter()
+            .rev()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| std::ffi::OsString::from(value));
+        match name {
+            "HOME" => Some(home.clone().into_os_string()),
+            "CLAUDE_CONFIG_DIR" if isolated => own,
+            _ => own.or_else(|| std::env::var_os(name)),
+        }
+    };
+    // In the order Claude Code lets each override the one before: the user's
+    // document, the project's (`<cwd>/.claude/settings.json`), then the local
+    // ones (the git root's `settings.local.json`, then the cwd's).
+    let mut documents = Vec::new();
+    if let settings::SettingsSource::Json(path) =
+        settings::user_source(&env, Some(&config.working_dir))
+    {
+        documents.push(path);
+    }
+    let roots = settings::project_roots(Some(&config.working_dir), None);
+    if let Some(cwd) = roots.first() {
+        documents.push(cwd.join(".claude").join("settings.json"));
+    }
+    for root in roots.iter().rev() {
+        documents.push(root.join(".claude").join("settings.local.json"));
+    }
+    let mut found = None;
+    for path in documents {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(serde_json::Value::Object(mut map)) = serde_json::from_str(&text) else {
+            continue;
+        };
+        if let Some(serde_json::Value::Object(line)) = map.remove("statusLine") {
+            let is_command = line.get("type").and_then(serde_json::Value::as_str)
+                == Some("command")
+                && line.get("command").and_then(serde_json::Value::as_str).is_some();
+            if is_command {
+                found = Some(line);
+            }
+        }
+    }
+    found
+}
+
+/// The Claude Code hook settings of a launch: `activity_cmd` on turn
+/// boundaries (`Stop`, `UserPromptSubmit`; recorder notifications only), and
+/// `snapshot_cmd` after every file-changing tool call — present only when
+/// continuous snapshots are on. `|| true` keeps a failed hook from failing the
+/// turn or the tool call. Public so that the live-upgrade version probe
+/// (`ah-agent-activity`) wires the very hooks a launch installs to its own
+/// marker script.
+pub fn snapshot_hook_settings(
+    activity_cmd: Option<&str>,
+    snapshot_cmd: Option<&str>,
+) -> serde_json::Value {
+    let mut hooks = serde_json::Map::new();
+    if let Some(activity_cmd) = activity_cmd {
+        hooks.insert(
+            "Stop".to_string(),
+            serde_json::json!([{ "hooks": [{ "type": "command",
+                "command": format!("{} --activity awaiting-input || true", activity_cmd),
+                "timeout": 10 }] }]),
+        );
+        hooks.insert(
+            "UserPromptSubmit".to_string(),
+            serde_json::json!([{ "hooks": [{ "type": "command",
+                "command": format!("{} --activity resumed || true", activity_cmd),
+                "timeout": 10 }] }]),
+        );
+        // A sub-agent is open from its `Agent` call to its `SubagentStop` (LU-M5).
+        // The start names the call's tool_use_id; the stop names only the
+        // sub-agent, and the command reads the call from the parent transcript.
+        hooks.insert(
+            "PreToolUse".to_string(),
+            serde_json::json!([{ "matcher": "Agent",
+                "hooks": [{ "type": "command",
+                "command": format!("{} --subagent started || true", activity_cmd),
+                "timeout": 10 }] }]),
+        );
+        hooks.insert(
+            "SubagentStop".to_string(),
+            serde_json::json!([{ "hooks": [{ "type": "command",
+                "command": format!("{} --subagent stopped || true", activity_cmd),
+                "timeout": 10 }] }]),
+        );
+    }
+    if let Some(snapshot_cmd) = snapshot_cmd {
+        hooks.insert(
+            "PostToolUse".to_string(),
+            serde_json::json!([
                 {
                     "matcher": "^(Bash|Write|Edit|NotebookEdit|MultiEdit)$",
                     "hooks": [
@@ -1883,11 +2303,20 @@ fn snapshot_hook_settings(snapshot_cmd: &str) -> serde_json::Value {
                         }
                     ]
                 }
-            ]
-        }
-    })
+            ]),
+        );
+    }
+    serde_json::json!({ "hooks": hooks })
 }
 
+/// `prepare_launch` inspection: the command a launch would run, not run.
+///
+/// Stand-ins, and why: `binary_path` is `true`, or a script that only answers
+/// `--version` (`claude_reporting_version`), because what is under test is the
+/// argv, environment and settings the launch assembles, and the status-line
+/// tests must name a Claude Code version on each side of 2.1.251, which no
+/// single installed build can be. The real Claude Code runs in
+/// `tests/e2e-tests/launcher-commands` (`e2e_claude_code_status_line_feeds_cache_warmth`).
 #[cfg(test)]
 mod tests {
     use ah_domain_types::AgentOutputConfig;
@@ -1908,7 +2337,7 @@ mod tests {
             "Running claude_hooks_signal_stop_and_prompt_resume\n",
         )
         .unwrap();
-        let settings = snapshot_hook_settings("ah agent fs snapshot");
+        let settings = snapshot_hook_settings(Some("ah agent fs snapshot"), None);
         assert_eq!(
             settings["hooks"]["Stop"][0]["hooks"][0]["command"],
             "ah agent fs snapshot --activity awaiting-input || true"
@@ -1917,6 +2346,49 @@ mod tests {
             settings["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"],
             "ah agent fs snapshot --activity resumed || true"
         );
+    }
+
+    /// A sub-agent is reported from its `Agent` call (PreToolUse, matched to that
+    /// tool only) to its `SubagentStop` (LU-M5). Both hooks run the same activity
+    /// command as the turn boundaries, and only with one installed.
+    #[test]
+    fn claude_hooks_report_the_sub_agent_start_and_stop() {
+        let settings = snapshot_hook_settings(Some("ah agent fs snapshot"), None);
+        assert_eq!(settings["hooks"]["PreToolUse"][0]["matcher"], "Agent");
+        assert_eq!(
+            settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
+            "ah agent fs snapshot --subagent started || true"
+        );
+        assert_eq!(
+            settings["hooks"]["SubagentStop"][0]["hooks"][0]["command"],
+            "ah agent fs snapshot --subagent stopped || true"
+        );
+
+        let without = snapshot_hook_settings(None, None);
+        assert!(without["hooks"].get("SubagentStop").is_none(), "{without}");
+        assert!(without["hooks"].get("PreToolUse").is_none(), "{without}");
+    }
+
+    /// Continuous snapshots are opt-in: without a snapshot command the launch
+    /// installs the turn-boundary hooks only, never a `PostToolUse` snapshot
+    /// hook; with one, the hook runs that command after file-changing tools.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_post_tool_use_snapshot_hook_exists_only_when_snapshots_are_on() {
+        let off = snapshot_hook_settings(Some("ah agent fs snapshot"), None);
+        assert!(
+            off["hooks"].get("PostToolUse").is_none(),
+            "no snapshot hook without opt-in: {off}"
+        );
+        let on = snapshot_hook_settings(
+            Some("ah agent fs snapshot"),
+            Some("ah agent fs snapshot --fs-snapshots zfs"),
+        );
+        assert_eq!(
+            on["hooks"]["PostToolUse"][0]["hooks"][0]["command"],
+            "ah agent fs snapshot --fs-snapshots zfs || true"
+        );
+        assert!(on["hooks"].get("Stop").is_some(), "{on}");
     }
 
     #[cfg(unix)]
@@ -2344,6 +2816,8 @@ mod tests {
                 ("CLAUDE_CODE_OAUTH_TOKEN".to_string(), String::new()),
             ],
             snapshot_cmd: None,
+            activity_cmd: None,
+            status_line_cmd: None,
             mcp_servers: vec![],
             acp_binary: None,
             acp_stdio_command: None,
@@ -2358,6 +2832,7 @@ mod tests {
             passthrough_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
+            allowed_tools: None,
         };
 
         // This should fail because no credentials are available
@@ -2412,6 +2887,8 @@ mod tests {
             copy_credentials: false,
             env_vars: vec![],
             snapshot_cmd: None,
+            activity_cmd: None,
+            status_line_cmd: None,
             mcp_servers: vec![],
             acp_binary: None,
             acp_stdio_command: None,
@@ -2426,6 +2903,7 @@ mod tests {
             passthrough_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
+            allowed_tools: None,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2670,6 +3148,8 @@ mod tests {
             copy_credentials: false,
             env_vars: vec![],
             snapshot_cmd: None,
+            activity_cmd: None,
+            status_line_cmd: None,
             mcp_servers: vec![],
             acp_binary: None,
             acp_stdio_command: None,
@@ -2684,6 +3164,7 @@ mod tests {
             passthrough_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
+            allowed_tools: None,
         }
     }
 
@@ -2719,6 +3200,8 @@ mod tests {
                 copy_credentials: false,
                 env_vars: vec![],
                 snapshot_cmd: None,
+                activity_cmd: None,
+                status_line_cmd: None,
                 mcp_servers: vec![],
                 acp_binary: None,
                 acp_stdio_command: None,
@@ -2733,6 +3216,7 @@ mod tests {
                 passthrough_args: Vec::new(),
                 resumed_session_file: None,
                 credential_helpers_disabled: false,
+                allowed_tools: None,
             })
             .await
             .unwrap();
@@ -2775,7 +3259,6 @@ mod tests {
             .prepare_launch(
                 AgentLaunchConfig::new(temp_home.path())
                     .working_dir(temp_work.path())
-                    .api_key("test-key")
                     .copy_credentials(false)
                     .interactive(false)
                     .prompt("test"),
@@ -2784,15 +3267,60 @@ mod tests {
             .unwrap();
 
         let config = tokio::fs::read_to_string(&config_path).await.unwrap();
-        assert!(
-            config.contains("sk-ant-api03-review-secret-from-env"),
-            "test must exercise the API key persistence path"
+        let parsed: serde_json::Value = serde_json::from_str(&config).unwrap();
+        assert_eq!(
+            parsed["customApiKeyResponses"]["approved"],
+            serde_json::json!(["view-secret-from-env"]),
+            "test must exercise the API key persistence path: the approval is the \
+             key's last 20 characters, as Claude Code records it"
         );
         assert_eq!(
             mode_bits(&config_path),
             0o600,
             ".claude.json can contain ANTHROPIC_API_KEY and must be owner-only"
         );
+    }
+
+    /// FC4 UXFIX (HL15): an isolated launch's AH-owned `.claude.json`
+    /// approves the configured `ANTHROPIC_API_KEY` the way Claude Code records
+    /// an approval (the last 20 characters), or the interactive TUI stops at
+    /// "Do you want to use this API key?" for any key longer than 20.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn isolated_launch_approves_the_configured_api_key_as_claude_records_it() {
+        use crate::test_support::EnvVarGuard;
+        use tempfile::TempDir;
+
+        let _api_key_guard = EnvVarGuard::remove("ANTHROPIC_API_KEY");
+        let agent = ClaudeAgent {
+            binary_path: "true".to_string(),
+        };
+        let temp_home = TempDir::new().unwrap();
+        let temp_work = TempDir::new().unwrap();
+        let key = "sk-ant-api03-uxfix-configured-key-0123456789";
+        agent
+            .prepare_launch(
+                AgentLaunchConfig::new(temp_home.path())
+                    .working_dir(temp_work.path())
+                    .api_key(key)
+                    .copy_credentials(false)
+                    .interactive(true),
+            )
+            .await
+            .unwrap();
+        let config: serde_json::Value = serde_json::from_str(
+            &tokio::fs::read_to_string(temp_home.path().join(".claude.json")).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            config["customApiKeyResponses"]["approved"],
+            serde_json::json!([&key[key.len() - 20..]])
+        );
+        assert_eq!(
+            claude_api_key_approval("  short-key \n").as_deref(),
+            Some("short-key")
+        );
+        assert_eq!(claude_api_key_approval("   "), None);
     }
 
     /// Regression: the stdin wrapper should delete the temporary prompt file
@@ -2903,6 +3431,8 @@ mod tests {
             copy_credentials: false,
             env_vars: vec![],
             snapshot_cmd: None,
+            activity_cmd: None,
+            status_line_cmd: None,
             mcp_servers: vec![],
             acp_binary: None,
             acp_stdio_command: None,
@@ -2917,6 +3447,7 @@ mod tests {
             passthrough_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
+            allowed_tools: None,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2970,6 +3501,8 @@ mod tests {
                     .map(|value| ("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS".into(), value.into()))
                     .collect(),
                 snapshot_cmd: None,
+                activity_cmd: None,
+                status_line_cmd: None,
                 mcp_servers: vec![],
                 acp_binary: None,
                 acp_stdio_command: None,
@@ -2988,6 +3521,7 @@ mod tests {
                 passthrough_args: Vec::new(),
                 resumed_session_file: None,
                 credential_helpers_disabled: false,
+                allowed_tools: None,
             };
             let inherited_config = config.clone();
             let cmd = agent.prepare_launch(config).await.unwrap();
@@ -3012,6 +3546,246 @@ mod tests {
                 .and_then(|value| value.to_str());
             assert_eq!(value, configured.or(expected.map(|_| "456")));
         }
+    }
+
+    /// A per-task tool allow-list (`AgentLaunchConfig::allowed_tools`) is
+    /// mapped onto Claude Code's own three knobs and the permission bypass is
+    /// dropped, whatever `unrestricted` says: `--tools` names exactly the
+    /// built-ins (an `Edit(...)` rule also makes `Write` exist, since Claude
+    /// Code checks a write against `Edit` rules), every entry becomes an allow
+    /// rule in the process `--settings` document with `defaultMode: dontAsk`,
+    /// `--permission-mode dontAsk` refuses everything else, and
+    /// `--setting-sources ""` keeps settings files from adding rules.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn test_prepare_launch_with_a_tool_allow_list_bounds_the_session() {
+        use crate::test_support::EnvVarGuard;
+        use tempfile::TempDir;
+
+        let _guard = EnvVarGuard::remove("CLAUDE_CODE_OAUTH_TOKEN");
+        let agent = ClaudeAgent {
+            binary_path: "true".to_string(),
+        };
+        let temp_home = TempDir::new().unwrap();
+        let temp_work = TempDir::new().unwrap();
+        let mut config = AgentLaunchConfig::new(temp_home.path())
+            .api_key("test-key")
+            .unrestricted(true)
+            .allowed_tools(Some(vec![
+                "Read".to_string(),
+                "Grep".to_string(),
+                "Edit(./report/**)".to_string(),
+                "mcp__codetracer__trace_info".to_string(),
+            ]));
+        config.working_dir = temp_work.path().to_path_buf();
+        config.prompt = Some("test".to_string());
+        config.copy_credentials = false;
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args: Vec<String> =
+            cmd.as_std().get_args().map(|s| s.to_string_lossy().to_string()).collect();
+
+        assert!(
+            !args.iter().any(|a| a == "--dangerously-skip-permissions"),
+            "an allow-list launch must not bypass permissions: {args:?}"
+        );
+        let value_of =
+            |flag: &str| args.windows(2).find(|pair| pair[0] == flag).map(|pair| pair[1].clone());
+        assert_eq!(value_of("--tools").as_deref(), Some("Read,Grep,Edit,Write"));
+        assert_eq!(value_of("--permission-mode").as_deref(), Some("dontAsk"));
+        assert_eq!(value_of("--setting-sources").as_deref(), Some(""));
+        assert!(
+            args.iter().any(|a| a == "--strict-mcp-config"),
+            "an allow-list launch loads no MCP server but the session's own: {args:?}"
+        );
+        let settings: serde_json::Value =
+            serde_json::from_str(&value_of("--settings").expect("a --settings document"))
+                .expect("--settings is JSON");
+        let allow: Vec<&str> = settings["permissions"]["allow"]
+            .as_array()
+            .expect("an allow list")
+            .iter()
+            .filter_map(|rule| rule.as_str())
+            .collect();
+        for rule in [
+            "Read",
+            "Grep",
+            "Edit(./report/**)",
+            "mcp__codetracer__trace_info",
+        ] {
+            assert!(allow.contains(&rule), "{rule} missing from {allow:?}");
+        }
+        assert!(
+            !allow.contains(&"Write"),
+            "a bare Write rule would allow writing anywhere"
+        );
+        assert_eq!(settings["permissions"]["defaultMode"], "dontAsk");
+    }
+
+    /// An Extension's MCP server reaches an allow-listed session through the
+    /// session's own `--mcp-config` file under its home, and
+    /// `--strict-mcp-config` keeps every other MCP configuration out; a launch
+    /// without an allow-list keeps loading the agent's other MCP
+    /// configuration as before (no `--strict-mcp-config`).
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn test_an_allow_listed_launch_takes_mcp_servers_from_its_own_config_only() {
+        use crate::mcp_config::{McpServerConfig, McpTransportType};
+        use crate::test_support::EnvVarGuard;
+        use tempfile::TempDir;
+
+        let _guard = EnvVarGuard::remove("CLAUDE_CODE_OAUTH_TOKEN");
+        let agent = ClaudeAgent {
+            binary_path: "true".to_string(),
+        };
+        let server = McpServerConfig {
+            name: "probe".to_string(),
+            transport_type: McpTransportType::Stdio,
+            command: Some("/usr/bin/env".to_string()),
+            args: Some(vec!["true".to_string()]),
+            url: None,
+            env: None,
+            headers: None,
+            timeout: None,
+            tools: None,
+        };
+        for allow_listed in [true, false] {
+            let temp_home = TempDir::new().unwrap();
+            let temp_work = TempDir::new().unwrap();
+            let mut config = AgentLaunchConfig::new(temp_home.path())
+                .api_key("test-key")
+                .unrestricted(true)
+                .mcp_servers(vec![server.clone()]);
+            if allow_listed {
+                config = config.allowed_tools(Some(vec!["mcp__probe__probe".to_string()]));
+            }
+            config.working_dir = temp_work.path().to_path_buf();
+            config.prompt = Some("test".to_string());
+            config.copy_credentials = false;
+            let cmd = agent.prepare_launch(config).await.unwrap();
+            let args: Vec<String> =
+                cmd.as_std().get_args().map(|s| s.to_string_lossy().to_string()).collect();
+            let mcp_config = args
+                .windows(2)
+                .find(|pair| pair[0] == "--mcp-config")
+                .map(|pair| PathBuf::from(&pair[1]))
+                .unwrap_or_else(|| panic!("no --mcp-config in {args:?}"));
+            assert!(
+                mcp_config.starts_with(temp_home.path()),
+                "the session's MCP configuration is under its home, not the workspace: {mcp_config:?}"
+            );
+            let written: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&mcp_config).unwrap()).unwrap();
+            assert!(
+                written["mcpServers"]["probe"].is_object(),
+                "the server is registered under its own name, which mcp__probe__* names: {written}"
+            );
+            assert!(
+                !temp_work.path().join(".mcp.json").exists(),
+                "nothing is written into the workspace"
+            );
+            assert_eq!(
+                args.iter().any(|a| a == "--strict-mcp-config"),
+                allow_listed,
+                "--strict-mcp-config exactly when the launch is allow-listed: {args:?}"
+            );
+        }
+    }
+
+    /// An empty allow-list leaves Claude Code no built-in at all, and is
+    /// still a bounded launch (no permission bypass).
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn test_prepare_launch_with_an_empty_tool_allow_list_has_no_builtins() {
+        use crate::test_support::EnvVarGuard;
+        use tempfile::TempDir;
+
+        let _guard = EnvVarGuard::remove("CLAUDE_CODE_OAUTH_TOKEN");
+        let agent = ClaudeAgent {
+            binary_path: "true".to_string(),
+        };
+        let temp_home = TempDir::new().unwrap();
+        let mut config = AgentLaunchConfig::new(temp_home.path())
+            .api_key("test-key")
+            .allowed_tools(Some(Vec::new()));
+        config.copy_credentials = false;
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args: Vec<String> =
+            cmd.as_std().get_args().map(|s| s.to_string_lossy().to_string()).collect();
+        assert!(
+            !args.iter().any(|a| a == "--dangerously-skip-permissions"),
+            "{args:?}"
+        );
+        assert!(
+            args.windows(2).any(|pair| pair[0] == "--tools" && pair[1].is_empty()),
+            "{args:?}"
+        );
+    }
+
+    /// Operator passthrough that could widen the list is refused rather than
+    /// appended after it.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn test_prepare_launch_refuses_passthrough_that_widens_a_tool_allow_list() {
+        use crate::test_support::EnvVarGuard;
+        use tempfile::TempDir;
+
+        let _guard = EnvVarGuard::remove("CLAUDE_CODE_OAUTH_TOKEN");
+        let agent = ClaudeAgent {
+            binary_path: "true".to_string(),
+        };
+        for widening in [
+            "--dangerously-skip-permissions",
+            "--permission-mode=bypassPermissions",
+            "--allowedTools",
+            "--tools",
+            "--settings",
+            "--setting-sources",
+            "--mcp-config",
+        ] {
+            let temp_home = TempDir::new().unwrap();
+            let mut config = AgentLaunchConfig::new(temp_home.path())
+                .api_key("test-key")
+                .allowed_tools(Some(vec!["Read".to_string()]))
+                .passthrough_args(vec![widening.to_string(), "Bash".to_string()]);
+            config.copy_credentials = false;
+            let refused = agent.prepare_launch(config).await;
+            assert!(
+                matches!(&refused, Err(AgentError::ConfigurationError(message)) if message.contains("tool allow-list")),
+                "{widening} was not refused"
+            );
+        }
+    }
+
+    /// The list's entries are checked before launch: a malformed tool name
+    /// or MCP name is refused rather than passed on for Claude Code to read
+    /// some other way.
+    #[test]
+    fn test_claude_tool_allow_list_refuses_malformed_entries() {
+        for bad in [
+            "Read Write",
+            "Edit(./x",
+            "mcp__",
+            "mcp__a b",
+            "1Read",
+            "Bash;rm",
+        ] {
+            assert!(
+                ClaudeToolAllowList::new(&[bad.to_string()]).is_err(),
+                "{bad:?} was accepted"
+            );
+        }
+        let list = ClaudeToolAllowList::new(&[
+            "Glob".to_string(),
+            "Edit(//srv/report/**)".to_string(),
+            "Edit".to_string(),
+            "mcp__codetracer".to_string(),
+        ])
+        .expect("well-formed");
+        assert_eq!(list.builtins, vec!["Glob", "Edit", "Write"]);
     }
 
     /// Verifies `--dangerously-skip-permissions` is added when `unrestricted=true`
@@ -3061,6 +3835,8 @@ mod tests {
             copy_credentials: false,
             env_vars: vec![],
             snapshot_cmd: None,
+            activity_cmd: None,
+            status_line_cmd: None,
             mcp_servers: vec![],
             acp_binary: None,
             acp_stdio_command: None,
@@ -3075,6 +3851,7 @@ mod tests {
             passthrough_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
+            allowed_tools: None,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -3138,6 +3915,8 @@ mod tests {
             copy_credentials: false,
             env_vars: vec![],
             snapshot_cmd: None,
+            activity_cmd: None,
+            status_line_cmd: None,
             mcp_servers: vec![],
             acp_binary: None,
             acp_stdio_command: None,
@@ -3152,6 +3931,7 @@ mod tests {
             passthrough_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
+            allowed_tools: None,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -3248,6 +4028,8 @@ mod tests {
             copy_credentials: true,
             env_vars: vec![],
             snapshot_cmd: None,
+            activity_cmd: None,
+            status_line_cmd: None,
             mcp_servers: vec![],
             acp_binary: None,
             acp_stdio_command: None,
@@ -3262,6 +4044,7 @@ mod tests {
             passthrough_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
+            allowed_tools: None,
         };
 
         let _cmd = agent.prepare_launch(config).await.unwrap();
@@ -3295,6 +4078,8 @@ mod tests {
             copy_credentials: false,
             env_vars: vec![],
             snapshot_cmd: Some("ah agent fs snapshot 2>/dev/null".to_string()),
+            activity_cmd: None,
+            status_line_cmd: None,
             mcp_servers: vec![],
             acp_binary: None,
             acp_stdio_command: None,
@@ -3309,6 +4094,7 @@ mod tests {
             passthrough_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
+            allowed_tools: None,
         }
     }
 
@@ -3767,7 +4553,8 @@ mod tests {
         // --continue or --resume if --fork-session is also specified".
         let mut config = snapshot_hook_launch_config(real_home.path(), work.path());
         config.monitor_bootstrap = Some(launch.clone());
-        config.passthrough_args = vec!["--resume".into(), conversation.into()];
+        let other_session = "5b1f3c1e-0000-4000-8000-000000000001";
+        config.passthrough_args = vec!["--resume".into(), other_session.into()];
         let cmd = agent.prepare_launch(config).await.unwrap();
         let args = args_of(&cmd);
         assert_pinned(&args, "resume + pinned id");
@@ -3782,7 +4569,7 @@ mod tests {
         config.monitor_bootstrap = Some(launch.clone());
         config.passthrough_args = vec![
             "--resume".into(),
-            conversation.into(),
+            other_session.into(),
             "--fork-session".into(),
         ];
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -3791,6 +4578,24 @@ mod tests {
             args.iter().filter(|a| *a == "--fork-session").count(),
             1,
             "operator-supplied --fork-session is not duplicated: {args:?}"
+        );
+
+        // Resuming the pinned conversation itself (a live upgrade restarting
+        // the agent): no `--session-id` and no `--fork-session`; Claude Code
+        // continues the session under its own id.
+        let mut config = snapshot_hook_launch_config(real_home.path(), work.path());
+        config.monitor_bootstrap = Some(launch.clone());
+        config.passthrough_args = vec!["--resume".into(), conversation.into()];
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args = args_of(&cmd);
+        assert!(
+            !args.iter().any(|a| a == "--session-id" || a == "--fork-session"),
+            "resuming the pinned conversation pins and forks nothing: {args:?}"
+        );
+        assert_eq!(
+            args.iter().filter(|a| *a == conversation).count(),
+            1,
+            "and names it once, through --resume: {args:?}"
         );
 
         // Not armed: no rule anywhere, no pinned conversation.
@@ -4401,6 +5206,8 @@ mod tests {
             copy_credentials: false,
             env_vars: vec![],
             snapshot_cmd: None,
+            activity_cmd: None,
+            status_line_cmd: None,
             mcp_servers,
             acp_binary: None,
             acp_stdio_command: None,
@@ -4414,6 +5221,7 @@ mod tests {
             passthrough_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
+            allowed_tools: None,
         };
 
         let cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -4482,6 +5290,8 @@ mod tests {
             copy_credentials: false,
             env_vars: vec![],
             snapshot_cmd: None,
+            activity_cmd: None,
+            status_line_cmd: None,
             mcp_servers,
             acp_binary: None,
             acp_stdio_command: None,
@@ -4495,6 +5305,7 @@ mod tests {
             passthrough_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
+            allowed_tools: None,
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -4552,6 +5363,8 @@ mod tests {
             copy_credentials: false,
             env_vars: vec![],
             snapshot_cmd: None,
+            activity_cmd: None,
+            status_line_cmd: None,
             mcp_servers,
             acp_binary: None,
             acp_stdio_command: None,
@@ -4565,6 +5378,7 @@ mod tests {
             passthrough_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
+            allowed_tools: None,
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -4631,6 +5445,8 @@ mod tests {
             copy_credentials: false,
             env_vars: vec![],
             snapshot_cmd: None,
+            activity_cmd: None,
+            status_line_cmd: None,
             mcp_servers,
             acp_binary: None,
             acp_stdio_command: None,
@@ -4644,6 +5460,7 @@ mod tests {
             passthrough_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
+            allowed_tools: None,
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -4727,6 +5544,8 @@ mod tests {
             copy_credentials: false,
             env_vars: vec![],
             snapshot_cmd: None,
+            activity_cmd: None,
+            status_line_cmd: None,
             mcp_servers,
             acp_binary: None,
             acp_stdio_command: None,
@@ -4740,6 +5559,7 @@ mod tests {
             passthrough_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
+            allowed_tools: None,
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -4787,6 +5607,8 @@ mod tests {
             copy_credentials: false,
             env_vars: vec![],
             snapshot_cmd: None,
+            activity_cmd: None,
+            status_line_cmd: None,
             mcp_servers: vec![], // No MCP servers
             acp_binary: None,
             acp_stdio_command: None,
@@ -4800,6 +5622,7 @@ mod tests {
             passthrough_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
+            allowed_tools: None,
         };
 
         let cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -4969,6 +5792,8 @@ mod tests {
                 )],
                 output_config: AgentOutputConfig::default(),
                 snapshot_cmd: None,
+                activity_cmd: None,
+                status_line_cmd: None,
                 mcp_servers: vec![],
                 acp_binary: None,
                 acp_stdio_command: None,
@@ -4982,6 +5807,7 @@ mod tests {
                 passthrough_args: Vec::new(),
                 resumed_session_file: None,
                 credential_helpers_disabled: false,
+                allowed_tools: None,
             })
             .await
             .expect("prepare_launch");
@@ -5623,5 +6449,173 @@ mod tests {
         assert!(launch_names_a_login_store(&config));
         config.env_vars.push((CLAUDE_SECURE_STORAGE_DIR_ENV.into(), "  ".into()));
         assert!(!launch_names_a_login_store(&config), "the last value wins");
+    }
+
+    /// A `claude` stand-in that answers `--version` with `version`, so the
+    /// launch sees the Claude Code version a test names.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn claude_reporting_version(dir: &Path, version: &str) -> String {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = dir.join("claude");
+        std::fs::write(
+            &path,
+            format!("#!/bin/sh\necho '{version} (Claude Code)'\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    /// The `--settings` document and the environment of a launch.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn launch_settings_and_env(
+        cmd: &tokio::process::Command,
+    ) -> (serde_json::Value, std::collections::HashMap<String, String>) {
+        let args: Vec<String> =
+            cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let settings = args
+            .iter()
+            .position(|a| a == "--settings")
+            .map(|at| serde_json::from_str(&args[at + 1]).unwrap())
+            .unwrap_or(serde_json::Value::Null);
+        let env = cmd
+            .as_std()
+            .get_envs()
+            .filter_map(|(key, value)| {
+                Some((
+                    key.to_string_lossy().into_owned(),
+                    value?.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect();
+        (settings, env)
+    }
+
+    /// Claude Code 2.1.251 and later is launched with Agent Harbor's
+    /// status-line command, which forwards its `prompt_cache` report: in the
+    /// process settings (which outrank the user's, project's and local ones),
+    /// keeping the user's padding, with the user's own command handed to it to
+    /// run (the local settings' over the project's over the user's). Claude
+    /// Code 2.1.250 is launched unchanged.
+    ///
+    /// @tag inbox-prioritization
+    /// @spec specs/Inbox-Prioritization.md#sources-in-order-of-precedence
+    #[tokio::test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[serial_test::serial(env)]
+    async fn test_claude_launch_installs_status_line_and_chains_user_command() {
+        use crate::test_support::EnvVarGuard;
+        use tempfile::TempDir;
+
+        let real_home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let bin = TempDir::new().unwrap();
+        let _home_guard = EnvVarGuard::set_home(real_home.path());
+        let _keychain_guard = EnvVarGuard::set("AH_DISABLE_KEYCHAIN_FALLBACK", "1");
+        let _anthropic_guard = EnvVarGuard::set("ANTHROPIC_API_KEY", "test-key");
+        let _recorder_guard = EnvVarGuard::remove("AH_RECORDER_IPC_SOCKET");
+        let _config_guard = EnvVarGuard::remove("CLAUDE_CONFIG_DIR");
+        std::fs::create_dir_all(real_home.path().join(".claude")).unwrap();
+        std::fs::write(
+            real_home.path().join(".claude").join("settings.json"),
+            r#"{"statusLine": {"type": "command", "command": "printf 'user line'", "padding": 1}}"#,
+        )
+        .unwrap();
+        let config = || AgentLaunchConfig {
+            status_line_cmd: Some("ah agent status-line".to_string()),
+            snapshot_cmd: None,
+            ..snapshot_hook_launch_config(real_home.path(), work.path())
+        };
+
+        let agent = ClaudeAgent {
+            binary_path: claude_reporting_version(bin.path(), "2.1.251"),
+        };
+        let cmd = agent.prepare_launch(config()).await.unwrap();
+        let (settings, env) = launch_settings_and_env(&cmd);
+        assert_eq!(
+            settings["statusLine"],
+            serde_json::json!({"type": "command", "command": "ah agent status-line", "padding": 1}),
+            "{settings}"
+        );
+        assert_eq!(
+            env.get(STATUS_LINE_CHAIN_ENV).map(String::as_str),
+            Some("printf 'user line'"),
+            "the user's status line is handed to Agent Harbor's"
+        );
+        assert!(
+            !std::fs::read_to_string(real_home.path().join(".claude").join("settings.json"))
+                .unwrap()
+                .contains("ah agent status-line"),
+            "the user's settings file is left alone"
+        );
+
+        // A local settings file's status line outranks the user's.
+        std::fs::create_dir_all(work.path().join(".claude")).unwrap();
+        std::fs::write(
+            work.path().join(".claude").join("settings.local.json"),
+            r#"{"statusLine": {"type": "command", "command": "local-status"}}"#,
+        )
+        .unwrap();
+        let cmd = agent.prepare_launch(config()).await.unwrap();
+        let (settings, env) = launch_settings_and_env(&cmd);
+        assert_eq!(
+            env.get(STATUS_LINE_CHAIN_ENV).map(String::as_str),
+            Some("local-status")
+        );
+        assert_eq!(
+            settings["statusLine"].get("padding"),
+            None,
+            "the local one has none"
+        );
+
+        // A tool allow-list launch loads no settings file, so it chains none,
+        // though it still reports.
+        let allow_listed = AgentLaunchConfig {
+            allowed_tools: Some(vec!["Read".to_string()]),
+            ..config()
+        };
+        let cmd = agent.prepare_launch(allow_listed).await.unwrap();
+        let (settings, env) = launch_settings_and_env(&cmd);
+        assert_eq!(
+            settings["statusLine"]["command"], "ah agent status-line",
+            "{settings}"
+        );
+        assert!(
+            !env.contains_key(STATUS_LINE_CHAIN_ENV),
+            "nothing chained: {env:?}"
+        );
+
+        // An isolated launch drops an inherited CLAUDE_CONFIG_DIR, so the
+        // operator's status line there is not chained.
+        let isolated_home = TempDir::new().unwrap();
+        let operator_config = TempDir::new().unwrap();
+        std::fs::write(
+            operator_config.path().join("settings.json"),
+            r#"{"statusLine": {"type": "command", "command": "operator-line"}}"#,
+        )
+        .unwrap();
+        let _operator_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", operator_config.path());
+        let isolated = AgentLaunchConfig {
+            home_dir: isolated_home.path().to_path_buf(),
+            working_dir: bin.path().to_path_buf(),
+            ..config()
+        };
+        let cmd = agent.prepare_launch(isolated).await.unwrap();
+        let (_, env) = launch_settings_and_env(&cmd);
+        assert_ne!(
+            env.get(STATUS_LINE_CHAIN_ENV).map(String::as_str),
+            Some("operator-line"),
+            "the operator's CLAUDE_CONFIG_DIR is not the isolated session's"
+        );
+        drop(_operator_guard);
+
+        // Negative control: an older Claude Code is launched unchanged.
+        let older = ClaudeAgent {
+            binary_path: claude_reporting_version(bin.path(), "2.1.250"),
+        };
+        let cmd = older.prepare_launch(config()).await.unwrap();
+        let (settings, env) = launch_settings_and_env(&cmd);
+        assert!(settings.get("statusLine").is_none(), "{settings}");
+        assert!(!env.contains_key(STATUS_LINE_CHAIN_ENV));
     }
 }

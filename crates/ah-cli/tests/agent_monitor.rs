@@ -28,6 +28,7 @@ use ah_notification_routing::{
     AdmissionAllowlist, AdmissionClass, AgentEventQueue, EventKind, EventSeverity, NewEvent,
     NotificationStore,
 };
+use ah_process_output::ReliableOutput;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -213,7 +214,7 @@ impl MonitorFixture {
         let mut command = self.command(org);
         command.args(["agent", "monitor"]);
         command.args(extra);
-        command.output().expect("run ah agent monitor")
+        command.reliable_output().expect("run ah agent monitor")
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -333,13 +334,16 @@ async fn test_monitor_writes_no_diagnostics_to_stdout() {
     std::fs::create_dir_all(&log_dir).expect("create log dir");
 
     let mut command = fixture.command(ORG_A);
+    // An inherited `AH_LOG_FILE` (the suite runner exports one) is an absolute
+    // log file, which wins over `--log-dir`; this test is about `--log-dir`.
+    command.env_remove("AH_LOG_FILE");
     command.args(["--log-level", "debug"]).arg("--log-dir").arg(&log_dir).args([
         "agent",
         "monitor",
         "--session",
         "ses_quiet",
     ]);
-    let output = command.output().expect("run ah agent monitor");
+    let output = command.reliable_output().expect("run ah agent monitor");
     assert_success(&output, &mut fixture.log);
 
     // The assertion that matters: `events` requires every single line to be a
@@ -764,7 +768,7 @@ async fn test_a_child_can_report_a_confirmation_mid_run() {
             .args(["--session", "ses_child"])
             .arg("--repo")
             .arg(&repo);
-        command.output().expect("run ah agent issue confirmed")
+        command.reliable_output().expect("run ah agent issue confirmed")
     };
 
     // Arm 1: nothing on disk.
@@ -883,7 +887,7 @@ async fn test_a_child_can_report_a_confirmation_mid_run() {
     );
     let mut read = fixture.command(ORG_A);
     read.args(words).arg("--repo").arg(&repo);
-    let shown = read.output().expect("run the advertised follow_up command");
+    let shown = read.reliable_output().expect("run the advertised follow_up command");
     let shown_text = String::from_utf8_lossy(&shown.stdout).to_string();
     fixture.log.record(format!(
         "follow_up {follow_up:?} -> {:?}; stdout {shown_text:?}; stderr {:?}",
@@ -915,7 +919,7 @@ async fn test_a_child_can_report_a_confirmation_mid_run() {
         .args(["--issue", ISSUE])
         .arg("--repo")
         .arg(&repo);
-    let withdrawn = withdraw.output().expect("run ah agent issue withdrawn");
+    let withdrawn = withdraw.reliable_output().expect("run ah agent issue withdrawn");
     fixture.log.record(format!(
         "withdrawn: {:?}; stdout {:?}; stderr {:?}",
         withdrawn.status,
@@ -1022,7 +1026,7 @@ async fn test_monitor_finds_the_database_without_the_session_environment() {
     explicit
         .args(["--session", "ses_scrubbed", "--database"])
         .arg(&fixture.database);
-    let output = explicit.output().expect("run ah agent monitor --database");
+    let output = explicit.reliable_output().expect("run ah agent monitor --database");
     assert_success(&output, &mut fixture.log);
     let explicit_events = events(&output.stdout, &mut fixture.log);
     assert_eq!(explicit_events.len(), 1, "{explicit_events:?}");
@@ -1035,7 +1039,7 @@ async fn test_monitor_finds_the_database_without_the_session_environment() {
     bound
         .env(BOUND_SESSION_ENV, "ses_scrubbed")
         .env(BOUND_DATABASE_ENV, &fixture.database);
-    let output = bound.output().expect("run ah agent monitor with the bound pair");
+    let output = bound.reliable_output().expect("run ah agent monitor with the bound pair");
     assert_success(&output, &mut fixture.log);
     let bound_events = events(&output.stdout, &mut fixture.log);
     assert_eq!(bound_events.len(), 1, "{bound_events:?}");

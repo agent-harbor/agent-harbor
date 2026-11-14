@@ -152,7 +152,11 @@ pub struct OpencodeEntry {
 
 /// The provider ids whose API keys an OpenCode account presents on the
 /// provider's own hosts (`crate::provider_headers::opencode_provider_key_info`).
-const PROVIDER_KEY_PROVIDERS: [&str; 3] = ["openai", "anthropic", "google"];
+/// They are also the provider ids the remote proxy names in such an account's
+/// `opencode-key` placeholder descriptor
+/// ([`crate::held_placeholder::PlaceholderDescriptor::OpencodeKey`]), and the
+/// proxy's own provider names (`ProviderKind::name`) for those families.
+pub const PROVIDER_KEY_PROVIDERS: [&str; 3] = ["openai", "anthropic", "google"];
 
 /// A non-empty, trimmed string field of `value`.
 fn text<'a>(value: &'a Value, field: &str) -> Option<&'a str> {

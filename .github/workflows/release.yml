@@ -78,6 +78,10 @@ on:
         description: 'Dry run (build artifacts but do not publish)'
         type: boolean
         default: true
+      republish_tag:
+        description: 'Republish ONLY the APT/YUM/Alpine/Arch repositories and the Homebrew tap staging of this existing release (for example v0.6.17), from the files of its GitHub release. Skips every build and publish job; set dry_run to false. Dispatch it on the branch whose scripts you want to use.'
+        type: string
+        default: ''
 
 # Only one release pipeline should run at a time for a given tag.
 # Do not cancel in-progress runs — a half-published release is worse than waiting.
@@ -109,6 +113,11 @@ jobs:
   # --------------------------------------------------------------------------
   release-ref-check:
     name: Check release ref ancestry
+    # `republish_tag` runs only the repository and Homebrew staging jobs, from
+    # the files of an existing release. Skipping this job skips every build job (each needs it)
+    # and, through their explicit success checks, `publish` and the Homebrew
+    # staging, so a republish can not build or release anything.
+    if: ${{ inputs.republish_tag == '' }}
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 15
     permissions:
@@ -204,15 +213,41 @@ jobs:
           echo "=== Disk space after reclamation ==="
           df -h / /nix 2>/dev/null || df -h . || true
 
-      # Build + git-add the WebUI CSR bundle BEFORE any package build. Every `ah`
-      # that ships in a Linux package (lightweight nfpm cli/unified, the Nix
-      # bundler deb/rpm/AppImage, the portable + musl tarballs, and the Homebrew
-      # tarball that reuses the portable build) embeds webui/app/dist/client/ at
-      # compile time via rust-embed. The Nix flake only includes that directory
-      # when it exists and is git-tracked (nix/packages.nix webuiCsrExists), so
-      # without this step every Linux artifact ships an `ah` that serves the
-      # "WebUI not available" page. The step self-verifies the bundle, so a
-      # missing/partial CSR build fails here rather than shipping silently.
+      # The unified agent-harbor package bundles the Electron GUI (browser-use /
+      # computer-use / desktop capabilities), so the Electron app must be built
+      # before any of the agent-harbor deb/rpm/apk/archlinux bundle steps below.
+      # build-lightweight-packages.sh only *references* electron-app/release; it
+      # does not build it. x64-only here (the CI build host has no aarch64 Rust std).
+      #
+      # It must also run BEFORE the WebUI embed below (BPP-M2h). The recipe
+      # stages the release-channel portable CLI (`just
+      # stage-electron-linux-portable-cli-x64`, `*-portable-release`), and those
+      # Nix outputs refuse a dirty tree. The embed `git add --force`s its
+      # build output, which dirties the tree for the rest of the job: in dry run
+      # 41732659870 this step, then placed after the embed, was refused. On the
+      # clean tree the staged `ah` still embeds the WebUI: without a git-tracked
+      # webui/app/dist/client/ the flake builds the bundle itself
+      # (nix/packages.nix webuiClientDir), as in the dedicated
+      # build-electron-linux-x64 job. Pinned by
+      # tests/electron_linux_release_channels.py.
+      #
+      # The electron build (electron-build-webui) needs node_modules populated, so
+      # run yarn install first — same as the dedicated build-electron-linux-x64 job.
+      - name: Install JS dependencies for the Electron build
+        run: yarn install
+      - name: Build Electron Linux app (x64) for the unified agent-harbor package
+        run: just build-electron-linux-x64
+
+      # Build + git-add the WebUI CSR bundle before every other package build.
+      # Every `ah` that ships in a Linux package (lightweight nfpm cli/unified,
+      # the Nix bundler deb/rpm/AppImage, the portable + musl tarballs, and the
+      # Homebrew tarball that reuses the portable build) embeds
+      # webui/app/dist/client/ at compile time via rust-embed. These dev-channel
+      # Nix builds use that directory when it exists and is git-tracked
+      # (nix/packages.nix webuiCsrExists); the step self-verifies the bundle, so
+      # a missing/partial CSR build fails here rather than shipping silently.
+      # Only the Electron x64 build above precedes it, because the
+      # release-channel outputs it stages refuse the tree this step dirties.
       - name: Build WebUI CSR assets for embedding
         run: just build-webui-csr-embed
 
@@ -240,19 +275,6 @@ jobs:
 
       - name: Build lightweight agent-harbor-ai-tools .rpm package
         run: just bundle-ai-tools-rpm
-
-      # The unified agent-harbor package bundles the Electron GUI (browser-use /
-      # computer-use / desktop capabilities), so the Electron app must be built
-      # before any of the agent-harbor deb/rpm/apk/archlinux bundle steps below.
-      # build-lightweight-packages.sh only *references* electron-app/release; it
-      # does not build it. x64-only here (the CI build host has no aarch64 Rust std).
-      #
-      # The electron build (electron-build-webui) needs node_modules populated, so
-      # run yarn install first — same as the dedicated build-electron-linux-x64 job.
-      - name: Install JS dependencies for the Electron build
-        run: yarn install
-      - name: Build Electron Linux app (x64) for the unified agent-harbor package
-        run: just build-electron-linux-x64
 
       - name: Build lightweight agent-harbor .deb package
         run: just bundle-deb
@@ -411,11 +433,18 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: linux-repo-packages
+          # The Nix bundler packages (`*-nix[_-]*`, see
+          # scripts/collect-linux-artifacts.sh) are multi-gigabyte closure
+          # bundles at a placeholder version. They are release assets, never
+          # repository input: published to APT and YUM they outranked every
+          # real release (specs/Packaging.md, PKG-AREQ1).
           path: |
             dist/*.deb
             dist/*.rpm
             dist/*.apk
             dist/*.pkg.tar.zst
+            !dist/*-nix_*
+            !dist/*-nix-*
           retention-days: 7
 
       # Upload portable binaries as a separate artifact to keep them distinct
@@ -502,8 +531,76 @@ jobs:
 
       # Build + git-add the WebUI CSR bundle before the portable `ah` so it is
       # embedded via rust-embed (same rationale as the x86_64 build-linux job).
+      # `id: arm64-yarn` names the step that runs the Yarn install for the
+      # temporary diagnostic below.
       - name: Build WebUI CSR assets for embedding
+        id: arm64-yarn
         run: just build-webui-csr-embed
+
+      # TEMPORARY (BPP-M2j). The three Linux arm64 jobs (this one,
+      # build-electron-linux-arm64 and build-docker-arm64, which reuse this
+      # step through the anchor) end with a silent exit 1 in Yarn's fetch
+      # step: the outer Yarn's answer when the inner Yarn dies of a signal.
+      # issues/2026-10-08-linux-arm64-release-builds-fail-in-yarns-fetch-step.org
+      # suspects the OOM killer on these 4-CPU guests but has not confirmed it.
+      # Only after that step fails, print what names the killer: CPUs, memory,
+      # swap, the kernel's OOM-kill counter, this job's cgroup memory limit,
+      # peak and events, the kernel log's OOM-kill and fatal-signal lines (the
+      # guest is destroyed after the job, so this is the only chance), and
+      # the resource limits. It changes nothing: it runs only after a failure,
+      # every command tolerates failure (set +e, `|| true`), and
+      # continue-on-error keeps it from altering the job's result. It prints
+      # no environment and no secrets. Remove it, here and at the two aliases,
+      # once the issue records the cause. Pinned by
+      # tests/arm64_yarn_failure_diagnostics_contract.py.
+      - &arm64-yarn-failure-diagnostics
+        name: Diagnose the failed arm64 Yarn install (temporary)
+        if: ${{ failure() && steps.arm64-yarn.outcome == 'failure' }}
+        continue-on-error: true
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set +e
+          echo "=== nproc ==="; nproc || true
+          echo "=== free -m ==="; free -m || true
+          echo "=== swapon --show ==="; swapon --show || true
+          echo "=== OOM kills since boot (/proc/vmstat oom_kill) ==="
+          grep -E '^oom_kill ' /proc/vmstat || true
+          # memory.events counts kills of any OOM killer (cgroup or global)
+          # in the cgroup and below, so the runner's own cgroup and its
+          # ancestors show a kill of the inner Yarn without root.
+          echo "=== cgroup memory (this step's cgroup and its ancestors) ==="
+          cgroup="$(sed -n 's/^0:://p' /proc/self/cgroup 2>/dev/null)" || true
+          while [[ -n "${cgroup}" ]]; do
+            for file in memory.max memory.peak memory.swap.max memory.events; do
+              if [[ -r "/sys/fs/cgroup${cgroup}/${file}" ]]; then
+                printf '%s/%s: %s\n' "${cgroup}" "${file}" \
+                  "$(tr '\n' ' ' <"/sys/fs/cgroup${cgroup}/${file}" 2>/dev/null)" || true
+              fi
+            done
+            [[ "${cgroup}" == "/" ]] && break
+            cgroup="$(dirname "${cgroup}")" || break
+          done
+          # dmesg needs root where kernel.dmesg_restrict=1, and these guests'
+          # passwordless sudo is assumed, not documented, so try each source
+          # in turn without prompting (sudo -n).
+          echo "=== kernel log: OOM kills and fatal signals ==="
+          kernel_log() {
+            sudo -n dmesg -T 2>/dev/null && return 0
+            dmesg -T 2>/dev/null && return 0
+            sudo -n journalctl -k -b --no-pager 2>/dev/null && return 0
+            journalctl -k -b --no-pager 2>/dev/null && return 0
+            echo "(no kernel log readable: sudo -n dmesg, dmesg and journalctl -k all failed)" >&2
+            return 1
+          }
+          matches="$(kernel_log | grep -iE 'out of memory|oom-kill|oom_reaper|killed process|segfault|unhandled|bus error' | tail -n 40)" || true
+          echo "${matches:-(no matching kernel log lines)}"
+          # A native crash is logged above only when exception-trace is 1.
+          for file in /proc/sys/debug/exception-trace /proc/sys/kernel/core_pattern; do
+            printf '%s: %s\n' "${file}" "$(cat "${file}" 2>/dev/null || echo unreadable)" || true
+          done
+          echo "=== ulimit -a ==="; ulimit -a || true
+          exit 0
 
       - name: Build portable agentharborfs-fuse binary
         run: just build-portable-agentharborfs-fuse
@@ -678,7 +775,9 @@ jobs:
           echo "=== Disk space before build ==="
           df -h / /nix 2>/dev/null || df -h . || true
 
+      # `id: arm64-yarn` names this step for the temporary diagnostic below.
       - name: Install dependencies
+        id: arm64-yarn
         run: |
           if [[ -z "${SSL_CERT_FILE:-}" ]]; then
             if [[ -n "${NIX_SSL_CERT_FILE:-}" ]]; then
@@ -690,6 +789,9 @@ jobs:
             fi
           fi
           yarn install --inline-builds
+
+      # TEMPORARY (BPP-M2j): see the anchor in build-portable-linux-aarch64.
+      - *arm64-yarn-failure-diagnostics
 
       - name: Build Electron Linux arm64 packages
         run: just build-electron-linux-arm64
@@ -892,8 +994,14 @@ jobs:
 
       # Build the webui CSR static assets + Docker image as one ordered step so
       # the embed can never be skipped. See the x64 Docker job for detail.
+      # `id: arm64-yarn` names this step for the temporary diagnostic below,
+      # which therefore also runs when the Docker build half of it fails.
       - name: Build WebUI CSR assets + Docker image
+        id: arm64-yarn
         run: just release-docker-image aarch64
+
+      # TEMPORARY (BPP-M2j): see the anchor in build-portable-linux-aarch64.
+      - *arm64-yarn-failure-diagnostics
 
       - name: Load and tag Docker image
         run: just docker-load-and-tag "${GITHUB_REF_NAME#v}" "${{ github.repository_owner }}" arm64
@@ -1320,7 +1428,11 @@ jobs:
           # FSKit ExtensionKit .appex needs its OWN entitlements, applied via a
           # scoped --entitlements-xml-file keyed on the bundle-relative path;
           # rcodesign signs nested bundles inside-out automatically (TN2206), so a
-          # single invocation signs the extension then the app.
+          # single invocation signs the extension then the app. The Background
+          # Process bundle (afterPack.cjs) is re-signed here too, and rcodesign
+          # does not carry entitlements into nested bundles, so it gets its own
+          # (audio input for hold-to-talk) the same way; without them the
+          # hardened runtime denies it the microphone.
           #
           # We deliberately do NOT use Apple `codesign` + a temporary keychain
           # here: the agent-harbor macOS runner is headless (no Aqua login
@@ -1356,7 +1468,26 @@ jobs:
               --for-notarization \
               --entitlements-xml-file "electron-app/build-resources/entitlements.mac.plist" \
               --entitlements-xml-file "${EXTENSION_REL}:adapters/macos/xcode/AgentHarborFSKitExtension/AgentHarborFSKitExtension/AgentHarborFSKitExtension.entitlements" \
+              --entitlements-xml-file "Contents/Library/LoginItems/Agent Harbor Background Process.app:crates/ah-background/macos/entitlements.plist" \
               "$APP"
+
+      # Fail the release when the signed app lacks the Background Process
+      # (tray, global shortcuts, hold-to-talk) or its audio-input entitlement.
+      # Every earlier step degrades silently on such a defect: electron-builder
+      # drops a missing extraResources source, afterPack.cjs skips an unstaged
+      # ah-background, and a re-sign without the scoped entitlements above still
+      # signs. The script checks the bundle, its Info.plist bundle id, the
+      # ah-background executable, the signed entitlements and
+      # codesign --verify --deep --strict (specs/Packaging.md, "Entitlements").
+      - name: Check Background Process bundle (app)
+        run: |
+          case "$(uname -m)" in
+            arm64) ARCH_NAME="arm64" ;;
+            x86_64) ARCH_NAME="x64" ;;
+            *) echo "Unsupported architecture: $(uname -m)"; exit 1 ;;
+          esac
+          nix develop --accept-flake-config -c python3 scripts/check-macos-background-process.py \
+              "electron-app/release/${MAC_VERSION}/mac-${ARCH_NAME}/Agent Harbor.app"
 
       # Build the standalone CLI tarball (Homebrew, direct downloads). The CLI is
       # also bundled inside the Electron .app above, but we provide a separate
@@ -1432,6 +1563,12 @@ jobs:
           sign_with_retry nix develop --accept-flake-config -c rcodesign sign \
               --pem-source "$CERT_DIR/cert-and-key.pem" \
               --for-notarization \
+              "$DMG_FILENAME"
+
+      # The same check on what users download: the app inside the signed DMG.
+      - name: Check Background Process bundle (DMG)
+        run: |
+          nix develop --accept-flake-config -c python3 scripts/check-macos-background-process.py \
               "$DMG_FILENAME"
 
       # Submit the DMG to Apple's notary service and wait for approval.
@@ -1576,7 +1713,6 @@ jobs:
       AH_BUILD_CHANNEL: release
       AZURE_CODE_SIGNING_ENDPOINT: ${{ secrets.AZURE_CODE_SIGNING_ENDPOINT }}
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
-      REPROBUILD_REPO_ROOT: ${{ github.workspace }}/../reprobuild
 
     steps:
       # `yarn install` needs the internal `platform` submodule workspace; mint a
@@ -1594,22 +1730,47 @@ jobs:
           submodules: recursive
           token: ${{ steps.submodule-token.outputs.token }}
 
-      # Pin the repro CLI release explicitly. setup-dev-env does not forward a
-      # version and installs `latest`; setup-reprobuild is a no-op when `repro`
-      # is already on PATH, so installing the pinned release first makes
-      # setup-dev-env reuse it. v0.2.3 is the first release whose Windows
-      # archive ships reprobuild's sources (`repro_interface_artifacts`);
-      # v0.2.0-v0.2.2 broke `dev-exec` on Windows.
+      # repro needs REPROBUILD_REPO_ROOT from its first step on, and the
+      # reprobuild sibling is cloned beside this checkout, in the parent of
+      # GITHUB_WORKSPACE. It cannot be spelled `${{ github.workspace }}/../reprobuild`
+      # in the job `env:`: repro v0.2.10 and later refuse a path with a `..`
+      # segment ("normalized path must not contain '..'"), which failed the
+      # v0.6.17 dry run (41732659870) in "Set up the Reprobuild dev
+      # environment". The `runner` context that names the parent directory is
+      # not available in a job `env:`, so export the absolute path here. The
+      # sibling does not exist yet (setup-dev-env clones it), so this joins
+      # the path instead of resolving it; the junction step below re-exports
+      # the resolved path once it does. tests/workflow_reprobuild_paths_contract.py
+      # keeps a `..` out of every REPROBUILD_* value.
+      - name: Export the reprobuild sibling path
+        shell: pwsh
+        run: |
+          $parentWs = Split-Path -Parent $env:GITHUB_WORKSPACE
+          $reproRoot = (Join-Path $parentWs "reprobuild") -replace '\\', '/'
+          Write-Host "REPROBUILD_REPO_ROOT=$reproRoot"
+          "REPROBUILD_REPO_ROOT=$reproRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      # Pin the repro CLI release in BOTH places that install one. The pin
+      # below is for the standalone installer; `setup-dev-env` runs a nested
+      # `setup-reprobuild` of its own, whose `repro-version` input defaults to
+      # "latest" and which the action documents as not deferring to a CLI
+      # already on PATH -- so a pin it is not given is installed and then
+      # overwritten. For what that cost, see the long note on the same pair in
+      # ci.yml's `test-rust-windows`, which also has the version window: every
+      # release from v0.2.3 to v0.2.10 carries `EnvelopeVersion = 20`, the
+      # version the llm-agent catalog's fingerprints were computed at, and
+      # v0.2.10 is the newest of them.
       - name: Install the pinned repro CLI
         uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@32f11f839677dc3052b7c47c19896fb74173c322
         with:
-          repro-version: v0.2.3
+          repro-version: v0.2.10
           gh-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up the Reprobuild dev environment
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: reprobuild
+          repro-version: v0.2.10
           gh-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Ensure sibling repos are junctioned to parent directory
@@ -1776,22 +1937,27 @@ jobs:
           submodules: recursive
           token: ${{ steps.submodule-token.outputs.token }}
 
-      # Pin the repro CLI release explicitly. setup-dev-env does not forward a
-      # version and installs `latest`; setup-reprobuild is a no-op when `repro`
-      # is already on PATH, so installing the pinned release first makes
-      # setup-dev-env reuse it. v0.2.3 is the first release whose Windows
-      # archive ships reprobuild's sources (`repro_interface_artifacts`);
-      # v0.2.0-v0.2.2 broke `dev-exec` on Windows.
+      # Pin the repro CLI release in BOTH places that install one. The pin
+      # below is for the standalone installer; `setup-dev-env` runs a nested
+      # `setup-reprobuild` of its own, whose `repro-version` input defaults to
+      # "latest" and which the action documents as not deferring to a CLI
+      # already on PATH -- so a pin it is not given is installed and then
+      # overwritten. For what that cost, see the long note on the same pair in
+      # ci.yml's `test-rust-windows`, which also has the version window: every
+      # release from v0.2.3 to v0.2.10 carries `EnvelopeVersion = 20`, the
+      # version the llm-agent catalog's fingerprints were computed at, and
+      # v0.2.10 is the newest of them.
       - name: Install the pinned repro CLI
         uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@32f11f839677dc3052b7c47c19896fb74173c322
         with:
-          repro-version: v0.2.3
+          repro-version: v0.2.10
           gh-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up the Reprobuild dev environment
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: reprobuild
+          repro-version: v0.2.10
           gh-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Ensure sibling repos are junctioned to parent directory
@@ -1965,8 +2131,11 @@ jobs:
           # against the exact `ah` that ships in the cli/portable artifacts.
           # If verify-{deb,rpm}-install.sh is ever pointed at an ah-bearing
           # package, it now strictly fails on a missing embed.
-          DEB_FILE=$(find dist/ \( -name 'agent-harbor-fs_*.deb' -o -name 'agent-harbor-fs-*.deb' \) -type f | sort | head -1)
-          RPM_FILE=$(find dist/ \( -name 'agent-harbor-fs-*.rpm' -o -name 'agent-harbor-fs_*.rpm' \) -type f | sort | head -1)
+          # `-not -name '*-nix[_-]*'`: the Nix bundler variants carry `-nix`
+          # (scripts/collect-linux-artifacts.sh) and sort before the lightweight
+          # package, which is the one this job verifies.
+          DEB_FILE=$(find dist/ \( -name 'agent-harbor-fs_*.deb' -o -name 'agent-harbor-fs-*.deb' \) -not -name '*-nix[_-]*' -type f | sort | head -1)
+          RPM_FILE=$(find dist/ \( -name 'agent-harbor-fs-*.rpm' -o -name 'agent-harbor-fs_*.rpm' \) -not -name '*-nix[_-]*' -type f | sort | head -1)
           APPIMAGE_FILE=$(find dist/ \( -name '*.AppImage' -o -name '*.appimage' \) -type f | sort | head -1)
 
           echo "deb_file=${DEB_FILE}" >> $GITHUB_OUTPUT
@@ -2018,13 +2187,21 @@ jobs:
     needs:
       [build-linux, build-electron-linux-x64, build-electron-linux-arm64, verify-electron-linux]
     # The arm64 Electron packages are best-effort (see the publish job): build
-    # the repositories from whatever architectures built.
+    # the repositories from whatever architectures built. With
+    # `republish_tag` every build job is skipped and the packages come
+    # from the release's own files instead.
     if: >-
       ${{ always() && !inputs.dry_run
-      && needs.build-linux.result == 'success'
+      && (inputs.republish_tag != ''
+      || (needs.build-linux.result == 'success'
       && needs.build-electron-linux-x64.result == 'success'
-      && needs.verify-electron-linux.result == 'success' }}
+      && needs.verify-electron-linux.result == 'success')) }}
     runs-on: [self-hosted, linux, x64]
+    # Read-only: the job only downloads artifacts or, on a republish, the
+    # release's package files. It never writes to this repository.
+    permissions:
+      contents: read
+      actions: read
     # 120, not 60: the v0.6.8 release run (38148718163, attempt 2) spent 33
     # minutes downloading the Linux packages artifact on a slow runner and 10
     # setting up Nix, so the APT/YUM installation checks (which install
@@ -2033,6 +2210,29 @@ jobs:
     timeout-minutes: 120
 
     steps:
+      # The release this job publishes repositories for. Inputs reach the
+      # script through `env:` only (no `${{ }}` inside `run:`), and a tag that
+      # is not v<major>.<minor>.<patch> stops the job.
+      - name: Resolve the release version
+        id: release
+        env:
+          REPUBLISH_TAG: ${{ inputs.republish_tag }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${REPUBLISH_TAG}" ]]; then
+            if [[ ! "${REPUBLISH_TAG}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+              echo "::error::republish_tag must look like v1.2.3"
+              exit 1
+            fi
+            tag="${REPUBLISH_TAG}"
+          else
+            tag="${GITHUB_REF_NAME}"
+          fi
+          {
+            echo "tag=${tag}"
+            echo "version=${tag#v}"
+          } >>"${GITHUB_OUTPUT}"
+
       - uses: actions/checkout@v5
 
       - name: Setup Nix
@@ -2053,26 +2253,53 @@ jobs:
           df -h / /nix 2>/dev/null || df -h . || true
 
       - name: Download Linux CLI packages
+        if: inputs.republish_tag == ''
         uses: actions/download-artifact@v4
         with:
           name: linux-repo-packages
           path: dist/packages/
 
       - name: Download Electron Linux x64 packages
+        if: inputs.republish_tag == ''
         uses: actions/download-artifact@v4
         with:
           name: electron-linux-x64
           path: dist/packages/
 
       - name: Download Electron Linux arm64 packages
-        if: needs.build-electron-linux-arm64.result == 'success'
+        if: inputs.republish_tag == '' && needs.build-electron-linux-arm64.result == 'success'
         uses: actions/download-artifact@v4
         with:
           name: electron-linux-arm64
           path: dist/packages/
 
+      # Republish: take the repository input from the release itself, only the
+      # files named for this version, so a bundle or test package attached to
+      # the release can not become repository content.
+      - name: Download the release's package files
+        if: inputs.republish_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/packages
+          gh release download "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --dir dist/packages \
+            --pattern "*_${RELEASE_VERSION}-*_*.deb" --pattern "*_${RELEASE_VERSION}_*.deb" \
+            --pattern "*-${RELEASE_VERSION}-*.rpm" --pattern "*-${RELEASE_VERSION}.*.rpm" \
+            --pattern "*_${RELEASE_VERSION}-r*.apk" \
+            --pattern "*-${RELEASE_VERSION}-*.pkg.tar.zst"
+
       - name: List downloaded packages
         run: ls -la dist/packages/
+
+      # Every package file must be this release: `rclone sync` below makes the
+      # buckets match what is built here, so a stray file is published.
+      - name: Check that every package is the release
+        env:
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+        run: ./scripts/check-repo-package-versions.sh dist/packages "${RELEASE_VERSION}"
 
       - name: Import GPG signing key
         env:
@@ -2161,13 +2388,15 @@ jobs:
       # Generate index.html landing pages for each repository domain.
       # These provide setup instructions when users visit the repo URL in a browser.
       - name: Generate repository index pages
+        env:
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
         run: |
           ./scripts/generate-repo-index.sh \
             --apt-repo dist/apt-repo \
             --yum-repo dist/yum-repo \
             --apk-repo dist/apk-repo \
             --arch-repo dist/arch-repo \
-            --version "${GITHUB_REF_NAME#v}"
+            --version "${RELEASE_VERSION}"
 
       - name: Upload repositories to Cloudflare R2
         env:
@@ -2198,31 +2427,78 @@ jobs:
   stage-homebrew-tap-release-assets:
     name: Stage macOS CLI tarballs and cask in Homebrew tap
     needs: [build-macos]
-    if: ${{ !inputs.dry_run && startsWith(github.ref, 'refs/tags/v') && needs.build-macos.result == 'success' }}
+    # `republish_tag` stages an existing release again, from its own files:
+    # the build jobs are skipped then, so this job must not wait on them.
+    if: >-
+      ${{ always() && !inputs.dry_run
+      && (inputs.republish_tag != ''
+      || (startsWith(github.ref, 'refs/tags/v') && needs.build-macos.result == 'success')) }}
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 30
+    # Read-only for the same reason as build-and-upload-repos; the tap is
+    # written through its own SSH key, not the job token.
+    permissions:
+      contents: read
+      actions: read
 
     steps:
+      # See build-and-upload-repos: inputs reach scripts through `env:` only.
+      - name: Resolve the release version
+        id: release
+        env:
+          REPUBLISH_TAG: ${{ inputs.republish_tag }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${REPUBLISH_TAG}" ]]; then
+            if [[ ! "${REPUBLISH_TAG}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+              echo "::error::republish_tag must look like v1.2.3"
+              exit 1
+            fi
+            tag="${REPUBLISH_TAG}"
+          else
+            tag="${GITHUB_REF_NAME}"
+          fi
+          {
+            echo "tag=${tag}"
+            echo "version=${tag#v}"
+          } >>"${GITHUB_OUTPUT}"
+
       - uses: actions/checkout@v5
 
       - name: Download macOS CLI tarball
+        if: inputs.republish_tag == ''
         uses: actions/download-artifact@v4
         with:
           name: macos-cli-tarball
           path: dist/
 
       - name: Download macOS DMG
+        if: inputs.republish_tag == ''
         uses: actions/download-artifact@v4
         with:
           name: macos-dmg
           path: dist/
 
+      # Republish: the same two files, from the release they were published to.
+      - name: Download the release's macOS files
+        if: inputs.republish_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          gh release download "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --dir dist \
+            --pattern "ah-macos-arm64.tar.gz" --pattern "AgentHarbor-${RELEASE_VERSION}-arm64.dmg"
+
       - name: Stage macOS CLI tarballs and cask in homebrew-tap
         env:
           HOMEBREW_TAP_SSH_KEY: ${{ secrets.HOMEBREW_TAP_SSH_KEY }}
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
         run: |
           ./scripts/stage-homebrew-tap-release-assets.sh \
-            --version "${GITHUB_REF_NAME#v}" \
+            --version "${RELEASE_VERSION}" \
             --tarball-dir dist \
             --dmg-dir dist
 
@@ -2334,6 +2610,11 @@ jobs:
         build-and-upload-repos,
         generate-install-script,
       ]
+    # `republish_tag` never reaches this job: it is the one that creates the
+    # GitHub release and mirrors it to the public repository, and a republish
+    # must not create or change a release. (The needs checks below would skip it
+    # anyway, because every build job is skipped; this makes it explicit.)
+    #
     # Use always() so this job evaluates its explicit success checks regardless of
     # individual job conclusions. Linux x64, macOS (incl. its Homebrew staging)
     # and Windows x64 are required.
@@ -2349,6 +2630,7 @@ jobs:
     if: >-
       always()
       && !inputs.dry_run
+      && inputs.republish_tag == ''
       && startsWith(github.ref, 'refs/tags/v')
       && needs.build-linux.result == 'success'
       && needs.build-electron-linux-x64.result == 'success'
@@ -2555,6 +2837,83 @@ jobs:
             ./scripts/upload-macos-cloudflare.sh \
             --version "${GITHUB_REF_NAME#v}" \
             --artifact-dir dist
+
+  # --------------------------------------------------------------------------
+  # Nixpkgs fork package (PKG-AREQ1, channel 10 of specs/Packaging.md)
+  #
+  # Once `publish` has put the tarballs on downloads.agent-harbor.com, a pull
+  # request in agent-harbor/nixpkgs bumps the package's `version` and hashes
+  # (hashed from the published files), its checks are awaited and it is merged.
+  # The work is the reusable workflow nixpkgs-package-bump.yml, which owns the
+  # job's runner, timeout, the narrowed CI Token Provider App token and the
+  # idempotent script; this job holds only a read-only token.
+  #
+  # `republish_tag` runs it too, deliberately: the bump needs nothing but the
+  # published files, and a republish is the way to repair a bump that failed
+  # (a release cannot be tagged twice). It creates no tag and no release, only
+  # a pull request in the fork, and the script refuses to move the package to
+  # an older version, so republishing an old tag cannot roll the package back.
+  # `!cancelled()` as in the gate: a failed `publish` leaves nothing to bump
+  # (the condition then requires its success), a cancelled run stays cancelled.
+  # --------------------------------------------------------------------------
+  nixpkgs-package-bump:
+    name: Nixpkgs fork package follows the release
+    needs: [publish]
+    if: >-
+      ${{ !cancelled() && !inputs.dry_run
+      && (inputs.republish_tag != ''
+      || (startsWith(github.ref, 'refs/tags/v') && needs.publish.result == 'success')) }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/nixpkgs-package-bump.yml
+    with:
+      tag: ${{ inputs.republish_tag || github.ref_name }}
+    secrets: inherit
+
+  # --------------------------------------------------------------------------
+  # Public channels gate (PKG-AREQ3, specs/Packaging.md, "Release gate and
+  # daily check")
+  #
+  # The last job: the release is not finished until every public channel
+  # serves it. It probes the channels (scripts/check-public-channels.sh)
+  # until they do, for about 25 to 30 minutes at most, and fails the run
+  # naming the channel that does not. The work is the reusable workflow
+  # public-channels-gate.yml, which owns the job's runner and its
+  # `timeout-minutes` (a job that calls a reusable workflow cannot set one
+  # here) and declares no concurrency group.
+  #
+  # Adding a publishing job: put it in `needs` below, so the gate waits for it
+  # and a channel that job should have updated is judged only afterwards (the
+  # nixpkgs bump job is one: nixpkgs-package-bump). The pinning test is
+  # tests/public-channels-workflow-contract-test.
+  #
+  # `!cancelled()` and not `always()`: the gate runs when a publishing job
+  # failed or was skipped, because a channel left behind by it must fail the
+  # run and be named; but a cancelled run stays cancelled, the gate never
+  # runs after a cancellation (so it cannot be what keeps a cancelled release
+  # alive). It is skipped for a dry run, which publishes nothing. With
+  # `republish_tag` it runs for that tag: the republish refreshes channels and
+  # this checks them; it creates no tag and no release.
+  # --------------------------------------------------------------------------
+  public-channels-gate:
+    name: Public channels serve the release
+    needs:
+      [
+        publish,
+        build-and-upload-repos,
+        stage-homebrew-tap-release-assets,
+        generate-install-script,
+        create-docker-manifest,
+        nixpkgs-package-bump,
+      ]
+    if: >-
+      ${{ !cancelled() && !inputs.dry_run
+      && (inputs.republish_tag != '' || startsWith(github.ref, 'refs/tags/v')) }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/public-channels-gate.yml
+    with:
+      tag: ${{ inputs.republish_tag || github.ref_name }}
 
   # --------------------------------------------------------------------------
   # Dry-Run Summary (M5)

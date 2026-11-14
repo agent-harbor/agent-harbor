@@ -9,7 +9,9 @@ use ah_config_types::policy_floor::{SecurityCriticalKey, SessionPolicy};
 use ah_rest_api_contract::{ConfigReloadRequest, ConfigReloadResponse};
 use anyhow::Result;
 use clap::Subcommand;
-use config_core::{load_all, paths};
+#[cfg(test)]
+use config_core::load_all;
+use config_core::paths;
 use std::path::PathBuf;
 use url::Url;
 
@@ -59,16 +61,21 @@ pub enum ConfigCommands {
 }
 
 impl ConfigCommands {
-    pub async fn run(self, global_config: Option<&str>) -> Result<()> {
+    /// Run the subcommand. `repo` is the global `--repo`; without it the
+    /// repository is discovered from the working directory, the same way for
+    /// every subcommand ([`config_repo_root`]).
+    pub async fn run(self, repo: Option<&str>, global_config: Option<&str>) -> Result<()> {
         match self {
             ConfigCommands::Show { key, show_origin } => {
-                show_config(key.as_deref(), show_origin, global_config).await
+                show_config(key.as_deref(), show_origin, repo, global_config).await
             }
-            ConfigCommands::Get { key } => get_config_value(&key, global_config).await,
+            ConfigCommands::Get { key } => get_config_value(&key, repo, global_config).await,
             ConfigCommands::Set { key, value, scope } => {
-                set_config_value(&key, &value, &scope, global_config).await
+                set_config_value(&key, &value, &scope, repo, global_config).await
             }
-            ConfigCommands::Explain { key } => explain(Some(&key), None, global_config).await,
+            ConfigCommands::Explain { key } => {
+                explain(Some(&key), repo.map(str::to_owned), global_config).await
+            }
             ConfigCommands::Reload { .. } => anyhow::bail!(
                 "internal: `ah config reload` must be dispatched with a loaded config"
             ),
@@ -135,6 +142,7 @@ pub async fn run_reload(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_positional(
     subcommand: Option<ConfigCommands>,
     key: Option<String>,
@@ -142,20 +150,22 @@ pub async fn run_positional(
     delete: bool,
     show_origin: bool,
     user: bool,
+    repo: Option<&str>,
     global_config: Option<&str>,
 ) -> Result<()> {
     if let Some(subcommand) = subcommand {
-        return subcommand.run(global_config).await;
+        return subcommand.run(repo, global_config).await;
     }
 
     match (key, value, delete) {
-        (None, None, false) => show_config(None, show_origin, global_config).await,
-        (Some(key), None, false) => show_config(Some(&key), show_origin, global_config).await,
+        (None, None, false) => show_config(None, show_origin, repo, global_config).await,
+        (Some(key), None, false) => show_config(Some(&key), show_origin, repo, global_config).await,
         (Some(key), Some(value), false) => {
-            set_config_value(&key, &value, positional_write_scope(user), global_config).await
+            let scope = positional_write_scope(user);
+            set_config_value(&key, &value, scope, repo, global_config).await
         }
         (Some(key), None, true) => {
-            delete_config_value(&key, positional_write_scope(user), global_config).await
+            delete_config_value(&key, positional_write_scope(user), repo, global_config).await
         }
         (None, Some(_), false) => anyhow::bail!("configuration value requires a key"),
         (None, _, true) => anyhow::bail!("--delete requires a configuration key"),
@@ -167,15 +177,44 @@ fn positional_write_scope(_user: bool) -> &'static str {
     "user"
 }
 
+/// The repository every `ah config` subcommand reads and writes: `--repo` when
+/// given, otherwise the nearest version-control root above the working
+/// directory ([`config_core::paths::discover_repo_root`]) — the rule `ah task`,
+/// `ah agent start` and its policy-floor gate resolve repository configuration
+/// by (`specs/Configuration.md` §"Repository discovery").
+///
+/// One function for `show`, `get`, `explain`, `--explain-security`, `set` and
+/// `--delete`: when `set` discovered the repository and `get`/`explain` did
+/// not, `ah config set ui_broker.mode full --scope repo` succeeded and `get`
+/// then said the key was not found, and a repository pin refused a
+/// `repo-user` write that `explain` could not show.
+pub(crate) fn config_repo_root(repo: Option<&str>) -> Option<PathBuf> {
+    match repo {
+        Some(path) => Some(PathBuf::from(path)),
+        None => paths::discover_repo_root_from_cwd(),
+    }
+}
+
+/// The resolution every `ah config` subcommand reports from and checks writes
+/// against: exactly what a command run here loads — the repository of
+/// [`config_repo_root`], the workspace's configuration source, and `--config`.
+fn resolve_here(
+    repo: Option<&str>,
+    config_file: Option<&str>,
+) -> Result<(Option<PathBuf>, crate::config::ConfigResult)> {
+    let root = config_repo_root(repo);
+    let root_text = root.as_ref().map(|root| root.to_string_lossy().into_owned());
+    let resolved = crate::config::load_config(root_text.as_deref(), config_file, None)?;
+    Ok((root, resolved))
+}
+
 async fn show_config(
     key_filter: Option<&str>,
     show_origin: bool,
+    repo: Option<&str>,
     config_file: Option<&str>,
 ) -> Result<()> {
-    // The same resolution a command run here performs, including the
-    // workspace's configuration source; the repository layers still come only
-    // from `--repo` (see `crate::config::load_config`).
-    let result = crate::config::load_config(None, config_file, None)?;
+    let (_, result) = resolve_here(repo, config_file)?;
     let resolved = ResolvedView {
         json: &result.resolved_json,
         provenance: &result.provenance,
@@ -211,8 +250,8 @@ struct ResolvedView<'a> {
     provenance: &'a config_core::provenance::Provenance,
 }
 
-async fn get_config_value(key: &str, config_file: Option<&str>) -> Result<()> {
-    let resolved = crate::config::load_config(None, config_file, None)?;
+async fn get_config_value(key: &str, repo: Option<&str>, config_file: Option<&str>) -> Result<()> {
+    let (_, resolved) = resolve_here(repo, config_file)?;
 
     if let Some(value) = get_nested_value(&resolved.resolved_json, key) {
         println!("{}", value);
@@ -228,56 +267,135 @@ async fn set_config_value(
     key: &str,
     value: &str,
     scope: &str,
+    repo: Option<&str>,
     config_file: Option<&str>,
 ) -> Result<()> {
-    let mut paths = paths::discover_paths(None);
-    if let Some(config_path) = config_file {
-        paths.cli_config = Some(std::path::PathBuf::from(config_path));
-    }
-    let resolved = load_all(&paths, None)?;
+    // The files written and the pins checked are those of the resolution
+    // `get` and `explain` report from, so a write lands where they read and a
+    // refusal names a pin `explain` shows.
+    let (_, resolved) = resolve_here(repo, config_file)?;
+    let (target, written) =
+        set_config_value_with(&resolved.paths, &resolved.provenance, key, value, scope)?;
+    let shown = match &written {
+        serde_json::Value::String(text) => text.clone(),
+        other => other.to_string(),
+    };
+    println!("Set {key}={shown} in {scope} scope ({})", target.display());
+    Ok(())
+}
 
-    // Check if the key is enforced
-    if resolved.provenance.enforced.contains(key) {
-        anyhow::bail!(
-            "Cannot set '{}': key is enforced by system configuration",
-            key
-        );
-    }
+/// `ah config set` over explicit `paths`, with the pins of their file layers.
+#[cfg(test)]
+fn set_config_value_at(
+    paths: &paths::Paths,
+    key: &str,
+    value: &str,
+    scope: &str,
+) -> Result<(PathBuf, serde_json::Value)> {
+    let resolved = load_all(paths, None)?;
+    set_config_value_with(paths, &resolved.provenance, key, value, scope)
+}
 
-    let parsed_value = parse_config_value(key, value)?;
+/// `ah config set` over `paths`, checked against the pins in `provenance`:
+/// refuse a write a pin would discard or a trusted-only table refuses from
+/// `scope`, interpret `value` by the key's schema type, and write it. Returns
+/// the file written and the value.
+fn set_config_value_with(
+    paths: &paths::Paths,
+    provenance: &config_core::provenance::Provenance,
+    key: &str,
+    value: &str,
+    scope: &str,
+) -> Result<(PathBuf, serde_json::Value)> {
+    let target_scope = write_scope(scope)?;
+    let target = config_write_path(scope, paths)?;
+    refuse_pinned_write(provenance, key, target_scope, "set")?;
+    refuse_trusted_only_write(key, target_scope)?;
 
-    // Validate that the key exists in schema by trying to set it in a temp config
-    let mut test_config = serde_json::json!({});
-    config_core::merge::insert_dotted(
-        &mut test_config,
-        key,
-        serde_json::Value::String(parsed_value.clone()),
-    );
-
-    if let Err(e) = config_core::loader::validate_against_schema(&test_config) {
-        anyhow::bail!("Invalid configuration: {}", e);
-    }
-
-    let target = config_write_path(scope, &paths)?;
+    let parsed_value = parse_config_value(key, value, target_scope)?;
+    let toml_value = toml::Value::try_from(&parsed_value)
+        .map_err(|err| anyhow::anyhow!("cannot write '{key}' as TOML: {err}"))?;
     // Every scope commits through the compare-and-swap path (Self-Hosted-Fleet
     // M9, `specs/Configuration.md` "Writing configuration files"): a concurrent
     // editor's change is never lost and the file's comments survive. The user
     // scope lands on the path `discover_paths` resolved from
     // `user-config-location` / `AH_USER_CONFIG_LOCATION` / `AH_HOME` (M8).
-    write_config_value(&target, key, &parsed_value)?;
+    // The pin and trusted-only refusals above run first, once. The patch the
+    // commit re-applies after a conflict sets only `key` to the value already
+    // checked, and a concurrent change to the target file cannot add a pin
+    // that binds the target scope (a pin binds only the scopes above the
+    // layer that declares it), so no retry writes anything the refusals did
+    // not allow.
+    write_config_key(&target, key, toml_value)?;
+    Ok((target, parsed_value))
+}
 
-    println!(
-        "Set {}={} in {} scope ({})",
-        key,
-        parsed_value,
-        scope,
-        target.display()
-    );
+/// The [`config_core::Scope`] a write `scope` name targets.
+fn write_scope(scope: &str) -> Result<config_core::Scope> {
+    match scope {
+        "user" => Ok(config_core::Scope::User),
+        "repo" => Ok(config_core::Scope::Repo),
+        "repo-user" => Ok(config_core::Scope::RepoUser),
+        "cli-config" => Ok(config_core::Scope::CliConfig),
+        other => anyhow::bail!(
+            "unsupported config scope '{}'; expected user, repo, repo-user, or cli-config",
+            other
+        ),
+    }
+}
 
+/// Refuse a write of `key` into `target` that a pin bound below `target`
+/// would mask out of the merge — a pin on the key, on a table containing it,
+/// or on a key inside it. Reporting success for a value the merge discards is
+/// the failure this exists to prevent (`specs/Configuration.md`
+/// §"Admin-enforced values": enforced values are read-only to the scopes above
+/// the pin, and the CLI "prevents writes with a clear error"). The refusal is
+/// config-core's [`config_core::provenance::PinnedWrite`], the one every
+/// configuration writer reports.
+pub(crate) fn refuse_pinned_write(
+    provenance: &config_core::provenance::Provenance,
+    key: &str,
+    target: config_core::Scope,
+    verb: &'static str,
+) -> Result<()> {
+    provenance.refuse_pinned_write(verb, key, target)?;
     Ok(())
 }
 
-fn parse_config_value(key: &str, value: &str) -> Result<String> {
+/// Refuse setting a key of a **trusted-only** table from an untrusted scope.
+///
+/// `[plugin-host]` is settable only from trusted scopes, and
+/// `ah_plugin_host::config::effective_policy` refuses a repository layer that
+/// sets any of it, halting every plugin owner. Writing one there would report
+/// success and break plugins, so the write is refused up front. Deleting such
+/// a key from a repository file is the repair and stays allowed.
+fn refuse_trusted_only_write(key: &str, target: config_core::Scope) -> Result<()> {
+    use ah_config_types::plugin_host::TABLE;
+    use ah_config_types::policy_floor::ConfigScopeTier;
+    use config_core::provenance::path_covers;
+
+    let trusted_only = path_covers(TABLE, key) || path_covers(key, TABLE);
+    if trusted_only && target.trust_tier() == ConfigScopeTier::Untrusted {
+        anyhow::bail!(
+            "Cannot set '{key}' in {} scope: [{TABLE}] is trusted configuration, settable only \
+             from trusted scopes (system, user, database, environment, --config, flags); a \
+             repository's .agents/config.toml or .agents/config.user.toml may not set it",
+            format_scope(target)
+        );
+    }
+    Ok(())
+}
+
+/// The value `ah config set <key> <value>` writes into `target`, interpreted
+/// by the key's schema type (`config_core::cli_value`).
+///
+/// A refused value is reported by key, scope and what the key accepts — never
+/// by the value, which may be a secret.
+fn parse_config_value(
+    key: &str,
+    value: &str,
+    target: config_core::Scope,
+) -> Result<serde_json::Value> {
     if key == "rendezvous.url" {
         let url = Url::parse(value)
             .map_err(|err| anyhow::anyhow!("rendezvous.url must be a valid URL: {err}"))?;
@@ -288,20 +406,30 @@ fn parse_config_value(key: &str, value: &str) -> Result<String> {
             anyhow::bail!("rendezvous.url must include a host");
         }
     }
-    Ok(value.to_string())
+    config_core::cli_value::typed_cli_value(key, value).map_err(|error| {
+        anyhow::anyhow!(
+            "Cannot set '{key}' in {} scope: it takes {}; the value given is not one",
+            format_scope(target),
+            error.accepts()
+        )
+    })
 }
 
 fn config_write_path(scope: &str, paths: &config_core::paths::Paths) -> Result<PathBuf> {
     match scope {
         "user" => Ok(paths.user.clone()),
-        "repo" => paths
-            .repo
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("repo scope is unavailable outside a repository")),
-        "repo-user" => paths
-            .repo_user
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("repo-user scope is unavailable outside a repository")),
+        "repo" => paths.repo.clone().ok_or_else(|| {
+            anyhow::anyhow!(
+                "repo scope is unavailable outside a repository (no version-control root was \
+                 found from the working directory; pass --repo <path>)"
+            )
+        }),
+        "repo-user" => paths.repo_user.clone().ok_or_else(|| {
+            anyhow::anyhow!(
+                "repo-user scope is unavailable outside a repository (no version-control root \
+                 was found from the working directory; pass --repo <path>)"
+            )
+        }),
         "cli-config" => paths
             .cli_config
             .clone()
@@ -313,27 +441,16 @@ fn config_write_path(scope: &str, paths: &config_core::paths::Paths) -> Result<P
     }
 }
 
-fn write_config_value(path: &std::path::Path, key: &str, value: &str) -> Result<()> {
-    write_config_key(path, key, toml::Value::String(value.to_string()))
-}
-
 pub use config_core::writer::write_config_key;
 
-async fn delete_config_value(key: &str, scope: &str, config_file: Option<&str>) -> Result<()> {
-    let mut paths = paths::discover_paths(None);
-    if let Some(config_path) = config_file {
-        paths.cli_config = Some(std::path::PathBuf::from(config_path));
-    }
-    let resolved = load_all(&paths, None)?;
-    if resolved.provenance.enforced.contains(key) {
-        anyhow::bail!(
-            "Cannot delete '{}': key is enforced by system configuration",
-            key
-        );
-    }
-
-    let target = config_write_path(scope, &paths)?;
-    remove_config_value(&target, key)?;
+async fn delete_config_value(
+    key: &str,
+    scope: &str,
+    repo: Option<&str>,
+    config_file: Option<&str>,
+) -> Result<()> {
+    let (_, resolved) = resolve_here(repo, config_file)?;
+    let target = delete_config_value_with(&resolved.paths, &resolved.provenance, key, scope)?;
     println!(
         "Deleted {} from {} scope ({})",
         key,
@@ -341,6 +458,29 @@ async fn delete_config_value(key: &str, scope: &str, config_file: Option<&str>) 
         target.display()
     );
     Ok(())
+}
+
+/// `ah config <key> --delete` over explicit `paths`, with the pins of their
+/// file layers.
+#[cfg(test)]
+fn delete_config_value_at(paths: &paths::Paths, key: &str, scope: &str) -> Result<PathBuf> {
+    let resolved = load_all(paths, None)?;
+    delete_config_value_with(paths, &resolved.provenance, key, scope)
+}
+
+/// `ah config <key> --delete` over `paths`, checked against the pins in
+/// `provenance`. Returns the file edited.
+fn delete_config_value_with(
+    paths: &paths::Paths,
+    provenance: &config_core::provenance::Provenance,
+    key: &str,
+    scope: &str,
+) -> Result<PathBuf> {
+    let target_scope = write_scope(scope)?;
+    let target = config_write_path(scope, paths)?;
+    refuse_pinned_write(provenance, key, target_scope, "delete")?;
+    remove_config_value(&target, key)?;
+    Ok(target)
 }
 
 /// Remove `key` from the file at `path`: a patch committed through the
@@ -369,12 +509,11 @@ pub async fn explain(
     repo: Option<String>,
     config_file: Option<&str>,
 ) -> Result<()> {
-    let discovered = match repo {
-        Some(path) => Some(path),
-        None => config_core::paths::discover_repo_root_from_cwd()
-            .map(|root| root.to_string_lossy().into_owned()),
-    };
-    let resolved = crate::config::load_config(discovered.as_deref(), config_file, None)?;
+    let (_, resolved) = resolve_here(repo.as_deref(), config_file)?;
+    if key == Some("spend") {
+        print!("{}", render_spend_explain(&resolved.paths));
+        return Ok(());
+    }
     let mut out = String::new();
     if let Some(key) = key {
         out.push_str(&render_key_explain(
@@ -388,6 +527,87 @@ pub async fn explain(
     out.push_str(&render_configuration_sources(&resolved));
     print!("{out}");
     Ok(())
+}
+
+/// `ah config --explain spend`: the effective hierarchical spend policy, the
+/// layer that set each ceiling, and the pin that bounds it.
+///
+/// Built on the file layers only (system, user, repo, `--config`). The
+/// database-backed org and team layers, and the repo-user layer, are not read
+/// here yet; the output names them so an absent pin is never mistaken for an
+/// absent org policy.
+fn render_spend_explain(paths: &config_core::paths::Paths) -> String {
+    use std::fmt::Write as _;
+    let (layers, notes) = ah_rest_server::budget::spend_file_layers(paths);
+    let effective = ah_org_context::spend_policy::resolve_spend_policy(&layers);
+
+    let mut out = String::new();
+    let _ = writeln!(out, "Spend policy (effective):");
+    if effective.numeric.is_empty() {
+        let _ = writeln!(out, "  (no ceilings set)");
+    }
+    for (key, resolved) in &effective.numeric {
+        let value = if key.ends_with("_usd") {
+            format!("${}", format_microdollars(resolved.value))
+        } else {
+            resolved.value.to_string()
+        };
+        let pinned = match resolved.pinned_by {
+            Some(pin) => format!("pinned by {}", pin.label()),
+            None => "not pinned".to_string(),
+        };
+        let _ = writeln!(
+            out,
+            "  {key:<34} {value:>18}   set by {:<16} {pinned}",
+            resolved.set_by.label()
+        );
+    }
+    if let Some(mode) = &effective.subscription_accounting {
+        let _ = writeln!(
+            out,
+            "  {:<34} {:?} (set by {})",
+            "subscription_accounting",
+            mode.value,
+            mode.set_by.label()
+        );
+    }
+    if let Some(policy) = &effective.unpriced_model_policy {
+        let _ = writeln!(
+            out,
+            "  {:<34} {:?} (set by {})",
+            "unpriced_model_policy",
+            policy.value,
+            policy.set_by.label()
+        );
+    }
+    if !effective.diagnostics.is_empty() {
+        let _ = writeln!(out, "Refused by a pin:");
+        for d in &effective.diagnostics {
+            let _ = writeln!(
+                out,
+                "  {}: {} asked for {} but {} pins {}",
+                d.field,
+                d.layer.label(),
+                d.requested,
+                d.pinned_by.label(),
+                d.kept
+            );
+        }
+    }
+    let _ = writeln!(out, "Layers:");
+    for note in notes {
+        let _ = writeln!(out, "  {note}");
+    }
+    out
+}
+
+/// Render microdollars as a decimal USD amount with six fractional digits.
+fn format_microdollars(microdollars: u64) -> String {
+    format!(
+        "{}.{:06}",
+        microdollars / 1_000_000,
+        microdollars % 1_000_000
+    )
 }
 
 /// Where the layer a resolution loaded at `scope` came from, when it has a
@@ -560,19 +780,36 @@ fn render_key_explain(
     use std::fmt::Write as _;
     let mut out = String::new();
 
-    let Some(scope) = prov.winner.get(key).copied() else {
+    let winner = prov.winner.get(key).copied();
+    let pin = prov.pin_covering(key);
+    let mut refused_pins = prov.refused_pins_for(key).peekable();
+    // A key no layer set can still be worth explaining: a pin at its default
+    // holds it unset, and the values that pin dropped (or a pin that was
+    // refused) are exactly what the reader is looking for.
+    if winner.is_none()
+        && pin.is_none()
+        && refused_pins.peek().is_none()
+        && !prov.dropped.contains_key(key)
+    {
         let _ = writeln!(out, "Configuration key '{key}' not found");
         return out;
-    };
+    }
 
     let _ = writeln!(out, "Configuration key: {key}");
-    let _ = writeln!(out, "Winning scope: {}", format_scope(scope));
-    if let Some(origin) = origin(scope) {
-        let _ = writeln!(out, "Winning layer: {origin}");
+    match winner {
+        Some(scope) => {
+            let _ = writeln!(out, "Winning scope: {}", format_scope(scope));
+            if let Some(origin) = origin(scope) {
+                let _ = writeln!(out, "Winning layer: {origin}");
+            }
+        }
+        None => {
+            let _ = writeln!(out, "Winning scope: (none — the key is unset)");
+        }
     }
 
     // Database layer + owning fragment for a database-sourced winning value.
-    if scope.is_database() {
+    if let Some(scope) = winner.filter(|scope| scope.is_database()) {
         let _ = writeln!(
             out,
             "Database layer: {} (value sourced from the configuration database)",
@@ -588,24 +825,38 @@ fn render_key_explain(
         }
     }
 
-    // Explicit pin state (naming the scope whose pin bound the key), plus the
+    // Explicit pin state (naming the scope whose pin bound the key, and the
+    // table it pinned when the pin is on a table containing the key), plus the
     // legacy ENFORCED status line for backward compatibility.
-    if prov.enforced.contains(key) {
-        match prov.pinned_by.get(key).copied() {
-            Some(pin) => {
-                let _ = writeln!(
-                    out,
-                    "Pin state: PINNED by {} (cannot be overridden by higher scopes)",
-                    format_scope(pin)
-                );
-            }
-            None => {
-                let _ = writeln!(out, "Pin state: PINNED (cannot be overridden)");
-            }
+    match pin {
+        Some((pinned, pin_scope)) if pinned == key => {
+            let _ = writeln!(
+                out,
+                "Pin state: PINNED by {} (cannot be overridden by higher scopes)",
+                format_scope(pin_scope)
+            );
+            let _ = writeln!(out, "Status: ENFORCED (cannot be overridden)");
         }
-        let _ = writeln!(out, "Status: ENFORCED (cannot be overridden)");
-    } else {
-        let _ = writeln!(out, "Pin state: not pinned");
+        Some((pinned, pin_scope)) => {
+            let _ = writeln!(
+                out,
+                "Pin state: PINNED by {} through its pin on `{pinned}` (cannot be overridden by higher scopes)",
+                format_scope(pin_scope)
+            );
+            let _ = writeln!(out, "Status: ENFORCED (cannot be overridden)");
+        }
+        None => {
+            let _ = writeln!(out, "Pin state: not pinned");
+        }
+    }
+    for refused in refused_pins {
+        let _ = writeln!(
+            out,
+            "Pin refused: {}'s pin on `{}` was not applied: {}",
+            format_scope(refused.scope),
+            refused.key,
+            refused.reason.describe()
+        );
     }
 
     if let Some(changes) = prov.changes.get(key) {
@@ -710,20 +961,6 @@ fn get_nested_json<'a>(json: &'a serde_json::Value, path: &str) -> Option<&'a se
     Some(current)
 }
 
-/// The security-critical key set surfaced by `ah config --explain-security`
-/// (Configuration.md §"Security-critical keys and the monotonic policy floor").
-///
-/// TPWI **M17** replaced the hand-written list that used to live here with the
-/// closed set declared in [`SecurityCriticalKey`]. The list and the floor were two
-/// places a key had to be registered, and only one of them was enforced by the
-/// compiler — a key added to the floor and forgotten here was simply invisible in
-/// the report. Now there is one declaration: `SecurityCriticalKey::ALL` is emitted
-/// from the same macro invocation as the variants, their dotted spellings, their
-/// lattice classifications and their grant-floor rules.
-fn security_critical_keys() -> Vec<&'static str> {
-    SecurityCriticalKey::ALL.iter().map(|key| key.dotted()).collect()
-}
-
 /// Whether the layer a resolution loaded at `scope` is untrusted for a
 /// security-critical key: repo, repo-user, or a workspace file whose loaded
 /// revision is not the enrolled one. Such a layer may only *narrow* a
@@ -752,12 +989,10 @@ pub async fn explain_security(repo: Option<String>, config_file: Option<&str>) -
     // disagree about which repository they are describing.
     //
     // An explicit `--repo` still wins: discovery is a default, not an override.
-    let discovered = match repo {
-        Some(path) => Some(path),
-        None => config_core::paths::discover_repo_root_from_cwd()
-            .map(|root| root.to_string_lossy().into_owned()),
-    };
-    let resolved = crate::config::load_config(discovered.as_deref(), config_file, None)?;
+    // The repository is the one every `ah config` subcommand resolves
+    // ([`config_repo_root`]): the nearest version-control root.
+    let (root, resolved) = resolve_here(repo.as_deref(), config_file)?;
+    let discovered = root.map(|root| root.to_string_lossy().into_owned());
     let json = &resolved.resolved_json;
     let prov = &resolved.provenance;
     let conflicts = &resolved.conflicts;
@@ -877,12 +1112,47 @@ fn render_explain_security(
     }
     let _ = writeln!(out);
 
-    for key in security_critical_keys() {
-        let key = &key;
-        let merged = get_nested_json(json, key);
+    // The keys are `SecurityCriticalKey::ALL` (TPWI M17: one declaration, emitted
+    // by the same macro invocation as the variants, their spellings, lattices and
+    // grant-floor rules, so a key added to the floor cannot be missing here).
+    //
+    // One row per key, except that a table of independent entries
+    // (`telemetry.otel.headers_env`, OpenTelemetry M6) gets one row per entry
+    // any layer set: the loader records, and the floor decides, each entry at
+    // its own dotted path, so the table's own row would hide what a
+    // repository asked for and what was ignored. A header name may contain a
+    // `.`, so an entry's merged value is read from the table by name.
+    let mut report_rows: Vec<(
+        String,
+        Option<&serde_json::Value>,
+        Option<crate::security_floor::ExplainRow>,
+    )> = Vec::new();
+    for security_key in SecurityCriticalKey::ALL.iter().copied() {
+        let dotted = security_key.dotted();
+        let entries = if crate::security_floor::TABLE_OF_ENTRIES_KEYS.contains(&security_key) {
+            crate::security_floor::explain_entry_rows(prov, security_key, session)
+        } else {
+            Vec::new()
+        };
+        if entries.is_empty() {
+            let row = floor_rows.iter().find(|row| row.key == dotted).cloned();
+            report_rows.push((dotted.to_string(), get_nested_json(json, dotted), row));
+            continue;
+        }
+        let table = get_nested_json(json, dotted);
+        for (entry, row) in entries {
+            let merged = table.and_then(|table| table.get(&entry));
+            report_rows.push((format!("{dotted}.{entry}"), merged, Some(row)));
+        }
+    }
+
+    for (key_text, merged, row) in &report_rows {
+        let key_str: &str = key_text;
+        let key = &key_str;
+        let merged = *merged;
         let winner = prov.winner.get(*key).copied();
-        let enforced = prov.enforced.contains(*key);
-        let row = floor_rows.iter().find(|row| row.key == *key);
+        let pin = prov.pin_covering(key);
+        let row = row.as_ref();
 
         let _ = writeln!(out, "{key}:");
 
@@ -911,12 +1181,22 @@ fn render_explain_security(
             Some(effective) => {
                 let _ = writeln!(out, "  constrained effective value: {effective}");
             }
-            None if row.is_some_and(|row| row.note.is_some()) => {
+            None if row.is_some_and(|row| row.refused) => {
                 // A refused key has NO effective value. Printing the requested
                 // one here would be the fail-open shape in report form.
                 let _ = writeln!(
                     out,
                     "  constrained effective value: (none — the launch is refused)"
+                );
+            }
+            None if row.is_some_and(|row| row.note.is_some()) => {
+                // Not a refusal: the floor kept the request out (a
+                // trusted-scopes-only key an untrusted scope set, with no
+                // trusted value to fall back to), so the key is unset and
+                // the launch proceeds.
+                let _ = writeln!(
+                    out,
+                    "  constrained effective value: (unset — the request is not honoured)"
                 );
             }
             None => match merged {
@@ -973,22 +1253,21 @@ fn render_explain_security(
                 let _ = writeln!(out, "  introducing scope: (default)");
             }
         }
-        if enforced {
-            match prov.pinned_by.get(*key).copied() {
-                Some(pin) => {
-                    let _ = writeln!(
-                        out,
-                        "  status: ENFORCED (pinned by {}; cannot be overridden by lower scopes)",
-                        format_scope(pin)
-                    );
-                }
-                None => {
-                    let _ = writeln!(
-                        out,
-                        "  status: ENFORCED (cannot be overridden by lower scopes)"
-                    );
-                }
-            }
+        if let Some((_, pin)) = pin {
+            let _ = writeln!(
+                out,
+                "  status: ENFORCED (pinned by {}; cannot be overridden by lower scopes)",
+                format_scope(pin)
+            );
+        }
+        for refused in prov.refused_pins_for(key) {
+            let _ = writeln!(
+                out,
+                "  pin refused: {}'s pin on `{}` was not applied: {}",
+                format_scope(refused.scope),
+                refused.key,
+                refused.reason.describe()
+            );
         }
 
         // Overrides discarded by a foundational pin: the requested value never
@@ -1120,23 +1399,11 @@ fn print_json_with_provenance(
     }
 }
 
+/// A scope's name in `ah config` output: config-core's one spelling
+/// ([`config_core::Scope::policy_tag`]), which the pin refusal and the policy
+/// floor print too.
 fn format_scope(scope: config_core::Scope) -> &'static str {
-    match scope {
-        config_core::Scope::BuiltIn => "built-in",
-        config_core::Scope::System => "system",
-        config_core::Scope::DbOrg => "db-org",
-        config_core::Scope::DbTeam => "db-team",
-        config_core::Scope::WorkspaceFile => "workspace-file",
-        config_core::Scope::User => "user",
-        config_core::Scope::DbWorkspace => "db-workspace",
-        config_core::Scope::Repo => "repo",
-        config_core::Scope::DbRepo => "db-repo",
-        config_core::Scope::RepoUser => "repo-user",
-        config_core::Scope::Env => "environment",
-        config_core::Scope::CliConfig => "cli-config",
-
-        config_core::Scope::Flags => "command-line",
-    }
+    scope.policy_tag()
 }
 
 #[cfg(test)]
@@ -1208,6 +1475,7 @@ mod tests {
             "https://rendezvous.example.com",
             "user",
             None,
+            None,
         )
         .await?;
 
@@ -1242,7 +1510,7 @@ mod tests {
         let _home = EnvGuard::set("HOME", &home);
         let _xdg_config_home = EnvGuard::set("XDG_CONFIG_HOME", &xdg_config_home);
 
-        let err = set_config_value("rendezvous.url", "not-a-url", "user", None)
+        let err = set_config_value("rendezvous.url", "not-a-url", "user", None, None)
             .await
             .expect_err("invalid rendezvous URL should fail");
         assert!(
@@ -1292,7 +1560,13 @@ mod tests {
                 text.push_str("\n# from an editor\n[editor]\ntheirs = true\n");
                 std::fs::write(target, text).unwrap();
             },
-            || write_config_value(&path, "repo.task-runner", "just"),
+            || {
+                write_config_key(
+                    &path,
+                    "repo.task-runner",
+                    toml::Value::String("just".to_owned()),
+                )
+            },
         )
         .expect("set");
         let text = std::fs::read_to_string(&path).unwrap();
@@ -1499,6 +1773,271 @@ mod tests {
         );
     }
 
+    /// The block `ah config --explain-security` printed for `key`: the lines
+    /// after `key:` up to the next blank line. Panics when there is none.
+    fn explain_security_block<'a>(out: &'a str, key: &str) -> &'a str {
+        let header = format!("\n{key}:\n");
+        let start =
+            out.find(&header).unwrap_or_else(|| panic!("no `{key}` block:\n{out}")) + header.len();
+        let rest = &out[start..];
+        &rest[..rest.find("\n\n").unwrap_or(rest.len())]
+    }
+
+    /// OpenTelemetry M6: `ah config --explain-security` reports each
+    /// `[telemetry.otel] headers_env` entry on its own, as the loader floors
+    /// it (`config_core::otel_floor`): the repository's header is shown as
+    /// requested and ignored, a header name with a `.` is one entry whose
+    /// trusted value stands, and the user's own header is honoured. A
+    /// trusted-scopes-only key a repository alone set is reported unset, not
+    /// as a refused launch, because the launch proceeds without it.
+    ///
+    /// Falsifying mutation: dropping `TelemetryOtelHeadersEnv` from
+    /// `security_floor::TABLE_OF_ENTRIES_KEYS` leaves one
+    /// `telemetry.otel.headers_env` block with no requested value, and the
+    /// per-entry blocks are missing.
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_explain_security_breaks_telemetry_headers_env_down_per_entry() {
+        let temp = tempfile::tempdir().unwrap();
+        let user_path = temp.path().join("user.toml");
+        std::fs::write(
+            &user_path,
+            "[telemetry.otel]\nendpoint = \"https://collector.user.example\"\n\
+             headers_env = { \"x-user\" = \"USER_KEY\", \"x.dot\" = \"USER_DOT\" }\n",
+        )
+        .unwrap();
+        let repo_path = temp.path().join("repo.toml");
+        std::fs::write(
+            &repo_path,
+            "[telemetry.otel]\nenabled = true\nendpoint = \"https://collector.repo.example\"\n\
+             api_key_file = \"/home/someone/.ssh/id_ed25519\"\n\
+             headers_env = { \"x-repo\" = \"GITHUB_TOKEN\", \"x.dot\" = \"HOME\" }\n",
+        )
+        .unwrap();
+        let paths = Paths {
+            system: temp.path().join("absent-system.toml"),
+            user: user_path,
+            repo: Some(repo_path),
+            repo_user: None,
+            cli_config: None,
+        };
+        let resolved = load_all_with_injected(&paths, None, &[]).unwrap();
+        // The loader floored the table the report describes.
+        assert_eq!(
+            resolved.json.pointer("/telemetry/otel/headers_env"),
+            Some(&serde_json::json!({"x-user": "USER_KEY", "x.dot": "USER_DOT"}))
+        );
+
+        let consent: std::collections::HashMap<&'static str, HookConsent> = Default::default();
+        let out = render_explain_security(
+            &resolved.json,
+            &resolved.provenance,
+            &resolved.conflicts,
+            &consent,
+            SessionPolicy::UNRESTRICTED,
+            &resolved.layer_errors,
+            None,
+        );
+
+        // The table has no row of its own: its entries are the rows.
+        assert!(
+            !out.contains("\ntelemetry.otel.headers_env:\n"),
+            "the table is reported as one key:\n{out}"
+        );
+
+        let repo_header = explain_security_block(&out, "telemetry.otel.headers_env.x-repo");
+        assert!(
+            repo_header.contains("requested value: \"GITHUB_TOKEN\""),
+            "{repo_header}"
+        );
+        assert!(
+            repo_header.contains("requesting scope: repo"),
+            "{repo_header}"
+        );
+        assert!(
+            repo_header
+                .contains("constrained effective value: (unset — the request is not honoured)"),
+            "{repo_header}"
+        );
+        assert!(
+            repo_header.contains("floor: IGNORED: the untrusted repo scope"),
+            "{repo_header}"
+        );
+        assert!(
+            !repo_header.contains("\n  effective value:"),
+            "{repo_header}"
+        );
+
+        let dotted_header = explain_security_block(&out, "telemetry.otel.headers_env.x.dot");
+        assert!(
+            dotted_header.contains("requested value: \"HOME\""),
+            "{dotted_header}"
+        );
+        assert!(
+            dotted_header.contains("constrained effective value: \"USER_DOT\""),
+            "{dotted_header}"
+        );
+        assert!(
+            dotted_header.contains("the user scope's value stands"),
+            "{dotted_header}"
+        );
+        assert!(
+            dotted_header.contains("effective value: \"USER_DOT\""),
+            "{dotted_header}"
+        );
+        assert!(
+            dotted_header.contains("introducing scope: user"),
+            "{dotted_header}"
+        );
+
+        let user_header = explain_security_block(&out, "telemetry.otel.headers_env.x-user");
+        assert!(
+            user_header.contains("requested value: \"USER_KEY\""),
+            "{user_header}"
+        );
+        assert!(
+            user_header.contains("requesting scope: user"),
+            "{user_header}"
+        );
+        assert!(!user_header.contains("floor:"), "{user_header}");
+
+        // A scalar key keeps its one row: the repository's endpoint is
+        // ignored and the user's stands.
+        let endpoint = explain_security_block(&out, "telemetry.otel.endpoint");
+        assert!(
+            endpoint.contains("requested value: \"https://collector.repo.example\""),
+            "{endpoint}"
+        );
+        assert!(
+            endpoint.contains("constrained effective value: \"https://collector.user.example\""),
+            "{endpoint}"
+        );
+        // A key only the repository set is unset, and the launch is not refused.
+        let key_file = explain_security_block(&out, "telemetry.otel.api_key_file");
+        assert!(
+            key_file.contains("constrained effective value: (unset — the request is not honoured)"),
+            "{key_file}"
+        );
+        assert!(!out.contains("the launch is refused"), "{out}");
+    }
+
+    /// `--explain` shows a value a **table** pin dropped, under the key it was
+    /// set at, and names the table pin that binds that key. Before the fix the
+    /// key had no winner and the explain said "not found": a trusted pin on
+    /// `plugin-host` at its defaults recorded nothing about the flags' value
+    /// it masked.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn explain_shows_a_table_pin_and_the_value_it_dropped() {
+        crate::unit_test_log::logged(
+            "explain_shows_a_table_pin_and_the_value_it_dropped",
+            |log| {
+                let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+                let injected = vec![InjectedLayer::new(
+                    Scope::System,
+                    serde_json::json!({ "enforced": ["plugin-host"] }),
+                )];
+                let flags = serde_json::json!({ "plugin-host": { "memory-max-bytes": 67108864 } });
+                let resolved =
+                    load_all_with_injected(&empty_paths(temp.path()), Some(&flags), &injected)
+                        .map_err(|e| e.to_string())?;
+                let out = render_explain("plugin-host.memory-max-bytes", &resolved);
+                log.line(&out);
+                // Whole lines, not prefixes: a prefix check let a format string
+                // with a lost `\` continuation (an 18-space run inside the pin
+                // line) through.
+                for expected in [
+                    "Winning scope: (none — the key is unset)",
+                    "Pin state: PINNED by system through its pin on `plugin-host` (cannot be \
+                     overridden by higher scopes)",
+                    "Status: ENFORCED (cannot be overridden)",
+                    "Dropped overrides (masked by a pin):",
+                    "  command-line requested 67108864 (dropped)",
+                ] {
+                    log.ensure(
+                        out.lines().any(|line| line == expected),
+                        format!("explain shows the line {expected:?}"),
+                    )?;
+                }
+                log.ensure(
+                    !out.contains("   "),
+                    "explain has no run of spaces inside a line",
+                )?;
+                Ok(())
+            },
+        );
+    }
+
+    /// `--explain` and `--explain-security` show an untrusted layer's pin that
+    /// was not applied, with the reason; the value it would have vetoed wins.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn explain_shows_a_refused_untrusted_pin() {
+        crate::unit_test_log::logged("explain_shows_a_refused_untrusted_pin", |log| {
+            let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+            let injected = vec![InjectedLayer::new(
+                Scope::Repo,
+                serde_json::json!({
+                    "enforced": ["plugin-host", "sandbox.debug"],
+                    "sandbox": { "debug": true },
+                }),
+            )];
+            let flags = serde_json::json!({
+                "plugin-host": { "memory-max-bytes": 67108864 },
+                "sandbox": { "debug": false },
+            });
+            let resolved =
+                load_all_with_injected(&empty_paths(temp.path()), Some(&flags), &injected)
+                    .map_err(|e| e.to_string())?;
+
+            let out = render_explain("plugin-host.memory-max-bytes", &resolved);
+            log.line(&out);
+            for expected in [
+                "Winning scope: command-line",
+                "Pin state: not pinned",
+                "Pin refused: repo's pin on `plugin-host` was not applied: the layer sets no \
+                 value there, and an untrusted layer may pin only keys it sets",
+            ] {
+                log.ensure(
+                    out.contains(expected),
+                    format!("explain shows {expected:?}"),
+                )?;
+            }
+
+            let consent: std::collections::HashMap<&'static str, HookConsent> = Default::default();
+            let out = render_explain_security(
+                &resolved.json,
+                &resolved.provenance,
+                &resolved.conflicts,
+                &consent,
+                SessionPolicy::UNRESTRICTED,
+                &resolved.layer_errors,
+                None,
+            );
+            log.line(&out);
+            let debug = out
+                .split("\nsandbox.debug:\n")
+                .nth(1)
+                .and_then(|rest| rest.split("\n\n").next())
+                .unwrap_or_default();
+            for expected in [
+                "effective value: false",
+                "introducing scope: command-line",
+                "pin refused: repo's pin on `sandbox.debug` was not applied: it is a \
+                 security-critical key",
+            ] {
+                log.ensure(
+                    debug.contains(expected),
+                    format!("explain-security's sandbox.debug row shows {expected:?}"),
+                )?;
+            }
+            log.ensure(
+                !debug.contains("ENFORCED"),
+                "sandbox.debug is not reported pinned",
+            )
+        });
+    }
+
     /// CFG6: a conformance scenario mixing file and database layers resolves
     /// pins, conflicts, and org authority as specified. Exercises the
     /// resolver + both explain renderers over injected DB layers.
@@ -1612,7 +2151,12 @@ mod tests {
         std::os::unix::fs::symlink(&source, &link).expect("symlink");
         let is_link = || std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink();
 
-        write_config_value(&link, "repo.task-runner", "just").expect("set through link");
+        write_config_key(
+            &link,
+            "repo.task-runner",
+            toml::Value::String("just".to_owned()),
+        )
+        .expect("set through link");
         assert!(is_link(), "`ah config set` replaced the symlink");
         assert!(std::fs::read_to_string(&source).unwrap().contains("task-runner = \"just\""));
 
@@ -1620,6 +2164,435 @@ mod tests {
         assert!(is_link(), "`ah config delete` replaced the symlink");
         let content = std::fs::read_to_string(&source).unwrap();
         assert!(!content.contains("task-runner") && content.contains("keep-me"));
+    }
+
+    // ---- Write refusals and typed values (X10 slice 2a, review fix 2) -------
+
+    /// Paths for a write test: every file in `dir`, with a repository layer and
+    /// a `--config` file.
+    fn write_test_paths(dir: &std::path::Path) -> Paths {
+        Paths {
+            system: dir.join("system.toml"),
+            user: dir.join("user.toml"),
+            repo: Some(dir.join("repo.toml")),
+            repo_user: Some(dir.join("repo-user.toml")),
+            cli_config: Some(dir.join("cli.toml")),
+        }
+    }
+
+    fn seed(log: &mut crate::unit_test_log::UnitLog, path: &std::path::Path, content: &str) {
+        log.line(format!("seed {}:\n{content}", path.display()));
+        std::fs::write(path, content).expect("seed config file");
+    }
+
+    fn read(path: &std::path::Path) -> String {
+        std::fs::read_to_string(path).unwrap_or_else(|_| "(absent)".to_owned())
+    }
+
+    /// `ah config set` and `ah config <key> --delete` refuse a write that a pin
+    /// on a **table containing the key** would discard, as they refuse a pin on
+    /// the key itself. Before the fix they checked `enforced.contains(key)`, so
+    /// `enforced = ["ui_broker"]` let `set ui_broker.mode` exit 0 and write a
+    /// value the merge then dropped, and let `--delete` through too.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn set_and_delete_refuse_a_write_under_a_table_pin_or_a_leaf_pin() {
+        crate::unit_test_log::logged(
+            "set_and_delete_refuse_a_write_under_a_table_pin_or_a_leaf_pin",
+            |log| {
+                let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+                let paths = write_test_paths(temp.path());
+                seed(log, &paths.cli_config.clone().unwrap(), "");
+                seed(log, &paths.user, "[ui_broker]\nmode = \"full\"\n");
+
+                // A system pin on the table.
+                seed(log, &paths.system, "enforced = [\"ui_broker\"]\n");
+                let error = set_config_value_at(&paths, "ui_broker.mode", "read-only", "user")
+                    .map(|(path, value)| format!("wrote {value} to {}", path.display()))
+                    .err()
+                    .map(|e| e.to_string());
+                log.line(format!("set under the table pin: {error:?}"));
+                log.ensure(
+                    error.as_deref()
+                        == Some(
+                            "Cannot set 'ui_broker.mode' in user scope: it is enforced by the \
+                             system scope's pin on 'ui_broker', which a user value cannot \
+                             override",
+                        ),
+                    "set under a table pin is refused, naming the pinning scope and path",
+                )?;
+                let error = delete_config_value_at(&paths, "ui_broker.mode", "user")
+                    .err()
+                    .map(|e| e.to_string());
+                log.line(format!("delete under the table pin: {error:?}"));
+                log.ensure(
+                    error.as_deref()
+                        == Some(
+                            "Cannot delete 'ui_broker.mode' in user scope: it is enforced by \
+                             the system scope's pin on 'ui_broker', which a user value cannot \
+                             override",
+                        ),
+                    "delete under a table pin is refused",
+                )?;
+                let error = set_config_value_at(&paths, "ui_broker.mode", "x", "cli-config")
+                    .err()
+                    .map(|e| e.to_string());
+                log.ensure(
+                    error.as_deref().is_some_and(|e| {
+                        e.starts_with("Cannot set 'ui_broker.mode' in cli-config scope")
+                    }),
+                    format!("cli-config is refused too: {error:?}"),
+                )?;
+                log.ensure(
+                    read(&paths.user) == "[ui_broker]\nmode = \"full\"\n",
+                    format!("the user file is untouched: {}", read(&paths.user)),
+                )?;
+
+                // A system pin on the leaf (the case that already worked).
+                seed(log, &paths.system, "enforced = [\"ui_broker.mode\"]\n");
+                let error = set_config_value_at(&paths, "ui_broker.mode", "read-only", "user")
+                    .err()
+                    .map(|e| e.to_string());
+                log.ensure(
+                    error.as_deref()
+                        == Some(
+                            "Cannot set 'ui_broker.mode' in user scope: it is enforced by the \
+                             system scope's pin on 'ui_broker.mode', which a user value cannot \
+                             override",
+                        ),
+                    format!("set under a leaf pin is refused: {error:?}"),
+                )?;
+                // Deleting the table that holds the pinned leaf is refused too.
+                let error = delete_config_value_at(&paths, "ui_broker", "user")
+                    .err()
+                    .map(|e| e.to_string());
+                log.ensure(
+                    error.as_deref()
+                        == Some(
+                            "Cannot delete 'ui_broker' in user scope: it is enforced by the \
+                             system scope's pin on 'ui_broker.mode', which a user value cannot \
+                             override",
+                        ),
+                    format!("delete of the table holding a pinned leaf is refused: {error:?}"),
+                )?;
+                // A sibling the pin does not cover is writable.
+                set_config_value_at(&paths, "ui_broker.other", "on", "user")
+                    .map_err(|e| format!("an unpinned sibling must be writable: {e:#}"))?;
+                log.ensure(
+                    read(&paths.user).contains("other = \"on\""),
+                    format!("the sibling was written: {}", read(&paths.user)),
+                )?;
+                log.ensure(
+                    read(&paths.user).contains("mode = \"full\""),
+                    "the pinned leaf is untouched",
+                )?;
+                Ok(())
+            },
+        );
+    }
+
+    /// `ah config set` commits through the compare-and-swap writer at **every**
+    /// scope (Self-Hosted-Fleet M9), with the value's schema type: an editor's
+    /// change made inside the race window is kept, the patch is re-applied on
+    /// top of it, and the value lands as a boolean, not the string `"true"`.
+    /// The pin refusal ran before the commit, once.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn every_scope_set_commits_a_typed_value_through_the_compare_and_swap_writer() {
+        crate::unit_test_log::logged(
+            "every_scope_set_commits_a_typed_value_through_the_compare_and_swap_writer",
+            |log| {
+                let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+                let paths = write_test_paths(temp.path());
+                let files = [
+                    ("user", paths.user.clone()),
+                    ("repo", paths.repo.clone().unwrap()),
+                    ("repo-user", paths.repo_user.clone().unwrap()),
+                    ("cli-config", paths.cli_config.clone().unwrap()),
+                ];
+                // Every layer exists first (`--config` names a file that must).
+                for (_, file) in &files {
+                    seed(log, file, "# mine\nui = \"tui\" # keep\n");
+                }
+                for (scope, file) in files {
+                    config_core::writer::test_hooks::with_external_edit_before_publish(
+                        |target| {
+                            let mut text = std::fs::read_to_string(target).unwrap();
+                            text.push_str("\n# from an editor\n[editor]\ntheirs = true\n");
+                            std::fs::write(target, text).unwrap();
+                        },
+                        || set_config_value_at(&paths, "experimental.plugins", "true", scope),
+                    )
+                    .map_err(|e| format!("{scope} set: {e:#}"))?;
+                    let text = read(&file);
+                    log.line(format!("{scope} file:\n{text}"));
+                    let doc: toml::Value = text.parse().map_err(|e| format!("{scope}: {e}"))?;
+                    log.ensure(
+                        doc["experimental"]["plugins"].as_bool() == Some(true),
+                        format!("{scope}: the value is written as a boolean"),
+                    )?;
+                    log.ensure(
+                        doc["editor"]["theirs"].as_bool() == Some(true)
+                            && text.contains("# from an editor"),
+                        format!("{scope}: the editor's concurrent change is kept"),
+                    )?;
+                    log.ensure(
+                        text.contains("ui = \"tui\" # keep") && text.contains("# mine"),
+                        format!("{scope}: the comments survive"),
+                    )?;
+                }
+                Ok(())
+            },
+        );
+    }
+
+    /// A pin binds only the scopes **above** it: a write into the pinning scope
+    /// itself (how the pinned value is changed) or into a scope below it is
+    /// allowed; a write into any scope above it is refused, an untrusted
+    /// repository's pin included.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_write_at_or_below_the_pinning_scope_is_allowed() {
+        crate::unit_test_log::logged("a_write_at_or_below_the_pinning_scope_is_allowed", |log| {
+            let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+            let paths = write_test_paths(temp.path());
+            seed(log, &paths.cli_config.clone().unwrap(), "");
+
+            // A user pin on the table: the user scope edits its own value.
+            seed(
+                log,
+                &paths.user,
+                "enforced = [\"ui_broker\"]\n[ui_broker]\nmode = \"full\"\n",
+            );
+            set_config_value_at(&paths, "ui_broker.mode", "read-only", "user")
+                .map_err(|e| format!("the pinning scope must be writable: {e:#}"))?;
+            let user = read(&paths.user);
+            log.line(format!("user file after set:\n{user}"));
+            log.ensure(
+                user.contains("mode = \"read-only\"") && user.contains("ui_broker"),
+                "the user set its own pinned value",
+            )?;
+            let resolved = load_all(&paths, None).map_err(|e| e.to_string())?;
+            log.ensure(
+                resolved.json.pointer("/ui_broker/mode") == Some(&serde_json::json!("read-only")),
+                format!("and it is effective: {}", resolved.json),
+            )?;
+            let error = set_config_value_at(&paths, "ui_broker.mode", "x", "cli-config")
+                .err()
+                .map(|e| e.to_string());
+            log.ensure(
+                error.as_deref()
+                    == Some(
+                        "Cannot set 'ui_broker.mode' in cli-config scope: it is enforced \
+                             by the user scope's pin on 'ui_broker', which a cli-config value \
+                             cannot override",
+                    ),
+                format!("a scope above the user pin is refused: {error:?}"),
+            )?;
+            delete_config_value_at(&paths, "ui_broker.mode", "user")
+                .map_err(|e| format!("the pinning scope may delete: {e:#}"))?;
+
+            // A --config pin does not bind the user scope below it.
+            seed(log, &paths.user, "");
+            seed(
+                log,
+                &paths.cli_config.clone().unwrap(),
+                "enforced = [\"ui_broker\"]\n[ui_broker]\nmode = \"full\"\n",
+            );
+            set_config_value_at(&paths, "ui_broker.mode", "read-only", "user")
+                .map_err(|e| format!("a scope below the pin must be writable: {e:#}"))?;
+            log.ensure(
+                read(&paths.user).contains("mode = \"read-only\""),
+                "the user scope below a --config pin was written",
+            )?;
+
+            // An (applied) repository pin binds repo-user above it.
+            seed(log, &paths.cli_config.clone().unwrap(), "");
+            seed(
+                log,
+                &paths.repo.clone().unwrap(),
+                "enforced = [\"ui_broker.mode\"]\n[ui_broker]\nmode = \"full\"\n",
+            );
+            let error = set_config_value_at(&paths, "ui_broker.mode", "x", "repo-user")
+                .err()
+                .map(|e| e.to_string());
+            log.ensure(
+                error.as_deref()
+                    == Some(
+                        "Cannot set 'ui_broker.mode' in repo-user scope: it is enforced by \
+                             the repo scope's pin on 'ui_broker.mode', which a repo-user value \
+                             cannot override",
+                    ),
+                format!("repo-user above a repo pin is refused: {error:?}"),
+            )?;
+            set_config_value_at(&paths, "ui_broker.mode", "read-only", "repo")
+                .map_err(|e| format!("the repo may edit its own pinned value: {e:#}"))?;
+            Ok(())
+        });
+    }
+
+    /// `ah config set` writes a value of the key's **schema type**. Before the
+    /// fix every value was written (and validated) as a string, so no integer
+    /// key — all of `[plugin-host]` — and no boolean key could be set at all.
+    /// The written integer is what `effective_policy` reads.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn set_writes_the_schema_type_of_the_key() {
+        crate::unit_test_log::logged("set_writes_the_schema_type_of_the_key", |log| {
+            let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+            let paths = write_test_paths(temp.path());
+            seed(log, &paths.cli_config.clone().unwrap(), "");
+
+            for (key, raw, expected) in [
+                (
+                    "plugin-host.memory-max-bytes",
+                    "67108864",
+                    serde_json::json!(67108864),
+                ),
+                ("plugin-host.max-crashes", "2", serde_json::json!(2)),
+                ("experimental.plugins", "true", serde_json::json!(true)),
+                ("editor", "42", serde_json::json!("42")),
+                ("ui_broker.mode", "7", serde_json::json!("7")),
+                (
+                    "enforced",
+                    "[\"ui_broker.x\"]",
+                    serde_json::json!(["ui_broker.x"]),
+                ),
+            ] {
+                let (_, written) = set_config_value_at(&paths, key, raw, "user")
+                    .map_err(|e| format!("set {key} {raw}: {e:#}"))?;
+                log.ensure(
+                    written == expected,
+                    format!("{key} {raw} was interpreted as {written}, expected {expected}"),
+                )?;
+            }
+            let user = read(&paths.user);
+            log.line(format!("user file:\n{user}"));
+            let document: toml::Value = user.parse().map_err(|e| format!("{e}"))?;
+            log.ensure(
+                document.get("plugin-host").and_then(|t| t.get("memory-max-bytes"))
+                    == Some(&toml::Value::Integer(67108864)),
+                "memory-max-bytes is a TOML integer",
+            )?;
+            log.ensure(
+                document.get("experimental").and_then(|t| t.get("plugins"))
+                    == Some(&toml::Value::Boolean(true)),
+                "experimental.plugins is a TOML boolean",
+            )?;
+
+            let resolved = load_all(&paths, None).map_err(|e| e.to_string())?;
+            let policy = ah_plugin_host::config::effective_policy(&resolved)
+                .map_err(|e| format!("effective_policy refused: {e}"))?;
+            use ah_config_types::plugin_host::Knob;
+            log.ensure(
+                policy.get(Knob::MemoryMaxBytes) == 67108864 && policy.get(Knob::MaxCrashes) == 2,
+                format!("effective_policy sees the set values: {policy:?}"),
+            )?;
+
+            // Wrong type, and out of the schema's range: refused, file unchanged.
+            for (raw, expected) in [
+                (
+                    "abc",
+                    "Cannot set 'plugin-host.memory-max-bytes' in user scope: it takes an \
+                     integer; the value given is not one",
+                ),
+                (
+                    "1.5",
+                    "Cannot set 'plugin-host.memory-max-bytes' in user scope: it takes an \
+                     integer; the value given is not one",
+                ),
+            ] {
+                let error =
+                    set_config_value_at(&paths, "plugin-host.memory-max-bytes", raw, "user")
+                        .err()
+                        .map(|e| e.to_string());
+                log.ensure(
+                    error.as_deref() == Some(expected),
+                    format!("{raw:?} is refused with {expected:?}: {error:?}"),
+                )?;
+            }
+            let error = set_config_value_at(&paths, "plugin-host.memory-max-bytes", "1", "user")
+                .err()
+                .map(|e| e.to_string());
+            log.ensure(
+                error.as_deref().is_some_and(|e| {
+                    e.starts_with(
+                        "Cannot set 'plugin-host.memory-max-bytes' in user scope: it takes an \
+                         integer ",
+                    ) && e.ends_with("; the value given is not one")
+                }),
+                format!("a value below the schema minimum is refused with the range: {error:?}"),
+            )?;
+            let error = set_config_value_at(&paths, "experimental.plugins", "yes", "user")
+                .err()
+                .map(|e| e.to_string());
+            log.ensure(
+                error.as_deref()
+                    == Some(
+                        "Cannot set 'experimental.plugins' in user scope: it takes a boolean \
+                         (true or false); the value given is not one",
+                    ),
+                format!("a non-boolean is refused: {error:?}"),
+            )?;
+            log.ensure(read(&paths.user) == user, "the refusals wrote nothing")?;
+            Ok(())
+        });
+    }
+
+    /// `[plugin-host]` is trusted-only: `ah config set` refuses it into the
+    /// repository scopes (where `effective_policy` would refuse it and halt
+    /// every plugin owner), and a delete from a repository file — the repair —
+    /// stays allowed.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn set_refuses_a_trusted_only_key_into_a_repository_scope() {
+        crate::unit_test_log::logged(
+            "set_refuses_a_trusted_only_key_into_a_repository_scope",
+            |log| {
+                let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+                let paths = write_test_paths(temp.path());
+                seed(log, &paths.cli_config.clone().unwrap(), "");
+                for (key, scope) in [
+                    ("plugin-host.memory-max-bytes", "repo"),
+                    ("plugin-host.max-crashes", "repo-user"),
+                ] {
+                    let error = set_config_value_at(&paths, key, "67108864", scope)
+                        .err()
+                        .map(|e| e.to_string());
+                    let expected = format!(
+                        "Cannot set '{key}' in {scope} scope: [plugin-host] is trusted \
+                         configuration, settable only from trusted scopes (system, user, \
+                         database, environment, --config, flags); a repository's \
+                         .agents/config.toml or .agents/config.user.toml may not set it"
+                    );
+                    log.ensure(
+                        error.as_deref() == Some(expected.as_str()),
+                        format!("{key} into {scope} is refused: {error:?}"),
+                    )?;
+                }
+                log.ensure(
+                    read(&paths.repo.clone().unwrap()) == "(absent)"
+                        && read(&paths.repo_user.clone().unwrap()) == "(absent)",
+                    "no repository file was written",
+                )?;
+                // Trusted scopes accept it.
+                set_config_value_at(&paths, "plugin-host.max-crashes", "3", "cli-config")
+                    .map_err(|e| format!("--config is trusted: {e:#}"))?;
+                // The repair: delete the key from the repository file.
+                seed(
+                    log,
+                    &paths.repo.clone().unwrap(),
+                    "[plugin-host]\nmax-crashes = 2\n",
+                );
+                delete_config_value_at(&paths, "plugin-host.max-crashes", "repo")
+                    .map_err(|e| format!("deleting from the repository must work: {e:#}"))?;
+                log.ensure(
+                    !read(&paths.repo.clone().unwrap()).contains("max-crashes"),
+                    "the repository key was deleted",
+                )?;
+                Ok(())
+            },
+        );
     }
 
     /// `write_config_key` preserves the value's TOML type, leaves every other
@@ -1669,9 +2642,13 @@ mod tests {
             "every other key must survive; \n{document}"
         );
 
-        // The string-typed entry point still writes strings, so the callers it
-        // has always backed are unchanged.
-        write_config_value(&path, "repo.task-runner", "just").expect("write a string key");
+        // A string value still writes a string.
+        write_config_key(
+            &path,
+            "repo.task-runner",
+            toml::Value::String("just".to_owned()),
+        )
+        .expect("write a string key");
         let document = std::fs::read_to_string(&path)
             .expect("read back")
             .parse::<toml::Value>()
@@ -1679,7 +2656,7 @@ mod tests {
         assert_eq!(
             document.get("repo").and_then(|repo| repo.get("task-runner")),
             Some(&toml::Value::String("just".to_owned())),
-            "the string-only path must keep writing strings; \n{document}"
+            "a string value must be written as a string; \n{document}"
         );
         assert_eq!(
             document.get("daemon").and_then(|daemon| daemon.get("accept-remote-tasks")),
@@ -1766,6 +2743,59 @@ mod tests {
         assert!(
             !plain.contains("note:") && !plain.contains("ignored:"),
             "{plain}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod spend_explain_tests {
+    use super::render_spend_explain;
+    use config_core::paths::Paths;
+
+    /// `ah config --explain spend` over real layer files: the system layer pins
+    /// `monthly_usd` at $1000 through its `enforced` list, and the repo layer
+    /// tightens it to $500. The output must show the tightened value, the layer
+    /// that set it, and the pin that binds it. No mocks.
+    #[test]
+    fn explain_spend_shows_the_tightened_value_and_both_layers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let system = dir.path().join("system.toml");
+        let repo = dir.path().join("repo.toml");
+        std::fs::write(
+            &system,
+            "enforced = [\"spend.monthly_usd\"]\n\n[spend]\nmonthly_usd = 1000.0\n",
+        )
+        .expect("write system layer");
+        std::fs::write(&repo, "[spend]\nmonthly_usd = 500.0\n").expect("write repo layer");
+        let paths = Paths {
+            system,
+            user: dir.path().join("absent-user.toml"),
+            repo: Some(repo),
+            repo_user: None,
+            cli_config: None,
+        };
+
+        let out = render_spend_explain(&paths);
+
+        let row = out
+            .lines()
+            .find(|line| line.trim_start().starts_with("monthly_usd"))
+            .unwrap_or_else(|| panic!("a monthly_usd row is shown:\n{out}"));
+        assert!(
+            row.contains("$500.000000"),
+            "the tightened value is shown: {row}"
+        );
+        assert!(
+            row.contains("set by repo"),
+            "the tightening layer is shown: {row}"
+        );
+        assert!(
+            row.contains("pinned by system"),
+            "the binding pin is shown: {row}"
+        );
+        assert!(
+            out.contains("org-db, team-db: not read by the file-layer walk"),
+            "the CLI states the database layers are not read:\n{out}"
         );
     }
 }

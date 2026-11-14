@@ -74,10 +74,23 @@ jobs:
     # serves. `sandbox-isolation` keeps `ephemeral` deliberately -- it needs a
     # fresh guest for cgroup delegation, and the branch contract pins it.
     runs-on: [self-hosted, linux, x64, bare-metal]
-    # Warm persistent runners finish in 14-45 min; a cold ephemeral guest
-    # substitutes the devshell and builds the release binaries from scratch
-    # and hit 60 min in "Build release binaries" (2026-09-28).
-    timeout-minutes: 120
+    # The 14-45 min this said was measured before the job grew its Nix-output
+    # and contract steps. Every `lint` that has gone GREEN on bare-metal since
+    # then ran far longer, and the 120 it was given was within minutes of
+    # cancelling a passing run:
+    #
+    #   40337148530  gpu-server-001-agent-harbor-001   76m  success
+    #   40068765958  gpu-server-001-agent-harbor-002  113m  success  (of 120)
+    #   40853255413  gpu-server-002-agent-harbor-002  120m  CANCELLED
+    #
+    # The cancelled one spent 75 of its 120 minutes in "Verify executable Nix
+    # flake outputs" alone, because the platform pin had moved and those
+    # outputs had to be rebuilt -- a cost every platform bump pays once. A
+    # budget with 7 minutes of headroom reports a slow run as a cancelled
+    # required gate, which reads as flake rather than as "nobody got to
+    # speak"; that already cost this campaign a day once (see above). 240 is
+    # twice the longest success, and matches what the Windows shards get.
+    timeout-minutes: 240
     permissions:
       contents: write
       pull-requests: write
@@ -169,8 +182,41 @@ jobs:
       - name: Verify Windows installer collection needs only pwsh
         run: just test-collect-windows-artifacts
 
+      - name: Verify repository packages are the release, never a Nix bundle
+        run: just test-release-linux-repo-packages
+
+      - name: Verify the install script refuses an Intel Mac
+        run: just test-install-script-intel-macos
+
+      - name: Verify the Homebrew cask is staged for Apple Silicon
+        run: just test-stage-homebrew-cask
+
+      - name: Verify the public channel probe
+        run: just test-check-public-channels
+
+      - name: Verify the release gate retries and names a lagging channel
+        run: just test-public-channels-gate
+
+      - name: Verify the daily channel issue handling
+        run: just test-sync-public-channels-issue
+
+      - name: Verify the nixpkgs fork package bump
+        run: just test-bump-nixpkgs-package
+
+      - name: Verify the fork package aarch64-darwin verification workflow
+        run: just test-verify-fork-package-darwin-contract
+
+      - name: Verify the release gate and daily check workflow structure
+        run: just test-public-channels-workflow-contract
+
       - name: Verify CI collects Nix garbage only when short of space
         run: just test-ci-reclaim-nix-store
+
+      - name: Verify Electron release builds carry every preload and renderer
+        run: just test-electron-build-outputs --contract-only
+
+      - name: Verify release builds hold a GC root until their outputs are copied
+        run: just test-nix-gc-roots
 
       - name: Verify Windows builds compile ggml for a portable CPU
         run: just test-windows-ggml-portable
@@ -178,11 +224,17 @@ jobs:
       - name: Verify private submodule checkouts
         run: just test-private-submodule-checkout-contract
 
+      - name: Verify workflows pass repro no `..` paths
+        run: just test-workflow-reprobuild-paths-contract
+
       - name: Verify release publisher least privilege
         run: just test-publish-release-workflow-contract
 
       - name: Verify release builds check release-ref ancestry
         run: just test-release-channel-ancestry-contract
+
+      - name: Verify the arm64 release Yarn diagnostic is failure-only
+        run: just test-arm64-yarn-failure-diagnostics-contract
 
       - name: Verify the migration promotion gate
         run: just test-migration-promotion-gate-contract
@@ -257,8 +309,17 @@ jobs:
       - name: Check Cargo.lock satisfies --locked
         run: just check-cargo-lock
 
+      # The pre-commit `clippy` hook lints only the packages a commit touches
+      # (scripts/hooks/clippy-scope.py). CI lints the whole workspace with the
+      # pre-push `clippy-workspace` hook instead, so the general pass skips the
+      # scoped one rather than running clippy twice with two feature
+      # unifications. The scoped hook's own tests run in the general pass
+      # (`verify-clippy-scope`).
       - name: Run Lint
-        run: yarn && prek run --all-files
+        run: >-
+          yarn &&
+          SKIP=clippy prek run --all-files &&
+          prek run --all-files --hook-stage pre-push clippy-workspace
 
       # Binary size tracking - build release binaries and track sizes over time
       - name: Build release binaries
@@ -349,7 +410,30 @@ jobs:
 
     name: Rust tests | ${{ matrix.name }} (${{ matrix.shard }}/${{ matrix.total }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 180
+    # 180 could not hold the Linux leg, and not because anything hung. On run
+    # 40975859051 `Rust tests | x86_64-linux (1/1)` was cancelled at 180m34s
+    # with `Run library-unit tests (shard 1/1)` 67.7 minutes in and still
+    # going. Everything before that step had taken 112 minutes:
+    #
+    #   31.8  Check compilation
+    #   28.7  Build cgroup enforcement test binaries (Linux)
+    #   22.8  Run complete plugin-host package tests
+    #   28.4  the other 19 steps together
+    #
+    # So the cap was spent before the unit tests had a verdict, and the true
+    # cost of that step is not even known -- only that it exceeds 67.7
+    # minutes. 240 gives it the 112 it needs for setup plus a budget for the
+    # tests twice the longest reading there is.
+    #
+    # The same step on aarch64-darwin takes 35 minutes, 25 of which were five
+    # `devshell` tests hitting nextest's 300s timeout one after another;
+    # `901a13d107` bounds the `nix` probes those tests wait on, so the step
+    # should lose that quarter-hour on every platform. That is a reason to
+    # expect the figure to come down, not a reason to leave the cap where a
+    # measurement has already shown it cannot fit: `timeout-minutes` is a cap,
+    # not a reservation, and the darwin leg finishes in 90 minutes under
+    # either number.
+    timeout-minutes: 240
     continue-on-error: ${{ matrix.allowedToFail }}
 
     # Enable worktree isolation to prevent cross-fire between concurrent CI runs.
@@ -774,7 +858,17 @@ jobs:
     # label set with an empty target dir and rebuild the whole tree, which
     # exceeds this job's timeout-minutes. Ten other jobs pin the same way.
     runs-on: [self-hosted, linux, x64, bare-metal]
-    timeout-minutes: 45
+    # The 45 was sized when this job died at step 9 after about nine minutes,
+    # and was never resized for the steps beyond it. In run 40853255413 it got
+    # past them for the first time -- `test-platform` 6m24s and
+    # `test-migration-policy-pg` 3m27s both green, steps 1-11 in 13m27s -- and
+    # was then CANCELLED at the budget with step 12
+    # (`test-hosted-serving-split-pg`) 31m45s in and unfinished. So the real
+    # cost of the second half of this job has never been observed at all.
+    # 180 is what the other two Linux cargo suites (`test`, `sandbox-isolation`)
+    # get, and they are the right comparison: same bare-metal class, same warm
+    # CARGO_TARGET_DIR, comparable suite sizes.
+    timeout-minutes: 180
 
     steps:
       # The platform submodule is a private cross-repository checkout; the
@@ -873,7 +967,7 @@ jobs:
   # isolation test ran in blocking CI on any OS. This job runs the isolation
   # invariants — process enumeration, signal/kill, same-port TCP+UDP,
   # filesystem default-deny (agent-harbor#589, #595) and no residue — through
-  # sandbox-core directly and through `ah agent sandbox`, and it is folded into
+  # sandbox-core directly and through `ah sandbox`, and it is folded into
   # the required `Rust tests` gate below.
   #
   # Runner: `[self-hosted, linux, x64, ephemeral]`. The suites need
@@ -937,6 +1031,48 @@ jobs:
       # later steps, then fails with one line per missing capability.
       - name: Provide and check sandbox prerequisites
         run: scripts/check-sandbox-isolation-prereqs.sh --provision
+
+      # Every suite below is cargo-heavy and is gated by the same per-suite
+      # resource guard as the `test` job (AH_TEST_MIN_FREE_DISK_GB=20), but this
+      # job never reclaimed anything, so the guard refused run 40825415863 here
+      # with "free=9GiB required=20GiB" -- exit 78, which reads as a sandbox
+      # test failure and is a full disk. The step above cannot catch it: it
+      # checks sandbox capabilities, not free space.
+      #
+      # Same program, same floor and same reasoning as "Keep the Cargo target
+      # root above the suite's disk floor" in the `test` job; that copy carries
+      # the measurements and the argument for `--free-floor-gb` over
+      # `--orphans`. Like it, this must warn rather than fail when the floor is
+      # still unmet: between the suite's floor (20) and this one (40) a suite
+      # can still pass, and silence is the defect it was written to fix.
+      - name: Keep the Cargo target root above the suite's disk floor
+        run: |
+          floor=40
+          . scripts/lib/cargo-target-root.sh
+          root="$(ah_cargo_target_root "")"
+
+          # POSIX `df -P` field 4 is available 1K blocks, as the pre-flight in
+          # scripts/run-test-suite.sh reads it. Prints nothing when the root is
+          # absent or df cannot read it, which every caller below tolerates.
+          free_gib() {
+            df -Pk "$1" 2>/dev/null |
+              awk 'NR == 2 && $4 ~ /^[0-9]+$/ { printf "%d\n", $4 / 1048576 }'
+          }
+
+          just sweep-cargo-target --free-floor-gb="$floor" || true
+          free="$(free_gib "$root")"
+          echo "disk-floor-guard: ${free:-unknown}GiB free after the incremental sweep (floor ${floor}GiB)"
+
+          if [ -n "$free" ] && [ "$free" -lt "$floor" ]; then
+            echo "disk-floor-guard: below the floor -- escalating to the deps sweep"
+            just sweep-cargo-deps --apply || true
+            free="$(free_gib "$root")"
+            echo "disk-floor-guard: ${free:-unknown}GiB free after the deps sweep"
+          fi
+
+          if [ -n "$free" ] && [ "$free" -lt "$floor" ]; then
+            echo "::warning::Cargo target root is $free GiB free, still under the ${floor} GiB floor after both sweeps. A cargo-heavy suite in this job may refuse to start (AH_TEST_MIN_FREE_DISK_GB=20, exit 78); that reads as a test failure but is a full disk."
+          fi
 
       # Plugin Framework X10: `ah-plugin-host`'s namespace tests (foreign
       # /proc, RR4-1's `hidepid` /proc, and RR5-2's escapee hidden from the
@@ -1111,7 +1247,51 @@ jobs:
             target: test-vscode-extension
 
     steps:
-      - uses: actions/checkout@v5
+      # Seven of these suites touch no commercial platform code and take the
+      # cheap submodule-less checkout. `embed-protocol` is the exception, and
+      # it was being got away with: its
+      # `t_tool_manifest_parser_differential` opens
+      # `platform/api/third-party-manifest-fold-table.json` and
+      # `...-vectors.json` directly, so it needs the submodule the other seven
+      # do not.
+      #
+      # Without it the leg's verdict is whatever a previous job happened to
+      # leave in a persistent self-hosted workspace. On run 41006370744 that
+      # was `platform` at `1d53feb`, whose `api/` holds only `openapi`,
+      # `redteam-catalog` and `security-contract` -- it predates both manifest
+      # artifacts -- and the suite failed `ENOENT` on them while the checkout
+      # log said `submodules: false` and `+1d53feb3af8d... platform`, the `+`
+      # being git's note that the checkout disagrees with the gitlink. It had
+      # passed on earlier runs for no better reason than a newer leftover.
+      # `commitlint`'s own comment says the same thing about the same
+      # directory: "The Linux jobs only got through because a persistent
+      # self-hosted workspace kept a stale `platform` from an earlier
+      # recursive checkout."
+      - name: Generate token for internal submodules
+        if: matrix.name == 'embed-protocol'
+        id: submodule-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            agent-harbor
+            agent-harbor-public
+            platform
+          permission-contents: read
+
+      - name: Checkout code with internal submodules
+        if: matrix.name == 'embed-protocol'
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
+          persist-credentials: false
+
+      - name: Checkout code
+        if: matrix.name != 'embed-protocol'
+        uses: actions/checkout@v5
 
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
@@ -1121,11 +1301,11 @@ jobs:
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
 
-      # None of these suites touch the commercial platform, so this job takes
-      # the cheap submodule-less checkout above. `yarn.lock` still lists the
-      # optional `platform` workspace, and Yarn's immutable mode (the default
-      # once CI is set) refuses to drop it — the same reason
-      # webui-tests.yml's "platform absent" leg spells this out.
+      # `yarn.lock` still lists the optional `platform` workspace, and Yarn's
+      # immutable mode (the default once CI is set) refuses to drop it — the
+      # same reason webui-tests.yml's "platform absent" leg spells this out.
+      # This stays non-immutable for every leg, including the one that now has
+      # the submodule: the point is the lockfile, not the checkout.
       - name: Install JS deps
         run: YARN_ENABLE_IMMUTABLE_INSTALLS=false yarn install
 
@@ -1230,7 +1410,21 @@ jobs:
 
   commitlint:
     runs-on: [self-hosted, linux, x64]
-    timeout-minutes: 15
+    # This job has never succeeded. It was cancelled by its own cap on every
+    # run on record -- 39966817296 (20m), 40068765958, 40337148530,
+    # 40518663612, 40853255413 and 40975859051 (15m each) -- and nobody saw it,
+    # because linting commit messages is not a required check.
+    #
+    # The cause is not the linting. On 40975859051 `Setup Nix` took 12.6 of the
+    # 15 minutes and the job was killed in `Install JS deps` two minutes later.
+    # A warm store does that step in about a minute, which is why 15 looked
+    # sufficient; a cold one does not, and a cap that only holds when the cache
+    # is warm is a cap that fails whenever it is most needed.
+    #
+    # 40 is the measured cold path with room: 12.6 Nix + ~2 yarn + the lint
+    # itself, times roughly two. It is a cap, not a reservation -- a warm run
+    # still finishes in about three minutes.
+    timeout-minutes: 40
 
     steps:
       # Every job from here on that runs `yarn install` needs the private
@@ -1388,7 +1582,26 @@ jobs:
     timeout-minutes: 60
     continue-on-error: true
     env:
-      AH_IDE_BENCH_FULL: '1'
+      # NOT `AH_IDE_BENCH_FULL`. That selects "the 30-sample cold-start and
+      # 50x100x300s stress profile" (justfile, `ide-bench-*`), which does not
+      # fit in this job's hour and never has: `Run Rust editor benchmarks` was
+      # cancelled at 56.5 minutes by the 60-minute cap on 40853255413,
+      # 40518663612 and 40337148530 -- every run of it on record, none ever
+      # completing. The flag and the budget have disagreed since the job was
+      # written.
+      #
+      # The cost was not just the hour. A job cap kills the whole job, so
+      # `Run VS Code cold-start benchmark` and `Upload editor benchmark
+      # artifacts` never ran either: the job produced NOTHING on every one of
+      # those runs while holding an `x86-64-v3 bare-metal` host, the scarcest
+      # class in the fleet, for an hour. On 40975859051 that was an hour of a
+      # Linux runner during the saturation that left `commitlint` and `Build
+      # Linux packages` to be cancelled unrun.
+      #
+      # So CI takes the smoke profile, which is what makes the numbers
+      # comparable run to run -- the reason this job pins those hosts at all.
+      # The full profile stays a deliberate local or dispatched run:
+      # `AH_IDE_BENCH_FULL=1 just ide-bench-rust`.
       TMPDIR: ${{ github.workspace }}/.tmp/t
       WEBDRIVER_CACHE_DIR: ${{ github.workspace }}/.tmp/t
       PREK_HOME: ${{ github.workspace }}/.tmp/prek-home
@@ -1413,12 +1626,30 @@ jobs:
       - name: Install JS deps
         run: yarn install
 
+      # Bounded per step, not just per job. Both already carry
+      # `continue-on-error`, which says a benchmark that misbehaves must not
+      # take the job down -- but a JOB cap takes everything after it down,
+      # including the upload. A step cap keeps that promise: one slow
+      # benchmark costs its own budget and the rest of the job still runs and
+      # still publishes what it measured.
+      # 40, measured. Run 41006370744 was the first time this job ever
+      # finished, and it finished because the bound fired: step 8 ran 1813s
+      # against a 30-minute bound, so the SMOKE profile does not fit in 30
+      # minutes either -- the assumption in the commit that introduced this
+      # was wrong. The cold-start benchmark beside it completed naturally in
+      # 600s and the upload took 1s, so with ~4 minutes of setup the hour has
+      # room: 4 + 40 + 10 + 1 = 55. If 40 is also not enough, the next run
+      # says so the same way, and the number to raise then is the job cap --
+      # not this, which must stay small enough to leave the cold-start and the
+      # upload their time.
       - name: Run Rust editor benchmarks
         continue-on-error: true
+        timeout-minutes: 40
         run: just ide-bench-rust
 
       - name: Run VS Code cold-start benchmark
         continue-on-error: true
+        timeout-minutes: 20
         run: just ide-bench-vscode-cold-start
 
       - name: Upload editor benchmark artifacts
@@ -1513,22 +1744,52 @@ jobs:
             Get-ChildItem -Path $sdkIncludeRoot -Directory | ForEach-Object { Write-Host "    $($_.Name)" }
           }
 
-      # Pin the repro CLI release explicitly. setup-dev-env does not forward a
-      # version and installs `latest`; setup-reprobuild is a no-op when `repro`
-      # is already on PATH, so installing the pinned release first makes
-      # setup-dev-env reuse it. v0.2.3 is the first release whose Windows
-      # archive ships reprobuild's sources (`repro_interface_artifacts`);
-      # v0.2.0-v0.2.2 broke `dev-exec` on Windows.
+      # Pin the repro CLI release in BOTH places that install one. The pin
+      # below is for the standalone installer; `setup-dev-env` runs a nested
+      # `setup-reprobuild` of its own, whose `repro-version` input defaults to
+      # "latest" and which the action documents as not deferring to a CLI
+      # already on PATH -- so a pin it is not given is installed and then
+      # overwritten. For what that cost, see the long note on the same pair in
+      # ci.yml's `test-rust-windows`, which also has the version window: every
+      # release from v0.2.3 to v0.2.10 carries `EnvelopeVersion = 20`, the
+      # version the llm-agent catalog's fingerprints were computed at, and
+      # v0.2.10 is the newest of them.
       - name: Install the pinned repro CLI
         uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@32f11f839677dc3052b7c47c19896fb74173c322
         with:
-          repro-version: v0.2.3
+          repro-version: v0.2.10
           gh-token: ${{ secrets.GITHUB_TOKEN }}
 
+      # Bounded because this step, not the test run, is what has consumed
+      # every Windows job budget so far. Measured on run 40975859051, where
+      # the pin was honoured for the first time: `Build Electron Windows
+      # packages` sat in it for 113 minutes and was killed by its 120-minute
+      # job cap, and shard 1/3 passed 206 minutes still inside it. Both were
+      # silent the whole time -- the action's last sub-step runs `repro exec`
+      # with its stdout and stderr redirected into files and prints them only
+      # on completion, so a step that never completes prints nothing at all.
+      #
+      # The two runs before the pin reached a verdict in this step in 15 and
+      # 18 minutes (failing on the interface-fingerprint mismatch), so 30
+      # minutes is ~1.7x the longest time it has ever taken to decide
+      # anything. What this buys is not a pass: it is a failure that arrives
+      # in 30 minutes instead of 240, that lets the `if: failure()` diagnostic
+      # below actually run, and that returns a scarce self-hosted Windows
+      # runner instead of holding it -- shards 2/3 and
+      # `cache-substitution-windows` were still queued four hours into that
+      # run, waiting behind two shards stuck here.
+      #
+      # GitHub has not always honoured `timeout-minutes` on a step that calls
+      # a composite action; the job cap above remains the backstop if it does
+      # not take effect here.
+      # Same step and same measured 21.3 min of uncached preparation as
+      # `test-rust-windows`; 50 stays inside this job's 120 min budget.
       - name: Set up the Reprobuild dev environment
+        timeout-minutes: 75
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: reprobuild
+          repro-version: v0.2.10
           gh-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Ensure sibling repos are junctioned to parent directory
@@ -1644,7 +1905,7 @@ jobs:
   # The Justfile already excludes ah-cli and ah-tui from Windows tests (OOM with MSVC)
   # and uses -j 1 to prevent LLVM memory exhaustion.
   test-rust-windows:
-    name: Rust tests | windows-x64 (${{ matrix.shard }}/3)
+    name: Rust tests | windows-x64 (${{ matrix.shard }}/${{ matrix.total }})
     runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'windows-latest' || fromJSON('["self-hosted","windows","x64"]') }}
     # Windows capacity is scarce; bound a hung shard instead of holding a runner.
     timeout-minutes: 240
@@ -1653,7 +1914,23 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        # One shard, for the reason LINUX_SHARDS and MACOS_SHARDS give above --
+        # a full workspace build happens in every nextest partition, and here it
+        # runs with `-j 1` against LLVM memory exhaustion -- and because this job
+        # has measured the contention. In run 41657925477 the shard that ran with
+        # less contention PASSED `Set up the Reprobuild dev environment` in
+        # 51.4 min, the first Windows shard ever to pass it, while the two racing
+        # each other both stopped at the 60.1 min cap; each pays ~22 min of
+        # uncached preparation that nothing substitutes, so three shards triple
+        # it. Two runners serve this pool, and they also serve
+        # `cache-substitution-windows`, which was still queued four hours into
+        # that run behind shards it cannot start without. One shard covers every
+        # test rather than a third of them, so coverage rises as it frees a
+        # runner. Scale back out when the Windows pool grows or substitution
+        # reaches these guests.
+        include:
+          - shard: 1
+            total: 1
 
     env:
       AH_DEV_MODE: '1'
@@ -1709,23 +1986,272 @@ jobs:
           $proc = Start-Process -FilePath $vsInstaller -ArgumentList $args -Wait -PassThru -NoNewWindow
           Write-Host "VS Installer exited with code: $($proc.ExitCode)"
 
-      # Pin the repro CLI release explicitly. setup-dev-env does not forward a
-      # version and installs `latest`; setup-reprobuild is a no-op when `repro`
-      # is already on PATH, so installing the pinned release first makes
-      # setup-dev-env reuse it. v0.2.3 is the first release whose Windows
-      # archive ships reprobuild's sources (`repro_interface_artifacts`);
-      # v0.2.0-v0.2.2 broke `dev-exec` on Windows.
+      # Pin the repro CLI release in BOTH places that install one.
+      # `setup-dev-env` runs a nested `setup-reprobuild` of its own, and that
+      # input's default is `latest`:
+      #
+      #   repro-version:
+      #     description: Reprobuild release tag or latest, forwarded to
+      #       setup-reprobuild when the reprobuild flavor or repro-lock
+      #       strategy installs the CLI. An unrelated CLI on PATH does not
+      #       override it. Ignored when repro-from-source is true.
+      #     default: "latest"
+      #
+      # The two installers are the same action at different revisions, which is
+      # why they disagree. The standalone step below is pinned at 32f11f83,
+      # whose first step probes PATH and reuses a `repro` already there -- so
+      # its `install-source` can be `path`. The nested one is
+      # setup-reprobuild@dev, which has no such probe: `install-source` there
+      # is only ever `release` or `source`, and the version selected always
+      # wins. The second install is therefore unconditional, and a pin given
+      # only to the standalone step is honoured and then OVERWRITTEN.
+      #
+      # Run 40853255413 installed both, in this order, in one job:
+      #
+      #   setup-reprobuild: installed repro 0.2.3 from release v0.2.3
+      #   setup-reprobuild: installed repro 0.2.17 from release v0.2.17
+      #
+      # The version decides whether this job can run at all. An interface
+      # fingerprint is hashed at the CLI's EnvelopeVersion over a
+      # version-gated payload, so the same unchanged `claude-code` interface
+      # hashes f002b7ee under EnvelopeVersion 20 (<= 0.2.6) and 31fbc6e0
+      # under EnvelopeVersion 29 (0.2.17). Every fingerprint the llm-agent
+      # catalog publishes was computed under 20, so the newer CLI recomputes
+      # all of them and the dev env refuses a contribution whose pin is
+      # CORRECT. That is how all three shards died ~16 minutes in on
+      # "interface mismatch: expected f002b7ee, active 31fbc6e0".
+      #
+      # WHICH release: the pin has to be one whose `EnvelopeVersion` is the 20
+      # the catalog's fingerprints were computed at, and the window is wider
+      # than it looks. Read out of
+      # `libs/repro_interface_artifacts/src/repro_interface_artifacts.nim` at
+      # each tag:
+      #
+      #   v0.2.3  v0.2.5  v0.2.6  v0.2.10 | v0.2.12 | v0.2.15  v0.2.16  v0.2.18
+      #     20      20      20      20    |   28    |   29       29       29
+      #
+      # So v0.2.10 is the NEWEST release that still agrees with the catalog --
+      # seven releases of fixes past the v0.2.3 this was pinned at, and the
+      # same version `cache-substitution-windows` already pins for an
+      # unrelated reason (it needs >= v0.2.7). The lower bound is v0.2.3: it
+      # is the first release whose Windows archive ships reprobuild's sources
+      # (`repro_interface_artifacts`), and v0.2.0-v0.2.2 broke `dev-exec` on
+      # Windows. Nothing newer is reachable either: `cache-substitution-windows`
+      # records that v0.2.11 and v0.2.12 cannot run a build at all.
+      #
+      # v0.2.10 has one recorded defect and it does not reach this job: it
+      # lacks reprobuild 11e79544, so two checkout paths derive different
+      # cache keys. That matters where keys must agree ACROSS runners, which
+      # is `cache-substitution-windows`'s subject and not this job's -- the
+      # shards need the dev environment to materialise and the tests to run,
+      # not a key another runner would reproduce.
       - name: Install the pinned repro CLI
         uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@32f11f839677dc3052b7c47c19896fb74173c322
         with:
-          repro-version: v0.2.3
+          repro-version: v0.2.10
           gh-token: ${{ secrets.GITHUB_TOKEN }}
 
+      # Bounded because this step, not the test run, is what has consumed
+      # every Windows job budget so far. Measured on run 40975859051, where
+      # the pin was honoured for the first time: `Build Electron Windows
+      # packages` sat in it for 113 minutes and was killed by its 120-minute
+      # job cap, and shard 1/3 passed 206 minutes still inside it. Both were
+      # silent the whole time -- the action's last sub-step runs `repro exec`
+      # with its stdout and stderr redirected into files and prints them only
+      # on completion, so a step that never completes prints nothing at all.
+      #
+      # The two runs before the pin reached a verdict in this step in 15 and
+      # 18 minutes (failing on the interface-fingerprint mismatch), so 30
+      # minutes is ~1.7x the longest time it has ever taken to decide
+      # anything. What this buys is not a pass: it is a failure that arrives
+      # in 30 minutes instead of 240, that lets the `if: failure()` diagnostic
+      # below actually run, and that returns a scarce self-hosted Windows
+      # runner instead of holding it -- shards 2/3 and
+      # `cache-substitution-windows` were still queued four hours into that
+      # run, waiting behind two shards stuck here.
+      #
+      # GitHub has not always honoured `timeout-minutes` on a step that calls
+      # a composite action; the job cap above remains the backstop if it does
+      # not take effect here.
+      # It is honoured: all three shards of run 41362274436 stopped at
+      # 30.1 min, to the tenth of a minute. 30 was too small, and it is now
+      # this cap, not the slowness, that ends the step. The witness capture
+      # the diagnostic below prints shows `repro dev-env` finishing inside it:
+      #
+      #   repro dev-env: ready in 1275.3s (provider compiled, environment
+      #   re-derived)
+      #
+      # 21.3 min of the 30 goes on preparing an environment compiled and
+      # re-derived from scratch, because these runners substitute nothing: the
+      # Reprobuild caches are not configured for them, and this action takes
+      # no input that would configure them (its whole input list is quoted in
+      # the issue file). That leaves ~9 min, in which the witness `repro exec`
+      # writes 0 bytes to stdout and does not return.
+      #
+      # Run 41657925477 measured the rest of it. Shard 3/3 *passed this step*
+      # in 51.4 min -- the first time it has ever passed -- and went five
+      # steps further than any Windows shard had before (the pinned-CLI check,
+      # sibling junctions and JS dependencies all succeeded) until the matrix
+      # cancelled it because its siblings had failed. So the step divides into
+      # ~22 min of uncached preparation (`ready in 1344.4s` there) plus ~29
+      # min of witness, and 30 never had room for either half.
+      #
+      # Shards 1/3 and 2/3 stopped at 60.1 min in that same run: two shards
+      # racing each other need more than the ~51 min the one that ran with
+      # less contention took. 90 min covers that and still leaves 150 of the
+      # 240 min job budget for the tests themselves. The point is unchanged --
+      # the step should report the witness's verdict rather than the clock --
+      # and 3/3 shows that it can. See
+      # issues/2026-10-10-windows-ci-test-shards-never-reach-their-test-step.org,
+      # which also records the second, independent blocker this run surfaced:
+      # Strawberry Perl is absent, so the build fails in openssl-sys once it
+      # reaches ah-local-db.
       - name: Set up the Reprobuild dev environment
+        timeout-minutes: 90
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: reprobuild
+          repro-version: v0.2.10
           gh-token: ${{ secrets.GITHUB_TOKEN }}
+
+      # Assert the POST-condition, not the mechanism. The step this replaces
+      # ran BEFORE setup-dev-env and asserted that
+      # `steps.repro-cli.outputs.install-source` was not `path`; it passed
+      # green on the run quoted above while the job went on to use 0.2.17,
+      # because the overwrite happens in the step after it. Only one thing
+      # matters -- which `repro` the suite below invokes -- so measure that,
+      # here, where it is finally true. Failing here costs seconds and names
+      # the cause; failing in the suite costs ~16 minutes per shard and names
+      # a hash.
+      - name: The pinned repro CLI is the one that will run
+        shell: bash
+        env:
+          REPRO_PIN: v0.2.10
+        run: |
+          set -euo pipefail
+          active="$(repro --version 2>&1 | head -1)"
+          want="${REPRO_PIN#v}"
+          got="$(printf '%s' "${active}" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)"
+          echo "active: ${active}"
+          echo "pinned: ${want}"
+          if [ "${got}" != "${want}" ]; then
+            echo "::error::The active repro CLI is '${active}', not the pinned ${REPRO_PIN}. Every installer in this job must name the same release: setup-dev-env runs a setup-reprobuild of its own whose repro-version defaults to \"latest\", so a pin it is not given is installed and then overwritten. Interface fingerprints are hashed at the CLI's EnvelopeVersion, so a newer CLI recomputes every fingerprint the llm-agent catalog publishes and the dev env then refuses a contribution whose pin is correct -- see issues/2026-10-10-windows-ci-test-shards-never-reach-their-test-step.org."
+            exit 1
+          fi
+
+      # Diagnostic only. Reads; never fails the job.
+      #
+      # The mismatch this was written for is understood and fixed above: the
+      # nested `setup-reprobuild` inside `setup-dev-env` defaults to `latest`
+      # and overwrote the pin, so the runner recomputed every `claude-code`
+      # fingerprint under EnvelopeVersion 29 and the dev env refused a pin
+      # that was CORRECT -- `f002b7ee` is what the catalog's own fingerprint
+      # tool prints, what its own test suite asserts, and what agent-harbor's
+      # `repro.nim` computes under both reprobuild 0.2.6 and the v0.2.3
+      # pinned above. The step above now catches a recurrence in seconds.
+      #
+      # This stays for the NEXT mismatch, which will not be that one. The
+      # extractor's own artifact says whether a fingerprint is computed
+      # differently here or a different interface is compared, it survives the
+      # failure, and the error message names its path -- so read it rather
+      # than guess. Eight hypotheses, and the evidence that eliminated each,
+      # are in
+      # `issues/2026-10-10-windows-ci-test-shards-never-reach-their-test-step.org`.
+      - name: Why the dev environment refused the contribution (diagnostic)
+        if: failure()
+        shell: bash
+        run: |
+          set -uo pipefail
+          # FIRST, because it is the only record of the failure this job now
+          # has: what `repro exec` printed before the 30-minute step bound
+          # killed it. `setup-dev-env`'s witness sub-step redirects both of
+          # its streams into files under RUNNER_TEMP and prints them only
+          # after the command RETURNS -- so a command that never returns
+          # prints nothing, which is why 113 and 240 minutes of that step on
+          # run 40975859051 contain one `##[endgroup]` and then a
+          # cancellation. The capture files outlive the timeout; the sub-step
+          # that would have printed them does not. `$$` in their names is
+          # that shell's pid, so they are matched by glob.
+          #
+          # The HEAD of the capture, not the tail. 2026-10-30, run
+          # 41006370744 shard 3/3: the `.err` capture was 379742 bytes and its
+          # last 4000 were 4000 bytes of one progress bar redrawing itself --
+          #
+          #   [........................] checked=1/1 built=0/1 running=1 C:\actions-runner\...
+          #
+          # which says how much work there is (one action) but not which. The
+          # action names, the substituter decisions and the start of the build
+          # are at the beginning of the stream. Both ends are printed now, with
+          # the carriage-return redraws folded to one line per distinct state
+          # so a 379 KB progress bar does not bury them.
+          echo "::group::setup-dev-env witness capture (what repro exec printed before the bound)"
+          shopt -s nullglob
+          witnessed=false
+          for f in "${RUNNER_TEMP:-/tmp}"/setup-dev-env-witness.*.out \
+                   "${RUNNER_TEMP:-/tmp}"/setup-dev-env-witness.*.err; do
+            witnessed=true
+            size=$(wc -c <"$f" 2>/dev/null || echo 0)
+            echo "-- ${f##*/} ($size bytes) --"
+            # `tr '\r' '\n'` turns each redraw into its own line; `uniq`
+            # collapses the repeats. `cut -c1-400` bounds a line that carries a
+            # multi-kilobyte PATH.
+            tr '\r' '\n' <"$f" 2>/dev/null | cut -c1-400 | uniq > /tmp/witness.folded || true
+            folded=$(wc -l </tmp/witness.folded 2>/dev/null || echo 0)
+            echo "   (${folded} distinct lines after folding carriage-return redraws)"
+            echo "   ---- first 60 ----"
+            head -60 /tmp/witness.folded 2>/dev/null || true
+            if [ "${folded:-0}" -gt 80 ]; then
+              echo "   ---- last 20 ----"
+              tail -20 /tmp/witness.folded 2>/dev/null || true
+            fi
+            echo
+          done
+          if [ "$witnessed" != true ]; then
+            echo "absent: no witness capture under ${RUNNER_TEMP:-/tmp}."
+            echo "That means the step failed BEFORE the witness ran, so read the steps above it."
+          fi
+          echo "::endgroup::"
+          # Whether materialization was substituting or building. The Windows
+          # store is not under $HOME: on run 41006370744 this group printed
+          # nothing at all because every path it tried was a Unix one.
+          echo "::group::reprobuild store"
+          for root in "${REPRO_STORE_ROOT:-}" "${LOCALAPPDATA:-}/reprobuild" \
+                      "${ProgramData:-}/reprobuild" "$HOME/.local/share/reprobuild" \
+                      "$HOME/.reprobuild" "$HOME/AppData/Local/reprobuild"; do
+            [ -n "$root" ] && [ -d "$root" ] || continue
+            echo "-- $root: $(find "$root" -maxdepth 2 2>/dev/null | wc -l) entries at depth<=2 --"
+            find "$root" -maxdepth 2 -newermt '40 minutes ago' 2>/dev/null | head -10 || true
+          done
+          echo "::endgroup::"
+          sib="$(dirname "$GITHUB_WORKSPACE")/reprobuild-llm-agent-packages"
+          echo "::group::sibling catalog ($sib)"
+          if [ -d "$sib/.git" ]; then
+            git -C "$sib" --no-pager log -1 --format='revision %H%n%ci %s' || true
+            echo "-- the fingerprint it publishes for claude-code --"
+            grep -n 'interfaceFingerprint' \
+              "$sib/packages/vendor/claude-code/repro.nim" || true
+          else
+            echo "absent: the sibling was never synced into this workspace"
+          fi
+          echo "::endgroup::"
+          echo "::group::repro"
+          repro --version 2>&1 | head -2 || true
+          echo "::endgroup::"
+          art=".repro/dev-env/default/project-interface.rbsz"
+          echo "::group::extractor artifact ($art)"
+          if [ -f "$art" ]; then
+            repro debug artifact "$art" --format=json >/tmp/iface.json 2>/tmp/iface.err || true
+            echo "bytes read: $(wc -c </tmp/iface.json 2>/dev/null || echo 0)"
+            sed -n '1,5p' /tmp/iface.err 2>/dev/null || true
+            echo "-- every 64-hex fingerprint in it, deduplicated --"
+            grep -oE '[0-9a-f]{64}' /tmp/iface.json 2>/dev/null | sort -u | head -40 || true
+            echo "-- claude-code mentions --"
+            grep -oE 'claude-code[^"]{0,120}' /tmp/iface.json 2>/dev/null | head -20 || true
+          else
+            echo "absent: the extractor failed before writing it"
+          fi
+          echo "::endgroup::"
+          echo "diagnostic complete"
 
       - name: Ensure sibling repos are junctioned to parent directory
         shell: pwsh
@@ -1799,9 +2325,91 @@ jobs:
         shell: bash
         run: dev-exec yarn install --immutable
 
+      # Measured across the 25 most recent `ci.yml` runs: this step has NEVER
+      # completed on a Windows shard. It was reached ten times and cancelled
+      # every one of them, at 24.2, 36.2, 39.5, 55.2, 98.1, 98.4, 111.9, 122.6,
+      # 134.3 and 135.4 minutes; every other occurrence reports `skipped`,
+      # because a step ahead of it had already failed. Standing where it does --
+      # before the Cargo cache, the test-binary build and the tests themselves
+      # -- it consumed whatever was left of the job and the 240-minute cap
+      # killed the shard. That is the whole reason the Windows gate has never
+      # run a Rust test, and it is not a test failure.
+      #
+      # The cause is not the size of the download. `repro.nim` points
+      # PLAYWRIGHT_BROWSERS_PATH under the worktree
+      # (`.repro/playwright-browsers`) on the stated premise that a browser set
+      # is "cheap to re-fetch", while `scripts/run-test-suite.sh` pins its six
+      # sibling caches -- npm, yarn, pip, uv, go, the repro store -- to the
+      # PERSISTENT `%LOCALAPPDATA%`. That file's own Playwright pin never fires:
+      # `_pin_tool_dir` exports only when the variable is unset, and repro.nim
+      # has already set it. CI checks out fresh, so a worktree-local cache
+      # starts from zero on every run, on a host whose link makes that cost
+      # tens of minutes. The premise is what the measurements refute. Moving
+      # that path is a dev-env decision -- repro.nim's env applies on every
+      # platform, and the `reprobuild` pin available here cannot validate a
+      # change to it -- so it is handed over rather than guessed at, and this
+      # job carries its own cache instead.
+      # Restore and save are SPLIT deliberately. A single `actions/cache` step
+      # saves whenever its key missed, including when the install below is cut
+      # off by its timeout -- which would store a half-downloaded browser
+      # directory under the `yarn.lock` key, and every later run would restore
+      # that and skip the save, turning a slow step into a permanently broken
+      # one. The save therefore runs only when the install reports success.
+      - name: Restore cached Playwright browsers
+        id: playwright-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .repro/playwright-browsers
+          key: playwright-windows-v1-${{ runner.arch }}-${{ hashFiles('yarn.lock') }}
+          restore-keys: |
+            playwright-windows-v1-${{ runner.arch }}-
+
+      # Two guards, so a slow fetch can no longer cost the gate:
+      #   - `timeout-minutes` bounds the step far inside the job cap. 45 is
+      #     above four of the ten observed durations, so a fetch that is merely
+      #     slow still populates the cache above and every later run restores
+      #     it; a fetch that is pathological is cut off while the shard still
+      #     has hours of budget.
+      #   - `continue-on-error` lets the shard proceed when it does not finish.
+      #     The one test that needs a real browser,
+      #     `browser-credentials-migration`'s `e2e_migration`, is already built
+      #     for that: `require_playwright_browser!` falls through to
+      #     `skip_void!`, which calls `record_skipped_test`, so the browser's
+      #     absence is reported as a tracked skip naming it rather than as a
+      #     passing test. One recorded skip is worth incomparably more than a
+      #     shard that dies in setup, which is what this step has produced on
+      #     every run so far.
+      # 45 was chosen to be above four of the ten observed durations, so a
+      # merely-slow fetch would still populate the cache above. Two runs that
+      # reached this step (41980483455, 42014450537) then timed out at exactly
+      # 45.1 min, leaving the browsers absent and `e2e_migration` recording its
+      # tracked skip -- so those 45 minutes bought no coverage at all, twice.
+      #
+      # They are not free: the job cap is 240 min and the rest of it goes
+      # 45.6 setup + 27.9 JS deps + a cold `Build test binaries`, which is the
+      # step that has to fit. Spending 45 min on a fetch that has never once
+      # finished is spending the budget the tests need.
+      #
+      # 12 is enough for the cache above to RESTORE and this to confirm the
+      # browsers are present (then it exits in seconds), and short enough that
+      # a cold miss costs a quarter of what it did. It does not fix the
+      # bootstrap -- a cold fetch still cannot finish, so the cache stays empty
+      # and the skip stays recorded -- and the issue file states the question
+      # that does: whether Windows should have browser coverage at all, in a
+      # job with the budget to fetch a browser set once and save it.
       - name: Install Playwright browsers
+        id: playwright-install
         shell: bash
+        timeout-minutes: 12
+        continue-on-error: true
         run: dev-exec node ./node_modules/playwright/cli.js install chromium firefox
+
+      - name: Save cached Playwright browsers
+        if: steps.playwright-install.outcome == 'success' && steps.playwright-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .repro/playwright-browsers
+          key: playwright-windows-v1-${{ runner.arch }}-${{ hashFiles('yarn.lock') }}
 
       - name: Cache Cargo build artifacts
         uses: actions/cache@v4
@@ -1812,7 +2420,23 @@ jobs:
             ~\.cargo\git\db
             ~\.cargo\git\checkouts
             target
-          key: cargo-windows-v3-${{ runner.arch }}-${{ hashFiles('**/Cargo.lock') }}
+          # `hashFiles('**/Cargo.lock')` fails here, and fails the whole job with
+          # "The template is not valid ... couldn't finish within 120 seconds".
+          # The `**` walks the entire worktree, which by this point holds
+          # `node_modules` (yarn install runs just above it) and `target`
+          # -- over 177,000 files between them -- on a filesystem where that
+          # traversal does not finish inside GitHub's 120 s cap for hashFiles.
+          # It was invisible for a month because `Install Playwright browsers`
+          # always consumed the job before this step was reached; run
+          # 41980483455 is the first that got here.
+          #
+          # Naming the lock files removes the traversal, and is also more
+          # correct: `**` additionally matched `PoC/voice-mode/*/Cargo.lock`
+          # and a test fixture's lock under `crates/cargo-test-catalog`, none
+          # of which this cache's contents depend on, so unrelated edits to
+          # them churned the key. The `v3` prefix and its `restore-keys` are
+          # kept so an existing cache still restores by prefix.
+          key: cargo-windows-v3-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'platform/Cargo.lock') }}
           restore-keys: |
             cargo-windows-v3-${{ runner.arch }}-
 
@@ -1859,9 +2483,9 @@ jobs:
         run: |
           & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start-agentharborfs-winfsp-host-ci.ps1 -DriveLetter Z:
 
-      - name: Run Rust tests (shard ${{ matrix.shard }}/3)
+      - name: Run Rust tests (shard ${{ matrix.shard }}/${{ matrix.total }})
         shell: bash
-        run: dev-exec just test-rust-shard ${{ matrix.shard }} 3
+        run: dev-exec just test-rust-shard ${{ matrix.shard }} ${{ matrix.total }}
 
       - name: Unmount AgentHarborFS WinFsp host
         if: always()
@@ -1944,10 +2568,15 @@ jobs:
       # the checkout's), so two checkout paths derive different keys.
       # v0.2.11 and v0.2.12 cannot run the build at all: they check `uses`
       # ranges (b5eda6c0c) against stdlib npm records that declared no
-      # version, so `npm >=10` is refused before any action runs. Move this
-      # to the first published release containing reprobuild a49608e63
-      # (which also contains 11e79544), and expect one failing, publishing
-      # run after the move.
+      # version, so `npm >=10` is refused before any action runs (fixed in
+      # a49608e63, first released in v0.2.14). v0.2.20 runs the build, but
+      # every release so far runs Git's launcher as the Windows `sh`, which
+      # puts %USERPROFILE%\bin on every action's PATH, so node-build probes
+      # the runner's home and is never shareable (measured with v0.2.20 on
+      # 2026-11-11; fixed in 53ddb5bcc). Move this
+      # to the first published release containing reprobuild 53ddb5bcc
+      # (which contains both earlier fixes), and expect one failing,
+      # publishing run after the move.
       CACHE_CHECK_REPRO_VERSION: v0.2.10
       # The package built from the empty store, and the catalog revision it is
       # built at. gemini-cli is the proven case (Cache-Scope P3.4c served all six
@@ -2081,6 +2710,7 @@ jobs:
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: reprobuild
+          repro-version: ${{ env.CACHE_CHECK_REPRO_VERSION }}
           gh-token: ${{ secrets.GITHUB_TOKEN }}
 
       # Activation realizes every `uses:` entry of repro.nim into the empty
@@ -2105,12 +2735,10 @@ jobs:
           # REPROBUILD_SRC; point it at the release's own copy (no `../reprobuild`
           # sits beside this checkout).
           $env:REPROBUILD_SRC = $env:CACHE_CHECK_REPRO_SOURCE
-          # --no-runquota: the release archive ships no runquotad and the runner
-          # has none on PATH, and under tarball provisioning the engine refuses
-          # to run unleased without being told to (reprobuild-pm issue
-          # 2026-10-20-windows-release-archive-cannot-build-a-from-source-recipe-
-          # without-runquotad). One build on a dedicated runner has nothing to
-          # share leases with.
+          # --no-runquota: one build on a dedicated runner has nothing to share
+          # leases with. Archives before v0.2.14 also shipped no runquotad, and
+          # under tarball provisioning the engine refuses to run unleased
+          # without being told to.
           Push-Location $packages
           repro build $env:CACHE_CHECK_TARGET --daemon=off --no-runquota --tool-provisioning=tarball --measure=trace "--write-report=$report"
           $code = $LASTEXITCODE
@@ -2216,9 +2844,11 @@ jobs:
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
 
-      # The unified packages include the Electron app. Match the release
-      # workflow's prerequisite order so this job validates a hermetic package
-      # build instead of relying on stale runner output.
+      # The unified packages include the Electron app. Build the WebUI embed
+      # and the Electron app here so this job validates a hermetic package
+      # build instead of relying on stale runner output. Unlike release.yml's
+      # build-linux, this dev-channel job may embed first: only the
+      # release-channel outputs refuse the tree the embed's `git add` dirties.
       - name: Build WebUI CSR assets for embedding
         run: just build-webui-csr-embed
 

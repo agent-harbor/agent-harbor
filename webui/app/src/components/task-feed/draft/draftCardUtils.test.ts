@@ -9,8 +9,10 @@ import {
   buildDraftTaskRequest,
   buildRepositoryUpdate,
   NO_REPOSITORY,
+  requiredFeature,
   toRepository,
 } from './draftCardUtils';
+import { parseRequiredFeatures, type LaunchAccountChoice } from './LaunchOptionsModal';
 
 const repositoryFreeDraft: DraftTask = {
   id: 'draft-byo',
@@ -43,6 +45,104 @@ describe('repository-free draft utilities', () => {
       runtime: { type: 'local' },
       agents: [{ type: 'codex', version: 'latest' }],
       output: { format: 'text', flavor: 'native' },
+    });
+  });
+
+  // Self-Hosted-Fleet M14: a fleet target from the launch dialog becomes the
+  // server label the local daemon routes on, the executor placement label and
+  // the task's required features.
+  it('carries a fleet target as the server and executor labels and requires', () => {
+    expect(
+      buildDraftTaskRequest({
+        prompt: repositoryFreeDraft.prompt,
+        repository: NO_REPOSITORY,
+        branch: '',
+        agents: repositoryFreeDraft.agents,
+        fleet: {
+          server: 'hub',
+          executor: 'exec-a',
+          requires: parseRequiredFeatures('os.linux, gpu.cuda@>=12'),
+        },
+      }),
+    ).toEqual({
+      prompt: 'Reply from the enrolled executor',
+      repo: { mode: 'none' },
+      runtime: { type: 'local' },
+      agents: [{ type: 'codex', version: 'latest' }],
+      output: { format: 'text', flavor: 'native' },
+      labels: { 'agentHarbor.server': 'hub', 'agentHarbor.executorId': 'exec-a' },
+      requires: [{ feature: 'os.linux' }, { feature: 'gpu.cuda', versionReq: '>=12' }],
+    });
+    expect(requiredFeature(' os.macos ')).toEqual({ feature: 'os.macos' });
+  });
+
+  it('leaves a launch on this machine without fleet labels', () => {
+    const request = buildDraftTaskRequest({
+      prompt: repositoryFreeDraft.prompt,
+      repository: NO_REPOSITORY,
+      branch: '',
+      agents: repositoryFreeDraft.agents,
+      fleet: { server: '  ', executor: 'exec-a' },
+    });
+    expect(request.labels).toBeUndefined();
+    expect(request.requires).toBeUndefined();
+  });
+
+  // ACCP-AREQ2: the launch dialog's Account rows, per agent of the draft.
+  describe('account choices', () => {
+    const twoAgents = [
+      { type: 'claude', version: 'latest', instances: 1 },
+      { type: 'codex', version: 'latest', instances: 1 },
+    ];
+    const build = (accountChoices?: LaunchAccountChoice[], agents = twoAgents) =>
+      buildDraftTaskRequest({
+        prompt: 'p',
+        repository: NO_REPOSITORY,
+        branch: '',
+        agents,
+        ...(accountChoices ? { accountChoices } : {}),
+      });
+
+    it('carries one entry per agent of the draft, with no settings by default', () => {
+      expect(build().agents).toEqual([
+        { type: 'claude', version: 'latest' },
+        { type: 'codex', version: 'latest' },
+      ]);
+    });
+
+    it('pins the entry the account was chosen for and no other', () => {
+      const request = build([
+        { agent: 'claude', choice: { kind: 'account', account: 'work' } },
+        { agent: 'codex', choice: null },
+      ]);
+      expect(request.agents).toEqual([
+        { type: 'claude', version: 'latest', settings: { account: 'work' } },
+        { type: 'codex', version: 'latest' },
+      ]);
+    });
+
+    it('names a strategy other than the default, and adds nothing for the default', () => {
+      const request = build([
+        {
+          agent: 'claude',
+          choice: { kind: 'strategy', strategy: 'round-robin', isDefault: false },
+        },
+        { agent: 'codex', choice: { kind: 'strategy', strategy: 'balanced', isDefault: true } },
+      ]);
+      expect(request.agents).toEqual([
+        { type: 'claude', version: 'latest', settings: { accountsStrategy: 'round-robin' } },
+        { type: 'codex', version: 'latest' },
+      ]);
+    });
+
+    it('never lands a pin on another agent than the one the row was for', () => {
+      const request = build([{ agent: 'codex', choice: { kind: 'account', account: 'work' } }]);
+      expect(request.agents.some(agent => agent.settings !== undefined)).toBe(false);
+    });
+
+    it('says an entry launched more than once with its count', () => {
+      const request = build(undefined, [{ type: 'claude', version: 'latest', instances: 2 }]);
+      expect(request.agents).toEqual([{ type: 'claude', version: 'latest', count: 2 }]);
     });
   });
 

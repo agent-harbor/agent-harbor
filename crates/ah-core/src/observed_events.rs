@@ -64,6 +64,7 @@
 //! assert!(!timeline.is_empty());
 //! ```
 
+use ah_domain_types::AgentSoftware;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -705,6 +706,8 @@ pub enum AgentType {
     OpenCode,
     /// xAI Grok Build CLI agent
     Grok,
+    /// Meta Muse Code CLI agent (`muse`)
+    Muse,
     /// Google's Gemini CLI agent
     Gemini,
     /// Alibaba's Qwen Code agent (a Gemini CLI fork)
@@ -743,6 +746,7 @@ impl AgentType {
             AgentType::Goose => "Goose",
             AgentType::OpenCode => "OpenCode",
             AgentType::Grok => "Grok Build",
+            AgentType::Muse => "Muse Code",
             AgentType::Gemini => "Gemini",
             AgentType::Qwen => "Qwen",
             AgentType::Copilot => "GitHub Copilot",
@@ -759,6 +763,72 @@ impl AgentType {
     /// Check if this is a known agent type (not Unknown).
     pub fn is_known(&self) -> bool {
         !matches!(self, AgentType::Unknown(_))
+    }
+
+    /// The agent type whose native session format `software` writes, or
+    /// `None` for software with no native session format of its own here
+    /// (the AntiGravity GUI, ACP, and the cloud variants).
+    ///
+    /// The one conversion from [`AgentSoftware`]: a surface that handles only
+    /// some agents (those with a session writer, a watcher, a capability row)
+    /// filters this answer by its own predicate instead of keeping a map of
+    /// its own, so no two surfaces can map one software differently.
+    pub fn from_software(software: AgentSoftware) -> Option<Self> {
+        Some(match software {
+            AgentSoftware::Claude => AgentType::ClaudeCode,
+            AgentSoftware::Codex => AgentType::Codex,
+            AgentSoftware::Goose => AgentType::Goose,
+            AgentSoftware::Opencode => AgentType::OpenCode,
+            AgentSoftware::Grok => AgentType::Grok,
+            AgentSoftware::Muse => AgentType::Muse,
+            AgentSoftware::Gemini => AgentType::Gemini,
+            AgentSoftware::Qwen => AgentType::Qwen,
+            AgentSoftware::Copilot => AgentType::Copilot,
+            AgentSoftware::AntiGravity => AgentType::AntiGravity,
+            // `cursor-agent` and the Cursor IDE keep one conversation store
+            // (`AgentType::Cursor`).
+            AgentSoftware::CursorCli | AgentSoftware::Cursor => AgentType::Cursor,
+            AgentSoftware::Amp
+            | AgentSoftware::Antigravity
+            | AgentSoftware::Acp
+            | AgentSoftware::CloudCodex
+            | AgentSoftware::CloudCopilot
+            | AgentSoftware::CloudCursor
+            | AgentSoftware::CloudJules => return None,
+        })
+    }
+
+    /// [`Self::from_software`], or [`AgentType::Unknown`] named by the
+    /// software's CLI spelling when it has no agent type.
+    pub fn for_software(software: AgentSoftware) -> Self {
+        Self::from_software(software)
+            .unwrap_or_else(|| AgentType::Unknown(software.cli_arg().to_string()))
+    }
+
+    /// The canonical [`AgentSoftware`] a native-session agent type belongs to,
+    /// for looking it up in the recovery capability registry. `None` for the
+    /// IDE chat stores, the mock agent and unknown agents, which have no
+    /// registry entry. The Cursor store maps to the CLI, the only Cursor
+    /// integration with a native resume.
+    pub fn software(&self) -> Option<AgentSoftware> {
+        Some(match self {
+            AgentType::ClaudeCode => AgentSoftware::Claude,
+            AgentType::Codex => AgentSoftware::Codex,
+            AgentType::Goose => AgentSoftware::Goose,
+            AgentType::OpenCode => AgentSoftware::Opencode,
+            AgentType::Grok => AgentSoftware::Grok,
+            AgentType::Muse => AgentSoftware::Muse,
+            AgentType::Gemini => AgentSoftware::Gemini,
+            AgentType::Qwen => AgentSoftware::Qwen,
+            AgentType::Copilot => AgentSoftware::Copilot,
+            AgentType::AntiGravity => AgentSoftware::AntiGravity,
+            AgentType::Cursor => AgentSoftware::CursorCli,
+            AgentType::CopilotChat
+            | AgentType::Windsurf
+            | AgentType::Zed
+            | AgentType::MockAgent
+            | AgentType::Unknown(_) => return None,
+        })
     }
 }
 
@@ -1472,6 +1542,8 @@ mod tests {
         assert_eq!(AgentType::Goose.display_name(), "Goose");
         assert_eq!(AgentType::OpenCode.display_name(), "OpenCode");
         assert_eq!(AgentType::Grok.display_name(), "Grok Build");
+        assert_eq!(AgentType::Muse.display_name(), "Muse Code");
+        assert_eq!(serde_json::to_string(&AgentType::Muse).unwrap(), "\"muse\"");
         assert_eq!(AgentType::MockAgent.display_name(), "Mock Agent");
         assert_eq!(
             AgentType::Unknown("custom-agent".to_string()).display_name(),
@@ -1497,6 +1569,7 @@ mod tests {
             AgentType::Goose,
             AgentType::OpenCode,
             AgentType::Grok,
+            AgentType::Muse,
             AgentType::MockAgent,
             AgentType::Unknown("custom".to_string()),
         ];

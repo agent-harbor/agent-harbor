@@ -1,0 +1,593 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Public telemetry badge shared types (`specs/Public-Telemetry-Badges.md`).
+//!
+//! Three groups of types live here because three crates that do not depend on
+//! each other all speak them: `ah-local-db` stores them, `ah-analytics`
+//! derives and rolls them up, and `ah-rest-server` serves them.
+//!
+//! - [`TelemetryBadgeConfig`] and [`TelemetryBadgeVisibility`]: a user's
+//!   badge settings (§ "Configuration Schema"). Everything defaults to off:
+//!   the badge is disabled and every category is hidden until the user opts
+//!   in (§ "Privacy & Opt-In Controls").
+//! - [`BadgeCommitObservation`] and [`BadgePullRequestObservation`]: one
+//!   session's record of a commit or request it attributed, as validated by
+//!   `ah-analytics` from the session's events and fed to the per-user ledger.
+//! - [`BadgeLedgerCommit`] and [`BadgeLedgerPullRequest`]: the deduplicated
+//!   per-user ledger rows (§ "Server-Side Verification & Deduplication").
+//! - [`BadgeOrgExclusions`] and [`BadgeOrgInclusion`]: which organizations
+//!   feed a user's badge (§ "Badge Scope Across Organizations"): every
+//!   organization the user's sessions ran in, except those that opted out of
+//!   badges and those the user hid from their badge.
+//!
+//! **Privacy.** The observation and ledger types carry `repo_fingerprint` and
+//! `project_fingerprint`. Those are unsalted hashes of guessable names
+//! (§ "Privacy & Redaction Rules", item 4) and are private data: they exist
+//! here only as deduplication and counting keys and must never be copied into
+//! any public output.
+
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashMap};
+
+/// Seconds in a day, the unit of the badge's rolling windows.
+pub const SECONDS_PER_DAY: u64 = 86_400;
+
+/// How far apart, in first observations, two ledger rows of one repository
+/// with the same commit message may be for a row without a patch id to be
+/// counted as the other's duplicate (§ "Commit & PR Deduplication Ledger",
+/// "Commits without a patch id"): 14 days, inclusive.
+pub const BADGE_MESSAGE_MATCH_WINDOW_SECS: u64 = 14 * SECONDS_PER_DAY;
+
+/// One of the badge's rolling windows (§ "Rolling Windows").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum BadgeWindow {
+    /// `[now - 7 days, now]`.
+    #[serde(rename = "7d")]
+    Days7,
+    /// `[now - 30 days, now]`.
+    #[serde(rename = "30d")]
+    Days30,
+    /// `[now - 90 days, now]`.
+    #[serde(rename = "90d")]
+    Days90,
+}
+
+impl BadgeWindow {
+    /// Every window, shortest first.
+    pub const ALL: [BadgeWindow; 3] = [Self::Days7, Self::Days30, Self::Days90];
+
+    /// The stable label (`7d`, `30d`, `90d`), the query-parameter and JSON
+    /// spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Days7 => "7d",
+            Self::Days30 => "30d",
+            Self::Days90 => "90d",
+        }
+    }
+
+    /// Parse a label written by [`Self::as_str`].
+    pub fn parse(label: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|window| window.as_str() == label)
+    }
+
+    /// The window's length in seconds.
+    pub fn seconds(self) -> u64 {
+        let days = match self {
+            Self::Days7 => 7,
+            Self::Days30 => 30,
+            Self::Days90 => 90,
+        };
+        days * SECONDS_PER_DAY
+    }
+
+    /// Whether `timestamp` (Unix seconds) lies in this window anchored at
+    /// `anchor`: `[anchor - length, anchor]`, both ends inclusive.
+    pub fn contains(self, anchor: u64, timestamp: u64) -> bool {
+        timestamp <= anchor && timestamp >= anchor.saturating_sub(self.seconds())
+    }
+}
+
+/// The badge's colour scheme (§ "Query Parameters").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BadgeTheme {
+    /// The `#0B0F19` slate palette.
+    Dark,
+    /// The `#F8FAFC` paper palette.
+    Light,
+}
+
+impl BadgeTheme {
+    /// The stable label (`dark`, `light`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Dark => "dark",
+            Self::Light => "light",
+        }
+    }
+
+    /// Parse a label written by [`Self::as_str`].
+    pub fn parse(label: &str) -> Option<Self> {
+        [Self::Dark, Self::Light].into_iter().find(|theme| theme.as_str() == label)
+    }
+}
+
+/// Which metric categories a user's public badge shows (§ "Configuration
+/// Schema", `visibility`). Every flag defaults to `false`: a category the user
+/// has not opted into is hidden, never shown by default.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TelemetryBadgeVisibility {
+    /// The distinct active project and repository counts (header subtitle).
+    pub expose_project_and_repo_counts: bool,
+    /// LLM token totals (Cards 1 and 2).
+    pub expose_token_counts: bool,
+    /// The cached / input / output split of the token totals (Card 1).
+    pub expose_token_breakdown: bool,
+    /// The agent families used (Card 2).
+    pub expose_agent_families: bool,
+    /// Autonomous session runs (Card 3).
+    pub expose_autonomous_sessions: bool,
+    /// Anti-halting recoveries (Card 3 sub-label).
+    pub expose_prevented_halts: bool,
+    /// Deep-research briefs and their providers (Card 4).
+    pub expose_deep_research: bool,
+    /// Commits, requests and line deltas (Cards 5 to 7).
+    pub expose_git_throughput: bool,
+    /// Tracked code, documentation and test totals (Card 8).
+    pub expose_codebase_totals: bool,
+}
+
+/// A user's public badge configuration (§ "Configuration Schema
+/// (`TelemetryBadgeConfig`)"), stored in `user_telemetry_badge_configs`.
+///
+/// [`Default`] is the configuration of every user who never saved one:
+/// disabled, with no handle and every category hidden.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TelemetryBadgeConfig {
+    /// Whether the public badge is served at all. `false` by default.
+    pub enabled: bool,
+    /// The public handle the badge URL names; `None` until the user picks one.
+    pub handle: Option<String>,
+    /// The window the badge highlights when the URL names none.
+    pub default_window: BadgeWindow,
+    /// The theme the badge uses when the URL names none.
+    pub default_theme: BadgeTheme,
+    /// Restrict the request counter to forge-confirmed merged requests
+    /// (badge milestone M3). Stored here; applied once forge confirmation
+    /// exists.
+    pub require_forge_verified_commits: bool,
+    /// The per-category opt-ins.
+    pub visibility: TelemetryBadgeVisibility,
+    /// Organizations the user hid from their badge (§ "Badge Scope Across
+    /// Organizations"): sessions of a hidden organization never feed the
+    /// badge. Empty by default (every organization the user worked in feeds
+    /// it unless that organization opted out). Kept sorted and without
+    /// duplicates by [`Self::normalized_hidden_org_ids`]. Private: never part
+    /// of any public output.
+    pub hidden_org_ids: Vec<String>,
+}
+
+impl TelemetryBadgeConfig {
+    /// [`Self::hidden_org_ids`] trimmed, without blanks, sorted and
+    /// deduplicated: the form the store saves, so two saves of the same set
+    /// compare equal.
+    pub fn normalized_hidden_org_ids(&self) -> Vec<String> {
+        self.hidden_org_ids
+            .iter()
+            .map(|id| id.trim())
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+}
+
+impl Default for TelemetryBadgeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            handle: None,
+            default_window: BadgeWindow::Days7,
+            default_theme: BadgeTheme::Dark,
+            require_forge_verified_commits: false,
+            visibility: TelemetryBadgeVisibility::default(),
+            hidden_org_ids: Vec::new(),
+        }
+    }
+}
+
+/// What a session did to a pull/merge request, as the ledger records it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BadgePullRequestAction {
+    /// The session opened the request.
+    Opened,
+    /// The session pushed to or edited a request.
+    Updated,
+    /// The session merged the request.
+    Merged,
+}
+
+impl BadgePullRequestAction {
+    /// The stable lowercase label.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Opened => "opened",
+            Self::Updated => "updated",
+            Self::Merged => "merged",
+        }
+    }
+}
+
+/// One session's attribution of one commit, validated and ready for the
+/// per-user ledger.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BadgeCommitObservation {
+    /// The session that attributed the commit.
+    pub session_id: String,
+    /// 64 lowercase hex characters. Private (module documentation).
+    pub repo_fingerprint: String,
+    /// 64 lowercase hex characters. Private (module documentation).
+    pub project_fingerprint: String,
+    /// The commit id (40 or 64 lowercase hex characters).
+    pub commit_sha: String,
+    /// The commit's blinded patch id (64 lowercase hex characters), `None`
+    /// for a commit without one (a merge, an empty commit).
+    pub patch_id_sha256: Option<String>,
+    /// The private digest of the commit's message (64 lowercase hex
+    /// characters), `None` for an empty message or a producer that predates
+    /// it. Private (module documentation).
+    pub message_digest_sha256: Option<String>,
+    /// Added lines.
+    pub lines_added: u64,
+    /// Removed lines.
+    pub lines_removed: u64,
+    /// Net documentation line delta.
+    pub doc_lines_delta: i64,
+    /// When the session observed the commit, Unix seconds.
+    pub observed_at: u64,
+}
+
+/// One session's attribution of an action on a pull/merge request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BadgePullRequestObservation {
+    /// The session that acted on the request.
+    pub session_id: String,
+    /// 64 lowercase hex characters. Private (module documentation).
+    pub repo_fingerprint: String,
+    /// The forge (`github`, `gitlab`, `gitea`, `other`).
+    pub forge_kind: String,
+    /// The request's number (never 0).
+    pub pr_number: u64,
+    /// The head commit the session saw, when known.
+    pub head_sha: Option<String>,
+    /// What the session did.
+    pub action: BadgePullRequestAction,
+    /// When the session acted, Unix seconds.
+    pub observed_at: u64,
+}
+
+/// A deduplicated commit of one user's ledger (`badge_attributed_commits`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BadgeLedgerCommit {
+    /// The organization of the session whose observation the row is counted
+    /// under: the first observing session's, moved to a later observer's
+    /// when the recorded one no longer feeds the badge (§ "Badge Scope
+    /// Across Organizations"). `None` for a row an older build wrote, which
+    /// counts nowhere until a session of a feeding organization observes it
+    /// again. Private.
+    pub org_id: Option<String>,
+    /// 64 lowercase hex characters. Private (module documentation).
+    pub repo_fingerprint: String,
+    /// 64 lowercase hex characters. Private (module documentation).
+    pub project_fingerprint: String,
+    /// The commit id of the most recently observed form of the commit (a
+    /// rebase moves it to the rebased commit).
+    pub commit_sha: String,
+    /// The blinded patch id, when the commit has one.
+    pub patch_id_sha256: Option<String>,
+    /// The private digest of the commit's message, once any observation
+    /// carried one: what [`fold_message_duplicates`] matches a
+    /// row without a patch id by. Private (module documentation).
+    pub message_digest_sha256: Option<String>,
+    /// The session that first attributed the commit.
+    pub first_session_id: String,
+    /// When any session first observed the commit (any of its forms), Unix
+    /// seconds. The windows count a commit at this time.
+    pub first_observed_at: u64,
+    /// When a session last observed the commit, Unix seconds.
+    pub last_observed_at: u64,
+    /// Added lines, as first observed.
+    pub lines_added: u64,
+    /// Removed lines, as first observed.
+    pub lines_removed: u64,
+    /// Net documentation line delta, as first observed.
+    pub doc_lines_delta: i64,
+}
+
+/// Fold the rows of one user's ledger that the message rule counts as one
+/// commit (§ "Commit & PR Deduplication Ledger", "Commits without a patch
+/// id"), returning one row per commit counted, in the input's order.
+///
+/// A row with no patch id (one recorded before patch ids existed, a merge,
+/// an empty commit, a commit whose patch id could not be read) cannot be
+/// matched by change, so it is matched by message: it is a duplicate of
+/// another row of the same repository with the same
+/// [`BadgeLedgerCommit::message_digest_sha256`] whose first observation is
+/// at most [`BADGE_MESSAGE_MATCH_WINDOW_SECS`] away from its own, and that
+/// ranks before it. Rows rank by having a patch id (those first: their
+/// change is already deduplicated by it), then by first observation, then by
+/// commit id. Of the candidates, the first in rank absorbs the row; a row
+/// absorbed by a row that is itself absorbed belongs to that row's absorber,
+/// so a chain of duplicates counts once. A row with a patch id is never
+/// absorbed, and a row without a digest neither absorbs nor is absorbed: it
+/// counts once on its own.
+///
+/// The folded row is the absorbing row, read as if it had seen every
+/// observation of what it absorbed, like a patch-id merge: the earliest
+/// first and latest last observation times, and the line counts, first
+/// session and organization of the member observed first (ties go to the
+/// higher-ranked member). The ledger itself keeps every row, so the rule is
+/// applied anew at every evaluation and a row a later observation gives a
+/// digest or patch id is matched from then on.
+pub fn fold_message_duplicates(commits: &[BadgeLedgerCommit]) -> Vec<BadgeLedgerCommit> {
+    fn rank(commit: &BadgeLedgerCommit) -> (bool, u64, &str) {
+        (
+            commit.patch_id_sha256.is_none(),
+            commit.first_observed_at,
+            commit.commit_sha.as_str(),
+        )
+    }
+
+    // Rows that can match by message, by repository and digest, best rank
+    // first.
+    let mut groups: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
+    for (index, commit) in commits.iter().enumerate() {
+        if let Some(digest) = commit.message_digest_sha256.as_deref() {
+            groups
+                .entry((commit.repo_fingerprint.as_str(), digest))
+                .or_default()
+                .push(index);
+        }
+    }
+    // The row that absorbs each row, if any. It always ranks strictly
+    // before the row it absorbs, so following absorbers terminates.
+    let mut absorber: Vec<Option<usize>> = vec![None; commits.len()];
+    for members in groups.values_mut() {
+        members.sort_by(|a, b| rank(&commits[*a]).cmp(&rank(&commits[*b])));
+        for (position, &index) in members.iter().enumerate() {
+            let commit = &commits[index];
+            if commit.patch_id_sha256.is_some() {
+                continue;
+            }
+            absorber[index] = members[..position].iter().copied().find(|&candidate| {
+                commits[candidate].first_observed_at.abs_diff(commit.first_observed_at)
+                    <= BADGE_MESSAGE_MATCH_WINDOW_SECS
+            });
+        }
+    }
+    let root = |mut index: usize| {
+        while let Some(next) = absorber[index] {
+            index = next;
+        }
+        index
+    };
+
+    let mut members_of: HashMap<usize, Vec<usize>> = HashMap::new();
+    for index in 0..commits.len() {
+        members_of.entry(root(index)).or_default().push(index);
+    }
+    commits
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| absorber[*index].is_none())
+        .map(|(index, commit)| {
+            let members = members_of.get(&index).map(Vec::as_slice).unwrap_or_default();
+            let mut folded = commit.clone();
+            let earliest = members
+                .iter()
+                .map(|&member| &commits[member])
+                .min_by(|a, b| {
+                    a.first_observed_at
+                        .cmp(&b.first_observed_at)
+                        .then_with(|| rank(a).cmp(&rank(b)))
+                })
+                .unwrap_or(commit);
+            folded.first_observed_at = earliest.first_observed_at;
+            folded.last_observed_at = members
+                .iter()
+                .map(|&member| commits[member].last_observed_at)
+                .max()
+                .unwrap_or(commit.last_observed_at);
+            folded.lines_added = earliest.lines_added;
+            folded.lines_removed = earliest.lines_removed;
+            folded.doc_lines_delta = earliest.doc_lines_delta;
+            folded.first_session_id = earliest.first_session_id.clone();
+            folded.org_id = earliest.org_id.clone();
+            folded
+        })
+        .collect()
+}
+
+/// The ledger state of a request (`opened` | `merged`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BadgePullRequestStatus {
+    /// Opened by a session and not (yet) seen merged.
+    Opened,
+    /// Merged by a session, or confirmed merged by the forge (M3).
+    Merged,
+}
+
+impl BadgePullRequestStatus {
+    /// The stable lowercase label, the `status` column's value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Opened => "opened",
+            Self::Merged => "merged",
+        }
+    }
+
+    /// Parse a label written by [`Self::as_str`].
+    pub fn parse(label: &str) -> Option<Self> {
+        match label {
+            "opened" => Some(Self::Opened),
+            "merged" => Some(Self::Merged),
+            _ => None,
+        }
+    }
+}
+
+/// A deduplicated request of one user's ledger (`badge_attributed_prs`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BadgeLedgerPullRequest {
+    /// The organization the row is counted under, as on
+    /// [`BadgeLedgerCommit::org_id`]. Private.
+    pub org_id: Option<String>,
+    /// 64 lowercase hex characters. Private (module documentation).
+    pub repo_fingerprint: String,
+    /// The forge (`github`, `gitlab`, `gitea`, `other`).
+    pub forge_kind: String,
+    /// The request's number.
+    pub pr_number: u64,
+    /// The session that first opened or merged the request.
+    pub first_session_id: String,
+    /// The most recently observed head commit, when one was seen.
+    pub latest_head_sha: Option<String>,
+    /// The request's ledger state.
+    pub status: BadgePullRequestStatus,
+    /// Whether a forge webhook confirmed the merge (M3); `false` until then.
+    pub forge_verified: bool,
+    /// When a session first opened it, Unix seconds.
+    pub opened_at: Option<u64>,
+    /// When a session first merged it, Unix seconds.
+    pub merged_at: Option<u64>,
+}
+
+/// The organizations whose sessions do not feed one user's badge (§ "Badge
+/// Scope Across Organizations"): those that opted out of badges, and those
+/// the user hid from their badge.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BadgeOrgExclusions {
+    org_ids: BTreeSet<String>,
+}
+
+impl BadgeOrgExclusions {
+    /// The union of the organizations that opted out and the ones the user
+    /// hid.
+    pub fn new<'a>(
+        opted_out: impl IntoIterator<Item = &'a str>,
+        hidden: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
+        Self {
+            org_ids: opted_out.into_iter().chain(hidden).map(str::to_string).collect(),
+        }
+    }
+
+    /// Whether sessions and ledger rows of `org_id` feed the badge. A row
+    /// with no recorded organization (`None`) feeds nothing: it cannot be
+    /// shown to belong to a feeding organization.
+    pub fn feeds(&self, org_id: Option<&str>) -> bool {
+        org_id.is_some_and(|org| !self.org_ids.contains(org))
+    }
+
+    /// The excluded organizations, sorted.
+    pub fn org_ids(&self) -> impl Iterator<Item = &str> {
+        self.org_ids.iter().map(String::as_str)
+    }
+}
+
+/// One organization in the list a user's badge settings show (§ "Badge Scope
+/// Across Organizations", "included organizations"): whether its sessions
+/// feed the badge, and if not, why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BadgeOrgInclusion {
+    /// The organization. Private: shown only to the user, never publicly.
+    pub org_id: String,
+    /// The organization opted out of badges: none of its sessions feed any
+    /// badge, whatever the user chooses.
+    pub opted_out: bool,
+    /// The user hid it from their badge.
+    pub hidden: bool,
+}
+
+impl BadgeOrgInclusion {
+    /// Whether the organization's sessions feed the user's badge.
+    pub fn included(&self) -> bool {
+        !self.opted_out && !self.hidden
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_defaults_off_with_every_category_hidden() {
+        let config = TelemetryBadgeConfig::default();
+        assert!(!config.enabled);
+        assert_eq!(config.handle, None);
+        assert_eq!(config.visibility, TelemetryBadgeVisibility::default());
+        let json = serde_json::to_value(config.visibility).expect("json");
+        let flags = json.as_object().expect("object");
+        assert_eq!(flags.len(), 9, "the spec's nine categories");
+        assert!(flags.values().all(|flag| flag == false));
+        // A partial document (an older client) leaves the rest off.
+        let parsed: TelemetryBadgeConfig =
+            serde_json::from_str(r#"{"enabled":true,"visibility":{"expose_deep_research":true}}"#)
+                .expect("parse");
+        assert!(parsed.enabled);
+        assert!(parsed.visibility.expose_deep_research);
+        assert!(!parsed.visibility.expose_git_throughput);
+        assert!(parsed.hidden_org_ids.is_empty(), "no organization hidden");
+    }
+
+    #[test]
+    fn org_exclusions_and_hidden_org_normalization() {
+        let exclusions = BadgeOrgExclusions::new(["org-opted-out"], ["org-hidden"]);
+        assert!(exclusions.feeds(Some("org-a")));
+        assert!(!exclusions.feeds(Some("org-opted-out")));
+        assert!(!exclusions.feeds(Some("org-hidden")));
+        assert!(
+            !exclusions.feeds(None),
+            "an unrecorded organization feeds nothing"
+        );
+        assert_eq!(
+            exclusions.org_ids().collect::<Vec<_>>(),
+            vec!["org-hidden", "org-opted-out"]
+        );
+        let config = TelemetryBadgeConfig {
+            hidden_org_ids: vec![" b ".into(), "a".into(), "".into(), "b".into()],
+            ..TelemetryBadgeConfig::default()
+        };
+        assert_eq!(config.normalized_hidden_org_ids(), vec!["a", "b"]);
+        let listed = BadgeOrgInclusion {
+            org_id: "a".into(),
+            opted_out: false,
+            hidden: true,
+        };
+        assert!(!listed.included());
+    }
+
+    #[test]
+    fn windows_are_inclusive_and_round_trip() {
+        let anchor = 100 * SECONDS_PER_DAY;
+        let week = BadgeWindow::Days7;
+        assert!(week.contains(anchor, anchor));
+        assert!(week.contains(anchor, anchor - 7 * SECONDS_PER_DAY));
+        assert!(!week.contains(anchor, anchor - 7 * SECONDS_PER_DAY - 1));
+        assert!(!week.contains(anchor, anchor + 1), "the future is outside");
+        for window in BadgeWindow::ALL {
+            assert_eq!(BadgeWindow::parse(window.as_str()), Some(window));
+            let json = serde_json::to_string(&window).expect("json");
+            assert_eq!(json, format!("\"{}\"", window.as_str()));
+        }
+        assert_eq!(BadgeTheme::parse("light"), Some(BadgeTheme::Light));
+        assert_eq!(BadgeTheme::parse("sepia"), None);
+    }
+}

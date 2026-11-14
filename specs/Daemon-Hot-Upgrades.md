@@ -1,10 +1,30 @@
 ---
 title: Server Hot Upgrades
-status: Draft, Needs-Implementation
-last_updated: 2026-05-22
+status: Partially implemented (signal-based hand-over); runner adoption, sequenced frames and listener hand-off planned
+last_updated: 2026-11-03
 ---
 
 # Server Hot Upgrades
+
+> **Status (2026-11-03):**
+>
+> - ✓ `ah server activate-installed-version` and `ah server start --upgrade-from`:
+>   the signal-based hand-over (§ Current implementation), exercised with live
+>   `ah claude` sessions from the fleet pin `7521d7f30` to `agents` `2abe08905`.
+> - ✓ Runners survive the daemon and reconnect through `DaemonSessionClient`
+>   (`RegisterSession { last_event_seq }`); `RegisterRunner` exists on the wire.
+> - ⚠ After a hand-over the successor published a payload identity no client
+>   computed, so the next launch replaced it, and any non-hand-over restart
+>   marks live sessions `stopped`
+>   ([Live-Upgrades.md § Defects Found](Live-Upgrades.md#defects-found-2026-11-03)).
+> - ☐ Upgrade socket and negotiation, runner control socket, `AdoptByDaemon`,
+>   `frame_seq` acks, listener fd hand-off (M1 upgrade socket, M2–M5).
+> - ☐ The default `ah <agent>` launch is not the § Launch Shapes → Native TUI
+>   Agents shape: its recorder lives in the viewer process
+>   ([Live-Upgrades.md § Process Model Today](Live-Upgrades.md#process-model-today-measured-2026-11-03)).
+>
+> Viewer and third-party agent upgrades, and the target process model, are
+> specified in [Live-Upgrades.md](Live-Upgrades.md).
 
 ## Summary
 
@@ -183,6 +203,39 @@ socket ownership, or the ACP prompt side channel. Hot upgrade needs a broader
 runner uplink that generalizes this reconnect model to every observable session
 frame.
 
+**As implemented (M5 of the status-row campaign, 2026-11-11): the
+usage-timing carrier.** A usage record's first-usage time
+(`SessionLlmUsageEvent::first_usage_at_ms`, LLM-Request-Capture.md LRC-AREQ2
+"Spending rate") is a JSON-only field: the record's SSZ layout shipped
+without it. On this connection the runner sends it in a carrier, the
+`SessionEvent::LlmUsageTiming` variant (request id, time), inside a
+`SessionEventSeq` frame numbered 0 (`USAGE_TIMING_CARRIER_SEQ`), written
+immediately before the record's own frame and re-sent with it on a replay
+(`DaemonSessionClient`, and the passthrough recorder's direct route).
+
+- No event is numbered 0 (a producer's numbering starts at 1), and the
+  aggregator drops a frame numbered at or below the last it accepted before
+  decoding it (the de-duplication above). A daemon that predates the carrier
+  therefore drops it unread: it is not written, not uploaded, and consumes no
+  number, so the session's upload numbering, which the hub requires to run
+  on within a batch, has no gap.
+- This daemon takes a frame numbered 0 as a carrier: it keeps it for the
+  record that follows (`UsageTimingFold`) and never writes, uploads or counts
+  it. The record is stored and uploaded under its own number with
+  `firstUsageAtMs` in its JSON.
+- A runner that predates the carrier sends none; its records are stored
+  without the time.
+- The REST executor's direct socket takes the carrier the same way; one that
+  predates it cannot decode the frame's event and skips it, numbering its own
+  appends as before. The local task manager's socket ignores
+  `SessionEventSeq` frames, so it never sees one.
+
+No capability is negotiated: the runner reads nothing on this connection,
+and a daemon frame sent to it would reach other `RegisterRunner` producers
+that do read (the ACP runner waiting for `TerminalStatusPublished`), whose
+older builds end their wait on a frame they cannot decode. The numbering
+rule above makes the carrier safe for every combination without one.
+
 ### Local Task-Manager Socket
 
 `GenericLocalTaskManager` in `crates/ah-core/src/local_task_manager.rs` also has
@@ -254,8 +307,12 @@ can participate in interruption-free daemon upgrades.
   new process. Those connections must drain or reconnect.
 - Hot-patching Rust tasks, Tokio `JoinHandle`s, `Arc` graphs, or in-process
   memory.
-- Replacing session runner binaries for already-running sessions. Old runners
-  may keep running until their session ends.
+- Replacing session runner binaries for already-running sessions _within this
+  protocol_. The daemon hand-over never touches a runner. Runners (and the
+  agents they host) move to a new build only at a safe checkpoint or at a
+  recovery that restarts them anyway, by the upgrade policies of [Live-Upgrades.md](Live-Upgrades.md#agent-upgrades)
+  (amended 2026-11-03; previously old runners always ran until their session
+  ended).
 - Replacing OS service managers. When systemd or launchd socket activation is
   available, Agent Harbor should integrate with it; otherwise it uses the
   internal handoff protocol.
@@ -409,7 +466,12 @@ ah agent record --session-id <id> --headless \
   -- <agent command ...>
 ```
 
-The multiplexer launches this argv. `ah agent record` writes the manifest,
+The runner is started outside the pane and outside every supervised tree, in
+the parenting model of
+[Live-Upgrades.md § Who starts the runner](Live-Upgrades.md#who-starts-the-runner)
+(amended 2026-11-03: previously "the multiplexer launches this argv", which
+would make the runner the pane's descendant); the pane runs
+`ah session attach` as its viewer. `ah agent record` writes the manifest,
 starts the child agent in a PTY, starts its session socket, and registers with
 the daemon. The inner agent never connects directly to the daemon unless it is
 using a protocol that already has its own durable reconnect path.
@@ -515,6 +577,19 @@ Default path:
 
 The manifest is advisory and recoverable. The daemon validates runner liveness
 by connecting to `runner_control_socket` and checking the process ID.
+
+In the default directory, wherever the manifest is,
+`{session_id}.agent.json` records what the agent runs and how a new launch
+would resolve it: `software`, `executable`,
+`canonical_executable`, `identity`, `version` and `resolution`, as the
+process that launched the agent resolved them
+([Live-Upgrades.md § Detecting a pending upgrade](Live-Upgrades.md#detecting-a-pending-upgrade)).
+There `software` is the agent's command name (`claude`), not the
+`claude-code` spelling above. The runner the recorder implements today
+writes the schema `agent-harbor.runner-manifest.v1`
+(`crates/ah-tui/src/record.rs`), only when `--runner-manifest` names a path;
+LU-M6 writes it, and the agent file, for every recorded session at the
+default path above.
 
 ### Runner Registration
 
@@ -632,6 +707,145 @@ the old local socket for tests and older recorders, but it must not be required
 for hot upgrade.
 
 ## Handoff Protocol
+
+### Current implementation: signal-based hand-over
+
+The generation/upgrade-socket protocol in the rest of this section is the
+target. What ships today is a simpler hand-over driven by
+`ah server activate-installed-version` (the _coordinator_) and the successor
+it spawns with `--upgrade-from <pid file>`
+(`crates/ah-cli/src/daemon/{activate,upgrade,handover,shutdown}.rs`). Its one
+irreversible step is the successor asking the predecessor to drain (SIGTERM on
+Unix, `CTRL_BREAK_EVENT` on Windows): no released predecessor can resume
+serving after it. There is no hand-over when a live daemon that already runs what the activation would start is kept,
+and only the current pointer is published: its identity executable is the
+daemon binary the activation would hand over to and, where the process's
+environment is readable (Linux), its `AH_RUNTIME_ROOT` names the installed
+version and its `AH_ACTIVATION_STORE` the store. `home-switch` activates on
+every switch, so without this rule an unchanged pin restarted the daemon
+every time (issue
+`2026-11-04-every-home-switch-restarts-the-daemon-even-on-an-unchanged-pin`).
+Otherwise the phases are ordered around that step:
+
+1. **Prepare.** The successor validates the hand-over (runner adoption
+   compatibility, from the activation store) and does nothing the predecessor
+   can observe: it does not touch the PID file or the sockets, and it does not
+   open the daemon database, because opening it migrates it and a migration
+   the successor adds is one the predecessor's build refuses on its next start
+   ([Local-State-Isolation.md](Local-State-Isolation.md), DBISO-AREQ1). The
+   coordinator bounds this phase (`AH_DAEMON_ACTIVATION_PREPARE_TIMEOUT_SECS`,
+   default 120 s). Past it the coordinator aborts: it kills the successor, the
+   predecessor was never signalled and keeps serving with its PID file intact,
+   and the activation pointer is unchanged.
+2. **Commit.** The successor signals the predecessor and records `committed`
+   in the hand-over record, atomically with respect to a coordinator abort.
+   The record is `<pid file>.handover` (JSON: `successor_pid`,
+   `predecessor_pid`, `phase`, `updated_at_ms`, `detail`). Every
+   read-modify-write of it holds an exclusive `flock` on
+   `<pid file>.handover-lock`, so either the abort is recorded first and the
+   successor never signals, or the successor signals first and the
+   coordinator does not kill it. Under the lock, held throughout, the
+   successor records `signalling`, sends the signal, and then records
+   `committed` if the signal was delivered or `failed-before-commit` if it
+   failed (`kill()` returning `EPERM`, for example). `committed` is therefore
+   never visible, not even to a coordinator polling the record without the
+   lock, for a predecessor that was not asked to drain. A failed signal ends
+   the hand-over before commit: the predecessor keeps its PID file and keeps
+   serving, the activation pointer is unchanged, and the successor exits
+   without having touched the database. `signalling` is in doubt: a record
+   stays there only if the successor died while signalling or could not
+   record the outcome. The coordinator then neither kills the successor (the
+   signal may have been delivered) nor publishes the pointer (it may not
+   have been); it reports the state when the successor exits, or at the
+   takeover backstop. A successor that has delivered the signal takes over
+   even if it cannot record `committed`; its later phases then show the
+   commit. If it cannot record those either, the predecessor letting go of
+   its PID file (or exiting) while the record reads `signalling` is the
+   proof: a predecessor that was not signalled keeps both, so the
+   coordinator then treats the hand-over as committed and publishes the
+   pointer. Phases: `preparing`, `aborted`, `failed-before-commit`,
+   `signalling`, `committed`, `draining`, `starting`, `serving`,
+   `failed-after-commit`. A record counts only for the hand-over whose
+   successor and predecessor pids it names, so a stale record of an earlier
+   attempt (a crashed successor) is ignored by both sides. A coordinator of a
+   build before `signalling` existed reads that phase as a malformed record,
+   which it treats as absent; the lock still keeps it from aborting while the
+   successor signals. A successor of such a build records `committed` before
+   signalling, so a failed signal there can still be seen as a commit
+   (issue
+   [2026-10-29-hot-upgrade-successor-stuck-starting](../issues/2026-10-29-hot-upgrade-successor-stuck-starting.org),
+   Defect C).
+3. **Bounded drain.** The successor waits until the predecessor has exited,
+   or has removed its PID file and released its instance lock (it may then
+   still be tearing its runtime down, which does not delay the takeover). The
+   wait is bounded (`AH_DAEMON_UPGRADE_DRAIN_TIMEOUT_SECS`, default 45 s,
+   longer than the predecessor's own 15 s shutdown deadline in
+   [Auto-Daemonization.md](Auto-Daemonization.md) § _Graceful shutdown_). A
+   predecessor that overruns it, a build whose shutdown is unbounded, is
+   force-terminated (SIGKILL, `TerminateProcess`), by pid and only after its
+   start time is re-checked, so a recycled pid is never signalled. Only the
+   daemon process is terminated, never a process group: runners started
+   outside the daemon (terminal launches) survive and reconnect to the
+   successor. Sessions the predecessor launched itself through its REST
+   executor are bound to its lifetime (`ah agent record` with
+   `--task-manager-socket` stops its tree when its parent exits) and end with
+   it, as they do on a graceful exit; carrying them across a hand-over needs
+   runner adoption by the successor, which is not implemented. A predecessor
+   that released everything but lingers is force-terminated at the same
+   deadline in the background. Progress is logged and written to the record every 5 s.
+4. **Start.** The successor takes the instance lock the predecessor released
+   (before anything slow, so a client that finds no PID file meanwhile sees a
+   running daemon and does not start a second one), publishes the salvage-window extension (Phase 4b
+   below), migrates the database, binds the advertised sockets, writes its PID
+   file (recording `serving`) and signals readiness. Only what accepting
+   connections needs is awaited before the PID file; per-session and
+   per-ledger-row work (the local resource reconciler's startup passes) runs in
+   the background ([Auto-Daemonization.md](Auto-Daemonization.md) § _Startup:
+   what the PID file waits for_). While starting, the record's `detail` names
+   the startup step the successor is in (`startup step: <step> (began <n>s into
+startup)`). If it fails after commit it records `failed-after-commit`.
+5. **Coordinator wait.** After commit the coordinator never kills the
+   successor: the predecessor is already shutting down, so a killed successor
+   would leave no daemon. It waits for the takeover or for the successor to
+   exit, with a backstop (`AH_DAEMON_ACTIVATION_TAKEOVER_TIMEOUT_SECS`, default
+   600 s, counted from the spawn and never shorter than the prepare budget)
+   that is reported, not acted on. Every failure names the phase (and startup
+   step) that stalled and who, if anyone, is serving: the predecessor (PID file
+   intact), another daemon, a daemon that holds the instance lock without a PID
+   file yet (`ah` commands wait for it, each up to the 120 s discovery timeout,
+   and then fail rather than start a second one), or
+   nobody (the next `ah` command starts a fresh daemon). A report never says
+   that no daemon is running while one holds the instance lock. When the
+   backstop expires with the successor still running, the command exits
+   non-zero and says that the successor is left running, which step it is in,
+   that no daemon serves yet, where its log is (the daemon log, `daemon.log` in
+   the standard log directory, which the successor writes like an auto-spawned
+   daemon), and that stopping it makes the next `ah` command start a fresh
+   daemon.
+6. **Activation pointer.** Commit makes the activation the successor's. The
+   coordinator publishes the activation pointer (`current.json`) as soon as it
+   sees `committed` (or a later phase), which the successor records only once
+   the drain signal was delivered, or sees the predecessor let go while the
+   record reads `signalling`, and not after the takeover, so a
+   coordinator that stops waiting
+   at its backstop, or is interrupted, cannot leave the running daemon and the
+   pointer naming different versions. It publishes again after the takeover
+   (idempotent); if that publication fails it restores the previous pointer and
+   hands the daemon back to the previous generation, as before. A hand-over
+   that ends before commit (abort, `failed-before-commit`, a failed drain
+   signal included) or in doubt (`signalling`, while the predecessor still
+   holds its PID file) leaves the pointer unchanged.
+   After a `failed-after-commit` the pointer names the new version
+   too: the predecessor is gone either way, so new processes resolve the
+   version the operator activated.
+
+A successor that predates the record never writes one. The coordinator then
+treats the predecessor having released its PID file (or exited) as evidence
+of commit, and otherwise falls back to killing it at the prepare deadline. A
+predecessor that predates the shutdown watchdog is handled by the drain bound
+and the force-termination above, so the hand-over completes against such
+builds too (issue
+[2026-10-28-hot-upgrade-handover-times-out-under-load](../issues/2026-10-28-hot-upgrade-handover-times-out-under-load.org)).
 
 ### Persistent Daemon Identity
 
@@ -891,8 +1105,10 @@ path with a longer, operator-chosen window.
 
 This is implemented as
 [Durable-Execution-State-and-HA.milestones.org](../milestones/Durable-Execution-State-and-HA.milestones.org)
-M6: the daemon's `--upgrade-from` path (which drains the predecessor) first
-calls `publish_upgrade_salvage_extension` — it registers the successor version
+M6: the daemon's `--upgrade-from` path (which drains the predecessor) calls
+`publish_upgrade_salvage_extension` as soon as the predecessor has drained and
+before its own reconciler starts (not before the drain: that would open, and so
+migrate, the database before commit; see _Current implementation_ above) — it registers the successor version
 in `server_nodes` and writes a **durable** salvage-window extension for the
 drain interval, so the freshly-started successor's reconciler startup pass
 honours the longer window before it admits new launches. The base
@@ -1125,8 +1341,9 @@ The generic command is safe for activation hooks:
 - If a live old daemon is present, it starts
   `${installedVersionDir}/bin/ah server start --upgrade-from <pid-file>` and
   passes the old advertised sockets from the PID file. The command publishes
-  `current.json` only after the successor daemon has taken over the PID file; a
-  successor failure before takeover leaves the previous current pointer intact.
+  `current.json` once the successor has committed the hand-over (asked the old
+  daemon to drain), and again after it has taken over the PID file; a hand-over
+  that ends before commit leaves the previous current pointer intact.
 - The successor daemon receives package-manager-neutral `AH_ACTIVATION_STORE`,
   `AH_RUNTIME_ROOT`, `AH_RUNTIME_ROOT_CHANNEL`, and optional
   `AH_RUNTIME_GC_ROOT` environment.
@@ -1174,6 +1391,78 @@ DEB/RPM/APK/Arch package hooks must activate the new package source into
 They must not stop `ah-fs-snapshots-daemon`, the user daemon, or session
 runners during an upgrade. Stopping services belongs only to final removal or
 an explicit service-upgrade command.
+
+### Privileged Snapshot Daemon Replacement
+
+<!-- Design chosen by Zahary Karadjov on 2026-11-12 ("idle exit"), over an
+upgrade-time restart unit and over both combined. -->
+
+`ah-fs-snapshots-daemon` is not part of the per-user handoff above
+([Packaging.md](Packaging.md#packaged-component-upgrade-stance)). Package
+upgrades never stop it, because it holds live work in memory: AgentHarborFS
+FUSE mount hosts and interpose supervisors, the sandbox and elevated child
+processes it spawned, and single-use elevation decision tokens. ZFS leases are
+not in that list; they live in ZFS user properties and survive any restart.
+
+The daemon is replaced by **idle exit**. When it runs under socket activation,
+it exits on its own once it has been idle for a configured period. The service
+manager keeps listening on the socket, and the next client connection starts
+whatever `ExecStart` the unit names at that moment. An upgrade therefore swaps
+the binary at the first idle period after the package switch, on every host,
+without a separate restart step and without interrupting live work.
+
+Rules:
+
+- **Opt-in by flag, socket activation only.** `--idle-exit-after <duration>`
+  enables it. The daemon ignores the flag (and logs that it did) when it bound
+  its socket itself: exiting would leave clients with nothing to connect to.
+  Packaged systemd units (Nix and native Linux) pass it, with a default of 10
+  minutes. The macOS LaunchDaemon gets it once launchd socket check-in exists
+  (M6).
+- **Idle predicate.** The daemon is idle only while all of these hold:
+  - no client connection is open;
+  - no sandbox or elevated child process it spawned is still registered;
+  - no AgentHarborFS FUSE mount host or interpose supervisor is live;
+  - no decision token is registered and unconsumed;
+  - the daemon is not already shutting down.
+
+  Any change that breaks the predicate restarts the idle clock.
+
+- **No lost connections.** To exit, the daemon stops polling the inherited
+  listener without accepting from it. It re-checks the predicate after it has
+  stopped accepting, and the only path to a new in-process client is the
+  accept loop it just stopped, so the predicate cannot change. It then sends
+  `STOPPING=1` and exits with status 0. Connections that arrive meanwhile wait
+  in the kernel backlog of the socket the service manager owns. When the
+  daemon has exited, the service manager starts a new instance, which accepts
+  them.
+- **Exit status.** Idle exit is a clean exit. Units keep `Restart=on-failure`,
+  so the service manager does not restart the daemon merely because it went
+  idle; socket activation does.
+- **Units still opt out of restart-on-change.** The NixOS module keeps
+  `restartIfChanged = false`, and native package hooks keep not stopping the
+  service. Both reload unit metadata, so the next activation uses the new
+  `ExecStart`.
+- **Payload retention.** A running daemon keeps its store path alive: Nix
+  treats the executable and open files of a running process as runtime roots.
+  On native packages the old activation payload is retained while a process
+  executes from it, as for every other payload in this section.
+- **Observability.** The daemon logs `operation="idle_exit"` with its version,
+  the idle period and the time it ran. A successor logs its version at start,
+  so an operator can see when each host converged.
+
+Tests:
+
+- unit-test the idle predicate, one case for each condition that keeps the
+  daemon alive;
+- integration-test a daemon started with an inherited listener: it exits with
+  status 0 after the idle period; it does not exit while a client connection,
+  a registered child, a live mount host or an unconsumed token exists; and a
+  connection queued while it exits is served by the next instance;
+- integration-test that a self-bound daemon ignores the flag;
+- NixOS VM test: switch the package while a client holds a connection, check
+  that the old binary keeps serving it, then check that after the idle period
+  the next request is served by the new binary.
 
 ### macOS
 

@@ -87,7 +87,7 @@ pub const SQLITE_RUNTIME_CONNECTION_PRAGMAS: [(&str, &str); 4] = [
 ///
 /// This is required for sqlx::any to work properly. It installs all compiled-in
 /// database drivers (SQLite and PostgreSQL in our case).
-fn ensure_drivers_installed() {
+pub(crate) fn ensure_drivers_installed() {
     INSTALL_DRIVERS.call_once(|| {
         install_default_drivers();
     });
@@ -312,13 +312,113 @@ fn sqlite_migration_lock_path(db_path: &Path) -> PathBuf {
     db_path.with_file_name(format!("{file_name}.migrate.lock"))
 }
 
-async fn acquire_sqlite_migration_lock(url: &str) -> crate::Result<Option<std::fs::File>> {
+/// How long a SQLite open waits for another process's migration of the same
+/// file: the `flock` on the `<db>.migrate.lock` sibling, which every open
+/// holds for its whole migration (connect, legacy check, WAL setup,
+/// migrations, runtime pool). A holder stuck behind a busy database keeps it
+/// for minutes (`busy_timeout` is 60 s per statement).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MigrationLockWait {
+    /// Until the holder releases it, as a daemon starting up must.
+    Indefinitely,
+    /// The whole open takes at most this long: the wait for the lock (an
+    /// error then names its holder) and everything after it, so a migration
+    /// stalled on a busy database ends too. For a caller that can go on
+    /// without the database, such as an agent launch registering its session
+    /// row. An open cut short releases its lock at once, possibly before the
+    /// SQLite statement in flight has finished; each migration is its own
+    /// transaction, so the next opener sees it either applied or not.
+    AtMost(Duration),
+}
+
+/// The `PRAGMA busy_timeout` statement for a pool whose statements wait at most
+/// `wait` on a lock another connection holds. At least one millisecond:
+/// SQLite reads zero as "do not wait", which is a different bound.
+/// <https://www.sqlite.org/pragma.html#pragma_busy_timeout>
+fn sqlite_busy_timeout_statement(wait: Duration) -> String {
+    format!("PRAGMA busy_timeout = {}", wait.as_millis().max(1))
+}
+
+/// Whether `message` (an error rendered with `{}` or `{:#}`) says SQLite gave
+/// up waiting for a lock: `SQLITE_BUSY` (code 5, "database is locked") or
+/// `SQLITE_LOCKED` (code 6, "database table is locked").
+/// <https://www.sqlite.org/rescode.html#busy>
+#[must_use]
+pub fn is_lock_timeout_message(message: &str) -> bool {
+    message.contains("database is locked") || message.contains("database table is locked")
+}
+
+/// After this long a waiter logs who holds the migration lock.
+const MIGRATION_LOCK_REPORT_AFTER: Duration = Duration::from_secs(2);
+/// And repeats it this often while it keeps waiting.
+const MIGRATION_LOCK_REPORT_EVERY: Duration = Duration::from_secs(30);
+/// How often a waiter retries the lock. Short, because a blocked `flock` of
+/// an older build is woken the moment the lock is released.
+const MIGRATION_LOCK_POLL: Duration = Duration::from_millis(25);
+
+/// The first 200 bytes of a `/proc/<pid>/cmdline`, as text with the argument
+/// separators as spaces. The raw bytes are cut, not the decoded text: a cut
+/// inside a multi-byte character would panic the very open this diagnoses.
+///
+/// Gated because its only production caller is the `#[cfg(target_os = "linux")]`
+/// arm of `migration_lock_holder` -- `/proc/locks` and `/proc/<pid>/cmdline`
+/// exist nowhere else -- so on any other platform this function is dead and
+/// `-D warnings` turns that into `error: could not compile ah-local-db`, which
+/// fails the workspace clippy hook and so blocks EVERY commit from a macOS
+/// worktree, whatever it touched. `test` is in the list because the body is
+/// platform-neutral byte handling and its test is worth running everywhere.
+#[cfg(any(target_os = "linux", test))]
+fn command_line_summary(mut bytes: Vec<u8>) -> String {
+    bytes.truncate(200);
+    String::from_utf8_lossy(&bytes).replace('\0', " ").trim_end().to_string()
+}
+
+/// The process holding the `flock` on `lock_file`, as `pid N (command line)`,
+/// read from `/proc/locks` (no privileges needed); `None` where that cannot be
+/// told (not Linux, a holder in another PID namespace, a race with its exit).
+fn migration_lock_holder(lock_file: &std::fs::File) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let inode = lock_file.metadata().ok()?.ino();
+        let locks = std::fs::read_to_string("/proc/locks").ok()?;
+        // `1: FLOCK  ADVISORY  WRITE 4242 00:1f:2336127 0 EOF`; a waiter's line
+        // has `->` after the ordinal and is skipped.
+        let pid = locks.lines().find_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let holder = fields.get(1) == Some(&"FLOCK");
+            let on_this_file = fields
+                .get(5)
+                .and_then(|id| id.rsplit(':').next())
+                .is_some_and(|ino| ino.parse::<u64>().ok() == Some(inode));
+            (holder && on_this_file).then(|| fields.get(4).copied()).flatten()
+        })?;
+        let pid: u32 = pid.parse().ok().filter(|pid| *pid != 0)?;
+        let command = std::fs::read(format!("/proc/{pid}/cmdline"))
+            .map(command_line_summary)
+            .unwrap_or_default();
+        Some(format!("pid {pid} ({command})"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = lock_file;
+        None
+    }
+}
+
+/// Take the migration lock of the SQLite file behind `url`, giving up at
+/// `deadline` when there is one.
+async fn acquire_sqlite_migration_lock(
+    url: &str,
+    deadline: Option<tokio::time::Instant>,
+) -> crate::Result<Option<std::fs::File>> {
     let Some(db_path) = sqlite_file_path_from_url(url)? else {
         return Ok(None);
     };
     let lock_path = sqlite_migration_lock_path(&db_path);
-    tokio::task::spawn_blocking(move || -> crate::Result<Option<std::fs::File>> {
-        if let Some(parent) = lock_path.parent() {
+    let open_path = lock_path.clone();
+    let file = tokio::task::spawn_blocking(move || -> crate::Result<std::fs::File> {
+        if let Some(parent) = open_path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent).map_err(|e| {
                     crate::Error::generic(format!(
@@ -329,30 +429,128 @@ async fn acquire_sqlite_migration_lock(url: &str) -> crate::Result<Option<std::f
                 })?;
             }
         }
-        let file = std::fs::OpenOptions::new()
+        std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
-            .open(&lock_path)
+            .open(&open_path)
             .map_err(|e| {
                 crate::Error::generic(format!(
                     "Failed to open SQLite migration lock {}: {}",
-                    lock_path.display(),
+                    open_path.display(),
                     e
                 ))
-            })?;
-        file.lock_exclusive().map_err(|e| {
-            crate::Error::generic(format!(
-                "Failed to lock SQLite migration lock {}: {}",
-                lock_path.display(),
-                e
-            ))
-        })?;
-        Ok(Some(file))
+            })
     })
     .await
-    .map_err(|e| crate::Error::generic(format!("SQLite migration lock task failed: {e}")))?
+    .map_err(|e| crate::Error::generic(format!("SQLite migration lock task failed: {e}")))??;
+
+    // A non-blocking attempt in a loop rather than one blocking `flock`: the
+    // wait must be visible (a launch that blocked here showed a blank pane
+    // and logged nothing for minutes) and, for callers that ask, bounded.
+    let started = std::time::Instant::now();
+    let mut next_report = MIGRATION_LOCK_REPORT_AFTER;
+    loop {
+        match file.try_lock_exclusive() {
+            Ok(()) => {
+                if started.elapsed() >= MIGRATION_LOCK_REPORT_AFTER {
+                    tracing::info!(
+                        lock = %lock_path.display(),
+                        waited_ms = started.elapsed().as_millis() as u64,
+                        "took the database migration lock"
+                    );
+                }
+                return Ok(Some(file));
+            }
+            // The exact OS error fs2 reports for a held lock (EWOULDBLOCK on
+            // Unix, ERROR_LOCK_VIOLATION on Windows), not merely its kind:
+            // any other error must fail the open, not be retried forever.
+            Err(e) if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {}
+            Err(e) => {
+                return Err(crate::Error::generic(format!(
+                    "Failed to lock SQLite migration lock {}: {}",
+                    lock_path.display(),
+                    e
+                )));
+            }
+        }
+        let waited = started.elapsed();
+        if let Some(deadline) = deadline {
+            if tokio::time::Instant::now() >= deadline {
+                let holder =
+                    migration_lock_holder(&file).unwrap_or_else(|| "another process".to_string());
+                return Err(crate::Error::generic(format!(
+                    "the database migration lock {} is held by {holder}; gave up waiting for \
+                     it after {}s (that process is migrating or opening {})",
+                    lock_path.display(),
+                    waited.as_secs(),
+                    db_path.display()
+                )));
+            }
+        }
+        if waited >= next_report {
+            let holder =
+                migration_lock_holder(&file).unwrap_or_else(|| "another process".to_string());
+            tracing::warn!(
+                lock = %lock_path.display(),
+                waited_secs = waited.as_secs(),
+                %holder,
+                "waiting for the database migration lock, held by {holder}"
+            );
+            next_report = waited + MIGRATION_LOCK_REPORT_EVERY;
+        }
+        tokio::time::sleep(MIGRATION_LOCK_POLL).await;
+    }
+}
+
+/// How long the read-only currency check may wait on SQLite. Readers of a
+/// WAL database do not wait for writers, so this only bounds the rare cases
+/// that do block (a checkpoint, a file mid-recovery); the locked path follows.
+const SQLITE_CURRENCY_CHECK_BUSY_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Whether the SQLite file behind `url` exists, is in WAL mode and is already
+/// at this build's schema ([`ah_db_migrations::sqlite_migrations_are_current`]),
+/// judged through one read-only connection without the migration lock. Every
+/// doubt answers `false`: the caller then takes the lock and the full path,
+/// which creates, recreates, migrates or reports as before.
+async fn sqlite_file_is_current(url: &str) -> bool {
+    let Ok(Some(path)) = sqlite_file_path_from_url(url) else {
+        return false;
+    };
+    if !path.is_file() {
+        return false;
+    }
+    let Ok(options) = sqlite_connect_options(url) else {
+        return false;
+    };
+    let options = options
+        .read_only(true)
+        .create_if_missing(false)
+        .busy_timeout(SQLITE_CURRENCY_CHECK_BUSY_TIMEOUT);
+    let Ok(mut connection) = sqlx::ConnectOptions::connect(&options).await else {
+        return false;
+    };
+    let check = async {
+        let journal_mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(&mut connection)
+            .await
+            .ok()?;
+        if !journal_mode.eq_ignore_ascii_case("wal") {
+            return Some(false);
+        }
+        ah_db_migrations::sqlite_migrations_are_current(
+            &mut connection,
+            &SQLITE_MIGRATOR,
+            &crate::migrations::MIGRATION_CONFIG,
+        )
+        .await
+        .ok()
+    }
+    .await
+    .unwrap_or(false);
+    let _ = sqlx::Connection::close(connection).await;
+    check
 }
 
 /// Put a file-backed database into WAL mode while the caller holds the
@@ -947,6 +1145,39 @@ pub trait TenantTransactionContext: std::fmt::Debug + Send + Sync {
     ) -> std::result::Result<(), sqlx::Error>;
 }
 
+/// Connections in [`Database::read_pool`] of a SQLite file database. A few
+/// suffice: its reads are point lookups that take milliseconds.
+const SQLITE_READ_POOL_CONNECTIONS: u32 = 4;
+
+/// How long a read through [`Database::read_pool`] waits for a connection.
+const SQLITE_READ_POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The read pool of a SQLite file database ([`Database::read_pool`]): lazily
+/// connected, each connection under the runtime pragmas and `query_only`.
+fn sqlite_read_only_pool(connect_options: AnyConnectOptions) -> AnyPool {
+    use sqlx::Executor;
+    AnyPoolOptions::new()
+        .min_connections(0)
+        .max_connections(SQLITE_READ_POOL_CONNECTIONS)
+        .acquire_timeout(SQLITE_READ_POOL_ACQUIRE_TIMEOUT)
+        .idle_timeout(Duration::from_secs(600))
+        .after_connect(|conn, _meta| {
+            Box::pin(async move {
+                for (name, statement) in SQLITE_RUNTIME_CONNECTION_PRAGMAS {
+                    conn.execute(statement).await.map_err(|error| {
+                        sqlx::Error::Protocol(format!(
+                            "failed to configure SQLite read connection {name}: {error}"
+                        ))
+                    })?;
+                }
+                // <https://www.sqlite.org/pragma.html#pragma_query_only>
+                conn.execute("PRAGMA query_only = ON").await?;
+                Ok(())
+            })
+        })
+        .connect_lazy_with(connect_options)
+}
+
 #[derive(Debug, Clone)]
 pub struct Database {
     pool: AnyPool,
@@ -957,6 +1188,10 @@ pub struct Database {
     /// configured" and every read falls back to the primary — the safe
     /// default that can never serve a stale strong read.
     reader_pool: Option<AnyPool>,
+    /// Read-only connections of a SQLite file database that no writer ever
+    /// holds ([`Database::read_pool`]); `None` on PostgreSQL and in-memory
+    /// SQLite, whose reads use `pool`.
+    sqlite_read_pool: Option<AnyPool>,
     /// Explicit hosted request-context establisher. PostgreSQL tenant stores
     /// fail closed when this is absent; it is never inferred from environment,
     /// process globals, connection role, or owner credentials.
@@ -1058,6 +1293,16 @@ impl Database {
         Self::open(&sqlite_url_from_path(path)?, config).await
     }
 
+    /// [`Self::open_sqlite_path`], waiting for another process's migration
+    /// of the file only as `wait` allows ([`MigrationLockWait`]).
+    pub async fn open_sqlite_path_with_migration_lock_wait(
+        path: &Path,
+        config: &PoolConfig,
+        wait: MigrationLockWait,
+    ) -> crate::Result<Self> {
+        Self::open_with_migration_lock_wait(&sqlite_url_from_path(path)?, config, wait).await
+    }
+
     /// Open a new database connection with the specified URL and pool configuration.
     ///
     /// The database backend (SQLite or PostgreSQL) is automatically detected from the URL:
@@ -1065,9 +1310,59 @@ impl Database {
     /// - PostgreSQL: `postgres://user:pass@host/db` or `postgresql://user:pass@host/db`
     ///
     /// If the path doesn't exist (for SQLite), the database will be created.
+    ///
+    /// Waits for another process's migration of the same SQLite file as long
+    /// as it takes, logging who holds it
+    /// ([`Self::open_with_migration_lock_wait`] bounds that).
     pub fn open(
         url: &str,
         config: &PoolConfig,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = crate::Result<Self>> + Send + 'static>>
+    {
+        Self::open_with_migration_lock_wait(url, config, MigrationLockWait::Indefinitely)
+    }
+
+    /// [`Self::open`], waiting for another process's migration of the same
+    /// SQLite file only as `wait` allows ([`MigrationLockWait`]).
+    pub fn open_with_migration_lock_wait(
+        url: &str,
+        config: &PoolConfig,
+        wait: MigrationLockWait,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = crate::Result<Self>> + Send + 'static>>
+    {
+        let MigrationLockWait::AtMost(bound) = wait else {
+            return Self::open_until(url, config, None, None);
+        };
+        // One deadline for the lock and the rest of the open. The lock gives
+        // up at it with the holder named; the timer, a moment later, ends an
+        // open that got the lock but stalled after it.
+        let deadline = tokio::time::Instant::now() + bound;
+        let open = Self::open_until(url, config, Some(deadline), Some(bound));
+        let target = url.to_string();
+        Box::pin(async move {
+            match tokio::time::timeout_at(deadline + Duration::from_millis(250), open).await {
+                Ok(result) => result,
+                Err(_) => Err(crate::Error::generic(format!(
+                    "opening {target} took longer than {}s (the database is busy, or its \
+                     migration is slow); gave up",
+                    bound.as_secs()
+                ))),
+            }
+        })
+    }
+
+    /// [`Self::open`], giving up the wait for the migration lock at
+    /// `deadline` when there is one.
+    ///
+    /// `write_wait` is how long a statement of the opened pool waits on a lock
+    /// another connection holds before it fails: the pool's `busy_timeout`.
+    /// `None` keeps the runtime default
+    /// ([`SQLITE_RUNTIME_CONNECTION_PRAGMAS`], 60 s).
+    fn open_until(
+        url: &str,
+        config: &PoolConfig,
+        deadline: Option<tokio::time::Instant>,
+        write_wait: Option<Duration>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = crate::Result<Self>> + Send + 'static>>
     {
         let url = url.to_string();
@@ -1144,13 +1439,27 @@ impl Database {
                 url.to_string()
             };
 
-            let _sqlite_migration_lock = if backend == DatabaseBackend::Sqlite && !is_in_memory {
-                acquire_sqlite_migration_lock(&migration_url).await?
-            } else {
-                None
-            };
+            // Nearly every open finds the file already migrated by this build.
+            // It then needs neither the migration lock nor the migration pool:
+            // a read-only look decides that, and only an open with work to do
+            // (a new or legacy file, pending migrations, a journal mode to set)
+            // queues behind other openers. Holding the lock for no-op opens let
+            // one opener stuck behind a busy database block every launch
+            // (issue `2026-11-03-an-ah-agent-launch-hangs-blank-after-its-daemon-is-replaced`).
+            let already_current = backend == DatabaseBackend::Sqlite
+                && !is_in_memory
+                && sqlite_file_is_current(&migration_url).await;
 
-            let sqlite_pool_keeper = if backend == DatabaseBackend::Sqlite {
+            let _sqlite_migration_lock =
+                if backend == DatabaseBackend::Sqlite && !is_in_memory && !already_current {
+                    acquire_sqlite_migration_lock(&migration_url, deadline).await?
+                } else {
+                    None
+                };
+
+            let sqlite_pool_keeper = if already_current {
+                None
+            } else if backend == DatabaseBackend::Sqlite {
                 // Migrations run on a SQLite-specific pool first because the
                 // migration runner needs a concrete `SqliteConnection`; the
                 // runtime `AnyPool` is opened afterwards on the same file.
@@ -1264,12 +1573,22 @@ impl Database {
             // larger during sustained writes.
             if backend == DatabaseBackend::Sqlite {
                 use sqlx::Executor;
-                pool_options = pool_options.after_connect(|conn, _meta| {
+                let busy_override = write_wait.map(sqlite_busy_timeout_statement);
+                pool_options = pool_options.after_connect(move |conn, _meta| {
+                    let busy_override = busy_override.clone();
                     Box::pin(async move {
                         // Install the busy handler first so any subsequent pragma
                         // that touches database state observes the production
                         // contention budget.
                         for (name, statement) in SQLITE_RUNTIME_CONNECTION_PRAGMAS {
+                            // A bounded open bounds the pool's statements too:
+                            // the open's bound would otherwise cover only the
+                            // open, and the first write after it could wait the
+                            // full 60 s on a lock a viewer holds.
+                            let statement = match (name, busy_override.as_deref()) {
+                                ("busy_timeout", Some(bounded)) => bounded,
+                                _ => statement,
+                            };
                             conn.execute(statement).await.map_err(|error| {
                                 sqlx::Error::Protocol(format!(
                                     "failed to configure SQLite runtime {name}: {error}"
@@ -1281,6 +1600,15 @@ impl Database {
                 });
             }
 
+            // The read pool of a SQLite file database (see `Database::read_pool`),
+            // on the same URL; opened lazily, so a process that never reads
+            // through it opens no extra connection.
+            let sqlite_read_pool = if backend == DatabaseBackend::Sqlite && !is_in_memory {
+                Some(sqlite_read_only_pool(connect_options.clone()))
+            } else {
+                None
+            };
+
             // Create pool
             let pool = pool_options.connect_with(connect_options).await.map_err(|e| {
                 crate::Error::generic(format!("Failed to connect to database: {}", e))
@@ -1290,6 +1618,7 @@ impl Database {
                 pool,
                 backend,
                 reader_pool: None,
+                sqlite_read_pool,
                 tenant_transaction_context: None,
                 _sqlite_pool_keeper: sqlite_pool_keeper,
                 account_limit_changes: Default::default(),
@@ -1366,6 +1695,7 @@ impl Database {
             pool,
             backend,
             reader_pool: None,
+            sqlite_read_pool: None,
             tenant_transaction_context: None,
             _sqlite_pool_keeper: None,
             account_limit_changes: Default::default(),
@@ -1404,6 +1734,29 @@ impl Database {
     /// configured.
     pub fn pool(&self) -> &AnyPool {
         &self.pool
+    }
+
+    /// The pool for short reads that must answer while the database is busy
+    /// writing: authentication and token introspection
+    /// (`specs/REST-Service/API.md` § "Remote LLM Proxy"; Fleet-Session-Archive
+    /// FSA13).
+    ///
+    /// On a SQLite file database these are connections of their own, under
+    /// `PRAGMA query_only`, that no writer ever holds. SQLite allows one
+    /// writer at a time; a writer that waits for another (up to
+    /// `busy_timeout`) keeps its pooled connection meanwhile, so a long write
+    /// transaction can leave [`Database::pool`] with no idle connection, and
+    /// every read through it then waits as well. Under WAL a reader on its
+    /// own connection never waits for a writer
+    /// (<https://www.sqlite.org/wal.html#concurrency>), and a read transaction
+    /// sees every transaction committed before it began, so a read here is as
+    /// fresh as one through the writer pool: it is a strong read.
+    ///
+    /// Nothing written through this pool succeeds (`query_only`). On
+    /// PostgreSQL, whose readers never wait for writers' row locks, and on an
+    /// in-memory SQLite database, it is [`Database::pool`].
+    pub fn read_pool(&self) -> &AnyPool {
+        self.sqlite_read_pool.as_ref().unwrap_or(&self.pool)
     }
 
     /// The account limits tables' change notification of this database
@@ -1523,6 +1876,9 @@ impl Database {
 
     /// Close the database connection pool.
     pub async fn close(self) {
+        if let Some(read_pool) = &self.sqlite_read_pool {
+            read_pool.close().await;
+        }
         self.pool.close().await;
     }
 
@@ -1688,6 +2044,7 @@ impl Database {
             pool,
             backend,
             reader_pool: None,
+            sqlite_read_pool: None,
             tenant_transaction_context: None,
             _sqlite_pool_keeper: None,
             account_limit_changes: Default::default(),
@@ -1755,17 +2112,25 @@ impl Database {
     }
 }
 
-#[cfg(target_os = "windows")]
+/// The per-user directory under which the daemon database's
+/// `agent-harbor/` directory lives, from the process environment.
 fn daemon_data_dir() -> PathBuf {
-    std::env::var_os("APPDATA")
+    daemon_data_dir_with(|key| std::env::var_os(key))
+}
+
+/// [`daemon_data_dir`] from an injected environment.
+#[cfg(target_os = "windows")]
+fn daemon_data_dir_with(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> PathBuf {
+    env("APPDATA")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// [`daemon_data_dir`] from an injected environment.
 #[cfg(target_os = "macos")]
-fn daemon_data_dir() -> PathBuf {
-    std::env::var_os("HOME")
+fn daemon_data_dir_with(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> PathBuf {
+    env("HOME")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
@@ -1773,18 +2138,28 @@ fn daemon_data_dir() -> PathBuf {
         .join("Application Support")
 }
 
+/// [`daemon_data_dir`] from an injected environment.
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-fn daemon_data_dir() -> PathBuf {
-    std::env::var_os("XDG_DATA_HOME")
+fn daemon_data_dir_with(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> PathBuf {
+    env("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .or_else(|| {
-            std::env::var_os("HOME")
+            env("HOME")
                 .filter(|path| !path.is_empty())
                 .map(PathBuf::from)
                 .map(|home| home.join(".local").join("share"))
         })
         .unwrap_or_else(|| PathBuf::from(".").join(".local").join("share"))
+}
+
+/// The directory the user's own daemon keeps `daemon.sqlite` in when neither
+/// `AH_DAEMON_DB_PATH` nor `AH_HOME` is set and no worktree suffix applies
+/// ([`Database::default_daemon_path`]), resolved from an injected environment.
+/// The test-harness guard on a daemon's state
+/// (`ah_server::primary_state_guard`) treats it as the primary's.
+pub fn primary_daemon_dir_with(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> PathBuf {
+    daemon_data_dir_with(env).join("agent-harbor")
 }
 
 /// Result of a database health check.
@@ -2706,7 +3081,7 @@ mod tests {
             let dir = tempfile::tempdir()?;
             let file_url = sqlite_url_from_path(&dir.path().join("migration.sqlite"))?;
             for (url, mode) in [(file_url, "wal"), (unique_sqlite_memory_url(), "memory")] {
-                let _lock = acquire_sqlite_migration_lock(&url).await?;
+                let _lock = acquire_sqlite_migration_lock(&url, None).await?;
                 let pool = SqlitePoolOptions::new()
                     .max_connections(1)
                     .connect_with(sqlite_migration_connect_options(&url)?)
@@ -2756,6 +3131,119 @@ mod tests {
         .await;
         log.record(format!("result={result:#?}"));
         result.expect("SQLite migration policy failed; inspect unique log");
+    }
+
+    /// Hold `<db>.migrate.lock` the way another process migrating `db` does:
+    /// a separate open file description, so it conflicts with this process's
+    /// own opens too.
+    fn hold_migration_lock(db: &Path) -> std::fs::File {
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(sqlite_migration_lock_path(db))
+            .expect("open the migration lock");
+        lock.lock_exclusive().expect("hold the migration lock");
+        lock
+    }
+
+    /// An open of a file this build already migrated takes no migration lock,
+    /// so another process holding it (stuck behind a busy database, on the
+    /// fleet) delays nobody. Before, every open queued behind it without a
+    /// bound and without a word
+    /// (issue `2026-11-03-an-ah-agent-launch-hangs-blank-after-its-daemon-is-replaced`).
+    ///
+    /// @tag database
+    /// @tag regression
+    #[tokio::test]
+    async fn an_open_of_a_current_database_does_not_wait_for_the_migration_lock() {
+        let mut log = TestLog::new("sqlite-current-open-skips-migration-lock");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = dir.path().join("daemon.sqlite");
+        Database::open_sqlite_path(&db, &PoolConfig::default())
+            .await
+            .expect("create and migrate the database")
+            .close()
+            .await;
+        let _lock = hold_migration_lock(&db);
+        let started = std::time::Instant::now();
+        let opened = tokio::time::timeout(
+            Duration::from_secs(20),
+            Database::open_sqlite_path(&db, &PoolConfig::default()),
+        )
+        .await;
+        log.record(format!("open took {:?}: {opened:?}", started.elapsed()));
+        // The lock is never released during the test, so an open that waited
+        // for it would run into the timeout: completing at all is the proof.
+        let db = opened
+            .expect("the open of a current database waited for the migration lock")
+            .expect("open the current database");
+        db.close().await;
+    }
+
+    /// An open with work to do (here: a new file) still waits for the lock,
+    /// and under `MigrationLockWait::AtMost` gives up with an error that names
+    /// the holder instead of waiting in silence.
+    ///
+    /// @tag database
+    /// @tag regression
+    #[tokio::test]
+    async fn a_bounded_open_with_work_to_do_names_the_lock_holder() {
+        let mut log = TestLog::new("sqlite-bounded-open-names-holder");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = dir.path().join("daemon.sqlite");
+        let _lock = hold_migration_lock(&db);
+        let started = std::time::Instant::now();
+        let opened = Database::open_sqlite_path_with_migration_lock_wait(
+            &db,
+            &PoolConfig::default(),
+            MigrationLockWait::AtMost(Duration::from_secs(1)),
+        )
+        .await;
+        let waited = started.elapsed();
+        log.record(format!("open took {waited:?}: {:?}", opened.as_ref().err()));
+        let Err(error) = opened else {
+            panic!("the open must give up while another process holds the lock");
+        };
+        let error = format!("{error:#}");
+        assert!(
+            waited >= Duration::from_secs(1) && waited < Duration::from_secs(5),
+            "gave up after {waited:?}"
+        );
+        assert!(error.contains("migration lock"), "{error}");
+        #[cfg(target_os = "linux")]
+        assert!(
+            error.contains(&format!("pid {}", std::process::id())),
+            "the error does not name the holder: {error}"
+        );
+    }
+
+    /// A holder's command line is cut to 200 bytes before it is decoded, so a
+    /// cut inside a multi-byte character cannot panic the open reporting it:
+    /// `ah claude "<a prompt with an em dash around byte 200>"` holding the
+    /// lock must not crash the launch waiting for it.
+    #[test]
+    fn a_holder_command_line_cut_inside_a_multibyte_character_is_described() {
+        // "ah\0claude\0" then em dashes (3 bytes each): byte 200 falls inside one.
+        let mut cmdline = b"ah\0claude\0".to_vec();
+        cmdline.extend("\u{2014}".repeat(80).into_bytes());
+        let summary = command_line_summary(cmdline);
+        assert!(summary.starts_with("ah claude \u{2014}"), "{summary}");
+        assert!(summary.len() <= 200 + 3, "{} bytes", summary.len());
+    }
+
+    /// The holder named is this process when it holds the lock.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_lock_holder_is_named_from_proc_locks() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let lock = hold_migration_lock(&dir.path().join("daemon.sqlite"));
+        let holder = migration_lock_holder(&lock).expect("name this process as the holder");
+        assert!(
+            holder.starts_with(&format!("pid {} (", std::process::id())),
+            "{holder}"
+        );
     }
 
     /// A pre-existing rollback-journal DB is upgraded to persistent WAL mode
@@ -3105,5 +3593,64 @@ mod tests {
         };
 
         assert!(!unhealthy_result.is_healthy());
+    }
+
+    /// FSA13 (`Database::read_pool`): on a SQLite file, a read through the
+    /// read pool answers while a write transaction holds SQLite's writer and
+    /// every connection of the shared pool is taken, sees exactly what was
+    /// committed, and cannot write.
+    #[tokio::test]
+    async fn the_read_pool_answers_while_writers_hold_the_shared_pool() {
+        let dir = tempfile::tempdir().expect("dir");
+        let url = sqlite_url_from_path(&dir.path().join("read-pool.sqlite")).expect("url");
+        let db = Database::open(&url, &PoolConfig::default()).await.expect("db");
+        sqlx::query("CREATE TABLE fsa13_rows (value INTEGER NOT NULL)")
+            .execute(db.pool())
+            .await
+            .expect("table");
+        sqlx::query("INSERT INTO fsa13_rows (value) VALUES (1)")
+            .execute(db.pool())
+            .await
+            .expect("committed row");
+        // A writer mid-transaction, and every other connection of the shared
+        // pool taken, as by writers waiting for it.
+        let mut writer = db.pool().begin().await.expect("writer");
+        sqlx::query("INSERT INTO fsa13_rows (value) VALUES (2)")
+            .execute(writer.as_mut())
+            .await
+            .expect("uncommitted row");
+        let mut held = Vec::new();
+        while let Ok(connection) =
+            tokio::time::timeout(Duration::from_millis(200), db.pool().acquire()).await
+        {
+            held.push(connection.expect("connection"));
+        }
+        assert_eq!(
+            held.len() + 1,
+            PoolConfig::default().max_connections as usize,
+            "the shared pool is exhausted"
+        );
+        let started = Instant::now();
+        let sum: i64 = tokio::time::timeout(
+            Duration::from_secs(5),
+            sqlx::query_scalar("SELECT sum(value) FROM fsa13_rows").fetch_one(db.read_pool()),
+        )
+        .await
+        .expect("the read pool never waits for the shared pool")
+        .expect("read");
+        assert_eq!(sum, 1, "the committed row, not the uncommitted one");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let refused = sqlx::query("INSERT INTO fsa13_rows (value) VALUES (3)")
+            .execute(db.read_pool())
+            .await;
+        assert!(refused.is_err(), "the read pool cannot write");
+        writer.commit().await.expect("commit");
+        let sum: i64 = sqlx::query_scalar("SELECT sum(value) FROM fsa13_rows")
+            .fetch_one(db.read_pool())
+            .await
+            .expect("read after commit");
+        assert_eq!(sum, 3, "a read after the commit sees it");
+        drop(held);
+        db.close().await;
     }
 }

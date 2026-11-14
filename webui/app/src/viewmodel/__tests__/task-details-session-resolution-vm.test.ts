@@ -178,6 +178,28 @@ describe('test_task_details_selected_leaf_session_resolution', () => {
     ).toBe('devcontainer-child');
   });
 
+  it('wsid_areq1_the_standalone_dag_carries_each_sessions_handle_as_sent', () => {
+    const dag = buildStandaloneSessionDagFromSessionList({
+      routeSessionId: 'p',
+      sessions: [
+        restSession({
+          id: 'p',
+          handle: { scope: 'host', qualifier: 'm1', name: 'planner', display: 'm1:planner' },
+        }),
+        restSession({
+          id: 'c',
+          parentSessionIds: ['p'],
+          handle: { scope: 'host', qualifier: 'm1', name: 'planner.2', display: 'm1:planner.2' },
+        }),
+        restSession({ id: 'd', parentSessionIds: ['p'] }),
+      ],
+    });
+    const byId = new Map(dag.map(item => [item.id, item]));
+    expect(byId.get('p')?.handle?.display).toBe('m1:planner');
+    expect(byId.get('c')?.handle?.display).toBe('m1:planner.2');
+    expect(byId.get('d')?.handle).toBeUndefined();
+  });
+
   it('preserves image-backed starting-point artifact and fallback metadata for Task Details', () => {
     const dag = buildStandaloneSessionDagFromSessionList({
       routeSessionId: 'review-parent',

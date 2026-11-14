@@ -18,6 +18,7 @@
 
 #![allow(clippy::disallowed_methods)] // Tests print diagnostics.
 
+use ah_process_output::ReliableOutput;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -321,7 +322,7 @@ fn control_socket_rejects_unauthenticated_pokes() {
     );
 }
 
-/// Fleet Connect M2 defect A: `ah enroll status` must report BOTH owners' rows.
+/// Fleet Connect M2 defect A: `ah login status` must report BOTH owners' rows.
 ///
 /// M2 split enrollment ownership by provenance (Executor-Enrollment.md §2.4.4):
 /// the per-user daemon (`ah server start`) runs the `source = auto` rows and
@@ -330,8 +331,8 @@ fn control_socket_rejects_unauthenticated_pokes() {
 /// on a host where it runs, a status reply contains operator rows only.
 ///
 /// §2.4.2 requires a failed automatic enrollment to be "recorded on the
-/// enrollment row and surfaced by `ah enroll status`". Before the fix,
-/// `ah enroll status` printed the control-socket reply verbatim whenever a
+/// enrollment row and surfaced by `ah login status`". Before the fix,
+/// `ah login status` printed the control-socket reply verbatim whenever a
 /// daemon answered, so exactly on the hosts where an enrollment-agent is
 /// installed the `auto` row — and with it the recorded `last_error` that answers
 /// "why is this machine not in my fleet?" — was invisible. The registry is the
@@ -395,7 +396,7 @@ fn test_enroll_status_reports_both_owners_rows() {
 
     let out = Command::new(ah_bin())
         .args([
-            "enroll",
+            "login",
             "--state-dir",
             registry.parent().unwrap().to_str().unwrap(),
             "--control-socket",
@@ -404,12 +405,12 @@ fn test_enroll_status_reports_both_owners_rows() {
         ])
         .env("XDG_STATE_HOME", xdg_state.path())
         .env("XDG_RUNTIME_DIR", xdg_runtime.path())
-        .output()
-        .expect("run ah enroll status");
+        .reliable_output()
+        .expect("run ah login status");
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-    eprintln!("---- ah enroll status ----\n{stdout}\n---- stderr ----\n{stderr}\n----");
-    assert!(out.status.success(), "ah enroll status failed: {stderr}");
+    eprintln!("---- ah login status ----\n{stdout}\n---- stderr ----\n{stderr}\n----");
+    assert!(out.status.success(), "ah login status failed: {stderr}");
 
     assert!(
         stdout.contains("ops.example.com"),
@@ -418,18 +419,18 @@ fn test_enroll_status_reports_both_owners_rows() {
     assert!(
         stdout.contains("fleet.example.com"),
         "the auto row is in the registry but absent from the daemon's reply; \
-         `ah enroll status` must report both owners' rows, got:\n{stdout}"
+         `ah login status` must report both owners' rows, got:\n{stdout}"
     );
     assert!(
         stdout.contains(AUTO_ERROR),
         "§2.4.2's recorded reconciliation failure must be surfaced by \
-         `ah enroll status` even when an enrollment-agent owns the socket, got:\n{stdout}"
+         `ah login status` even when an enrollment-agent owns the socket, got:\n{stdout}"
     );
 
     // Filtering by name must reach the row its owner does not report either.
     let filtered = Command::new(ah_bin())
         .args([
-            "enroll",
+            "login",
             "--state-dir",
             registry.parent().unwrap().to_str().unwrap(),
             "--control-socket",
@@ -439,13 +440,13 @@ fn test_enroll_status_reports_both_owners_rows() {
         ])
         .env("XDG_STATE_HOME", xdg_state.path())
         .env("XDG_RUNTIME_DIR", xdg_runtime.path())
-        .output()
-        .expect("run ah enroll status <name>");
+        .reliable_output()
+        .expect("run ah login status <name>");
     let filtered_stdout = String::from_utf8_lossy(&filtered.stdout).into_owned();
-    eprintln!("---- ah enroll status fleet.example.com ----\n{filtered_stdout}\n----");
+    eprintln!("---- ah login status fleet.example.com ----\n{filtered_stdout}\n----");
     assert!(
         filtered.status.success(),
-        "`ah enroll status fleet.example.com` must not report the row as missing: {}",
+        "`ah login status fleet.example.com` must not report the row as missing: {}",
         String::from_utf8_lossy(&filtered.stderr)
     );
     assert!(

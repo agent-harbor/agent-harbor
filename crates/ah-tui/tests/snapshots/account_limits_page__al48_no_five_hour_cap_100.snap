@@ -1,0 +1,52 @@
+---
+source: crates/ah-tui/tests/account_limits_page.rs
+expression: "frame(&view, 100).0"
+---
+┌ Account limits ──────────────────────────────────────────────────────────────────────────────────┐
+│Fleet view from hub hub-al43 · live                                      Sort: 5h underutilization│
+│  Account            5h limit          Weekly limit      Resets in  Resets  Data                  │
+│▶ claude:ultra       no 5h cap         █░│░░░░░░░ under  5h -       —       fresh · 12m · api     │
+│  anthropic · Ultra                    ok until reset    wk 5d                                    │
+│    Weekly: 10% used · status ok · resets Mon 12:00 (in 5d) · fresh 12m ago via api on dev-al48-a │
+│    Verified: no 5-hour limit (usage API, 12m ago)                                                │
+│    Pace: 0.35× ideal pace (weekly)                                                               │
+│    Availability: available now                                                                   │
+│    Signed in: signed in                                                                          │
+│  claude:max         ████▎│░░░░ under  ██│░░░░░░░ over   5h 2h30m   —       fresh · 2m · api      │
+│  anthropic · Max    ok until reset    limit in ~4d16h   wk 5d                                    │
+│  claude:disagree    ██████│░░░ under  ██│░░░░░░░ over   5h 2h      —       fresh · 2m · api      │
+│  anthropic · Ultra  ok until reset    limit in ~4d16h   wk 5d                                    │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│↑↓ j/k move · Enter details · s sort · Esc back                                                   │
+└──────────────────────────────────────────────────────────────────────────────────────────────────┘

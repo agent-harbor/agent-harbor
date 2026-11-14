@@ -65,6 +65,54 @@ stop_server() {
   wait "$pid" 2>/dev/null || true
 }
 
+# The SSR sidecar (a subshell running yarn, which runs vinxi) leads a process
+# group of its own; this file records that group's ID and its leader's start
+# time, so the next run in this checkout can stop a sidecar a crashed run left
+# behind, and nothing else. Nothing here kills by name, command-line pattern
+# or port: those used to reach every other checkout's dev server too
+# (issues/2026-10-20-webui-e2e-start-servers-kills-every-checkouts-dev-server.org).
+SSR_GROUP_RECORD="$SCRIPT_DIR/.tmp/ssr-sidecar.pgid"
+
+# The start time of PID $1 (empty once it has exited).
+start_time_of() {
+  # `ps` pads the column; squeeze it so a value read back from a file (where
+  # `read` trims it) compares equal.
+  ps -o lstart= -p "$1" 2>/dev/null | awk '{$1 = $1; print}' || true
+}
+
+# Stop the process group PGID $1 (SIGTERM, then SIGKILL after 5 s) if its
+# leader still has start time $2, i.e. it is still the group this harness
+# started and not a PID reused since.
+stop_group() {
+  local pgid="${1:-}" started="${2:-}"
+
+  case "$pgid" in
+  '' | *[!0-9]*) return ;;
+  esac
+  [ -n "$started" ] && [ "$(start_time_of "$pgid")" = "$started" ] || return 0
+  kill -TERM -- "-$pgid" 2>/dev/null || true
+  for _ in $(seq 1 50); do
+    [ "$(start_time_of "$pgid")" = "$started" ] || break
+    sleep 0.1
+  done
+  # A group ID is not reused while any process is in the group, so the group
+  # is signalled only while it still has members.
+  if kill -0 -- "-$pgid" 2>/dev/null; then
+    kill -KILL -- "-$pgid" 2>/dev/null || true
+  fi
+}
+
+# Stop the SSR sidecar group the record names (this run's, or a crashed earlier
+# run's in this checkout), then forget it.
+stop_recorded_ssr_group() {
+  local pgid started
+
+  [ -f "$SSR_GROUP_RECORD" ] || return 0
+  read -r pgid started <"$SSR_GROUP_RECORD" || true
+  stop_group "$pgid" "$started"
+  rm -f -- "$SSR_GROUP_RECORD"
+}
+
 # shellcheck disable=SC2329 # Registered as the EXIT trap below.
 cleanup() {
   local status=$?
@@ -72,6 +120,7 @@ cleanup() {
   trap - EXIT
   set +e
   echo "Cleaning up servers..."
+  stop_recorded_ssr_group
   stop_server "${SSR_PID:-}"
   stop_server "${MOCK_API_PID:-}"
   stop_server "${ADMIN_API_PID:-}"
@@ -120,21 +169,11 @@ export TEST_RUN_DIR
 mkdir -p "$TEST_RUN_DIR"
 echo "DEBUG: Directory created, exists=$(test -d "$TEST_RUN_DIR" && echo yes || echo no)"
 
-# Kill any existing server processes
-echo "Killing any existing server processes..."
-if command -v pkill >/dev/null 2>&1; then
-  pkill -f "yarn workspace ah-webui-ssr-sidecar run dev" || true
-  pkill -f "vinxi dev" || true
-fi
-# Also kill the SSR sidecar by its (fixed) port to handle processes that don't
-# match the pattern. We deliberately do NOT touch the mock REST API port: it is
-# now dynamically allocated (bind 127.0.0.1:0), so there is no fixed port to
-# free, and a foreign `ah server` on 3001 left by another worktree must not be
-# killed.
-if command -v lsof >/dev/null 2>&1; then
-  lsof -ti :3002 | xargs kill 2>/dev/null || true
-fi
-sleep 2
+# Stop the SSR sidecar a crashed earlier run in this checkout left behind, by
+# the process group it recorded. Another checkout's servers are not this run's
+# to stop: if one holds port 3002, vinxi selects another port (detected below),
+# and the mock REST API binds port 0.
+stop_recorded_ssr_group
 
 # Start Rust mock server on a dynamically allocated ephemeral port.
 #
@@ -151,11 +190,20 @@ MOCK_SERVER_BIN="$TARGET_ROOT/debug/mock_server"
 if [ ! -x "$MOCK_SERVER_BIN" ] && [ -x "${MOCK_SERVER_BIN}.exe" ]; then
   MOCK_SERVER_BIN="${MOCK_SERVER_BIN}.exe"
 fi
+# Account limits on the hub view (Account-Limits-Dashboard AL41): the mock
+# daemon relays its account limits reads to the hub a file names, as a
+# daemon relays to the hub its configuration names. The file does not exist
+# until a spec starts a hub (a second mock_server, from the binary exported
+# below) and writes it (webui/e2e-tests/test-helpers/account-limits-hub.ts);
+# until then the daemon has no hub (`local_only`), as before.
+ACCOUNT_LIMITS_HUB_CONFIG="$TEST_RUN_DIR/account-limits-hub.json"
+rm -f "$ACCOUNT_LIMITS_HUB_CONFIG"
 "$MOCK_SERVER_BIN" \
   --bind 127.0.0.1:0 \
   --cors \
   --log-level info \
   --no-default-scenarios \
+  --account-limits-hub-config "$ACCOUNT_LIMITS_HUB_CONFIG" \
   >"$TEST_RUN_DIR/mock-api-server.log" 2>&1 &
 MOCK_API_PID=$!
 cd webui/e2e-tests
@@ -200,6 +248,10 @@ export MOCK_API_BASE_URL="http://localhost:${MOCK_API_PORT}"
 # (see webui/app/src/lib/api-target.ts).
 export API_SERVER_URL="$MOCK_API_BASE_URL"
 echo "Mock REST API server bound on port $MOCK_API_PORT (MOCK_API_BASE_URL=$MOCK_API_BASE_URL)"
+# AL41: what the hub-view spec needs to start a hub and hand it to the daemon
+# (MOCK_SERVER_BIN is absolute, as TARGET_ROOT is).
+export AH_E2E_MOCK_SERVER_BIN="$MOCK_SERVER_BIN"
+export AH_E2E_ACCOUNT_LIMITS_HUB_CONFIG="$ACCOUNT_LIMITS_HUB_CONFIG"
 
 # Wait for the mock API server to be ready.
 #
@@ -526,13 +578,22 @@ fi
 
 # Start SSR sidecar (port 3002) with quiet mode
 # Note: `yarn dev` handles building automatically, no need for separate build step
+# Job control (set -m) puts it in a process group of its own (PGID = SSR_PID),
+# which the cleanup stops as a whole. Under job control a background job keeps
+# the terminal as its stdin, and vinxi (Vite) puts a TTY stdin in raw mode for
+# its key shortcuts, which stops a background group with SIGTTOU: stdin is
+# /dev/null, as it is for a background job without job control.
+set -m
 (
   # Export PORT to ensure it's available to all child processes
   export PORT=3002
   echo "Starting SSR server..."
   QUIET_MODE=true yarn workspace ah-webui-ssr-sidecar run dev
-) >"$TEST_RUN_DIR/ssr-server.log" 2>&1 &
+) </dev/null >"$TEST_RUN_DIR/ssr-server.log" 2>&1 &
 SSR_PID=$!
+set +m
+mkdir -p "$(dirname "$SSR_GROUP_RECORD")"
+printf '%s %s\n' "$SSR_PID" "$(start_time_of "$SSR_PID")" >"$SSR_GROUP_RECORD"
 echo "Started SSR server (PID: $SSR_PID)"
 
 # Detect the actual SSR URL from vinxi output. A pre-existing process may

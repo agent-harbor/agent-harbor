@@ -17,11 +17,41 @@
 //!
 //! The accepted-component list is enforced by a pre-scan because the
 //! `rrule = "0.14"` crate accepts `BYSECOND` directly.
+//!
+//! # Anchoring (`DTSTART`)
+//!
+//! RFC 5545 counts `COUNT` and steps `INTERVAL` from the rule's `DTSTART`
+//! (<https://www.rfc-editor.org/rfc/rfc5545#section-3.3.10>), and takes the
+//! time-of-day fields a rule leaves unset from it. The scheduler persists no
+//! `DTSTART` of its own, so the caller supplies one: for a scheduled task it
+//! is the task's creation instant (`created_at`), so `COUNT=3` is three fires
+//! and `INTERVAL=2` alternates from the schedule's creation, not from 1970.
+//! [`rrule_dtstart`] rounds it up to the next whole minute, so the anchor
+//! itself is a fire strictly after the creation instant and counts towards
+//! `COUNT` (a `DTSTART` in the past would consume one occurrence before the
+//! first fire).
+//!
+//! # Wall clock and DST
+//!
+//! Occurrences are generated on the naive local wall clock of the configured
+//! timezone and then resolved to instants exactly like cron candidates
+//! ([`crate::cron_expr`]): a time inside a spring-forward gap fires at the
+//! first valid wall-clock time after the gap, a repeated fall-back time at
+//! its first instant. A UTC `UNTIL` is converted to the same wall clock, so
+//! the bound keeps its meaning.
 
-use chrono::{DateTime, TimeZone};
+use chrono::{DateTime, Duration, NaiveDateTime, TimeZone, Timelike, Utc};
 use chrono_tz::Tz as ChronoTz;
 
+use crate::cron_expr::resolve_wall_clock;
 use crate::error::ParseError;
+
+/// The `DTSTART` an RRULE anchored at `anchor` uses: `anchor` rounded up to
+/// the next whole minute (strictly after it). See the module docs.
+pub fn rrule_dtstart(anchor: DateTime<Utc>) -> DateTime<Utc> {
+    let floor = anchor.with_second(0).and_then(|t| t.with_nanosecond(0)).unwrap_or(anchor);
+    floor + Duration::minutes(1)
+}
 
 /// A parsed RRULE schedule.
 #[derive(Debug, Clone)]
@@ -39,15 +69,11 @@ impl RRuleSpec {
         let trimmed = raw.trim();
         let body = trimmed.strip_prefix("RRULE:").unwrap_or(trimmed).trim();
         validate_components(body)?;
-        // We delay actual parsing to next-fire time so we can bind a
-        // dtstart that matches the requested cursor's timezone.
-        // Validate the body parses against an arbitrary dtstart for
-        // early error detection.
-        let dtstart = chrono::Utc::now().with_timezone(&chrono_tz::UTC);
-        let rrule_set_str = format!(
-            "DTSTART;TZID=UTC:{}\nRRULE:{body}",
-            dtstart.format("%Y%m%dT%H%M%S")
-        );
+        // We delay actual parsing to next-fire time so we can bind the
+        // caller's DTSTART. Validate the body parses against an arbitrary
+        // DTSTART for early error detection.
+        let dtstart = chrono::Utc::now();
+        let rrule_set_str = format!("DTSTART:{}Z\nRRULE:{body}", dtstart.format("%Y%m%dT%H%M%S"));
         let _: rrule::RRuleSet = rrule_set_str
             .parse()
             .map_err(|e: rrule::RRuleError| ParseError::InvalidRRule(e.to_string()))?;
@@ -56,55 +82,73 @@ impl RRuleSpec {
         })
     }
 
-    /// Compute the next fire strictly after `after` in `tz`.
-    /// Returns `None` if the RRULE is exhausted (UNTIL exceeded /
-    /// COUNT consumed before any match after the cursor).
+    /// Compute the next fire strictly after `after`, with the rule's
+    /// wall-clock fields read in `tz` and its `DTSTART` at `dtstart` (see
+    /// the module docs; [`rrule_dtstart`] derives it from an anchor).
+    /// Returns `None` if the RRULE is exhausted (UNTIL exceeded / COUNT
+    /// consumed before any occurrence after the cursor).
     pub fn next_after(
         &self,
         after: DateTime<ChronoTz>,
         tz: ChronoTz,
+        dtstart: DateTime<Utc>,
     ) -> Option<DateTime<ChronoTz>> {
-        // Bind a DTSTART that lets the RRULE crate compute candidates
-        // around the cursor.  We use a fixed early DTSTART (year
-        // 1970-01-01 00:00 in the configured timezone) and ask the
-        // crate to filter ">= after"; the `.after()` filter is
-        // INCLUSIVE so we step `after` forward by 1 second to enforce
-        // the strict-> semantics the scheduler needs.
-        let dtstart_naive =
-            chrono::NaiveDateTime::parse_from_str("1970-01-01T00:00:00", "%Y-%m-%dT%H:%M:%S")
-                .ok()?;
-        let dtstart_tz = match tz.from_local_datetime(&dtstart_naive) {
-            chrono::offset::LocalResult::Single(dt) => dt,
-            chrono::offset::LocalResult::Ambiguous(dt, _) => dt,
-            chrono::offset::LocalResult::None => return None,
-        };
+        // The occurrences are generated on the wall clock, with UTC standing
+        // in for "naive": no local time is skipped, and each candidate is
+        // resolved in `tz` afterwards.
+        let wall_dtstart = dtstart.with_timezone(&tz).naive_local();
         let set_str = format!(
-            "DTSTART;TZID={}:{}\nRRULE:{}",
-            tz.name(),
-            dtstart_naive.format("%Y%m%dT%H%M%S"),
-            self.raw,
+            "DTSTART:{}Z\nRRULE:{}",
+            wall_dtstart.format("%Y%m%dT%H%M%S"),
+            wall_clock_until(&self.raw, tz),
         );
         let set: rrule::RRuleSet = set_str.parse().ok()?;
-
-        // Convert chrono_tz::Tz cursor → rrule::Tz cursor (the rrule
-        // crate wraps chrono_tz::Tz in its own enum so it can also
-        // represent `Local`).
-        let rrule_cursor: DateTime<rrule::Tz> =
-            (after + chrono::Duration::seconds(1)).with_timezone(&rrule::Tz::Tz(tz));
-        let set = set.after(rrule_cursor);
-        // .all(limit) returns the first N occurrences AFTER `after`.
-        // Cap at 1 to find just the next one.
-        let result = set.all(1);
-        let _ = dtstart_tz; // sanity-checks that the configured tz can
-        // resolve the dtstart wall-clock string.
-        // Convert rrule::Tz back to chrono_tz::Tz.
-        result.dates.into_iter().next().map(|dt| dt.with_timezone(&tz))
+        let cursor = after.naive_local();
+        for occurrence in &set {
+            let wall: NaiveDateTime = occurrence.naive_utc();
+            if wall <= cursor {
+                continue;
+            }
+            if let Some(fire) = resolve_wall_clock(&tz, wall) {
+                if fire > after {
+                    return Some(fire);
+                }
+            }
+        }
+        None
     }
 
     /// Surface the original RRULE body for diagnostic logging.
     pub fn raw(&self) -> &str {
         &self.raw
     }
+}
+
+/// Rewrite a UTC `UNTIL=…Z` to the wall clock of `tz` (still spelled as a
+/// UTC value, matching the wall-clock `DTSTART`), so the bound keeps its
+/// instant when the occurrences are generated on the wall clock. Any other
+/// `UNTIL` form (a date, a floating time) is already a wall-clock value.
+fn wall_clock_until(body: &str, tz: ChronoTz) -> String {
+    body.split(';')
+        .map(|pair| {
+            let Some((key, value)) = pair.split_once('=') else {
+                return pair.to_string();
+            };
+            if !key.trim().eq_ignore_ascii_case("UNTIL") {
+                return pair.to_string();
+            }
+            let Some(utc) = value
+                .trim()
+                .strip_suffix('Z')
+                .and_then(|v| NaiveDateTime::parse_from_str(v, "%Y%m%dT%H%M%S").ok())
+            else {
+                return pair.to_string();
+            };
+            let wall = Utc.from_utc_datetime(&utc).with_timezone(&tz).naive_local();
+            format!("{key}={}Z", wall.format("%Y%m%dT%H%M%S"))
+        })
+        .collect::<Vec<_>>()
+        .join(";")
 }
 
 /// Reject components outside the spec's allowlist.  The `rrule`
@@ -153,7 +197,7 @@ mod tests {
     fn parses_weekly_monday() {
         let r = RRuleSpec::parse("FREQ=WEEKLY;BYDAY=MO").expect("parse");
         let cursor = UTC.with_ymd_and_hms(2026, 6, 11, 12, 0, 0).unwrap();
-        let next = r.next_after(cursor, UTC).expect("fire");
+        let next = r.next_after(cursor, UTC, cursor.with_timezone(&chrono::Utc)).expect("fire");
         assert_eq!(next.weekday(), chrono::Weekday::Mon);
     }
 
@@ -161,7 +205,7 @@ mod tests {
     fn parses_first_monday_each_month() {
         let r = RRuleSpec::parse("FREQ=MONTHLY;BYDAY=1MO").expect("parse");
         let cursor = UTC.with_ymd_and_hms(2026, 6, 11, 12, 0, 0).unwrap();
-        let next = r.next_after(cursor, UTC).expect("fire");
+        let next = r.next_after(cursor, UTC, cursor.with_timezone(&chrono::Utc)).expect("fire");
         // First Monday of July 2026 is 2026-07-06.
         assert_eq!(next.weekday(), chrono::Weekday::Mon);
         // Day must be the first occurrence (≤ 7).
@@ -183,15 +227,27 @@ mod tests {
 
     #[test]
     fn count_caps_total() {
+        // COUNT is the number of fires counted from DTSTART: three fires,
+        // then none (issue 2026-10-11-cron-and-rrule-schedules-fire-on-
+        // different-days-than-specified: the old 1970 DTSTART exhausted
+        // the count before any real fire).
         let r = RRuleSpec::parse("FREQ=DAILY;COUNT=3").expect("parse");
-        // After the COUNT is consumed there is no next fire.
-        let cursor = UTC.with_ymd_and_hms(2030, 1, 1, 0, 0, 0).unwrap();
-        let next = r.next_after(cursor, UTC);
-        // The DTSTART we use internally is 1970-01-01 so COUNT=3
-        // means days 1, 2, 3 of January 1970 — all behind the cursor.
-        assert!(
-            next.is_none(),
-            "COUNT exhausted should return None; got {next:?}"
+        let created = chrono::Utc.with_ymd_and_hms(2026, 6, 11, 12, 0, 30).unwrap();
+        let dtstart = rrule_dtstart(created);
+        let mut cursor = created.with_timezone(&UTC);
+        let mut fires = Vec::new();
+        while let Some(next) = r.next_after(cursor, UTC, dtstart) {
+            fires.push(next);
+            cursor = next;
+            assert!(fires.len() <= 3, "COUNT=3 produced more fires: {fires:?}");
+        }
+        assert_eq!(
+            fires,
+            vec![
+                UTC.with_ymd_and_hms(2026, 6, 11, 12, 1, 0).unwrap(),
+                UTC.with_ymd_and_hms(2026, 6, 12, 12, 1, 0).unwrap(),
+                UTC.with_ymd_and_hms(2026, 6, 13, 12, 1, 0).unwrap(),
+            ]
         );
     }
 
@@ -199,7 +255,7 @@ mod tests {
     fn parses_rrule_prefix() {
         let r = RRuleSpec::parse("RRULE:FREQ=WEEKLY;BYDAY=FR").expect("parse");
         let cursor = UTC.with_ymd_and_hms(2026, 6, 11, 12, 0, 0).unwrap();
-        let next = r.next_after(cursor, UTC).expect("fire");
+        let next = r.next_after(cursor, UTC, cursor.with_timezone(&chrono::Utc)).expect("fire");
         assert_eq!(next.weekday(), chrono::Weekday::Fri);
     }
 

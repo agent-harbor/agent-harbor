@@ -302,6 +302,8 @@ fn spec(orchestrator: &str, jti: &str) -> VmLaunchSpec {
         org_id: "tenant-1".to_string(),
         project_id: Some("proj-1".to_string()),
         runtime_env: std::collections::BTreeMap::new(),
+        session_id: None,
+        session_deadline_unix: None,
     }
 }
 
@@ -687,6 +689,7 @@ async fn teardown_with_no_vm_id_flips_desired_terminated() {
             shard_id: None,
             region: id.region.clone(),
             attributes: None,
+            expires_at: None,
         })
         .await
         .expect("intend lease without vm_id");
@@ -777,5 +780,352 @@ async fn routing_launcher_dispatches_cloud_ids() {
         local_vm.seen().is_empty(),
         "no cloud/container id should reach the local VM launcher; saw {:?}",
         local_vm.seen()
+    );
+}
+
+/// K2a (Durable-Execution-State-and-HA §2 I1, Executor-Enrollment §3.1.1):
+/// the handler reserves a session's instance lease **before** it mints the
+/// bootstrap token, so the token can name it. The reservation commits the
+/// `creating` intent with its isolation posture and fencing shard, and no
+/// create op; the launch that follows reuses that intent and only adds the
+/// op, which the worker then creates under the reserved lease.
+#[tokio::test]
+async fn a_reserved_instance_lease_is_committed_before_the_token_and_reused_by_the_launch() {
+    let db = Database::open_in_memory().await.expect("in-memory db");
+    let pool = db.pool().clone();
+    let jti = "k2a-reserve-jti";
+    let lease_id = format!("lease-{jti}");
+    let create_op = format!("op-create-{jti}");
+
+    let mock = MockCloudOrchestrator::new("aws-ec2", pool.clone(), lease_id.clone());
+    let cloud = CloudVmSessionLauncher::new(mock.clone(), pool.clone(), identity())
+        as Arc<dyn VmSessionLauncher>;
+    let local_vm = RecordingLauncher::new("vm") as Arc<dyn VmSessionLauncher>;
+    let router: Arc<dyn VmSessionLauncher> =
+        RoutingVmSessionLauncher::with_cloud(local_vm, None, Some(cloud));
+    let store = LeaseStore::new(&pool);
+    let ops = ah_local_db::OperationsStore::new(&pool);
+
+    // The handler's view at reservation time: the launch, without its token.
+    let mut unminted = spec("aws-ec2", jti);
+    unminted.bootstrap_jwt = String::new();
+    let reserved = router.reserve_instance_lease(&unminted).await.expect("reserve the lease");
+    assert_eq!(
+        reserved.as_deref(),
+        Some(lease_id.as_str()),
+        "the cloud launcher names the session's lease"
+    );
+    let lease = store.get(&lease_id).await.unwrap().expect("the intent is committed");
+    assert_eq!(lease.state, LeaseState::Creating);
+    assert_eq!(lease.desired.as_str(), "running");
+    assert_eq!(lease.lease_kind, LeaseKind::SessionInstance);
+    assert!(
+        lease.shard_id.is_some(),
+        "the intent records the shard the create op is fenced with"
+    );
+    assert!(
+        lease.attributes.as_deref().is_some_and(|a| a.contains("isolation")),
+        "the intent records the isolation posture: {:?}",
+        lease.attributes
+    );
+    assert!(
+        ops.state_of(&create_op).await.unwrap().is_none(),
+        "no create op exists before the token does"
+    );
+    let reserved_attributes = lease.attributes.clone();
+    let reserved_at = lease.created_at.clone();
+
+    // The launch, now with its token: it reuses the intent and adds the op.
+    router
+        .launch(&spec("aws-ec2", jti))
+        .await
+        .expect("launch under the reserved lease");
+    let lease = store.get(&lease_id).await.unwrap().expect("still one lease");
+    assert_eq!(
+        lease.created_at, reserved_at,
+        "the launch records no second intent"
+    );
+    assert_eq!(lease.attributes, reserved_attributes);
+    assert!(
+        ops.state_of(&create_op).await.unwrap().is_some(),
+        "the launch enqueued the create op"
+    );
+
+    let mut orchs: std::collections::BTreeMap<String, Arc<dyn CloudOrchestrator>> =
+        std::collections::BTreeMap::new();
+    orchs.insert("aws-ec2".to_string(), mock.clone());
+    ah_cli::agent::operations_worker::drain_once(&pool, &orchs, "node-a", "deploy-test").await;
+    assert_eq!(
+        mock.lease_state_at_create(),
+        Some(Some(LeaseState::Creating)),
+        "the create ran under the reserved, still-creating lease"
+    );
+    assert_eq!(
+        mock.tags_at_create()
+            .expect("the create recorded its tags")
+            .get("ah-lease-id")
+            .map(String::as_str),
+        Some(lease_id.as_str()),
+        "the resource is tagged with the reserved lease"
+    );
+}
+
+/// K2a: a reservation the handler gave up on (or a concurrent stop tore
+/// down) must never get a substrate resource: the launch refuses to create
+/// under a lease that is no longer `creating` with goal `running`.
+#[tokio::test]
+async fn a_torn_down_reservation_never_gets_a_resource() {
+    let db = Database::open_in_memory().await.expect("in-memory db");
+    let pool = db.pool().clone();
+    let jti = "k2a-abandoned-jti";
+    let lease_id = format!("lease-{jti}");
+
+    let mock = MockCloudOrchestrator::new("aws-ec2", pool.clone(), lease_id.clone());
+    let cloud = CloudVmSessionLauncher::new(mock.clone(), pool.clone(), identity())
+        as Arc<dyn VmSessionLauncher>;
+    let local_vm = RecordingLauncher::new("vm") as Arc<dyn VmSessionLauncher>;
+    let router: Arc<dyn VmSessionLauncher> =
+        RoutingVmSessionLauncher::with_cloud(local_vm, None, Some(cloud));
+
+    let mut unminted = spec("aws-ec2", jti);
+    unminted.bootstrap_jwt = String::new();
+    router.reserve_instance_lease(&unminted).await.expect("reserve the lease");
+    router.teardown(&unminted).await.expect("release the reservation");
+
+    let refused = router.launch(&spec("aws-ec2", jti)).await;
+    assert!(
+        refused.as_ref().is_err_and(|e| e.contains("refusing to create")),
+        "a launch under a released reservation must be refused: {refused:?}"
+    );
+    let ops = ah_local_db::OperationsStore::new(&pool);
+    assert!(
+        ops.state_of(&format!("op-create-{jti}")).await.unwrap().is_none(),
+        "no create op may be enqueued under a released reservation"
+    );
+    let mut orchs: std::collections::BTreeMap<String, Arc<dyn CloudOrchestrator>> =
+        std::collections::BTreeMap::new();
+    orchs.insert("aws-ec2".to_string(), mock.clone());
+    ah_cli::agent::operations_worker::drain_once(&pool, &orchs, "node-a", "deploy-test").await;
+    assert!(
+        !mock.calls().iter().any(|c| c == "create_vm_with_bootstrap"),
+        "nothing was created: {:?}",
+        mock.calls()
+    );
+}
+
+/// K2a: a cloud id on a deployment with no cloud launcher reserves no lease,
+/// so the handler goes on to the launch, which reports the routing error as
+/// before (and the session is recorded as failed), instead of the
+/// reservation answering it as a lease-store outage.
+#[tokio::test]
+async fn an_unrouted_launch_reserves_nothing_and_fails_at_launch() {
+    let local_vm = RecordingLauncher::new("vm") as Arc<dyn VmSessionLauncher>;
+    let router: Arc<dyn VmSessionLauncher> =
+        RoutingVmSessionLauncher::with_cloud(local_vm, None, None);
+    let mut unminted = spec("aws-ec2", "k2a-unrouted-jti");
+    unminted.bootstrap_jwt = String::new();
+    assert_eq!(
+        router.reserve_instance_lease(&unminted).await,
+        Ok(None),
+        "nothing to reserve without a launcher"
+    );
+    let launched = router.launch(&spec("aws-ec2", "k2a-unrouted-jti")).await;
+    assert!(
+        launched.as_ref().is_err_and(|e| e.contains("no cloud launcher")),
+        "the launch reports the missing launcher: {launched:?}"
+    );
+
+    // The daemon's cloud launcher likewise reserves nothing for a launch it
+    // cannot resolve an orchestrator for; its launch reports why.
+    let db = Database::open_in_memory().await.expect("in-memory db");
+    let daemon = ah_cli::agent::cloud_vm_session_launcher::DaemonCloudVmSessionLauncher::new(
+        db.pool().clone(),
+        identity(),
+    );
+    let mut not_cloud = spec("tart", "k2a-unresolved-jti");
+    not_cloud.bootstrap_jwt = String::new();
+    assert_eq!(daemon.reserve_instance_lease(&not_cloud).await, Ok(None));
+    assert!(daemon.launch(&spec("tart", "k2a-unresolved-jti")).await.is_err());
+}
+
+/// K2a review: a stop that lands between a launch's reservation check and the
+/// worker's claim of its create op must never get a substrate resource. The
+/// handler reserves a session's lease before the token, so such a stop finds
+/// the lease, flips its goal to `terminated` and enqueues its delete; the
+/// worker then refuses the create, whichever of the two ops runs first.
+///
+/// Case A: the launch enqueued its create before the stop (the claim order
+/// of the outbox). Case B, the race the reservation opened: the stop's delete
+/// ran (finding no resource) before the launch, which had already passed its
+/// reservation check, enqueued the create; the launch's own second teardown
+/// is the same, already finished delete op, so a resource created then would
+/// be left behind.
+#[tokio::test]
+async fn a_create_op_never_runs_under_a_lease_torn_down_before_its_claim() {
+    use ah_local_db::{DEFAULT_CELL_ID, EnqueueOp, IdentityTuple, OperationsStore, ShardStore};
+
+    // ---- Case A: create enqueued, then the stop, then the worker. ----
+    let db = Database::open_in_memory().await.expect("in-memory db");
+    let pool = db.pool().clone();
+    let jti = "k2a-review-stop-before-claim";
+    let lease_id = format!("lease-{jti}");
+    let mock = MockCloudOrchestrator::new("aws-ec2", pool.clone(), lease_id.clone());
+    let router: Arc<dyn VmSessionLauncher> = RoutingVmSessionLauncher::with_cloud(
+        RecordingLauncher::new("vm") as Arc<dyn VmSessionLauncher>,
+        None,
+        Some(
+            CloudVmSessionLauncher::new(mock.clone(), pool.clone(), identity())
+                as Arc<dyn VmSessionLauncher>,
+        ),
+    );
+    let mut unminted = spec("aws-ec2", jti);
+    unminted.bootstrap_jwt = String::new();
+    router.reserve_instance_lease(&unminted).await.expect("reserve the lease");
+    router
+        .launch(&spec("aws-ec2", jti))
+        .await
+        .expect("launch under the reservation");
+    router.teardown(&spec("aws-ec2", jti)).await.expect("the concurrent stop");
+    let mut orchs: std::collections::BTreeMap<String, Arc<dyn CloudOrchestrator>> =
+        std::collections::BTreeMap::new();
+    orchs.insert("aws-ec2".to_string(), mock.clone());
+    ah_cli::agent::operations_worker::drain_once(&pool, &orchs, "node-a", "deploy-test").await;
+    assert!(
+        !mock.calls().iter().any(|c| c == "create_vm_with_bootstrap"),
+        "case A: nothing may be created under a torn-down lease: {:?}",
+        mock.calls()
+    );
+
+    // ---- Case B: the stop's delete runs before the create is enqueued. ----
+    let db = Database::open_in_memory().await.expect("in-memory db");
+    let pool = db.pool().clone();
+    let jti = "k2a-review-delete-before-create";
+    let lease_id = format!("lease-{jti}");
+    let mock = MockCloudOrchestrator::new("aws-ec2", pool.clone(), lease_id.clone());
+    let router: Arc<dyn VmSessionLauncher> = RoutingVmSessionLauncher::with_cloud(
+        RecordingLauncher::new("vm") as Arc<dyn VmSessionLauncher>,
+        None,
+        Some(
+            CloudVmSessionLauncher::new(mock.clone(), pool.clone(), identity())
+                as Arc<dyn VmSessionLauncher>,
+        ),
+    );
+    let mut unminted = spec("aws-ec2", jti);
+    unminted.bootstrap_jwt = String::new();
+    router.reserve_instance_lease(&unminted).await.expect("reserve the lease");
+    router.teardown(&unminted).await.expect("the concurrent stop");
+    let mut orchs: std::collections::BTreeMap<String, Arc<dyn CloudOrchestrator>> =
+        std::collections::BTreeMap::new();
+    orchs.insert("aws-ec2".to_string(), mock.clone());
+    ah_cli::agent::operations_worker::drain_once(&pool, &orchs, "node-a", "deploy-test").await;
+    // The launch had passed its reservation check: its create op lands now,
+    // stamped with the live shard epoch exactly as `launch_via_outbox` does.
+    let shard_id = LeaseStore::new(&pool)
+        .get(&lease_id)
+        .await
+        .unwrap()
+        .expect("the reserved lease")
+        .shard_id
+        .expect("the reservation records its shard");
+    let epoch = ShardStore::new(&pool)
+        .current_epoch(DEFAULT_CELL_ID, &shard_id)
+        .await
+        .unwrap()
+        .unwrap_or(0);
+    let create_op = format!("op-create-{jti}");
+    OperationsStore::new(&pool)
+        .enqueue(&EnqueueOp {
+            identity: IdentityTuple::new(
+                DEFAULT_CELL_ID,
+                identity().team_id,
+                shard_id,
+                epoch,
+                create_op.clone(),
+            ),
+            lease_id: Some(lease_id.clone()),
+            op_type: "create".to_string(),
+            payload: None,
+        })
+        .await
+        .expect("the late create op");
+    ah_cli::agent::operations_worker::drain_once(&pool, &orchs, "node-a", "deploy-test").await;
+    assert!(
+        !mock.calls().iter().any(|c| c == "create_vm_with_bootstrap"),
+        "case B: a create enqueued after the lease was torn down must not run: {:?}",
+        mock.calls()
+    );
+    assert_eq!(
+        OperationsStore::new(&pool)
+            .state_of(&create_op)
+            .await
+            .unwrap()
+            .map(|s| s.as_str().to_string()),
+        Some("failed".to_string()),
+        "the refused create is failed, not left queued"
+    );
+}
+
+/// K2b (Durable-Execution-State-and-HA §2): the session instance's lease
+/// names the session the VM runs, not the VM. The VM keeps its own name: the
+/// lease records it as `attributes.vm_name`, which the operations worker
+/// creates the resource under (`operations_worker::vm_name_for_lease`, unit
+/// tested in `agent::operations_worker::tests`).
+#[tokio::test]
+async fn the_session_instance_lease_names_its_session_and_the_vm_keeps_its_name() {
+    let db = Database::open_in_memory().await.expect("in-memory db");
+    let pool = db.pool().clone();
+    let jti = "k2b-session-jti";
+    let lease_id = format!("lease-{jti}");
+    let session_id = format!("vm-session-session-vm-{jti}");
+
+    let mock = MockCloudOrchestrator::new("aws-ec2", pool.clone(), lease_id.clone());
+    let cloud = CloudVmSessionLauncher::new(mock.clone(), pool.clone(), identity())
+        as Arc<dyn VmSessionLauncher>;
+    let mut launch = spec("aws-ec2", jti);
+    launch.session_id = Some(session_id.clone());
+    let mut unminted = launch.clone();
+    unminted.bootstrap_jwt = String::new();
+
+    cloud.reserve_instance_lease(&unminted).await.expect("reserve the lease");
+    let lease = LeaseStore::new(&pool).get(&lease_id).await.unwrap().expect("the lease");
+    assert_eq!(
+        lease.session_id.as_deref(),
+        Some(session_id.as_str()),
+        "the lease names the session the VM runs, never the VM's name"
+    );
+    let attributes: serde_json::Value =
+        serde_json::from_str(lease.attributes.as_deref().expect("attributes")).unwrap();
+    assert_eq!(attributes["vm_name"], "session-vm", "{attributes}");
+
+    // The launch reuses the reservation: the lease still names the session.
+    cloud.launch(&launch).await.expect("launch under the reserved lease");
+    let lease = LeaseStore::new(&pool).get(&lease_id).await.unwrap().expect("the lease");
+    assert_eq!(lease.session_id.as_deref(), Some(session_id.as_str()));
+}
+
+/// K2b (Executor-Enrollment §3.1.1, decision D5): the session instance's
+/// lease records the session's hard deadline the launch names, the instant
+/// its token carries, which the reaper enforces.
+#[tokio::test]
+async fn the_session_instance_lease_records_its_sessions_deadline() {
+    let db = Database::open_in_memory().await.expect("in-memory db");
+    let pool = db.pool().clone();
+    let jti = "k2b-deadline-jti";
+    let lease_id = format!("lease-{jti}");
+    let deadline = chrono::Utc::now().timestamp() + 86_400;
+
+    let mock = MockCloudOrchestrator::new("aws-ec2", pool.clone(), lease_id.clone());
+    let cloud = CloudVmSessionLauncher::new(mock.clone(), pool.clone(), identity())
+        as Arc<dyn VmSessionLauncher>;
+    let mut unminted = spec("aws-ec2", jti);
+    unminted.session_deadline_unix = Some(deadline);
+    unminted.bootstrap_jwt = String::new();
+
+    cloud.reserve_instance_lease(&unminted).await.expect("reserve the lease");
+    let lease = LeaseStore::new(&pool).get(&lease_id).await.unwrap().expect("the lease");
+    assert_eq!(
+        lease.expires_at.as_deref(),
+        Some(ah_local_db::unix_to_lease_timestamp(deadline).as_str()),
+        "the lease records the session's hard deadline"
     );
 }

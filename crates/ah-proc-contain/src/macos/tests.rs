@@ -37,7 +37,9 @@ use nix::sys::signal::{SigHandler, Signal};
 use nix::unistd::Pid;
 
 use super::container::{ProcessTreeContainedProcess, ProcessTreeContainer};
-use super::tree::{ProcessIdentity, ProcessTable, is_signallable_pid};
+use super::tree::{
+    ProcessIdentity, ProcessTable, is_signallable_pid, process_table_scans, walk_descendants,
+};
 use crate::error::ContainError;
 use crate::tier::ContainmentTier;
 use crate::traits::{ContainedProcess, ProcessContainer};
@@ -744,4 +746,97 @@ fn a_recycled_pid_is_not_signalled_in_place_of_the_process_that_left() {
 
     let _ = contained.kill();
     let _ = contained.wait_empty(Duration::from_secs(5));
+}
+
+/// A watchdog observes every tree it guards on every tick, so observing must
+/// cost the size of the tree and not a scan of the machine: on a busy host a
+/// scan per tree per tick held an agent wrapper at a core. `list_pids`,
+/// `wait_empty` and `is_empty` are the observing calls; none may capture the
+/// process table. (Exclusive with the other tests, which signal and so do
+/// capture it, because the scan counter is process-wide.)
+#[test]
+#[serial_test::serial(process_state)]
+fn observing_a_tree_does_not_scan_the_process_table() {
+    let mut log = TestLog::new("observing_a_tree_does_not_scan_the_process_table");
+    let mut command = Command::new("/bin/sh");
+    command.arg("-c").arg("sleep 120 & wait");
+    let container = ProcessTreeContainer::new();
+    let Ok(contained) = container.spawn(&command) else {
+        panic!("spawning /bin/sh must succeed; {}", log.hint());
+    };
+    let mut pids = Vec::new();
+    assert!(
+        wait_for(Duration::from_secs(30), || {
+            pids = contained.list_pids().unwrap_or_default();
+            pids.len() >= 2
+        }),
+        "the `sleep` grandchild must be discovered; {}",
+        log.hint()
+    );
+
+    let before = process_table_scans();
+    for _ in 0..25 {
+        let listed = contained.list_pids().unwrap_or_default();
+        assert!(
+            listed.len() >= 2,
+            "the tree stays observable; {}",
+            log.hint()
+        );
+        assert_eq!(contained.wait_empty(Duration::ZERO).ok(), Some(false));
+    }
+    let scans = process_table_scans() - before;
+    log.record(format!(
+        "{scans} full process-table scans over 25 observations"
+    ));
+    assert_eq!(
+        scans,
+        0,
+        "observing a tree captured the whole process table {scans} times; {}",
+        log.hint()
+    );
+
+    assert!(
+        contained.kill().is_ok(),
+        "kill must succeed; {}",
+        log.hint()
+    );
+    assert_eq!(
+        contained.wait_empty(Duration::from_secs(10)).ok(),
+        Some(true)
+    );
+}
+
+/// The targeted walk must find what the table walk finds, `setsid()` escapee
+/// included, with identical identities, or switching the watchdog to it would
+/// quietly shrink what a tree is.
+#[test]
+#[serial_test::parallel(process_state)]
+fn the_targeted_walk_agrees_with_the_table_walk() {
+    let mut log = TestLog::new("the_targeted_walk_agrees_with_the_table_walk");
+    let fixture = Fixture::start(&mut log);
+    let table = ProcessTable::capture();
+    let Some(root) = table.identify(fixture.root_pid, 0) else {
+        panic!("the fixture root must be in the table; {}", log.hint());
+    };
+    let by_table = table.descendants_of(&root);
+    let by_walk = walk_descendants(std::slice::from_ref(&root));
+    log.record(format!(
+        "table walk {by_table:?}; targeted walk {by_walk:?}"
+    ));
+    assert!(
+        by_walk.iter().any(|member| member.pid == fixture.escapee_pid),
+        "the escapee must be found; {}",
+        log.hint()
+    );
+    assert_eq!(by_walk, by_table, "the two walks disagree; {}", log.hint());
+
+    let stale = ProcessIdentity {
+        start_time: root.start_time.wrapping_add(3),
+        ..root
+    };
+    assert!(
+        walk_descendants(&[stale]).is_empty(),
+        "a recycled root must contribute nothing; {}",
+        log.hint()
+    );
 }

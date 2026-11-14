@@ -20,6 +20,7 @@
 //! @tag cli
 //! @spec specs/Agent-Notification-Channel.md
 
+use ah_process_output::ReliableOutput;
 use std::fs::{File, metadata};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -200,6 +201,8 @@ impl Fixture {
             .env("AH_DAEMON_DB_PATH", &self.database)
             .env_remove("AH_TENANT_ID")
             .env_remove("AH_SUPERVISOR_SESSION_ID")
+            .env_remove("AH_NOTIFY_SESSION_ID")
+            .env_remove("AH_PARENT_SESSION_ID")
             .env_remove("AH_SUPERVISOR_DAEMON_DB_PATH")
             .env_remove("AH_DETACHED_SESSION_ID")
             .env_remove("AH_REMOTE_SERVER")
@@ -217,7 +220,7 @@ impl Fixture {
     }
 
     fn run(&mut self, session: Option<&str>, args: &[&str]) -> std::process::Output {
-        let output = self.ah(session).args(args).output().expect("run ah");
+        let output = self.ah(session).args(args).reliable_output().expect("run ah");
         self.log.record(format!(
             "ah {args:?} (AH_SESSION_ID={session:?}) -> {:?}\nstdout:\n{}\nstderr:\n{}",
             output.status,

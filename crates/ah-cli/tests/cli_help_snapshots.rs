@@ -3,6 +3,10 @@
 
 //! Smoke test to ensure key task flags appear in help output.
 
+#[path = "common/failure_log.rs"]
+mod failure_log;
+
+use ah_process_output::ReliableOutput;
 use assert_cmd::assert::OutputAssertExt;
 
 /// Tests task help output includes expected flags like --agent, --delivery.
@@ -18,6 +22,10 @@ fn task_help_snapshot() {
         "--delivery",
         "--follow",
         "--notifications",
+        // `--with <EXTENSION>` enables Extensions, a SaaS connector or
+        // department preset among them, for this one task
+        // (specs/Department-SaaS-Connectors.md).
+        "--with",
         // `--executor` names the machine a task must run on, reaching
         // `CreateTaskRequest.fleet.required_hosts`. Asserted here because the
         // REST contract has always accepted it and the CLI silently sent
@@ -153,6 +161,114 @@ fn test_the_three_branch_named_commands_are_distinguishable_in_help() {
             left_words, right_words,
             "two of the session subcommand descriptions are interchangeable:\n\
              {left}\n{right}"
+        );
+    }
+}
+
+/// `ah session --help`, and the `session` line of `ah --help`, describe the
+/// whole command group rather than four of its least-used subcommands.
+///
+/// ## The defect
+///
+/// The group's one-line description was "Session management commands
+/// (export, import, resume, migrate)", while the group holds `new`, `list`,
+/// `show`, `logs`, `prompt`, `stop`, `attach` and some thirty more. A reader
+/// scanning `ah --help` for how to see their sessions was told this group is
+/// about import and migration
+/// (`issues/2026-10-31-ah-session-help-describes-the-command-as-export-import-resume-migrate.org`).
+///
+/// ## Why the assertions are shaped this way
+///
+/// As in the test above, no sentence is pinned. The description must name the
+/// verbs that open `specs/CLI/session.md` (starting and listing sessions) and
+/// must no longer be the four-subcommand list; a migration pointer may stay in
+/// the long help.
+///
+/// @tag ah-cli
+/// @tag session-lifecycle
+/// @tag integration
+/// @spec specs/CLI/session.md
+#[test]
+fn test_session_help_describes_the_whole_command_group() {
+    let bin = option_env!("CARGO_BIN_EXE_ah").unwrap_or("target/debug/ah");
+    let help_for = |argv: &[&str]| -> String {
+        let mut cmd = std::process::Command::new(bin);
+        cmd.args(argv).arg("--help");
+        let output = cmd.assert().success().get_output().stdout.clone();
+        String::from_utf8_lossy(&output).to_string()
+    };
+
+    let top_level = help_for(&[]);
+    let session_line = top_level
+        .lines()
+        .find(|line| line.trim_start().starts_with("session "))
+        .expect("`ah --help` lists `session`")
+        .trim()
+        .to_string();
+    let session_help = help_for(&["session"]);
+    let about = session_help.lines().next().unwrap_or_default().trim().to_string();
+
+    for (label, text) in [
+        ("`ah --help`", &session_line),
+        ("`ah session --help`", &about),
+    ] {
+        let lower = text.to_lowercase();
+        assert!(
+            !lower.contains("export, import, resume, migrate"),
+            "{label} still describes the group as four subcommands: {text}"
+        );
+        for verb in ["start", "list"] {
+            assert!(
+                lower.contains(verb),
+                "{label} must say the group is where sessions are {verb}ed: {text}"
+            );
+        }
+    }
+}
+
+/// `ah proposals` names its four subcommands and the flags the CLI spec
+/// (`specs/CLI/proposals.md`) documents: the department and status filters, the
+/// decision note, and the connector gateway's three flags.
+#[test]
+fn test_proposals_help_names_the_subcommands_and_documented_flags() {
+    let log = std::cell::RefCell::new(failure_log::FailureLog::new(
+        "cli_help_snapshots",
+        "test_proposals_help_names_the_subcommands_and_documented_flags",
+    ));
+    let bin = option_env!("CARGO_BIN_EXE_ah").unwrap_or("target/debug/ah");
+    let help_of = |args: &[&str]| {
+        let mut cmd = std::process::Command::new(bin);
+        cmd.args(args).arg("--help");
+        let output = cmd.reliable_output().expect("run ah --help");
+        log.borrow_mut().output(&format!("ah {} --help", args.join(" ")), &output);
+        let output = output.assert().success().get_output().stdout.clone();
+        String::from_utf8_lossy(&output).into_owned()
+    };
+    let group = help_of(&["proposals"]);
+    for needle in ["list", "show", "approve", "reject"] {
+        assert!(
+            group.contains(needle),
+            "`ah proposals --help` should name {needle}:\n{group}"
+        );
+    }
+    let list = help_of(&["proposals", "list"]);
+    for needle in ["--department", "--status", "--json"] {
+        assert!(
+            list.contains(needle),
+            "`ah proposals list --help` should include {needle}:\n{list}"
+        );
+    }
+    assert!(help_of(&["proposals", "approve"]).contains("--note"));
+    let reject = help_of(&["proposals", "reject"]);
+    assert!(
+        reject.contains("--note") && reject.contains("REASON"),
+        "{reject}"
+    );
+    let gateway = help_of(&["extensions", "connector-gateway"]);
+    for needle in ["--extension", "--session", "COMMAND"] {
+        assert!(
+            gateway.contains(needle),
+            "the gateway help should include {needle}:\n{gateway}"
         );
     }
 }

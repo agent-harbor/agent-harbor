@@ -809,6 +809,11 @@ fn line_to_content_line(line: Line<'static>) -> ContentLine {
     ContentLine::with_spans(spans)
 }
 
+/// Control-box time shown for a card whose row carries no event time
+/// (AFID-AREQ7: a value the view cannot know is shown as unknown, never as a
+/// plausible clock reading).
+const UNKNOWN_TIME: &str = "--:--";
+
 fn format_activity_row(
     row: &AgentActivityRow,
     theme: &Theme,
@@ -827,7 +832,7 @@ fn format_activity_row(
                     label: "THOUGHT".into(),
                 }),
                 control_box: ControlBox {
-                    segments: vec!["❐".into(), "▼".into(), "14:22".into()],
+                    segments: vec!["❐".into(), "▼".into(), UNKNOWN_TIME.into()],
                     focused_segment: None,
                 },
                 content_area: ContentArea {
@@ -863,7 +868,7 @@ fn format_activity_row(
                     label: "EDITED".into(),
                 }),
                 control_box: ControlBox {
-                    segments: vec!["❐".into(), "▼".into(), "14:22".into()],
+                    segments: vec!["❐".into(), "▼".into(), UNKNOWN_TIME.into()],
                     focused_segment: None,
                 },
                 content_area: ContentArea {
@@ -881,7 +886,7 @@ fn format_activity_row(
                     label: "READ".into(),
                 }),
                 control_box: ControlBox {
-                    segments: vec!["❐".into(), "▼".into(), "14:22".into()],
+                    segments: vec!["❐".into(), "▼".into(), UNKNOWN_TIME.into()],
                     focused_segment: None,
                 },
                 content_area: ContentArea {
@@ -902,7 +907,7 @@ fn format_activity_row(
                     label: "DELETED".into(),
                 }),
                 control_box: ControlBox {
-                    segments: vec!["❐".into(), "▼".into(), "14:22".into()],
+                    segments: vec!["❐".into(), "▼".into(), UNKNOWN_TIME.into()],
                     focused_segment: None,
                 },
                 content_area: ContentArea {
@@ -927,7 +932,7 @@ fn format_activity_row(
                 format!("{} {}", author.to_ascii_uppercase(), verb)
             };
 
-            let segments: Vec<ControlSegment> = vec!["❐".into(), "▼".into(), "14:22".into()];
+            let segments: Vec<ControlSegment> = vec!["❐".into(), "▼".into(), UNKNOWN_TIME.into()];
 
             // Place spinner inside the card body (lower-right) instead of control box.
             // For unconfirmed input, show a spinner indicator to reflect optimistic UI state.
@@ -1083,7 +1088,7 @@ fn format_activity_row(
                     label: title_label.into(),
                 }),
                 control_box: ControlBox {
-                    segments: vec!["❐".into(), "▼".into(), "14:30".into()],
+                    segments: vec!["❐".into(), "▼".into(), UNKNOWN_TIME.into()],
                     focused_segment: None,
                 },
                 content_area: ContentArea {
@@ -1185,7 +1190,7 @@ fn format_agent_question_card(
             label: "AGENT QUESTION".into(),
         }),
         control_box: ControlBox {
-            segments: vec!["❐".into(), "▼".into(), "14:22".into()],
+            segments: vec!["❐".into(), "▼".into(), UNKNOWN_TIME.into()],
             focused_segment: None,
         },
         content_area: ContentArea { lines },
@@ -1377,10 +1382,12 @@ fn render_search_footer(frame: &mut Frame, area: Rect, vm: &AgentSessionViewMode
     frame.render_widget(footer, area);
 }
 
-/// Render the context files sidebar.
-///
-/// Groups files by reason (agents_md, referenced_guide, requested) and
-/// displays them in a bordered panel with a header showing the file count.
+/// Render the context sidebar (`keys:toggle-context-sidebar`,
+/// `specs/Agent-Activity-TUI-PRD.md` § Context Sidebar): the context
+/// breakdown, the same content as the status row's `N% ctx` popup
+/// (`specs/Session-Viewer-Status-Bar.md` § Context breakdown), then the
+/// files loaded into the agent's context grouped by why they were loaded
+/// (agents_md, referenced_guide, requested).
 fn render_context_sidebar(
     frame: &mut Frame,
     area: Rect,
@@ -1399,77 +1406,33 @@ fn render_context_sidebar(
     if inner.height == 0 || inner.width < 4 {
         return;
     }
-
-    let files = vm.context_files();
-    let file_count = files.len();
-
-    // Header line
-    let header_text = format!(" Context Files ({})", file_count);
-    let header = Paragraph::new(Line::from(vec![Span::styled(
-        header_text,
-        Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
-    )]))
-    .style(Style::default().bg(theme.surface));
-    let header_area = Rect {
-        x: inner.x,
-        y: inner.y,
-        width: inner.width,
-        height: 1,
+    let width = inner.width as usize;
+    let heading = |text: String| {
+        Line::from(Span::styled(
+            text,
+            Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
+        ))
     };
-    frame.render_widget(header, header_area);
 
-    if inner.height < 3 {
-        return;
+    // The context breakdown, one column in from each side.
+    let mut lines: Vec<Line<'_>> = vec![heading(" Context".to_string())];
+    for line in crate::view::context_breakdown::breakdown_lines(
+        vm.context_breakdown(),
+        width.saturating_sub(2),
+        theme,
+    ) {
+        let mut spans = vec![Span::raw(" ")];
+        spans.extend(line.spans);
+        lines.push(Line::from(spans));
     }
-
-    // Token usage line
-    let tokens_used = vm.context_tokens_used();
-    let tokens_total = vm.context_tokens_total();
-    let token_line = if tokens_total > 0 {
-        format!(
-            " Tokens: {}/{}",
-            format_token_count(tokens_used),
-            format_token_count(tokens_total)
-        )
-    } else {
-        let pct = vm.context_percent();
-        format!(" Context usage: {pct}%")
-    };
-    let token_para = Paragraph::new(Line::from(vec![Span::styled(
-        token_line,
-        Style::default().fg(theme.muted),
-    )]))
-    .style(Style::default().bg(theme.surface));
-    let token_area = Rect {
-        x: inner.x,
-        y: inner.y + 1,
-        width: inner.width,
-        height: 1,
-    };
-    frame.render_widget(token_para, token_area);
-
-    // File list area starts after header + token line + separator
-    let list_y = inner.y + 3;
-    let list_height = inner.height.saturating_sub(3);
-    if list_height == 0 {
-        return;
-    }
-
-    // Separator line
-    let sep_area = Rect {
-        x: inner.x,
-        y: inner.y + 2,
-        width: inner.width,
-        height: 1,
-    };
-    let sep = Paragraph::new(Line::from(Span::styled(
-        "\u{2500}".repeat(inner.width as usize),
+    lines.push(Line::from(Span::styled(
+        "\u{2500}".repeat(width),
         Style::default().fg(theme.border),
-    )))
-    .style(Style::default().bg(theme.surface));
-    frame.render_widget(sep, sep_area);
+    )));
 
-    // Group files by reason
+    // The files loaded into the context, grouped by reason.
+    let files = vm.context_files();
+    lines.push(heading(format!(" Context Files ({})", files.len())));
     let mut agents_md: Vec<&str> = Vec::new();
     let mut guides: Vec<&str> = Vec::new();
     let mut requested: Vec<&str> = Vec::new();
@@ -1480,8 +1443,6 @@ fn render_context_sidebar(
             _ => requested.push(&f.path),
         }
     }
-
-    let mut lines: Vec<Line<'_>> = Vec::new();
     let groups: &[(&str, &[&str])] = &[
         ("Agent Instructions", &agents_md),
         ("Referenced Guides", &guides),
@@ -1497,9 +1458,8 @@ fn render_context_sidebar(
             Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
         )));
         for path in *paths {
-            let display = if path.len() > (inner.width as usize).saturating_sub(4) {
-                let truncated =
-                    &path[path.len().saturating_sub((inner.width as usize).saturating_sub(7))..];
+            let display = if path.len() > width.saturating_sub(4) {
+                let truncated = &path[path.len().saturating_sub(width.saturating_sub(7))..];
                 format!("   ...{truncated}")
             } else {
                 format!("   {path}")
@@ -1512,25 +1472,8 @@ fn render_context_sidebar(
         lines.push(Line::from("")); // blank separator between groups
     }
 
-    let list_area = Rect {
-        x: inner.x,
-        y: list_y,
-        width: inner.width,
-        height: list_height,
-    };
     let list = Paragraph::new(lines).style(Style::default().bg(theme.surface));
-    frame.render_widget(list, list_area);
-}
-
-/// Format a token count for display (e.g., 125000 -> "125k")
-fn format_token_count(count: u64) -> String {
-    if count >= 1_000_000 {
-        format!("{:.1}M", count as f64 / 1_000_000.0)
-    } else if count >= 1_000 {
-        format!("{:.0}k", count as f64 / 1_000.0)
-    } else {
-        count.to_string()
-    }
+    frame.render_widget(list, inner);
 }
 
 #[allow(clippy::needless_option_as_deref)]
@@ -1822,40 +1765,104 @@ pub fn render_agent_session(
     if vm.search_active() {
         render_search_footer(frame, footer_area, vm, theme);
     } else {
-        // The unified footer spine (shared with the native SessionViewer): the
-        // health indicators on the left, `Context: N%` + the switch-affordance
-        // slot on the right. The right-side slot has two mutually-exclusive
-        // occupants:
+        // The status row shared with the native views, laid out from the
+        // Agent Activity view's template (`specs/Session-Viewer-Status-Bar.md`
+        // SVSB-AREQ8, § Layout), with the default gutter (§ Gutters). The view
+        // has no inbox source yet, and the runway and shared widgets are not
+        // built yet. The switch affordance and the ACP label are mutually
+        // exclusive:
         //  (a) the interactive runtime UI-switch affordance
-        //      (Session-Viewer-UI-Extensions M2) — a clickable
-        //      "<key> Switch to <Agent> TUI" segment drawn WITH a `SwitchUi` hit
-        //      zone (record/replay sessions that have a native view); or
-        //  (b) a passive ` <Agent> (ACP) ` label naming the bridged ACP agent,
+        //      (Session-Viewer-UI-Extensions M2), a clickable
+        //      "<key> Switch to <Agent> TUI" with a `SwitchUi` hit zone
+        //      (record/replay sessions that have a native view); or
+        //  (b) a passive `<Agent> (ACP)` label naming the bridged ACP agent,
         //      drawn WITHOUT any hit zone (structured-only ACP sessions).
-        let (slot_label, slot_clickable): (&str, bool) = if vm.show_switch_affordance() {
-            (vm.switch_affordance_label(), true)
-        } else if !vm.acp_info_label().is_empty() {
-            (vm.acp_info_label(), false)
-        } else {
-            ("", false)
+        use crate::view::status_bar::{
+            DEFAULT_STATUS_ROW_INSET, StatusRow, StatusView, StatusWidget,
+            contributed_status_widgets, render_relay_notice, render_status_row,
         };
 
-        let indicators = vm.footer_indicators();
-        let slot_rect = crate::view::status_bar::render_unified_status_bar(
-            frame,
-            footer_area,
-            theme,
-            &indicators,
-            vm.context_percent_opt(),
-            slot_label,
-            slot_clickable,
+        // The row spans the whole screen width: its gutter is counted from the
+        // screen's edges, not from the view's content margin, so it is the
+        // default inset of 1 (§ Gutters), like a native view of an agent with
+        // that inset.
+        let footer_area = Rect {
+            x: area.x,
+            width: area.width,
+            ..footer_area
+        };
+        // A rejected template is said once in the relay notice's place
+        // (SVSB-AREQ8).
+        let (template, template_notice) = vm.status_template().resolve(
+            StatusView::Activity,
+            vm.contributed_widgets(),
+            std::time::Instant::now(),
         );
-
-        // Only the interactive switch affordance registers a hit zone; the passive
-        // ACP label is never clickable (the renderer returns `None` for it).
-        if let Some(rect) = slot_rect {
-            if let Some(h) = hits.as_deref_mut() {
-                h.register(rect, AgentSessionMouseAction::SwitchUi);
+        // The live recorder's relay notice, while its relay is degraded,
+        // takes the left edge (`specs/ah-agent-record.md` § "Relay guarantees").
+        let notices: Vec<&str> =
+            [vm.relay_notice(), template_notice.as_deref()].into_iter().flatten().collect();
+        let footer_area = if notices.is_empty() {
+            footer_area
+        } else {
+            render_relay_notice(
+                frame,
+                footer_area,
+                &notices.join(" \u{b7} "),
+                theme,
+                DEFAULT_STATUS_ROW_INSET,
+            )
+        };
+        let indicators = vm.footer_indicators();
+        let switch = vm
+            .show_switch_affordance()
+            .then(|| {
+                StatusWidget::switch(
+                    vm.switch_affordance_label(),
+                    vm.switch_affordance_short(),
+                    theme,
+                    AgentSessionMouseAction::SwitchUi,
+                )
+            })
+            .flatten();
+        let acp = (!vm.show_switch_affordance())
+            .then(|| StatusWidget::acp(vm.acp_info_label(), theme))
+            .flatten();
+        // The cost segments while a usage source is attached (SVSB-AREQ6,
+        // SVSB-AREQ10), and the contributed widgets the template names
+        // (SVSB-AREQ9).
+        let cost = vm.cost_segment();
+        let mut available = vec![
+            Some(StatusWidget::halts(&indicators, theme)),
+            StatusWidget::changes(&indicators, theme),
+            cost.as_ref().map(|segment| {
+                StatusWidget::cost(segment, theme, AgentSessionMouseAction::OpenCostPopup)
+            }),
+            cost.as_ref().map(|segment| {
+                StatusWidget::cost_rate(segment, theme, AgentSessionMouseAction::OpenCostPopup)
+            }),
+            vm.context_percent_opt().map(|percent| {
+                StatusWidget::context(
+                    percent,
+                    theme,
+                    AgentSessionMouseAction::OpenContextBreakdown,
+                )
+            }),
+            switch,
+            acp,
+        ];
+        available.extend(contributed_status_widgets(
+            &template,
+            vm.contributed_widgets(),
+            theme,
+            AgentSessionMouseAction::ContributedWidget,
+        ));
+        let row = StatusRow::from_template(DEFAULT_STATUS_ROW_INSET, &template, available)
+            .with_drop_order(vm.status_template().layout().drop_order().as_deref());
+        let hits_drawn = render_status_row(frame, footer_area, theme, &row);
+        if let Some(h) = hits.as_deref_mut() {
+            for (action, rect) in hits_drawn {
+                h.register(rect, action);
             }
         }
     }
@@ -1953,7 +1960,60 @@ pub fn render_agent_session(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::view_model::task_execution::PipelineSegment;
+    use crate::view_model::task_execution::{InputType, PipelineSegment};
+
+    /// AF-M5 / AFID-AREQ7 (specs/Activity-View-Fidelity.md): a card whose row
+    /// carries no event time must show the time as unknown. The views used to
+    /// print a fixed `14:22` on every thought, edit, read, delete and user
+    /// prompt, which reads as a real timestamp and is wrong for every session.
+    #[test]
+    fn rows_without_event_time_show_unknown_not_a_fabricated_clock() {
+        let theme = Theme::default();
+        let rows = [
+            AgentActivityRow::AgentThought {
+                thought: "reasoning".into(),
+            },
+            AgentActivityRow::AgentEdit {
+                file_path: "src/lib.rs".into(),
+                lines_added: 1,
+                lines_removed: 0,
+                description: None,
+            },
+            AgentActivityRow::AgentRead {
+                file_path: "src/lib.rs".into(),
+                range: None,
+            },
+            AgentActivityRow::AgentDeleted {
+                file_path: "src/old.rs".into(),
+                lines_removed: 3,
+            },
+            AgentActivityRow::UserInput {
+                author: "you".into(),
+                content: "hello".into(),
+                input_type: InputType::Text,
+                confirmed: true,
+                timestamp: std::time::Instant::now(),
+            },
+            AgentActivityRow::Plan {
+                entries: Vec::new(),
+                is_update: false,
+                timestamp: None,
+            },
+        ];
+        for row in &rows {
+            let card = format_activity_row(row, &theme, false, None);
+            let segments: Vec<&str> =
+                card.control_box.segments.iter().map(|s| s.content.as_str()).collect();
+            assert!(
+                !segments.contains(&"14:22"),
+                "{row:?} shows the fixed clock 14:22: {segments:?}"
+            );
+            assert!(
+                segments.contains(&UNKNOWN_TIME),
+                "{row:?} must mark its time as unknown: {segments:?}"
+            );
+        }
+    }
 
     /// Verifies pipeline commands are colored based on their execution status.
     #[test]

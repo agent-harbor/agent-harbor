@@ -19,6 +19,8 @@ pub struct TermFeatures {
     pub focus_1004: bool,
     pub bracketed_paste_2004: bool,
     pub app_cursor_1: bool, // DECCKM
+    /// The cursor shape the program selected with DECSCUSR (`CSI Ps SP q`).
+    pub cursor_shape: crate::cursor::CursorShape,
 }
 
 /// Function type for writing replies to the terminal (used for cursor position reports, etc.)
@@ -59,6 +61,25 @@ impl vt100::Callbacks for TermCallbacks {
                         }
                     }
                 }
+            }
+            return;
+        }
+
+        // DECSCUSR, `CSI Ps SP q`: the cursor shape (an undefined `Ps` is
+        // ignored); DECSTR, `CSI ! p`, restores the default shape.
+        if i2.is_none()
+            && ((i1 == Some(b' ') && action == 'q') || (i1 == Some(b'!') && action == 'p'))
+        {
+            let ps = if action == 'q' {
+                params.first().and_then(|p| p.first().copied()).unwrap_or(0)
+            } else {
+                0
+            };
+            if let (Some(shape), Ok(mut feats)) = (
+                crate::cursor::CursorShape::from_decscusr(ps),
+                self.feats.lock(),
+            ) {
+                feats.cursor_shape = shape;
             }
             return;
         }
@@ -123,6 +144,19 @@ impl TerminalState {
     /// Get current terminal features
     pub fn term_features(&self) -> TermFeatures {
         self.term_features.lock().unwrap().clone()
+    }
+
+    /// The program's cursor in this terminal's grid: position, visibility
+    /// (DECTCEM) and shape (DECSCUSR).
+    pub fn pane_cursor(&self) -> crate::cursor::PaneCursor {
+        let screen = self.parser.screen();
+        let (row, col) = screen.cursor_position();
+        crate::cursor::PaneCursor {
+            row,
+            col,
+            visible: !screen.hide_cursor(),
+            shape: self.term_features.lock().map(|f| f.cursor_shape).unwrap_or_default(),
+        }
     }
 
     /// Resize the terminal

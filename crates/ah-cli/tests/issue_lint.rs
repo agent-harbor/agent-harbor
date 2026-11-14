@@ -42,6 +42,7 @@
 
 #![allow(clippy::disallowed_methods)]
 
+use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -105,7 +106,7 @@ impl Corpus {
             .arg(self.issues())
             .current_dir(self.root.path())
             .env("NO_COLOR", "1")
-            .output()
+            .reliable_output()
             .expect("ah lint runs")
     }
 }

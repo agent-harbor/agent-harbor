@@ -31,6 +31,15 @@
 //!    events;
 //! 5. upload the recording to the continuation ([`upload_recording`]).
 //!
+//! A continuation of a session that ran with an assembled prompt
+//! (Enabled-Practices EP2) carries that session's snapshot in the request's
+//! `prompt_snapshot`. The resumed transcript already holds the source's first
+//! user turn, and with it whatever rode that turn (the task fragments, and the
+//! system text of an agent with no system-prompt channel); the system text of
+//! an agent that took it on its own channel is not in the transcript, so
+//! step 4 applies it again on that channel ([`resume_launch`]), as a local
+//! continuation (`ah agent start --resume-session-file`) does.
+//!
 //! The dispatcher journals the request before this runs (it is a launch), so
 //! a redelivered request answers the first run's result and never runs the
 //! agent twice.
@@ -59,7 +68,7 @@ use ah_executor_control_proto::{
 use tracing::{info, warn};
 
 use crate::rest_cli::RestTarget;
-use crate::server::recording_credentials::FleetRecordingCredentials;
+use crate::server::recording_credentials::RecordingCredentialSource;
 use crate::session_file_cmd::SessionFileAgent;
 use crate::session_resume_archived::{
     ARCHIVED_RESUME_AGENTS, ArchivedResumeResult, DownloadFailure, LaunchOptions, RecordOutput,
@@ -78,7 +87,7 @@ pub struct ExecutorResumeContext<'a> {
     /// The hub's REST base URL (the enrollment's `server_url`).
     pub server_url: Option<&'a str>,
     /// The enrollment's recording-upload credentials.
-    pub credentials: Option<&'a FleetRecordingCredentials>,
+    pub credentials: Option<&'a dyn RecordingCredentialSource>,
     /// Refuses a working directory this executor does not serve
     /// (`ExecutorWorkspaceState::check_agent_cwd`).
     pub check_cwd: &'a (dyn Fn(&str) -> Result<(), PullRpcError> + Send + Sync),
@@ -146,6 +155,9 @@ async fn resume_archived_here(
         )));
     }
     let agent = resumable_agent(&request.agent, executor)?;
+    // An assembled prompt this executor cannot deliver refuses the run before
+    // anything is downloaded, installed or launched.
+    let launch = resume_launch(request, agent)?;
     require_agent_binary(agent, executor, &format!("session {source}"))?;
     let target = hub_target(context, continuation, &format!("session {source}")).await?;
 
@@ -190,11 +202,6 @@ async fn resume_archived_here(
         "name another with --cwd",
     )?;
 
-    let launch = LaunchOptions {
-        prompt: Some(request.prompt.clone()),
-        non_interactive: true,
-        agent_args: Vec::new(),
-    };
     let overrides = IdentityOverrides {
         cwd: Some(cwd),
         ..overrides
@@ -233,6 +240,78 @@ async fn resume_archived_here(
         result_json: serde_json::to_string(&result).ok(),
         output_tail: output_tail(&output_log),
     })
+}
+
+/// How the resumed agent runs one non-interactive turn of `request`, with the
+/// continuation's assembled prompt (`request.prompt_snapshot`) applied again
+/// (`specs/Enabled-Practices.md` § "Prompt assembly": a resumed session reuses
+/// its snapshot):
+///
+/// * the system text goes on the agent's own system-prompt channel when it
+///   has one (Claude Code's `--append-system-prompt` or `--system-prompt`, as
+///   the snapshot records): that channel is not part of the transcript, so a
+///   resume without it would run without the instructions;
+/// * when the snapshot recorded the `assembly` delivery, the system text rode
+///   the source's first user turn, which the installed transcript carries:
+///   nothing is added;
+/// * when the snapshot recorded a channel this agent lacks (a session resumed
+///   in another agent than it ran in), the text never reached this
+///   transcript, so it goes in front of the resumed turn.
+///
+/// The task fragments rode the source's first user turn and are not repeated.
+///
+/// # Errors
+///
+/// `prompt_snapshot_refused` when the snapshot does not verify (malformed, an
+/// unknown format or delivery, a system text that does not match its hash):
+/// nothing is installed or run.
+pub(crate) fn resume_launch(
+    request: &ResumeAgentRequest,
+    agent: SessionFileAgent,
+) -> Result<LaunchOptions, PullRpcError> {
+    let mut launch = LaunchOptions {
+        prompt: Some(request.prompt.clone()),
+        non_interactive: true,
+        agent_args: Vec::new(),
+    };
+    let Some(snapshot) = request.prompt_snapshot.as_deref() else {
+        return Ok(launch);
+    };
+    let refused = |detail: String| {
+        PullRpcError::prompt_snapshot_refused(format!(
+            "resume_agent: the continuation's assembled prompt cannot be delivered: {detail}"
+        ))
+    };
+    let snapshot = ah_prompt_assembly::PromptSnapshot::from_json(snapshot)
+        .map_err(|error| refused(format!("{error:#}")))?;
+    let software = match agent {
+        SessionFileAgent::Codex => ah_domain_types::AgentSoftware::Codex,
+        _ => ah_domain_types::AgentSoftware::Claude,
+    };
+    match snapshot
+        .system_prompt_for(software)
+        .map_err(|error| refused(format!("{error:#}")))?
+    {
+        Some((text, append)) => {
+            let flag = if append {
+                "--append-system-prompt"
+            } else {
+                "--system-prompt"
+            };
+            launch.agent_args = vec![flag.to_string(), text];
+        }
+        None => {
+            let recorded = snapshot.delivery().map_err(|error| refused(format!("{error:#}")))?;
+            if recorded != ah_prompt_assembly::role::RolePromptDelivery::Assembly {
+                launch.prompt = Some(format!(
+                    "{}\n\n{}",
+                    snapshot.system_text.trim_end(),
+                    request.prompt
+                ));
+            }
+        }
+    }
+    Ok(launch)
 }
 
 /// Refuse `agent` when its binary is not on this executor's `PATH`; `subject`
@@ -432,6 +511,7 @@ mod tests {
             },
             prompt: prompt.to_string(),
             cwd: None,
+            prompt_snapshot: None,
         }
     }
 
@@ -472,5 +552,192 @@ mod tests {
         let error =
             resume_agent_here(&context, request("goose", "go", "c", "s")).await.unwrap_err();
         assert!(error.message.contains("exec-test"), "{error:?}");
+    }
+
+    /// A per-test log file under `target/test-logs/ah-cli`; its path is
+    /// printed by the assertions that fail.
+    fn create_test_log(test_name: &str) -> PathBuf {
+        let dir = PathBuf::from("target/test-logs/ah-cli");
+        std::fs::create_dir_all(&dir).expect("create the test log directory");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time after the Unix epoch")
+            .as_nanos();
+        let path = dir.join(format!(
+            "archived-resume-{test_name}-{}-{now}.log",
+            std::process::id()
+        ));
+        std::fs::write(&path, format!("test_name={test_name}\n")).expect("write the test log");
+        path
+    }
+
+    /// A prompt snapshot as the hub records one (Enabled-Practices EP2): the
+    /// system text on `delivery`, and a task fragment. `system_sha256` is
+    /// the hash of `hashed`, so a tampered snapshot can be built.
+    fn snapshot(delivery: &str, hashed: &str) -> String {
+        serde_json::json!({
+            "format": ah_prompt_assembly::snapshot::PROMPT_SNAPSHOT_FORMAT,
+            "role": "implementation",
+            "tier": "lite",
+            "delivery": delivery,
+            "system_text": SYSTEM_TEXT,
+            "system_sha256": ah_prompt_assembly::sha256_hex(hashed),
+            "task_text": "EP2-TASK-FRAGMENT",
+            "base_reference": "ah-lib://AH-lite-system-prompt.md",
+            "role_reference": "ah-lib://roles/implementation/lite-prompt.md",
+        })
+        .to_string()
+    }
+
+    const SYSTEM_TEXT: &str = "# EP2 base\n\nEP2-SYSTEM-TEXT";
+
+    /// The resumed agent's command line for `request` in `agent`, as the
+    /// archived resume runs it ([`resume_launch`] then the shared
+    /// `resume_argv`).
+    fn resumed_argv(
+        request: &ResumeAgentRequest,
+        agent: SessionFileAgent,
+    ) -> Result<Vec<String>, PullRpcError> {
+        let launch = resume_launch(request, agent)?;
+        // A Claude Code session id is a UUID (the registry's identity format).
+        Ok(crate::session_resume_archived::resume_argv(
+            agent,
+            agent_binary(agent).to_string(),
+            "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b",
+            &launch,
+        )
+        .expect("a UUID and a plain prompt render"))
+    }
+
+    /// Enabled-Practices EP2 (`specs/Enabled-Practices.md` § "Prompt
+    /// assembly": a resumed session reuses its snapshot): the continuation of
+    /// an archived session resumes with the system text its source ran with.
+    ///
+    /// * Claude Code, whose system text the source took on its own channel
+    ///   (`append`, `replace`), gets it on that channel again — the channel is
+    ///   not part of the transcript — and the turn is the caller's, without
+    ///   the task fragment, which the transcript's first turn already holds.
+    /// * A snapshot recorded with the `assembly` delivery rode the source's
+    ///   first turn, which the installed transcript carries: nothing is added.
+    /// * A Claude Code snapshot resumed in Codex, which has no channel, puts
+    ///   the system text in front of the resumed turn.
+    /// * No snapshot leaves the command as it was.
+    /// * A snapshot that does not verify is refused (`prompt_snapshot_refused`)
+    ///   before anything is downloaded or run; so is one on a native resume,
+    ///   whose session the hub never recorded.
+    ///
+    /// @tag enabled-practices
+    /// @tag unit
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn resume_agent_delivers_the_continuations_system_text() {
+        let log = create_test_log("resume-delivers-system-text");
+        let with = |delivery: &str, agent: &str| ResumeAgentRequest {
+            prompt_snapshot: Some(snapshot(delivery, SYSTEM_TEXT)),
+            ..request(agent, "go on", "c", "s")
+        };
+        let mut record = String::new();
+
+        let claude = resumed_argv(&with("append", "claude-code"), SessionFileAgent::ClaudeCode)
+            .expect("an append snapshot is delivered");
+        record.push_str(&format!("append/claude: {claude:?}\n"));
+        let at = claude
+            .iter()
+            .position(|arg| arg == "--append-system-prompt")
+            .unwrap_or_else(|| panic!("no --append-system-prompt; log: {}", log.display()));
+        assert_eq!(claude[at + 1], SYSTEM_TEXT, "log: {}", log.display());
+        assert_eq!(
+            claude.last().map(String::as_str),
+            Some("go on"),
+            "the resumed turn is the caller's, with no task fragment; log: {}",
+            log.display()
+        );
+        assert!(
+            claude.iter().any(|arg| arg == "--resume"),
+            "{claude:?}; log: {}",
+            log.display()
+        );
+        assert!(
+            !claude.iter().any(|arg| arg.contains("EP2-TASK-FRAGMENT")),
+            "the task fragment is in the transcript already; log: {}",
+            log.display()
+        );
+
+        let replace = resumed_argv(
+            &with("replace", "claude-code"),
+            SessionFileAgent::ClaudeCode,
+        )
+        .expect("a replace snapshot is delivered");
+        record.push_str(&format!("replace/claude: {replace:?}\n"));
+        let at = replace
+            .iter()
+            .position(|arg| arg == "--system-prompt")
+            .unwrap_or_else(|| panic!("no --system-prompt; log: {}", log.display()));
+        assert_eq!(replace[at + 1], SYSTEM_TEXT, "log: {}", log.display());
+
+        let assembly = resumed_argv(
+            &with("assembly", "claude-code"),
+            SessionFileAgent::ClaudeCode,
+        )
+        .expect("an assembly snapshot is delivered");
+        let plain = resumed_argv(
+            &request("claude-code", "go on", "c", "s"),
+            SessionFileAgent::ClaudeCode,
+        )
+        .expect("no snapshot");
+        record.push_str(&format!(
+            "assembly/claude: {assembly:?}\nnone/claude: {plain:?}\n"
+        ));
+        assert_eq!(
+            assembly,
+            plain,
+            "the source's first turn, in the transcript, carried an assembly snapshot; log: {}",
+            log.display()
+        );
+        assert!(
+            !plain.iter().any(|arg| arg.contains("EP2-SYSTEM-TEXT")),
+            "no snapshot adds nothing; log: {}",
+            log.display()
+        );
+
+        let codex = resumed_argv(&with("append", "codex"), SessionFileAgent::Codex)
+            .expect("a Claude Code snapshot resumed in Codex is delivered");
+        record.push_str(&format!("append/codex: {codex:?}\n"));
+        assert_eq!(
+            codex.last().map(String::as_str),
+            Some(format!("{SYSTEM_TEXT}\n\ngo on").as_str()),
+            "Codex has no channel: the system text leads the resumed turn; log: {}",
+            log.display()
+        );
+        std::fs::write(&log, &record).expect("write the test log");
+
+        let check_cwd = |_: &str| Ok(());
+        let runs_as_daemon = |_: &Path| Ok(true);
+        let context = context(&check_cwd, &runs_as_daemon);
+        let tampered = ResumeAgentRequest {
+            prompt_snapshot: Some(snapshot("append", "another text")),
+            ..request("claude-code", "go on", "c", "s")
+        };
+        let error = resume_agent_here(&context, tampered).await.unwrap_err();
+        assert_eq!(
+            error.code,
+            ah_executor_control_proto::PROMPT_SNAPSHOT_REFUSED_CODE,
+            "{error:?}; log: {}",
+            log.display()
+        );
+        let native = ResumeAgentRequest {
+            source: ResumeSource::Native {
+                native_session_id: "019a0000-0000-7000-8000-000000000001".to_string(),
+            },
+            prompt_snapshot: Some(snapshot("append", SYSTEM_TEXT)),
+            ..request("claude-code", "go on", "c", "s")
+        };
+        let error = resume_agent_here(&context, native).await.unwrap_err();
+        assert_eq!(
+            error.code,
+            ah_executor_control_proto::PROMPT_SNAPSHOT_REFUSED_CODE,
+            "{error:?}; log: {}",
+            log.display()
+        );
     }
 }

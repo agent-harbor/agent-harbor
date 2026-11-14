@@ -223,6 +223,23 @@ fn known_fixtures() -> Vec<(&'static str, &'static str, Input)> {
                 parse(body!("anthropic.oauth_usage", "v1.json")),
             ),
         ),
+        // Milestone AL50: the limits-only body, with windows and empty.
+        (
+            "v2",
+            "anthropic v2",
+            Input::Body(
+                AnthropicOauthUsage,
+                parse(body!("anthropic.oauth_usage", "v2.json")),
+            ),
+        ),
+        (
+            "v2",
+            "anthropic v2_empty",
+            Input::Body(
+                AnthropicOauthUsage,
+                parse(body!("anthropic.oauth_usage", "v2_empty.json")),
+            ),
+        ),
         (
             "v1",
             "chatgpt v1",
@@ -277,6 +294,11 @@ fn known_fixtures() -> Vec<(&'static str, &'static str, Input)> {
             "v1",
             "zai v1",
             Input::Body(ZaiQuotaLimit, parse(body!("zai.quota_limit", "v1.json"))),
+        ),
+        (
+            "v1",
+            "minimax v1",
+            Input::Body(MinimaxRemains, parse(body!("minimax.remains", "v1.json"))),
         ),
         (
             "p_usage_v1",
@@ -369,6 +391,26 @@ fn known_fixtures() -> Vec<(&'static str, &'static str, Input)> {
             BrowserService::Grok => ah_cred_test_server::browser_usage::grok_rate_limits_json(),
         };
         known.push((json_id, "page json", Input::PageJson(service, body)));
+        // Milestone AL50: claude.ai's limits-only JSON, with windows and
+        // empty.
+        if service == BrowserService::Claude {
+            known.push((
+                "claude_json_v2",
+                "page json limits only",
+                Input::PageJson(
+                    service,
+                    ah_cred_test_server::browser_usage::claude_usage_json_limits_only(),
+                ),
+            ));
+            known.push((
+                "claude_json_v2",
+                "page json limits empty",
+                Input::PageJson(
+                    service,
+                    ah_cred_test_server::browser_usage::claude_usage_json_limits_empty(),
+                ),
+            ));
+        }
         if let Some(dom_id) = dom_id {
             known.push((
                 dom_id,
@@ -447,6 +489,13 @@ fn unknown_fixtures() -> Vec<(&'static str, Input)> {
             Input::Body(
                 ZaiQuotaLimit,
                 parse(body!("zai.quota_limit", "unknown.json")),
+            ),
+        ),
+        (
+            "minimax unknown",
+            Input::Body(
+                MinimaxRemains,
+                parse(body!("minimax.remains", "unknown.json")),
             ),
         ),
         (
@@ -615,7 +664,7 @@ fn test_an_ambiguous_fixture_is_unknown_variant_drift() {
             matched: vec!["p_no_usage_v1", "p_signed_out_v1"]
         })
     );
-    // A body: a provider canary added as `v2` whose recogniser overlaps
+    // A body: a provider canary added as `v9` whose recogniser overlaps
     // `v1`'s. Both match the v1 fixture, so the body reads as nothing.
     let v1 = &UsageEndpoint::AnthropicOauthUsage.variants()[0];
     let with_canary = [
@@ -625,7 +674,7 @@ fn test_an_ambiguous_fixture_is_unknown_variant_drift() {
             parse: v1.parse,
         },
         Variant {
-            id: "v2",
+            id: "v9",
             recognise: v1.recognise,
             parse: v1.parse,
         },
@@ -638,7 +687,7 @@ fn test_an_ambiguous_fixture_is_unknown_variant_drift() {
     assert_eq!(
         error,
         VariantError::UnknownVariant {
-            matched: vec!["v1", "v2"]
+            matched: vec!["v1", "v9"]
         }
     );
     assert_eq!(error.error_class(), "unknown_variant");
@@ -694,7 +743,8 @@ fn test_drift_in_a_known_variant_records_no_partial_window() {
         (
             AnthropicOauthUsage,
             parse(body!("anthropic.oauth_usage", "v1.json")),
-            6,
+            // Six windows and the 5-hour-limit marker (AL48).
+            7,
             vec!["limits", "0", "percent"],
             None,
             FieldClass::MissingField,
@@ -756,6 +806,14 @@ fn test_drift_in_a_known_variant_records_no_partial_window() {
             parse(body!("zai.quota_limit", "v1.json")),
             3,
             vec!["data", "limits", "2", "percentage"],
+            None,
+            FieldClass::MissingField,
+        ),
+        (
+            MinimaxRemains,
+            parse(body!("minimax.remains", "v1.json")),
+            2,
+            vec!["model_remains", "1", "end_time"],
             None,
             FieldClass::MissingField,
         ),
@@ -936,5 +994,78 @@ proptest! {
             let replaced = with_values_replaced(&input, &mut rng);
             prop_assert_eq!(replaced.matching(), vec![variant], "{} (seed {})", name, seed);
         }
+    }
+}
+
+/// Milestone AL50: the Anthropic body (`v1`, `v2`) and the claude.ai page
+/// JSON (`claude_json_v1`, `claude_json_v2`) each read a fixture through
+/// exactly one variant of their surface. The `v2` anchors exclude `v1`'s, so
+/// a body with `five_hour` (or `seven_day`) and a `limits[]` stays `v1`.
+#[test]
+fn test_al50_every_anthropic_fixture_matches_exactly_one_variant() {
+    use ah_cred_test_server::browser_usage::{
+        claude_usage_json, claude_usage_json_limits_empty, claude_usage_json_limits_only,
+        claude_usage_json_verified,
+    };
+    let anthropic = UsageEndpoint::AnthropicOauthUsage;
+    let claude = BrowserService::Claude;
+    assert_eq!(anthropic.variant_ids(), vec!["v1", "v2"]);
+    assert_eq!(
+        claude.variant_ids(),
+        vec!["claude_json_v1", "claude_json_v2", "claude_dom_meters_v1"]
+    );
+    // The mixed case: `five_hour` and a `limits[]` with only `v2` kinds.
+    let mut mixed = parse(body!("anthropic.oauth_usage", "v2.json"));
+    mixed["five_hour"] = json!({"utilization": 3.0, "resets_at": null});
+    let cases = [
+        (
+            "v1",
+            Input::Body(anthropic, parse(body!("anthropic.oauth_usage", "v1.json"))),
+        ),
+        ("v1", Input::Body(anthropic, mixed.clone())),
+        (
+            "v2",
+            Input::Body(anthropic, parse(body!("anthropic.oauth_usage", "v2.json"))),
+        ),
+        (
+            "v2",
+            Input::Body(
+                anthropic,
+                parse(body!("anthropic.oauth_usage", "v2_empty.json")),
+            ),
+        ),
+        (
+            "claude_json_v1",
+            Input::PageJson(claude, claude_usage_json()),
+        ),
+        (
+            "claude_json_v1",
+            Input::PageJson(claude, claude_usage_json_verified()),
+        ),
+        ("claude_json_v1", Input::PageJson(claude, mixed)),
+        (
+            "claude_json_v2",
+            Input::PageJson(claude, claude_usage_json_limits_only()),
+        ),
+        (
+            "claude_json_v2",
+            Input::PageJson(claude, claude_usage_json_limits_empty()),
+        ),
+    ];
+    for (variant, input) in &cases {
+        assert_eq!(input.matching(), vec![*variant], "{input:?}");
+        let (read, _) = input.read().unwrap_or_else(|error| panic!("{input:?}: {error}"));
+        assert_eq!(read, *variant);
+    }
+    // Neither anchor set: no `limits` array (or not an array) is unknown.
+    for body in [json!({"limits": {"session": 1}}), json!({"invented": []})] {
+        assert!(
+            Input::Body(anthropic, body.clone()).matching().is_empty(),
+            "{body}"
+        );
+        assert!(
+            Input::PageJson(claude, body.clone()).matching().is_empty(),
+            "{body}"
+        );
     }
 }

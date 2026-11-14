@@ -37,6 +37,11 @@ User onboarding configures Agent Harbor for first-time use with a **login-first,
    `completed_at`, `version`) to the configuration file and sealing any newly imported local
    credentials into the vault
 
+☐ Planned (approved 2026-11-03 by Zahary Karadjov): a required step before the
+completion metadata is written names the Manager, then optionally sets up voice
+(the say-it check, voice enrollment and the always-on offer). See
+[Manager Name and Voice Setup](#manager-name-and-voice-setup).
+
 Steps 1 and 2 replace what used to be an explicit executor-enrollment ceremony, and placing them
 **before** tool and credential setup ensures that signing in on a second workstation (or after a
 reinstall) immediately pulls the user's existing coding-agent credentials and browser sessions from
@@ -78,22 +83,30 @@ version = "0.1.0"
 ```
 
 `ah_core::onboard::is_onboarding_completed()` returns `true` when `[onboarding].completed == true`
-in the resolved configuration. For backwards compatibility with configurations written before the
+in the user configuration file. For backwards compatibility with configurations written before the
 `[onboarding]` table was persisted, if `[general].agents` is non-empty and `[onboarding].completed`
 is absent, the configuration is treated as already onboarded unless the user explicitly invokes
 `ah onboard`.
+
+Only the wizard's final save (`ah onboard` completing, which persists the selections together with
+the record) and `POST /api/onboard/complete` record completion. `POST /api/onboard/select-tools`
+saves selections mid-wizard without recording completion, so a wizard abandoned after that save is
+offered again on the next launch. Such a save writes `[onboarding].completed = false` when the file
+has no completion record and was not already onboarded: otherwise the backwards-compatibility rule
+above would read the agents it just wrote as a finished run. A save never changes a record that is
+already present.
 
 ### Automatic CLI Trigger
 
 When a user invokes `ah` with an interactive user-facing entrypoint:
 
 - `ah` (no subcommand — default `tui` or `webui` entrypoint),
-- `ah tui`, or
+- `ah tui` (without a subcommand), or
 - `ah webui`,
 
 and **all** of the following hold:
 
-1. `is_onboarding_completed(&config_result)` is `false`,
+1. `is_onboarding_completed()` is `false`,
 2. `stdin` and `stdout` are interactive terminals (`std::io::IsTerminal`),
 3. `--non-interactive` and `--json` are **not** passed, and
 4. `AH_SKIP_ONBOARDING` is not set to a truthy value (`1` or `true`),
@@ -108,7 +121,9 @@ requiring the user to re-run `ah`. If the user cancels the onboarding wizard (`E
 > `ah server`, `ah daemon`, `ah config`, `ah lint`, `ah credentials`, etc.) and any invocation with
 > `--non-interactive`, `--json`, or non-TTY stdio **never** auto-trigger the interactive onboarding
 > wizard, ensuring scripts, CI harnesses, and remote daemon spawns never hang waiting for terminal
-> input.
+> input. The `ah tui` subcommands (`ah tui dashboard`, `ah tui acp-client`) are direct subcommands
+> too: Agent Harbor runs them inside multiplexer panes (an agent launch spawns `ah tui acp-client`),
+> where a wizard would stand in front of the dashboard or agent the user started.
 
 ### Automatic Desktop App & WebUI Trigger
 
@@ -273,7 +288,9 @@ pub struct EnrollmentSummary {
 }
 
 /// The modes a user may switch on this computer. Onboarding asks about the
-/// first two; the rest are reachable from settings and the Tier-1 launcher.
+/// first two in the run-modes step and about `AlwaysOnVoice` in the Manager
+/// name and voice step; `QuickLaunchShortcuts` is reachable from settings and
+/// the Tier-1 launcher.
 pub enum ResidentMode {
     Autostart,          // "Start Agent Harbor automatically when this computer starts"
     AcceptRemoteTasks,  // "Let me start tasks on this computer from anywhere"
@@ -306,6 +323,15 @@ pub enum ModeUnavailable {
     NotSignedIn,
     /// Tenant policy withholds the capability (e.g. `executor.self_enroll`).
     PolicyDenied { detail: String },
+    /// `AlwaysOnVoice` only: this computer has no background process to host
+    /// the microphone listener. Rendered "Needs the Agent Harbor desktop app".
+    ListenerNotInstalled,
+    /// `AlwaysOnVoice` only: no workspace has a Manager name yet
+    /// (`voice.desktop.leader` resolves to nothing), so there is no name to
+    /// listen for. Rendered "Name your Manager first". Choosing the disabled
+    /// control opens the Manager name step instead of switching the mode
+    /// (MN-Q14, decided 2026-11-04 by Zahary Karadjov).
+    NoManagerName,
 }
 
 pub struct DetectedBrowserProfile {
@@ -449,20 +475,23 @@ Exposed by `ah-rest-server` at `/api/onboard/*`:
 }
 
 // GET /api/onboard/sign-in/status?flow_id=01JB…
-// Response (once sign-in completes, immediately pulls vault + refreshes detection):
+// Response (once sign-in completes, immediately pulls vault + refreshes detection).
+// The same camelCase connection block as `platformConnection` in GET /api/onboard/status:
 {
-  "signed_in": true,
+  "signedIn": true,
   "account": "alice@example.com",
   "enrollment": {
     "state": "connected",
-    "executor_id": "byo-9f2c…-alice-mbp",
-    "fleet_size": 4
+    "executorId": "byo-9f2c…-alice-mbp",
+    "fleetSize": 4
   },
-  "vault_sync": {
+  "vaultSync": {
     "synced": true,
-    "synced_agents": ["codex", "claude-code"],
-    "synced_browser_profiles": ["default"],
-    "synced_services": ["ChatGPT", "Claude"]
+    "syncedAgents": ["codex", "claude-code"],
+    "syncedBrowserProfiles": ["default"],
+    "syncedServices": ["ChatGPT", "Claude"]
+    // "error": "…" — present when the pull was incomplete (vault locked,
+    // relay unreachable, awaiting approval on another device); never fatal
   }
 }
 
@@ -488,9 +517,10 @@ platform session and enrolls the host, and the onboarding backend immediately
 executes a vault pull (`VaultSyncClient::sync_once(..., SyncDirection::Pull)`) and
 materializes synced credentials (`vault_bridge::materialize_into_registry`) and
 synced browser profiles (`vault_bridge::materialize_browser_profiles_from_vault`).
-`sign-in/status` reports both the fleet enrollment state and the `vault_sync`
-summary so subsequent onboarding steps skip importing credentials that were
-already synced from the user's account.
+`sign-in/status` reports both the fleet enrollment state and the `vaultSync`
+summary (`VaultSyncSummary`, absent until the pull after sign-in has finished)
+so subsequent onboarding steps skip importing credentials that were already
+synced from the user's account.
 
 **Request/Response Examples:**
 
@@ -708,9 +738,16 @@ skipped in Steps 4 and 5.
      - Synced browser profiles and AI service session cookies
        (`vault_bridge::materialize_browser_profiles_from_vault`) into
        `~/.local/share/agent-browser-profiles/`.
-  3. Onboarding **re-runs** `detect_agents()`, `detect_browser_profiles()`, and `detect_modes()`
-     against the freshly materialized state and recomputes `StepPlan` so Steps 4 and 5 reflect the
-     synced vault!
+  3. Onboarding **re-runs** `detect_agents()` and `detect_browser_profiles()` against the freshly
+     materialized state, re-derives the resident modes (the run-modes step was probed while the
+     machine was signed out, and `not-signed-in` is the one unavailability reason a sign-in clears,
+     so that reason is cleared; platform support, management and policy do not change with a
+     sign-in), and recomputes `StepPlan` so Steps 2, 4 and 5 reflect the synced vault. Newly synced
+     agents are pre-selected; an agent the user had already deselected stays deselected. The
+     connect step keeps its place as Step 1 in the recomputed plan, and is not revisited by
+     Backspace once its sign-in has succeeded.
+  4. While the pull and the re-detection run, the step shows "✓ Signed in" and "Syncing your
+     account's credentials and browser sessions…" rather than the device-grant prompt.
 - On success the wizard shows what the user just gained, including synced credentials:
 
   ```text
@@ -768,10 +805,12 @@ was previously unset.
 
 **What these are, mechanically.** Neither checkbox installs software. The
 service artifacts were laid down by the installer or the OS package, with the
-privileges that step already had; these toggles activate _modes_ of
-already-installed software — a per-user login registration and a data row
-respectively. The full model, including the modes onboarding does **not** ask
-about (quick-launch shortcuts, always-on voice), is in
+privileges that step already had, including the per-user startup service; these
+toggles activate _modes_ of already-installed software — the run-at-startup
+setting and a data row respectively. The full model, including the mode
+onboarding does **not** ask about (quick-launch shortcuts) and always-on voice,
+which the [Manager name and voice step](#manager-name-and-voice-setup) offers,
+is in
 [Auto-Daemonization.md](Auto-Daemonization.md) §_Resident modes_.
 
 **Both are checked by default.** The first because a machine that silently stops
@@ -782,10 +821,17 @@ much of a fleet if the machine they are sitting at contributes nothing to it.
 
 **Behavior — "Start Agent Harbor automatically":**
 
-- Confirming with the box checked calls `set_mode(Autostart, true)`, which
-  writes the per-user login registration (LaunchAgent / `systemd --user` unit /
-  `HKCU\…\Run` entry) through the same three backends
-  `crates/ah-background/src/autostart.rs` already implements for the Tier-1 launcher.
+- Confirming with the box checked calls `set_mode(Autostart, true)`
+  (`ah server autostart enable`), which sets `daemon.autostart = true`; with
+  it unchecked, `set_mode(Autostart, false)` (`ah server autostart disable`)
+  sets it to `false`. Either answer leaves the per-user startup service
+  (LaunchAgent / `systemd --user` unit / `HKCU\…\Run` entry) registered,
+  registering it first through the backends
+  `crates/ah-background/src/autostart.rs` already implements where the
+  installer did not. The setting decides whether that service starts a daemon
+  at login (product-owner decision of 2026-11-04,
+  [Auto-Daemonization.md](Auto-Daemonization.md) §_Toggling afterwards_).
+  Signing in during Step 1 does not change it.
 - **No elevation, ever.** If a platform offers no non-elevating per-user
   registration, `detect_modes()` reports it `unsupported`, the checkbox is
   omitted, and the step counter adjusts. It is never degraded into a sudo
@@ -821,7 +867,7 @@ its phrasing is normative rather than a copywriting detail:
   ([Executor-Enrollment.md §2.4.5](Executor-Enrollment.md#245-authorization-self-enrolling-your-own-machine-is-not-an-admin-action)),
   and stating it is what makes the checked-by-default choice defensible.
 - **Do not name the mechanism.** No "executor", "enrollment", "SVID", or
-  "QUIC". Those are real and specified, and they belong in `ah enroll status`
+  "QUIC". Those are real and specified, and they belong in `ah login status`
   and the fleet view — not in a consent checkbox.
 
 **Failure handling:** a failed registration or a failed reconciliation is
@@ -837,11 +883,11 @@ autostart = true
 accept-remote-tasks = true
 ```
 
-Both keys record the user's **intent**. For `autostart` the platform
-supervisor's own registration is the source of truth for whether it is in
-effect, reported by `ah server autostart status`; for `accept-remote-tasks` the
-live enrollment state is, reported by `ah server remote-tasks status` and
-`ah enroll status`.
+Both keys record the user's choice. `autostart` is the run-at-startup setting
+the startup service reads at login; `ah server autostart status` reports it
+together with the registration the platform supervisor holds. For
+`accept-remote-tasks` the live enrollment state is reported by
+`ah server remote-tasks status` and `ah login status`.
 
 #### Step 3: Terminal Multiplexer Selection (Mandatory)
 
@@ -953,6 +999,12 @@ multiplexer = "zellij"
 
 1. `detect_agents()` checks the Agent Harbor credential registry (`accounts.toml` + `keys/`) first,
    which Step 1's post-login vault sync just populated via `vault_bridge::materialize_into_registry`.
+   It reads the registry and the vault sync ledger (`vault/sync-state.toml`) in the credentials
+   directory the configuration names (`[credentials] storage-path`, else `$AH_HOME/credentials`,
+   else the user configuration directory's `credentials/`; [Configuration.md](Configuration.md)),
+   the same directory the sign-in sync and the imports write. `ah onboard` passes its own
+   resolution (`detect_agents_in`); the REST status endpoint resolves the discovered system and
+   user files.
 2. Any installed agent that already has a valid credential in the synced vault (`VaultSynced`) or
    local registry (`LocalRegistry`) is marked `authenticated = true`, `already_synced = true`, and
    **automatically pre-selected**.
@@ -967,8 +1019,19 @@ multiplexer = "zellij"
    - If no local system credentials exist (`CredentialSource::None`), the user can authenticate via
      the provider web flow (`a`) or skip that agent.
 5. Multi-select with Space bar (checkboxes); at least one authenticated agent must be selected to
-   proceed.
+   proceed. The cursor rests on every installed agent, including one that is not authenticated yet
+   (so `a` can reach it), and skips agents that are not installed; Space toggles only selectable
+   agents.
 6. Backspace returns to Step 3.
+7. `i` and `a` act on the agent under the cursor, with the account name `default`. Pressing either
+   on an agent with `already_synced == true` starts nothing and says the agent is already synced
+   (or already held); `i` on an agent without local system credentials says so and points at `a`.
+   While an import or provider authentication runs, the wizard **releases the terminal** (leaves
+   the alternate screen and raw mode) and takes it back afterwards: both run the `ah credentials`
+   code, which may print its report, ask for the vault passphrase when the vault cannot be unlocked
+   without one, or explain the browser window it opened, and none of that can happen inside the
+   raw-mode alternate screen. On return the agents are re-detected, an agent that is now selectable
+   is selected, and the step shows the outcome (or the error) under the list.
 
 **Authentication Workflow (for Unsynced Agents Only):**
 
@@ -1100,6 +1163,8 @@ after Step 1 (Connect & Vault Sync) completes:
    vault-synced agents pre-selected and their local credential import skipped).
 5. **Step 5 (Browser Credential Migration):** Shown only when local browser profiles have AI
    service cookies that are **not** already present in the synced agent browser profile.
+6. **Step 6 (Manager Name and Voice Setup):** Always shown in TUI onboarding; naming the Manager is
+   required ([Manager Name and Voice Setup](#manager-name-and-voice-setup)).
 
 Because Step 1's vault sync can materialize browser profiles that cover all local browser cookies,
 `StepPlan` recomputes the remaining step count immediately after Step 1 settles.
@@ -1116,8 +1181,9 @@ After selections are confirmed, the wizard shows a completion screen:
 │                                                      │
 │                                                      │
 │     Agent Harbor Account                             │
-│        alice@example.com — 4 machines in your fleet  │
-│        2 agent credentials & 1 browser profile synced│
+│        alice@example.com                             │
+│        2 agent credentials & 1 browser profile       │
+│        synced from your vault                        │
 │                                                      │
 │     This Computer                                    │
 │        Starts automatically · accepts remote tasks   │
@@ -1130,7 +1196,8 @@ After selections are confirmed, the wizard shows a completion screen:
 │        Codex (synced from vault)                     │
 │                                                      │
 │     Browser Credentials                              │
-│        Already synced from vault (0 local migrated)  │
+│        Already synced from vault: ChatGPT, Claude    │
+│        No local cookies migrated                     │
 │                                                      │
 │  Next steps:                                         │
 │     Run `ah tui`                                     │
@@ -1140,6 +1207,12 @@ After selections are confirmed, the wizard shows a completion screen:
 │  Press any key to exit...                            │
 └──────────────────────────────────────────────────────┘
 ```
+
+The account section appears only on a signed-in machine. When the vault pull after sign-in (or
+before the wizard, on a re-run) did not complete, it adds `Vault not fully synced: <reason>`
+instead of claiming a sync. The browser section lists the AI services local browsers hold that
+the vault already synced, then what was migrated (`N cookies migrated, M skipped`, and any
+warnings), or `No local cookies migrated`.
 
 **Post-Wizard Output:**
 
@@ -1156,6 +1229,35 @@ Next steps: Run `ah tui`
 When onboarding was triggered automatically on first use of `ah`, `ah tui`, or `ah webui`, exiting
 the completion screen immediately launches the requested TUI or WebUI session.
 
+#### Admin-enforced (pinned) values
+
+An administrator may pin a key onboarding writes — `multiplexer`, `agents`,
+`daemon.autostart`, `sign-in-skipped` (all under `[general]` or their own
+table) or `remote-server` — in a scope below the user's (the system file, a
+database org or team layer; [Configuration → Admin-enforced
+values](Configuration.md#admin-enforced-values)). The merge would discard a
+user value for such a key, so onboarding checks every write against the pins
+of the configuration `ah` loads and **does not write** a pinned one. After the
+wizard it says so for each, and claims success only for what was saved:
+
+```text
+
+Configuration saved to /Users/name/.config/agent-harbor/config.toml
+Not saved: Cannot save 'multiplexer' in user scope: it is enforced by the system scope's pin on 'multiplexer', which a user value cannot override. The admin-enforced value is in effect.
+
+Onboarding is finished, but the settings listed as not saved above were not changed.
+Next steps: Run `ah tui`
+```
+
+`Configuration saved to …` is printed only for a file that was written (none,
+when every answer was pinned), and a write that failed is listed the same way
+(`Not saved: could not record …`). `POST /api/onboard/select-tools` refuses a
+pinned selection with `409 Conflict` carrying the same message and writes
+nothing, since its response cannot report a partial save.
+
+Known gap: the wizard still offers the choice for a pinned key; it does not
+yet show the enforced value in its place.
+
 **Implementation:** `crates/ah-cli/src/onboard/wizard.rs` - `render_complete()`
 
 ### Re-Running Behavior
@@ -1163,8 +1265,12 @@ the completion screen immediately launches the requested TUI or WebUI session.
 Running `ah onboard` after initial configuration exists:
 
 - Reads existing config and pre-selects previous choices
-- If already signed in, runs a non-blocking vault pull before entering the wizard so any credentials
-  added on other machines are reflected immediately, and skips Step 1 (Connect)
+- If already signed in, runs a best-effort vault pull with the stored platform session before
+  detection and before entering the wizard, so any credentials added on other machines are
+  reflected immediately, and skips Step 1 (Connect). The pull never fails onboarding: a locked
+  vault, an unreachable relay, or a pull that does not finish within 30 seconds is recorded in the
+  connection's `vault_sync.error`, shown on the completion screen, and the wizard falls back to
+  local detection
 - Multiplexer: Pre-selected with ◉ indicator
 - Agents: Previously selected and vault-synced agents have ☑ checkboxes
 - User can change selections freely
@@ -1204,11 +1310,19 @@ The Electron GUI wizard provides a graphical onboarding experience for users who
 
 ### Wizard Module Structure
 
-**Location:** `electron-app/src/main/onboarding-wizard/` (and commercial WebUI onboarding components)
+**Location:** `electron-app/src/main/onboarding-wizard/` (main process) and
+`electron-app/src/renderer/onboarding/` (renderer). The WebUI's own
+`onboarding` route is a different wizard — the commercial organization sign-up
+flow — and does not implement this section.
 
 **Files:**
 
 - `wizard-state.ts` - Step management, state persistence (electron-store)
+- `step-plan.ts` - The login-first step plan, navigation and "Step X of Y"; the
+  one source both the main process and the renderer's header read
+- `fleet-steps.ts` - The connect and run-modes decisions
+- `vault-sync-steps.ts` - Vault-sync wording, sign-in polling, agent badges and
+  pre-selection, browser-session offers
 - `wizard-window.ts` - Dedicated wizard window (separate from main window)
 - `wizard-api-client.ts` - REST API client for backend calls
 - **Renderer components (SolidJS):**
@@ -1225,26 +1339,45 @@ The Electron GUI wizard provides a graphical onboarding experience for users who
 
 The wizard adapts based on platform, login/vault-sync state, and existing configuration:
 
-| Step                        | Platform | Condition                                                          | Skippable                 |
-| --------------------------- | -------- | ------------------------------------------------------------------ | ------------------------- |
-| 1. Welcome                  | All      | Always shown                                                       | No                        |
-| 2. Connect Account & Sync   | All      | If no platform session exists                                      | Yes (recommended)         |
-| 3. Run Modes                | All      | If either resident-mode control is available                       | Yes (both default **on**) |
-| 4. System Setup             | macOS    | If daemon not installed OR CLI symlink missing                     | No                        |
-| 5. FSKit Activate           | macOS    | If extension not activated                                         | No                        |
-| 6. Agent Setup              | All      | Always shown (pre-selects vault-synced agents, skips their import) | No                        |
-| 7. Browser Cookie Migration | All      | If local browser profiles have AI cookies not yet in synced vault  | Yes (optional)            |
-| 8. Completion               | All      | Always shown                                                       | No                        |
+| Step                        | Platform | Condition                                                                    | Skippable                 |
+| --------------------------- | -------- | ---------------------------------------------------------------------------- | ------------------------- |
+| 1. Welcome                  | All      | Always shown                                                                 | No                        |
+| 2. Connect Account & Sync   | All      | If no platform session exists and no skip is recorded (see below)            | Yes (recommended)         |
+| 3. Run Modes                | All      | If either resident-mode control is available                                 | Yes (both default **on**) |
+| 4. System Setup             | macOS    | If daemon not installed OR CLI symlink missing                               | No                        |
+| 5. FSKit Activate           | macOS    | If extension not activated                                                   | No                        |
+| 6. Agent Setup              | All      | Always shown (pre-selects vault-synced agents, skips their import)           | No                        |
+| 7. Browser Cookie Migration | All      | If local browser profiles have AI cookies not yet in synced vault            | Yes (optional)            |
+| 8. Manager Name & Voice     | All      | Always shown ([Manager Name and Voice Setup](#manager-name-and-voice-setup)) | No (voice parts optional) |
+| 9. Completion               | All      | Always shown                                                                 | No                        |
+
+Step 8 is not in the wizard yet: [Manager Name and Voice Setup](#manager-name-and-voice-setup)
+is planned, and until it is implemented the wizard goes from Step 7 (or the
+last step before it that runs) to Completion, and every count below is one
+lower.
+
+The connect step is not offered when `GET /api/onboard/status` carries no
+`platformConnection` block. The server leaves the block out when it has no
+onboarding backend (its sign-in endpoints then refuse) or could not resolve
+the connection, rather than report `signedIn: false` for a machine that may
+already be signed in; the wizard does not ask what the server cannot tell.
 
 **Progress Indicator:**
 
 Displays "Step X of Y" where Y is calculated dynamically based on platform and skip conditions (and updated after Step 2's vault sync if synced browser sessions make Step 7 unnecessary).
 
+The plan is the wizard's one record of which steps run. Whether Step 2 is asked
+is decided once per run, so Step 2 keeps its number after its own sign-in.
+When the wizard re-reads the status (after the sign-in, an import or a
+migration), only steps still ahead of the current one are re-decided: a step
+the user is on or has passed keeps its number. "Back" passes over a Step 2
+whose sign-in succeeded, as Backspace does in the TUI.
+
 Example:
 
-- macOS (fresh install, local browser has unsynced cookies): "Step 1 of 8", ..., "Step 8 of 8"
-- macOS (user signs in at Step 2 and vault sync already covers all browser cookies, daemon installed by pkg): skips Daemon and Browser Migration → "Step 1 of 6", ..., "Step 6 of 6"
-- Linux (user signs in at Step 2, vault sync covers browser cookies): skips macOS steps and Browser Migration → "Step 1 of 5", ..., "Step 5 of 5"
+- macOS (fresh install, local browser has unsynced cookies): "Step 1 of 9", ..., "Step 9 of 9"
+- macOS (user signs in at Step 2 and vault sync already covers all browser cookies, daemon installed by pkg): skips Daemon and Browser Migration → "Step 1 of 7", ..., "Step 7 of 7"
+- Linux (user signs in at Step 2, vault sync covers browser cookies): skips macOS steps and Browser Migration → "Step 1 of 6", ..., "Step 6 of 6"
 
 ### Step-by-Step Details
 
@@ -1307,16 +1440,29 @@ skips directly to Step 3.
    sign-in page (the same primitive and profile rules as
    §_Provider Auth Windows and Browser Profiles_); in `device-code` mode the
    wizard displays the verification URL and user code with a copy button.
-3. Renderer polls `GET /api/onboard/sign-in/status` until `signed_in` or the
-   flow expires, showing a spinner and a "Cancel" affordance.
+3. Renderer polls `GET /api/onboard/sign-in/status` (once a second) until
+   `signedIn` or the flow expires, showing a spinner and a "Cancel"
+   affordance. The prompt carries no expiry, so the wizard bounds the wait at
+   10 minutes, the life of the device codes the platform issues. `signedIn`
+   alone does not end the wait: `vaultSync` is absent until the post-sign-in
+   pull finishes, and meanwhile the step shows "✓ Signed in" and "Syncing your
+   account's credentials and browser sessions…", as the TUI's Step 1 does. A
+   pull that has not reported after 30 seconds (the TUI's pre-wizard pull
+   bound) no longer holds the step; the wizard re-reads the status and moves
+   on.
 4. As soon as sign-in completes, the backend unlocks the vault (using OS keystore / passkey /
    passphrase) and executes `sync_account_vault_after_sign_in()`, pulling and materializing all
    synced agent credentials (`accounts.toml` + `keys/`) and browser session bundles (`default` and
    named Agent Browser Profiles).
-5. On success, the step swaps to a confirmation panel reporting the account, the fleet state, and
-   the vault sync summary:
+5. On success, the wizard re-reads `GET /api/onboard/status` and
+   `GET /api/onboard/browser-profiles`, recomputing the plan, and the step
+   swaps to a confirmation panel with a "Continue" button reporting the
+   account, the fleet state, and the vault sync summary:
    - `Signed in as <account> — this machine joined your fleet (N machines connected).`
-   - `Synced M agent credentials (Codex, Claude Code) and K browser sessions from your vault.`
+   - `Synced M agent credentials (Codex, Claude Code) and K browser profiles from your vault.`
+     K counts browser profiles, as the TUI's line and the completion screen
+     do. A `vaultSync.error` is shown as a warning beside it, never as a
+     failed sign-in: the later steps still offer the local imports.
 6. If `enrollment.state` is `denied`, show the policy explanation
    (see the TUI step above) and continue; sign-in and vault sync still succeeded.
 7. If `enrollment.state` is `connecting` after ~10 s, continue anyway and let
@@ -1576,7 +1722,9 @@ credential imports.
   **Status Indicators:**
   - **Synced from Vault ✓** (`credential_source == "vault-synced"`, green): Agent installed and credentials already synchronized from the user's vault; **Import Credentials** is hidden/skipped automatically
   - **Authenticated ✓** (`credential_source == "local-registry"`, green): Agent installed and credentials already present in local AH registry; **Import Credentials** is hidden/skipped automatically
-  - **Not authenticated**: Agent installed but not yet in Agent Harbor's credential registry
+  - **Not authenticated**: Agent installed but not yet in Agent Harbor's credential registry. A
+    `system-importable` agent is reported `authenticated` (its own login works), so it can be
+    selected, but it is not pre-selected; importing it is what makes it Agent Harbor's.
   - **Not installed** (gray): Agent binary not found on system
 
 - **Action Buttons (Per Unsynced Agent Only):**
@@ -1590,7 +1738,8 @@ credential imports.
   - **Authenticate**: Shown when `already_synced == false` (or as secondary "Add another account"
     action):
     - Starts `ah credentials reauth <account> --method web --browser-profile <profile>` through
-      `POST /api/onboard/reauth-provider`
+      `POST /api/onboard/reauth-provider`; the wizard uses the account name `default` and the
+      `default` browser profile, as the TUI's `a` does
     - Shows a provider-auth browser window when the user is not logged in or a 2FA/CAPTCHA/account
       selection step is required
 
@@ -1603,8 +1752,11 @@ credential imports.
 
 1. On load: Call `GET /api/onboard/status` to populate the agent list (which reflects any
    credentials materialized during Step 2's vault sync)
-2. Pre-select agents that are already authenticated (`already_synced == true`)
-3. User toggles checkboxes to select agents
+2. Pre-select agents that are already authenticated (`already_synced == true`), plus the agents the
+   saved configuration selected
+3. User toggles checkboxes to select agents. When the list is re-read (after an import or an
+   authentication), the user's choices stand: only an agent that became synced in that re-read is
+   newly ticked, and one the user unticked stays unticked
 4. For agents not yet synced (`already_synced == false`):
    - **Import Credentials** button: Calls `POST /api/onboard/import-credentials`, which imports the
      local credential into `accounts.toml` and seals it into the vault (`seal_account_after_store`)
@@ -1614,7 +1766,7 @@ credential imports.
    - **Authenticate** button: Opens agent's authentication flow via `POST /api/onboard/reauth-provider`
 5. User clicks "Continue": Validate at least one agent selected
 6. Call `POST /api/onboard/select-tools` with selected agent list
-7. Proceed to Step 7 (if unsynced browser cookies exist) or Step 8 (Completion)
+7. Proceed to Step 7 (if unsynced browser cookies exist) or Step 8 (Manager Name & Voice)
 
 **Credential Import Details:**
 
@@ -1686,11 +1838,22 @@ cookies are already covered by synced vault browser profiles, **this step is ski
 
 1. Displays discovered browser profiles and highlights only unsynced AI services (while noting any
    services already synced from the vault).
-2. Confirming calls `POST /api/onboard/migrate-cookies` for selected profiles, which migrates only
-   unsynced service cookies and seals the updated browser profile into the vault.
-3. "Skip" advances directly to Step 8 (Completion).
+2. No profile is chosen up front. "Migrate selected" calls `POST /api/onboard/migrate-cookies`
+   for the chosen profiles, which migrates only unsynced service cookies and seals the updated
+   browser profile into the vault. A profile whose every session is already synced is never sent.
+   The step reports the cookies written and any warnings, then offers "Continue".
+3. "Skip" advances directly to Step 8 (Manager Name & Voice), or to Completion while Step 8 is not
+   implemented.
 
-#### Step 8: Completion Screen
+#### Step 8: Manager Name & Voice
+
+The GUI form of [Manager Name and Voice Setup](#manager-name-and-voice-setup):
+the Category and Name dropdowns on one screen, with the default selection and
+"Let me choose my own name" as the Name list's last entry (MN-Q18), where to
+save the name, then the optional say-it check, voice enrollment and always-on
+offer. "Next" confirms the selected name; the step has no "Skip" button.
+
+#### Step 9: Completion Screen
 
 **Purpose:** Confirm setup complete and suggest next actions.
 
@@ -1722,6 +1885,13 @@ cookies are already covered by synced vault browser profiles, **this step is ski
 - **Buttons:**
   - "Launch Agent Harbor" (primary action, calls `POST /api/onboard/complete` and opens main window)
   - "Close" (secondary action, calls `POST /api/onboard/complete` and closes wizard window)
+
+The account line reads `<account> (M agent credentials & K browser profiles synced)`, followed by
+`Vault not fully synced: <error>` when the pull reported one; a machine that is not signed in has no
+account section. A selected agent is marked `(synced from vault)` when the vault provided its
+credential and `(authenticated)` otherwise. If `POST /api/onboard/complete` fails, the wizard stays
+open with the reason rather than closing: closing would bring it back on the next launch with no
+explanation.
 
 **Behavior:**
 
@@ -1799,8 +1969,10 @@ The wizard launches automatically when:
 
 ```typescript
 interface WizardState {
-  currentStep: number;
-  totalSteps: number;
+  currentStep: WizardStep; // 'welcome' | 'connect-account' | 'run-modes' | ... | 'completion'
+  steps: WizardStep[]; // the plan "Step X of Y" is read from
+  totalSteps: number; // steps.length
+  askConnect: boolean; // decided once per run
   completed: boolean;
   completedAt?: string;
   signInAttempted: boolean;
@@ -1825,6 +1997,326 @@ interface WizardState {
 
 - Canonical completion marker stored in `~/.config/agent-harbor/config.toml` (`[onboarding].completed = true`)
 - Transient GUI step state stored in electron-store (JSON file in app data directory) and survives app restarts
+
+---
+
+<a id="manager-name-and-voice-setup"></a>
+
+## Manager Name and Voice Setup (☐ planned, approved 2026-11-03 by Zahary Karadjov)
+
+<!-- cspell:words Vega Onyx Bonny Wiggles -->
+
+_Status:_ ☐ planned, not implemented. The operator, Zahary Karadjov, approved
+this section on 2026-11-03 with the answers recorded under
+[Decisions for this step](#manager-name-onboarding-decisions) (drafted for
+VMP-M9 of
+[2026-11-02-Voice-Mode-Prototypes](../milestones/2026-11-02-Voice-Mode-Prototypes.milestones.org)).
+The scope choice in step 1 was written on 2026-11-04 to carry out the answer
+to MN-Q8 and awaits the operator's review. Suggesting all the admitted names
+now was decided 2026-11-04 by Zahary Karadjov (MN-Q17); there were 20 then,
+and 17 since MN-Q19 (decided 2026-11-12 by Zahary Karadjov) removed Hermes,
+Onyx and Marbles. How step 1 offers them, the Category and Name dropdowns
+with a default selection the user confirms, is MN-Q18 (decided 2026-11-03 and 2026-11-06 by Zahary Karadjov);
+it replaced the 2026-11-04 wording, which showed the pool as a grid grouped by
+style with nothing preselected. MN-Q18 supersedes no earlier decision: MN-Q10
+still holds, because the default selection is not a configuration default.
+The default name itself, Vega, was confirmed 2026-11-12 by Zahary Karadjov.
+The questions raised while writing it (MN-Q14 to MN-Q17) were decided
+2026-11-04 by Zahary Karadjov; [Onboarding without a person to answer](#manager-name-non-interactive)
+carries out MN-Q15.
+
+This step asks the user to name their Manager and to set up voice. The rules
+it applies are in
+[Voice-Channel.md → Manager Name, Wake Detection and Voice Enrollment](Voice-Channel.md#manager-name-and-voice-enrollment):
+what the name is used for, the vetting rules, the suggestion pool, the say-it
+check, voice enrollment and several Manager names. This section defines only
+the flow. The decisions referred to as `MN-Q1` to `MN-Q9`, `MN-Q12`, `MN-Q14`,
+`MN-Q16` and `MN-Q17` are recorded there, and `MN-Q10`, `MN-Q11`, `MN-Q13`,
+`MN-Q15` and `MN-Q18` [below](#manager-name-onboarding-decisions).
+
+### Place in the wizards
+
+The step comes after Browser Credential Migration and before the Completion
+Screen: TUI step 6 ([Step Numbering](#step-numbering)) and GUI step 8
+([GUI Wizard Flow](#wizard-flow-1)). `StepPlan` and the GUI's "Step X of Y" count it.
+Naming the Manager is required and cannot be skipped (MN-Q10); its later parts
+(the say-it check, voice enrollment and the always-on offer) are optional. As
+with every other step, the logic is in the shared `ah-core` backend and the GUI
+reaches it through the onboarding REST API
+([Architecture: Shared Backend](#architecture-shared-backend)).
+
+### Flow
+
+1. **Choose a name** (required). One screen holds two dropdown menus
+   (MN-Q18):
+   - **Category** lists the styles of the suggestion pool
+     ([Voice-Channel.md → The suggestion pool](Voice-Channel.md#the-suggestion-pool)):
+     Classical and stars, Pets and playful, Helpers and scientists, Maritime.
+   - **Name** lists the admitted names of the selected category in
+     alphabetical order, leaving out names the user already gives another
+     Manager. Its last entry, **"Let me choose my own name"**, opens a text
+     field. A typed name is checked against the vetting rules; when it fails
+     one, the step says which rule and why, and the user may keep it anyway or
+     pick another (MN-Q4).
+
+   When the step opens, **Classical and stars → Vega** is selected (MN-Q18;
+   the default name was confirmed 2026-11-12 by Zahary Karadjov, see the
+   decision). If the default name is not available, because it left the pool
+   or the user already gives it to another Manager, the first name of the
+   default category is selected instead. Changing the category selects that
+   category's first name. The selection is only a starting point: nothing is
+   saved until the user confirms the step, and the step cannot be skipped
+   (MN-Q10). `voice.desktop.leader` still has no configuration default, and a
+   run with nobody to confirm the step never writes the preselected name
+   ([Onboarding without a person to answer](#manager-name-non-interactive)).
+   The step never offers "Harbor".
+
+   ```text
+   ┌─ Onboarding — Step 6/6 — Name your Manager ──────────┐
+   │                                                      │
+   │  You address your Manager by name, for example       │
+   │  "Vega, run the tests". Pick a name that is easy to  │
+   │  say and rare in conversation.                       │
+   │                                                      │
+   │  Category  [ Classical and stars           ▾ ]       │
+   │  Name      [ Vega                          ▾ ]       │
+   │                                                      │
+   │  Save for: ◉ every workspace  ◯ this workspace       │
+   │                                                      │
+   │  ↑/↓ move · Space open list · Enter confirm          │
+   │  Backspace back                                      │
+   └──────────────────────────────────────────────────────┘
+   ```
+
+   **Where the name is saved** is the user's choice (MN-Q8): "every workspace"
+   writes `voice.desktop.leader` in the user scope; "this workspace" writes it
+   in the current workspace root's repo-user scope (personal) or, when the user
+   chooses to share it with the repository's other users, its repo scope
+   ([Configuration.md](Configuration.md#configuration-layers-and-precedence)).
+   Outside a repository only the user scope is offered. A name that another
+   workspace already uses is refused
+   ([Voice-Channel.md → How the listener learns every name](Voice-Channel.md#how-the-listener-learns-every-name)).
+
+2. **Say it five times** (optional). The user says `{name}, <short request>`
+   five times and sees, for each take, whether the name was caught and what was
+   heard instead. The check passes when 4 of the 5 takes pass (MN-Q5). A name
+   that fails is shown with what was heard ("heard as 'hardware' in 2 of 5"),
+   and the user is offered another name or may keep this one. When this
+   computer has no microphone, or the permission is denied (the check then
+   hears digital silence), the step says so, explains how to grant the
+   permission on this platform, and moves on to step 4 without recording.
+
+3. **Voice enrollment** (optional). The user reads three short passages (about
+   30 s of speech) so that only their voice wakes the Manager. The step says
+   that the profile is biometric data, that it is sealed into the user's vault
+   and synced to their devices like a credential (or kept on this computer when
+   the user is not signed in; MN-Q7), and that enrollment can be redone or
+   deleted later.
+
+4. **The always-on offer** (optional). The step offers "Listen for
+   '{name}, …' on this computer", unchecked: always-on mode stays off by
+   default
+   ([Voice-Channel.md → Desktop Global Audio Entry](Voice-Channel.md#desktop-global-audio-entry)).
+   The offer states what turning it on means: the microphone listener runs
+   while the computer is on, the tray shows it, and it can be turned off from
+   the tray at any time (MN-Q13).
+   - **It is the existing mode.** The offer is the `ResidentMode::AlwaysOnVoice`
+     mode of [Data Structures](#data-structures). Its state comes from
+     `detect_modes()`, and the answer is applied with
+     `set_mode(AlwaysOnVoice, enabled)` in the TUI, or with
+     `{ "always_on_voice": … }` in `POST /api/onboard/modes` in the GUI, as the
+     run-modes step applies its two modes. The step does not write the
+     configuration key itself, so pins, the response's resolved state and
+     failures are handled as they are for the other modes: a failure is
+     shown, leaves the checkbox off, and does not block the step.
+   - **It is never hidden.** When `always_on_voice.unavailable_reason` is set,
+     the checkbox is shown disabled with that reason, as `ModeStatus` requires
+     and as the run-modes step does ("Neither control is silently omitted when
+     merely unavailable"). A computer without the background process that hosts
+     the listener reports `ListenerNotInstalled`, rendered as "Needs the Agent
+     Harbor desktop app". The pin that makes the tray item "managed" is shown
+     the same way.
+   - **It needs a checked name.** The offer is shown disabled, with the reason
+     "Say the name five times first", when the say-it check failed or was
+     skipped (MN-Q5).
+
+<a id="manager-name-redoing-it"></a>
+
+### Redoing it and reaching it directly
+
+- **No skip.** The step has no skip action. Steps 2 and 3 each have their own
+  skip, and step 4 is a checkbox that is off unless the user checks it.
+  Cancelling the wizard (Esc/Ctrl-C) leaves onboarding incomplete, as for any
+  other step ([Error Handling](#error-handling)).
+- **Completed once.** The step records that it was completed, so later
+  automatic runs do not ask again, as
+  [Resumability & Skippability](#6-resumability--skippability) requires.
+- **Redoing it.** Re-running onboarding (`ah onboard`, Settings → Help → "Run
+  Setup Wizard") shows the step with the current name selected, as
+  [Re-Running Behavior](#re-running-behavior) does for the other steps. From
+  there the user can rename the Manager, which runs the say-it check again for
+  the new name; enroll again, which replaces the profile; delete the profile;
+  or change the always-on choice.
+- **Reaching it directly** (MN-Q11). `ah onboard --step manager-name`
+  ([CLI/onboard.md](CLI/onboard.md)) runs this step alone in the terminal, and
+  **Settings → Voice** in the desktop app runs it in the GUI. Run inside a
+  workspace, either one offers "this workspace" as the place to save the name.
+- **Offered once to earlier users** (MN-Q11). A user whose onboarding
+  completed without this step (`[onboarding].completed = true` with no
+  `[onboarding].voice`), because it ran before the step existed or ran
+  [without a person to answer](#manager-name-non-interactive) and without a
+  name (MN-Q15), is offered the step once, at the next automatic
+  onboarding check, alone and not as the whole wizard. Declining that offer
+  is recorded (`[onboarding].voice = "offered"`) and is not asked again;
+  the user can still reach the step directly. Until the user names the
+  Manager, always-on listening does not run
+  ([Voice-Channel.md → Before a name is chosen](Voice-Channel.md#before-a-name-is-chosen)).
+
+<a id="manager-name-non-interactive"></a>
+
+### Onboarding without a person to answer
+
+_Decided 2026-11-04 by Zahary Karadjov (MN-Q15): a run without a person to
+answer finishes every other step and leaves naming to the next interactive run
+(the MN-Q11 offer), a script that knows a name passes `--manager-name <NAME>`,
+and always-on voice stays unavailable until a name is chosen. The rest of this
+section was written 2026-11-05 to carry out that answer and awaits the
+operator's review: that the option is accepted only with `--non-interactive`
+or `--defaults`, the user scope it saves to, the warning on stderr, the exit
+codes, the pinned value, the `[onboarding].voice` record, and that a scripted
+name counts as a skipped say-it check._
+
+`ah onboard --non-interactive` and `ah onboard --defaults` have nobody to
+choose a name or to confirm the step's default selection, which is not a
+configuration default (MN-Q18), so they never choose a name themselves:
+
+- **Without `--manager-name`**, the run finishes every other step and leaves
+  this one undone. It writes `[onboarding].completed` as usual but not
+  `[onboarding].voice`, so the next interactive run makes the one-time offer of
+  [Redoing it and reaching it directly](#manager-name-redoing-it) (MN-Q11). The
+  run's summary says that the Manager has no name yet and names
+  `ah onboard --step manager-name`. It exits `0`: an unnamed Manager is the
+  specified state, not a failure.
+- **With `--manager-name <NAME>`** ([CLI/onboard.md](CLI/onboard.md)), for a
+  script that knows the name, the name is the script's choice, taken as a name
+  the user typed. The option is accepted only with `--non-interactive` or
+  `--defaults`; an interactive run asks for the name. It is checked against
+  vetting rules 1 to 5; a rule it fails is printed as the same warning the
+  interactive step shows, on stderr, and the name is accepted (MN-Q4). It is not ranked on synthetic voices (MN-Q16). It
+  is written in the user scope, the "every workspace" choice of step 1; a
+  workspace's own name is set by running the step in that workspace. A name
+  another workspace already uses is refused as in step 1: the run fails
+  (exit `1`) before any step runs, and nothing is written. A pinned
+  `voice.desktop.leader` is not overwritten and is reported like any other
+  pinned value. The step's record is written as
+  `[onboarding].voice = "completed"`.
+- **The voice parts are not run.** The say-it check and voice enrollment need
+  the user's voice, so neither runs, and always-on is not switched on. Without
+  a name `AlwaysOnVoice` reports `NoManagerName`, so always-on voice stays
+  unavailable until a name is chosen
+  ([Voice-Channel.md → Before a name is chosen](Voice-Channel.md#before-a-name-is-chosen)).
+  With a scripted name the say-it check counts as skipped, so always-on is not
+  enabled until the user runs the check through
+  `ah onboard --step manager-name` or Settings → Voice (MN-Q5).
+
+### Per-workspace Manager names
+
+A name saved for every workspace applies in each workspace that does not set
+its own. A workspace's own name is set by the same step, run in that workspace
+with "this workspace" chosen. Its suggestions leave out the user's other
+Manager names, and a typed name is checked against them (vetting rule 5). The
+rules for several names, how the one desktop listener learns them and why
+duplicates are refused are in
+[Voice-Channel.md → Several Manager names](Voice-Channel.md#several-manager-names).
+
+### Completion screen and saved settings
+
+The Completion Screen adds a **Manager** line: the name, whether the say-it
+check passed, whether a voice profile is enrolled, and whether always-on is
+on. For example: `Vega · checked with your voice · voice enrolled · always-on
+off`.
+
+The step writes `voice.desktop.leader` in the scope the user chose in step 1,
+and its own completion record in the user scope:
+
+```toml
+[voice.desktop]
+leader = "Vega"            # example: the name this user chose, in the scope they chose
+
+[onboarding]
+voice = "completed"        # "offered" when an earlier user declined the one-time offer
+```
+
+The always-on answer is not written here: `set_mode` records it in the
+resident-mode key the background process reads
+(`background.always-on-voice`). The two keys above join the list in
+[Admin-enforced (pinned) values](#admin-enforced-pinned-values): a pinned one
+is not written and is reported the same way. When `voice.desktop.leader` is
+pinned, the step shows the pinned name in place of the choice. The voice
+profile is a sealed vault object, not a configuration value
+([Voice-Channel.md → Voice enrollment](Voice-Channel.md#voice-enrollment)).
+
+<a id="manager-name-changes-to-approved-text"></a>
+
+### Changes to approved text
+
+Approving MN-Q13 changed three statements outside this section on 2026-11-04.
+Each is edited in place; the earlier wording is quoted here.
+
+1. This spec, [Data Structures](#data-structures), the `ResidentMode` doc
+   comment, was "Onboarding asks about the first two; the rest are reachable
+   from settings and the Tier-1 launcher." It now says that onboarding asks
+   about the first two in the run-modes step and about `AlwaysOnVoice` in the
+   Manager name and voice step.
+2. This spec, TUI Step 2, "What these are, mechanically", listed "the modes
+   onboarding does **not** ask about (quick-launch shortcuts, always-on
+   voice)". Always-on voice has left that list.
+3. [Auto-Daemonization.md](Auto-Daemonization.md), "The two choices onboarding
+   presents", said "Onboarding does not enumerate the matrix. It asks two
+   questions". It now adds that the later Manager name and voice step offers
+   always-on voice, unchecked.
+
+The same `Data Structures` block gains the `ModeUnavailable` variant
+`ListenerNotInstalled`, for a computer without the listener's background
+process, and, by MN-Q14 (decided 2026-11-04 by Zahary Karadjov), the variant
+`NoManagerName`, for a computer where no workspace has a Manager name.
+
+<a id="manager-name-onboarding-decisions"></a>
+
+### Decisions for this step
+
+MN-Q10, MN-Q11 and MN-Q13 were approved 2026-11-03 by Zahary Karadjov,
+MN-Q15 was decided 2026-11-04 by Zahary Karadjov, and MN-Q18 was decided
+2026-11-03 and 2026-11-06 by Zahary Karadjov.
+
+- **MN-Q10:** naming the Manager is not skippable. There is no skip path and no
+  fallback to "Harbor"; "Harbor" is never suggested and never a default.
+- **MN-Q11:** the step is reached directly from Settings → Voice and with
+  `ah onboard --step manager-name`. It is offered once to users who completed
+  onboarding before it existed.
+- **MN-Q13:** onboarding offers always-on voice. The three approved statements
+  listed in [Changes to approved text](#manager-name-changes-to-approved-text)
+  are changed, and the `ListenerNotInstalled` unavailable reason is added.
+- **MN-Q15:** onboarding without a person to answer finishes every other step
+  and leaves naming to the next interactive run (the MN-Q11 offer). A script
+  that knows a name passes `ah onboard --manager-name <NAME>`. Always-on voice
+  stays unavailable until a name is chosen
+  ([Onboarding without a person to answer](#manager-name-non-interactive)).
+- **MN-Q18** (decided 2026-11-03 and 2026-11-06 by Zahary Karadjov): the user
+  chooses the name with two dropdown menus on one screen, a category and a
+  name from that category's list, with a default selection already made. The
+  operator chose Classical → Lyra on 2026-11-03. Lyra then failed its second
+  ranking run on 2026-11-04 (12/24 detected, 13/16 heard, transcribed as
+  "Lara") and left the pool, so this spec proposed **Vega**, the only
+  classical name then measured twice and admitted both times. The default
+  selection is **Classical and stars → Vega**, confirmed 2026-11-12 by Zahary
+  Karadjov, replacing the earlier Lyra choice; the user must still confirm
+  it. The default selection is not a configuration default: MN-Q10 holds, the step still has to be confirmed, and nothing is
+  saved without that confirmation.
+
+The other questions raised while carrying these out, MN-Q14, MN-Q16 and
+MN-Q17 (decided 2026-11-04 by Zahary Karadjov), are recorded in
+[Voice-Channel.md → Decisions](Voice-Channel.md#manager-name-decisions).
 
 ---
 
@@ -2043,7 +2535,7 @@ In Step 6 (Agent Setup):
 - `e2e_onboard_sign_in_enrolls_machine` — drives the wizard against a **real**
   `ah server` and a real daemon (only the LLM is mocked), completes the device
   flow, and asserts the machine appears in `GET /api/v1/executors` without any
-  `ah enroll` invocation anywhere in the test
+  operator enrollment (no unattended `ah login`) anywhere in the test
 - `e2e_onboard_default_modes_take_effect` — asserts that after a default-path
   run the login registration exists and points at the current binary, that the
   machine accepts remote tasks (it appears in `GET /api/v1/executors`), and
@@ -2066,12 +2558,24 @@ In Step 6 (Agent Setup):
 
 ### GUI Onboarding Tests
 
-**Unit Tests** (TypeScript):
+**Unit Tests** (TypeScript, the `unit` Playwright project):
 
-- `wizard-state.test.ts` - Login-first step ordering, dynamic skip after vault sync, persistence
-- `wizard-api-client.test.ts` - API client calls, `vault_sync` status handling, error handling
+- `electron-app/src/main/onboarding-wizard/__tests__/login-first-wizard.test.ts` - Login-first step
+  ordering and numbering, dynamic skip after vault sync, sign-in polling, agent badges and
+  pre-selection, browser-session offers (`onboarding wizard runs connect and vault sync before agent
+and browser setup`)
+- `electron-app/src/main/onboarding-wizard/__tests__/fleet-steps.test.ts` - Connect and run-modes
+  decisions
 
-**Integration Tests** (Playwright E2E):
+**Integration Tests** (Playwright E2E, the `electron` project):
+
+- `electron-app/tests/e2e/onboarding-login-first.spec.ts` -
+  `e2e onboarding flow auto-launches on first use and skips vault-synced credentials`: against a
+  real `ah server`, the wizard opens on first use, signs in on Step 2, waits for the vault pull,
+  pre-selects the synced agent without an import (offering one only for the agent with a local
+  login), offers only the local browser session the vault does not hold and migrates it without
+  overwriting the synced one, and the completion persists (`config.toml`, and no wizard on the next
+  launch)
 
 - `test_wizard_flow_macos_fresh_install`
   - Launch app → Wizard opens automatically
@@ -2129,9 +2633,9 @@ agents = ["codex", "claude-code", "copilot"]
 remote-server = "https://agent-harbor.com"
 
 [daemon]
-# "Start Agent Harbor automatically when this computer starts." Records the
-# user's intent; the platform supervisor's own login registration is the source
-# of truth for whether it is in effect (`ah server autostart status`).
+# "Start Agent Harbor automatically when this computer starts." The run-at-startup
+# setting: the always-registered startup service starts a daemon at login only
+# when this is true (`ah server autostart status`).
 autostart = true
 
 # "Let me start tasks on this computer from anywhere." When true and a platform
@@ -2209,6 +2713,7 @@ Respect user's time and don't block progress unnecessarily:
 - Sign-in: Can skip to stay local-only
 - Daemon installation & FSKit activation: Can skip on first launch
 - Per-agent authentication: Can skip individual agents (configure later)
+- Manager name: Cannot be skipped; its say-it check, voice enrollment and always-on offer can
 
 ### 7. **Consistency**
 

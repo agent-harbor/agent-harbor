@@ -4,13 +4,17 @@
 pub mod account_cache;
 pub mod account_cache_simulator;
 pub mod account_limits;
+pub mod admin;
 pub mod anti_halting;
 pub mod backends;
 pub mod breakage_outbox;
 pub mod browser_backend;
+pub mod build_info;
+pub mod capture_dir;
 pub mod collection_mode;
 pub mod compaction;
 pub mod config;
+pub mod content_coding;
 pub mod converters;
 /// TPWI M20: the credential broker as a **process**, and the
 /// `upstream_request_builder` seam the proxy reaches it through.
@@ -24,6 +28,11 @@ pub mod cursor_proto;
 pub mod device_ca;
 pub mod error;
 pub mod expected_events;
+/// TEST-ONLY: the Manager option E journal-feed measurement stage (M12).
+#[cfg(feature = "manager-feed-poc")]
+pub mod manager_feed_poc;
+#[cfg(feature = "manager-feed-poc")]
+pub mod manager_prefix_norm_poc;
 pub mod metrics;
 pub mod mitm;
 /// Agent Notification Channel M9: the first-response `ah agent monitor`
@@ -32,9 +41,13 @@ pub mod monitor_bootstrap;
 pub mod notification_injection;
 pub mod notification_socket;
 pub mod openai_responses_types;
+/// OpenTelemetry export: the proxy's LLM spans, their trace parentage and
+/// their shielded content (`specs/OpenTelemetry-Observability-Export.md`).
+pub mod otel;
 pub mod overload;
 pub mod pattern_backstop;
 pub mod proxy;
+pub mod proxy_admin;
 /// RAR5: the wait-out policy, client hold limits, session binding and the
 /// durable session-account ledger of the automated credential switcher.
 pub mod rate_limit_wait;
@@ -44,13 +57,26 @@ pub mod request_shield;
 pub mod response_rehydrate;
 pub mod routing;
 pub mod scenario;
+/// The pre-filled named pipe that hands a secret from `ah` to the proxy it
+/// starts (the remote relay's credential, the device CA key).
+pub mod secret_fifo;
 pub mod secret_shielding;
+/// Halt Discovery HD-AREQ2: a session that stops making LLM requests is
+/// noticed, and the silence is classified by how its last exchange ended.
+pub mod silence;
+pub mod spend_gate;
 pub mod subscription_mode;
+/// The capture wrapper's stderr reservation while the agent draws on the
+/// terminal they share, and the stops that end it.
+pub mod terminal_reservation;
 /// Prompt-engineered tool calls of the browser backend. Public so a client of
 /// the proxy can check that the tool calls it reconstructs from a model's text
 /// reach it in the same OpenAI shape as native ones (Credential-Automation M23
 /// part T2B).
 pub mod tool_calling;
+/// Halt Discovery HD-AREQ5: the full, redacted LLM traffic of a session,
+/// published for the recorder to keep in the session's AHR file.
+pub mod traffic_capture;
 pub mod translation_common;
 /// Process-scoped trust injection for an intercepting proxy CA, shared by the
 /// local launch and the remote-proxy launch.

@@ -696,7 +696,7 @@ impl ReviewArgs {
                 cleanup::cleanup_review_orphans(args, config).await
             }
             ReviewCommand::Merge(args) => merge::merge_review_run(args, ah_lib).await,
-            ReviewCommand::Milestone(args) => milestone::review_milestone(args).await,
+            ReviewCommand::Milestone(args) => milestone::review_milestone(args, config).await,
             ReviewCommand::Changes(args) => {
                 dispatch::run(
                     dispatch::ReviewRequest {

@@ -1,0 +1,80 @@
+#+TITLE: The command-trace shim follows a process started without the session environment
+
+* Issue
+  :PROPERTIES:
+  :status: open (fixed for viewers in LU-M4; daemon spawn and activation hand-overs open)
+  :recorded: 2026-11-08
+  :observed_in: agents 4210efc5d1 + LU-M4 branch, fleet shim 0.6.16, nixos-ci-bare-002
+  :area: crates/stackable-hooks/src/auto_propagation.rs, crates/ah-core/src/session_shim_environment.rs, crates/ah-server/src/spawn.rs, crates/ah-cli/src/daemon/activate.rs, crates/ah-cli/src/daemon/upgrade.rs
+  :spec: specs/Live-Upgrades.md § Running an older build
+  :END:
+
+* Observed
+
+  § Running an older build requires that a process started outside the
+  session it runs in gets none of the session's command-trace environment,
+  and names one list (=ah_core::session_shim_environment=) that every such
+  path withholds. Withholding the variables is not enough when the starting
+  process itself runs under the shim. The shim's stackable-hooks layer hooks
+  libc's =execve=, =execvp=, =execvpe=, =execveat=, =posix_spawn= and
+  =posix_spawnp= (=crates/stackable-hooks/src/propagation_hooks.rs=) and,
+  for a library that opted into auto-propagation, writes the preload
+  variable back into the child's environment whatever the caller passed
+  (=modify_envp_with_injection=, =auto_propagation.rs=).
+
+  Found by =rollback_launch_has_no_shim_environment=
+  (=crates/ah-cli/tests/live_upgrades_m4.rs=) run inside an agent session: a
+  viewer that inherited the session's =LD_PRELOAD= started the older build's
+  =ah session attach --check-viewer= with an environment built by
+  =env_clear()= and filtered through =is_session_shim_variable=, and the
+  check still ran with
+  =LD_PRELOAD=/nix/store/…-agent-harbor-cli-0.6.16/lib/libah_command_trace_shim.so=.
+
+* Expected
+
+  A process started outside the session runs without the session's shim,
+  as the spec says, whether or not the process that starts it runs under
+  that shim.
+
+* Status
+
+  - Viewers (LU-M4): the new build, its check and a crashed viewer's
+    respawn are started on Linux with the =execve= system call itself
+    (=crates/ah-cli/src/viewer_upgrade.rs= =RawExec=), which the preloaded
+    hooks cannot see. The test above passes.
+  - Open: the auto-spawned daemon (=crates/ah-server/src/spawn.rs=), the
+    activation hand-overs and their =--version= probe
+    (=crates/ah-cli/src/daemon/activate.rs=, =daemon/upgrade.rs=) still
+    spawn through libc, so from inside a session the shim follows them.
+    Either they start the same way, or the shim learns to stop propagating
+    into a child whose environment says it leaves the session (only
+    sessions started by a shim that knows the marker would honour it).
+  - macOS: the raw system call is not used there; =DYLD_INSERT_LIBRARIES=
+    propagation is the same open question.
+
+* Also observed: RunQuota's isolation tests fail inside a session (2026-11-13)
+
+  Same mechanism, seen from outside agent-harbor. The fleet shim 0.6.17
+  (=…z871a4d0…-agent-harbor-cli-0.6.17/lib/libah_command_trace_shim.so=)
+  was running on nixos-ci-bare-003. RunQuota =agents= was at
+  =305069d73f=. Two RunQuota suites fail when they are run from an agent
+  session and pass when the same binaries are started outside it, with
+  =systemd-run --user --wait --pipe=, which leaves no =LD_PRELOAD= and
+  only fds 0-3 open:
+
+  - =libs/runquota_process/tests/t_isolated_environment.nim=: the test
+    case "an isolated child sees ONLY the declared environment" fails. A
+    child started with a cleared environment that declares only
+    =RQ_TEST_DECLARED=yes= also sees =AH_CMDTRACE_SOCKET=, =LD_PRELOAD=
+    (the shim) and =POSIX_SPAWN_USEVFORK=0=.
+  - =tests/integration/t_inherited_fd_isolation.nim=: the test cases
+    "a leased child does not inherit the launcher's descriptors" and
+    "isolation holds when the launcher holds hundreds of descriptors"
+    fail. The child holds fd 1000.
+
+  Fd 1000 is not leaked by the parent: in the session it carries
+  =O_CLOEXEC= (=/proc/<pid>/fdinfo/1000= flags =02000002=). It is the trace
+  socket that the re-injected shim opens again inside the child. Both
+  failures are therefore this issue. They are not defects in RunQuota.
+  Running either suite with =env -i= from inside the session does not
+  avoid it: the shim puts its variables back.

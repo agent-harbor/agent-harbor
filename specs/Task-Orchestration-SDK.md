@@ -206,7 +206,10 @@ Body:
 
 The server constructs the full `CreateSessionRequest` by merging this
 body with the parent task's `agents`, `sandbox`, `fleet`, `runtime`,
-`output`, `llmProvider`, and `delivery` fields. Returns the
+`output`, `llmProvider`, and `delivery` fields. A body that names no `agent`
+runs the agent of the task's **first** session — the oldest by creation time,
+which is the session the task was created with — never that of whichever
+sub-session the server happens to list first. Returns the
 `SessionInfo` shape from [REST-Service/API.md §Get Task Sessions (DAG)](REST-Service/API.md#get-task-sessions-dag).
 
 #### Working copies of sub-sessions
@@ -580,6 +583,11 @@ and re-emitted by the server, preserving formatting). Cheaper and
 safer than fetching the whole file, mutating it in the Manager's
 context window, and writing it back.
 
+☐ A `milestone_started` payload carries `base`, the commit the milestone's work
+starts from. Loops pass it to the completion gate as `--diff-base`, which checks the
+milestone's review record against the diff since then
+([Milestones-Files.md → What the gates enforce](Milestones-Files.md#what-the-gates-enforce)).
+
 **Privileged entry types are role-gated.** Entries of type
 `supervisor_decision`, `milestone_completed`, `milestone_started`, and
 `manager_note` are authoritative loop-driver signals and may be appended
@@ -722,6 +730,16 @@ token against: the endpoint authorizes on the token's validity alone —
 signature, `sdk` scope, tenant, and a non-terminal task. That is stated
 explicitly because `ask` is the one capability that spends real money on
 the caller's behalf.
+
+**Attributed to the calling session when it is identifiable.** When the
+token carries a [session claim](#authentication-and-scope) naming a session
+of its task in its tenant, a `deep-research` ask (the default modality)
+records one `SessionDeepResearchCompleted` event per provider whose brief
+completed in that session's event stream, as `ah ask --deep-research` does
+inside a recorded session ([Public Telemetry Badges](Public-Telemetry-Badges.md),
+"Deep research briefs"). A token without the claim, a claim the re-check
+refuses, and an `instant` or `deep-think` ask record nothing. Attribution is
+best effort and never changes the response.
 
 **Not role-gated**, also unlike `spawnSession` / `channels.notify` /
 `writeLoopState`. Those are gated because a prompt-injected implementer
@@ -916,8 +934,38 @@ automatically. A raw bearer in `AH_SDK_TOKEN` is permitted **only** for a
 fully-trusted, non-third-party local context and is never used for a
 third-party-reachable agent.
 
+**The session claim.** A token the server mints for the launch of one
+specific session also carries that session's id as the optional signed claim
+`sessionId` (a JWT string claim beside `taskId`, covered by the token's HS256
+signature like every other claim). Exactly three launches add it: the
+`AgentHarbor` and `ManagerHarness` task executor launches, whose token names
+the startup anchor session the executor runs as (the session its sub-sessions
+name as their parent), and the dispatch of a placed manager-harness session,
+whose token names that session. Every other token
+carries none: the one `POST /tasks/{id}/sdk-token` returns (an `ah exec`
+workflow loop runs in no session), and an operation execution's token. The
+claim grants nothing and widens no scope; a token without it, including every
+token minted before it existed, verifies exactly as before. Its one reader is
+[`POST /api/v1/ask`](#asking-a-model), which attributes a completed
+deep-research ask to the claimed session. Before doing so the server re-checks
+that the claimed session is a session of the token's `taskId` in the token's
+tenant (the signed claim is not trusted alone); when it is not, nothing is
+attributed and the ask proceeds unchanged.
+
 A Manager Agent cannot mint additional tokens. M19 mints only the
-manager's task-scoped token. **But the sub-sessions it spawns inherit
+manager's task-scoped token. (Graph-Workflows GW4 adds one more the SERVER
+mints, never a caller: the execution of a registered workflow command or
+router is given a token for its task carrying the role its operation was
+created under and naming that operation as its origin. It is narrower than a
+token of the same role: it reads the task, creates and controls operations,
+delivers wait events and starts and cancels workflow runs — every operation
+and run it creates inherits its nested-workflow path, so a graph it starts,
+directly or through any number of operations, is nested under the run that
+invoked it — but it cannot spawn or branch a session other than through a
+`session` operation (which records its path like any operation), change one
+(`pause`/`resume`/`stop`/delete, `submitResult`), `putGraph` or
+`writeLoopState`; see [Graph Workflows](Graph-Workflows.md#workflow-runs). An
+SDK token still cannot reach the mint route.) **But the sub-sessions it spawns inherit
 the same `AH_SDK_SOCK` / supervisor endpoint** — so without a
 capability check, a **prompt-injected implementer/reviewer session could
 call `spawnSession`, `channels.notify`, or `writeLoopState`** and drive
@@ -1872,6 +1920,27 @@ read `contracts.workflowGraph` and `limits.graphNodes`/`graphDepth` from
 to it by shared golden fixtures, and free dependency cycles are refused. See
 [Graph Workflows](Graph-Workflows.md#graph-validation).
 
-☐ Structured loops materialize acyclic rounds through the existing task graph
+✓ Structured loops materialize acyclic rounds through the existing task graph
 scheduler, and non-session node kinds run through the same scheduler (GW4).
 See [Graph Workflows](Graph-Workflows.md#lowering-and-durable-execution).
+
+✓ Workflow-graph RUNS (Graph-Workflows GW4): `startWorkflowRun(graph, {key,
+input})` (Python `start_workflow_run`) starts a pinned definition — the one
+`defineGraph` builds, with its asset bundle — as a durable run of the task
+under a stable key; `readWorkflowRun`, `listWorkflowRuns`,
+`waitWorkflowRun`/`waitWorkflowRunView` and `cancelWorkflowRun` follow it.
+The SDK negotiates `contracts.workflowRuns` and validates the definition with
+its port of the server's validator before sending anything. The server lowers
+the run into the task graph scheduler's versioned node union (graph schema
+version 2) — the scheduler `putGraph` uses, which keeps `putGraph` to session
+nodes and `readGraph` to its legacy shape — and every operation node is an
+operation of the task admitted through the same admission `startOperation`
+reaches, so placement, budgets and role gates are shared. Runs progress with
+nobody reading them, survive any replica stopping mid-step without repeating
+an effect, enforce their concurrency, iteration, time and token budgets
+(exhaustion blocks, never converges), keep command completion gates — the
+`review` gate counts only distinct reviewers that succeeded clean — and nest
+under the run whose registered command or router started them (its
+execution's operation-bound SDK token), at most `graphDepth` deep. A run's
+projections declare `graphSchemaVersion`. See
+[Graph Workflows](Graph-Workflows.md#workflow-runs).

@@ -76,7 +76,9 @@ use thiserror::Error;
 use tokio::process::Command;
 use tracing::{debug, info, warn};
 
-use crate::nodejs_interpreter::{NodejsCommand, NodejsInterpreterError, find_nodejs_interpreter};
+use crate::nodejs_interpreter::{
+    NodejsCommand, NodejsInterpreterError, find_nodejs_interpreter, find_nodejs_interpreter_async,
+};
 use crate::server_lifecycle::{ServerLifecycle, ensure_server_running};
 
 // =============================================================================
@@ -271,6 +273,14 @@ pub struct ExecutorConfig {
     /// behaviour); a non-empty set is forwarded verbatim as `--auto-answer`.
     pub auto_answer: Vec<ah_domain_types::AutoAnswerCategory>,
 
+    /// When the Manager evaluates a waiting item
+    /// (`CreateTaskRequest.manager.auto_answer_timing`; the schedule is
+    /// `ah_manager_agent::decision::timing`). Carried so the Manager's
+    /// evaluation scheduler can read it; the loop driver has no such
+    /// scheduler yet, so it is not forwarded as a flag (agent-harbor
+    /// `issues/2026-11-05-manager-has-no-evaluation-scheduler.org`).
+    pub auto_answer_timing: ah_domain_types::AutoAnswerTiming,
+
     /// Additional environment variables to pass to the executor.
     pub env_vars: Vec<(String, String)>,
 }
@@ -301,6 +311,7 @@ pub struct ExecutorConfigBuilder {
     acp_agent_cmd: Option<String>,
     parent_session_id: Option<String>,
     auto_answer: Vec<ah_domain_types::AutoAnswerCategory>,
+    auto_answer_timing: ah_domain_types::AutoAnswerTiming,
     env_vars: Vec<(String, String)>,
 }
 
@@ -408,6 +419,12 @@ impl ExecutorConfigBuilder {
         self
     }
 
+    /// Set when the Manager evaluates a waiting item (`--auto-answer-timing`).
+    pub fn auto_answer_timing(mut self, timing: ah_domain_types::AutoAnswerTiming) -> Self {
+        self.auto_answer_timing = timing;
+        self
+    }
+
     /// Add an environment variable.
     pub fn env_var(mut self, key: String, value: String) -> Self {
         self.env_vars.push((key, value));
@@ -453,6 +470,7 @@ impl ExecutorConfigBuilder {
             acp_agent_cmd: self.acp_agent_cmd,
             parent_session_id: self.parent_session_id,
             auto_answer: self.auto_answer,
+            auto_answer_timing: self.auto_answer_timing,
             env_vars: self.env_vars,
         })
     }
@@ -765,8 +783,30 @@ impl AgentHarborExecutor {
     ///
     /// Returns an error if the Node.js interpreter cannot be found or validated.
     pub fn new(interpreter: &NodejsInterpreter, server_port: Option<u16>) -> ExecutorResult<Self> {
-        let nodejs_command = find_nodejs_interpreter(interpreter)?;
+        Ok(Self::with_nodejs_command(
+            find_nodejs_interpreter(interpreter)?,
+            server_port,
+        ))
+    }
 
+    /// [`Self::new`] for async code: the interpreter lookup, which may probe
+    /// a runtime for seconds, runs on Tokio's blocking pool
+    /// ([`find_nodejs_interpreter_async`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the Node.js interpreter cannot be found or validated.
+    pub async fn new_async(
+        interpreter: &NodejsInterpreter,
+        server_port: Option<u16>,
+    ) -> ExecutorResult<Self> {
+        Ok(Self::with_nodejs_command(
+            find_nodejs_interpreter_async(interpreter).await?,
+            server_port,
+        ))
+    }
+
+    fn with_nodejs_command(nodejs_command: NodejsCommand, server_port: Option<u16>) -> Self {
         debug!(
             "AgentHarborExecutor: using Node.js interpreter at {}{}",
             nodejs_command.path.display(),
@@ -777,10 +817,10 @@ impl AgentHarborExecutor {
             }
         );
 
-        Ok(Self {
+        Self {
             nodejs_command,
             server_port,
-        })
+        }
     }
 
     /// Get the resolved Node.js command.
@@ -1156,8 +1196,30 @@ impl ManagerHarnessExecutor {
     ///
     /// Returns an error if the Node.js interpreter cannot be found or validated.
     pub fn new(interpreter: &NodejsInterpreter, server_port: Option<u16>) -> ExecutorResult<Self> {
-        let nodejs_command = find_nodejs_interpreter(interpreter)?;
+        Ok(Self::with_nodejs_command(
+            find_nodejs_interpreter(interpreter)?,
+            server_port,
+        ))
+    }
 
+    /// [`Self::new`] for async code: the interpreter lookup, which may probe
+    /// a runtime for seconds, runs on Tokio's blocking pool
+    /// ([`find_nodejs_interpreter_async`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the Node.js interpreter cannot be found or validated.
+    pub async fn new_async(
+        interpreter: &NodejsInterpreter,
+        server_port: Option<u16>,
+    ) -> ExecutorResult<Self> {
+        Ok(Self::with_nodejs_command(
+            find_nodejs_interpreter_async(interpreter).await?,
+            server_port,
+        ))
+    }
+
+    fn with_nodejs_command(nodejs_command: NodejsCommand, server_port: Option<u16>) -> Self {
         debug!(
             "ManagerHarnessExecutor: using Node.js interpreter at {}{}",
             nodejs_command.path.display(),
@@ -1168,10 +1230,10 @@ impl ManagerHarnessExecutor {
             }
         );
 
-        Ok(Self {
+        Self {
             nodejs_command,
             server_port,
-        })
+        }
     }
 
     /// Get the resolved Node.js command.
@@ -1719,17 +1781,23 @@ mod tests {
             let _ = wait_for_executor_command(&mut cmd, "test executor", "/bin/sh").await;
         });
 
-        for _ in 0..100 {
-            if child_pid_file.exists() {
-                break;
+        // Wait for a pid, not for the file. The script writes it with
+        // `echo $! > file`, and the redirection creates the file before `echo`
+        // puts anything in it, so `exists()` goes true on an empty file and the
+        // parse below then fails with `ParseIntError { kind: Empty }`. The
+        // window is invisible on an idle host and wide on a loaded one.
+        let mut found = None;
+        for _ in 0..1000 {
+            if let Ok(text) = fs::read_to_string(&child_pid_file) {
+                if let Ok(pid) = text.trim().parse::<i32>() {
+                    found = Some(pid);
+                    break;
+                }
             }
             sleep(Duration::from_millis(10)).await;
         }
-        let grandchild_pid: i32 = fs::read_to_string(&child_pid_file)
-            .expect("grandchild pid file")
-            .trim()
-            .parse()
-            .expect("grandchild pid");
+        let grandchild_pid: i32 =
+            found.expect("the script never wrote a grandchild pid to its file");
 
         handle.abort();
         let _ = handle.await;

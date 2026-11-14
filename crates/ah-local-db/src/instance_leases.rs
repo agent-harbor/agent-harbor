@@ -212,6 +212,14 @@ pub struct IntendParams {
     pub region: Option<String>,
     /// JSON blob: instance type, image ref, starting-point id, etc.
     pub attributes: Option<String>,
+    /// The lease's hard deadline (ISO-8601 UTC, the form of `created_at`):
+    /// a `session_instance` lease's start plus the maximum session lifetime
+    /// (Executor-Enrollment §3.1.1, K2, decision D5). The reaper terminates
+    /// the lease past it and revokes the session's SVIDs. `None` for a
+    /// `managed_executor_host` lease, and for a session instance whose
+    /// launcher names no deadline: the reaper then takes `created_at` plus
+    /// the maximum session lifetime ([`session_instance_deadline`]).
+    pub expires_at: Option<String>,
 }
 
 /// A full instance-lease row.
@@ -237,6 +245,8 @@ pub struct InstanceLease {
     pub attributes: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    /// The lease's hard deadline ([`IntendParams::expires_at`]).
+    pub expires_at: Option<String>,
 }
 
 /// The reserved tag key carrying the deployment id every AH-created resource
@@ -411,8 +421,8 @@ impl<'a> LeaseStore<'a> {
                 (lease_id, org_id, session_id, session_group_id,
                  orchestrator, lease_kind, state, desired,
                  region, team_id, shard_id, attributes,
-                 created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, 'creating', 'running', ?, ?, ?, ?, ?, ?)
+                 created_at, updated_at, expires_at)
+            VALUES (?, ?, ?, ?, ?, ?, 'creating', 'running', ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(lease_id) DO NOTHING
             "#,
         );
@@ -429,6 +439,7 @@ impl<'a> LeaseStore<'a> {
             .bind(&params.attributes)
             .bind(&now)
             .bind(&now)
+            .bind(&params.expires_at)
             .execute(&mut *tx)
             .await?;
         if self.tenant.is_some() && self.count_in(&mut tx, &params.lease_id).await? == 0 {
@@ -489,8 +500,8 @@ impl<'a> LeaseStore<'a> {
                 (lease_id, org_id, session_id, session_group_id,
                  orchestrator, lease_kind, state, desired,
                  region, team_id, shard_id, attributes,
-                 created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, 'terminated', 'terminated', ?, ?, ?, ?, ?, ?)
+                 created_at, updated_at, expires_at)
+            VALUES (?, ?, ?, ?, ?, ?, 'terminated', 'terminated', ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(lease_id) DO NOTHING
             "#,
         );
@@ -507,6 +518,7 @@ impl<'a> LeaseStore<'a> {
             .bind(&params.attributes)
             .bind(&now)
             .bind(&now)
+            .bind(&params.expires_at)
             .execute(&mut *tx)
             .await?
             .rows_affected();
@@ -904,6 +916,34 @@ impl<'a> LeaseStore<'a> {
         rows.iter().map(row_to_lease).collect()
     }
 
+    /// Whether any lease, in any state (terminal ones included), names
+    /// `orchestrator`: whether this store has ever launched on it.
+    ///
+    /// The reconciler asks this before inventorying an orchestrator that
+    /// resolved only to a built-in default endpoint
+    /// (`specs/Durable-Execution-State-and-HA.md` §3). Terminal rows count
+    /// because a terminal lease does not prove its resource is gone: a
+    /// `creating` lease that passes its TTL is marked `failed` while a slow
+    /// create can still bring the resource up afterwards, and only an
+    /// inventory finds it. An unscoped store answers for every organization;
+    /// an organization-scoped store only for its own.
+    pub async fn any_for_orchestrator(&self, orchestrator: &str) -> LeaseResult<bool> {
+        let mut tx = self.begin().await?;
+        let sql = portable_conn(
+            &mut tx,
+            &format!(
+                "SELECT lease_id FROM instance_leases WHERE orchestrator = ?{} LIMIT 1",
+                self.org_predicate()
+            ),
+        );
+        let row = self
+            .bind_org(sqlx::query(&sql).bind(orchestrator))
+            .fetch_optional(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(row.is_some())
+    }
+
     /// Count rows for a lease id (used by tests to prove idempotency — a
     /// repeated `intend()` must not create a second row).
     pub async fn count(&self, lease_id: &str) -> LeaseResult<i64> {
@@ -970,7 +1010,7 @@ const SELECT_LIST_COLUMNS: &str = r#"
     SELECT lease_id, org_id, session_id, session_group_id, orchestrator,
            lease_kind, state, desired, cloud_resource_uri, vm_id, executor_id,
            region, team_id, shard_id, last_seen_at, attributes,
-           created_at, updated_at
+           created_at, updated_at, expires_at
       FROM instance_leases
 "#;
 
@@ -1012,7 +1052,63 @@ fn row_to_lease(row: &sqlx::any::AnyRow) -> LeaseResult<InstanceLease> {
         attributes: row.try_get("attributes")?,
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
+        expires_at: row.try_get("expires_at")?,
     })
+}
+
+/// The default maximum lifetime of a session instance, in seconds: 24 hours
+/// (Executor-Enrollment §3.1.1, K2, decision D5). An operator overrides it
+/// with the server's `max_session_lifetime_secs` setting
+/// (`AH_MAX_SESSION_LIFETIME_SECS`).
+pub const DEFAULT_MAX_SESSION_LIFETIME_SECS: u64 = 24 * 60 * 60;
+
+/// The longest maximum session lifetime a deployment may configure, in
+/// seconds: 366 days (Executor-Enrollment §3.1.1, K2, decision D5). A larger
+/// setting is capped here. A session instance that runs for more than a year
+/// is no longer bounded in any useful sense, and a lifetime large enough to
+/// put the deadline past the year 9999 would leave a deadline that does not
+/// render as an ISO-8601 timestamp, which the reaper cannot read back.
+pub const MAX_SESSION_LIFETIME_CEILING_SECS: u64 = 366 * 24 * 60 * 60;
+
+/// Render a Unix time as a lease timestamp: ISO-8601 UTC with milliseconds,
+/// the form `created_at` and `db_now` use, so the two compare and parse alike.
+pub fn unix_to_lease_timestamp(unix_secs: i64) -> String {
+    chrono::DateTime::<chrono::Utc>::from_timestamp(unix_secs, 0)
+        .unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC)
+        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string()
+}
+
+/// The hard deadline of a `session_instance` lease (Executor-Enrollment
+/// §3.1.1, K2, decision D5): its recorded `expires_at`, or, for a lease
+/// recorded without one (a launcher that names no deadline, a lease from
+/// before the column), its `created_at` plus `max_lifetime_secs`. `None` for
+/// a `managed_executor_host` lease, which has no deadline, and for a lease
+/// whose timestamps do not parse (logged by the caller, never reaped on a
+/// guess).
+pub fn session_instance_deadline(
+    lease: &InstanceLease,
+    max_lifetime_secs: u64,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    if lease.lease_kind != LeaseKind::SessionInstance {
+        return None;
+    }
+    let parse = |value: &str| {
+        chrono::DateTime::parse_from_rfc3339(value)
+            .ok()
+            .map(|at| at.with_timezone(&chrono::Utc))
+    };
+    if let Some(deadline) = lease.expires_at.as_deref() {
+        return parse(deadline);
+    }
+    // Bounded so an absurd configuration cannot overflow the duration (which
+    // `chrono::Duration::seconds` refuses with a panic): a century is no
+    // deadline anyone means.
+    const CENTURY_SECS: i64 = 100 * 365 * 24 * 60 * 60;
+    let lifetime = chrono::Duration::seconds(
+        i64::try_from(max_lifetime_secs).unwrap_or(CENTURY_SECS).min(CENTURY_SECS),
+    );
+    parse(&lease.created_at).and_then(|created| created.checked_add_signed(lifetime))
 }
 
 /// Host-clock ISO-8601 millisecond UTC timestamp matching the column
@@ -1054,6 +1150,7 @@ mod tests {
             shard_id: Some("org-1:default:0".to_string()),
             region: Some("us-east-1".to_string()),
             attributes: Some(r#"{"instance_type":"m5.large"}"#.to_string()),
+            expires_at: None,
         }
     }
 
@@ -1128,6 +1225,34 @@ mod tests {
         assert!(
             lease.vm_id.is_none(),
             "create never ran, so no vm_id was recorded"
+        );
+    }
+
+    /// `any_for_orchestrator` answers "has this store ever launched on the
+    /// orchestrator": false with no row, true for a live lease, and still
+    /// true once that lease is terminal (a `failed` create may yet have left
+    /// a resource behind), and only for the orchestrator the lease names.
+    #[tokio::test]
+    async fn any_for_orchestrator_counts_leases_in_every_state() {
+        let db = fresh_db().await;
+        let store = LeaseStore::new(db.pool());
+        assert!(!store.any_for_orchestrator("aws-ec2").await.unwrap());
+
+        store
+            .intend(&intend_params("lease-any", LeaseKind::SessionInstance))
+            .await
+            .unwrap();
+        assert!(store.any_for_orchestrator("aws-ec2").await.unwrap());
+        assert!(!store.any_for_orchestrator("nomad-job").await.unwrap());
+
+        store.mark_failed("lease-any").await.unwrap();
+        assert!(
+            store.list_active_by_orchestrator("aws-ec2").await.unwrap().is_empty(),
+            "the lease is terminal"
+        );
+        assert!(
+            store.any_for_orchestrator("aws-ec2").await.unwrap(),
+            "a terminal lease still counts"
         );
     }
 

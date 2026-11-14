@@ -32,6 +32,9 @@ pub enum ImplementerState {
         request_id: String,
         /// The question the agent asked.
         question: String,
+        /// Whether the wait is a question or a permission gate; answering
+        /// each needs its own consent flag.
+        gate: QuestionGate,
     },
     /// The implementer ended its turn with a normal progress report (no open
     /// question). It would otherwise sit awaiting user action to continue.
@@ -39,6 +42,20 @@ pub enum ImplementerState {
         /// The report / last message the implementer produced.
         report: String,
     },
+}
+
+/// What a session parked on its question waits on: a question, or a
+/// permission gate (an approval of an operation the agent is about to run).
+///
+/// The two are answered by the same action, `answer_blocking_question`, but
+/// each needs its own `--auto-answer` category: `questions` or `permissions`
+/// (`specs/Agent-Question-Automation.md` § "Answering a permission gate").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuestionGate {
+    /// A question the agent asked.
+    Question,
+    /// A permission gate, or a wait that may be one.
+    Permission,
 }
 
 impl ImplementerState {
@@ -72,12 +89,51 @@ impl DecisionPoint {
         question: impl Into<String>,
         recent_messages: Vec<String>,
     ) -> Self {
+        Self::parked_on(
+            QuestionGate::Question,
+            request_id,
+            question,
+            recent_messages,
+        )
+    }
+
+    /// A session parked on a permission gate: answering it needs the
+    /// `permissions` category.
+    pub fn parked_on_permission(
+        request_id: impl Into<String>,
+        question: impl Into<String>,
+        recent_messages: Vec<String>,
+    ) -> Self {
+        Self::parked_on(
+            QuestionGate::Permission,
+            request_id,
+            question,
+            recent_messages,
+        )
+    }
+
+    /// A session parked on a wait of `gate`.
+    pub fn parked_on(
+        gate: QuestionGate,
+        request_id: impl Into<String>,
+        question: impl Into<String>,
+        recent_messages: Vec<String>,
+    ) -> Self {
         Self {
             implementer_state: ImplementerState::ParkedOnQuestion {
                 request_id: request_id.into(),
                 question: question.into(),
+                gate,
             },
             recent_messages,
+        }
+    }
+
+    /// What the session waits on, when it is parked on its question.
+    pub fn gate(&self) -> Option<QuestionGate> {
+        match self.implementer_state {
+            ImplementerState::ParkedOnQuestion { gate, .. } => Some(gate),
+            ImplementerState::EndedTurn { .. } => None,
         }
     }
 
@@ -89,6 +145,9 @@ impl DecisionPoint {
     ///
     /// This is the seam the loop driver uses to surface a parked session to the
     /// Manager (deliverable 3): the awaiting-input event → a decision point.
+    /// The wait is a [`QuestionGate::Question`]: the loop driver parks only on
+    /// feedback requests, which are questions. A caller that may hold a
+    /// permission gate builds the point with [`Self::parked_on`].
     pub fn from_awaiting_input(
         event: &SessionAwaitingInputEvent,
         question: impl Into<String>,
@@ -255,6 +314,19 @@ pub struct DecisionContext {
     pub spec_root: Option<String>,
     /// A short project/workspace summary (`{{PROJECT_SUMMARY}}`).
     pub project_summary: Option<String>,
+    /// The Manager Journal directory (`{{MANAGER_JOURNAL_DIR}}`), defaulting to
+    /// `.ah/manager-journal` when unset.
+    pub manager_journal_dir: Option<String>,
+    /// Rolling operator response latency summary (`{{OPERATOR_RESPONSE_LATENCY}}`),
+    /// defaulting to `(not measured)` when unset.
+    pub operator_response_latency: Option<String>,
+    /// Number of concurrent active sessions for the operator (`{{CONCURRENT_USER_SESSIONS}}`),
+    /// defaulting to `1` when unset.
+    pub concurrent_user_sessions: Option<usize>,
+    /// Set when the session's prompt-cache deadline scheduled this
+    /// evaluation (`{{CACHE_DEADLINE}}`, `--auto-answer-timing`); `None` on
+    /// the elapsed-time schedule.
+    pub cache_deadline: Option<crate::decision::timing::DeadlineEvaluation>,
 }
 
 impl DecisionContext {

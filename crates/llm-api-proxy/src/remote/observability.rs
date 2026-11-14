@@ -1,0 +1,1227 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The `serve-remote` admin surface's content
+//! (`specs/Remote-LLM-Proxy.md` § Observability: the admin surface): the
+//! inner-state document of `GET /.well-known/agent-harbor/status`
+//! ([`RemoteStatus`]), the Prometheus exposition of
+//! `GET /.well-known/agent-harbor/metrics` ([`render_metrics`]), rendered
+//! from that same document so the two cannot disagree, and the public
+//! liveness answer ([`health_body`]).
+//!
+//! Who may read them is decided by [`crate::admin::AdminAuth`] in the
+//! listener (`super::server`); nothing here authenticates.
+//!
+//! # What is (and is not) in it
+//!
+//! Counts, states, timestamps, agent and account names, window kinds and
+//! scopes, the CA's public fingerprint, and the build's version and source
+//! commit. Never a token (not even a
+//! digest: the live tokens are counted, not listed), a credential, a device
+//! id, a capture session id or a request body.
+
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+
+use ah_credentials::account_health::{HealthState, SecondChannelResult, UnhealthyCause};
+use chrono::{DateTime, Utc};
+use serde::Serialize;
+
+use crate::account_limits::IngestSnapshot;
+use crate::admin::{MetricKind, PrometheusText, Sample, flag};
+use crate::mitm::MitmCapture;
+
+/// What the listener counts of the requests it serves.
+///
+/// - The completed upstream exchanges (every request a tunnel or a base-URL
+///   request forwarded, recorded when its capture is logged) with their
+///   outcome and the time the agent waited.
+/// - The authenticated listener requests in flight (a `CONNECT` tunnel
+///   counts for as long as it is open).
+#[derive(Debug, Default)]
+pub struct TrafficCounters {
+    succeeded: AtomicU64,
+    failed: AtomicU64,
+    duration_ms: AtomicU64,
+    credential_wait_ms: AtomicU64,
+    rate_limit_wait_ms: AtomicU64,
+    in_flight: AtomicI64,
+}
+
+/// Counts one listener request in flight until dropped.
+#[derive(Debug)]
+pub(crate) struct InFlight<'a>(&'a TrafficCounters);
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl TrafficCounters {
+    /// Record one completed upstream exchange.
+    pub fn record_exchange(&self, capture: &MitmCapture) {
+        let outcome = if capture.status < 400 {
+            &self.succeeded
+        } else {
+            &self.failed
+        };
+        outcome.fetch_add(1, Ordering::Relaxed);
+        self.duration_ms.fetch_add(capture.timing.latency_ms, Ordering::Relaxed);
+        self.credential_wait_ms
+            .fetch_add(capture.timing.credential_wait_ms, Ordering::Relaxed);
+        self.rate_limit_wait_ms
+            .fetch_add(capture.timing.rate_limit_wait_ms, Ordering::Relaxed);
+    }
+
+    /// Count a listener request in flight while the guard lives.
+    pub(crate) fn in_flight(&self) -> InFlight<'_> {
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        InFlight(self)
+    }
+
+    /// The counters now.
+    pub fn snapshot(&self) -> TrafficStatus {
+        let succeeded = self.succeeded.load(Ordering::Relaxed);
+        let failed = self.failed.load(Ordering::Relaxed);
+        TrafficStatus {
+            requests_total: succeeded + failed,
+            requests_succeeded: succeeded,
+            requests_failed: failed,
+            active_requests: u64::try_from(self.in_flight.load(Ordering::Acquire)).unwrap_or(0),
+            request_duration_ms_total: self.duration_ms.load(Ordering::Relaxed),
+            credential_wait_ms_total: self.credential_wait_ms.load(Ordering::Relaxed),
+            rate_limit_wait_ms_total: self.rate_limit_wait_ms.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// The traffic counters ([`TrafficCounters`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct TrafficStatus {
+    /// Completed upstream exchanges.
+    pub requests_total: u64,
+    /// Of which answered below `400`.
+    pub requests_succeeded: u64,
+    /// Of which answered `400` or above.
+    pub requests_failed: u64,
+    /// Authenticated listener requests in flight (open tunnels included).
+    pub active_requests: u64,
+    /// Summed latency of the completed exchanges, ms.
+    pub request_duration_ms_total: u64,
+    /// Summed proxy-attributable credential-rotation wait, ms.
+    pub credential_wait_ms_total: u64,
+    /// Summed proxy-attributable rate-limit wait, ms.
+    pub rate_limit_wait_ms_total: u64,
+}
+
+/// The whole `serve-remote` status document.
+#[derive(Debug, Clone, Serialize)]
+pub struct RemoteStatus {
+    /// Always `serve-remote`.
+    pub service: &'static str,
+    /// The running build: its version and source commit (decision Q114).
+    pub build: crate::build_info::BuildInfo,
+    /// When the document was taken (Unix ms).
+    pub generated_at_ms: i64,
+    /// The CA in use.
+    pub ca: CaStatus,
+    /// Request counters.
+    pub traffic: TrafficStatus,
+    /// Capture sessions, live load and open connections.
+    pub sessions: SessionsStatus,
+    /// Every account the proxy holds state about, sorted by agent and name.
+    pub accounts: Vec<AccountStatus>,
+    /// Runtime switching.
+    pub switching: SwitchingStatus,
+    /// The limit reporter's buffer, when the proxy reports to a server.
+    pub ingest: Option<IngestSnapshot>,
+    /// The server verifier's last good answers (decision Q117); `None`
+    /// (`null`) with a file verifier.
+    pub verifier: Option<super::auth::VerifierStatus>,
+}
+
+/// The CA in use (all public: `proxy-ca.json` carries the same).
+#[derive(Debug, Clone, Serialize)]
+pub struct CaStatus {
+    /// Lowercase hex SHA-256 of the certificate.
+    pub sha256: String,
+    /// End of its validity.
+    pub not_after: DateTime<Utc>,
+    /// When it was generated.
+    pub rotated_at: DateTime<Utc>,
+    /// Where its key was loaded from.
+    pub key_source: super::state::KeySource,
+    /// The optional hosts (auth and identity hosts) the CA permits.
+    pub permitted_optional_hosts: Vec<&'static str>,
+}
+
+/// Capture sessions and connections.
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionsStatus {
+    /// Open, unexpired capture sessions in memory.
+    pub capture_sessions_active: usize,
+    /// Sessions used within the live window
+    /// ([`super::selection::LIVE_SESSION_WINDOW`]) per (session agent,
+    /// bound account).
+    pub live_load: Vec<LiveLoad>,
+    /// The live-load window, seconds.
+    pub live_window_secs: u64,
+    /// Distinct device tokens of the authenticated connections open now.
+    pub live_tokens: usize,
+    /// Authenticated connections open now (tunnels, shim links, requests
+    /// being answered).
+    pub open_connections: usize,
+    /// Capture sessions with a credential shim attached.
+    pub attached_shims: usize,
+}
+
+/// The live load of one account under one session agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LiveLoad {
+    /// The sessions' agent.
+    pub agent: String,
+    /// The bound account's name.
+    pub account: String,
+    /// Live sessions.
+    pub sessions: u32,
+}
+
+/// One account's state.
+#[derive(Debug, Clone, Serialize)]
+pub struct AccountStatus {
+    /// The account's agent (`cli_arg` spelling).
+    pub agent: String,
+    /// The account's name.
+    pub account: String,
+    /// Its health now (decision Q95; a lapsed suspect episode is healthy).
+    pub state: HealthState,
+    /// The latest `401`'s class of an open or recent episode.
+    pub failure_class: Option<String>,
+    /// The `401`s of that episode.
+    pub failures: u32,
+    /// The episode's latest second-channel check.
+    pub second_channel: Option<SecondChannelResult>,
+    /// Until when (Unix ms) the account is held back from selection.
+    pub limited_until_ms: Option<i64>,
+    /// Live sessions bound to it, across session agents.
+    pub live_sessions: u32,
+    /// The latest reading of each of its limit windows.
+    pub windows: Vec<WindowStatus>,
+    /// Why it is unhealthy now (`persisted`, `second_channel_confirmed`,
+    /// `organization_refused`), while it is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub health_cause: Option<String>,
+    /// When its organization first refused it (Unix ms), while it does
+    /// (RLP-AREQ7).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refused_since_ms: Option<i64>,
+    /// The re-checks of the organization refusal's episode, open or ended.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub rechecks: u32,
+    /// When the last re-check finished (Unix ms).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_recheck_at_ms: Option<i64>,
+    /// What it found (`refused`, `restored`, `inconclusive`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_recheck_outcome: Option<String>,
+    /// The provider's error code or HTTP status of the last re-check.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_recheck_detail: Option<String>,
+    /// When the next re-check is due (Unix ms), while the account is refused.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_recheck_at_ms: Option<i64>,
+    /// When an organization refusal ended (Unix ms), for as long as its
+    /// record is kept (30 days).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_at_ms: Option<i64>,
+    /// How it ended (`recheck`, `verified`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_by: Option<String>,
+    /// The re-checks recorded since the proxy started, per outcome (the
+    /// `account_refusal_rechecks_total` counter); only the outcomes counted
+    /// at least once.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub recheck_outcomes: Vec<RecheckCount>,
+}
+
+fn is_zero(count: &u32) -> bool {
+    *count == 0
+}
+
+/// The re-checks of one account that found one outcome.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RecheckCount {
+    /// `refused`, `restored` or `inconclusive`.
+    pub outcome: String,
+    /// Re-checks since the start.
+    pub count: u64,
+}
+
+/// The latest reading of one limit window.
+#[derive(Debug, Clone, Serialize)]
+pub struct WindowStatus {
+    /// `rolling_5h`, `weekly`, … ([`ah_account_limits::WindowKind`]).
+    pub window_kind: String,
+    /// `""` for the account-wide window.
+    pub scope: String,
+    /// `ok`, `warning`, `limited`, … ([`ah_account_limits::WindowStatus`]).
+    pub status: String,
+    /// Used share as a ratio (`used_percent / 100`), when known.
+    pub utilization: Option<f64>,
+    /// When the window resets (Unix ms), when known.
+    pub reset_at_ms: Option<i64>,
+    /// When it was observed (Unix ms).
+    pub observed_at_ms: i64,
+}
+
+/// Runtime switching.
+#[derive(Debug, Clone, Serialize)]
+pub struct SwitchingStatus {
+    /// Capture sessions with a credential shim attached.
+    pub attached_shims: usize,
+    /// Agent versions demoted to substitution after a switch they did not
+    /// adopt.
+    pub not_adopted: Vec<NotAdopted>,
+    /// Sessions moved to another account since the start, per (session
+    /// agent, reason); only the keys counted at least once.
+    pub switches: Vec<SwitchCount>,
+    /// The switch coordinator's outcomes since the start, per (session
+    /// agent, outcome, substitution reason); only the keys counted at least
+    /// once.
+    pub shim_outcomes: Vec<ShimOutcomeCount>,
+    /// Provider `429`s passed on to the agent since the start, per (session
+    /// agent, cause); only the keys counted at least once (decision Q114).
+    pub passed_on: Vec<PassedOnCount>,
+}
+
+/// The switches of one session agent for one reason
+/// (`specs/Remote-LLM-Proxy.md` § Switching counters).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SwitchCount {
+    /// The switched sessions' agent.
+    pub agent: String,
+    /// `rate_limit`, `known_limited`, `account_unhealthy` or `auth_failure`.
+    pub reason: String,
+    /// Switches since the start.
+    pub count: u64,
+}
+
+/// The provider `429`s passed on to sessions of one agent for one cause
+/// (`specs/Remote-LLM-Proxy.md` § Switching counters, decision Q114).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PassedOnCount {
+    /// The sessions' agent.
+    pub agent: String,
+    /// `no_permitted_alternate`, `named`, `replay_bound`, `detour` or
+    /// `not_classified`.
+    pub cause: String,
+    /// `429`s passed on since the start.
+    pub count: u64,
+}
+
+/// One shim outcome of one session agent (`specs/Remote-LLM-Proxy.md`
+/// § Switching counters).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ShimOutcomeCount {
+    /// The sessions' agent.
+    pub agent: String,
+    /// `ordered`, `answered`, `substituted`, `adopted` or `not_adopted`.
+    pub outcome: String,
+    /// The substitution reason of `substituted`; `None` otherwise.
+    pub reason: Option<String>,
+    /// Occurrences since the start.
+    pub count: u64,
+}
+
+/// One demoted agent version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NotAdopted {
+    /// The agent.
+    pub agent: String,
+    /// Its version.
+    pub version: String,
+}
+
+/// Everything [`RemoteStatus::collect`] reads, borrowed from the listener.
+pub(crate) struct StatusSources<'a> {
+    pub ca: &'a super::state::ProxyCa,
+    pub permitted_optional_hosts: &'a [&'static str],
+    pub accounts: &'a super::injection::RemoteAccounts,
+    /// (distinct tokens, connections) of the live tokens.
+    pub live_tokens: (usize, usize),
+    /// The verifier's report ([`super::auth::DeviceTokenVerifier::status`]).
+    pub verifier: Option<super::auth::VerifierStatus>,
+}
+
+/// Split `<agent>:<name>` ([`ah_account_limits::account_id`]).
+fn split_account_id(account_id: &str) -> (String, String) {
+    match account_id.split_once(':') {
+        Some((agent, name)) => (agent.to_string(), name.to_string()),
+        None => (String::new(), account_id.to_string()),
+    }
+}
+
+/// The status of `account_id` in `by_id`, created healthy and empty.
+fn account_entry<'m>(
+    by_id: &'m mut std::collections::BTreeMap<String, AccountStatus>,
+    account_id: &str,
+) -> &'m mut AccountStatus {
+    by_id.entry(account_id.to_string()).or_insert_with(|| {
+        let (agent, account) = split_account_id(account_id);
+        AccountStatus {
+            agent,
+            account,
+            state: HealthState::Healthy,
+            failure_class: None,
+            failures: 0,
+            second_channel: None,
+            limited_until_ms: None,
+            live_sessions: 0,
+            windows: Vec::new(),
+            health_cause: None,
+            refused_since_ms: None,
+            rechecks: 0,
+            last_recheck_at_ms: None,
+            last_recheck_outcome: None,
+            last_recheck_detail: None,
+            next_recheck_at_ms: None,
+            resolved_at_ms: None,
+            resolved_by: None,
+            recheck_outcomes: Vec::new(),
+        }
+    })
+}
+
+impl RemoteStatus {
+    /// Take the document at `now`.
+    pub(crate) async fn collect(sources: &StatusSources<'_>, now: DateTime<Utc>) -> Self {
+        use std::collections::BTreeMap;
+        let now_ms = now.timestamp_millis();
+        let accounts = sources.accounts;
+        let metadata = sources.ca.metadata();
+        let ca = CaStatus {
+            sha256: metadata.sha256.clone(),
+            not_after: metadata.not_after,
+            rotated_at: metadata.rotated_at,
+            key_source: sources.ca.key_source(),
+            permitted_optional_hosts: sources.permitted_optional_hosts.to_vec(),
+        };
+
+        let live = accounts.sessions.live_bindings(now);
+        let mut live_load: Vec<LiveLoad> = live
+            .iter()
+            .map(|((agent, account), sessions)| LiveLoad {
+                agent: agent.cli_arg().to_string(),
+                account: account.clone(),
+                sessions: *sessions,
+            })
+            .collect();
+        live_load.sort_by(|a, b| (&a.agent, &a.account).cmp(&(&b.agent, &b.account)));
+        let attached_shims = accounts.coordinator.attached_count();
+
+        // Every account the proxy holds state about, keyed by account id.
+        let mut by_id: BTreeMap<String, AccountStatus> = BTreeMap::new();
+        for record in accounts.book.health().records() {
+            let status = account_entry(&mut by_id, &record.account_id);
+            status.state = record.state_at(now_ms);
+            // The evidence of the latest episode, open or recently ended.
+            status.failure_class = Some(record.failure_class.clone());
+            status.failures = record.failures;
+            status.second_channel = record.second_channel.clone();
+            if status.state == HealthState::Unhealthy {
+                status.health_cause = record.cause.map(|cause| cause.as_str().to_string());
+            }
+            // The organization refusal (RLP-AREQ7), while it stands and for
+            // as long as the ended episode's record is kept.
+            if record.needs_operator() {
+                status.refused_since_ms = Some(record.refused_since());
+                status.next_recheck_at_ms = record.next_recheck_at_ms;
+            }
+            if record.cause == Some(UnhealthyCause::OrganizationRefused) {
+                status.rechecks = record.rechecks;
+                status.last_recheck_at_ms = record.last_recheck_at_ms;
+                status.last_recheck_outcome =
+                    record.last_recheck_outcome.map(|outcome| outcome.as_str().to_string());
+                status.last_recheck_detail = record.last_recheck_detail.clone();
+            }
+            if let Some(resolved) = record.resolved_refusal() {
+                status.resolved_at_ms = Some(resolved.at_ms);
+                status.resolved_by = Some(resolved.cause.as_str().to_string());
+            }
+        }
+        for (account_id, outcome, count) in accounts.book.health().recheck_counts() {
+            account_entry(&mut by_id, &account_id).recheck_outcomes.push(RecheckCount {
+                outcome: outcome.as_str().to_string(),
+                count,
+            });
+        }
+        let book = accounts.book.observed(now_ms);
+        for (account_id, until) in &book.limited {
+            account_entry(&mut by_id, account_id).limited_until_ms = Some(*until);
+        }
+        for values in &book.windows {
+            account_entry(&mut by_id, &values.account_id).windows.push(WindowStatus {
+                window_kind: values.window_kind.as_str().to_string(),
+                scope: values.scope.clone(),
+                status: values.status.as_str().to_string(),
+                utilization: values.used_percent.map(|percent| percent / 100.0),
+                reset_at_ms: values.reset_at_ms,
+                observed_at_ms: values.observed_at_ms,
+            });
+        }
+        // An account's load counts every session bound to it, whichever
+        // agent's (decision Q39: an OpenCode session on a held Codex login
+        // counts toward that login); the source maps the bindings.
+        for ((agent, name), sessions) in accounts.source.load_by_account(&live).await {
+            let account_id = ah_account_limits::account_id(agent, &name);
+            account_entry(&mut by_id, &account_id).live_sessions += sessions;
+        }
+
+        let not_adopted = accounts
+            .coordinator
+            .not_adopted()
+            .into_iter()
+            .map(|(agent, version)| NotAdopted {
+                agent: agent.cli_arg().to_string(),
+                version,
+            })
+            .collect();
+        let counts = accounts.coordinator.counts();
+        let switches = counts
+            .switches
+            .into_iter()
+            .map(|(agent, reason, count)| SwitchCount {
+                agent: agent.to_string(),
+                reason: reason.as_str().to_string(),
+                count,
+            })
+            .collect();
+        let shim_outcomes = counts
+            .outcomes
+            .into_iter()
+            .map(|(agent, outcome, count)| ShimOutcomeCount {
+                agent: agent.to_string(),
+                outcome: outcome.outcome().to_string(),
+                reason: outcome.reason().map(str::to_string),
+                count,
+            })
+            .collect();
+        let passed_on = counts
+            .passed_on
+            .into_iter()
+            .map(|(agent, cause, count)| PassedOnCount {
+                agent: agent.to_string(),
+                cause: cause.as_str().to_string(),
+                count,
+            })
+            .collect();
+
+        Self {
+            service: "serve-remote",
+            build: crate::build_info::BuildInfo::current(),
+            generated_at_ms: now_ms,
+            ca,
+            traffic: accounts.traffic.snapshot(),
+            sessions: SessionsStatus {
+                capture_sessions_active: accounts.sessions.active_count(now),
+                live_load,
+                live_window_secs: super::selection::LIVE_SESSION_WINDOW.as_secs(),
+                live_tokens: sources.live_tokens.0,
+                open_connections: sources.live_tokens.1,
+                attached_shims,
+            },
+            accounts: by_id.into_values().collect(),
+            switching: SwitchingStatus {
+                attached_shims,
+                not_adopted,
+                switches,
+                shim_outcomes,
+                passed_on,
+            },
+            ingest: accounts.book.ingest_snapshot(),
+            verifier: sources.verifier.clone(),
+        }
+    }
+}
+
+/// The body of the public liveness answer: the status and the CA's public
+/// fingerprint and expiry (already public on `proxy-ca.json`).
+pub fn health_body(ca: &super::state::CaMetadata) -> Vec<u8> {
+    serde_json::json!({
+        "status": "ok",
+        "service": "serve-remote",
+        "ca": { "sha256": ca.sha256, "not_after": ca.not_after },
+    })
+    .to_string()
+    .into_bytes()
+}
+
+/// `millis` milliseconds in seconds.
+fn millis_to_seconds(millis: u64) -> f64 {
+    millis as f64 / 1000.0
+}
+
+/// Render the traffic counters (shared by `serve-remote` and `proxy`).
+pub fn render_traffic(text: &mut PrometheusText, traffic: &TrafficStatus) {
+    text.family(
+        "requests_total",
+        MetricKind::Counter,
+        "Completed proxied requests, by outcome (success: status below 400).",
+        [
+            (
+                vec![("outcome", "success".to_string())],
+                traffic.requests_succeeded as f64,
+            ),
+            (
+                vec![("outcome", "failure".to_string())],
+                traffic.requests_failed as f64,
+            ),
+        ],
+    );
+    text.single(
+        "active_requests",
+        MetricKind::Gauge,
+        "Requests in flight.",
+        traffic.active_requests as f64,
+    );
+    // Base units (seconds) as the Prometheus naming practice asks
+    // (https://prometheus.io/docs/practices/naming/#base-units); the status
+    // documents keep their integer milliseconds.
+    text.summary(
+        "request_duration_seconds",
+        "Latency of the completed proxied requests, in seconds (sum and count).",
+        millis_to_seconds(traffic.request_duration_ms_total),
+        traffic.requests_succeeded + traffic.requests_failed,
+    );
+    text.single(
+        "credential_wait_seconds_total",
+        MetricKind::Counter,
+        "Summed proxy-attributable credential-rotation wait, in seconds.",
+        millis_to_seconds(traffic.credential_wait_ms_total),
+    );
+    text.single(
+        "rate_limit_wait_seconds_total",
+        MetricKind::Counter,
+        "Summed proxy-attributable rate-limit wait, in seconds.",
+        millis_to_seconds(traffic.rate_limit_wait_ms_total),
+    );
+}
+
+/// The Prometheus exposition of `status`.
+pub fn render_metrics(status: &RemoteStatus) -> String {
+    let mut text = PrometheusText::new();
+    render_traffic(&mut text, &status.traffic);
+
+    let account_labels = |account: &AccountStatus| {
+        vec![
+            ("agent", account.agent.clone()),
+            ("account", account.account.clone()),
+        ]
+    };
+    text.family(
+        "account_healthy",
+        MetricKind::Gauge,
+        "1 when the account is healthy, 0 while it is suspect or unhealthy (decision Q95).",
+        status.accounts.iter().map(|account| {
+            (
+                account_labels(account),
+                flag(account.state == HealthState::Healthy),
+            )
+        }),
+    );
+    text.family(
+        "account_health_state",
+        MetricKind::Gauge,
+        "The account's health state, one-hot over healthy, suspect and unhealthy.",
+        status.accounts.iter().flat_map(|account| {
+            [
+                HealthState::Healthy,
+                HealthState::Suspect,
+                HealthState::Unhealthy,
+            ]
+            .into_iter()
+            .map(move |state| {
+                let mut labels = account_labels(account);
+                labels.push(("state", state.as_str().to_string()));
+                (labels, flag(account.state == state))
+            })
+        }),
+    );
+    // RLP-AREQ7: an account its organization refuses, its re-checks and the
+    // resolution. Labels are agent, account, a fixed cause and a fixed
+    // outcome: never a note, a message or a status text.
+    text.family(
+        "account_health_cause",
+        MetricKind::Gauge,
+        "1 for the cause of the account's current unhealthy mark (persisted, \
+         second_channel_confirmed, organization_refused); no sample while it is not unhealthy.",
+        status.accounts.iter().filter_map(|account| {
+            let cause = account.health_cause.as_ref()?;
+            let mut labels = account_labels(account);
+            labels.push(("cause", cause.clone()));
+            Some((labels, 1.0))
+        }),
+    );
+    text.family(
+        "account_refused_since_timestamp_seconds",
+        MetricKind::Gauge,
+        "When the account's organization first refused it, Unix seconds, while the refusal stands.",
+        status.accounts.iter().filter_map(|account| {
+            account
+                .refused_since_ms
+                .map(|since| (account_labels(account), since as f64 / 1000.0))
+        }),
+    );
+    text.family(
+        "account_refusal_last_recheck_timestamp_seconds",
+        MetricKind::Gauge,
+        "When the account's organization refusal was last re-checked, Unix seconds, while the \
+         refusal stands, labelled with that re-check's outcome (refused, inconclusive).",
+        status.accounts.iter().filter_map(|account| {
+            account.refused_since_ms?;
+            // One series per refused account: the outcome of the latest
+            // re-check (a closed set, never its detail), so a changed outcome
+            // replaces the series instead of adding one.
+            let (at, outcome) = (
+                account.last_recheck_at_ms?,
+                account.last_recheck_outcome.as_ref()?,
+            );
+            // The label set is closed (Remote-LLM-Proxy.md § Metrics): an
+            // outcome a later build wrote ("unrecognised" here) or one that
+            // ends the refusal has no series rather than a guessed label; the
+            // status document still carries it.
+            if !matches!(outcome.as_str(), "refused" | "inconclusive") {
+                return None;
+            }
+            let mut labels = account_labels(account);
+            labels.push(("outcome", outcome.clone()));
+            Some((labels, at as f64 / 1000.0))
+        }),
+    );
+    text.family(
+        "account_refusal_rechecks_total",
+        MetricKind::Counter,
+        "Re-checks of accounts their organization refuses since the proxy started, by outcome \
+         (refused, restored, inconclusive).",
+        status.accounts.iter().flat_map(|account| {
+            account.recheck_outcomes.iter().map(move |counted| {
+                let mut labels = account_labels(account);
+                labels.push(("outcome", counted.outcome.clone()));
+                (labels, counted.count as f64)
+            })
+        }),
+    );
+    text.family(
+        "account_refusal_resolved_timestamp_seconds",
+        MetricKind::Gauge,
+        "When an organization refusal of the account ended, Unix seconds, by what ended it \
+         (recheck, verified); kept for 30 days.",
+        status.accounts.iter().filter_map(|account| {
+            let (at, cause) = (account.resolved_at_ms?, account.resolved_by.as_ref()?);
+            let mut labels = account_labels(account);
+            labels.push(("cause", cause.clone()));
+            Some((labels, at as f64 / 1000.0))
+        }),
+    );
+    text.family(
+        "account_limited",
+        MetricKind::Gauge,
+        "1 while the account is held back from selection after a limit or account fault.",
+        status.accounts.iter().map(|account| {
+            (
+                account_labels(account),
+                flag(account.limited_until_ms.is_some()),
+            )
+        }),
+    );
+    let window_labels = |account: &AccountStatus, window: &WindowStatus| {
+        let mut labels = account_labels(account);
+        labels.push(("window", window.window_kind.clone()));
+        labels.push(("scope", window.scope.clone()));
+        labels
+    };
+    let windows = || {
+        status
+            .accounts
+            .iter()
+            .flat_map(|account| account.windows.iter().map(move |window| (account, window)))
+    };
+    text.family(
+        "account_window_utilization_ratio",
+        MetricKind::Gauge,
+        "Used share of the account's limit window (1 = the limit; above 1 while exceeded).",
+        windows().filter_map(|(account, window)| {
+            window
+                .utilization
+                .map(|utilization| (window_labels(account, window), utilization))
+        }),
+    );
+    text.family(
+        "account_window_reset_timestamp_seconds",
+        MetricKind::Gauge,
+        "When the account's limit window resets, Unix seconds.",
+        windows().filter_map(|(account, window)| {
+            window
+                .reset_at_ms
+                .map(|reset| (window_labels(account, window), reset as f64 / 1000.0))
+        }),
+    );
+
+    text.single(
+        "capture_sessions_active",
+        MetricKind::Gauge,
+        "Open, unexpired capture sessions.",
+        status.sessions.capture_sessions_active as f64,
+    );
+    text.family(
+        "account_live_sessions",
+        MetricKind::Gauge,
+        "Capture sessions bound to the account and used within the live window, per session agent.",
+        status.sessions.live_load.iter().map(|load| {
+            (
+                vec![
+                    ("agent", load.agent.clone()),
+                    ("account", load.account.clone()),
+                ],
+                f64::from(load.sessions),
+            )
+        }),
+    );
+    text.single(
+        "live_tokens_active",
+        MetricKind::Gauge,
+        "Distinct device tokens of the authenticated connections open now.",
+        status.sessions.live_tokens as f64,
+    );
+    text.single(
+        "live_connections",
+        MetricKind::Gauge,
+        "Authenticated connections open now, holding the live device tokens (tunnels included).",
+        status.sessions.open_connections as f64,
+    );
+    text.single(
+        "attached_shims",
+        MetricKind::Gauge,
+        "Capture sessions with a credential shim attached.",
+        status.switching.attached_shims as f64,
+    );
+    text.single(
+        "switch_not_adopted_versions",
+        MetricKind::Gauge,
+        "Agent versions demoted to substitution after a switch they did not adopt.",
+        status.switching.not_adopted.len() as f64,
+    );
+    text.family(
+        "account_switches_total",
+        MetricKind::Counter,
+        "Capture sessions moved to another account, by session agent and reason.",
+        status.switching.switches.iter().map(|switch| {
+            (
+                vec![
+                    ("agent", switch.agent.clone()),
+                    ("reason", switch.reason.clone()),
+                ],
+                switch.count as f64,
+            )
+        }),
+    );
+    text.family(
+        "switch_shim_outcomes_total",
+        MetricKind::Counter,
+        "How the switch coordinator answered switches and whether agents adopted them, by session \
+         agent, outcome and substitution reason (empty unless substituted).",
+        status.switching.shim_outcomes.iter().map(|outcome| {
+            (
+                vec![
+                    ("agent", outcome.agent.clone()),
+                    ("outcome", outcome.outcome.clone()),
+                    ("reason", outcome.reason.clone().unwrap_or_default()),
+                ],
+                outcome.count as f64,
+            )
+        }),
+    );
+    text.family(
+        "limits_passed_on_total",
+        MetricKind::Counter,
+        "Provider 429s passed on to the agent instead of held or switched, by session agent and \
+         cause (decision Q114).",
+        status.switching.passed_on.iter().map(|passed_on| {
+            (
+                vec![
+                    ("agent", passed_on.agent.clone()),
+                    ("cause", passed_on.cause.clone()),
+                ],
+                passed_on.count as f64,
+            )
+        }),
+    );
+
+    let ingest: Vec<Sample<'_>> = status
+        .ingest
+        .iter()
+        .map(|ingest| (Vec::new(), ingest.buffered as f64))
+        .collect();
+    text.family(
+        "ingest_buffer_entries",
+        MetricKind::Gauge,
+        "Limit observations waiting for the server's ingest.",
+        ingest,
+    );
+    text.family(
+        "ingest_dropped_total",
+        MetricKind::Counter,
+        "Limit observations dropped because the ingest buffer was full.",
+        status.ingest.iter().map(|ingest| (Vec::new(), ingest.dropped as f64)),
+    );
+    text.family(
+        "ingest_rejected_total",
+        MetricKind::Counter,
+        "Limit observations the server's ingest refused for good.",
+        status.ingest.iter().map(|ingest| (Vec::new(), ingest.rejected as f64)),
+    );
+
+    text.family(
+        "token_verifier_last_good_tokens",
+        MetricKind::Gauge,
+        "Device tokens whose last good answer from the Agent Harbor server is held (decision Q117).",
+        status
+            .verifier
+            .iter()
+            .map(|verifier| (Vec::new(), verifier.last_good_tokens as f64)),
+    );
+    text.family(
+        "token_verifier_stale_acceptances_total",
+        MetricKind::Counter,
+        "Admissions and token rechecks answered from a last good answer because the server did not answer.",
+        status
+            .verifier
+            .iter()
+            .map(|verifier| (Vec::new(), verifier.stale_acceptances as f64)),
+    );
+
+    text.single(
+        "ca_not_after_timestamp_seconds",
+        MetricKind::Gauge,
+        "When the proxy CA certificate expires, Unix seconds.",
+        status.ca.not_after.timestamp() as f64,
+    );
+    text.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status() -> RemoteStatus {
+        let not_after = DateTime::parse_from_rfc3339("2036-01-02T03:04:05Z")
+            .expect("date")
+            .with_timezone(&Utc);
+        RemoteStatus {
+            service: "serve-remote",
+            build: crate::build_info::BuildInfo {
+                version: "1.2.3",
+                commit: "abc1234".to_string(),
+            },
+            generated_at_ms: 1,
+            ca: CaStatus {
+                sha256: "ab".repeat(32),
+                not_after,
+                rotated_at: not_after,
+                key_source: super::super::state::KeySource::File,
+                permitted_optional_hosts: vec!["auth.openai.com"],
+            },
+            traffic: TrafficStatus {
+                requests_total: 3,
+                requests_succeeded: 2,
+                requests_failed: 1,
+                active_requests: 1,
+                request_duration_ms_total: 120,
+                credential_wait_ms_total: 5,
+                rate_limit_wait_ms_total: 7,
+            },
+            sessions: SessionsStatus {
+                capture_sessions_active: 2,
+                live_load: vec![LiveLoad {
+                    agent: "claude".to_string(),
+                    account: "work".to_string(),
+                    sessions: 2,
+                }],
+                live_window_secs: 1800,
+                live_tokens: 1,
+                open_connections: 3,
+                attached_shims: 0,
+            },
+            accounts: vec![
+                AccountStatus {
+                    agent: "claude".to_string(),
+                    account: "work".to_string(),
+                    state: HealthState::Suspect,
+                    failure_class: Some("authentication_error".to_string()),
+                    failures: 1,
+                    second_channel: None,
+                    limited_until_ms: Some(2_000_000_000_000),
+                    live_sessions: 2,
+                    windows: vec![WindowStatus {
+                        window_kind: "rolling_5h".to_string(),
+                        scope: String::new(),
+                        status: "warning".to_string(),
+                        utilization: Some(0.8),
+                        reset_at_ms: Some(1_900_000_000_500),
+                        observed_at_ms: 1,
+                    }],
+                    health_cause: None,
+                    refused_since_ms: None,
+                    rechecks: 0,
+                    last_recheck_at_ms: None,
+                    last_recheck_outcome: None,
+                    last_recheck_detail: None,
+                    next_recheck_at_ms: None,
+                    resolved_at_ms: None,
+                    resolved_by: None,
+                    recheck_outcomes: Vec::new(),
+                },
+                AccountStatus {
+                    agent: "claude".to_string(),
+                    account: "refused".to_string(),
+                    state: HealthState::Unhealthy,
+                    failure_class: Some("oauth_org_not_allowed".to_string()),
+                    failures: 2,
+                    second_channel: None,
+                    limited_until_ms: None,
+                    live_sessions: 0,
+                    windows: Vec::new(),
+                    health_cause: Some("organization_refused".to_string()),
+                    refused_since_ms: Some(1_800_000_000_250),
+                    rechecks: 3,
+                    last_recheck_at_ms: Some(1_800_003_600_500),
+                    last_recheck_outcome: Some("refused".to_string()),
+                    last_recheck_detail: Some("permission_error".to_string()),
+                    next_recheck_at_ms: Some(1_800_007_200_500),
+                    resolved_at_ms: None,
+                    resolved_by: None,
+                    recheck_outcomes: vec![
+                        RecheckCount {
+                            outcome: "refused".to_string(),
+                            count: 2,
+                        },
+                        RecheckCount {
+                            outcome: "inconclusive".to_string(),
+                            count: 1,
+                        },
+                    ],
+                },
+                AccountStatus {
+                    agent: "claude".to_string(),
+                    account: "resolved".to_string(),
+                    state: HealthState::Healthy,
+                    failure_class: Some("oauth_org_not_allowed".to_string()),
+                    failures: 1,
+                    second_channel: None,
+                    limited_until_ms: None,
+                    live_sessions: 0,
+                    windows: Vec::new(),
+                    health_cause: None,
+                    refused_since_ms: None,
+                    rechecks: 1,
+                    last_recheck_at_ms: Some(1_800_003_600_500),
+                    last_recheck_outcome: Some("restored".to_string()),
+                    last_recheck_detail: Some("200".to_string()),
+                    next_recheck_at_ms: None,
+                    resolved_at_ms: Some(1_800_003_600_500),
+                    resolved_by: Some("recheck".to_string()),
+                    recheck_outcomes: vec![RecheckCount {
+                        outcome: "restored".to_string(),
+                        count: 1,
+                    }],
+                },
+            ],
+            switching: SwitchingStatus {
+                attached_shims: 0,
+                not_adopted: Vec::new(),
+                switches: vec![SwitchCount {
+                    agent: "goose".to_string(),
+                    reason: "rate_limit".to_string(),
+                    count: 2,
+                }],
+                shim_outcomes: vec![
+                    ShimOutcomeCount {
+                        agent: "goose".to_string(),
+                        outcome: "adopted".to_string(),
+                        reason: None,
+                        count: 1,
+                    },
+                    ShimOutcomeCount {
+                        agent: "goose".to_string(),
+                        outcome: "substituted".to_string(),
+                        reason: Some("no_shim".to_string()),
+                        count: 1,
+                    },
+                ],
+                passed_on: vec![PassedOnCount {
+                    agent: "claude".to_string(),
+                    cause: "no_permitted_alternate".to_string(),
+                    count: 3,
+                }],
+            },
+            ingest: Some(IngestSnapshot {
+                buffered: 4,
+                capacity: 10,
+                dropped: 1,
+                rejected: 2,
+            }),
+            verifier: Some(super::super::auth::VerifierStatus {
+                last_good_tokens: 5,
+                stale_acceptances: 7,
+                unanswered_since: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn the_exposition_carries_every_family_from_the_status() {
+        let text = render_metrics(&status());
+        for line in [
+            "ah_llm_proxy_requests_total{outcome=\"success\"} 2",
+            "ah_llm_proxy_requests_total{outcome=\"failure\"} 1",
+            "ah_llm_proxy_active_requests 1",
+            "ah_llm_proxy_request_duration_seconds_sum 0.12",
+            "ah_llm_proxy_request_duration_seconds_count 3",
+            "ah_llm_proxy_credential_wait_seconds_total 0.005",
+            "ah_llm_proxy_rate_limit_wait_seconds_total 0.007",
+            "ah_llm_proxy_live_connections 3",
+            "ah_llm_proxy_account_switches_total{agent=\"goose\",reason=\"rate_limit\"} 2",
+            "ah_llm_proxy_switch_shim_outcomes_total{agent=\"goose\",outcome=\"adopted\",reason=\"\"} 1",
+            "ah_llm_proxy_switch_shim_outcomes_total{agent=\"goose\",outcome=\"substituted\",reason=\"no_shim\"} 1",
+            "ah_llm_proxy_limits_passed_on_total{agent=\"claude\",cause=\"no_permitted_alternate\"} 3",
+            "ah_llm_proxy_account_healthy{agent=\"claude\",account=\"work\"} 0",
+            "ah_llm_proxy_account_health_state{agent=\"claude\",account=\"work\",state=\"suspect\"} 1",
+            "ah_llm_proxy_account_health_cause{agent=\"claude\",account=\"refused\",cause=\"organization_refused\"} 1",
+            "ah_llm_proxy_account_refused_since_timestamp_seconds{agent=\"claude\",account=\"refused\"} 1800000000.25",
+            "ah_llm_proxy_account_refusal_last_recheck_timestamp_seconds{agent=\"claude\",account=\"refused\",outcome=\"refused\"} 1800003600.5",
+            "ah_llm_proxy_account_refusal_rechecks_total{agent=\"claude\",account=\"refused\",outcome=\"refused\"} 2",
+            "ah_llm_proxy_account_refusal_rechecks_total{agent=\"claude\",account=\"refused\",outcome=\"inconclusive\"} 1",
+            "ah_llm_proxy_account_refusal_rechecks_total{agent=\"claude\",account=\"resolved\",outcome=\"restored\"} 1",
+            "ah_llm_proxy_account_refusal_resolved_timestamp_seconds{agent=\"claude\",account=\"resolved\",cause=\"recheck\"} 1800003600.5",
+            "ah_llm_proxy_account_limited{agent=\"claude\",account=\"work\"} 1",
+            "ah_llm_proxy_account_window_utilization_ratio{agent=\"claude\",account=\"work\",window=\"rolling_5h\",scope=\"\"} 0.8",
+            "ah_llm_proxy_account_window_reset_timestamp_seconds{agent=\"claude\",account=\"work\",window=\"rolling_5h\",scope=\"\"} 1900000000.5",
+            "ah_llm_proxy_capture_sessions_active 2",
+            "ah_llm_proxy_account_live_sessions{agent=\"claude\",account=\"work\"} 2",
+            "ah_llm_proxy_live_tokens_active 1",
+            "ah_llm_proxy_attached_shims 0",
+            "ah_llm_proxy_ingest_buffer_entries 4",
+            "ah_llm_proxy_ingest_dropped_total 1",
+            "ah_llm_proxy_ingest_rejected_total 2",
+            "ah_llm_proxy_token_verifier_last_good_tokens 5",
+            "ah_llm_proxy_token_verifier_stale_acceptances_total 7",
+            "ah_llm_proxy_ca_not_after_timestamp_seconds 2082855845",
+        ] {
+            assert!(
+                text.lines().any(|candidate| candidate == line),
+                "missing {line:?} in\n{text}"
+            );
+        }
+    }
+
+    /// The last re-check gauge names the outcome of the latest re-check (not
+    /// the most counted one), exactly once per refused account, and never
+    /// the free-text detail.
+    #[test]
+    fn the_last_recheck_gauge_labels_the_latest_outcome_only() {
+        let mut status = status();
+        let refused = status
+            .accounts
+            .iter_mut()
+            .find(|account| account.account == "refused")
+            .expect("the refused account");
+        // Two refused, one inconclusive counted; the latest was inconclusive.
+        refused.last_recheck_outcome = Some("inconclusive".to_string());
+        refused.last_recheck_detail = Some("secret free text 503".to_string());
+        let text = render_metrics(&status);
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|line| {
+                line.starts_with("ah_llm_proxy_account_refusal_last_recheck_timestamp_seconds{")
+            })
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "ah_llm_proxy_account_refusal_last_recheck_timestamp_seconds{agent=\"claude\",account=\"refused\",outcome=\"inconclusive\"} 1800003600.5"
+            ],
+            "{text}"
+        );
+        assert!(!text.contains("secret free text"), "{text}");
+
+        // An outcome outside the closed set never becomes a label.
+        for other in ["unrecognised", "restored", "free text"] {
+            let refused = status
+                .accounts
+                .iter_mut()
+                .find(|account| account.account == "refused")
+                .expect("the refused account");
+            refused.last_recheck_outcome = Some(other.to_string());
+            let text = render_metrics(&status);
+            assert!(
+                !text.contains(
+                    "refusal_last_recheck_timestamp_seconds{agent=\"claude\",account=\"refused\""
+                ),
+                "{other}: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn without_a_reporter_the_ingest_families_have_no_sample() {
+        let mut status = status();
+        status.ingest = None;
+        let text = render_metrics(&status);
+        assert!(text.contains("# TYPE ah_llm_proxy_ingest_buffer_entries gauge"));
+        assert!(!text.lines().any(|line| line.starts_with("ah_llm_proxy_ingest_buffer_entries")));
+    }
+
+    #[test]
+    fn with_a_file_verifier_the_token_verifier_families_have_no_sample() {
+        let mut status = status();
+        status.verifier = None;
+        let text = render_metrics(&status);
+        assert!(text.contains("# TYPE ah_llm_proxy_token_verifier_last_good_tokens gauge"));
+        assert!(!text.lines().any(|line| line.starts_with("ah_llm_proxy_token_verifier_last")));
+        assert!(!text.lines().any(|line| line.starts_with("ah_llm_proxy_token_verifier_stale")));
+    }
+
+    #[test]
+    fn traffic_counts_exchanges_by_outcome_and_requests_in_flight() {
+        let counters = TrafficCounters::default();
+        let capture = |status: u16, latency_ms: u64| MitmCapture {
+            origin_host: "api.anthropic.com".to_string(),
+            upstream_url: String::new(),
+            method: "POST".to_string(),
+            path: "/v1/messages".to_string(),
+            status,
+            request_body_bytes: 0,
+            response_body_bytes: 0,
+            timing: crate::mitm::RequestTiming {
+                latency_ms,
+                credential_wait_ms: 1,
+                rate_limit_wait_ms: 2,
+                ..Default::default()
+            },
+            usage_headers: Default::default(),
+        };
+        counters.record_exchange(&capture(200, 10));
+        counters.record_exchange(&capture(429, 30));
+        let guard = counters.in_flight();
+        let snapshot = counters.snapshot();
+        assert_eq!(snapshot.requests_total, 2);
+        assert_eq!(snapshot.requests_succeeded, 1);
+        assert_eq!(snapshot.requests_failed, 1);
+        assert_eq!(snapshot.request_duration_ms_total, 40);
+        assert_eq!(snapshot.credential_wait_ms_total, 2);
+        assert_eq!(snapshot.rate_limit_wait_ms_total, 4);
+        assert_eq!(snapshot.active_requests, 1);
+        drop(guard);
+        assert_eq!(counters.snapshot().active_requests, 0);
+    }
+}

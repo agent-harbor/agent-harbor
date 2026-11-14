@@ -1,0 +1,48 @@
+#+TITLE: The hub logs request-path session ids raw, so one request can forge a log line
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-07
+  :observed_in: agent-harbor @ 82237ad288 plus the FOBS-M2 hub-events change
+  :area: crates/ah-rest-server/src/models.rs (and other ah-rest-server logs of a path session id)
+  :END:
+
+* Observed
+
+  An append to =POST /api/v1/sessions/{id}/recording= whose path id is
+  =x\n2026-11-07T00:00:00Z  INFO event="forged"= wrote these lines to the hub's
+  log (test =a_refused_append_does_not_echo_a_forging_session_id= in
+  crates/ah-rest-server/tests/direct_session_registration_logs.rs, at DEBUG):
+
+  #+begin_example
+  2026-11-07T13:04:48.879791Z DEBUG ah_rest_server::models: get_session: checking cache session_id=x
+  2026-11-07T00:00:00Z  INFO event="forged" cache_size=0 cache_keys=[]
+  2026-11-07T13:04:48.879862Z DEBUG ah_rest_server::models: get_session: CACHE MISS - falling back to DB session_id=x
+  2026-11-07T00:00:00Z  INFO event="forged"
+  #+end_example
+
+  =get_session= (models.rs, the =checking cache= and =CACHE MISS= debug lines)
+  logs =session_id = %session_id= before the id is known to exist. The same
+  =%session_id= form appears in about 20 more log calls in models.rs alone; any
+  of them reached with a caller-controlled id writes the id's newline as a new
+  line. The new =recording_append_refused= line in the same run logged
+  =session_id=invalid=, as specified.
+
+* Expected
+
+  specs/Fleet-Observability.md § 3.1: "a session id that could forge a log line
+  is logged as =invalid=" — the rule =direct_sessions::loggable_id= implements
+  for the hub's direct-session events. specs/Logging-Guidelines.md § Sensitive
+  Data Handling keeps caller text that may carry a token out of logs too.
+
+* Evidence
+
+  The test log of the run above (kept under the test's temp dir); the test now
+  asserts only on its own event, and this issue records the rest.
+
+* Suggested direction
+
+  Log a path session id through =loggable_id= (or the =?= Debug form, which
+  escapes a newline) wherever it is logged before the session is found; a
+  JSON-format log is not affected, since the JSON writer escapes the newline.

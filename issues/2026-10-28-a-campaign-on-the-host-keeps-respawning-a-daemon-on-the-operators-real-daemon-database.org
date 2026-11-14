@@ -1,0 +1,177 @@
+#+TITLE: A campaign on the host keeps respawning a daemon on the operator's real daemon database, and it crashes on a migration checksum
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-28
+  :observed_in: a shared development host running several agent campaigns; read-only evidence from the operator's real =~/.local/share/agent-harbor/= logs and from =/proc=, gathered on 2026-10-28 by the Sensitive Data Sources campaign; code read on agents @ 0dac57104d
+  :area: whatever launches =ah= with the operator's real HOME on this host (launcher not yet identified); crates/ah-background/src/lib.rs (the on-demand =ah daemon serve --daemon-child= spawn, which inherits the caller's environment); crates/ah-server/src/client.rs (=ensure_daemon_running= respawn loop); crates/ah-local-db/src/connection.rs (=Database::default_daemon_path=)
+  :END:
+
+* Observed
+
+  On this host something outside the Sensitive Data Sources campaign keeps
+  starting Agent Harbor daemons whose state is the operator's real one: the
+  real =~/.local/share/agent-harbor/daemon.sqlite=, the real
+  =~/.local/state/agent-harbor/server.pid= and the real
+  =~/.local/share/agent-harbor/sandbox-jobs= ledger. Each of those daemons
+  gets as far as binding its REST port and then exits:
+
+  #+begin_src text
+  Error: daemon failed to construct LocalTaskManager: Failed to create local task manager: Database error: Migration error: migration 20261021000001 was previously applied but has been modified (its normalized SQL no longer hashes like the recorded checksum; comments may change, the schema statements may not — see docs/Database-Migrations.md)
+  #+end_src
+
+  The real =daemon.log= holds 599 of these exits, all for migration
+  =20261021000001= (=login_mailbox_channel_state=), in bursts (UTC; first and
+  last failure of each burst):
+
+  | burst (UTC)                      | failures | REST ports                    |
+  |----------------------------------+----------+-------------------------------|
+  | 2026-10-24 05:12:43 – 05:12:47   |        5 |                               |
+  | 2026-10-25 17:42:13 – 17:46:27   |       93 | 3001 and ephemeral            |
+  | 2026-10-25 18:06:14 – 18:17:15   |      149 |                               |
+  | 2026-10-26 06:29:02 – 06:31:32   |       59 |                               |
+  | 2026-10-26 16:15:49 – 16:22:07   |      211 | 3001 and ephemeral            |
+  | 2026-10-26 17:24:25 – 17:24:41   |       12 |                               |
+  | 2026-10-27 04:55:07 – 04:55:10   |        5 | 3001 only                     |
+  | 2026-10-28 05:44:17 – 05:45:51   |       65 | 3001 (25) and ephemeral (40)  |
+
+  Every one of the 599 failing starts logged
+  =SandboxJobManager { ledger_dir: "~/.local/share/agent-harbor/sandbox-jobs" }=,
+  that is, it resolved the real state root, not an isolated =AH_HOME=.
+  (Isolated test daemons that also log into this file show their own
+  ledger, e.g. under =~/.cache/ah/cargo-target/<hash>/tmp/= or =~/.aht-<id>/=.)
+
+  The last two bursts match the moments the campaign manager saw the real
+  database's mtime change, during periods when no Sensitive Data Sources
+  process was running:
+
+  - 2026-10-27 06:55 (+0200) = 04:55 UTC: five failing starts, all on the
+    default port 3001. Nothing at all was written to the real
+    =agent-harbor.log= in that minute, so the launcher logged elsewhere (it
+    is not a CLI or TUI run with default logging).
+  - 2026-10-28 07:45:53 (+0200) is the current mtime of the real
+    =daemon.sqlite=; the real =daemon.log= was last written at
+    07:45:51.11 (+0200), by the last failing start of the 05:44–05:45 UTC
+    burst.
+
+  The 2026-10-28 burst, from the real =agent-harbor.log=:
+
+  #+begin_src text
+  2026-10-28T05:44:16.715Z INFO ah_cli::live_anti_halting: ... mode=auto agent_capability=claude_code ...
+  2026-10-28T05:44:16.843Z INFO ah_db_migrations::runner: applied SQLite schema migration version=20261025000200 description=account limit fallback exercise
+  2026-10-28T05:44:16.849Z INFO ah_db_migrations::runner: applied SQLite schema migration version=20261025000300 description=account limit sync device clients
+  2026-10-28T05:44:16.851Z INFO ah_db_migrations::runner: applied SQLite schema migration version=20261025000400 description=account limit sync one device per client
+  2026-10-28T05:44:16.868Z INFO ah_db_migrations::runner: applied SQLite schema migration version=20261027000100 description=session prompt snapshots
+  2026-10-28T05:44:16.877Z INFO ah_db_migrations::runner: applied SQLite schema migration version=20261027000200 description=sessions imported marker
+  2026-10-28T05:44:16.899Z INFO ah_db_migrations::runner: applied SQLite schema migration version=20261028000100 description=chat history session index
+  2026-10-28T05:44:17.630Z WARN ah_server::client: daemon exited during initialisation before signalling readiness; cleaning up and respawning after backoff (transient under load) attempt=1 pid_file=~/.local/state/agent-harbor/server.pid
+  #+end_src
+
+  followed by 56 such respawn warnings (attempts 1–4, repeated) against the
+  real PID file, and five headless =ah_tui::record= runs (=stdin is not a
+  terminal=) that wrote recordings into the real
+  =~/.local/share/agent-harbor/recordings/=. The daemon side logged 40
+  starts through the deprecated =ah daemon serve= alias, which is what the
+  on-demand spawn in =crates/ah-background/src/lib.rs= runs
+  (=ah --log-file … daemon serve --daemon-child=, with the caller's whole
+  environment).
+
+  The six migrations applied at 05:44:16 were only the newest ones, so the
+  database they were applied to already held everything up to
+  =20261025000100=: it was a long-lived database, not a fresh fixture. The
+  log line does not name its path. =20261028000100= landed on =agents= in
+  =952f6d7cda= (2026-10-27 19:59 +0200) and is in no release tag, so the
+  binary that applied it is a development build of a tree at or after that
+  commit, not the installed =ah 0.6.16= (=v0.6.16= is =fa112aba76=,
+  2026-10-22, and contains none of the six).
+
+  The client-side respawn warnings in the real =agent-harbor.log= line up
+  with the earlier daemon bursts too (83 at 2026-10-25T17, 125 at T18, 52 at
+  2026-10-26T06, 177 at T16, 10 at T17, 56 at 2026-10-28T05, UTC hours).
+
+  Processes at the time of recording (2026-10-28 13:4x +0200): the only
+  running =ah= daemon is
+  =~/.cache/ah/cargo-target/68d2ad0f1b613fdb/debug/ah --log-file /tmp/ah-al25-a-<id>/daemon.log server start …=
+  (started 2026-10-25 23:20, cwd in the account-limits campaign's
+  =agent-harbor/crates/ah-cli=, binary since deleted). It is correctly
+  isolated: its =HOME=, =AH_HOME=, =AH_DAEMON_DB_PATH=, =AH_DAEMON_PID_FILE=,
+  =AH_DAEMON_CONTROL_SOCK= and =XDG_{CONFIG,DATA,STATE}_HOME= all point under
+  =/tmp/ah-al25-a-<id>/=, and its open database is the one there. It is not
+  the writer.
+
+* Expected
+
+  [[file:../specs/Local-State-Isolation.md][Local-State-Isolation.md]]:
+
+  - DBISO-AREQ2 ("No build uses another channel's state by default"): a dev
+    build reads and writes none of the release channel's state — database,
+    PID file, recordings, logs — unless the operator explicitly asks,
+    whatever the working directory and even when the launcher strips AH's
+    environment variables.
+  - DBISO-AREQ4 ("Tests never fall back to a real home directory"): a test
+    process without an explicit state location fails loudly instead of
+    resolving a default under the real home.
+  - DBISO-AREQ5: a build never writes a database whose history it does not
+    recognize; it leaves it byte for byte as found.
+  - DBISO-AREQ1: the installed release keeps opening its own state whatever
+    other builds ran on the machine.
+
+  DBISO is still ☐ Planned beyond DBISO-M1, so the code does not enforce
+  these yet; until it does, campaigns on a shared host must give every =ah=
+  they run (and every daemon it spawns) an isolated state root.
+
+* Impact
+
+  - The operator's real daemon database is forward-migrated by an
+    unreleased build (six migrations at 2026-10-28 05:44:16 UTC, if the
+    database in that line is the real one — see Unknowns), which is the
+    lockout recorded in
+    =2026-10-12-a-newer-ah-migrates-the-shared-database-and-locks-out-the-installed-release=
+    and =2026-10-26-a-dev-build-of-an-unpushed-branch-migrated-a-fleet-hosts-release-database-with-a-colliding-version=.
+  - The daemon on the real state cannot start at all (the checksum mismatch
+    on =20261021000001=), so any real =ah= use on the host has no daemon,
+    and the respawn loop adds dozens of starts per burst.
+  - Other campaigns' host-leak checks (real =daemon.sqlite= mtime, files
+    under the real =~/.local/share/agent-harbor=) become unattributable:
+    every campaign's "my run left the real home untouched" check sees
+    changes it did not make.
+  - Recordings of headless test-like runs land in the operator's real
+    recordings directory.
+
+* Unknowns
+
+  - Which process launched each burst. Neither log names the binary path or
+    cargo target hash of the launcher or the daemon. The 2026-10-25
+    attribution to the account-limits campaign (an Electron/TUI flow
+    respawning the daemon with the real HOME, its target
+    =68d2ad0f1b613fdb= then the only active one; the installed =ah agy=
+    0.6.16 possibly involved) is the campaign manager's, not re-verified
+    here.
+  - Which build recorded the =20261021000001= checksum the daemons reject.
+    That migration's file is unchanged between =v0.6.16= and =agents=
+    (introduced in =16d19c8a9f=, never modified), so the recorded checksum
+    came from some other tree or runner version. The database was not
+    opened to read it.
+  - Whether the 05:44:16 migrations were applied to the real database: the
+    runner logs no path. The timing, the real PID file and recordings
+    directory in the same minute, and the real database's mtime point that
+    way, but it is not proven.
+  - Which write at 2026-10-28 05:45:53 UTC set the database's current mtime
+    (2 s after the last logged daemon failure).
+
+* Suggested direction
+
+  - Owners of the other campaigns on this host: find the flow that runs a
+    dev =ah= (and the daemon it spawns through =ah-background='s
+    =ah daemon serve --daemon-child=) with the real HOME, and give it the
+    same isolated =HOME=/=AH_HOME=/=AH_DAEMON_*=/=XDG_*= root the
+    account-limits =server start= daemon already uses.
+  - Product: make the respawn loop in =ensure_daemon_running= stop on a
+    deterministic startup error such as a migration checksum mismatch
+    instead of treating it as transient; and log, at daemon start, the
+    executable path, build channel and resolved database path, so the next
+    occurrence is attributable from the log alone. Both are steps towards
+    DBISO-AREQ2/AREQ5 rather than substitutes for them.
+  - Do not repair the real database from a dev build; per DBISO-AREQ5 that
+    is an explicit operator action.

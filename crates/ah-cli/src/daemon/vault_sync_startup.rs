@@ -171,8 +171,6 @@ pub fn production_sync_pass(
         let codex = std::sync::Arc::clone(&codex);
         Box::pin(async move {
             let transport = VaultSyncTransport::from_url(&binding.server, binding.bearer.clone())?;
-            let client = VaultSyncClient::new(transport);
-
             let mut vault = Vault::open(&binding.credentials_dir);
             // The passphrase, when that is what unlocked the vault: it lets the
             // pass write encrypted-at-rest accounts it materializes.
@@ -204,6 +202,12 @@ pub fn production_sync_pass(
                 storage_path: Some(binding.credentials_dir.clone()),
                 ..Default::default()
             };
+            // Concurrent versions of the vault's account entries merge
+            // (decisions Q71, Q88), as in `ah credentials sync`.
+            let client = crate::credentials::sync::with_entry_merger(
+                VaultSyncClient::new(transport),
+                &credentials_config,
+            );
             // Sync both ways, then materialize what was pulled into the
             // registry (Self-Hosted-Fleet G9a), so a pulled account launches
             // without anyone running `ah credentials pull`. A failure to apply

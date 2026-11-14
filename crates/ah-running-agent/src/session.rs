@@ -423,7 +423,13 @@ impl Session {
         self.mark_dormant();
         self.awaiting_input = true;
         self.persist_status(SessionStatus::Paused);
-        self.emit(SessionEvent::session_awaiting_input(request, now_millis()));
+        for event in SessionEvent::awaiting_input_pair(
+            request,
+            ah_rest_api_contract::AwaitingInputKind::QuestionPending,
+            now_millis(),
+        ) {
+            self.emit(event);
+        }
     }
 
     /// Transition: the session parks on a **synchronous blocking question** the
@@ -459,10 +465,13 @@ impl Session {
         // Emit the generic park signal first (so consumers that only key off
         // SessionAwaitingInput still see the park), then the first-class
         // question event carrying the kind/prompt/options.
-        self.emit(SessionEvent::session_awaiting_input(
+        for event in SessionEvent::awaiting_input_pair(
             request.clone(),
+            ah_rest_api_contract::AwaitingInputKind::QuestionPending,
             now_millis(),
-        ));
+        ) {
+            self.emit(event);
+        }
         self.emit(SessionEvent::agent_question(
             request,
             kind,
@@ -506,14 +515,58 @@ impl Session {
         // Emit the generic park signal first (so consumers that only key off
         // SessionAwaitingInput still see the park), then the first-class
         // login-required event carrying the provider/surface.
-        self.emit(SessionEvent::session_awaiting_input(
+        for event in SessionEvent::awaiting_input_pair(
             request_id.clone(),
+            ah_rest_api_contract::AwaitingInputKind::QuestionPending,
             now_millis(),
-        ));
+        ) {
+            self.emit(event);
+        }
         self.emit(SessionEvent::login_required(
             request_id,
             provider,
             surface,
+            now_millis(),
+        ));
+    }
+
+    /// Transition: the session parks because an **irreversible outward step**
+    /// it prepared waits on a person's approval (APR-AREQ1,
+    /// `specs/Interactive-Login-Requests.md` § Approval requests).
+    ///
+    /// The approval sibling of [`Session::await_login`], on the same seam: it
+    /// drops the live handle, sets `awaiting_input` and persists a
+    /// `Dormant`-mapped status (`Paused`), and emits **both**
+    /// [`SessionEvent::SessionAwaitingInput`] (the generic park signal) **and**
+    /// the first-class [`SessionEvent::ApprovalRequired`] (the category a
+    /// decider must hold and a one-line summary of the step), correlated by
+    /// `request_id` (the approval request id).
+    ///
+    /// Release is the **existing** [`Session::deliver`] path: delivering the
+    /// decision (the approved or edited text, or the rejection and its reason)
+    /// clears `awaiting_input` and emits `SessionResumed{deliverer}`. No
+    /// parallel release primitive exists.
+    pub fn await_approval(
+        &mut self,
+        request_id: impl Into<String>,
+        category: impl Into<String>,
+        summary: impl Into<String>,
+    ) {
+        let request_id = request_id.into();
+        self.mark_dormant();
+        self.awaiting_input = true;
+        self.persist_status(SessionStatus::Paused);
+        for event in SessionEvent::awaiting_input_pair(
+            request_id.clone(),
+            ah_rest_api_contract::AwaitingInputKind::QuestionPending,
+            now_millis(),
+        ) {
+            self.emit(event);
+        }
+        self.emit(SessionEvent::approval_required(
+            request_id,
+            category,
+            summary,
             now_millis(),
         ));
     }

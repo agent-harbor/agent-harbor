@@ -119,6 +119,7 @@ mod tests {
 
     fn entry(url: &str) -> ServerEntry {
         ServerEntry {
+            fallback_urls: Vec::new(),
             url: url.to_string(),
             auth_mode: ah_config_types::server::ServerAuthMode::ApiKey,
             api_key: Some("catalog-key".to_string()),

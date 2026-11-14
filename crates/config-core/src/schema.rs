@@ -27,12 +27,23 @@ pub struct SchemaRoot {
     /// Keep path-local sections as fields (not flattened):
     pub repo: Option<ah_config_types::repo::RepoSection>,
 
+    /// Milestone complexity mapping and per-entry specification approval policy.
+    #[serde(default)]
+    pub milestones: Option<ah_config_types::milestones::MilestonesConfig>,
+
     /// Organization, people, and grants sections (`[org]`, `[[org.roles]]`,
     /// `[[org.people]]`, `[org.escalation]`, `[org.spend]`).
     /// See `specs/Organizational-Context.md` §"`org` configuration schema"
     /// and `specs/Configuration.md` §"Organization, People, and Grants as
     /// Configuration". Consumed by `ah-org-context` via `OrgContext::from_config`.
     pub org: Option<ah_config_types::org::OrgConfig>,
+
+    /// Hierarchical spend policy (`[spend]`, `[spend.departments.<dept>]`).
+    /// See `specs/Spend-Circuit-Breakers.md` §"Declarative Budget Configuration".
+    /// Unknown keys inside it fail the layer, never producing an uncapped policy.
+    #[serde(default)]
+    #[schemars(with = "ah_config_types::spend::SpendPolicyConfig")]
+    pub spend: Option<ah_config_types::spend::SpendPolicyConfig>,
 
     /// Research/ask-expert configuration section.
     /// Configures defaults for the `ah agent ask-expert` command.
@@ -54,6 +65,16 @@ pub struct SchemaRoot {
     #[serde(default, rename = "secret-shielding")]
     pub secret_shielding: Option<ah_config_types::secret_shielding::SecretShieldingConfig>,
 
+    /// OpenTelemetry export (`[telemetry.otel]`): the OTLP exporter, its
+    /// turnkey vendor preset and content controls. See
+    /// `specs/OpenTelemetry-Observability-Export.md` § "Turnkey Vendor Presets
+    /// & Configuration". The table is validated (fail-closed on inline
+    /// credentials) by `ah_config_types::telemetry::OtelConfig::validate`
+    /// when it is used, so a refused table names the key and its reference
+    /// form rather than failing the whole layer here.
+    #[serde(default)]
+    pub telemetry: Option<ah_config_types::telemetry::TelemetryConfig>,
+
     /// Request-capture / artifact-writer profile (TPWI M17). Every key in it is
     /// security-critical and resolved by the monotonic policy floor.
     #[serde(default)]
@@ -73,16 +94,24 @@ pub struct SchemaRoot {
     /// The section exists because this root is `deny_unknown_fields`: a key with no
     /// schema makes the whole file fail to load, so an invariant over keys nobody can
     /// write is an invariant over nothing.
+    ///
+    /// The schema is the section's own rather than `anyOf [section, null]`, for
+    /// the reason given on `sandbox`: a misspelled key inside `[credentials]` is
+    /// then reported by name instead of as "matches none of the permitted shapes".
     #[serde(default)]
+    #[schemars(with = "ah_config_types::credential_storage::CredentialsConfig")]
     pub credentials: Option<ah_config_types::credential_storage::CredentialsConfig>,
 
-    /// `[manager_agent]`: only `[manager_agent.llm-policy]` is typed here (RAR2,
-    /// `RAR-AREQ5`) — the Manager's own provider/account policy for manifest-only
-    /// triage of a workspace whose repositories have disjoint policies. The
-    /// section's other keys belong to the Manager Agent loop driver
-    /// (`specs/Manager-Agent.md` §"Configuration"), so the table stays open.
+    /// Manager context, autonomy, persistent campaigns and LLM policy.
+    /// Other pre-existing Manager loop-driver keys remain accepted.
     #[serde(default, rename = "manager_agent")]
+    #[schemars(schema_with = "ah_config_types::manager::optional_manager_agent_schema")]
     pub manager_agent: Option<ah_config_types::llm_policy::ManagerAgentConfig>,
+
+    /// Server-started fleet Manager session configuration.
+    #[serde(default, rename = "fleet_manager")]
+    #[schemars(schema_with = "ah_config_types::manager::optional_fleet_manager_schema")]
+    pub fleet_manager: Option<ah_config_types::manager::FleetManagerConfig>,
 
     /// Sudo-broker configuration (scoped, audited on-the-fly privileged access).
     /// See `specs/Sandboxing/Sudo-Broker.md` for details.
@@ -94,6 +123,10 @@ pub struct SchemaRoot {
     /// Session-sharing origin and audience-scope policy.
     /// See `specs/Session-Sharing.md` §"Custom Domains and Permalink Base URL".
     pub sharing: Option<ah_config_types::sharing::SharingConfig>,
+
+    /// The terminal UI's sections: `[tui.status-bar]`, the session viewer's
+    /// status row (`specs/Session-Viewer-Status-Bar.md` § Configuration).
+    pub tui: Option<ah_config_types::ui::TuiSection>,
 
     /// Inbound-email (agent mailbox) address model: `inbound-email.mail-domain`
     /// or `inbound-email.address-template`. See `specs/Communication-Channels.md`
@@ -108,11 +141,24 @@ pub struct SchemaRoot {
     #[serde(default)]
     pub inbox: Option<ah_config_types::inbox::InboxConfig>,
 
+    /// Agent upgrades (`[upgrades]`): `agent-policy`, `wait-for-background`
+    /// and per-agent `policy`. See `specs/Live-Upgrades.md` § Policy.
+    #[serde(default)]
+    pub upgrades: Option<ah_config_types::upgrades::UpgradesConfig>,
+
     /// Chat and session history: where its master key may be kept
     /// (`[history] key-storage`). See
     /// `specs/Encrypted-Chat-History-Database.md` § "Key storage".
     #[serde(default)]
     pub history: Option<ah_config_types::history::HistoryConfig>,
+
+    /// Importing this host's native agent sessions into a central server
+    /// (`[import]`: `upload`, `server`, `exclude`, `concurrency`,
+    /// `max-upload-bytes-per-second`, `low-priority`). See
+    /// `specs/Fleet-Session-Archive.md` §3 and `specs/Configuration.md`
+    /// § "`[import]` Section".
+    #[serde(default)]
+    pub import: Option<ah_config_types::import::ImportConfig>,
 
     /// `[data-sources.<kind>[:<partition>]]`: a sensitive data source's policy
     /// for agents (`agent-access`, `allowed-providers`, `allowed-accounts`) and
@@ -156,6 +202,15 @@ pub struct SchemaRoot {
     #[serde(default, rename = "step-up")]
     pub step_up: Option<ah_config_types::data_sources::StepUpConfig>,
 
+    /// `[screen-activity]`: whether screen capture is paused and what it never
+    /// captures (`exclusions.deny-apps`, `exclusions.deny-urls`). See
+    /// `specs/Screen-Activity-Archive.md` § "Capture building blocks as
+    /// implemented (SDS15)"; resolved, with repository and workspace layers
+    /// only narrowing, by
+    /// `ah_config_types::screen_activity::CaptureExclusionConfig::from_layers`.
+    #[serde(default, rename = "screen-activity")]
+    pub screen_activity: Option<ah_config_types::screen_activity::ScreenActivityConfig>,
+
     /// `[llm-proxy]`: the remote LLM API proxy agent launches route through
     /// (`url`), the Agent Harbor server that vouches for it (`server`) and an
     /// optional CA fingerprint pin (`ca-sha256`). See
@@ -188,6 +243,20 @@ pub struct SchemaRoot {
     /// materializer protocol".
     #[serde(default, rename = "project-materializers")]
     pub project_materializers: Option<ah_config_types::project_materializers::ProjectMaterializers>,
+
+    // The trusted `[plugin-host]` policy (Plugin Framework X10): restart,
+    // crash-window, circuit, deadline, I/O and resource limits for every plugin
+    // child an owner supervises. Settable only from trusted scopes;
+    // `ah_plugin_host::config::effective_policy` refuses it from a repository's
+    // `.agents/config*.toml`. See `specs/Configuration.md` §"`[plugin-host]`
+    // Section" and `specs/Plugin-Framework.md` §"Trusted `[plugin-host]` policy".
+    //
+    // A plain comment, not a doc comment, on purpose: a field's doc comment
+    // would replace the table's own schema description (generated from the knob
+    // table in `ah_config_types::plugin_host`), and `build.rs`'s mirror of this
+    // field would have to repeat it word for word.
+    #[serde(default, rename = "plugin-host")]
+    pub plugin_host: Option<ah_config_types::plugin_host::PluginHostPolicyConfig>,
 
     /// Collections stay at known top-level keys
     #[serde(default)]
@@ -236,4 +305,452 @@ pub struct SchemaRoot {
     /// Optional: a system-only key to declare enforced dotted keys
     #[serde(default)]
     pub enforced: Vec<String>,
+}
+
+#[cfg(test)]
+mod manager_config_tests {
+    use std::io::Write;
+    struct TestLog {
+        file: std::fs::File,
+        path: std::path::PathBuf,
+    }
+    impl TestLog {
+        fn new() -> Self {
+            let root =
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.result/fm1-tests");
+            std::fs::create_dir_all(&root).unwrap();
+            let (file, path) = tempfile::Builder::new()
+                .prefix("manager-config-")
+                .suffix(".log")
+                .tempfile_in(root)
+                .unwrap()
+                .keep()
+                .unwrap();
+            Self { file, path }
+        }
+        fn record(&mut self, value: impl std::fmt::Debug) {
+            writeln!(self.file, "{value:#?}").unwrap();
+        }
+    }
+    impl Drop for TestLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "FM1 config test log: {} ({} bytes)",
+                    self.path.display(),
+                    self.file.metadata().map(|m| m.len()).unwrap_or(0)
+                );
+            }
+        }
+    }
+
+    // No mocks: run the ordinary runtime validator and the canonically generated
+    // build-time schema over identical inputs, then use the real shared types.
+    #[test]
+    fn test_milestones_spec_approval_config_schemas() {
+        use ah_config_types::milestones::SpecApprovalMode;
+        let mut log = TestLog::new();
+        let checked_in: serde_json::Value =
+            serde_json::from_str(include_str!("../../../specs/config.schema.expected.json"))
+                .unwrap();
+        let validator = jsonschema::JSONSchema::options()
+            .with_draft(jsonschema::Draft::Draft202012)
+            .compile(&checked_in)
+            .unwrap();
+        for (value, expected) in [
+            (serde_json::json!({}), true),
+            (serde_json::json!({"milestones": null}), true),
+            (serde_json::json!({"milestones": {}}), true),
+            (
+                serde_json::json!({"milestones": {"spec-approval": "required"}}),
+                true,
+            ),
+            (
+                serde_json::json!({"milestones": {"spec-approval": "advisory", "complexity-tiers": {"large": "operator-tier"}}}),
+                true,
+            ),
+            (
+                serde_json::json!({"milestones": {"spec-approval": "optional"}}),
+                false,
+            ),
+            (
+                serde_json::json!({"milestones": {"spec-approval": false}}),
+                false,
+            ),
+            (
+                serde_json::json!({"milestones": {"spec-approval": null}}),
+                false,
+            ),
+            (
+                serde_json::json!({"milestones": {"spec-approval": {"required": null}}}),
+                false,
+            ),
+            (
+                serde_json::json!({"milestones": {"spec-approval": {"advisory": null}}}),
+                false,
+            ),
+            (
+                serde_json::json!({"milestones": {"spec-approvals": "required"}}),
+                false,
+            ),
+            (
+                serde_json::json!({"milestones": {"complexity-tiers": {"large": 1}}}),
+                false,
+            ),
+            (serde_json::json!({"milestones": []}), false),
+            (serde_json::json!({"milestones": "advisory"}), false),
+            (serde_json::json!({"milestones": true}), false),
+        ] {
+            let faults = crate::loader::schema_faults(&value);
+            let build_result = validator
+                .validate(&value)
+                .map_err(|errors| errors.map(|error| error.to_string()).collect::<Vec<_>>());
+            let typed = serde_json::from_value::<super::SchemaRoot>(value.clone());
+            log.record((&value, &faults, &build_result, &typed));
+            assert_eq!(faults.is_empty(), expected, "runtime {value}");
+            assert_eq!(build_result.is_ok(), expected, "build {value}");
+            assert_eq!(typed.is_ok(), expected, "serde {value}");
+            if expected {
+                let config = typed.unwrap().milestones.unwrap_or_default();
+                let advisory = value.pointer("/milestones/spec-approval").and_then(|v| v.as_str())
+                    == Some("advisory");
+                assert_eq!(
+                    config.spec_approval,
+                    if advisory {
+                        SpecApprovalMode::Advisory
+                    } else {
+                        SpecApprovalMode::Required
+                    }
+                );
+                assert_eq!(
+                    config.tier_for_complexity("LARGE"),
+                    if advisory {
+                        Some("operator-tier")
+                    } else {
+                        None
+                    }
+                );
+            }
+        }
+    }
+
+    // No mocks: both generated schemas validate real TOML documents, followed
+    // by deserialization into the production types used by ordinary loading.
+    #[test]
+    fn test_manager_config_sections_deserialization_and_defaults() {
+        use ah_config_types::manager::{DistillationApproval, DistillationMode, TriageMode};
+        let mut log = TestLog::new();
+        let checked_in: serde_json::Value =
+            serde_json::from_str(include_str!("../../../specs/config.schema.expected.json"))
+                .unwrap();
+        let build_validator = jsonschema::JSONSchema::options()
+            .with_draft(jsonschema::Draft::Draft202012)
+            .compile(&checked_in)
+            .unwrap();
+        let validate = |value: &serde_json::Value, expected: bool, log: &mut TestLog| {
+            let faults = crate::loader::schema_faults(value);
+            log.record((&value, &faults));
+            assert_eq!(faults.is_empty(), expected, "runtime schema: {faults:?}");
+            if let Err(errors) = build_validator.validate(value) {
+                let errors: Vec<_> = errors.map(|error| error.to_string()).collect();
+                log.record(&errors);
+                assert!(!expected, "build-time schema: {errors:?}");
+            } else {
+                assert!(expected, "build-time schema accepted {value}");
+            }
+        };
+        // These sections were already optional in production JSON layers.
+        // Missing and explicit null must both remain accepted, including the
+        // legacy nullable LLM policy nested under a present Manager table.
+        for absent in [
+            serde_json::json!({}),
+            serde_json::json!({"manager_agent": null, "fleet_manager": null}),
+        ] {
+            validate(&absent, true, &mut log);
+            let root: super::SchemaRoot = serde_json::from_value(absent).unwrap();
+            log.record(&root);
+            assert!(root.manager_agent.is_none());
+            assert!(root.fleet_manager.is_none());
+        }
+        let null_policy = serde_json::json!({"manager_agent": {"llm-policy": null}});
+        validate(&null_policy, true, &mut log);
+        let root: super::SchemaRoot = serde_json::from_value(null_policy).unwrap();
+        assert!(root.manager_agent.unwrap().llm_policy.is_none());
+        for section in ["manager_agent", "fleet_manager"] {
+            let mut invalid = serde_json::json!({});
+            invalid[section] = false.into();
+            validate(&invalid, false, &mut log);
+            assert!(serde_json::from_value::<super::SchemaRoot>(invalid).is_err());
+        }
+        let defaults = serde_json::json!({"manager_agent": {}, "fleet_manager": {}});
+        validate(&defaults, true, &mut log);
+        let root: super::SchemaRoot = serde_json::from_value(defaults).unwrap();
+        log.record(&root);
+        let manager = root.manager_agent.unwrap();
+        assert_eq!(
+            manager.context.workspace_index_path,
+            ".ah/workspace-index.md"
+        );
+        assert_eq!(manager.context.manager_journal_dir, ".ah/manager-journal");
+        assert_eq!(
+            manager.context.manager_behavior_paths,
+            ["AGENTS.md", ".ah/manager"]
+        );
+        assert_eq!(manager.autonomy.autonomy_doc_path, ".ah/autonomy.md");
+        assert!(manager.autonomy.track_operator_response_latency);
+        assert!(manager.autonomy.track_concurrent_sessions);
+        assert_eq!(manager.campaign.context_token_budget, 150_000);
+        assert_eq!(manager.campaign.manager_journal_window_tokens, 30_000);
+        assert_eq!(manager.campaign.conversation_stickiness_secs, 1_800);
+        assert_eq!(manager.distillation.mode, DistillationMode::Both);
+        assert_eq!(
+            manager.distillation.approval,
+            DistillationApproval::PostHocReview
+        );
+        let fleet = root.fleet_manager.unwrap();
+        assert!(!fleet.enabled);
+        assert_eq!(fleet.workspaces, ["*"]);
+        assert_eq!(fleet.context_token_budget, 200_000);
+        assert_eq!(fleet.manager_journal_window_tokens, 40_000);
+        assert_eq!(fleet.conversation_stickiness_secs, 1_800);
+        assert_eq!(fleet.agent, "claude");
+        assert_eq!(fleet.model, "opus");
+        assert_eq!(fleet.manager_journal_dir, None);
+        assert_eq!(fleet.journal_dir(&manager.context), ".ah/manager-journal");
+
+        let value = crate::loader::parse_toml_to_json(
+            r#"
+[manager_agent]
+enabled = true
+heartbeat_interval_secs = 14400
+max_memory_entries_per_session = 20
+max_semantic_results = 5
+context_budget_tokens = 8000
+[manager_agent.heartbeat]
+stuck_threshold_multiplier = 2.0
+error_escalation_count = 3
+idle_reminder_secs = 7200
+completion_notify = true
+[manager_agent.routing]
+always_cite_specs = true
+include_past_decisions = true
+max_cited_specs = 5
+max_past_decisions = 3
+[manager_agent.llm-policy]
+triage-mode = "manifest-only"
+allowed-providers = ["anthropic"]
+allowed-accounts = ["work"]
+[manager_agent.context]
+workspace-index-path = "custom/index.md"
+manager-journal-dir = "custom/journal"
+manager-behavior-paths = ["OPERATIONS.md"]
+[manager_agent.autonomy]
+autonomy-doc-path = "custom/autonomy.md"
+track-operator-response-latency = false
+track-concurrent-sessions = false
+[manager_agent.campaign]
+context-token-budget = 155000
+manager-journal-window-tokens = 35000
+conversation-stickiness-secs = 1900
+[manager_agent.distillation]
+mode = "fork"
+approval = "require-approval"
+[fleet_manager]
+enabled = true
+workspaces = ["work"]
+context-token-budget = 205000
+manager-journal-window-tokens = 45000
+conversation-stickiness-secs = 2000
+agent = "codex"
+model = "custom"
+"#,
+        )
+        .unwrap();
+        validate(&value, true, &mut log);
+        let root: super::SchemaRoot = serde_json::from_value(value.clone()).unwrap();
+        log.record(&root);
+        let manager = root.manager_agent.unwrap();
+        assert_eq!(manager.context.workspace_index_path, "custom/index.md");
+        assert_eq!(manager.context.manager_journal_dir, "custom/journal");
+        assert_eq!(manager.context.manager_behavior_paths, ["OPERATIONS.md"]);
+        assert_eq!(manager.autonomy.autonomy_doc_path, "custom/autonomy.md");
+        assert!(!manager.autonomy.track_operator_response_latency);
+        assert!(!manager.autonomy.track_concurrent_sessions);
+        assert_eq!(manager.campaign.context_token_budget, 155_000);
+        assert_eq!(manager.campaign.manager_journal_window_tokens, 35_000);
+        assert_eq!(manager.campaign.conversation_stickiness_secs, 1_900);
+        assert_eq!(manager.distillation.mode, DistillationMode::Fork);
+        assert_eq!(
+            manager.distillation.approval,
+            DistillationApproval::RequireApproval
+        );
+        let policy = manager.llm_policy.as_ref().unwrap();
+        assert_eq!(policy.triage_mode, Some(TriageMode::ManifestOnly));
+        assert_eq!(
+            policy.allowed_providers.as_deref(),
+            Some(["anthropic".to_string()].as_slice())
+        );
+        assert_eq!(
+            policy.allowed_accounts.as_deref(),
+            Some(["work".to_string()].as_slice())
+        );
+        let mut fleet = root.fleet_manager.unwrap();
+        assert!(fleet.enabled);
+        assert_eq!(fleet.workspaces, ["work"]);
+        assert_eq!(fleet.context_token_budget, 205_000);
+        assert_eq!(fleet.manager_journal_window_tokens, 45_000);
+        assert_eq!(fleet.conversation_stickiness_secs, 2_000);
+        assert_eq!(fleet.agent, "codex");
+        assert_eq!(fleet.model, "custom");
+        assert_eq!(fleet.journal_dir(&manager.context), "custom/journal");
+        fleet.manager_journal_dir = Some("fleet/journal".into());
+        assert_eq!(fleet.journal_dir(&manager.context), "fleet/journal");
+
+        for section in [
+            "context",
+            "autonomy",
+            "campaign",
+            "distillation",
+            "llm-policy",
+        ] {
+            let mut invalid = value.clone();
+            invalid["manager_agent"][section]["misspelled-path"] = "bad".into();
+            validate(&invalid, false, &mut log);
+            assert!(serde_json::from_value::<super::SchemaRoot>(invalid.clone()).is_err());
+            let error = crate::loader::validate_against_schema(&invalid).unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("manager_agent.{section}")),
+                "{error}"
+            );
+            // Existing nullable LLM policy reports its enclosing anyOf path.
+            // The new concrete tables must also identify the unexpected key.
+            if section != "llm-policy" {
+                assert!(error.contains("misspelled-path"), "{error}");
+            }
+        }
+        let mut invalid = value.clone();
+        invalid["fleet_manager"]["misspelled-path"] = "bad".into();
+        validate(&invalid, false, &mut log);
+        let error = crate::loader::validate_against_schema(&invalid).unwrap_err().to_string();
+        assert!(
+            error.contains("fleet_manager") && error.contains("misspelled-path"),
+            "{error}"
+        );
+        assert!(serde_json::from_value::<super::SchemaRoot>(invalid).is_err());
+        for (section, key) in [
+            ("context", "workspace-index-path"),
+            ("context", "manager-behavior-paths"),
+            ("autonomy", "track-concurrent-sessions"),
+            ("campaign", "context-token-budget"),
+            ("distillation", "mode"),
+        ] {
+            let mut invalid = value.clone();
+            invalid["manager_agent"][section][key] = serde_json::json!({"wrong": "type"});
+            validate(&invalid, false, &mut log);
+            let error = crate::loader::validate_against_schema(&invalid).unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("manager_agent.{section}.{key}")),
+                "{error}"
+            );
+            assert!(serde_json::from_value::<super::SchemaRoot>(invalid).is_err());
+        }
+        let mut invalid = value.clone();
+        invalid["fleet_manager"]["context-token-budget"] = "wrong-type".into();
+        validate(&invalid, false, &mut log);
+        let error = crate::loader::validate_against_schema(&invalid).unwrap_err().to_string();
+        assert!(
+            error.contains("fleet_manager.context-token-budget"),
+            "{error}"
+        );
+        assert!(serde_json::from_value::<super::SchemaRoot>(invalid).is_err());
+        for (section, key, options) in [
+            (
+                "distillation",
+                "mode",
+                vec!["fork", "inline", "both", "off"],
+            ),
+            (
+                "distillation",
+                "approval",
+                vec!["post-hoc-review", "require-approval"],
+            ),
+            (
+                "llm-policy",
+                "triage-mode",
+                vec!["intersection", "manifest-only"],
+            ),
+        ] {
+            for option in options {
+                let mut valid = value.clone();
+                valid["manager_agent"][section][key] = option.into();
+                validate(&valid, true, &mut log);
+                serde_json::from_value::<super::SchemaRoot>(valid).unwrap();
+            }
+            let mut invalid = value.clone();
+            invalid["manager_agent"][section][key] = "invalid".into();
+            validate(&invalid, false, &mut log);
+            let error = crate::loader::validate_against_schema(&invalid).unwrap_err().to_string();
+            let path = if section == "llm-policy" {
+                format!("manager_agent.{section}")
+            } else {
+                format!("manager_agent.{section}.{key}")
+            };
+            assert!(error.contains(&path), "{error}");
+            assert!(serde_json::from_value::<super::SchemaRoot>(invalid).is_err());
+        }
+    }
+
+    /// `tui.status-bar.gutter` (`specs/Session-Viewer-Status-Bar.md`
+    /// SVSB-AREQ5, § Configuration): both schemas accept `"auto"`, an integer
+    /// 0 to 4 and a pair of them, and reject every other value, naming the
+    /// `[tui]` table; ordinary loading deserializes the same values. No mocks: real
+    /// TOML documents through the runtime and the checked-in schema.
+    #[test]
+    fn test_status_bar_gutter_values() {
+        let mut log = TestLog::new();
+        let checked_in: serde_json::Value =
+            serde_json::from_str(include_str!("../../../specs/config.schema.expected.json"))
+                .unwrap();
+        let build_validator = jsonschema::JSONSchema::options()
+            .with_draft(jsonschema::Draft::Draft202012)
+            .compile(&checked_in)
+            .unwrap();
+        let document = |value: &str| {
+            crate::loader::parse_toml_to_json(&format!("[tui.status-bar]\ngutter = {value}\n"))
+                .unwrap()
+        };
+        for accepted in ["\"auto\"", "0", "4", "[0, 4]", "[2, 1]"] {
+            let json = document(accepted);
+            let faults = crate::loader::schema_faults(&json);
+            log.record((accepted, &faults));
+            assert!(faults.is_empty(), "{accepted}: {faults:?}");
+            assert!(build_validator.is_valid(&json), "{accepted}");
+            serde_json::from_value::<super::SchemaRoot>(json).unwrap();
+        }
+        for rejected in [
+            "5",
+            "-1",
+            "\"wide\"",
+            "[1]",
+            "[1, 2, 3]",
+            "[0, 5]",
+            "1.5",
+            "true",
+        ] {
+            let json = document(rejected);
+            log.record((rejected, crate::loader::schema_faults(&json)));
+            assert!(!build_validator.is_valid(&json), "{rejected}");
+            let error = crate::loader::validate_against_schema(&json).unwrap_err().to_string();
+            // The nullable `[tui]` table reports its enclosing path.
+            assert!(
+                error.starts_with("Config schema validation failed: tui"),
+                "{rejected}: {error}"
+            );
+            assert!(
+                serde_json::from_value::<super::SchemaRoot>(json).is_err(),
+                "{rejected}"
+            );
+        }
+    }
 }

@@ -1,0 +1,159 @@
+#+TITLE: The enrollment pool leaks one QUIC client UDP socket per successful reconnect, and a flapping hub reconnects every second; it exhausted the ephemeral UDP ports of nixos-ci-bare-002 and of the operator's Mac (m1-mini) and took each host's DNS down
+
+* Issue
+  :PROPERTIES:
+  :status: open -- cause determined and reproduced by a test; fix in progress
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor-cli 0.6.17 (pin 21, 0957d4d60c) on nixos-ci-bare-002; agent-harbor-cli 0.6.17 (channel release, f93c114a82) on m1-mini; the code is unchanged on origin/agents 5c94fbef and 3e85dba97
+  :area: crates/ah-cli/src/server/enrollment_pool.rs (=production_connector::ProductionConnector::connect=, the supervisor loop's =Disconnected= arm)
+  :END:
+
+* Observed
+
+  Reported by the fleet manager (=agent-upgrades=); the daemon log excerpts below are quoted
+  from that report, not read by the filing agent (the host is read-only to it).
+
+  - From about 19:30Z on 2026-11-13 DNS was down on all of nixos-ci-bare-002. The user =ah=
+    daemon there (pid 2398886, agent-harbor-cli 0.6.17, up 2 days) held about 28,400 fds and
+    =/proc/net/sockstat= showed =UDP: inuse 28241=. Every ephemeral UDP port was taken, so
+    systemd-resolved, nix, git and gh failed.
+  - Its =daemon.log= shows =ah_cli::server::enrollment_pool= (enrollment
+    =macbook-2012.home.arpa=) leaking one QUIC client UDP socket per reconnect since
+    2026-11-11, then =bind QUIC client endpoint: Address already in use (os error 98)=. The
+    morning's hub outage probably drove a reconnect storm.
+  - Handing the daemon over to pin 21 freed the sockets (UDP inuse 10). Other hosts' UDP inuse
+    at the time: home-pc 64, high-mem-server 33, arch 11, gpu-servers 8, macbook-2012 7 --
+    every long-lived daemon is leaking at some rate; nixos-ci-bare-002 was only the first to
+    run out.
+
+* Cause (code, origin/agents 5c94fbef)
+
+  1. =ProductionConnector::connect= binds a fresh =Endpoint::client("0.0.0.0:0")= for every
+     attempt. After a successful handshake it ends with =Box::leak(Box::new(endpoint))=; the
+     comment calls this "bounded by the daemon's lifetime", but the supervisor reconnects for
+     the daemon's whole lifetime, so it is unbounded. (Introduced by 254c4639e36, 2026-06-11,
+     M14. A /failed/ handshake returns early and drops its endpoint, so only connections that
+     get established leak: exactly the "hub accepts, then drops" outage shape.)
+  2. The supervisor's =ConnectionOutcome::Disconnected= and =HandshakeFailed= arms set
+     =attempt = 1=, so after a connection that lived a moment the next wait is the first step
+     (1 s, jittered 0.5-1.5 s) and never escalates. A hub that flaps at the accept-then-close
+     level therefore costs about one leaked socket per second.
+
+* Expected
+
+  =specs/Executor-Enrollment.md= (executor-side reconnect, ~line 2216): the daemon "enters an
+  exponential-backoff reconnect loop: 1 s, 2 s, 5 s, 10 s, 30 s, 60 s (capped)". Neither a
+  reconnect loop nor a flapping hub may cost the process a resource per iteration. Not
+  specified, proposed (and added to the spec by the fix): one client UDP endpoint per daemon
+  process, shared by every enrollment and every reconnect; and the schedule restarts at its
+  first step only after a connection has stayed up for a stability window, so a hub that
+  accepts and immediately drops escalates to the 60 s cap.
+
+* Evidence
+
+  - Test: =endpoint_leak_tests= in the same file: 60 redials against a loopback hub that
+    accepts and drops each connection, counting =socket:= entries in =/proc/self/fd=.
+  - Binary: the tests run against the checkout at 5c94fbef.
+
+* Second occurrence: m1-mini (macOS), 2026-11-14
+
+  Recorded 2026-11-14 from evidence the VMP-M5 bench agent captured on m1-mini, the operator's
+  macOS desktop. Same enrollment (=macbook-2012.home.arpa=, the hub at
+  =macbook-2012.home.arpa:39030=), same code, a different host and OS.
+
+** Observed
+
+  - Binary: the per-user daemon, PID 10761, parent =launchd=, started 2026-11-13 08:20 EET,
+    command line =ah --log-file ... server start --daemon-child ...=, image
+    =/nix/store/hd5svi0yzf9r1367jp58fxyhlpvirwi2-agent-harbor-cli-0.6.17/bin/.ah-wrapped=.
+    =ah --version= of that store path: =ah 0.6.17-dev (channel release)=. A Nix build carries
+    no commit, so the source revision is inferred: the operator's =~/dotfiles/flake.lock=
+    (last changed 2026-11-13 08:14, six minutes before the daemon started) pins
+    =agent-harbor/agent-harbor= =agents= at =f93c114a82= (Cargo version 0.6.17), which
+    carries the same =Endpoint::client("0.0.0.0:0")= and =Box::leak(Box::new(endpoint))= in
+    =ProductionConnector::connect=.
+  - =lsof -nP -p 10761= at about 04:33 EET: 16,382 UDP sockets, 16,382 distinct ports, all
+    IPv4, all bound to =*:<port>= with no peer, spanning 49152 to 65535. That is every port
+    of macOS's ephemeral range (=net.inet.ip.portrange.first=/=last=, 16,384 ports) but two.
+    The same process held 5 TCP sockets (two loopback listeners, three established).
+    #+begin_example
+    .ah-wrapp 10761 zahary   14u     IPv4 0x6cd9c55fa8ab4713       0t0                 UDP *:51019
+    .ah-wrapp 10761 zahary   22u     IPv4 0xc143c27296a50468       0t0                 UDP *:58800
+    .ah-wrapp 10761 zahary   24u     IPv4 0x20c78d385235e21b       0t0                 UDP *:64665
+    ...
+    .ah-wrapp 10761 zahary *535u     IPv4 0x5178fce3d923efe4       0t0                 UDP *:51867
+    .ah-wrapp 10761 zahary *538u     IPv4 0x14163bef3927f7e6       0t0                 UDP *:62650
+    #+end_example
+    A wildcard-bound, unconnected IPv4 socket is what =quinn::Endpoint::client("0.0.0.0:0")=
+    creates; the daemon has no other production code path that binds a wildcard UDP socket on
+    macOS (=sandbox-core= =dns_filter= is Linux-only and connects its socket; the access
+    point's QUIC listener is one socket).
+  - Effect: from at least 02:58 to about 04:35 EET on 2026-11-14 no other process on the
+    desktop could bind a UDP socket. =host github.com= failed with
+    =isc_socket_bind: address not available=, =getaddrinfo= timed out for every
+    application (curl to github.com, cache.nixos.org, api.anthropic.com), and TCP by IP
+    still worked. The operator restarted the daemon; its successor (PID 87846) held 3 UDP
+    sockets. A run at 2026-11-13 19:08 against the same daemon still had DNS, so most of the
+    sockets accumulated after that.
+  - The descriptor count (about 16,600) is above the 10,240 soft-limit cap that
+    =specs/Auto-Daemonization.md= /Descriptor limit at startup/ sets on macOS, so on this host
+    the open-file limit did not stop the leak before the port range ran out. Not
+    investigated further.
+  - The hub flaps. PID 10761's own reconnects are not in the logs read (its log file was not
+    identified), but =~/Library/Logs/daemon.log= on the same host records the predecessor
+    daemon making 391 successful QUIC connections to =macbook-2012.home.arpa= in the hour
+    2026-11-12T17Z, each followed by
+    =Hello/HelloAck handshake failed; treating as disconnect ... HelloAck read error=, about
+    one every 1.4 s. After the restart, =~/Library/Logs/agent-harbor.log= shows the new
+    daemon's connection =closed by peer= five seconds after =Hello acknowledged= and redialled
+    at =attempt=2= 0.5 s later (2026-11-14T04:55Z). So the restarted daemon is leaking again
+    at whatever rate the hub drops it, and will exhaust the range again unless the hub
+    stabilises or the fix lands. 16,382 sockets in the roughly 18.6 h between the daemon's
+    start and the first DNS failure is at least one leaked socket per 4 s on average
+    (inferred, not measured).
+  - =sample 10761 3= (taken while the ports were exhausted) shows nothing UDP-related on CPU.
+    Its busiest application frames are the account-limits sync worker
+    (=ah_rest_server::account_limits::sync::SyncWorker::run= ->
+    =ah_cli::daemon::account_limits_sync::TargetResolver::resolve= ->
+    =ah_cli::server_access::ServerAccessContext::discover= ->
+    =ah_cli::config::load_config_in_workspace= -> =ah_extensions::builtin::BuiltinCatalog::discover=),
+    which reload configuration and stat the server catalog; they open no sockets and are
+    not the cause. The leaked endpoints are idle, so a sample cannot show them; the
+    =reqwest-internal-sync-runtime= threads are parked in =kevent=.
+
+** Evidence
+
+  The raw files stay with the bench agent's scratchpad on m4 and are not committed
+  (=lsof.txt= is 1.6 MB):
+
+  - =udp-evidence/lsof.txt=, full =lsof -nP -p 10761=, sha256
+    =afbc3dc72b9c359650fcb4a8f1c4dcc1d5d2deeaea43eb384836612775dadb37=. Counts above from
+    =grep -c UDP= (16382), the distinct-port count and the min/max port of those rows.
+  - =udp-evidence/sample.txt=, =sample 10761 3=, sha256
+    =dcd2f74ab1cae41765f44da9e92c23834711963e3aa07f9704fd4370dc8037c8=.
+  - Hub flapping: =grep "QUIC connection up"= and =grep enrollment_pool= over m1-mini's
+    =~/Library/Logs/daemon.log= and =~/Library/Logs/agent-harbor.log=, read 2026-11-14.
+
+** What this adds to the record
+
+  - The leak is not Linux-specific and does not need a CI host: the default, automatic
+    enrollment of a user's own Mac (=specs/Executor-Enrollment.md= §2.4) is enough, and the
+    damage is the user's whole desktop losing name resolution.
+  - The macOS failure mode differs only in the error text: other processes get
+    =EADDRNOTAVAIL= (=isc_socket_bind: address not available=), and the range is 16,384
+    ports, so a one-per-second leak empties it in under five hours.
+  - Expected, in addition to the reconnect schedule cited above:
+    =specs/Executor-Enrollment.md= §2.2 gives each enrollment "one outbound QUIC
+    connection", not one per reconnect; and =specs/Auto-Daemonization.md=
+    /Automatic fleet enrollment/ rule 3, "Failures never escalate", says a reconciliation
+    or connection failure "does *not* stop the daemon from serving local work" and that "a
+    machine with no network is a fully functional Agent Harbor install". A failing
+    enrollment that takes the host's network away inverts that rule.
+
+* Related
+
+  - Sibling check of the other long-lived QUIC and UDP users (=RealQuicBridge=, the REST
+    server's executor-control endpoints, =sandbox-core= =dns_filter=): none leak; recorded in
+    the fix's report.
+  - Health signal so the next leak is seen before DNS dies: see the =resources= check in
+    =specs/CLI/repo.md=.

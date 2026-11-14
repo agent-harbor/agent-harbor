@@ -65,6 +65,71 @@ table would refuse each other on every open. The runner validates the name
 that is also listed as a legacy tracking table or a product marker table. Both
 cases are covered by `crates/ah-db-migrations/tests/runner.rs`.
 
+### Concurrent SQLite opens: the `.migrate.lock` sibling
+
+SQLite has no advisory locks, so `ah-local-db` serializes the openers of one
+file with a `flock` on `<db>.migrate.lock`. That covers every `ah-local-db`
+opener on the host: the daemon, each `ah` command and each agent launch. The
+notification store (`ah-notification-routing`) opens the same file through its
+own pool and takes no `flock`.
+
+The holder keeps the lock for its whole open: the migration pool, the legacy
+check, the switch to WAL, the migrations and the runtime pool. A holder stuck
+behind a busy database (the busy timeout is 60 s per statement) therefore
+held up every later opener. Fleet launches went blank for minutes this way
+(issue `2026-11-03-an-ah-agent-launch-hangs-blank-after-its-daemon-is-replaced`).
+Three rules keep that from recurring:
+
+- **An open with nothing to do takes no lock.** It first looks at an
+  existing file through one read-only connection
+  (`ah_db_migrations::sqlite_migrations_are_current`). It skips the lock and
+  the migration pool when all of these hold:
+  - the file is already in WAL mode;
+  - it is tracked by this build's table, so it is neither empty nor legacy;
+  - planning finds no pending migration and no checksum to rewrite.
+
+  Any doubt sends the open down the locked path, which reports the problem
+  as before. That includes a check that fails transiently, which then makes
+  a no-op open wait like before. Readers of a WAL database do not wait for
+  writers, so a busy database does not stall the check. It can wait briefly
+  in the rarer cases that do block readers (recovery, a journal-mode
+  switch): each statement waits at most 2 s, and SQLite gives up on a
+  contended read after about 10 s.
+
+  Known window: an opener deleting a legacy database under the lock can
+  overlap a check that has the old file open without the lock. The check's
+  connection only reads, and SQLite does not checkpoint into a moved file,
+  but on Windows the open handle makes the deletion fail. That opener then
+  fails once and the next open succeeds. Legacy deletion is one-time per
+  host.
+
+- **A waiter says whom it waits for.** The lock is retried without blocking.
+  After 2 s, and every 30 s after that, the waiter logs the holder's pid and
+  command line, read from `/proc/locks` on Linux. Builds from before this
+  rule still take the lock on every open, so on a fleet that runs mixed
+  versions a holder can still be a no-op open of an older build.
+- **An open that can do without the database is bounded.**
+  `Database::open_with_migration_lock_wait(…, MigrationLockWait::AtMost(d))`
+  gives up after `d`, covering the lock and the rest of the open. If it gives
+  up while waiting for the lock, the error names the holder; if it gives up
+  later in the open, the error says the open took too long. Giving up
+  mid-migration releases the lock before the SQLite statement in flight has
+  finished, so the next opener can meet a migration that committed after all,
+  and fail once on it. Each migration is its own transaction, so nothing is
+  left half-applied. The bound also cuts a first open's genesis migration on
+  a slow disk: that caller then goes on without the database, and a later
+  open completes the migration. An agent launch's optional opens use this
+  bound, so the launch starts its agent and logs what it went without. These
+  opens are:
+  - the workspace-feed mirror;
+  - the session row (every `RunSessions::open`, `ah review`'s included);
+  - account affinity;
+  - the prompt snapshot;
+  - the limit check, which runs after the agent exits.
+
+  `Database::open` still waits as long as it takes, which a daemon starting
+  up must do.
+
 ## Layout
 
 | Root                                           | Backend    | Applied by                                                                                                                                                                   |
@@ -108,7 +173,21 @@ modified`). Changing a statement, keyword, literal or identifier of a
    an already-applied version (`is back-dated`), and the pin test refuses such
    a file in the tree, because a lower-numbered file would run against a schema
    newer than the one it was written for on every installation that already
-   moved past it. There is no exception list.
+   moved past it. The pin test also compares the tree with the `agents`
+   history (`origin/agents` by default, or `AH_MIGRATION_BASELINE_REF`): a
+   migration added there below the highest version `agents` already pins in
+   its root is refused, so a back-dated file cannot land on `agents` unnoticed.
+   The one exception is operator-approved, dated 2026-11-13:
+   `20261107000500_spend_ledger` reached `agents` after
+   `20261111000100_recording_summaries` had been released, so databases that
+   applied the latter first must still gain the spend tables on an in-place
+   upgrade. The runner tolerates that one version out of order, because
+   `MigrationConfig::back_dated_allowance` lists it
+   (`ah_local_db::migrations::BACK_DATED_ALLOWANCE`). The migration is not
+   renamed or rewritten (rule 6). The allowance admits nothing else: any other
+   back-dated version is still refused with `is back-dated`. Issue:
+   `issues/2026-11-13-a-back-dated-spend-ledger-migration-landed-on-agents-and-breaks-in-place-db-upgrades.org`.
+   Tests: `crates/ah-local-db/tests/migration_back_dated_allowance.rs`.
 3. **No back-dating.** The version of a new migration must exceed the maximum
    existing version in its directory, and the maximum in the
    freeze set (rule 7). Use today's date; if two migrations land
@@ -133,6 +212,10 @@ modified`). Changing a statement, keyword, literal or identifier of a
    ones; they refuse the changed history loudly and are repaired with
    `ah db repair`
    ([Local-State-Recovery.md § Repair](../specs/Local-State-Recovery.md#repair)).
+
+   The 2026-11-13 exception under rule 2 (out-of-order application of
+   `20261107000500_spend_ledger`) does not relax this rule: that migration's
+   SQL stays exactly as it is.
    **While `agents` is a release ref, a rewrite that affects a released
    build ships with a flatten.** If your change renumbers, edits beyond
    comments or deletes a migration that a release tag (`v*`) or a fleet pin
@@ -144,6 +227,7 @@ modified`). Changing a statement, keyword, literal or identifier of a
    untagged fleet pins, so check those yourself. Until the lineage reset is
    on `agents` (the DBISO-M10 push), no flatten can ship, so such a rewrite
    waits for or joins that push.
+
 7. **Landing order is version order (DBISO-AREQ10).** Every migration you
    bring to `dev` or `stable` must be above the maximum version in the
    freeze set. Renumber on your branch when it is not; the `dev` gate's
@@ -152,20 +236,30 @@ modified`). Changing a statement, keyword, literal or identifier of a
    keep writing a database that a newer release migrated, so a migration that
    enters the freeze set may only add tables, add nullable or defaulted
    columns, add indexes on new tables or non-unique indexes, add views and
-   triggers that reject nothing the previous schema accepted, and insert seed
-   rows. Anything else (drop, rename, type or constraint change, data rewrite)
-   needs a [flatten](#flattening). The `dev` gate's
+   triggers that reject nothing the previous schema accepted, insert seed
+   rows, and backfill a column the same migration adds (an `UPDATE` that sets
+   only such columns). Anything else (drop, rename, type or constraint change,
+   any other data rewrite) needs a [flatten](#flattening). The `dev` gate's
    [fixture tests](../specs/Database-Promotion-Gates.md#fixture-tests) prove
    it: earlier releases must open and use what your migration produced, and
    every earlier release's data must still be readable.
+   The same holds on `agents` between fleet pins, which no gate proves: a
+   failed daemon hand-over gives the database back to the previous pin's
+   build, which opens it as class `ahead`
+   ([Live-Upgrades.md](../specs/Live-Upgrades.md) LU-AREQ7). Down
+   migrations are never run for a rollback.
 9. **The build embeds what the tree has (DBISO-AREQ11).** `build.rs` of each
    crate that embeds migrations tracks its migration roots, so adding a file
    rebuilds the crate. `ah health` prints the embedded head and set digest;
    compare it with the tree when a database refuses a build you just made.
 
 The hooks of `scripts/hooks/check-migrations-append-only.py` are the only
-gates on `agents`, which has no CI. `prek install` installs both stages
-(`just reinstall-pre-commit-hooks` does too).
+gates on `agents`, which has no CI. The dev shell installs both stages on
+entry, and `just reinstall-pre-commit-hooks` does too; both wrap the hooks so
+that a commit or push made outside the dev shell enters it first (see
+[How the git hooks are installed](contributors/how-to-fix-pre-commit-issues.md#how-the-git-hooks-are-installed)).
+A bare `prek install` installs both stages as well, but its hooks need the dev
+shell's PATH.
 
 - `migrations-append-only`, on commit, makes static checks only and needs no
   network: file naming and up/down pairing, no duplicate version in the tree,
@@ -212,7 +306,9 @@ python3 scripts/hooks/check-migrations-append-only.py \
 
 The allow-list accepts new tables, nullable or defaulted added columns,
 indexes (unique ones only on new tables), new views, triggers without
-`RAISE`, and seed inserts; objects your migrations create may be changed and
+`RAISE`, seed inserts, and an `UPDATE` that backfills only columns the same
+migration adds (enforced from DBISO-M10; the check refuses it until then);
+objects your migrations create may be changed and
 dropped freely. The exact list is in the spec. The authoritative description is
 [Database-Promotion-Gates.md § The range check](../specs/Database-Promotion-Gates.md#the-range-check).
 

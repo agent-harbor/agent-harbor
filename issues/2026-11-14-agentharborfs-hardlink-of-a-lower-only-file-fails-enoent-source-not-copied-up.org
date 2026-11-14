@@ -1,0 +1,74 @@
+#+TITLE: AgentHarborFS: a hard link whose source is a lower-only file fails ENOENT — link copies up the new name's parent but never the source
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor =agents= tip =0ae450d6ff3= (release host built from it), AgentHarborFS. Found with a direct =agentharborfs-fuse-host --config= overlay mount while dogfooding (Linux). Platform-independent core code; affects the mount root AND branch paths.
+  :area: =crates/agentharborfs-core/src/vfs.rs=, =link= and =link_in_branch=.
+  :END:
+
+* Observed
+
+  Hard-linking a file that exists only in the overlay's lower layer (never
+  copied up) fails, whether reached through the mount root or a branch path:
+
+  #+begin_example
+  $ cd <mount>                      # or <mount>/branches/<id>/
+  $ ln pristine.txt newname         # pristine.txt is lower-only
+  ln: failed to create hard link 'newname' => 'pristine.txt': No such file or directory
+  #+end_example
+
+  Once the source has been copied up by any prior write, or is already an
+  upper file, the link succeeds — so the failure is precisely: hard link whose
+  SOURCE is a not-yet-copied-up lower file.
+
+* Impact
+
+  =ln=, =cp -l=, and the many tools that hard-link into place (pnpm's
+  =node_modules= store, build/package managers, backup/dedup tools) fail
+  "No such file or directory" against any pristine workspace file. Unlike the
+  chmod/chown branch-path defect
+  (=2026-11-14-...-chmod-and-chown-through-a-branch-path...=), this one also
+  fails at the mount root, which is the path a normal Linux FUSE managed
+  session's agent uses — so it is user-facing on Linux, not only Windows.
+
+* Root cause
+
+  Both =link= and =link_in_branch= copy up the NEW link's parent directory
+  (so the new name can be created) but never copy up the SOURCE. They then
+  resolve the source node in the branch node table —
+  =nodes.get(nscope, &node_id).ok_or(FsError::NotFound)= (=link=) /
+  =resolve_path_impl(branch, old, ...)?= then
+  =nodes.get(branch, &old_node_id).ok_or(NotFound)= (=link_in_branch=) — and a
+  not-yet-copied-up lower file has no node there, so it returns NotFound ->
+  ENOENT. A hard link needs a real upper inode both names can share; the
+  lower layer is read-only, so the source must be copied up first, exactly as
+  overlayfs copies up on link.
+
+* Expected
+
+  =ln <lower-only-file> <new>= copies the source up into the operated branch
+  and links the new name to it; both names share one inode (nlink == 2); the
+  lower layer is untouched.
+
+* Fix direction
+
+  Copy up the source before resolving it: =ensure_overlay_copy_up(pid, old)=
+  in =link=, and the branch-explicit =ensure_overlay_copy_up_in_branch(branch,
+  pid, old)= (added in =287d30e217f=) in =link_in_branch=, before the source
+  node lookup.
+
+* Test
+
+  =crates/agentharborfs-core/src/tests/branch_create_in_lower_dir.rs= —
+  =link_in_branch_hardlinks_a_lower_only_file= and
+  =link_hardlinks_a_lower_only_file_on_the_process_branch=: hard link
+  lower-only =/src/lib.rs= and assert both names resolve, nlink == 2, and the
+  lower file is untouched. Red before (ENOENT), green after.
+
+* Cross-references
+  - =287d30e217f= (chmod/chown copy-up), =26793e5d1f0= (copy_file_range),
+    =bbc5d280c4a= (dirent), =44a620a8b29= (readlink/xattr) — same "a
+    branch/overlay op mishandles a lower-only object" family.
+  - Surfaced by a direct overlay FS-stress battery during dogfooding.

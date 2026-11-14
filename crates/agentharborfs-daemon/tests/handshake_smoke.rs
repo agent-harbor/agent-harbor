@@ -131,8 +131,9 @@ mod macos {
     }
 
     fn terminate_child(mut child: std::process::Child) {
+        use ah_process_output::ReliableWaitWithOutput;
         let _ = child.kill();
-        match child.wait_with_output() {
+        match child.reliable_wait_with_output() {
             Ok(output) => {
                 if !output.stdout.is_empty() {
                     let _ = writeln!(

@@ -259,11 +259,12 @@ mod tests {
 
     /// `mklink /J` — a junction needs no privilege, unlike a symbolic link.
     fn mklink_junction(link: &Path, target: &Path) -> bool {
+        use ah_process_output::ReliableOutput;
         std::process::Command::new("cmd")
             .args(["/c", "mklink", "/J"])
             .arg(link)
             .arg(target)
-            .output()
+            .reliable_output()
             .map(|o| o.status.success())
             .unwrap_or(false)
     }

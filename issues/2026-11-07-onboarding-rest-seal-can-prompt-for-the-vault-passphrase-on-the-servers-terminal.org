@@ -1,0 +1,36 @@
+#+TITLE: Onboarding's REST import and re-auth can block on a vault passphrase prompt on the server's terminal
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-07
+  :observed_in: agent-harbor @ ff9b07291ca, found while reviewing Login-First Onboarding M3
+  :area: crates/ah-cli/src/credentials/vault_bridge.rs (=seal_after_store=); crates/ah-cli/src/onboard/backend.rs (=CliOnboardingBackend::import_credentials=, =reauth_provider=)
+  :END:
+
+* Observed
+
+  =POST /api/onboard/import-credentials= and =POST /api/onboard/reauth-provider=
+  seal the new login with =vault_bridge::seal_after_store=, which unlocks the
+  vault with =PromptPolicy::IfTerminal=. When the process serving the REST
+  API has a terminal on stdin (a foreground =ah= server, or a daemon started
+  from a shell without detaching stdin) and the vault cannot be unlocked
+  without a prompt, the request waits on a passphrase prompt the GUI user
+  cannot see. The rest of M3's onboarding paths (the post-sign-in pull, the
+  cookie seal, the push) use =PromptPolicy::Never= and report a locked vault
+  instead.
+
+  Inferred from the code, not measured.
+
+* Expected
+
+  [[file:../milestones/2026-10-22-Login-First-Onboarding-and-Vault-Sync.milestones.org][Login-First Onboarding M3]]
+  § Implementation Details: vault failures during onboarding are reported
+  non-fatally so onboarding falls back to local handling. A request whose
+  user is in another window must not wait on the server's terminal.
+
+* Suggested direction
+
+  Let the caller of =seal_after_store= choose the prompt policy, and have the
+  onboarding backend pass =PromptPolicy::Never=, reporting "kept local: the
+  vault is locked" in the response. The CLI keeps =IfTerminal=.

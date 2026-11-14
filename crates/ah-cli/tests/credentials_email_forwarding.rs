@@ -37,6 +37,8 @@
 //! Every fixture value is invented. The test log records the commands' output
 //! with every address, token and link replaced by `<redacted>`.
 
+use ah_process_output::ReliableOutput;
+use ah_process_output::ReliableWaitWithOutput;
 #[path = "../../ah-rest-server/tests/email_fixtures/fake_imap.rs"]
 mod fake_imap;
 #[path = "../../ah-rest-server/tests/inbound_email_support/mod.rs"]
@@ -108,7 +110,7 @@ impl ClientHome {
     /// Run `ah args…` to completion off the async workers.
     async fn run(&self, args: &[&str], log: &mut TestLog, secrets: &[String]) -> Output {
         let mut cmd = self.command(args);
-        let output = tokio::task::spawn_blocking(move || cmd.output())
+        let output = tokio::task::spawn_blocking(move || cmd.reliable_output())
             .await
             .expect("join")
             .expect("run ah");
@@ -121,7 +123,7 @@ impl ClientHome {
     async fn run_without_display(&self, args: &[&str], log: &mut TestLog) -> Output {
         let mut cmd = self.command(args);
         cmd.env_remove("DISPLAY").env_remove("WAYLAND_DISPLAY");
-        let output = tokio::task::spawn_blocking(move || cmd.output())
+        let output = tokio::task::spawn_blocking(move || cmd.reliable_output())
             .await
             .expect("join")
             .expect("run ah");
@@ -263,7 +265,7 @@ async fn receive_with_delivery(
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn receive");
-    let waiting = tokio::task::spawn_blocking(move || child.wait_with_output());
+    let waiting = tokio::task::spawn_blocking(move || child.reliable_wait_with_output());
     let owner = server.api_key(KEY);
     wait_for_pending(&owner, account).await;
     assert_eq!(
@@ -312,13 +314,31 @@ async fn test_email_forwarding_cli_setup_receive_revoke() {
     // --microsoft-account, and the settings-UI path (`--via browser`, the
     // default) without a display the operator can see, which its preflight
     // refuses before any window opens (Fastmail, part C, as the others).
-    for (provider, expected) in [
+    //
+    // The display refusals exist on Linux only: there "a display the operator
+    // can see" is `WAYLAND_DISPLAY`/`DISPLAY`, which `run_without_display`
+    // removes (`DisplaySession::require_operator_display_from`). On macOS and
+    // Windows the operator's display is the login session itself, which an
+    // environment variable cannot take away, so those cases would go on to
+    // open a real setup window on the desktop of the machine running the test
+    // (or, without a built Electron app, fail to find it). They are asserted
+    // where the premise can be set up.
+    let display_refusals: &[(&str, &str)] = if cfg!(target_os = "linux") {
+        &[
+            ("fastmail", "no display the operator can see"),
+            ("yahoo", "no display the operator can see"),
+            ("gmail", "no display the operator can see"),
+        ]
+    } else {
+        &[]
+    };
+    for &(provider, expected) in [
         ("proton", "--proton-accept-e2ee-off"),
-        ("fastmail", "no display the operator can see"),
         ("outlook", "--microsoft-account"),
-        ("yahoo", "no display the operator can see"),
-        ("gmail", "no display the operator can see"),
-    ] {
+    ]
+    .iter()
+    .chain(display_refusals)
+    {
         let refused = home
             .run_without_display(
                 &[
@@ -425,7 +445,7 @@ async fn test_email_forwarding_cli_setup_receive_revoke() {
         for (name, value) in env {
             cmd.env(name, value);
         }
-        let refused = tokio::task::spawn_blocking(move || cmd.output())
+        let refused = tokio::task::spawn_blocking(move || cmd.reliable_output())
             .await
             .expect("join")
             .expect("run ah");
@@ -489,7 +509,7 @@ async fn test_email_forwarding_cli_setup_receive_revoke() {
         SERVER_NAME,
     ];
     let mut cmd = home.command(&json_args);
-    let json_setup = tokio::task::spawn_blocking(move || cmd.output())
+    let json_setup = tokio::task::spawn_blocking(move || cmd.reliable_output())
         .await
         .expect("join")
         .expect("setup --json");
@@ -563,7 +583,7 @@ async fn test_email_forwarding_cli_setup_receive_revoke() {
         SERVER_NAME,
     ];
     let mut cmd = home.command(&setup_args);
-    let setup = tokio::task::spawn_blocking(move || cmd.output())
+    let setup = tokio::task::spawn_blocking(move || cmd.reliable_output())
         .await
         .expect("join")
         .expect("setup");
@@ -747,7 +767,7 @@ async fn test_credentials_remove_revokes_login_mailbox() {
             SERVER_NAME,
         ];
         let mut cmd = home.command(&args);
-        let output = tokio::task::spawn_blocking(move || cmd.output())
+        let output = tokio::task::spawn_blocking(move || cmd.reliable_output())
             .await
             .expect("join")
             .expect("setup");
@@ -854,7 +874,7 @@ async fn run_with_env(
     for (name, value) in env {
         cmd.env(name, value);
     }
-    let output = tokio::task::spawn_blocking(move || cmd.output())
+    let output = tokio::task::spawn_blocking(move || cmd.reliable_output())
         .await
         .expect("join")
         .expect("run ah");
@@ -1191,7 +1211,7 @@ async fn test_manual_mode_prints_provider_filter_recipe() {
         let args = setup(&account, &["--provider", provider]);
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let mut cmd = home.command(&args);
-        let output = tokio::task::spawn_blocking(move || cmd.output())
+        let output = tokio::task::spawn_blocking(move || cmd.reliable_output())
             .await
             .expect("join")
             .expect("setup");
@@ -1248,7 +1268,7 @@ async fn test_manual_mode_prints_provider_filter_recipe() {
         );
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let mut cmd = home.command(&args);
-        let output = tokio::task::spawn_blocking(move || cmd.output())
+        let output = tokio::task::spawn_blocking(move || cmd.reliable_output())
             .await
             .expect("join")
             .expect("setup");
@@ -1281,7 +1301,7 @@ async fn test_manual_mode_prints_provider_filter_recipe() {
     );
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let mut cmd = home.command(&args);
-    let output = tokio::task::spawn_blocking(move || cmd.output())
+    let output = tokio::task::spawn_blocking(move || cmd.reliable_output())
         .await
         .expect("join")
         .expect("setup --json");
@@ -1325,7 +1345,7 @@ async fn test_manual_mode_prints_provider_filter_recipe() {
     let args = setup("manual-copy", &["--copy"]);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let mut cmd = home.command(&args);
-    let output = tokio::task::spawn_blocking(move || cmd.output())
+    let output = tokio::task::spawn_blocking(move || cmd.reliable_output())
         .await
         .expect("join")
         .expect("setup --copy");
@@ -1691,7 +1711,7 @@ async fn test_email_forwarding_verify_activates_after_probes() {
         SERVER_NAME,
     ];
     let mut cmd = home.command(&args);
-    let manual = tokio::task::spawn_blocking(move || cmd.output())
+    let manual = tokio::task::spawn_blocking(move || cmd.reliable_output())
         .await
         .expect("join")
         .expect("setup");
@@ -1755,7 +1775,7 @@ async fn test_email_forwarding_verify_activates_after_probes() {
         SERVER_NAME,
     ];
     let mut cmd = home.command(&args);
-    let playbook = tokio::task::spawn_blocking(move || cmd.output())
+    let playbook = tokio::task::spawn_blocking(move || cmd.reliable_output())
         .await
         .expect("join")
         .expect("setup");

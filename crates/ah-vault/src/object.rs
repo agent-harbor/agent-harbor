@@ -40,6 +40,30 @@ pub fn object_id(account: &str, agent: &str) -> String {
     sanitize(&raw)
 }
 
+/// Prefix of a **credential entry** id (`specs/Vault-Account-Credentials.md`
+/// § Data model and vault objects, decision Q83): one object per credential
+/// minted in an account, beside the account's own `acct/` object.
+pub const CREDENTIAL_PREFIX: &str = "cred_";
+
+/// Prefix of a **credential status object** id (decision Q87): the refresh
+/// state and recent refresh-token hashes of one non-reusable credential,
+/// written by its holder only.
+pub const CREDENTIAL_STATUS_PREFIX: &str = "credstatus_";
+
+/// The object id of the credential entry `cred/{account}/{agent}/{credential}`
+/// (sanitized, like [`object_id`]). The sanitized form cannot be parsed back
+/// reliably, so a reader checks that the entry it opens maps to the id it was
+/// delivered under.
+pub fn credential_object_id(account: &str, agent: &str, credential: &str) -> String {
+    sanitize(&format!("cred/{account}/{agent}/{credential}"))
+}
+
+/// The object id of the status object
+/// `credstatus/{account}/{agent}/{credential}` of a non-reusable credential.
+pub fn credential_status_object_id(account: &str, agent: &str, credential: &str) -> String {
+    sanitize(&format!("credstatus/{account}/{agent}/{credential}"))
+}
+
 /// Prefix of a **handover object** id (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § How a
 /// login reaches the proxy host): a rotating login sealed to one device's
 /// key, under its own id so that no other device's push of the account's
@@ -101,6 +125,37 @@ pub fn svc_object_id(name: &str, service: &str) -> String {
     let raw = format!("svc/{name}/{service}");
     sanitize(&raw)
 }
+
+/// The filesystem-safe vault object id of a **session credential**: the
+/// secret one agent session was started with (a REST task's LLM API key),
+/// kept so the same server can relaunch that session after a restart. The
+/// canonical id is `session/{session_id}/llm`, sanitized to one path
+/// component (`session_…`), a namespace no `acct/…` or `svc/…` id shares.
+/// Session credentials are local to the device that runs the session and
+/// are never recorded in the sync ledger (see
+/// [`Vault::seal_session_credential`](crate::Vault::seal_session_credential)).
+pub fn session_credential_object_id(session_id: &str) -> String {
+    let raw = format!("session/{session_id}/llm");
+    sanitize(&raw)
+}
+
+/// The filesystem-safe vault object id of a **payment method**: the card or
+/// bank-transfer details Agent Harbor fills into a checkout for a session
+/// granted the payment capability (`specs/Interactive-Login-Requests.md`
+/// APR-AREQ5). The canonical id is `payment/{method_id}/method`, sanitized to
+/// one path component (`payment_…`), a namespace no `acct/…`, `svc/…` or
+/// `session/…` id shares. Like a session credential, a payment method is local
+/// to the device that holds it and is never recorded in the sync ledger (see
+/// [`Vault::seal_payment_method`](crate::Vault::seal_payment_method)).
+pub fn payment_method_object_id(method_id: &str) -> String {
+    let raw = format!("payment/{method_id}/method");
+    sanitize(&raw)
+}
+
+/// Prefix of a payment-method object id.
+pub const PAYMENT_METHOD_PREFIX: &str = "payment_";
+/// Suffix of a payment-method object id.
+pub const PAYMENT_METHOD_SUFFIX: &str = "_method";
 
 /// The logical (unsanitized) service-secret id used for provenance signatures
 /// (M7) and human-facing display, parallel to [`secret_id`].

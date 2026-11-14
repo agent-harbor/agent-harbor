@@ -1,0 +1,79 @@
+#+TITLE: Workspace-Templates.md enables practices (=workspace-coordinator=, =spec-index-agent=, =cross-vendor-review=) that Enabled-Practices.md does not define
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-04
+  :observed_in: agent-harbor @ 73b66597e8 (origin/agents), working tree of milestone M2
+  :area: specs/Workspace-Templates.md, specs/Enabled-Practices.md, ah-lib/extensions/solo-full-company/extension.toml, ah-lib/extensions/engineering-department/extension.toml, ah-lib/extensions/marketing-and-docs/extension.toml, ah-lib/extensions/finance-and-legal/extension.toml, ah-lib/extensions/zero-human-company/extension.toml, ah-lib/extensions/zero-human-maintainer/extension.toml
+  :END:
+
+* Observed
+
+  =specs/Workspace-Templates.md= (Extension Manifest example and "Detailed Per-Template
+  Specifications") names these practice Extensions in =enabled_practices=:
+  =spec-driven-development=, =agents-branch-workflow=, =workspace-coordinator=,
+  =spec-index-agent=, =cross-vendor-review=, =marketing-operations=,
+  =accounting-operations=, =reprobuild=.
+
+  =specs/Enabled-Practices.md= "The Standard Practice Set" defines only
+  =spec-driven-development=, =feature-branches=, =agents-branch-workflow=,
+  =reprobuild= and =spec-index=. It records =coordinator= as withdrawn
+  (2026-10-21, superseded by the fleet manager). It defines no =workspace-coordinator=,
+  =spec-index-agent=, =cross-vendor-review=, =marketing-operations= or
+  =accounting-operations= Extension (the last two exist only as skills under =ah-lib/skills/=).
+  It also gives =agents-branch-workflow= the options =repository-class= and
+  =promotion-check-interval=, not the =promote_target= the template's
+  =practice_options= sets, and defines no =cross-vendor-review.min_vendors= option.
+
+  Milestone M2 ships the six templates with the names the template specification
+  uses, so a materializer (M3) enabling =extensions.<practice>.enabled= would name
+  Extensions that do not exist.
+
+  Since Enabled-Practices EP3 (2026-11-05) =spec-driven-development=,
+  =agents-branch-workflow= and =reprobuild= resolve as built-ins. =ah workspace init
+  --template engineering-department= (and the three other templates that enable
+  =agents-branch-workflow=) now enables =spec-driven-development= and =reprobuild=,
+  and prints two hints for =agents-branch-workflow=: it is not enabled because its
+  required =repository-class= has no value, and "practice 'agents-branch-workflow'
+  declares no option 'promote_target', so the template's
+  agents-branch-workflow.promote_target is not applied". The template's
+  =promote_target= option therefore has no effect.
+
+* Expected
+
+  Every name in a template's =enabled_practices= and =practice_options= resolves to a
+  practice Extension, and an option it sets is one that practice declares
+  (Workspace-Templates.md "Extension Manifest"; Enabled-Practices.md "The Standard
+  Practice Set").
+
+* Evidence
+
+  - =grep -rn 'workspace-coordinator\|spec-index-agent\|cross-vendor-review' specs/= matches only
+    =specs/Workspace-Templates.md=.
+  - Enabled-Practices.md rows: =spec-index= (not =spec-index-agent=); =coordinator= struck through.
+
+* Suggested direction
+
+  Not specified. Proposed: a human decides, per name, whether the template spec adopts the
+  Enabled-Practices names (=spec-index=, no coordinator practice) or Enabled-Practices
+  gains the missing practices (and the =promote_target= / =min_vendors= options), then
+  M3 or a follow-up aligns the six manifests. Until then the manifests follow the
+  template specification and M3 should treat an unresolved practice as a reported
+  setup hint rather than a failure.
+
+  For =promote_target= the specifications already point one way: the promotion
+  target is fixed by the branching policy (=agents= is promoted to =dev=, and only in a
+  =product= repository; Enabled-Practices.md "Branching practices"), so the practice
+  has nothing for the option to set. The templates' =promote_target= option and its
+  =practice_options= entry can be dropped. =repository-class= is a property of each
+  repository rather than of the workspace a template sets up, so it is better set at
+  repository scope (=ah repo init=, Enabled-Practices EP7) than by the template.
+
+* Related
+
+  - milestones/2026-10-22-Workspace-Templates-and-Org-Chart.milestones.org
+    (M2 ships the manifests; M3's materializer is where an unresolved
+    practice becomes a reported setup hint).
+  - specs/Enabled-Practices.md, "The Standard Practice Set" (the ids that do
+    exist).

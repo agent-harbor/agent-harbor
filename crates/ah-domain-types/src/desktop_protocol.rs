@@ -693,3 +693,52 @@ mod tests {
         assert_eq!(reqs, deserialized);
     }
 }
+
+/// What `ah desktop list-apps --json` reports on macOS.
+///
+/// Deliberately *not* `convenience::AppInfo` (Linux): that is the Linux AT-SPI
+/// shape (`role`, `states`, `childCount`), read out of an accessibility tree,
+/// and macOS's Launch Services enumeration has none of those fields. There is
+/// no shared cross-platform `list-apps` schema to reuse the way M1.c's
+/// `ArtifactManifest` is shared across the capture verbs — so rather than
+/// inventing one from the macOS side, this names the shape macOS already
+/// printed, in one place, so the two legs of the M3.c isolated dispatch have a
+/// single definition to agree on.
+///
+/// `deny_unknown_fields`, for the same reason `WindowInfo` carries it.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MacAppSummary {
+    /// Display name, as Launch Services knows it.
+    pub name: String,
+    /// Process id.
+    pub pid: i32,
+}
+
+/// A window belonging to an application, as needed for window verification.
+///
+/// `Deserialize` and `deny_unknown_fields` are here for the M3.c dispatch
+/// boundary: when `ah desktop windows` is dispatched into the isolated session,
+/// the outer leg re-parses the inner leg's `--json` through *this* type rather
+/// than treating it as opaque JSON, so an inner leg that printed anything else
+/// — prose, an error, another verb's payload, a macOS-only extra field — fails
+/// at the boundary instead of being handed to the caller. Unlike M1.c's
+/// `ah_domain_types::desktop_artifacts::ArtifactManifest`, which is shared
+/// cross-platform and therefore cannot carry `deny_unknown_fields` from the
+/// macOS side alone, this type is shared by the routed daemon path on every
+/// platform, so the boundary can be strict in both directions.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowInfo {
+    /// Owning application name.
+    pub app: String,
+    /// Window title.
+    pub title: String,
+    /// `AXDocument` when the application publishes one — the unambiguous
+    /// workspace identity for editor windows.
+    pub document: Option<String>,
+    /// Whether this window currently holds focus.
+    pub focused: bool,
+    /// `[x, y, width, height]` in screen coordinates.
+    pub bounds: Option<[f64; 4]>,
+}

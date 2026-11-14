@@ -117,7 +117,7 @@ the operator's primary workspace, with no AMPA adapters involved.
 │                                                                       │
 │  Describes schedule in natural language.                              │
 │  Calls manager.scheduled_task.create / pause / trigger / show_runs.   │
-│  Or uses ah task --schedule on the CLI.                               │
+│  Or uses ah task create --schedule on the CLI.                        │
 └────────────────────────────┬────────────────────────────────────────┘
                              │
                              │   REST: /api/v1/scheduled-tasks
@@ -207,6 +207,14 @@ pub enum ScheduleTrigger {
     RRule { rule: String },
 }
 ```
+
+☐ Planned (2026-11-12, for [Communication-Channels.md EML-AREQ3](Communication-Channels.md#eml-areq3-every-thread-an-agent-conducts-is-tracked-with-its-next-step-statusapproved)):
+a fourth trigger, `"kind": "at"` (`At { at: DateTime<Utc> }`), fires once at
+the given instant and then leaves the task `completed`. A follow-up timer on a
+tracked email thread is one such task; the reply that cancels it deletes the
+task through the same REST surface. `RRule` with `COUNT=1` is not used for
+this because it cannot express "this instant" in a time zone the creator did
+not choose.
 
 Worked examples:
 
@@ -487,7 +495,7 @@ List query parameters:
 | ------------------ | ---- | ------- | -------------------------------------------------------------------------------- |
 | `include_disabled` | bool | `false` | Include soft-deleted (`status = Disabled`) rows.                                 |
 | `paused`           | bool | absent  | `true` returns only `status = Paused` rows; `false` returns only the other rows. |
-| `workspace_id`     | text | absent  | Accepted and ignored: scheduled tasks carry no workspace column yet.             |
+| `workspace_id`     | text | absent  | Only the tasks instantiated for this workspace (`ws_<ULID>`).                    |
 
 `NewScheduledTask` body:
 
@@ -645,12 +653,59 @@ pub enum RunState {
     Provisioning,   // reserved: dispatcher preparing the downstream task; no code path sets it today
     Running,        // dispatcher is processing the fire
     Succeeded,      // the dispatch succeeded (task created / inbound accepted)
-    Failed,         // the dispatch failed, or the run exceeded timeout_secs
+    Failed,         // the dispatch failed, its task failed or crashed, or the run exceeded timeout_secs
     Cancelled,      // operator-initiated termination
     Skipped,        // never dispatched: Forbid, or a missed fire outside the misfire window
     Replaced,       // concurrency_policy = Replace superseded this one
 }
 ```
+
+A `task` fire's run stays `Running` while its task runs and ends with
+the task's outcome, read from the statuses of the task's sessions once
+every one of them is terminal (a task with no session ends with its own
+status):
+
+- `Failed` if any session is `failed` or `interrupted`, with an `error`
+  that counts each (`downstream task <id>: 1 of 2 session(s) interrupted`).
+  A failed run of a task with `notify_on_failure` publishes
+  `ScheduledTaskFailed`.
+- otherwise `Cancelled` if any session is `stopped` or `cancelled`. No
+  notification is published.
+- otherwise `Succeeded`.
+
+_Operator decision, 2026-11-13:_ **a crashed scheduled run still
+alerts.** An `interrupted` session is one whose execution was lost and
+that nobody stopped: its agent crashed, or a reboot or logout killed it
+([Session-Activity-States.md § How an execution ends](Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12)).
+The session can be resumed, but the schedule's owner did not get the
+run's work, so the run is a failure. Only a stop or cancel that someone
+chose (the operator, a manager or a policy: `stopped`, `cancelled`) ends
+a run silently as `Cancelled`.
+
+What this changes for a schedule with `notify_on_failure`:
+
+- A crash keeps alerting. Until the session-ending decisions of
+  2026-11-12 a crash recorded the session `failed`; since then it records
+  `interrupted`, for which this decision fails the run.
+- A lost execution now alerts where it used to be silent. A reboot or a
+  logout (since 2026-11-12), a signal the recorder did not send, a
+  recorder that vanished, or a daemon restart that finds the session still
+  running (the daemon's startup mark; these since NI-OD5, 2026-11-10, and
+  `stopped` before it) records `interrupted`, which ended the run
+  `Cancelled` and now fails it.
+- A run is read once. A run that failed because its session was
+  interrupted stays `Failed`, and its alert stands, when the session is
+  resumed later and then completes; the resumed execution does not reopen
+  the run.
+
+_Operator decision, 2026-11-14:_ **a daemon restart that ends an
+in-flight scheduled run fails it and alerts, the same as a crash.** The
+daemon's startup mark records the session it finds still running
+`interrupted`, and the run takes that outcome like any other: `Failed`,
+with `ScheduledTaskFailed` when the task has `notify_on_failure`. This
+holds for a restart the operator ran on purpose too, because a restart
+is not a decision to stop the session. Only the operator's own stop or
+cancel of the session or the run ends it silently.
 
 ### Convenience endpoints
 
@@ -874,17 +929,17 @@ deleting old `scheduled_task_runs` rows. Run rows still in flight
 
 ## CLI surface
 
-`ah task --schedule <SPEC>` upgrades the regular `ah task create`
+`ah task create --schedule <SPEC>` upgrades the regular `ah task create`
 flow into a scheduled-task creation. See
 [CLI § Scheduled Tasks](CLI.md#scheduled-tasks) for the full surface.
 
 In summary:
 
 ```text
-ah task --schedule "0 * * * *" --schedule-timezone "UTC" --prompt "..."
-ah task --schedule "@daily" --schedule-timezone "Europe/Berlin" --prompt "..."
-ah task --schedule "every:7200" --schedule-jitter 60 --prompt "..."
-ah task --schedule "rrule:FREQ=WEEKLY;BYDAY=MO" --prompt "..."
+ah task create --schedule "0 * * * *" --schedule-timezone "UTC" --prompt "..."
+ah task create --schedule "@daily" --schedule-timezone "Europe/Berlin" --prompt "..."
+ah task create --schedule "every:7200" --schedule-jitter 60 --prompt "..."
+ah task create --schedule "rrule:FREQ=WEEKLY;BYDAY=MO" --prompt "..."
 ah scheduled-task list [--include-disabled] [--paused <true|false>]
 ah scheduled-task show <ID>
 ah scheduled-task pause <ID>
@@ -1109,7 +1164,7 @@ Berlin")` returns the cron `0 9 * * 1-5` with
 
 ### CLI integration
 
-23. `ah task --schedule "0 * * * *" --prompt "..."` creates a
+23. `ah task create --schedule "0 * * * *" --prompt "..."` creates a
     `ScheduledTask` (not a one-off `Task`); subsequent
     `ah scheduled-task list` shows it.
 24. `ah scheduled-task runs <id>` returns the persistent run history
@@ -1123,10 +1178,17 @@ Berlin")` returns the cron `0 9 * * 1-5` with
     Notification Routing.
 26. A scheduled run that exceeds its own `timeout_secs` is cancelled
     and recorded as `Failed(reason = "Timeout")`.
+27. A scheduled run whose task's agent crashes, or whose session a
+    daemon restart's startup mark ends (either way the session ends
+    `interrupted`), records `state = Failed` and, with
+    `notify_on_failure`, publishes `ScheduledTaskFailed`; a run whose
+    session the operator stopped or cancelled records `Cancelled` and
+    publishes nothing (§ Run history, operator decisions of 2026-11-13
+    and 2026-11-14).
 
 ## Cross-references
 
-- [CLI](CLI.md) — `ah task --schedule`, `ah scheduled-task`
+- [CLI](CLI.md) — `ah task create --schedule`, `ah scheduled-task`
 - [REST Service / API](REST-Service/API.md) — task-creation endpoint
 - [Delegated-Agent-Layer](Delegated-Agent-Layer.md) — when a
   scheduled run targets a delegated agent
@@ -1222,3 +1284,39 @@ and admission. Keep recurrence, timezone, misfire, occurrence identity, and
 scheduler concurrency semantics here. Existing inline launch fields normalize
 compatibly; profile updates do not reset run history or budgets. WebUI uses the
 same execution editor as webhook, persistent-agent, and conversation bindings.
+
+## Planned Changes: Visually Defined Graph Workflows and Executive / CEO Trajectory Reviews
+
+☐ A Scheduled Task's `workflow` target (§5 above) can point to a **visually defined
+[Graph Workflow](Graph-Workflows.md)** authored in the WebUI or checked into the
+workspace repository (`.ah/workflows/<name>.workflow.toml`). Because Graph Workflows
+compose `session`, `script`, `integration`, `workflow`, and `wait` operations over the
+shared durable operation API, a scheduled run can execute a multi-stage pipeline with
+**arbitrary gates** — including human approval gates (`wait` on a feedback request),
+CI/verification script gates (`script`), and metric/threshold gates.
+
+The flagship scheduled workflow pattern is the **CEO / Executive Trajectory Review**
+([Manager-Agent.md → Executive / CEO Scheduled Trajectory Reviews](Manager-Agent.md#executive-ceo-scheduled-trajectory-reviews-and-premise-invalidation-rewind)):
+
+1. **Ingest external signals (`script` / `integration` nodes)**: Collect new user
+   feedback, support and issue-tracker inflows, release/telemetry metrics, and curated
+   external/market news since the last run's Git-recorded checkpoint.
+2. **Evaluate external signals against internal trajectory (`session` node forking `@fleet-manager`)**:
+   Fork the canonical `@fleet-manager` session (which already holds the **Workspace
+   Index**, **Manager Behavior Files**, and **Manager Journal** in its warm cache,
+   `FM-AREQ22`..`FM-AREQ25`) with `ah-lib/agents/manager/Executive-Trajectory-Review.md`.
+   The fork reads the relevant specs, issues, and active milestone plans (`FM-AREQ26`)
+   to judge whether current development lines match external reality and strategic
+   priorities.
+3. **Gate high-blast-radius changes (`wait` / policy gate node)**: Guided by
+   `.ah/autonomy.md` (`FM-AREQ30`) and the workflow's configured gates, routine issue
+   triage and Manager Journal entries proceed immediately, while major strategic pivots
+   can either land with post-hoc **Undo / Request Changes** visibility (`FM-AREQ29`) or
+   pause at a human approval gate node.
+4. **Persist all state in Git (`VCS-first persistence`)**: Every artifact produced by
+   the scheduled workflow — strategic memos (`strategy/`), triaged issues (`issues/`),
+   proposed `AREQ`/spec changes (`specs/`), milestone priority updates
+   (`milestones/*.milestones.org`), premise-invalidated branch rewinds
+   (`ah session rewind`, `FM-AREQ31`), and the executive summary entry in
+   `.ah/manager-journal/` — is committed to Git so the entire company trajectory has an
+   auditable version-control trail.

@@ -247,3 +247,85 @@ async fn test_oss_api_key_session_exchange() {
 
     harness.shutdown();
 }
+
+/// Self-Hosted-Fleet § "Session renewal": every grant returns a pair distinct
+/// from every earlier one. The grants below run back to back, so most of them
+/// share a wall-clock second; before each token carried a per-grant `jti`
+/// such grants were byte-identical (`exp` has one-second resolution and HS256
+/// signing is deterministic), and a renewal could not be told from none.
+#[tokio::test]
+async fn test_oss_grants_in_one_second_return_distinct_pairs() {
+    let api_key = format!("test-api-key-{}", uuid::Uuid::new_v4());
+    let jwt_secret = format!("test-session-secret-{}", uuid::Uuid::new_v4());
+    let harness = start_single_user_api_key_server(&api_key, &jwt_secret).await;
+    let base = harness.rest_url.clone();
+    let client = reqwest::Client::new();
+    let exchange = format!("{base}/api/v1/auth/api-key/session");
+    let token_url = format!("{base}/api/v1/auth/token");
+
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for _ in 0..2 {
+        let body: Value = client
+            .post(&exchange)
+            .header(reqwest::header::AUTHORIZATION, format!("ApiKey {api_key}"))
+            .json(&serde_json::json!({ "device_name": "server-a", "scopes": [] }))
+            .send()
+            .await
+            .expect("send exchange")
+            .error_for_status()
+            .expect("a valid API key mints a session")
+            .json()
+            .await
+            .expect("decode exchange body");
+        pairs.push((
+            body["access_token"].as_str().expect("access_token").to_string(),
+            body["refresh_token"].as_str().expect("refresh_token").to_string(),
+        ));
+    }
+    // Two renewals spending the same refresh token: the grant is stateless,
+    // so both succeed, and each must still return a pair of its own.
+    let spent = pairs[0].1.clone();
+    for _ in 0..2 {
+        let body: Value = client
+            .post(&token_url)
+            .json(&serde_json::json!({ "grant_type": "refresh_token", "refresh_token": spent }))
+            .send()
+            .await
+            .expect("send refresh grant")
+            .error_for_status()
+            .expect("the refresh grant succeeds")
+            .json()
+            .await
+            .expect("decode refresh body");
+        pairs.push((
+            body["access_token"].as_str().expect("access_token").to_string(),
+            body["refresh_token"].as_str().expect("refresh_token").to_string(),
+        ));
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    for (access, refresh) in &pairs {
+        assert!(
+            seen.insert(access.clone()),
+            "an access token was minted twice"
+        );
+        assert!(
+            seen.insert(refresh.clone()),
+            "a refresh token was minted twice"
+        );
+        let access_claims = jwt_segment(access, 1);
+        let jti = access_claims["jti"].as_str().expect("the access token carries a jti");
+        assert!(!jti.is_empty(), "the access token's jti is not empty");
+        assert!(
+            access_claims["iat"].as_u64().is_some(),
+            "the access token carries an iat"
+        );
+        assert_eq!(
+            jwt_segment(refresh, 1)["jti"].as_str(),
+            Some(jti),
+            "both tokens of one grant carry the grant's id"
+        );
+    }
+
+    harness.shutdown();
+}

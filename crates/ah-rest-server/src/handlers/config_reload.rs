@@ -59,7 +59,7 @@ const SERVERS_SUBSYSTEM: &str = "servers";
 /// Mirrors the executor-management gate posture: an org owner / admin (or a
 /// platform admin) is authorized; every other role — and an unauthenticated
 /// caller carrying no role — is refused.
-fn principal_is_admin(principal: &AuthenticatedTenantPrincipal) -> bool {
+pub(crate) fn principal_is_admin(principal: &AuthenticatedTenantPrincipal) -> bool {
     principal.role.as_deref().is_some_and(|role| {
         matches!(role, "owner" | "admin" | "platform_admin")
             || ah_platform_api::middleware::role_grants(
@@ -241,6 +241,9 @@ pub async fn config_reload(
         }
     }
 
+    // A configuration reload: the practice-owned resources of the
+    // organization follow it (Enabled-Practices EP5).
+    state.practice_resources.request(tenant_ctx.org_id().as_str());
     Ok(Json(ConfigReloadResponse { subsystems }))
 }
 

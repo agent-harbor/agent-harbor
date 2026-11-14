@@ -334,6 +334,248 @@ pub struct GetServerConnectionsResponse {
     pub result_json: Vec<u8>,
 }
 
+/// Self-Hosted-Fleet M14: the daemon's connected servers and each one's
+/// executors, for the TUI's Fleet picker (`ah_core::fleet_target`). Any local
+/// peer may ask; the reply carries names and ids, never a credential.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct GetFleetTargetsRequest {
+    pub request_id: u64,
+}
+
+/// Reply to [`GetFleetTargetsRequest`]: `result_json` is a JSON
+/// `Result<Vec<ah_server::fleet_tasks::FleetTargetServer>, String>`.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct GetFleetTargetsResponse {
+    pub request_id: u64,
+    pub result_json: Vec<u8>,
+}
+
+/// Login-First-Onboarding M6: the daemon's own fleet enrollments, for
+/// `ah login status` (`specs/Fleet-Observability.md` §4.2: "Automatic
+/// enrollments are answered by the daemon that owns them").
+///
+/// The per-user daemon runs the connection loop of every `source = "auto"`
+/// enrollment row (Executor-Enrollment.md §2.4.4), so it is the only process
+/// that can say which address such a row dials, how long it has been
+/// connecting and on which attempt. Any local peer may ask; the reply carries
+/// names, addresses, states and certificate validity, never a credential.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct GetFleetEnrollmentsRequest {
+    pub request_id: u64,
+}
+
+/// Reply to [`GetFleetEnrollmentsRequest`]: `result_json` is a JSON
+/// `Result<Vec<EnrollmentStatus>, String>`, where the row type is
+/// `ah_cli::enroll::control_protocol::EnrollmentStatus` (it lives in `ah-cli`,
+/// which owns the enrollment pool). A daemon with no fleet pool answers
+/// `Err(...)`.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct GetFleetEnrollmentsResponse {
+    pub request_id: u64,
+    pub result_json: Vec<u8>,
+}
+
+/// Daemon-as-single-writer: a viewer asks the daemon to perform one write of the
+/// agent notification channel (`specs/Agent-Notification-Channel.md` § "The
+/// daemon is the single writer").
+///
+/// `payload_json` is a JSON `ah_notification_routing::QueueWriteRequest`. It is
+/// opaque here because the contract lives with the queue, which this crate does
+/// not depend on, and because the framing must stay stable while the operations
+/// grow. Only a peer the kernel attests runs outside every sandbox may send it
+/// (`ah-server`'s steering gate): the write names a session and an
+/// organization, and a sandboxed agent must not append to another session's
+/// queue.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct QueueWriteWireRequest {
+    pub request_id: u64,
+    pub payload_json: Vec<u8>,
+}
+
+/// Reply to [`QueueWriteWireRequest`]: `result_json` is a JSON
+/// `Result<ah_notification_routing::QueueWriteReply, String>`. The `Err` side
+/// is a daemon that could not even look at the request (no queue wired in).
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct QueueWriteWireResponse {
+    pub request_id: u64,
+    pub result_json: Vec<u8>,
+}
+
+/// Federated-Remote-Daemon M2: subscribe to a remote session's fine-grained
+/// event and PTY streams (`specs/Remote-Mode.md` §3.2, "Granular Telemetry
+/// Elevation").
+///
+/// The daemon elevates its upstream subscription for the session while at
+/// least one local subscriber holds one, fans the frames out to every
+/// subscriber, and closes the upstream streams as soon as the last one
+/// unsubscribes or its control connection closes. Frames arrive as
+/// [`SessionStreamFramePush`]es carrying the acknowledged `subscription_id`.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct SubscribeSessionEventsRequest {
+    pub request_id: u64,
+    /// The remote session's id, UTF-8.
+    pub session_id: Vec<u8>,
+    /// The catalog name of its server, UTF-8; empty: the daemon looks it up
+    /// in its index of remote sessions.
+    pub server: Vec<u8>,
+}
+
+/// Reply to [`SubscribeSessionEventsRequest`]: the subscription and the
+/// server it was resolved to when `ok`, the refusal in `error` otherwise.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct SubscribeSessionEventsResponse {
+    pub request_id: u64,
+    pub ok: bool,
+    pub subscription_id: u64,
+    pub server: Vec<u8>,
+    pub error: Vec<u8>,
+}
+
+/// Server-pushed: one frame of an elevated session subscription.
+/// `frame_json` is a JSON-encoded `ElevatedFrame` (the type lives in
+/// `ah-server`, which owns the elevation).
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct SessionStreamFramePush {
+    pub subscription_id: u64,
+    pub frame_json: Vec<u8>,
+}
+
+/// End an elevated session subscription of this connection.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct UnsubscribeSessionEventsRequest {
+    pub request_id: u64,
+    pub subscription_id: u64,
+}
+
+/// Reply to [`UnsubscribeSessionEventsRequest`]; `ok` is `false` for a
+/// subscription this connection does not hold.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct UnsubscribeSessionEventsResponse {
+    pub request_id: u64,
+    pub ok: bool,
+}
+
+/// Federated-Remote-Daemon M2: ask for the daemon's index of remote sessions.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct GetRemoteSessionsRequest {
+    pub request_id: u64,
+}
+
+/// Reply to [`GetRemoteSessionsRequest`]. `result_json` is a JSON-encoded
+/// `Result<RemoteSessionsSnapshot, String>` (the type lives in `ah-server`);
+/// a daemon with no connection pool answers `Err(...)`.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct GetRemoteSessionsResponse {
+    pub request_id: u64,
+    pub result_json: Vec<u8>,
+}
+
+/// Federated-Remote-Daemon M3: read one session wherever it runs
+/// (`specs/Remote-Mode.md` §3.5, "Transparent CLI Brokering").
+///
+/// This and the four requests after it share the daemon's session routing
+/// table: a session this daemon holds answers `local` (the caller uses its
+/// local path), one on a connected server is proxied over that server's pooled
+/// connection, and the reply is a [`SessionRouteResponse`].
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct GetSessionRequest {
+    pub request_id: u64,
+    /// The session's id, UTF-8.
+    pub session_id: Vec<u8>,
+    /// The catalog name of its server, UTF-8; empty: the routing table
+    /// decides (local, the index of remote sessions, else a lookup on every
+    /// online server).
+    pub server: Vec<u8>,
+}
+
+/// Federated-Remote-Daemon M3: gracefully stop a session wherever it runs
+/// (`POST /api/v1/sessions/{id}/stop` on its server).
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct StopSessionRequest {
+    pub request_id: u64,
+    pub session_id: Vec<u8>,
+    /// See [`GetSessionRequest::server`].
+    pub server: Vec<u8>,
+    /// The stop reason, UTF-8; empty: none.
+    pub reason: Vec<u8>,
+}
+
+/// Federated-Remote-Daemon M3: deliver a prompt to a session wherever it runs
+/// (`POST /api/v1/sessions/{id}/prompt`). Named `SendSessionPrompt` on the
+/// wire because `SendPrompt` is the task manager's follow-up prompt, which
+/// keeps its meaning.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct SendSessionPromptRequest {
+    pub request_id: u64,
+    pub session_id: Vec<u8>,
+    /// See [`GetSessionRequest::server`].
+    pub server: Vec<u8>,
+    /// JSON-encoded `SessionPromptRequest` (`ah-rest-api-contract`).
+    pub prompt_json: Vec<u8>,
+}
+
+/// Federated-Remote-Daemon M3: a session's whole diff, or one file's diff,
+/// wherever it runs (`GET /api/v1/sessions/{id}/diff[/{path}]`).
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct GetSessionDiffRequest {
+    pub request_id: u64,
+    pub session_id: Vec<u8>,
+    /// See [`GetSessionRequest::server`].
+    pub server: Vec<u8>,
+    /// The file to diff, UTF-8; empty: the whole session.
+    pub path: Vec<u8>,
+    /// JSON-encoded `SessionFileDiffQuery` for a file diff; empty: none.
+    pub query_json: Vec<u8>,
+}
+
+/// Federated-Remote-Daemon M3: a session's timeline wherever it runs
+/// (`GET /api/v1/sessions/{id}/timeline`).
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct GetSessionTimelineRequest {
+    pub request_id: u64,
+    pub session_id: Vec<u8>,
+    /// See [`GetSessionRequest::server`].
+    pub server: Vec<u8>,
+}
+
+/// Self-Hosted-Fleet M13: attach a session's terminal wherever it runs
+/// (`specs/Remote-Mode.md` §3.5, `ah session attach` without `--server`).
+///
+/// Routed like the five requests above and answered with a
+/// [`SessionRouteResponse`]. A `remote` reply means the daemon opened the
+/// session's terminal on its server (`GET /api/v1/sessions/{id}/terminal`,
+/// with the server's credential, which never leaves the daemon) and, exactly
+/// as after a successful [`OpenSessionSocketTunnelRequest`], the stream that
+/// carried this request becomes a raw byte tunnel carrying the session-socket
+/// protocol right after the reply: the client reads and writes the attached
+/// terminal on it and sends no further requests. Every other reply leaves
+/// the stream in SSZ framing mode (`local`: attach this daemon's session
+/// locally; `server_offline`, `not_found`, `remote_failed`).
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct AttachSessionTerminalRequest {
+    pub request_id: u64,
+    pub session_id: Vec<u8>,
+    /// See [`GetSessionRequest::server`].
+    pub server: Vec<u8>,
+    /// JSON-encoded `TerminalAttachOptions` (`ah-server`): read-only,
+    /// backlog, viewport.
+    pub options_json: Vec<u8>,
+}
+
+/// Reply to the routed session requests above.
+///
+/// `result_json` is a JSON-encoded `Result<SessionRouteReply, String>` (the
+/// type lives in `ah-server`, which owns the routing table): `local`,
+/// `remote` with the server's JSON answer, `remote_failed` with its error,
+/// `server_offline` with the server's `GetServerConnections` row, or
+/// `not_found` with the servers that were asked. A daemon with no connection
+/// pool answers `Err(...)`.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct SessionRouteResponse {
+    pub request_id: u64,
+    pub result_json: Vec<u8>,
+}
+
 /// [`MintUiCredentialRequest::kind`]: a single-use WebUI login code.
 pub const UI_CREDENTIAL_LOGIN_CODE: u8 = 1;
 /// [`MintUiCredentialRequest::kind`]: the Electron GUI's bearer token. It
@@ -441,6 +683,139 @@ impl std::fmt::Debug for MintSessionCapabilityResponse {
     }
 }
 
+/// GA7 / DMI-AREQ1: one desktop input or kill-switch request
+/// (`specs/Computer-Use/Computer-Use.md` § "Daemon-mediated desktop input").
+/// The daemon performs it under its own grant, for a caller it can place: the
+/// user's own attested client, or a sandboxed caller that presents
+/// `capability` (a token from [`MintDesktopCapabilityRequest`]) for
+/// `session_id`. `op_json` is a `desktop_input::DesktopOp`.
+#[derive(Clone, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct DesktopRequest {
+    pub request_id: u64,
+    /// The session the request acts for (`AH_SESSION_ID`, or the user's own
+    /// session name). UTF-8.
+    pub session_id: Vec<u8>,
+    /// A desktop capability token, or empty for the user's own client. Never
+    /// rendered by `Debug`.
+    pub capability: Vec<u8>,
+    /// JSON of a `desktop_input::DesktopOp`.
+    pub op_json: Vec<u8>,
+}
+
+// Manual `Debug`: the capability is a bearer token.
+impl std::fmt::Debug for DesktopRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DesktopRequest")
+            .field("request_id", &self.request_id)
+            .field("session_id", &String::from_utf8_lossy(&self.session_id))
+            .field(
+                "capability",
+                &format_args!("[REDACTED; {} bytes]", self.capability.len()),
+            )
+            // A `type` operation carries the typed text, so the operation is
+            // rendered by its size only (DMI-AREQ1: no typed text in logs).
+            .field(
+                "op_json",
+                &format_args!("[REDACTED; {} bytes]", self.op_json.len()),
+            )
+            .finish()
+    }
+}
+
+/// Reply to [`DesktopRequest`]. `ok` carries `message` (and `result_json`
+/// when the verb returns data). A refusal carries a stable `code`
+/// (`desktop_input::CODE_*`), the grant it is about in `grant` (empty unless
+/// the code is `grant-missing`) and a human `message`.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct DesktopResponse {
+    pub request_id: u64,
+    pub ok: bool,
+    pub code: Vec<u8>,
+    pub grant: Vec<u8>,
+    pub message: Vec<u8>,
+    pub result_json: Vec<u8>,
+}
+
+/// GA7 / DMI-AREQ1: the grant status query the health check reads (GA8).
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct DesktopGrantsRequest {
+    pub request_id: u64,
+}
+
+/// Reply to [`DesktopGrantsRequest`]: a JSON `desktop_input::GrantSnapshot`
+/// when `ok`, the refusal in `error` otherwise.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct DesktopGrantsResponse {
+    pub request_id: u64,
+    pub ok: bool,
+    pub grants_json: Vec<u8>,
+    pub error: Vec<u8>,
+}
+
+/// GA8 / DMI-AREQ1: ask the daemon to raise the OS prompt for one grant, so the
+/// OS attributes the grant to the daemon's identity (Agent Harbor), whatever
+/// process ran `ah health fix-accessibility`. Only the user's own attested
+/// client may send it.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct DesktopRequestGrantRequest {
+    pub request_id: u64,
+    /// The grant's name, [`crate::desktop_input::Grant::as_str`]. UTF-8.
+    pub grant: Vec<u8>,
+}
+
+/// Reply to [`DesktopRequestGrantRequest`]: the outcome's name (a
+/// [`crate::desktop_input::RequestOutcome`]) when `ok`, the refusal in `error`
+/// otherwise.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct DesktopRequestGrantResponse {
+    pub request_id: u64,
+    pub ok: bool,
+    pub outcome: Vec<u8>,
+    pub error: Vec<u8>,
+}
+
+/// GA7 / DMI-AREQ1: mint a desktop capability for a sandboxed caller, the
+/// `MintSessionCapability` pattern. Only the user's own attested client may
+/// send it. The capability is bound to `session_id`, allows `verbs`
+/// (`desktop_input::CAPABILITY_READ` or `CAPABILITY_INPUT`) on `apps` (an
+/// empty list means any application), and expires after `ttl_secs`.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct MintDesktopCapabilityRequest {
+    pub request_id: u64,
+    pub session_id: Vec<u8>,
+    /// The agent the consent prompt names. UTF-8.
+    pub agent: Vec<u8>,
+    pub verbs: Vec<Vec<u8>>,
+    pub apps: Vec<Vec<u8>>,
+    pub ttl_secs: u64,
+}
+
+/// Reply to [`MintDesktopCapabilityRequest`]: the token when `ok`, the
+/// refusal in `error` otherwise. The token is a bearer secret and is never
+/// rendered by `Debug`.
+#[derive(Clone, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct MintDesktopCapabilityResponse {
+    pub request_id: u64,
+    pub ok: bool,
+    pub token: Vec<u8>,
+    pub error: Vec<u8>,
+}
+
+// Manual `Debug`, for the reason given at `MintSessionCapabilityResponse`.
+impl std::fmt::Debug for MintDesktopCapabilityResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MintDesktopCapabilityResponse")
+            .field("request_id", &self.request_id)
+            .field("ok", &self.ok)
+            .field(
+                "token",
+                &format_args!("[REDACTED; {} bytes]", self.token.len()),
+            )
+            .field("error", &String::from_utf8_lossy(&self.error))
+            .finish()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
 pub struct SubscribeAckResponse {
     pub request_id: u64,
@@ -489,6 +864,30 @@ pub enum ControlRequest {
     MintUiCredential(MintUiCredentialRequest),
     MintSessionCapability(MintSessionCapabilityRequest),
     GetServerConnections(GetServerConnectionsRequest),
+    SubscribeSessionEvents(SubscribeSessionEventsRequest),
+    UnsubscribeSessionEvents(UnsubscribeSessionEventsRequest),
+    GetRemoteSessions(GetRemoteSessionsRequest),
+    // Federated-Remote-Daemon M3: routed session operations. Appended, so
+    // every earlier variant keeps its union tag.
+    GetSession(GetSessionRequest),
+    StopSession(StopSessionRequest),
+    SendSessionPrompt(SendSessionPromptRequest),
+    GetSessionDiff(GetSessionDiffRequest),
+    GetSessionTimeline(GetSessionTimelineRequest),
+    // Self-Hosted-Fleet M13: the routed terminal attach. Appended.
+    AttachSessionTerminal(AttachSessionTerminalRequest),
+    // Self-Hosted-Fleet M14: the TUI's Fleet picker. Appended.
+    GetFleetTargets(GetFleetTargetsRequest),
+    // GA7 / DMI-AREQ1: daemon-mediated desktop input. Appended.
+    Desktop(DesktopRequest),
+    DesktopGrants(DesktopGrantsRequest),
+    MintDesktopCapability(MintDesktopCapabilityRequest),
+    // GA8 / DMI-AREQ1: the grant prompt the health fix raises. Appended.
+    DesktopRequestGrant(DesktopRequestGrantRequest),
+    // Login-First-Onboarding M6: `ah login status`. Appended.
+    GetFleetEnrollments(GetFleetEnrollmentsRequest),
+    // Daemon-as-single-writer: a viewer's queue write. Appended.
+    QueueWrite(QueueWriteWireRequest),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
@@ -520,6 +919,33 @@ pub enum ControlResponse {
     MintUiCredential(MintUiCredentialResponse),
     MintSessionCapability(MintSessionCapabilityResponse),
     GetServerConnections(GetServerConnectionsResponse),
+    SubscribeSessionEvents(SubscribeSessionEventsResponse),
+    /// Server-pushed: a frame of the subscription acknowledged by
+    /// `SubscribeSessionEvents`.
+    SessionStreamFrame(SessionStreamFramePush),
+    UnsubscribeSessionEvents(UnsubscribeSessionEventsResponse),
+    GetRemoteSessions(GetRemoteSessionsResponse),
+    // Federated-Remote-Daemon M3: one reply per routed session request, in
+    // the same order as the requests.
+    GetSession(SessionRouteResponse),
+    StopSession(SessionRouteResponse),
+    SendSessionPrompt(SessionRouteResponse),
+    GetSessionDiff(SessionRouteResponse),
+    GetSessionTimeline(SessionRouteResponse),
+    // Self-Hosted-Fleet M13: the reply to `AttachSessionTerminal`.
+    AttachSessionTerminal(SessionRouteResponse),
+    // Self-Hosted-Fleet M14: the reply to `GetFleetTargets`.
+    GetFleetTargets(GetFleetTargetsResponse),
+    // GA7 / DMI-AREQ1: the replies to the three requests above. Appended.
+    Desktop(DesktopResponse),
+    DesktopGrants(DesktopGrantsResponse),
+    MintDesktopCapability(MintDesktopCapabilityResponse),
+    // GA8 / DMI-AREQ1: the reply to `DesktopRequestGrant`. Appended.
+    DesktopRequestGrant(DesktopRequestGrantResponse),
+    // Login-First-Onboarding M6: the reply to `GetFleetEnrollments`. Appended.
+    GetFleetEnrollments(GetFleetEnrollmentsResponse),
+    // Daemon-as-single-writer: the reply to `QueueWrite`. Appended.
+    QueueWrite(QueueWriteWireResponse),
 }
 
 impl ControlRequest {
@@ -545,6 +971,22 @@ impl ControlRequest {
             ControlRequest::MintUiCredential(r) => r.request_id,
             ControlRequest::MintSessionCapability(r) => r.request_id,
             ControlRequest::GetServerConnections(r) => r.request_id,
+            ControlRequest::SubscribeSessionEvents(r) => r.request_id,
+            ControlRequest::UnsubscribeSessionEvents(r) => r.request_id,
+            ControlRequest::GetRemoteSessions(r) => r.request_id,
+            ControlRequest::GetSession(r) => r.request_id,
+            ControlRequest::StopSession(r) => r.request_id,
+            ControlRequest::SendSessionPrompt(r) => r.request_id,
+            ControlRequest::GetSessionDiff(r) => r.request_id,
+            ControlRequest::GetSessionTimeline(r) => r.request_id,
+            ControlRequest::AttachSessionTerminal(r) => r.request_id,
+            ControlRequest::GetFleetTargets(r) => r.request_id,
+            ControlRequest::Desktop(r) => r.request_id,
+            ControlRequest::DesktopGrants(r) => r.request_id,
+            ControlRequest::MintDesktopCapability(r) => r.request_id,
+            ControlRequest::DesktopRequestGrant(r) => r.request_id,
+            ControlRequest::GetFleetEnrollments(r) => r.request_id,
+            ControlRequest::QueueWrite(r) => r.request_id,
         }
     }
 
@@ -729,6 +1171,169 @@ mod tests {
         assert_eq!(ingest[0], ui[0] + 1);
     }
 
+    /// GA7 / DMI-AREQ1: the desktop requests round-trip, and the capability
+    /// token is never rendered. The three request variants and their replies
+    /// are appended, so every earlier union tag is unchanged.
+    #[tokio::test]
+    async fn desktop_requests_round_trip_and_keep_the_capability_out_of_debug() {
+        round_trip_request(ControlRequest::Desktop(DesktopRequest {
+            request_id: 21,
+            session_id: b"ses-fixture".to_vec(),
+            capability: b"invented-capability-token".to_vec(),
+            op_json: br#"{"verb":"click","x":1.0,"y":2.0,"button":"left"}"#.to_vec(),
+        }))
+        .await;
+        round_trip_request(ControlRequest::DesktopGrants(DesktopGrantsRequest {
+            request_id: 22,
+        }))
+        .await;
+        round_trip_request(ControlRequest::MintDesktopCapability(
+            MintDesktopCapabilityRequest {
+                request_id: 23,
+                session_id: b"ses-fixture".to_vec(),
+                agent: b"invented-agent".to_vec(),
+                verbs: vec![b"input".to_vec()],
+                apps: Vec::new(),
+                ttl_secs: 60,
+            },
+        ))
+        .await;
+
+        let reply = DesktopResponse {
+            request_id: 21,
+            ok: false,
+            code: b"grant-missing".to_vec(),
+            grant: b"accessibility".to_vec(),
+            message: b"Grant Agent Harbor in System Settings".to_vec(),
+            result_json: Vec::new(),
+        };
+        round_trip_response(ControlResponse::Desktop(reply)).await;
+        round_trip_response(ControlResponse::DesktopGrants(DesktopGrantsResponse {
+            request_id: 22,
+            ok: true,
+            grants_json: br#"{"accessibility":"granted"}"#.to_vec(),
+            error: Vec::new(),
+        }))
+        .await;
+        // GA8: the health fix raises a grant prompt through the daemon.
+        round_trip_request(ControlRequest::DesktopRequestGrant(
+            DesktopRequestGrantRequest {
+                request_id: 24,
+                grant: b"screen-recording".to_vec(),
+            },
+        ))
+        .await;
+        round_trip_response(ControlResponse::DesktopRequestGrant(
+            DesktopRequestGrantResponse {
+                request_id: 24,
+                ok: true,
+                outcome: b"prompt-raised".to_vec(),
+                error: Vec::new(),
+            },
+        ))
+        .await;
+        let minted = MintDesktopCapabilityResponse {
+            request_id: 23,
+            ok: true,
+            token: b"invented-capability-token".to_vec(),
+            error: Vec::new(),
+        };
+        round_trip_response(ControlResponse::MintDesktopCapability(minted.clone())).await;
+
+        let request = ControlRequest::Desktop(DesktopRequest {
+            request_id: 21,
+            session_id: b"ses-fixture".to_vec(),
+            capability: b"invented-capability-token".to_vec(),
+            op_json: Vec::new(),
+        });
+        let rendered = format!("{request:?}");
+        assert!(
+            !rendered.contains("invented-capability-token"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("REDACTED"), "{rendered}");
+        let rendered = format!("{:?}", ControlResponse::MintDesktopCapability(minted));
+        assert!(
+            !rendered.contains("invented-capability-token"),
+            "{rendered}"
+        );
+
+        // Appended after the last existing variant, `GetFleetTargets`.
+        let fleet = ControlRequest::GetFleetTargets(GetFleetTargetsRequest { request_id: 1 })
+            .as_ssz_bytes();
+        let desktop = ControlRequest::Desktop(DesktopRequest {
+            request_id: 1,
+            session_id: Vec::new(),
+            capability: Vec::new(),
+            op_json: Vec::new(),
+        })
+        .as_ssz_bytes();
+        assert_eq!(desktop[0], fleet[0] + 1);
+    }
+
+    /// Login-First-Onboarding M6: `GetFleetEnrollments` round-trips and is
+    /// appended after `DesktopRequestGrant`, so every earlier union tag (and
+    /// so every older peer's decoding of them) is unchanged.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn get_fleet_enrollments_round_trips_as_the_last_variant() {
+        let previous = ControlRequest::DesktopRequestGrant(DesktopRequestGrantRequest {
+            request_id: 1,
+            grant: Vec::new(),
+        })
+        .as_ssz_bytes()[0];
+        let request =
+            ControlRequest::GetFleetEnrollments(GetFleetEnrollmentsRequest { request_id: 41 });
+        assert_eq!(request.request_id(), 41);
+        assert_eq!(request.as_ssz_bytes()[0], previous + 1);
+        round_trip_request(request).await;
+
+        let previous = ControlResponse::DesktopRequestGrant(DesktopRequestGrantResponse {
+            request_id: 1,
+            ok: false,
+            outcome: Vec::new(),
+            error: Vec::new(),
+        })
+        .as_ssz_bytes()[0];
+        let reply = ControlResponse::GetFleetEnrollments(GetFleetEnrollmentsResponse {
+            request_id: 41,
+            result_json: br#"{"Ok":[]}"#.to_vec(),
+        });
+        assert_eq!(reply.as_ssz_bytes()[0], previous + 1);
+        round_trip_response(reply).await;
+    }
+
+    /// Daemon-as-single-writer: `QueueWrite` round-trips and is appended after
+    /// `GetFleetEnrollments`, so every earlier union tag is unchanged and an
+    /// older daemon, which does not know this tag, closes the connection on it
+    /// (the viewer then writes directly).
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn queue_write_round_trips_as_the_last_variant() {
+        let previous =
+            ControlRequest::GetFleetEnrollments(GetFleetEnrollmentsRequest { request_id: 1 })
+                .as_ssz_bytes()[0];
+        let request = ControlRequest::QueueWrite(QueueWriteWireRequest {
+            request_id: 52,
+            payload_json: br#"{"version":1}"#.to_vec(),
+        });
+        assert_eq!(request.request_id(), 52);
+        assert_eq!(request.as_ssz_bytes()[0], previous + 1);
+        round_trip_request(request).await;
+
+        let previous = ControlResponse::GetFleetEnrollments(GetFleetEnrollmentsResponse {
+            request_id: 1,
+            result_json: Vec::new(),
+        })
+        .as_ssz_bytes()[0];
+        let reply = ControlResponse::QueueWrite(QueueWriteWireResponse {
+            request_id: 52,
+            result_json: br#"{"Ok":{"outcome":"mirrored"}}"#.to_vec(),
+        });
+        assert_eq!(reply.as_ssz_bytes()[0], previous + 1);
+        round_trip_response(reply).await;
+    }
+
     /// Federated-Remote-Daemon M1: the upstream-connection status exchange
     /// round-trips and is appended after every existing variant, so an older
     /// peer decodes every earlier request and reply unchanged.
@@ -767,6 +1372,196 @@ mod tests {
             ControlResponse::GetServerConnections(reply).as_ssz_bytes()[0],
             previous_reply[0] + 1
         );
+    }
+
+    /// Federated-Remote-Daemon M2: the elevated-subscription and remote-index
+    /// exchanges round-trip and are appended after `GetServerConnections`,
+    /// so every earlier variant keeps its union tag.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn session_subscription_variants_round_trip_after_get_server_connections() {
+        let subscribe = ControlRequest::SubscribeSessionEvents(SubscribeSessionEventsRequest {
+            request_id: 13,
+            session_id: b"s-1".to_vec(),
+            server: b"hub".to_vec(),
+        });
+        let unsubscribe =
+            ControlRequest::UnsubscribeSessionEvents(UnsubscribeSessionEventsRequest {
+                request_id: 14,
+                subscription_id: 7,
+            });
+        let remote = ControlRequest::GetRemoteSessions(GetRemoteSessionsRequest { request_id: 15 });
+        for (request, id) in [(&subscribe, 13), (&unsubscribe, 14), (&remote, 15)] {
+            assert_eq!(request.request_id(), id);
+            round_trip_request(request.clone()).await;
+        }
+        let previous =
+            ControlRequest::GetServerConnections(GetServerConnectionsRequest { request_id: 1 })
+                .as_ssz_bytes()[0];
+        assert_eq!(subscribe.as_ssz_bytes()[0], previous + 1);
+        assert_eq!(unsubscribe.as_ssz_bytes()[0], previous + 2);
+        assert_eq!(remote.as_ssz_bytes()[0], previous + 3);
+
+        let replies = [
+            ControlResponse::SubscribeSessionEvents(SubscribeSessionEventsResponse {
+                request_id: 13,
+                ok: true,
+                subscription_id: 7,
+                server: b"hub".to_vec(),
+                error: Vec::new(),
+            }),
+            ControlResponse::SessionStreamFrame(SessionStreamFramePush {
+                subscription_id: 7,
+                frame_json: br#"{"kind":"ended"}"#.to_vec(),
+            }),
+            ControlResponse::UnsubscribeSessionEvents(UnsubscribeSessionEventsResponse {
+                request_id: 14,
+                ok: true,
+            }),
+            ControlResponse::GetRemoteSessions(GetRemoteSessionsResponse {
+                request_id: 15,
+                result_json: br#"{"Ok":{}}"#.to_vec(),
+            }),
+        ];
+        let previous = ControlResponse::GetServerConnections(GetServerConnectionsResponse {
+            request_id: 1,
+            result_json: Vec::new(),
+        })
+        .as_ssz_bytes()[0];
+        for (offset, reply) in replies.into_iter().enumerate() {
+            assert_eq!(reply.as_ssz_bytes()[0], previous + 1 + offset as u8);
+            round_trip_response(reply).await;
+        }
+    }
+
+    /// Federated-Remote-Daemon M3: the routed session requests and their
+    /// replies round-trip and are appended after `GetRemoteSessions`, so every
+    /// earlier variant keeps its union tag.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn routed_session_variants_round_trip_after_get_remote_sessions() {
+        let requests = [
+            ControlRequest::GetSession(GetSessionRequest {
+                request_id: 21,
+                session_id: b"s-1".to_vec(),
+                server: Vec::new(),
+            }),
+            ControlRequest::StopSession(StopSessionRequest {
+                request_id: 22,
+                session_id: b"s-1".to_vec(),
+                server: b"hub".to_vec(),
+                reason: b"done".to_vec(),
+            }),
+            ControlRequest::SendSessionPrompt(SendSessionPromptRequest {
+                request_id: 23,
+                session_id: b"s-1".to_vec(),
+                server: Vec::new(),
+                prompt_json: br#"{"prompt":"hi"}"#.to_vec(),
+            }),
+            ControlRequest::GetSessionDiff(GetSessionDiffRequest {
+                request_id: 24,
+                session_id: b"s-1".to_vec(),
+                server: Vec::new(),
+                path: b"src/a.rs".to_vec(),
+                query_json: br#"{"context":3}"#.to_vec(),
+            }),
+            ControlRequest::GetSessionTimeline(GetSessionTimelineRequest {
+                request_id: 25,
+                session_id: b"s-1".to_vec(),
+                server: Vec::new(),
+            }),
+        ];
+        let previous =
+            ControlRequest::GetRemoteSessions(GetRemoteSessionsRequest { request_id: 1 })
+                .as_ssz_bytes()[0];
+        for (offset, request) in requests.into_iter().enumerate() {
+            assert_eq!(request.request_id(), 21 + offset as u64);
+            assert_eq!(request.as_ssz_bytes()[0], previous + 1 + offset as u8);
+            round_trip_request(request).await;
+        }
+
+        let reply = |request_id| SessionRouteResponse {
+            request_id,
+            result_json: br#"{"Ok":{"route":"local"}}"#.to_vec(),
+        };
+        let replies = [
+            ControlResponse::GetSession(reply(21)),
+            ControlResponse::StopSession(reply(22)),
+            ControlResponse::SendSessionPrompt(reply(23)),
+            ControlResponse::GetSessionDiff(reply(24)),
+            ControlResponse::GetSessionTimeline(reply(25)),
+        ];
+        let previous = ControlResponse::GetRemoteSessions(GetRemoteSessionsResponse {
+            request_id: 1,
+            result_json: Vec::new(),
+        })
+        .as_ssz_bytes()[0];
+        for (offset, reply) in replies.into_iter().enumerate() {
+            assert_eq!(reply.as_ssz_bytes()[0], previous + 1 + offset as u8);
+            round_trip_response(reply).await;
+        }
+    }
+
+    /// Self-Hosted-Fleet M13: the routed terminal attach and its reply
+    /// round-trip and are appended after `GetSessionTimeline`.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn attach_session_terminal_round_trips_after_get_session_timeline() {
+        let previous = ControlRequest::GetSessionTimeline(GetSessionTimelineRequest {
+            request_id: 1,
+            session_id: Vec::new(),
+            server: Vec::new(),
+        })
+        .as_ssz_bytes()[0];
+        let request = ControlRequest::AttachSessionTerminal(AttachSessionTerminalRequest {
+            request_id: 31,
+            session_id: b"s-1".to_vec(),
+            server: Vec::new(),
+            options_json: br#"{"read_only":false,"cols":80,"rows":24}"#.to_vec(),
+        });
+        assert_eq!(request.request_id(), 31);
+        assert_eq!(request.as_ssz_bytes()[0], previous + 1);
+        round_trip_request(request).await;
+
+        let previous = ControlResponse::GetSessionTimeline(SessionRouteResponse {
+            request_id: 1,
+            result_json: Vec::new(),
+        })
+        .as_ssz_bytes()[0];
+        let reply = ControlResponse::AttachSessionTerminal(SessionRouteResponse {
+            request_id: 31,
+            result_json: br#"{"Ok":{"route":"remote","server":"hub","body":null}}"#.to_vec(),
+        });
+        assert_eq!(reply.as_ssz_bytes()[0], previous + 1);
+        round_trip_response(reply).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn get_fleet_targets_round_trips_after_attach_session_terminal() {
+        let previous = ControlRequest::AttachSessionTerminal(AttachSessionTerminalRequest {
+            request_id: 1,
+            session_id: Vec::new(),
+            server: Vec::new(),
+            options_json: Vec::new(),
+        })
+        .as_ssz_bytes()[0];
+        let request = ControlRequest::GetFleetTargets(GetFleetTargetsRequest { request_id: 32 });
+        assert_eq!(request.request_id(), 32);
+        assert_eq!(request.as_ssz_bytes()[0], previous + 1);
+        round_trip_request(request).await;
+
+        let previous = ControlResponse::AttachSessionTerminal(SessionRouteResponse {
+            request_id: 1,
+            result_json: Vec::new(),
+        })
+        .as_ssz_bytes()[0];
+        let reply = ControlResponse::GetFleetTargets(GetFleetTargetsResponse {
+            request_id: 32,
+            result_json: br#"{"Ok":[]}"#.to_vec(),
+        });
+        assert_eq!(reply.as_ssz_bytes()[0], previous + 1);
+        round_trip_response(reply).await;
     }
 
     #[tokio::test]

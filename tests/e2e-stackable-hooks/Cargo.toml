@@ -29,4 +29,5 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
+ah-process-output = { workspace = true }
 ah-test-paths = { workspace = true }

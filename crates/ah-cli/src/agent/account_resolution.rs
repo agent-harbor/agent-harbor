@@ -86,6 +86,13 @@ impl AccountResolutionConfig {
             )
     }
 
+    /// Until when `account` is known to be at a usage limit: a plan window
+    /// reported at its limit whose reset is still ahead, read from
+    /// [`Self::limit_snapshots`] (FC10). `None` when it is not known to be.
+    fn limited_until(&self, account: &Account) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.limit_snapshots.account_limits(account).limited_until(chrono::Utc::now())
+    }
+
     /// Whether the repository policy (or the session's persisted policy)
     /// restricts anything, so that ambient (unregistered) credentials cannot
     /// stand in for a permitted account.
@@ -133,6 +140,11 @@ fn no_permitted_account(
 /// Refuse a local launch of a login the remote LLM proxy holds, or of a
 /// retired copy of one (`credential_held_by_llm_proxy`, decision Q25).
 pub fn refuse_held_account(account: &Account) -> Result<()> {
+    // An account listed from the vault whose secrets are all on other
+    // devices (a metadata entry, decision Q68) names its holders.
+    if let Some(refusal) = crate::credentials::vault_accounts::metadata_launch_refusal(account) {
+        anyhow::bail!("{refusal}");
+    }
     let Some(holder) = account.holder.as_ref() else {
         return Ok(());
     };
@@ -180,6 +192,28 @@ pub fn refuse_held_account(account: &Account) -> Result<()> {
 pub async fn resolve_account(
     credentials_config: &CredentialsConfig,
     resolution_config: &AccountResolutionConfig,
+) -> Result<ResolvedCredentials> {
+    resolve_account_noting(credentials_config, resolution_config, &mut None).await
+}
+
+/// [`resolve_account`], also handing back the [`AccountNotice`] the launch
+/// printed, when it printed one: the caller records it on the session
+/// (`AgentStartArgs`), so `ah session show`, the hub and the monitor see why
+/// the session runs on an account known to be at a limit.
+pub async fn resolve_account_with_notice(
+    credentials_config: &CredentialsConfig,
+    resolution_config: &AccountResolutionConfig,
+) -> Result<(ResolvedCredentials, Option<AccountNotice>)> {
+    let mut notice = None;
+    let resolved =
+        resolve_account_noting(credentials_config, resolution_config, &mut notice).await?;
+    Ok((resolved, notice))
+}
+
+async fn resolve_account_noting(
+    credentials_config: &CredentialsConfig,
+    resolution_config: &AccountResolutionConfig,
+    notice: &mut Option<AccountNotice>,
 ) -> Result<ResolvedCredentials> {
     let registry = AccountRegistry::new(credentials_config.clone());
 
@@ -265,6 +299,18 @@ pub async fn resolve_account(
                     )
                 });
             }
+            // FC10: an account the user named is used even when it is known
+            // to be at a limit (the user asked for it), with a warning saying
+            // so, since the agent will most likely report the limit at once.
+            if let Some(until) = resolution_config.limited_until(&account) {
+                warn!(
+                    "Account '{}' for {:?} is at a usage limit until {}; using it because \
+                     --account named it",
+                    account.name,
+                    account.agent,
+                    until.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                );
+            }
             info!(
                 "Using explicitly specified account '{}' for {:?}",
                 account.name, account.agent
@@ -291,6 +337,15 @@ pub async fn resolve_account(
                 warn!(
                     "Task metadata referenced account '{}' for {:?}, which the session's governed repositories do not permit; continuing resolution",
                     account.name, agent
+                );
+            } else if let Some(until) = resolution_config.limited_until(&account) {
+                // FC10: a hint is a preference; it never starts a launch on
+                // an account known to be at a limit. Selection below prefers
+                // any account that is not (and, when every account is, the
+                // one whose limit lifts first).
+                info!(
+                    "Task metadata referenced account '{}' for {:?}, which is at a usage limit until {}; continuing resolution",
+                    account.name, agent, until
                 );
             } else if !has_launch_readable_credential_file(
                 credentials_config,
@@ -337,6 +392,15 @@ pub async fn resolve_account(
                     "Config default account '{}' for {:?} is not permitted by the session's governed repositories, continuing resolution",
                     account.name, agent
                 );
+            } else if let Some(until) = resolution_config.limited_until(&account) {
+                // FC10: a configured default is a preference, never a pin to
+                // an account known to be at a limit. Selection below prefers
+                // any account that is not (and, when every account is, the
+                // one whose limit lifts first).
+                info!(
+                    "Config default account '{}' for {:?} is at a usage limit until {}, continuing resolution",
+                    account.name, agent, until
+                );
             } else if has_launch_readable_credential_file(
                 credentials_config,
                 &account,
@@ -349,9 +413,7 @@ pub async fn resolve_account(
                     account.name, agent
                 );
                 return Ok(ResolvedCredentials::Account(Box::new(account)));
-            }
-
-            if resolution_config.permits(&account) {
+            } else {
                 warn!(
                     "Config default account '{}' for {:?} has no launch-readable credential file, continuing resolution",
                     account.name, agent
@@ -369,7 +431,12 @@ pub async fn resolve_account(
                 );
             } else if &account.agent == agent {
                 default_account_found = true;
-                if has_launch_readable_credential_file(
+                if let Some(until) = resolution_config.limited_until(&account) {
+                    info!(
+                        "Config default account '{}' for {:?} (via alias) is at a usage limit until {}, continuing resolution",
+                        account.name, agent, until
+                    );
+                } else if has_launch_readable_credential_file(
                     credentials_config,
                     &account,
                     "config default alias",
@@ -381,12 +448,12 @@ pub async fn resolve_account(
                         account.name, agent
                     );
                     return Ok(ResolvedCredentials::Account(Box::new(account)));
+                } else {
+                    warn!(
+                        "Config default account '{}' for {:?} resolved via alias but has no launch-readable credential file, continuing resolution",
+                        account.name, agent
+                    );
                 }
-
-                warn!(
-                    "Config default account '{}' for {:?} resolved via alias but has no launch-readable credential file, continuing resolution",
-                    account.name, agent
-                );
             }
         }
 
@@ -400,29 +467,26 @@ pub async fn resolve_account(
 
     // Priority 4: Most-recent active account for agent type
     let accounts = registry.accounts_for_agent(agent).await;
-    let mut active_accounts = Vec::new();
-    for account in accounts.into_iter().filter(|a| a.status == AccountStatus::Active) {
-        if has_launch_readable_credential_file(
-            credentials_config,
-            &account,
-            "implicit account selection",
-        )
-        .await
-        {
-            active_accounts.push(account);
-        } else {
-            warn!(
-                "Skipping implicit account '{}' for {:?} because its credential file is not launch-readable",
-                account.name, agent
-            );
-        }
-    }
+    // The accounts of the agent this launch cannot use, with why: the
+    // account notice names them, so that a launch that starts on an account
+    // at its limit says why accounts with room were not taken.
+    let (mut active_accounts, mut unusable) =
+        launch_usable_accounts(credentials_config, accounts).await;
 
     // Repository policy filters the candidates BEFORE the single-account
     // shortcut and any strategy, so neither can reach an excluded account.
     if resolution_config.repo_policy.is_some() || resolution_config.persisted_affinity.is_some() {
         let candidates: Vec<String> = active_accounts.iter().map(|a| a.name.clone()).collect();
-        active_accounts.retain(|account| resolution_config.permits(account));
+        let (permitted, refused): (Vec<Account>, Vec<Account>) = active_accounts
+            .into_iter()
+            .partition(|account| resolution_config.permits(account));
+        active_accounts = permitted;
+        unusable.extend(refused.into_iter().map(|account| {
+            (
+                account,
+                "the session's repository LLM policy does not permit it".to_string(),
+            )
+        }));
         if active_accounts.is_empty()
             && (!candidates.is_empty() || resolution_config.policy_restricts())
         {
@@ -433,12 +497,36 @@ pub async fn resolve_account(
         }
     }
 
+    // FC10, rule 5: every implicit choice among the stored accounts says, on
+    // the terminal and before the agent starts, which accounts it considered
+    // with their state and which it picked; the log lines here are not on the
+    // terminal. The caller records the same notice on the session.
+    let mut announce = |chosen: Option<&Account>, considered: &[Account]| {
+        let made = AccountNotice::for_launch(
+            agent,
+            chosen,
+            considered,
+            &unusable,
+            resolution_config.limit_snapshots.as_ref(),
+            chrono::Utc::now(),
+        );
+        if !made.routine {
+            made.print();
+        }
+        *notice = Some(made);
+    };
     match active_accounts.len() {
         0 => {
             debug!(
                 "No active accounts with readable credential files for {:?}, falling back to env vars",
                 agent
             );
+            // Accounts exist but none can be used here (signed out, no
+            // credential on this host, ...): say so. No account at all is the
+            // ordinary environment-credential launch, which says nothing.
+            if !unusable.is_empty() {
+                announce(None, &[]);
+            }
             Ok(ResolvedCredentials::EnvironmentFallback)
         }
         1 => {
@@ -447,6 +535,7 @@ pub async fn resolve_account(
                 "Using only active account '{}' for {:?}",
                 account.name, agent
             );
+            announce(Some(&account), std::slice::from_ref(&account));
             Ok(ResolvedCredentials::Account(Box::new(account)))
         }
         _ => {
@@ -478,8 +567,332 @@ pub async fn resolve_account(
                 "Using account '{}' for {:?} ({})",
                 selected.account.name, agent, selected.reason
             );
+            announce(Some(&selected.account), &sorted);
             Ok(ResolvedCredentials::Account(Box::new(selected.account)))
         }
+    }
+}
+
+/// Split `accounts` into those a launch on this host can use and those it
+/// cannot, each of the latter with why, in words for the account notice: an
+/// account that is not active (a login marked expired is signed out), or
+/// whose credential cannot be launched here ([`launch_unreadable_reason`]:
+/// signed out, held by the remote proxy, not stored on this host, ...).
+pub(crate) async fn launch_usable_accounts(
+    credentials_config: &CredentialsConfig,
+    accounts: Vec<Account>,
+) -> (Vec<Account>, Vec<(Account, String)>) {
+    let mut usable = Vec::new();
+    let mut unusable = Vec::new();
+    for account in accounts {
+        if account.status != AccountStatus::Active {
+            let reason = if account.status == AccountStatus::Expired {
+                "signed out: its login is marked expired".to_string()
+            } else {
+                format!(
+                    "its status is {}",
+                    format!("{:?}", account.status).to_lowercase()
+                )
+            };
+            unusable.push((account, reason));
+            continue;
+        }
+        match launch_unreadable_reason(credentials_config, &account, "implicit account selection")
+            .await
+        {
+            None => usable.push(account),
+            Some(reason) => {
+                warn!(
+                    "Skipping implicit account '{}' for {:?}: {reason}",
+                    account.name, account.agent
+                );
+                unusable.push((account, reason));
+            }
+        }
+    }
+    (usable, unusable)
+}
+
+/// The account notice of a continuation that re-bound `chosen` (its
+/// persisted account, or the permitted fallback
+/// [`crate::agent::session_affinity::LaunchAccountAffinity::rebind_continuation`]
+/// chose): the same notice an implicit choice gives (rule 5), its first line
+/// saying that the session resumes on `chosen`. Printed unless routine.
+pub async fn notice_for_rebound(
+    credentials_config: &CredentialsConfig,
+    resolution_config: &AccountResolutionConfig,
+    chosen: &Account,
+) -> Option<AccountNotice> {
+    let registry = AccountRegistry::new(credentials_config.clone());
+    registry.load().await.ok()?;
+    let accounts = registry.accounts_for_agent(&resolution_config.agent).await;
+    let (usable, mut unusable) = launch_usable_accounts(credentials_config, accounts).await;
+    let (considered, refused): (Vec<Account>, Vec<Account>) =
+        usable.into_iter().partition(|account| resolution_config.permits(account));
+    unusable.extend(refused.into_iter().map(|account| {
+        (
+            account,
+            "the session's repository LLM policy does not permit it".to_string(),
+        )
+    }));
+    let now = chrono::Utc::now();
+    let limits = resolution_config.limit_snapshots.as_ref();
+    let mut made = AccountNotice::for_launch(
+        &resolution_config.agent,
+        Some(chosen),
+        &considered,
+        &unusable,
+        limits,
+        now,
+    );
+    made.lines[0] = note_line(
+        &resolution_config.agent,
+        &format!(
+            "resuming the session on its account '{}' ({}).",
+            chosen.name,
+            account_state(&limits.account_limits(chosen), now)
+        ),
+    );
+    if !made.routine {
+        made.print();
+    }
+    Some(made)
+}
+
+/// What a launch says about the account it chose among the stored accounts
+/// (`specs/Credentials-Management.md` § Accounts known to be at a limit,
+/// FC10, rule 5): the account it starts on, every usable account it
+/// considered with its state (room, full and its reset, stale or no data:
+/// unknown, with the age of the reading), and every registry account of the
+/// agent it could not use, with why (signed out, no credential here, ...).
+/// Account names, window shares and times only; never a credential or a path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountNotice {
+    /// The account the launch starts on; `None` when no stored account was
+    /// usable and the agent keeps its own login.
+    pub account: Option<String>,
+    /// When the chosen account's limit lifts, when it is known to be at one
+    /// (every usable account is).
+    pub limited_until: Option<chrono::DateTime<chrono::Utc>>,
+    /// The notice, one line per entry, each prefixed `ah: <agent> accounts:`.
+    pub lines: Vec<String>,
+    /// Whether there was no choice to explain: one usable account, not at a
+    /// limit, and no account passed over. A routine notice is recorded on the
+    /// session but not printed, so that the ordinary single-account launch
+    /// stays quiet.
+    pub routine: bool,
+}
+
+impl AccountNotice {
+    /// The notice of a launch of `agent` that starts on `chosen` (`None`: on
+    /// the agent's own login) after considering `considered` (the usable
+    /// accounts) and passing over `unusable`, read against `limits` at `now`.
+    pub fn for_launch(
+        agent: &AgentSoftware,
+        chosen: Option<&Account>,
+        considered: &[Account],
+        unusable: &[(Account, String)],
+        limits: &dyn ah_credentials::LimitSnapshotSource,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Self {
+        let prefix = format!("ah: {} accounts:", agent.cli_arg());
+        let limited_until =
+            chosen.and_then(|account| limits.account_limits(account).limited_until(now));
+        let header = match (chosen, limited_until) {
+            (Some(account), Some(until)) => format!(
+                "{prefix} every usable account is at a usage limit; starting on '{}', whose \
+                 limit lifts first, in {} (at {}). The agent will most likely report the limit \
+                 at once.",
+                account.name,
+                short_duration(until - now),
+                until.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            ),
+            (Some(account), None) => format!(
+                "{prefix} starting on '{}' ({}).",
+                account.name,
+                account_state(&limits.account_limits(account), now)
+            ),
+            (None, _) => {
+                format!("{prefix} no stored account is usable here; the agent keeps its own login.")
+            }
+        };
+        let mut lines = vec![header];
+        for account in considered {
+            lines.push(format!(
+                "{prefix}   {}: {}",
+                account.name,
+                account_state(&limits.account_limits(account), now)
+            ));
+        }
+        for (account, reason) in unusable {
+            let known = limits.account_limits(account);
+            let windows = if known == ah_credentials::AccountLimits::default() {
+                String::new()
+            } else {
+                format!(" ({})", account_state(&known, now))
+            };
+            lines.push(format!(
+                "{prefix}   {}: not usable here: {reason}{windows}",
+                account.name
+            ));
+        }
+        let routine = chosen.is_some()
+            && considered.len() == 1
+            && unusable.is_empty()
+            && limited_until.is_none();
+        Self {
+            account: chosen.map(|account| account.name.clone()),
+            limited_until,
+            lines,
+            routine,
+        }
+    }
+
+    /// Put `note` (one line about the choice, such as what the refresh of
+    /// stale readings before it did) first in the notice, as
+    /// [`Self::print_note`] printed it.
+    pub fn add_note(&mut self, agent: &AgentSoftware, note: &str) {
+        self.lines.insert(0, note_line(agent, note));
+        self.routine = false;
+    }
+
+    /// Print one line of the notice ahead of it, with its prefix: a launch
+    /// prints the refresh of stale readings when it ends, before choosing.
+    #[allow(clippy::disallowed_methods)] // a notice for the person launching
+    pub fn print_note(agent: &AgentSoftware, note: &str) {
+        eprintln!("{}", note_line(agent, note));
+    }
+
+    /// The notice as one text, a line per entry.
+    pub fn text(&self) -> String {
+        self.lines.join("\n")
+    }
+
+    /// The message of the session's durable log event: the
+    /// `account_selection:` tag (with `every_account_at_limit:` when the
+    /// launch starts on an account at its limit), then the notice.
+    pub fn log_message(&self) -> String {
+        let reason = if self.limited_until.is_some() {
+            " every_account_at_limit:"
+        } else {
+            ""
+        };
+        format!("account_selection:{reason} {}", self.text())
+    }
+
+    /// Write the notice to stderr, which a recorded launch's terminal shows.
+    #[allow(clippy::disallowed_methods)] // a notice for the person launching
+    pub fn print(&self) {
+        eprintln!("{}", self.text());
+    }
+}
+
+/// One prefixed line of the account notice.
+fn note_line(agent: &AgentSoftware, note: &str) -> String {
+    format!("ah: {} accounts: {note}", agent.cli_arg())
+}
+
+/// An account's state for the notice: `full: weekly 100%, resets in 3h27m,
+/// read 10m ago`, `stale, unknown: weekly 2%, ..., read 2h39m ago` (older
+/// than [`SELECTION_FRESHNESS_BUDGET`]: not full, not known to have room),
+/// `room: weekly 40%, ...`, or `unknown: no data`.
+fn account_state(
+    limits: &ah_credentials::AccountLimits,
+    now: chrono::DateTime<chrono::Utc>,
+) -> String {
+    let mut parts = Vec::new();
+    for (label, window) in [("weekly", &limits.weekly), ("5h", &limits.rolling_5h)] {
+        let Some(window) = window else {
+            continue;
+        };
+        let mut part = match (
+            window.usage_percent,
+            window.requests_remaining,
+            window.requests_limit,
+        ) {
+            (Some(percent), _, _) => format!("{label} {percent}%"),
+            (None, Some(remaining), Some(limit)) => format!("{label} {remaining}/{limit} left"),
+            _ => format!("{label} usage unknown"),
+        };
+        if let Some(reset) = window.reset_at.filter(|reset| *reset > now) {
+            part.push_str(&format!(", resets in {}", short_duration(reset - now)));
+        }
+        part.push_str(&format!(
+            ", read {} ago",
+            short_duration(now - window.observed_at)
+        ));
+        parts.push(part);
+    }
+    let newest = [limits.weekly.as_ref(), limits.rolling_5h.as_ref()]
+        .into_iter()
+        .flatten()
+        .map(|window| window.observed_at)
+        .max();
+    if let Some(until) = limits.limited_until(now) {
+        if parts.is_empty() {
+            parts.push(format!(
+                "a window is at its limit, resets in {}",
+                short_duration(until - now)
+            ));
+        }
+        return format!("full: {}", parts.join("; "));
+    }
+    match newest {
+        None => "unknown: no data".to_string(),
+        Some(read) if now - read > SELECTION_FRESHNESS_BUDGET => {
+            format!("stale, unknown: {}", parts.join("; "))
+        }
+        Some(_) => format!("room: {}", parts.join("; ")),
+    }
+}
+
+/// How old a reading may be before a launch refreshes it ahead of choosing:
+/// the freshness budget of decision Q86 (`specs/Account-Limits-Dashboard.md`
+/// § Staleness and presumed resets), 15 minutes.
+pub const SELECTION_FRESHNESS_BUDGET: chrono::Duration = chrono::Duration::minutes(15);
+
+/// The accounts (`<agent>:<name>`) among the active `accounts` whose readings
+/// a launch refreshes before it chooses: those with no reading, or whose
+/// newest weekly or 5-hour reading is older than
+/// [`SELECTION_FRESHNESS_BUDGET`]. An account known to be at a limit is not
+/// refreshed: a held limit does not age (FC10), and it is not chosen while
+/// another is free whatever a refresh says.
+pub fn stale_for_selection(
+    accounts: &[Account],
+    limits: &dyn ah_credentials::LimitSnapshotSource,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<String> {
+    accounts
+        .iter()
+        .filter(|account| account.status == AccountStatus::Active)
+        .filter_map(|account| {
+            let known = limits.account_limits(account);
+            if known.limited_until(now).is_some() {
+                return None;
+            }
+            let newest = [known.weekly.as_ref(), known.rolling_5h.as_ref()]
+                .into_iter()
+                .flatten()
+                .map(|window| window.observed_at)
+                .max();
+            let stale = newest.is_none_or(|read| now - read > SELECTION_FRESHNESS_BUDGET);
+            stale.then(|| ah_account_limits::account_id(account.agent, &account.name))
+        })
+        .collect()
+}
+
+/// `2d3h`, `3h27m`, `4h0m`, `10m`, `45s`: a duration for a one-line notice.
+fn short_duration(duration: chrono::Duration) -> String {
+    let secs = duration.num_seconds().max(0);
+    let (days, hours, minutes) = (secs / 86_400, secs % 86_400 / 3_600, secs % 3_600 / 60);
+    if days > 0 {
+        format!("{days}d{hours}h")
+    } else if hours > 0 {
+        format!("{hours}h{minutes}m")
+    } else if minutes > 0 {
+        format!("{minutes}m")
+    } else {
+        format!("{secs}s")
     }
 }
 
@@ -496,15 +909,32 @@ async fn has_launch_readable_credential_file(
     account: &Account,
     source: &str,
 ) -> bool {
+    launch_unreadable_reason(credentials_config, account, source).await.is_none()
+}
+
+/// Why `account` cannot be launched on this host, in words for the launch's
+/// account notice ([`AccountNotice`]), or `None` when it can be
+/// ([`has_launch_readable_credential_file`]). The reason names the kind of
+/// problem only: no path, no credential material.
+async fn launch_unreadable_reason(
+    credentials_config: &CredentialsConfig,
+    account: &Account,
+    source: &str,
+) -> Option<String> {
     // A login the remote LLM proxy holds (or a retired copy of one) is never
-    // launched locally: the agent would refresh it too (decision Q25).
-    if account.holder.is_some() {
+    // launched locally: the agent would refresh it too (decision Q25); nor
+    // is an account whose secrets are all on other devices (Q68).
+    if account.holder.is_some() || account.is_metadata_entry() {
         warn!(
             "Skipping {} account '{}' for {:?}: held by the remote LLM proxy; launch through \
              the proxy instead",
             source, account.name, account.agent
         );
-        return false;
+        return Some(if account.holder.is_some() {
+            "held by the remote LLM proxy (launch through the proxy)".to_string()
+        } else {
+            "its credential is on other devices only".to_string()
+        });
     }
     let path = match ah_credentials::storage::credential_file_path(
         credentials_config,
@@ -518,7 +948,7 @@ async fn has_launch_readable_credential_file(
                 "Skipping {} account '{}' for {:?}: failed to derive credential path: {}",
                 source, account.name, account.agent, error
             );
-            return false;
+            return Some("its credential path cannot be derived".to_string());
         }
     };
 
@@ -536,7 +966,7 @@ async fn has_launch_readable_credential_file(
                      read it without a passphrase",
                     source, account.name, account.agent
                 );
-                return false;
+                return Some("it is encrypted, and a launch has no passphrase".to_string());
             }
 
             match ah_credentials::storage::read_account_credentials(
@@ -546,7 +976,16 @@ async fn has_launch_readable_credential_file(
             )
             .await
             {
-                Ok(_) => true,
+                Ok(payload) => {
+                    let reason = signed_out_reason(account, &payload, chrono::Utc::now());
+                    if let Some(reason) = &reason {
+                        info!(
+                            "Skipping {} account '{}' for {:?}: {reason}",
+                            source, account.name, account.agent
+                        );
+                    }
+                    reason
+                }
                 Err(error) => {
                     warn!(
                         "Skipping {} account '{}' for {:?}: credential file is not readable for launch: {}: {}",
@@ -556,7 +995,7 @@ async fn has_launch_readable_credential_file(
                         path.display(),
                         error
                     );
-                    false
+                    Some("its stored credential cannot be read".to_string())
                 }
             }
         }
@@ -568,7 +1007,7 @@ async fn has_launch_readable_credential_file(
                 account.agent,
                 path.display()
             );
-            false
+            Some("its credential path is not a regular file".to_string())
         }
         Err(error) if error.kind() == ErrorKind::NotFound => {
             debug!(
@@ -578,7 +1017,7 @@ async fn has_launch_readable_credential_file(
                 account.agent,
                 path.display()
             );
-            false
+            Some("no credential is stored on this host".to_string())
         }
         Err(error) => {
             warn!(
@@ -589,9 +1028,49 @@ async fn has_launch_readable_credential_file(
                 path.display(),
                 error
             );
-            false
+            Some("its credential file cannot be inspected".to_string())
         }
     }
+}
+
+/// Why the stored login `payload` of `account` is signed out at `now`
+/// (`specs/Credentials-Management.md` § Accounts known to be at a limit,
+/// rule 6), or `None` when nothing says it is: its refresh token, or its
+/// issued token, is past its expiry; its access token expired and it has no
+/// refresh token; or its last verification found the login expired. Only
+/// the credential's non-secret metadata is read
+/// ([`ah_credentials::account_limits::StoredCredentialMetadata`]).
+fn signed_out_reason(
+    account: &Account,
+    payload: &serde_json::Value,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<String> {
+    let metadata = ah_credentials::account_limits::StoredCredentialMetadata::from_payload(
+        account.agent,
+        payload,
+    );
+    let day = |at: chrono::DateTime<chrono::Utc>| at.format("%Y-%m-%d").to_string();
+    if let Some(at) = metadata.refresh_expires_at.filter(|at| *at <= now) {
+        return Some(format!("signed out: refresh token expired on {}", day(at)));
+    }
+    if let Some(at) = metadata.issued_token_expires_at.filter(|at| *at <= now) {
+        return Some(format!(
+            "signed out: its issued token expired on {}",
+            day(at)
+        ));
+    }
+    if !metadata.renewable {
+        if let Some(at) = metadata.access_expires_at.filter(|at| *at <= now) {
+            return Some(format!(
+                "signed out: its access token expired on {} and it has no refresh token",
+                day(at)
+            ));
+        }
+    }
+    if account.telemetry.last_verify_result == Some(ah_credentials::VerifyResult::Expired) {
+        return Some("signed out: its last verification found the login expired".to_string());
+    }
+    None
 }
 
 /// Interactively prompt the user to select an account.
@@ -1192,6 +1671,445 @@ mod tests {
                 panic!("Expected Account, got EnvironmentFallback");
             }
         }
+    }
+
+    /// FC10 fixture: one active Claude account whose weekly limit is reached
+    /// (100 %, reset 2 days 22 hours ahead, read 12 minutes ago) and three
+    /// with no data, all with launch-readable credentials. The exhausted
+    /// account is the most recently used one.
+    async fn fc10_registry(
+        config: &CredentialsConfig,
+    ) -> std::sync::Arc<dyn ah_credentials::LimitSnapshotSource> {
+        let registry = AccountRegistry::new(config.clone());
+        registry.load().await.ok();
+        let now = Utc::now();
+        for (age, name) in [
+            "fc10-exhausted",
+            "fc10-no-data-1",
+            "fc10-no-data-2",
+            "fc10-no-data-3",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mut account = make_account(name, AgentSoftware::Claude, AccountStatus::Active);
+            account.last_used = now - chrono::Duration::hours(age as i64);
+            // The registry refuses an account used before it was created.
+            account.created = account.last_used - chrono::Duration::hours(1);
+            registry.add_account(account.clone()).await.unwrap();
+            write_test_credentials(config, &account).await;
+        }
+        registry.save().await.unwrap();
+        std::sync::Arc::new(ah_credentials::InMemoryLimitSnapshots::new().with_window(
+            AgentSoftware::Claude,
+            "fc10-exhausted",
+            ah_credentials::account_limits::WindowKind::Weekly,
+            ah_credentials::RateLimitInfo {
+                usage_percent: Some(100),
+                reset_at: Some(now + chrono::Duration::days(2) + chrono::Duration::hours(22)),
+                window_seconds: Some(604_800),
+                observed_at: now - chrono::Duration::minutes(12),
+                ..ah_credentials::RateLimitInfo::default()
+            },
+        ))
+    }
+
+    fn fc10_resolution(
+        limits: std::sync::Arc<dyn ah_credentials::LimitSnapshotSource>,
+        explicit_account: Option<&str>,
+    ) -> AccountResolutionConfig {
+        AccountResolutionConfig {
+            explicit_account: explicit_account.map(str::to_string),
+            agent: AgentSoftware::Claude,
+            allow_interactive: false,
+            task_account_hint: None,
+            repo_policy: None,
+            live_session_counts: Default::default(),
+            limit_snapshots: limits,
+            persisted_affinity: None,
+        }
+    }
+
+    /// The fleet's mix of 2026-11-04 (issue
+    /// `2026-11-04-a-launch-with-every-account-at-its-limit-hangs-blank-and-never-says-why`):
+    /// two accounts at 100 % of their week, held (the most recently used of
+    /// all), an account at 2 % read 2 h 39 min ago (stale), a signed-out
+    /// account whose refresh token expired on 2026-10-14, and an account with
+    /// no data. `stored` says which accounts have their credential on this
+    /// host; the others are in the registry only.
+    async fn fleet_mix_registry(
+        config: &CredentialsConfig,
+        stored: impl Fn(&str) -> bool,
+    ) -> std::sync::Arc<dyn ah_credentials::LimitSnapshotSource> {
+        use ah_credentials::RateLimitInfo;
+        use ah_credentials::account_limits::WindowKind;
+        let registry = AccountRegistry::new(config.clone());
+        registry.load().await.ok();
+        let now = Utc::now();
+        let names = [
+            "full-soon",
+            "full-late",
+            "signed-out",
+            "stale-2pct",
+            "no-data",
+        ];
+        for (age, name) in names.iter().enumerate() {
+            let mut account = make_account(name, AgentSoftware::Claude, AccountStatus::Active);
+            account.last_used = now - chrono::Duration::hours(age as i64);
+            account.created = account.last_used - chrono::Duration::hours(1);
+            registry.add_account(account.clone()).await.unwrap();
+            if !stored(name) {
+                continue;
+            }
+            if *name == "signed-out" {
+                // 2026-10-14T00:00:00Z, as on the fleet.
+                let expired_ms = 1_791_936_000_000_i64;
+                ah_credentials::storage::write_account_credentials(
+                    config,
+                    &account,
+                    &serde_json::json!({ "claudeAiOauth": {
+                        "accessToken": "invented-signed-out-access",
+                        "refreshToken": "invented-signed-out-refresh",
+                        "expiresAt": expired_ms - 3_600_000,
+                        "refreshTokenExpiresAt": expired_ms,
+                        "subscriptionType": "max"
+                    }}),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            } else {
+                write_test_credentials(config, &account).await;
+            }
+        }
+        registry.save().await.unwrap();
+        let window =
+            |percent: u8, reset_in: chrono::Duration, read_ago: chrono::Duration| RateLimitInfo {
+                usage_percent: Some(percent),
+                reset_at: Some(now + reset_in),
+                observed_at: now - read_ago,
+                ..RateLimitInfo::default()
+            };
+        let (hours, minutes) = (chrono::Duration::hours, chrono::Duration::minutes);
+        std::sync::Arc::new(
+            ah_credentials::InMemoryLimitSnapshots::new()
+                .with_window(
+                    AgentSoftware::Claude,
+                    "full-soon",
+                    WindowKind::Weekly,
+                    window(100, hours(3) + minutes(27), minutes(10)),
+                )
+                .with_window(
+                    AgentSoftware::Claude,
+                    "full-late",
+                    WindowKind::Weekly,
+                    window(100, hours(21) + minutes(48), hours(4)),
+                )
+                .with_window(
+                    AgentSoftware::Claude,
+                    "stale-2pct",
+                    WindowKind::Weekly,
+                    window(2, hours(96), hours(2) + minutes(39)),
+                ),
+        )
+    }
+
+    /// The fleet's mix, every credential stored here: whatever the strategy,
+    /// a launch starts on the stale account or the one with no data (both
+    /// unknown), never on a full or the signed-out one, and its notice lists
+    /// every account with its state and names the one it picked.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_the_fleet_mix_never_starts_on_a_full_or_signed_out_account() {
+        let temp_dir = TempDir::new().unwrap();
+        let mut config = make_test_config(&temp_dir);
+        let limits = fleet_mix_registry(&config, |_| true).await;
+        for strategy in [
+            SelectionStrategy::Balanced,
+            SelectionStrategy::Default,
+            SelectionStrategy::RoundRobin,
+            SelectionStrategy::HighestLimit,
+        ] {
+            config.selection_strategy = strategy;
+            let (resolved, notice) =
+                resolve_account_with_notice(&config, &fc10_resolution(limits.clone(), None))
+                    .await
+                    .unwrap();
+            let picked = resolved_name(resolved);
+            assert!(
+                picked == "stale-2pct" || picked == "no-data",
+                "{strategy:?} picked {picked}"
+            );
+            let notice = notice.expect("an implicit choice explains itself");
+            assert_eq!(notice.account.as_deref(), Some(picked.as_str()));
+            assert_eq!(notice.limited_until, None);
+            let text = notice.text();
+            for needle in [
+                format!("ah: claude accounts: starting on '{picked}' ("),
+                "ah: claude accounts:   full-soon: full: weekly 100%, resets in 3h2".to_string(),
+                "read 10m ago".to_string(),
+                "ah: claude accounts:   full-late: full: weekly 100%, resets in 21h4".to_string(),
+                "read 4h0m ago".to_string(),
+                "ah: claude accounts:   stale-2pct: stale, unknown: weekly 2%, resets in 3d23h"
+                    .to_string(),
+                "read 2h39m ago".to_string(),
+                "ah: claude accounts:   no-data: unknown: no data".to_string(),
+                "ah: claude accounts:   signed-out: not usable here: signed out: refresh token \
+                 expired on 2026-10-14"
+                    .to_string(),
+            ] {
+                assert!(
+                    text.contains(&needle),
+                    "{strategy:?}: {needle:?} missing from:\n{text}"
+                );
+            }
+            assert!(notice.log_message().starts_with("account_selection: ah: claude accounts:"));
+        }
+    }
+
+    /// Only the full accounts and the signed-out one are stored here: the
+    /// launch starts on the full account whose limit lifts first, says so,
+    /// and names the others with why. With one full account alone usable,
+    /// the single-account path says the same.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_a_launch_on_a_full_account_names_every_account_and_why() {
+        let temp_dir = TempDir::new().unwrap();
+        let config = make_test_config(&temp_dir);
+        let limits = fleet_mix_registry(&config, |name| {
+            name.starts_with("full-") || name == "signed-out"
+        })
+        .await;
+        let (resolved, notice) =
+            resolve_account_with_notice(&config, &fc10_resolution(limits.clone(), None))
+                .await
+                .unwrap();
+        assert_eq!(resolved_name(resolved), "full-soon");
+        let notice = notice.expect("a launch on a full account explains itself");
+        assert_eq!(notice.account.as_deref(), Some("full-soon"));
+        assert!(notice.limited_until.is_some());
+        let text = notice.text();
+        for needle in [
+            "ah: claude accounts: every usable account is at a usage limit; starting on \
+             'full-soon', whose limit lifts first, in 3h2",
+            "ah: claude accounts:   full-late: full: weekly 100%, resets in 21h4",
+            "ah: claude accounts:   signed-out: not usable here: signed out: refresh token \
+             expired on 2026-10-14",
+            "ah: claude accounts:   stale-2pct: not usable here: no credential is stored on this \
+             host (stale, unknown: weekly 2%",
+            "ah: claude accounts:   no-data: not usable here: no credential is stored on this host",
+        ] {
+            assert!(text.contains(needle), "{needle:?} missing from:\n{text}");
+        }
+        assert!(
+            notice.log_message().starts_with("account_selection: every_account_at_limit: "),
+            "{}",
+            notice.log_message()
+        );
+
+        // One full account alone usable: the single-account shortcut.
+        let temp_dir = TempDir::new().unwrap();
+        let config = make_test_config(&temp_dir);
+        let limits = fleet_mix_registry(&config, |name| name == "full-late").await;
+        let (resolved, notice) =
+            resolve_account_with_notice(&config, &fc10_resolution(limits, None))
+                .await
+                .unwrap();
+        assert_eq!(resolved_name(resolved), "full-late");
+        let text = notice.expect("the lone full account explains itself").text();
+        assert!(
+            text.contains("starting on 'full-late', whose limit lifts first"),
+            "{text}"
+        );
+        assert!(text.contains("full-soon: not usable here"), "{text}");
+
+        // Nothing stored here: the agent keeps its own login, and says why.
+        let temp_dir = TempDir::new().unwrap();
+        let config = make_test_config(&temp_dir);
+        let limits = fleet_mix_registry(&config, |_| false).await;
+        let (resolved, notice) =
+            resolve_account_with_notice(&config, &fc10_resolution(limits, None))
+                .await
+                .unwrap();
+        assert!(matches!(resolved, ResolvedCredentials::EnvironmentFallback));
+        let text = notice.expect("an unusable registry explains itself").text();
+        assert!(text.contains("no stored account is usable here"), "{text}");
+    }
+
+    /// A routine choice (one usable account, not at a limit, nothing passed
+    /// over) is recorded but not printed; once another account is passed
+    /// over, or the only account is full, the notice is printed.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_a_single_account_with_room_is_a_routine_notice() {
+        let temp_dir = TempDir::new().unwrap();
+        let config = make_test_config(&temp_dir);
+        let registry = AccountRegistry::new(config.clone());
+        registry.load().await.ok();
+        let only = make_account("only", AgentSoftware::Claude, AccountStatus::Active);
+        registry.add_account(only.clone()).await.unwrap();
+        write_test_credentials(&config, &only).await;
+        registry.save().await.unwrap();
+        let (resolved, notice) =
+            resolve_account_with_notice(&config, &fc10_resolution(no_limit_snapshots(), None))
+                .await
+                .unwrap();
+        assert_eq!(resolved_name(resolved), "only");
+        let notice = notice.expect("the choice is recorded");
+        assert!(notice.routine, "{}", notice.text());
+        assert_eq!(
+            notice.text(),
+            "ah: claude accounts: starting on 'only' (unknown: no data).\n\
+             ah: claude accounts:   only: unknown: no data"
+        );
+
+        // An account not stored here is passed over: not routine.
+        registry
+            .add_account(make_account(
+                "elsewhere",
+                AgentSoftware::Claude,
+                AccountStatus::Active,
+            ))
+            .await
+            .unwrap();
+        registry.save().await.unwrap();
+        let (_, notice) =
+            resolve_account_with_notice(&config, &fc10_resolution(no_limit_snapshots(), None))
+                .await
+                .unwrap();
+        let notice = notice.expect("the choice is recorded");
+        assert!(!notice.routine, "{}", notice.text());
+        assert!(
+            notice.text().contains("elsewhere: not usable here: no credential is stored"),
+            "{}",
+            notice.text()
+        );
+
+        // `--account` is the person's choice: no notice.
+        let (resolved, notice) = resolve_account_with_notice(
+            &config,
+            &fc10_resolution(no_limit_snapshots(), Some("only")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolved_name(resolved), "only");
+        assert!(notice.is_none());
+    }
+
+    /// The refresh before selection asks for the accounts with a stale
+    /// reading or none, never for one known to be at a limit or read within
+    /// the freshness budget.
+    #[test]
+    fn test_stale_for_selection() {
+        use ah_credentials::RateLimitInfo;
+        use ah_credentials::account_limits::WindowKind;
+        let now = Utc::now();
+        let read = |percent: u8, ago: chrono::Duration| RateLimitInfo {
+            usage_percent: Some(percent),
+            reset_at: Some(now + chrono::Duration::hours(5)),
+            observed_at: now - ago,
+            ..RateLimitInfo::default()
+        };
+        let limits = ah_credentials::InMemoryLimitSnapshots::new()
+            .with_window(
+                AgentSoftware::Claude,
+                "full",
+                WindowKind::Weekly,
+                read(100, chrono::Duration::hours(6)),
+            )
+            .with_window(
+                AgentSoftware::Claude,
+                "fresh",
+                WindowKind::Weekly,
+                read(30, chrono::Duration::minutes(2)),
+            )
+            .with_window(
+                AgentSoftware::Claude,
+                "stale",
+                WindowKind::Weekly,
+                read(2, chrono::Duration::hours(3)),
+            );
+        let accounts: Vec<Account> = ["full", "fresh", "stale", "none"]
+            .iter()
+            .map(|name| make_account(name, AgentSoftware::Claude, AccountStatus::Active))
+            .chain([make_account(
+                "expired",
+                AgentSoftware::Claude,
+                AccountStatus::Expired,
+            )])
+            .collect();
+        assert_eq!(
+            stale_for_selection(&accounts, &limits, now),
+            vec!["claude:stale".to_string(), "claude:none".to_string()]
+        );
+    }
+
+    fn resolved_name(resolved: ResolvedCredentials) -> String {
+        match resolved {
+            ResolvedCredentials::Account(account) => account.name,
+            ResolvedCredentials::EnvironmentFallback => "<environment>".to_string(),
+        }
+    }
+
+    /// FC10, requirements 1 and 3: a launch without `--account` never starts
+    /// on the account known to be at its limit while accounts with no data
+    /// are active, whatever the strategy, and even when that account is the
+    /// configured default (`[credentials] default-accounts`) or a task's
+    /// account hint: a pin is a preference, not a reason to start on a spent
+    /// account. `--account` naming it is the user's explicit choice, and it
+    /// is used.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_a_launch_skips_an_account_at_its_limit_unless_it_is_named() {
+        let temp_dir = TempDir::new().unwrap();
+        let mut config = make_test_config(&temp_dir);
+        let limits = fc10_registry(&config).await;
+
+        for strategy in [
+            SelectionStrategy::Balanced,
+            SelectionStrategy::Default,
+            SelectionStrategy::RoundRobin,
+        ] {
+            config.selection_strategy = strategy;
+            let picked = resolved_name(
+                resolve_account(&config, &fc10_resolution(limits.clone(), None)).await.unwrap(),
+            );
+            assert!(
+                picked.starts_with("fc10-no-data-"),
+                "{strategy:?}: {picked}"
+            );
+        }
+
+        // The configured default is the exhausted account.
+        config.selection_strategy = SelectionStrategy::Balanced;
+        config
+            .default_accounts
+            .insert("claude".to_string(), "fc10-exhausted".to_string());
+        let picked = resolved_name(
+            resolve_account(&config, &fc10_resolution(limits.clone(), None)).await.unwrap(),
+        );
+        assert!(
+            picked.starts_with("fc10-no-data-"),
+            "configured default: {picked}"
+        );
+
+        // A task's account hint names it.
+        let mut hinted = fc10_resolution(limits.clone(), None);
+        hinted.task_account_hint = Some("fc10-exhausted".to_string());
+        let picked = resolved_name(resolve_account(&config, &hinted).await.unwrap());
+        assert!(picked.starts_with("fc10-no-data-"), "task hint: {picked}");
+
+        // `--account` names it: used.
+        let picked = resolved_name(
+            resolve_account(
+                &config,
+                &fc10_resolution(limits.clone(), Some("fc10-exhausted")),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(picked, "fc10-exhausted");
     }
 
     /// Verifies effective_agent_for_account returns account's agent type.

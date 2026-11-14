@@ -75,7 +75,8 @@ fn check_test_program(name: &str) -> bool {
 
 /// Checks if a system command is available.
 fn resolve_traceable_system_command(name: &str) -> Option<String> {
-    let output = std::process::Command::new("which").arg("-a").arg(name).output().ok()?;
+    use ah_process_output::ReliableOutput;
+    let output = std::process::Command::new("which").arg("-a").arg(name).reliable_output().ok()?;
     if !output.status.success() {
         return None;
     }

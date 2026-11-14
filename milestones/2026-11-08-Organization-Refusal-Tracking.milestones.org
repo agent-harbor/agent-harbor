@@ -1,0 +1,157 @@
+#+TITLE: Organization Refusal Tracking Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: land the infra pull request (metacraft-labs/infra#2327, branch =org-refusal-grafana= to =live=); then the manager deploys (dotfiles =agent-harbor= pin bump, one proxy restart on macbook-2012, fleet relaunch pass)
+  :last_updated: 2026-11-13
+  :current_milestone: ORT2
+  :executive_summary: Re-check refused accounts until their access returns, keep the episode visible for 30 days, operator notes, metrics, a Grafana table and an alert (RLP-AREQ7).
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: An account its provider refuses (organization access off, subscription paused) leaves rotation at its first refusal, is re-checked until the access returns, serves again by itself, and the operator sees every refusal and its resolution without asking a session.
+  :related_specs: [[file:../specs/Remote-LLM-Proxy.md][Remote-LLM-Proxy.md]] (RLP-AREQ7), [[file:../specs/Remote-LLM-Proxy-Account-Selection.md][Remote-LLM-Proxy-Account-Selection.md]] (§ The organization refusal, § Tracking a refusal to its resolution), [[file:../specs/CLI/credentials.md][CLI/credentials.md]] (ah credentials note, status), [[file:../specs/Account-Limits-Dashboard.md][Account-Limits-Dashboard.md]] (AL-AREQ11's second exception)
+  :END:
+
+  The specs define the behaviour; this file only plans the work. The
+  detection and hold-back half of the organization refusal landed in
+  =ea9c4a4a8= (2026-11-07). This campaign adds the re-check, the record's
+  new fields and retention, the operator's note, the metrics and the
+  Grafana surfaces.
+
+** Executor table
+
+   | Host              | Queue      | Workspace                                                            |
+   |-------------------+------------+----------------------------------------------------------------------|
+   | nixos-ci-bare-004 | ORT1, ORT2 | =~/ah/fixes/org-refusal= (agent-harbor); a worktree of =~/m/infra= for ORT2 |
+
+** External steps, named in advance
+
+   - Landing: agent-harbor on =agents=; infra through its usual pull request
+     to =live= (its AGENTS.md).
+   - Deployment is the manager's (main-manager on m4/m1-mini), approved by
+     the operator on 2026-11-08: bump the dotfiles =agent-harbor= pin to a
+     commit carrying ORT1 and restart the remote proxy on macbook-2012 once,
+     followed by a relaunch pass of the fleet's sessions. The driver never
+     restarts the proxy or touches macbook-2012.
+
+* Milestones
+
+** ORT1: The proxy re-checks refused accounts and keeps the episode
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :complexity: medium
+   :END:
+
+*** Goal
+    RLP-AREQ7 in the proxy and the CLI, as designed in
+    Remote-LLM-Proxy-Account-Selection.md § Tracking a refusal to its
+    resolution.
+
+*** Deliverables
+    - [x] =ah-credentials= =account_health=: =RecoveryCause::Recheck=; the
+          record fields =rechecks=, =last_recheck_at_ms=,
+          =last_recheck_outcome=, =last_recheck_detail=; ended
+          organization-refusal records kept 30 days (others: a day);
+          unknown fields kept on rewrite.
+    - [x] =llm-api-proxy= serve-remote: the re-check task (interval key
+          =organization-refusal-recheck-interval= in
+          =[credentials.switching]=, default 1 h, clamped 10 min - 24 h; one
+          in flight per account; the setup-token probe's request shape);
+          outcomes =refused= / =restored= / =inconclusive= as the spec
+          states, a =429= that is not the refusal counting as restored and
+          marking the account limited; =account_recovered= logged with
+          reason =recheck=.
+    - [x] Metrics: =account_health_cause=,
+          =account_refused_since_timestamp_seconds=,
+          =account_refusal_last_recheck_timestamp_seconds= (labelled with
+          the =outcome= of the latest re-check, one series per refused
+          account),
+          =account_refusal_rechecks_total=,
+          =account_refusal_resolved_timestamp_seconds= (Remote-LLM-Proxy.md
+          § Metrics); the =accounts= status document carries the same fields.
+    - [x] =ah credentials note <ACCOUNT> <TEXT>= / =--clear= (registry entry,
+          500-character limit); =ah credentials status= human and =--json=
+          views as CLI/credentials.md states.
+
+*** Verification
+    - test_name: org_refusal_recheck_restores_account
+      file: crates/llm-api-proxy/tests/remote_org_refusal_recheck.rs
+      description: scenario with the fixture provider; an account refused (403 form) leaves selection at the first refusal; the provider starts serving it; within one (shortened) interval the re-check reports restored, the mark ends with cause recheck, and the next new session is bound to the account
+      status: passing 2026-11-13
+    - test_name: org_refusal_recheck_still_refused_keeps_mark
+      file: crates/llm-api-proxy/tests/remote_org_refusal_recheck.rs
+      description: re-checks against a provider that keeps refusing (401 and 403 forms) count up, keep the mark, and never select the account
+      status: passing 2026-11-13
+    - test_name: org_refusal_recheck_429_counts_as_restored_and_limited
+      file: crates/llm-api-proxy/tests/remote_org_refusal_recheck.rs
+      description: a re-check answered with a non-refusal 429 ends the mark and marks the account limited until the reset it names
+      status: passing 2026-11-13
+    - test_name: org_refusal_recheck_inconclusive_on_5xx_and_timeout
+      file: crates/llm-api-proxy/tests/remote_org_refusal_recheck.rs
+      description: 5xx, timeout and an unloadable credential leave the mark and schedule the next check at the next interval
+      status: passing 2026-11-13
+    - test_name: org_refusal_recheck_one_in_flight_and_interval_clamped
+      file: crates/llm-api-proxy/tests/remote_org_refusal_recheck.rs
+      description: a slow re-check is never doubled; intervals below 10 min and above 24 h are clamped
+      status: passing 2026-11-13
+    - test_name: org_refusal_resolved_record_kept_30_days
+      file: crates/llm-api-proxy/tests/remote_org_refusal_recheck.rs
+      description: an ended refusal record survives a restart and is dropped only 30 days after it ended; a non-refusal episode keeps the one-day rule
+      status: passing 2026-11-13
+    - test_name: org_refusal_metrics_exported
+      file: crates/llm-api-proxy/tests/remote_org_refusal_recheck.rs
+      description: the admin metrics endpoint exports the five new series with the right values across refused, re-checked and resolved; no free-text label
+      status: passing 2026-11-13
+    - test_name: credentials_note_set_clear_and_shown
+      file: crates/ah-cli/tests/credentials_status.rs
+      description: ah credentials note sets, replaces and clears a note; status human and --json show it with note_at_ms; over-long text is refused
+      status: passing 2026-11-13
+    - test_name: org_refusal_recheck_spends_quota_only_when_restored
+      file: crates/llm-api-proxy/tests/remote_org_refusal_recheck.rs
+      description: the fixture provider counts inference calls: refused re-checks are answered without serving, and exactly one served request per episode
+      status: passing 2026-11-13
+
+** ORT2: Grafana shows refused accounts and alerts on a refusal
+   :PROPERTIES:
+   :status: completed
+   :depends_on: ORT1
+   :complexity: small
+   :END:
+
+*** Goal
+    The operator sees refusals and their resolution in Grafana and is
+    alerted when one starts (RLP-AREQ7, the Grafana item of the design).
+
+*** Deliverables
+    - [x] infra =services/monitoring/dashboards/agent-harbor-control-plane.json=:
+          a table "Accounts refused by their organization" (account, since,
+          duration, last re-check, its outcome) and a table of refusals
+          resolved in the last 30 days (account, resolved at, by what), both
+          from the ORT1 metrics, with no account list written into the
+          dashboard (accounts come from the series). Panels "Accounts
+          refused by their organization" and "Accounts whose organization
+          refusal ended in the last 30 days". The table shows the latest
+          re-check's time and outcome from one series,
+          =account_refusal_last_recheck_timestamp_seconds{outcome}= (value:
+          when; label: the outcome), restricted to the accounts currently
+          refused (ORT1B).
+    - [x] infra =services/monitoring/rules/=: an alert that fires while any
+          account has =account_health_cause{cause="organization_refused"}= = 1,
+          naming the account; resolves when the mark ends. Rule file
+          =rules/mcl-agent-harbor-org-refusal.yml=, alert
+          =MclAgentHarborLlmProxyAccountOrgRefused= (warning, =for: 5m=),
+          loaded by =prometheus.nix=.
+
+*** Verification
+    ;; Both tests live in the infra repository (branch org-refusal-grafana,
+    ;; landing on live), not in this one, so no =file:= can resolve here; each
+    ;; pointer is the command that runs the test from the infra checkout.
+    - test_name: bash checks/org_refusal_alert_rule_test.sh
+      description: infra test org_refusal_alert_rule_test: promtool rule test (infra services/monitoring/rule-tests/mcl-agent-harbor-org-refusal.test.yml, group org_refusal_alert_rule_test) fires for a refused account series and stays silent once it ends, a second account that is not refused never fires, and the replay fails against seven mutated copies of the rule
+      status: passing 2026-11-14
+    - test_name: bash checks/control_plane_dashboard_refusal_panels_query.sh
+      description: infra test control_plane_dashboard_refusal_panels_query: the dashboard keeps its uid, schema version and unique panel ids, and each new panel's every query returns exactly the expected rows when promtool evaluates it against an ORT1 metrics fixture (refused, never re-checked, resolved and expired accounts); the last re-check time and outcome come from one series per refused account, checked for an account never re-checked, one still refused, refused -> inconclusive -> refused, an outcome that changes between two scrapes, a scrape gap, both outcomes' series live at once (one row, the latest), and non-refused accounts that have a last-re-check series; twelve mutated dashboards are rejected
+      status: passing 2026-11-14

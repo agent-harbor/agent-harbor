@@ -1,0 +1,1060 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Scenario tests for scripts/prune-cargo-target-units.sh, the LRU pruning of
+# Cargo units inside ONE target directory that several sessions build into at
+# different revisions (specs/Cargo-Target-Lifetime.md, CTL-AREQ2..5;
+# milestones/Cargo-Target-Lifetime.milestones.org, CTL-M2).
+#
+# Every case builds a real fixture with the real Cargo: a two-crate workspace
+# (`core`, and `app` on top of it) that depends on a path crate outside every
+# checkout (`fixture-shared`, with a build script). The shared crate stands in
+# for the registry dependencies every revision reuses; each revision is a new
+# checkout directory, the way each agent session works in its own worktree,
+# and each checkout carries its own copy of scripts/rustc-workspace-wrapper.sh
+# exactly as scripts/run-test-suite.sh sets it, so the workspace members get
+# per-checkout unit hashes while the shared crate is built once. Nothing needs
+# the network.
+#
+# A "suite" here is what scripts/run-test-suite.sh does around its command:
+# `--suite-start` (use-stamp, then prune), `cargo test`, `--suite-end` (record
+# what the suite used, then prune). Time passing between sessions is simulated
+# by moving every mtime in the work directory back together -- sources and
+# outputs alike, so Cargo's freshness checks see the same order as before.
+#
+# The fixture target dir lives in a temporary `cargo-target` root; no real
+# target directory is read or written. Linux only, but for cases 0 and 0b,
+# which check that the pruner refuses a host where no holder can be seen and
+# works on a macOS one through lsof: the fixtures read /proc.
+
+set -uo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+pruner="$repo_root/scripts/prune-cargo-target-units.sh"
+
+log_dir="${AH_TEST_LOG_DIR:-$repo_root/.result/test-logs}"
+mkdir -p "$log_dir"
+log_file="$log_dir/prune-cargo-target-units-$$-$(date +%Y%m%d%H%M%S).log"
+: >"$log_file"
+
+failures=0
+case_count=0
+log() { printf '%s\n' "$*" >>"$log_file"; }
+
+check() {
+  local name="$1" ok="$2" detail="$3"
+  case_count=$((case_count + 1))
+  if [[ "$ok" == "yes" ]]; then
+    log "PASS $name"
+  else
+    log "FAIL $name: $detail"
+    failures=$((failures + 1))
+  fi
+}
+
+# A directory of links to every command on PATH but lsof, plus a `uname` that
+# answers Darwin: on Linux, a stand-in for a macOS host that has no lsof.
+# Prints the new PATH.
+darwin_path_without_lsof() {
+  local bin="$1" dir cmd name
+  mkdir -p "$bin"
+  printf '#!/bin/sh\necho Darwin\n' >"$bin/uname"
+  chmod +x "$bin/uname"
+  IFS=: read -r -a dirs <<<"$PATH"
+  for dir in "${dirs[@]}"; do
+    [[ -d "$dir" ]] || continue
+    for cmd in "$dir"/*; do
+      name="${cmd##*/}"
+      [[ "$name" == lsof || -e "$bin/$name" || ! -x "$cmd" ]] && continue
+      ln -s "$cmd" "$bin/$name"
+    done
+  done
+  printf '%s\n' "$bin"
+}
+
+# ── Case 0 (every host): where no holder can be seen, the pruner refuses ──
+# "Held" is read from /proc on Linux and from lsof(8) and ps(1) on macOS
+# (scripts/lib/cargo-target-holders.sh). A host with neither cannot prove any
+# unit unheld (specs/Cargo-Target-Lifetime.md, "Out of scope"). What this pins
+# is that the pruner then refuses LOUDLY and touches nothing: exit 78 with the
+# reason and the alternatives on stderr, and no target, state dir, use-stamp
+# or detached worker, in each of its three modes. A `uname` that answers
+# Darwin and a PATH without lsof stand in for such a host. No Cargo is needed,
+# so this runs before the Linux-only skip below.
+no_holder_host_case() {
+  local scratch bin target checkout mode out status ok=yes detail=""
+  scratch="$(mktemp -d "${TMPDIR:-/tmp}/prune-cargo-target-units-test-host.XXXXXX")" || {
+    check "a_host_without_proc_or_lsof_refuses_and_writes_nothing" no "could not create a work directory"
+    return
+  }
+  bin="$(darwin_path_without_lsof "$scratch/bin")"
+  target="$scratch/cargo-target/0000000000000000"
+  checkout="$scratch/checkout"
+  mkdir -p "$scratch/cargo-target" "$checkout"
+  for mode in prune suite-start background; do
+    local args=("--target=$target")
+    case "$mode" in
+    suite-start) args+=(--suite-start --run-id=off-linux "--checkout=$checkout" "--owner-pid=$$") ;;
+    background) args+=(--background) ;;
+    esac
+    out="$(PATH="$bin" "$BASH" "$pruner" "${args[@]}" 2>&1 >/dev/null)"
+    status=$?
+    if ((status != 78)); then
+      ok=no
+      detail+="; $mode: exit $status, not 78"
+    fi
+    if [[ "$out" != *"neither /proc nor lsof"* || "$out" != *"just sweep-cargo-target"* ]]; then
+      ok=no
+      detail+="; $mode: stderr does not give the reason and the alternatives: $out"
+    fi
+    if [[ -e "$target" ]]; then
+      ok=no
+      detail+="; $mode: wrote $(find "$target" | head -5 | tr '\n' ' ')"
+      rm -rf "$target"
+    fi
+  done
+  # The refusal is not reached through bad arguments: the same suite-start on
+  # a target that exists is refused as well, and gains nothing under it.
+  mkdir -p "$target"
+  PATH="$bin" "$BASH" "$pruner" "--target=$target" --suite-start --run-id=off-linux \
+    "--checkout=$checkout" "--owner-pid=$$" >/dev/null 2>&1
+  status=$?
+  if ((status != 78)) || [[ -n "$(find "$target" -mindepth 1 -maxdepth 1)" ]]; then
+    ok=no
+    detail+="; suite-start on an existing target: exit $status, contents: $(find "$target" -mindepth 1 -maxdepth 1 | tr '\n' ' ')"
+  fi
+  rm -rf "$scratch"
+  check "a_host_without_proc_or_lsof_refuses_and_writes_nothing" "$ok" "${detail#; }"
+}
+no_holder_host_case
+
+# ── Case 0b (every host): on macOS the pruner stamps and prunes ───────────
+# With lsof on PATH a Darwin host is supported. A suite's use-stamp is written
+# with its owner's start time in the form macOS gives it (`lstart`, forced here
+# with AH_PROCESS_START_IDENTITY=lstart, since this host has a /proc), and a
+# later run reads that stamp back as a live suite: the identity must compare
+# equal to itself. That run, reading holders through lsof, prunes a unit
+# unused for 5 days and keeps a fresh one. On Linux a `uname` that answers
+# Darwin selects the same backend.
+darwin_case() {
+  local scratch bin target checkout out status ok=yes detail="" old new t
+  if ! command -v lsof >/dev/null 2>&1; then
+    check "on_macos_the_pruner_stamps_and_prunes_through_lsof" no "lsof is not on PATH; run this from the dev shell (just test-sweep-cargo-target)"
+    return
+  fi
+  scratch="$(mktemp -d "${TMPDIR:-/tmp}/prune-cargo-target-units-test-darwin.XXXXXX")" || {
+    check "on_macos_the_pruner_stamps_and_prunes_through_lsof" no "could not create a work directory"
+    return
+  }
+  bin="$scratch/bin"
+  mkdir -p "$bin"
+  printf '#!/bin/sh\necho Darwin\n' >"$bin/uname"
+  chmod +x "$bin/uname"
+  target="$scratch/cargo-target/0000000000000000"
+  checkout="$scratch/checkout"
+  old=old-0123456789abcdef
+  new=new-fedcba9876543210
+  mkdir -p "$target/debug/.fingerprint/$old" "$target/debug/.fingerprint/$new" "$target/debug/deps" "$checkout"
+  : >"$target/debug/.cargo-lock"
+  printf 'x\n' >"$target/debug/.fingerprint/$old/lib-old"
+  head -c 65536 /dev/urandom >"$target/debug/deps/libold-${old##*-}.rlib"
+  t="$(($(date +%s) - 5 * 24 * 3600))"
+  find "$target" -exec touch -h -d "@$t" {} +
+  printf 'x\n' >"$target/debug/.fingerprint/$new/lib-new"
+  head -c 65536 /dev/urandom >"$target/debug/deps/libnew-${new##*-}.rlib"
+  out="$(PATH="$bin:$PATH" AH_PROCESS_START_IDENTITY=lstart "$pruner" "--target=$target" --suite-start --run-id=darwin \
+    "--checkout=$checkout" "--owner-pid=$$" --no-prune 2>&1)"
+  status=$?
+  if ((status != 0)); then
+    ok=no
+    detail+="; suite-start: exit $status, not 0: $out"
+  fi
+  if [[ ! -s "$target/.unit-prune/suites/darwin" ]] ||
+    ! grep -Eq '^[0-9]+ [A-Z][a-z][a-z]_[A-Z][a-z][a-z]_+[0-9]+_[0-9:]+_[0-9]{4}_UTC ' "$target/.unit-prune/suites/darwin"; then
+    ok=no
+    detail+="; no use-stamp with an lstart identity: $(cat "$target/.unit-prune/suites/darwin" 2>/dev/null)"
+  fi
+  out="$(PATH="$bin:$PATH" AH_PROCESS_START_IDENTITY=lstart "$pruner" "--target=$target" --max-unused-days=3 --apparent-size 2>&1)"
+  status=$?
+  if ((status != 0)); then
+    ok=no
+    detail+="; prune: exit $status, not 0: $out"
+  fi
+  if [[ "$out" != *"holders via lsof"* ]]; then
+    ok=no
+    detail+="; the run does not say it read holders through lsof: $out"
+  fi
+  if [[ "$out" != *"live suite darwin"* ]]; then
+    ok=no
+    detail+="; the lstart stamp was not read back as a live suite: $out"
+  fi
+  if [[ -e "$target/debug/.fingerprint/$old" || -e "$target/debug/deps/libold-${old##*-}.rlib" ]]; then
+    ok=no
+    detail+="; the unit unused for 5 days survived: $out"
+  fi
+  if [[ ! -e "$target/debug/.fingerprint/$new" || ! -e "$target/debug/deps/libnew-${new##*-}.rlib" ]]; then
+    ok=no
+    detail+="; the fresh unit was pruned"
+  fi
+  rm -rf "$scratch"
+  check "on_macos_the_pruner_stamps_and_prunes_through_lsof" "$ok" "${detail#; }"
+}
+darwin_case
+
+if [[ "$(uname -s)" != Linux ]]; then
+  if ((failures == 0)); then
+    echo "prune-cargo-target-units-test: ${case_count} case(s) passed; the rest skipped (Linux only: the fixtures read /proc)"
+    exit 0
+  fi
+  echo "prune-cargo-target-units-test: ${failures} of ${case_count} case(s) FAILED" >&2
+  grep '^FAIL ' "$log_file" >&2
+  exit 1
+fi
+for tool in cargo rustc python3 flock; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    echo "prune-cargo-target-units-test: $tool not found; run it from the dev shell (just test-sweep-cargo-target)" >&2
+    exit 1
+  fi
+done
+
+work="$(mktemp -d "${TMPDIR:-/tmp}/prune-cargo-target-units-test.XXXXXX")" || {
+  echo "prune-cargo-target-units-test: could not create a work directory" >&2
+  exit 1
+}
+work="$(cd "$work" && pwd -P)"
+# The target dirs' parent must be named `cargo-target`: the pruner refuses any
+# other, as the LRU sweep refuses any other root.
+root="$work/cargo-target"
+mkdir -p "$root" "$work/checkouts" "$work/cargo-home"
+
+holders=()
+kill_holders() {
+  local pid
+  for pid in "${holders[@]:-}"; do
+    [[ -n "$pid" ]] || continue
+    pkill -P "$pid" 2>/dev/null
+    kill "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
+  done
+  holders=()
+}
+trap 'kill_holders; rm -rf "$work"' EXIT
+
+# ── Fixture ───────────────────────────────────────────────────────────────
+shared="$work/shared/fixture-shared"
+mkdir -p "$shared/src"
+cat >"$shared/Cargo.toml" <<'EOF'
+[package]
+name = "fixture-shared"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+EOF
+cat >"$shared/build.rs" <<'EOF'
+fn main() {
+    let out = std::env::var("OUT_DIR").unwrap();
+    std::fs::write(format!("{out}/gen.rs"), "pub const GEN: u32 = 7;\n").unwrap();
+    println!("cargo:rerun-if-changed=build.rs");
+}
+EOF
+cat >"$shared/src/lib.rs" <<'EOF'
+include!(concat!(env!("OUT_DIR"), "/gen.rs"));
+pub fn shared() -> u32 {
+    GEN
+}
+EOF
+
+# A checkout of the fixture workspace at revision $2 (an integer that changes
+# the sources, as a commit would).
+make_checkout() {
+  local name="$1" rev="$2"
+  local co="$work/checkouts/$name"
+  mkdir -p "$co/crates/core/src" "$co/crates/app/src"
+  cat >"$co/Cargo.toml" <<'EOF'
+[workspace]
+members = ["crates/core", "crates/app"]
+resolver = "2"
+EOF
+  cat >"$co/crates/core/Cargo.toml" <<EOF
+[package]
+name = "core"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+fixture-shared = { path = "$shared" }
+EOF
+  cat >"$co/crates/core/src/lib.rs" <<EOF
+pub const REV: u32 = $rev;
+pub fn core_value() -> u32 {
+    fixture_shared::shared() + REV
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn adds_the_revision() {
+        assert_eq!(super::core_value(), 7 + $rev);
+    }
+}
+EOF
+  cat >"$co/crates/app/Cargo.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+core = { path = "../core" }
+
+[features]
+extra = []
+EOF
+  cat >"$co/crates/app/src/lib.rs" <<'EOF'
+pub fn app_value() -> u32 {
+    core::core_value() * 2
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn doubles() {
+        assert_eq!(super::app_value(), core::core_value() * 2);
+    }
+    // A test that stays running until a file appears, so the binary is a live
+    // executable while pruning runs. Passes at once without the variable.
+    #[test]
+    fn hold() {
+        if let Ok(path) = std::env::var("FIXTURE_HOLD_UNTIL") {
+            for _ in 0..3000 {
+                if std::path::Path::new(&path).exists() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            panic!("never released");
+        }
+    }
+}
+EOF
+  cp "$repo_root/scripts/rustc-workspace-wrapper.sh" "$co/rustc-workspace-wrapper.sh"
+  chmod +x "$co/rustc-workspace-wrapper.sh"
+  printf '%s\n' "$co"
+}
+
+# Run Cargo in checkout $1 against target dir $2, the way the dev shell and
+# scripts/run-test-suite.sh would: a shared CARGO_TARGET_DIR and this
+# checkout's workspace wrapper. An isolated CARGO_HOME keeps the developer's
+# Cargo configuration and caches out of it. AH_TEST_RESOURCE_GUARD=1 is what
+# scripts/run-test-suite.sh exports, and this test stands in for it: without
+# it the dev shell's dev-bin/cargo refuses the fixture's `cargo test`.
+cargo_in() {
+  local co="$1" tgt="$2"
+  shift 2
+  (cd "$co" && env -u RUSTC_WRAPPER -u CARGO_BUILD_RUSTC_WRAPPER -u CARGO_BUILD_TARGET_DIR \
+    AH_TEST_RESOURCE_GUARD=1 CARGO_HOME="$work/cargo-home" CARGO_TARGET_DIR="$tgt" CARGO_BUILD_JOBS=4 \
+    RUSTC_WORKSPACE_WRAPPER="$co/rustc-workspace-wrapper.sh" \
+    cargo "$@" --offline)
+}
+
+# Pruner output goes to the log; the exit status is printed.
+run_pruner() {
+  "$pruner" --apparent-size "$@" >"$work/out" 2>&1
+  local status=$?
+  log "\$ prune-cargo-target-units $* -> exit $status"
+  log "$(cat "$work/out")"
+  printf '%s\n' "$status"
+}
+
+# One suite of session $3 in checkout $1 against target $2, with any further
+# arguments passed to both pruning runs. The suite's owner is this shell.
+run_suite() {
+  local co="$1" tgt="$2" run_id="$3"
+  shift 3
+  run_pruner --target="$tgt" --suite-start --run-id="$run_id" --checkout="$co" --owner-pid="$BASHPID" "$@" >/dev/null
+  cargo_in "$co" "$tgt" test -q >>"$log_file" 2>&1 || log "cargo test failed in $co"
+  run_pruner --target="$tgt" --suite-end --run-id="$run_id" --checkout="$co" "$@" >/dev/null
+}
+
+# Move every mtime and atime under the work dir $1 hours into the past. Each
+# inode once: rustc hard-links its outputs into the incremental cache, and a
+# path-by-path walk would move those twice.
+shift_time() {
+  python3 - "$1" "$work" <<'PY'
+import os, sys
+delta = int(float(sys.argv[1]) * 3600 * 1e9)
+seen = set()
+for dirpath, dirnames, filenames in os.walk(sys.argv[2], followlinks=False):
+    for p in [dirpath] + [os.path.join(dirpath, n) for n in filenames]:
+        try:
+            st = os.lstat(p)
+        except FileNotFoundError:
+            continue
+        if (st.st_dev, st.st_ino) in seen:
+            continue
+        seen.add((st.st_dev, st.st_ino))
+        os.utime(p, ns=(st.st_atime_ns - delta, st.st_mtime_ns - delta), follow_symlinks=False)
+PY
+}
+
+# The size the cap covers: the profile's deps, build, .fingerprint, examples
+# and incremental, in KiB of apparent size (the pruner runs with
+# --apparent-size, so both count the same way; ZFS reports allocated size only
+# seconds after a write).
+profile_kib() {
+  local p="$1/debug" d total=0 k
+  for d in deps build .fingerprint examples incremental; do
+    [[ -d "$p/$d" ]] || continue
+    k="$(du -s --apparent-size -k "$p/$d" | cut -f1)"
+    total=$((total + k))
+  done
+  printf '%s\n' "$total"
+}
+
+# The unit directories (`<name>-<hash>`) under a target's debug/.fingerprint.
+units_of() {
+  find "$1/debug/.fingerprint" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null | sort
+}
+
+# The paths of unit `<name>-<hash>` in target $1, relative to its profile:
+# its fingerprint dir and every deps/, build/ and examples/ entry carrying its
+# hash. (Not every unit has a deps/ file: a build script's units live in
+# build/.)
+unit_paths() {
+  local tgt="$1" hash="${2##*-}"
+  find "$tgt/debug" -mindepth 2 -maxdepth 2 \( -path "*/deps/*-$hash" -o -path "*/deps/*-$hash.*" \
+    -o -path "*/build/*-$hash" -o -path "*/.fingerprint/*-$hash" -o -path "*/examples/*-$hash*" \) \
+    -printf '%P\n' 2>/dev/null | sort
+}
+
+# Remember the paths of every unit now in target $1, for unit_missing.
+declare -A remembered=()
+remember_units() {
+  local tgt="$1" u
+  for u in $(units_of "$tgt"); do
+    remembered["$tgt|$u"]="$(unit_paths "$tgt" "$u")"
+  done
+}
+
+# Print the remembered paths of a unit that no longer exist (or a note when
+# the unit was never remembered, which would make the check vacuous).
+unit_missing() {
+  local tgt="$1" unit="$2" p
+  if [[ -z "${remembered["$tgt|$unit"]:-}" ]]; then
+    printf '%s (never seen) ' "$unit"
+    return
+  fi
+  while IFS= read -r p; do
+    [[ -e "$tgt/debug/$p" || -L "$tgt/debug/$p" ]] || printf '%s ' "$p"
+  done <<<"${remembered["$tgt|$unit"]}"
+}
+
+# No path of the unit remains.
+unit_gone() { [[ -z "$(unit_paths "$1" "$2")" ]]; }
+
+# The unit of app's test binary (`.fingerprint/app-<hash>/test-lib-app.json`)
+# among the units listed on stdin.
+app_test_unit() {
+  local tgt="$1" u
+  while IFS= read -r u; do
+    [[ -f "$tgt/debug/.fingerprint/$u/test-lib-app.json" ]] && printf '%s\n' "$u"
+  done
+}
+
+# Units in list $2 that are not in list $1 (both newline-separated).
+new_units() { comm -13 <(printf '%s\n' "$1") <(printf '%s\n' "$2") | sed '/^$/d'; }
+
+wait_for() {
+  local tries=$(($1 * 10))
+  while ((tries-- > 0)); do
+    if eval "$2"; then return 0; fi
+    sleep 0.1
+  done
+  return 1
+}
+
+HUGE_CAP=(--cap=100G)
+
+# ── Case 1: a target shared by two revisions stays within its cap ─────────
+# Two sessions, each moving to a new revision every round, build and test
+# alternately in one target dir; two hours pass between rounds. The control
+# target gets the same builds and no pruning, and must grow every round (the
+# premise). With pruning, after the first round the target must stay within a
+# cap sized to one round's working set: the shared crate plus the two revisions
+# that are current. The shared crate, built in the first round and only found
+# fresh since, is never pruned and rebuilt: the revisions that link it keep it
+# in use.
+tgt="$root/1111111111111111"
+ctl="$root/2222222222222222"
+rounds=3
+ok="yes"
+detail=""
+cap_kib=""
+prev_ctl=0
+for ((r = 1; r <= rounds; r++)); do
+  for session in a b; do
+    co="$(make_checkout "$session-r$r" "$((r * 10))")"
+    if [[ -z "$cap_kib" ]]; then
+      run_suite "$co" "$tgt" "$session-r$r" "${HUGE_CAP[@]}"
+    else
+      run_suite "$co" "$tgt" "$session-r$r" --cap="${cap_kib}K"
+    fi
+    cargo_in "$co" "$ctl" test -q >>"$log_file" 2>&1 || log "control cargo test failed in $co"
+  done
+  size="$(profile_kib "$tgt")"
+  ctl_size="$(profile_kib "$ctl")"
+  log "--- case 1 round $r: pruned target ${size} KiB, control ${ctl_size} KiB, cap ${cap_kib:-none}"
+  shared_now="$(find "$tgt/debug/deps" -name 'libfixture_shared-*.rlib' -printf '%i %f\n' | sort)"
+  if ((r == 1)); then
+    shared_first="$shared_now"
+  elif [[ "$shared_now" != "$shared_first" ]]; then
+    ok="no"
+    detail="$detail; round $r: the shared crate was pruned and rebuilt ($shared_first -> $shared_now)"
+  fi
+  if [[ -z "$cap_kib" ]]; then
+    # One round's working set, with room for one more revision's incremental
+    # cache and the rounding of a few files.
+    cap_kib=$((size * 13 / 10))
+  elif ((size > cap_kib)); then
+    ok="no"
+    detail="$detail; round $r: ${size} KiB > cap ${cap_kib} KiB"
+  fi
+  if ((ctl_size <= prev_ctl)); then
+    ok="no"
+    detail="$detail; the control did not grow in round $r (${ctl_size} KiB after ${prev_ctl} KiB), so the scenario proves nothing"
+  fi
+  prev_ctl="$ctl_size"
+  shift_time 2
+done
+check "a_target_shared_by_two_revisions_stays_within_its_cap" "$ok" "${detail#; }"
+
+# ── Case 2: the current revision's artifacts survive pruning ──────────────
+# Session X runs its suite, then session Y runs two other revisions while
+# hours pass. X runs its suite again at the same revision, with both of its
+# prunings at a zero cap, which removes everything they may. Every unit X uses
+# -- its own and the shared crate's -- is hours old by mtime, and Cargo writes
+# nothing for a unit that is fresh. X's suite must compile nothing, every file
+# of its units must be the one its first suite built (same inode: a unit
+# pruned and rebuilt in between would pass the other checks), a later build
+# must find everything fresh, and Y's units must be gone (or the case proves
+# nothing).
+tgt="$root/3333333333333333"
+co_x="$(make_checkout x 1)"
+run_suite "$co_x" "$tgt" x-1 "${HUGE_CAP[@]}"
+x_units="$(units_of "$tgt")"
+remember_units "$tgt"
+x_inodes="$(find "$tgt/debug/deps" "$tgt/debug/.fingerprint" "$tgt/debug/build" -printf '%i %P\n' | sort)"
+shift_time 3
+co_y1="$(make_checkout y1 2)"
+run_suite "$co_y1" "$tgt" y-1 "${HUGE_CAP[@]}"
+shift_time 2
+co_y2="$(make_checkout y2 3)"
+run_suite "$co_y2" "$tgt" y-2 "${HUGE_CAP[@]}"
+shift_time 2
+y_units="$(new_units "$x_units" "$(units_of "$tgt")")"
+run_pruner --target="$tgt" --suite-start --run-id=x-2 --checkout="$co_x" --owner-pid="$BASHPID" --cap=0 >/dev/null
+x_suite="$(cargo_in "$co_x" "$tgt" test -v 2>&1)"
+log "--- case 2: X's suite, cargo test -v"
+log "$x_suite"
+run_pruner --target="$tgt" --suite-end --run-id=x-2 --checkout="$co_x" --cap=0 >/dev/null
+ok="yes"
+detail=""
+if grep -Eq '^ *Compiling ' <<<"$x_suite"; then
+  ok="no"
+  detail="the suite-start pruning made X's suite rebuild: $(grep -E '^ *Compiling ' <<<"$x_suite" | sed 's/^ *//' | paste -sd, -)"
+fi
+grep -q 'test result: ok' <<<"$x_suite" || {
+  ok="no"
+  detail="$detail; X's suite did not pass"
+}
+changed="$(comm -23 <(printf '%s\n' "$x_inodes") \
+  <(find "$tgt/debug/deps" "$tgt/debug/.fingerprint" "$tgt/debug/build" -printf '%i %P\n' | sort) | head -5 | paste -sd, -)"
+[[ -z "$changed" ]] || {
+  ok="no"
+  detail="$detail; files of X's first build were replaced or removed: $changed"
+}
+[[ -n "$y_units" ]] || {
+  ok="no"
+  detail="$detail; the other revisions added no units, so the case proves nothing"
+}
+for u in $y_units; do
+  unit_gone "$tgt" "$u" || {
+    ok="no"
+    detail="$detail; ${u} of another revision survived a zero-cap prune"
+  }
+done
+for u in $x_units; do
+  missing="$(unit_missing "$tgt" "$u")"
+  [[ -z "$missing" ]] || {
+    ok="no"
+    detail="$detail; pruned the current revision's ${missing}"
+  }
+done
+rebuild="$(cargo_in "$co_x" "$tgt" test --no-run -v 2>&1)"
+log "--- case 2: cargo test --no-run -v after pruning"
+log "$rebuild"
+if grep -Eq '^ *Compiling ' <<<"$rebuild"; then
+  ok="no"
+  detail="$detail; the current revision rebuilt: $(grep -E '^ *Compiling ' <<<"$rebuild" | sed 's/^ *//' | paste -sd, -)"
+fi
+grep -Eq '^ *Fresh ' <<<"$rebuild" || {
+  ok="no"
+  detail="$detail; cargo reported no fresh unit"
+}
+check "the_current_revisions_artifacts_survive_pruning" "$ok" "${detail#; }"
+
+# ── Case 2, continued: a unit the suite finds fresh after a feature switch ─
+# One checkout alternates between two feature sets of a crate, as a focused
+# `-p` run and a workspace run unify features differently: each set has its
+# own unit hashes with the same names and kinds, so the second supersedes the
+# first in the checkout's record. When X's suite goes back to the first set,
+# Cargo finds those units fresh and writes nothing for them. A zero-cap prune
+# while that suite runs must still keep them: the suite compiles nothing.
+shift_time 3
+run_pruner --target="$tgt" --suite-start --run-id=x-3 --checkout="$co_x" --owner-pid="$BASHPID" "${HUGE_CAP[@]}" >/dev/null
+cargo_in "$co_x" "$tgt" test -q --features app/extra >>"$log_file" 2>&1 || log "cargo test --features app/extra failed in $co_x"
+run_pruner --target="$tgt" --suite-end --run-id=x-3 --checkout="$co_x" "${HUGE_CAP[@]}" >/dev/null
+extra_units="$(new_units "$x_units" "$(units_of "$tgt")")"
+shift_time 3
+run_pruner --target="$tgt" --suite-start --run-id=x-4 --checkout="$co_x" --owner-pid="$BASHPID" --cap=0 >/dev/null
+x_suite="$(cargo_in "$co_x" "$tgt" test -v 2>&1)"
+log "--- case 2: X's suite back on its first feature set, cargo test -v"
+log "$x_suite"
+run_pruner --target="$tgt" --suite-end --run-id=x-4 --checkout="$co_x" --cap=0 >/dev/null
+ok="yes"
+detail=""
+[[ -n "$extra_units" ]] || {
+  ok="no"
+  detail="the feature switch added no units, so the case proves nothing"
+}
+if grep -Eq '^ *Compiling ' <<<"$x_suite"; then
+  ok="no"
+  detail="$detail; X's suite rebuilt units a superseded record entry named: $(grep -E '^ *Compiling ' <<<"$x_suite" | sed 's/^ *//' | paste -sd, -)"
+fi
+grep -q 'test result: ok' <<<"$x_suite" || {
+  ok="no"
+  detail="$detail; X's suite did not pass"
+}
+check "the_current_revisions_artifacts_survive_a_feature_switch" "$ok" "${detail#; }"
+
+# ── Case 3: an artifact a live process holds survives, with its unit ──────
+# Revision H is the least recently used. A live process executes H's app test
+# binary, and another holds H's libcore rlib open. A zero-cap prune must keep
+# both units whole, remove H's other units and the newer revision's (the
+# control), and the held test must still pass afterwards.
+tgt="$root/4444444444444444"
+co_h="$(make_checkout h 4)"
+run_suite "$co_h" "$tgt" h-1 "${HUGE_CAP[@]}"
+h_units="$(units_of "$tgt")"
+shift_time 3
+co_z="$(make_checkout z 5)"
+run_suite "$co_z" "$tgt" z-1 "${HUGE_CAP[@]}"
+z_units="$(new_units "$h_units" "$(units_of "$tgt")")"
+remember_units "$tgt"
+shift_time 2
+held_test_unit="$(app_test_unit "$tgt" <<<"$h_units")"
+held_test_bin="$tgt/debug/deps/app-${held_test_unit##*-}"
+held_rlib=""
+held_rlib_unit=""
+for u in $h_units; do
+  if [[ "$u" == core-* && -f "$tgt/debug/deps/lib$u.rlib" ]]; then
+    held_rlib="$tgt/debug/deps/lib$u.rlib"
+    held_rlib_unit="$u"
+    break
+  fi
+done
+(cd / && FIXTURE_HOLD_UNTIL="$work/release-h" exec "$held_test_bin" --exact tests::hold >"$work/held-test.out" 2>&1) &
+held_test_pid=$!
+holders+=("$held_test_pid")
+(cd / && exec 7<"$held_rlib" && exec sleep 300) &
+holders+=("$!")
+# shellcheck disable=SC2016 # evaluated by wait_for
+wait_for 10 '[[ "$(readlink "/proc/$held_test_pid/exe" 2>/dev/null)" == "$held_test_bin" ]]' ||
+  log "the held test binary never started"
+sleep 0.3
+status="$(run_pruner --target="$tgt" --cap=0)"
+ok="yes"
+detail=""
+[[ "$status" == 0 ]] || {
+  ok="no"
+  detail="expected exit 0, got $status"
+}
+[[ -n "$held_test_unit" && -n "$held_rlib" ]] || {
+  ok="no"
+  detail="$detail; the fixture has no app test binary or libcore rlib"
+}
+for u in "$held_test_unit" "$held_rlib_unit"; do
+  missing="$(unit_missing "$tgt" "$u")"
+  [[ -z "$missing" ]] || {
+    ok="no"
+    detail="$detail; pruned part of a held unit: ${missing}"
+  }
+done
+pruned_unheld=0
+for u in $h_units $z_units; do
+  [[ "$u" == "$held_test_unit" || "$u" == "$held_rlib_unit" ]] && continue
+  unit_gone "$tgt" "$u" && pruned_unheld=$((pruned_unheld + 1))
+done
+((pruned_unheld > 0)) || {
+  ok="no"
+  detail="$detail; no unheld unit was pruned, so the case proves nothing"
+}
+touch "$work/release-h"
+if wait "$held_test_pid"; then
+  :
+else
+  ok="no"
+  detail="$detail; the held test failed after pruning: $(tail -3 "$work/held-test.out" | paste -sd' ' -)"
+fi
+check "pruning_never_removes_an_artifact_a_live_process_holds" "$ok" "${detail#; }"
+kill_holders
+
+# ── Case 4: another live session's target is kept ─────────────────────────
+# Session L has started its suite and built its tests, which have not run
+# yet: no file of it is open. Session D did the same and died. Hours pass. A
+# zero-cap prune from a third session must keep every unit L built, and
+# remove D's (the control). A nested target dir under the target that a live
+# process names in CARGO_TARGET_DIR is kept as well. Then a running cargo
+# (a held `.cargo-lock`) defers the profile: nothing in it is pruned, not even
+# L's units once L is gone; when the lock is released they go.
+tgt="$root/5555555555555555"
+co_d="$(make_checkout d 6)"
+co_l="$(make_checkout l 7)"
+# shellcheck disable=SC2016 # expanded by the session shell
+session_script='
+  "$1" --apparent-size --target="$2" --suite-start --run-id="$3" --checkout="$4" --owner-pid="$BASHPID" --cap=100G >>"$5" 2>&1
+  cd "$4" && env -u RUSTC_WRAPPER -u CARGO_BUILD_RUSTC_WRAPPER -u CARGO_BUILD_TARGET_DIR \
+    AH_TEST_RESOURCE_GUARD=1 CARGO_HOME="$6" CARGO_TARGET_DIR="$2" CARGO_BUILD_JOBS=4 RUSTC_WORKSPACE_WRAPPER="$4/rustc-workspace-wrapper.sh" \
+    cargo test --no-run -q --offline >>"$5" 2>&1
+  touch "$7"
+  exec sleep 300'
+before_d="$(units_of "$tgt")"
+bash -c "$session_script" _ "$pruner" "$tgt" d-1 "$co_d" "$log_file" "$work/cargo-home" "$work/d-built" &
+d_pid=$!
+holders+=("$d_pid")
+# shellcheck disable=SC2016 # evaluated by wait_for
+wait_for 120 '[[ -e "$work/d-built" ]]' || log "session D never finished building"
+d_units="$(new_units "$before_d" "$(units_of "$tgt")")"
+pkill -P "$d_pid" 2>/dev/null
+kill "$d_pid" 2>/dev/null
+wait "$d_pid" 2>/dev/null
+bash -c "$session_script" _ "$pruner" "$tgt" l-1 "$co_l" "$log_file" "$work/cargo-home" "$work/l-built" &
+l_pid=$!
+holders+=("$l_pid")
+# shellcheck disable=SC2016 # evaluated by wait_for
+wait_for 120 '[[ -e "$work/l-built" ]]' || log "session L never finished building"
+all_units="$(units_of "$tgt")"
+l_units="$(new_units "$before_d" "$all_units")"
+l_units="$(new_units "$d_units" "$l_units")"
+# L also uses the shared crate that D built first.
+l_units="$(printf '%s\n%s\n' "$l_units" "$(grep '^fixture-shared-' <<<"$all_units")" | sed '/^$/d' | sort -u)"
+nested="$tgt/nested-target"
+cargo_in "$co_l" "$nested" build -q >>"$log_file" 2>&1 || log "nested build failed"
+nested_units="$(units_of "$nested")"
+remember_units "$tgt"
+remember_units "$nested"
+(cd / && CARGO_TARGET_DIR="$nested" exec sleep 300) &
+holders+=("$!")
+shift_time 3
+status="$(run_pruner --target="$tgt" --cap=0)"
+ok="yes"
+detail=""
+[[ "$status" == 0 ]] || {
+  ok="no"
+  detail="expected exit 0, got $status"
+}
+[[ -n "$l_units" && -n "$d_units" && -n "$nested_units" ]] || {
+  ok="no"
+  detail="$detail; a session built no units (L: $(wc -w <<<"$l_units"), D: $(wc -w <<<"$d_units"), nested: $(wc -w <<<"$nested_units"))"
+}
+for u in $l_units; do
+  missing="$(unit_missing "$tgt" "$u")"
+  [[ -z "$missing" ]] || {
+    ok="no"
+    detail="$detail; pruned a unit of a live suite: ${missing}"
+  }
+done
+for u in $nested_units; do
+  missing="$(unit_missing "$nested" "$u")"
+  [[ -z "$missing" ]] || {
+    ok="no"
+    detail="$detail; pruned a unit of the target a live CARGO_TARGET_DIR names: nested-target/${missing}"
+  }
+done
+for u in $d_units; do
+  grep -qx "$u" <<<"$l_units" && continue
+  unit_gone "$tgt" "$u" || {
+    ok="no"
+    detail="$detail; ${u} of the dead session survived"
+  }
+done
+# L's tests still run, and nothing is rebuilt for them.
+rerun="$(cargo_in "$co_l" "$tgt" test -v 2>&1)"
+log "--- case 4: L's cargo test -v after pruning"
+log "$rerun"
+if grep -Eq '^ *Compiling ' <<<"$rerun"; then
+  ok="no"
+  detail="$detail; the live session's tests had to be rebuilt"
+fi
+grep -q 'test result: ok' <<<"$rerun" || {
+  ok="no"
+  detail="$detail; the live session's tests did not pass after pruning"
+}
+
+# The live suite ends without recording (killed); a running cargo holds the
+# profile's lock.
+pkill -P "$l_pid" 2>/dev/null
+kill "$l_pid" 2>/dev/null
+wait "$l_pid" 2>/dev/null
+(cd / && exec python3 -c 'import fcntl, sys, time
+f = open(sys.argv[1]); fcntl.flock(f, fcntl.LOCK_EX); open(sys.argv[2], "w").close(); time.sleep(300)' \
+  "$tgt/debug/.cargo-lock" "$work/lock-taken") &
+lock_pid=$!
+holders+=("$lock_pid")
+# shellcheck disable=SC2016 # evaluated by wait_for
+wait_for 5 '[[ -e "$work/lock-taken" ]]' || log "the lock holder never took the lock"
+shift_time 3
+status="$(run_pruner --target="$tgt" --cap=0)"
+deferred_out="$(cat "$work/out")"
+for u in $l_units; do
+  missing="$(unit_missing "$tgt" "$u")"
+  [[ -z "$missing" ]] || {
+    ok="no"
+    detail="$detail; pruned ${missing} while a cargo held the profile's .cargo-lock"
+  }
+done
+grep -qi 'defer' <<<"$deferred_out" || {
+  ok="no"
+  detail="$detail; the held .cargo-lock was not reported as deferring the profile"
+}
+kill "$lock_pid" 2>/dev/null
+wait "$lock_pid" 2>/dev/null
+status="$(run_pruner --target="$tgt" --cap=0)"
+pruned_after=0
+for u in $l_units; do
+  unit_gone "$tgt" "$u" && pruned_after=$((pruned_after + 1))
+done
+((pruned_after > 0)) || {
+  ok="no"
+  detail="$detail; once the session and the lock were gone, its units were still not pruned"
+}
+# With no suite live any more, only the live CARGO_TARGET_DIR still keeps the
+# nested target dir: the first check above could pass on L's stamp alone,
+# since the nested build ran while L's suite was live.
+for u in $nested_units; do
+  missing="$(unit_missing "$nested" "$u")"
+  [[ -z "$missing" ]] || {
+    ok="no"
+    detail="$detail; with no suite live, pruned a unit of the target a live CARGO_TARGET_DIR names: nested-target/${missing}"
+  }
+done
+check "pruning_never_removes_a_target_another_live_session_uses" "$ok" "${detail#; }"
+kill_holders
+
+# ── Case 5: pruning stays inside the target root ──────────────────────────
+# Unit-shaped symlinks inside the target point outside it: a deps file, a
+# build dir, a fingerprint dir, an incremental dir, and a whole profile dir.
+# None may be followed or removed, and nothing outside may change. A --target
+# spelled with `..` components, or one that is itself a symlink to a
+# target-shaped dir outside the root, is refused.
+tgt="$root/6666666666666666"
+co_p="$(make_checkout p 8)"
+run_suite "$co_p" "$tgt" p-1 "${HUGE_CAP[@]}"
+p_units="$(units_of "$tgt")"
+outside="$work/outside"
+mkdir -p "$outside/build-dir" "$outside/fp" "$outside/inc/s-1" "$outside/profile/.fingerprint/evil-0000000000000005" "$outside/profile/deps"
+echo precious >"$outside/precious.rlib"
+echo precious >"$outside/build-dir/file"
+echo precious >"$outside/fp/lib-evil"
+echo precious >"$outside/inc/s-1/file"
+echo precious >"$outside/profile/deps/libevil-0000000000000005.rlib"
+echo precious >"$outside/profile/.fingerprint/evil-0000000000000005/lib-evil"
+ln -s "$outside/precious.rlib" "$tgt/debug/deps/libevil-0000000000000001.rlib"
+ln -s "$outside/build-dir" "$tgt/debug/build/evil-0000000000000002"
+ln -s "$outside/fp" "$tgt/debug/.fingerprint/evil-0000000000000003"
+ln -s "$outside/inc" "$tgt/debug/incremental/evil-0000000000000004"
+ln -s "$outside/profile" "$tgt/symlinked-profile"
+# A target-shaped dir outside the root, reachable only through `..` or a link.
+decoy="$outside/cargo-target/7777777777777777"
+mkdir -p "$decoy/debug/.fingerprint/decoy-0000000000000006" "$decoy/debug/deps"
+echo precious >"$decoy/debug/.fingerprint/decoy-0000000000000006/lib-decoy"
+echo precious >"$decoy/debug/deps/libdecoy-0000000000000006.rlib"
+ln -s "$decoy" "$root/8888888888888888"
+shift_time 3
+precious_before="$(cd "$outside" && find . -printf '%y %p %s\n' | sort | md5sum)"
+status="$(run_pruner --target="$tgt" --cap=0)"
+dotdot_status="$(run_pruner --target="$tgt/../../outside/cargo-target/7777777777777777" --cap=0)"
+link_status="$(run_pruner --target="$root/8888888888888888" --cap=0)"
+precious_after="$(cd "$outside" && find . -printf '%y %p %s\n' | sort | md5sum)"
+ok="yes"
+detail=""
+[[ "$status" == 0 ]] || {
+  ok="no"
+  detail="expected exit 0, got $status"
+}
+[[ "$precious_before" == "$precious_after" ]] || {
+  ok="no"
+  detail="$detail; something outside the target root changed"
+}
+for l in debug/deps/libevil-0000000000000001.rlib debug/build/evil-0000000000000002 \
+  debug/.fingerprint/evil-0000000000000003 debug/incremental/evil-0000000000000004 symlinked-profile; do
+  [[ -L "$tgt/$l" ]] || {
+    ok="no"
+    detail="$detail; removed the symlink $l"
+  }
+done
+[[ "$dotdot_status" == 2 ]] || {
+  ok="no"
+  detail="$detail; a --target with .. components was not refused (exit $dotdot_status)"
+}
+[[ "$link_status" == 2 ]] || {
+  ok="no"
+  detail="$detail; a --target that is a symlink out of the root was not refused (exit $link_status)"
+}
+pruned_p=0
+for u in $p_units; do
+  unit_gone "$tgt" "$u" && pruned_p=$((pruned_p + 1))
+done
+((pruned_p > 0)) || {
+  ok="no"
+  detail="$detail; no unit of the old revision was pruned, so the case proves nothing"
+}
+check "pruning_stays_inside_the_target_root" "$ok" "${detail#; }"
+
+# ── Case 6: units unused for M days are pruned, under the cap ─────────────
+# #692: the live dirs of the fleet held `debug/deps` and `debug/build` entries
+# nothing had used for days, under a cap they never reached. With
+# --max-unused-days a unit whose last use (rule 3) is older than that is
+# pruned even when the profile is within its cap, cargo-sweep style. Revision
+# "old" builds, five days pass, revision "new" builds and finds the shared
+# crate fresh: the shared crate's files are five days old by mtime, but the new
+# revision links it, and that dependency edge keeps it in use. Only the old
+# revision's own units may go.
+tgt="$root/aaaaaaaaaaaaaaaa"
+co_old="$(make_checkout age-old 61)"
+cargo_in "$co_old" "$tgt" build -q >>"$log_file" 2>&1 || log "cargo build failed in $co_old"
+units_old="$(units_of "$tgt")"
+shift_time $((5 * 24))
+co_new="$(make_checkout age-new 62)"
+cargo_in "$co_new" "$tgt" build -q >>"$log_file" 2>&1 || log "cargo build failed in $co_new"
+units_all="$(units_of "$tgt")"
+units_new="$(new_units "$units_old" "$units_all")"
+units_shared="$(grep '^fixture-shared-' <<<"$units_old")"
+units_old_only="$(grep -v '^fixture-shared-' <<<"$units_old")"
+remember_units "$tgt"
+log "--- case 6: old $(wc -l <<<"$units_old") unit(s), new $(wc -l <<<"$units_new"), shared: $(tr '\n' ' ' <<<"$units_shared")"
+ok="yes"
+detail=""
+if [[ -z "$units_shared" || -z "$units_old_only" || -z "$units_new" ]]; then
+  ok="no"
+  detail="the fixture has no shared, old-only or new units, so this case proves nothing"
+fi
+# The premise: the shared crate was not rebuilt, so only the edge keeps it.
+for u in $units_shared; do
+  grep -qx "$u" <<<"$units_new" && {
+    ok="no"
+    detail="$detail; the new revision rebuilt the shared unit $u"
+  }
+done
+status="$(run_pruner --target="$tgt" "${HUGE_CAP[@]}" --max-unused-days=3)"
+[[ "$status" == "0" ]] || {
+  ok="no"
+  detail="$detail; expected exit 0, got $status"
+}
+for u in $units_old_only; do
+  unit_gone "$tgt" "$u" || {
+    ok="no"
+    detail="$detail; the old revision's unit $u, unused for 5 days, survived"
+  }
+done
+for u in $units_shared $units_new; do
+  missing="$(unit_missing "$tgt" "$u")"
+  [[ -z "$missing" ]] || {
+    ok="no"
+    detail="$detail; pruned the used unit $u: $missing"
+  }
+done
+check "units_unused_past_max_unused_days_are_pruned_under_the_cap" "$ok" "${detail#; }"
+
+# ── Case 7: under the age rule, a live cargo defers its target ───────────
+# Running a test binary writes nothing, so a test run that rebuilt nothing --
+# `cargo nextest run` outside scripts/run-test-suite.sh, which records no
+# use -- leaves its binaries looking days unused, and between two binaries
+# none of them is held. So while a live cargo (`cargo`, `cargo-nextest`, ...)
+# builds into the target -- its CARGO_TARGET_DIR names it, or its cwd is in the
+# checkout whose workspace id the target carries -- --max-unused-days prunes
+# nothing there. An idle shell that merely carries CARGO_TARGET_DIR does not
+# defer it. The "cargo" here is a script named cargo that sleeps: a script's
+# process takes the script's name, which is what the process name is read
+# from. (A copy of `sleep` would not do: coreutils' multi-call binary picks
+# its program by name and exits at once as "cargo".)
+age_checkout="$work/checkouts/age-defer"
+mkdir -p "$age_checkout/crates/app"
+age_tgt="$root/$(printf '%s' "$(cd "$age_checkout" && pwd -P)" | sha256sum | cut -c1-16)"
+fakebin="$work/fakebin"
+mkdir -p "$fakebin"
+# `.cargo-wrapped` is nixpkgs' cargo behind its wrapProgram wrapper; its
+# arguments are ignored, so the `--target-dir` variant can pass cargo's own.
+for name in cargo cargo-nextest zsh .cargo-wrapped; do
+  printf '#!/bin/sh\nsleep 300\n' >"$fakebin/$name"
+  chmod +x "$fakebin/$name"
+done
+make_aged_target() {
+  local t
+  rm -rf "$age_tgt"
+  mkdir -p "$age_tgt/debug/.fingerprint/old-0123456789abcdef" "$age_tgt/debug/deps"
+  : >"$age_tgt/debug/.cargo-lock"
+  printf 'x\n' >"$age_tgt/debug/.fingerprint/old-0123456789abcdef/test-integration-test-old"
+  head -c 65536 /dev/urandom >"$age_tgt/debug/deps/old-0123456789abcdef"
+  t="$(($(date +%s) - 5 * 24 * 3600))"
+  find "$age_tgt" -exec touch -h -d "@$t" {} +
+}
+old_unit_left() { [[ -e "$age_tgt/debug/deps/old-0123456789abcdef" ]]; }
+ok="yes"
+detail=""
+for variant in env-cargo-nextest cwd-cargo env-cargo-lsof env-cargo-wrapped target-dir-argv idle-shell; do
+  make_aged_target
+  backend=""
+  case "$variant" in
+  env-cargo-nextest) (cd / && CARGO_TARGET_DIR="$age_tgt" exec "$fakebin/cargo-nextest" 300) & ;;
+  cwd-cargo) (cd "$age_checkout/crates/app" && exec env -u CARGO_TARGET_DIR -u CARGO_BUILD_TARGET_DIR "$fakebin/cargo" 300) & ;;
+  env-cargo-lsof)
+    (cd / && CARGO_BUILD_TARGET_DIR="$age_tgt" exec "$fakebin/cargo" 300) &
+    backend=lsof
+    ;;
+  env-cargo-wrapped) (cd / && CARGO_TARGET_DIR="$age_tgt" exec "$fakebin/.cargo-wrapped" 300) & ;;
+  target-dir-argv) (cd / && exec env -u CARGO_TARGET_DIR -u CARGO_BUILD_TARGET_DIR "$fakebin/cargo" nextest run --target-dir "$age_tgt") & ;;
+  idle-shell) (cd / && CARGO_TARGET_DIR="$age_tgt" exec "$fakebin/zsh" 300) & ;;
+  esac
+  holders+=("$!")
+  sleep 0.3
+  status="$(AH_CARGO_TARGET_HOLDERS="$backend" run_pruner --target="$age_tgt" "${HUGE_CAP[@]}" --max-unused-days=3)"
+  log "--- case 7 ($variant) exit=$status"
+  if [[ "$variant" == idle-shell ]]; then
+    ! old_unit_left || {
+      ok="no"
+      detail="$detail; an idle shell carrying CARGO_TARGET_DIR kept the age rule from pruning"
+    }
+  else
+    old_unit_left || {
+      ok="no"
+      detail="$detail; $variant: pruned a unit by age while a live cargo used the target"
+    }
+    grep -q "live cargo" "$work/out" || {
+      ok="no"
+      detail="$detail; $variant: the deferral was not reported"
+    }
+  fi
+  kill_holders
+done
+check "a_live_cargo_defers_age_pruning_of_its_target" "$ok" "${detail#; }"
+
+# ── Result ────────────────────────────────────────────────────────────────
+if ((failures == 0)); then
+  echo "prune-cargo-target-units-test: ${case_count} case(s) passed"
+  exit 0
+fi
+
+echo "prune-cargo-target-units-test: ${failures} of ${case_count} case(s) FAILED" >&2
+echo "  full output: $log_file ($(wc -c <"$log_file" | tr -d ' ') bytes)" >&2
+grep '^FAIL ' "$log_file" >&2
+exit 1

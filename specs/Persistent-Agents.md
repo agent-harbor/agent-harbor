@@ -7,8 +7,10 @@ last_updated: 2026-10-12
 
 <!-- cspell:words fixpoint -->
 
-> **Status:** ☐ Proposed. Instances: the [Coordinator](Coordinator-Agent.md) and the
-> [Spec Index agent](Spec-Index-Agent.md).
+> **Status:** ☐ Proposed. Instances: the [Spec Index agent](Spec-Index-Agent.md), the
+> [fleet manager](Manager-Agent.md#the-fleet-manager), and
+> [ad-hoc oracles](#ad-hoc-instances). The [Coordinator](Coordinator-Agent.md) was
+> specified as the first accumulating instance and is superseded by the fleet manager.
 
 ## Summary
 
@@ -22,38 +24,57 @@ and specified here.
 An instance is declared by an Extension's `[[persistent_agents]]` part
 ([Extensions](Extensions.md#persistent_agents)), usually shipped as an
 [enabled practice](Enabled-Practices.md), and maintained by the server
-(see [Lifecycle](#lifecycle)).
+(see [Lifecycle](#lifecycle)). Two kinds of instance are not declared by a part: the
+fleet manager, which the server maintains under `[fleet_manager]`, and
+[ad-hoc instances](#ad-hoc-instances), which a fleet manager starts and retires.
 
 ## Two Ways to Hold Context
 
-| Kind             | Context is                                                   | Kept current by                           | Bounded by                                         | Instance                            |
-| ---------------- | ------------------------------------------------------------ | ----------------------------------------- | -------------------------------------------------- | ----------------------------------- |
-| **Accumulating** | the history of a feed the agent consumed                     | delivering new events as ordinary turns   | compaction at a token budget                       | [Coordinator](Coordinator-Agent.md) |
-| **Materialized** | a synthetic session that read one artifact, plus an edit log | appending synthetic edits of the artifact | a size budget on the artifact and periodic rebuild | [Spec Index](Spec-Index-Agent.md)   |
+| Kind                    | Context is                                                                            | Kept current by                                                                   | Bounded by                                                                             | Instance                                                                                                                       |
+| ----------------------- | ------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| **Three-Group Rolling** | three external file groups (Workspace Index, Manager Behavior Files, Manager Journal) | a new session spawned per event, seeded in a fixed append-only order (2026-11-13) | **zero-compaction rolling restart** shifting the seed's journal baseline (`FM-AREQ24`) | [Fleet & campaign managers](Manager-Agent.md#the-managers-three-part-context-live-monitor-deltas-and-zero-compaction-rollover) |
+| **Accumulating**        | the history of a feed the agent consumed                                              | delivering new events as ordinary turns                                           | compaction at a token budget                                                           | Ad-hoc feed-consuming oracles                                                                                                  |
+| **Materialized**        | a synthetic session that read one artifact, plus an edit log                          | appending synthetic edits of the artifact                                         | a size budget on the artifact and periodic rebuild                                     | Ad-hoc artifact oracles ([Spec Index](Spec-Index-Agent.md) when standalone)                                                    |
+
+A **Three-Group Rolling** manager session combines the best of both worlds (`FM-AREQ22`..`FM-AREQ25`):
+all durable state lives on disk in the workspace root repository (which follows the
+`-pm` / `spec` always-latest branch model, `mainline = "latest"`) across the Workspace
+Index (`workspace-index-path`, default `.ah/workspace-index.md`), Manager Behavior Files
+(`AGENTS.md`, `.ah/manager/*.md`, `.ah/autonomy.md`), and timestamped Org-mode Manager
+Journal files under the configurable `manager-journal-dir` (default `.ah/manager-journal`
+at `<manager-journal-dir>/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-<slug>.org` plus
+`<manager-journal-dir>/standing-state.org`). While running, `ah agent monitor`
+delivers delta updates for all three file groups in-context; when `context-token-budget` is
+reached, the server never runs lossy LLM `/compact` — it simply starts a fresh session loaded
+with the latest Workspace Index, Manager Behavior Files, and the trimmed tail of the Manager
+Journal, atomically moving the manager's handle.
 
 An accumulating agent's knowledge exists only in its context, so losing context
 loses knowledge. A materialized agent's knowledge is a file, so its session can be
 discarded and rebuilt from that file at any time; the session exists only to make
 asking cheap.
 
-## Session Identity: Aliases and Descriptions
+## Session Identity: Handles and Descriptions
 
-A persistent agent is addressed by an **alias** rather than by its session ID:
-`@coordinator`, `@spec-index`. The alias is declared by the part, is unique per
-workspace, and resolves wherever `ah session` accepts a `SESSION_ID`
-([CLI → Session aliases](CLI/session.md#planned-changes-session-aliases-descriptions-and-questions)).
-The server re-points an alias atomically when it replaces the session behind it —
-a materialized rebuild, or a reset — so callers never track session IDs. Every
-binding change is recorded.
-
+A persistent agent is addressed by its **handle**, written short, rather than by
+its session ID: `@coordinator`, `@spec-index`. The handle is the session's name,
+unique among the live sessions of its scope
+([Session-Handles.md](Session-Handles.md)). The part declares it, and it resolves
+wherever `ah session` accepts a `SESSION_ID` (SH-AREQ7). An earlier draft called
+this an alias; the `agent-upgrades` manager's 2026-11-06 decision D1 under R32
+made the alias and the handle one concept ("--name replaces the planned --alias,
+including Persistent-Agents.md"). When the server replaces the session behind a
+handle (a materialized rebuild, or a reset), it moves the handle to the
+replacement atomically (SH-AREQ5), so callers never track session IDs. Every move
+is recorded.
 The part also declares a one-line **description** ("Workspace overview and
 interventions", "Which specs matter for a task"), shown by `ah session list`
-beside the alias. Any session may be given an alias and a description at start;
+beside the handle. Any session may be given a name and a description at start;
 persistent agents are simply the sessions that always have them.
 
 ## Questions
 
-A question is an ordinary `ah session prompt` to the agent's alias. What happens to
+A question is an ordinary `ah session prompt` to the agent's handle. What happens to
 it depends on the session's **prompt mode**, fixed when the session starts:
 
 - `turn` (the default for ordinary sessions): the prompt is a normal turn and
@@ -70,8 +91,9 @@ agent — its feed events — are always ordinary turns.
 A fork is the persistent agent's common tactic, not an edge case: the agent's
 context is its product, so anything that would spend that context on one
 question's digression happens in a fork instead. Forks are also how a session is
-**seeded** from a persistent agent — a Manager can start as a fork of the
-Coordinator and begin already informed (see [Seeding a session](#seeding-a-session)).
+**seeded** from a persistent agent — a campaign manager can start as a fork of an
+oracle that already knows its domain and begin informed (see
+[Seeding a session](#seeding-a-session)).
 
 ### How a fork is made
 
@@ -99,7 +121,17 @@ prompt cache is read rather than rewritten. Per agent, in order of preference:
    native session file ending at the fork point and launches the agent over it,
    without restoring a filesystem snapshot. It covers agents that keep one
    native session file per session ID — Claude Code, Gemini CLI and Qwen Code.
-3. Driving a fork through an agent's terminal UI is not used.
+3. ☐ **A fork in TUI mode**
+   ([Manager Agent, FM-AREQ33](Manager-Agent.md#fm-areq33-manager-forks-can-run-in-an-agents-terminal-ui)).
+   Where the parent runs in its terminal UI, the fork runs in one too, so that
+   the multiplexer shows the TUI behind each fork. It is a new TUI process
+   started on the forked session, through the agent's own fork entry point: Claude
+   Code `claude --resume <id> --fork-session`, Codex `codex fork <id>`, agy
+   `ForkConversation` on its language server then `agy --conversation <new id>`.
+   Typing a fork command into the parent's own TUI is not used, since it
+   would change what the parent shows. Which of these reproduce the parent's
+   prefix is measured as for the other mechanisms
+   ([Manager Agent → How a Manager Session Is Made](Manager-Agent.md#how-a-manager-session-is-made-candidates-under-evaluation)).
 
 When the parent's running agent cannot fork in place — an ACP agent that
 neither advertises nor serves `session/fork` — the fallback depends on the agent
@@ -126,10 +158,15 @@ an empirical question settled by tests against real agent binaries, and recorded
 [Prompt Caching](3rd-Party-Agents/Prompt-Caching.md); the known prefix-breakers are
 listed there.
 
+☐ The Manager's per-event sessions use these mechanisms and others: a fresh
+spawn from the journal, an agy language-server fork, and a running baseline
+whose journal turns the proxy answers itself. They are candidates under
+evaluation in [Manager Agent → How a Manager Session Is Made](Manager-Agent.md#how-a-manager-session-is-made-candidates-under-evaluation).
+
 ### Seeding a session
 
-`ah session new --seed-from <ALIAS|SESSION_ID>`
-([CLI → Session aliases](CLI/session.md#planned-changes-session-aliases-descriptions-and-questions))
+`ah session new --seed-from <SESSION_ID>`
+([CLI → Session aliases](CLI/session.md#planned-changes-session-names-descriptions-and-questions))
 starts an ordinary, long-lived session whose history is a fork of the named
 session at its latest completed turn, made by the process or reconstruction
 mechanism above; an in-process fork is not used, because it lives only as long
@@ -137,9 +174,8 @@ as the parent's agent process. The seeded session has its own role, prompt mode,
 working directory and task, and its task arrives as its first prompt. Like a
 question's fork, it writes nothing to the parent. Seeding carries knowledge, not
 the parent's cache: a different role prompt or working directory is a
-prefix-breaker, so the seeded session's first request is a cache write. A Manager
-started this way from `@coordinator` begins informed, which is what the
-[Coordinator](Coordinator-Agent.md#forking) forks for.
+prefix-breaker, so the seeded session's first request is a cache write. A campaign
+manager started this way from a domain oracle begins informed.
 
 ## What a Persistent Agent May Assert
 
@@ -189,7 +225,7 @@ usual policy of compacting when nearly full is precisely wrong here: the ceiling
 _the window minus what a real fork needs_, not a fraction of the window.
 
 Every persistent agent's cost — its own turns, its forks, its rebuilds — is
-measured from provider usage data by the proxy, attributed by alias, and reported
+measured from provider usage data by the proxy, attributed by handle, and reported
 with cache reads and writes separately
 ([LLM Request Capture → Cost and cache accounting](LLM-Request-Capture.md#planned-changes-cost-and-cache-accounting)).
 
@@ -293,7 +329,7 @@ Rules:
   blocks appended between two questions would push the last cached prefix out of
   reach and turn the next question into a full cache write.
 - **Rebuild** — write a fresh synthetic session from the current artifact and
-  re-point the alias — when any of these holds:
+  move the handle — when any of these holds:
   - the cache has expired or been observed missing (from the proxy's cache
     accounting), since the next question pays a full write either way;
   - the edit log exceeds the part's `max_edit_percent` of the artifact's size,
@@ -309,6 +345,32 @@ Rules:
 - **A size budget on the artifact**, set by the instance, keeps every fork's
   inherited context small.
 
+## Ad-hoc Instances
+
+☐ A fleet manager may start a persistent agent without a practice when it sees the
+need: an expert on one subsystem that several campaigns keep asking about, or a
+reader of one long investigation that other agents should consult instead of
+repeating it ([Manager Agent → The fleet manager](Manager-Agent.md#the-fleet-manager)).
+
+```text
+ah session new --name <NAME> --description <TEXT> --prompt-mode fork \
+               --persistent [--feed workspace] [--seed-from <SESSION_ID>] \
+               [--context-token-budget <N>] <TASK>
+```
+
+- `--persistent` asks the server to keep the session under this spec's
+  [Lifecycle](#lifecycle): one session per handle, owned under the supervision lease,
+  woken by its feed if it has one, suspended rather than ended. Its owner is the
+  principal that started it, not a practice.
+- An accumulating ad-hoc instance requires `--context-token-budget`, by the same rule
+  that refuses an unbudgeted accumulating part; a materialized one is not offered
+  ad hoc.
+- `ah session list` marks it "ad-hoc oracle, started by <principal>"; its owner
+  retires it with `ah session stop @NAME`, which suspends it with its checkpoint as
+  retirement does for a practice-owned instance, and `--reset` discards it.
+- Its cost is attributed to its handle like any persistent agent's, so the operator can
+  see what each oracle costs against how often it is asked.
+
 ## Lifecycle
 
 For each instantiation scope in which its Extension is effective, the server
@@ -316,7 +378,7 @@ maintains **exactly one** session per persistent-agent part:
 
 - **Creation.** If no session is bound to the owner key, create one through the
   ordinary task path with a persisted launch intent and idempotency key, so a crash
-  during creation cannot produce a second session; then bind the alias.
+  during creation cannot produce a second session; then claim the handle.
 - **Single owner.** At most one server drives a persistent session, enforced by the
   session-supervision lease and fencing epoch; a heartbeat alone never implies
   ownership, and a takeover fences the previous owner first.
@@ -328,7 +390,7 @@ maintains **exactly one** session per persistent-agent part:
   interventions are deduplicated by event and recipient.
 - **Retirement.** When the owning Extension stops being effective, stop delivering,
   let the current turn finish, suspend the session with its checkpoint retained,
-  and leave the alias bound to the suspended session. Re-enabling resumes the same
+  and leave the handle with the suspended session. Re-enabling resumes the same
   session from the checkpoint. Only an explicit reset discards it.
 - **Pause.** A user may pause a persistent agent with `ah session pause @NAME`.
   While paused it receives no deliveries and is not rebuilt; unread events wait
@@ -361,7 +423,7 @@ sessions are listed as "managed by practice <title>" by `ah session list` and
 
 ## Acceptance Criteria
 
-- An alias resolves wherever a session ID is accepted, is listed with its
+- A handle resolves wherever a session ID is accepted, is listed with its
   description, and follows a rebuild atomically.
 - A fork-mode session answers `ah session prompt` from a fork whose first request
   reproduces the parent's prefix, and the parent's next request contains neither the
@@ -379,11 +441,11 @@ sessions are listed as "managed by practice <title>" by `ah session list` and
   request contains nothing from it.
 - A paused persistent agent receives no deliveries until resumed and still
   answers questions.
-- Cost per alias is reported with cache reads and writes separated.
+- Cost per handle is reported with cache reads and writes separated.
 
 ## Related Specifications
 
-- [Coordinator](Coordinator-Agent.md) and [Spec Index](Spec-Index-Agent.md) — instances
+- [Spec Index](Spec-Index-Agent.md) and the [fleet manager](Manager-Agent.md#the-fleet-manager) — instances; [Coordinator](Coordinator-Agent.md) — superseded
 - [Extensions → `[[persistent_agents]]`](Extensions.md#persistent_agents)
 - [Enabled Practices](Enabled-Practices.md)
 - [Server-Initiated Workflows](Server-Initiated-Workflows.md)

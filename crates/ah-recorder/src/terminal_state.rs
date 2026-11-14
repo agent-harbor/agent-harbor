@@ -132,15 +132,53 @@ impl ColumnIndex {
 }
 
 /// Terminal feature flags that track which input-affecting modes are active
+///
+/// The mouse tracking modes (`?9`, `?1000`, `?1002`, `?1003`) are handled by
+/// the vt100 parser itself and are read from its screen by
+/// [`TerminalState::term_features`]. The parser keeps a single current mouse
+/// *encoding*, so a program that enables both `?1006` and `?1005` would lose
+/// one of them there; [`TerminalState`] therefore tracks those two encodings
+/// as independent flags by scanning the PTY data itself
+/// ([`MouseEncodingModes`]). The parser does not know `?1015` (URXVT
+/// encoding) or `?1016` (SGR-pixel encoding); those reach the
+/// `unhandled_csi` callback and are tracked here
+/// (<https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h2-Mouse-Tracking>).
 #[derive(Debug, Clone, Default)]
 pub struct TermFeatures {
     pub mouse_1000: bool, // click
     pub mouse_1002: bool, // button-motion
     pub mouse_1003: bool, // any-motion
+    /// `?1005`: UTF-8 mouse encoding.
+    pub utf8_mouse_1005: bool,
+    /// `?1006`: SGR mouse encoding (`CSI < b ; x ; y M/m`).
     pub sgr_mouse_1006: bool,
+    /// `?1015`: URXVT mouse encoding (`CSI 32+b ; x ; y M`).
+    pub urxvt_mouse_1015: bool,
+    /// `?1016`: SGR mouse encoding with pixel coordinates.
+    pub sgr_pixel_mouse_1016: bool,
     pub focus_1004: bool,
     pub bracketed_paste_2004: bool,
     pub app_cursor_1: bool, // DECCKM
+    /// The cursor shape the program last selected with DECSCUSR
+    /// (`CSI Ps SP q`): its parameter `Ps`, 0 (the terminal's default shape)
+    /// until it selects one and again after a soft reset (DECSTR, `CSI ! p`).
+    /// The vt100 parser does not model the shape; it is tracked from the
+    /// `unhandled_csi` callback
+    /// (<https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h3-Functions-using-CSI-_-ordered-by-the-final-character_s_>).
+    pub cursor_shape: u16,
+}
+
+/// A program's terminal cursor ([`TerminalState::program_cursor`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ProgramCursor {
+    /// The cursor's row on the program's screen (0-based).
+    pub row: u16,
+    /// The cursor's column (0-based).
+    pub col: u16,
+    /// Whether the program shows the cursor (DECTCEM, `CSI ? 25 h/l`).
+    pub visible: bool,
+    /// The DECSCUSR parameter of the shape it selected (0: the default).
+    pub shape: u16,
 }
 
 /// No-op callbacks implementation for vt100 parser when no PTY interaction is needed
@@ -195,11 +233,34 @@ impl vt100::Callbacks for TermCallbacks {
                             1003 => feats.mouse_1003 = set,
                             1004 => feats.focus_1004 = set,
                             1006 => feats.sgr_mouse_1006 = set,
+                            1015 => feats.urxvt_mouse_1015 = set,
+                            1016 => feats.sgr_pixel_mouse_1016 = set,
                             2004 => feats.bracketed_paste_2004 = set,
                             _ => {}
                         }
                     }
                 }
+            }
+            return;
+        }
+
+        // DECSCUSR, `CSI Ps SP q`: the cursor shape. A parameter xterm does
+        // not define (above 6) is ignored, as a terminal ignores it.
+        if i1 == Some(b' ') && i2.is_none() && action == 'q' {
+            let ps = params.first().and_then(|p| p.first().copied()).unwrap_or(0);
+            if ps <= 6 {
+                if let Ok(mut feats) = self.feats.lock() {
+                    feats.cursor_shape = ps;
+                }
+            }
+            return;
+        }
+
+        // DECSTR, `CSI ! p` (soft terminal reset): the cursor shape returns to
+        // the terminal's default.
+        if i1 == Some(b'!') && i2.is_none() && action == 'p' {
+            if let Ok(mut feats) = self.feats.lock() {
+                feats.cursor_shape = 0;
             }
             return;
         }
@@ -215,6 +276,28 @@ impl vt100::Callbacks for TermCallbacks {
                     (self.write_reply)(reply.as_bytes());
                 }
             }
+        }
+    }
+}
+
+/// A line of the frame scrollback as the vt100 formatter wrote it, with the
+/// column count of the screen it was formatted from. The terminal can be
+/// resized after the line was captured, and the line keeps its own width: a
+/// consumer that parses it again needs a parser at least that wide, or the
+/// line wraps there and its start is lost
+/// (`issues/2026-11-09-the-session-viewers-line-parser-panics-on-a-row-wider-than-1000-columns.org`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FormattedLine {
+    bytes: Vec<u8>,
+    cols: u16,
+}
+
+impl FormattedLine {
+    /// Row `row` (a global index: scrollback, then visible rows) of `screen`.
+    fn of_row(screen: &vt100::Screen, row: usize) -> Self {
+        Self {
+            bytes: screen.row_by_global_index_formatted(row),
+            cols: screen.size().1,
         }
     }
 }
@@ -258,8 +341,11 @@ pub struct TerminalState {
     /// in this buffer, preserving ANSI formatting.
     ///
     /// The buffer grows as the TUI app redraws. Consecutive duplicate frames are suppressed
-    /// to avoid wasting memory on cursor-blink or status-bar-only refreshes.
-    frame_scrollback_formatted: Vec<Vec<u8>>,
+    /// to avoid wasting memory on cursor-blink or status-bar-only refreshes. Its lines
+    /// precede the parser's scrollback, in the absolute numbering as in time, and count
+    /// toward the same cap ([`Self::scrollback_cap`]): the oldest frame lines are
+    /// discarded first (`specs/ah-agent-record.md` section 7.7).
+    frame_scrollback_formatted: Vec<FormattedLine>,
     /// Plain-text version of frame_scrollback for text-mode callers.
     frame_scrollback_plain: Vec<String>,
     /// Last captured (trimmed) screen frame, stored for overlap detection.
@@ -270,7 +356,233 @@ pub struct TerminalState {
     /// append the non-overlapping "new" lines to avoid massive duplication.
     last_captured_frame_plain: Option<Vec<String>>,
     /// Formatted (ANSI) version of `last_captured_frame_plain`.
-    last_captured_frame_formatted: Option<Vec<Vec<u8>>>,
+    last_captured_frame_formatted: Option<Vec<FormattedLine>>,
+    /// The main screen as it was when the program switched to the alternate
+    /// screen, as bytes that redraw it (its visible contents, then its cursor
+    /// position), or `None` while the program is on the main screen.
+    ///
+    /// The alternate-screen switches are stripped (see [`Self::process_data`]),
+    /// so everything a program draws there lands on the one screen the parser
+    /// has. A program that leaves the alternate screen expects a terminal to
+    /// show the main screen again: agy, for one, draws its sign-in interstitial
+    /// ("You are currently not signed in. Signing in...") on the alternate
+    /// screen and its session on the main screen after leaving it. The leave
+    /// therefore redraws this saved main screen, so what was drawn on the
+    /// alternate screen does not stay visible under the program's next output
+    /// (`specs/ah-agent-record.md` § 7.2).
+    main_screen_before_alternate: Option<SavedMainScreen>,
+    /// The mouse encodings `?1005` and `?1006` the program has enabled, each
+    /// on its own (the parser keeps only the last one set).
+    mouse_encodings: MouseEncodingModes,
+    /// How many lines may be held above the screen: the parser's scrollback
+    /// and the frame scrollback together (`specs/ah-agent-record.md` section 7.7).
+    scrollback_cap: usize,
+    /// Frame scrollback lines discarded to keep within [`Self::scrollback_cap`].
+    /// They are the oldest lines of the session, so they count among the lines
+    /// that dropped off the top (see [`Self::lines_dropped`]).
+    frame_lines_dropped: usize,
+    /// Finds each full reset (`ESC c`) in the bytes the parser is fed, so the
+    /// held lines can be kept across it ([`Self::keep_held_lines_across_full_reset`]).
+    full_reset_scan: FullResetScan,
+    /// The start of an alternate-screen switch at the end of the last PTY
+    /// read, held back until the next read completes it or shows it is
+    /// something else ([`Self::process_data`]).
+    alternate_screen_pending: Vec<u8>,
+    /// The gutter the program keeps at the edges of its screen, measured on
+    /// each full redraw (each frame boundary, the screen then holding the
+    /// finished previous frame) and on each resize
+    /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ5; see
+    /// [`crate::screen_gutter`]).
+    gutter: crate::screen_gutter::GutterTracker,
+}
+
+/// Finds a full reset (RIS, `ESC c`) where the parser performs one, across
+/// the PTY reads that split it.
+///
+/// The parser (`vte`) enters its escape state on every `ESC`, whatever it was
+/// parsing: an `ESC` ends a CSI or DCS sequence and an OSC or APC string. In
+/// the escape state it executes C0 controls and ignores `DEL` and bytes from
+/// 0x80 without leaving it, `CAN` and `SUB` cancel it, and any other byte ends
+/// it; `c` ends it as RIS, which the vt100 fork performs by replacing its
+/// screen (and its count of dropped lines) with a new one. A `c` that follows
+/// an intermediate byte (`ESC # c`), or that is a sequence's final byte or a
+/// string's content, is not a reset. Nor is a `c` after an 8-bit CSI (0x9b):
+/// `vte` executes 0x9b as a C1 control and stays in its ground state.
+/// (<https://vt100.net/emu/dec_ansi_parser>,
+/// <https://vt100.net/docs/vt510-rm/RIS.html>)
+#[derive(Debug, Clone, Default)]
+struct FullResetScan {
+    /// The parser is in its escape state, with no intermediate bytes.
+    escape: bool,
+}
+
+impl FullResetScan {
+    /// Scan one byte the parser is about to be fed; `true` when the parser
+    /// will perform a full reset on it.
+    fn completes_full_reset(&mut self, byte: u8) -> bool {
+        match byte {
+            0x1b => {
+                self.escape = true;
+                false
+            }
+            _ if !self.escape => false,
+            b'c' => {
+                self.escape = false;
+                true
+            }
+            0x18 | 0x1a => {
+                self.escape = false;
+                false
+            }
+            0x00..=0x1f | 0x7f..=0xff => false,
+            _ => {
+                self.escape = false;
+                false
+            }
+        }
+    }
+}
+
+/// The alternate-screen switches [`split_alternate_screen_sequences`] finds.
+const ALTERNATE_SCREEN_SWITCHES: [&[u8]; 6] = [
+    b"\x1b[?1049h",
+    b"\x1b[?1049l",
+    b"\x1b[?47h",
+    b"\x1b[?47l",
+    b"\x1b[?1047h",
+    b"\x1b[?1047l",
+];
+
+/// The length of the start of an alternate-screen switch that `data` ends
+/// with (`ESC`, `ESC [`, ... `ESC [ ? 1049`), or 0.
+fn incomplete_alternate_screen_switch_len(data: &[u8]) -> usize {
+    let longest = ALTERNATE_SCREEN_SWITCHES.iter().map(|s| s.len()).max().unwrap_or(0);
+    let from = data.len().saturating_sub(longest - 1);
+    let Some(esc) = data[from..].iter().rposition(|&b| b == 0x1b) else {
+        return 0;
+    };
+    let tail = &data[from + esc..];
+    if ALTERNATE_SCREEN_SWITCHES
+        .iter()
+        .any(|switch| switch.len() > tail.len() && switch.starts_with(tail))
+    {
+        tail.len()
+    } else {
+        0
+    }
+}
+
+/// The mouse report encodings `?1005` (UTF-8) and `?1006` (SGR) a program has
+/// enabled, tracked as independent flags.
+///
+/// The vt100 parser handles both modes itself (they never reach the
+/// `unhandled_csi` callback) but keeps one current encoding, the last one set,
+/// and a reset of the other one leaves it at the default. A program that
+/// enables several encodings asks for the most capable one it knows, so the
+/// live recorder prefers SGR, then URXVT, then UTF-8
+/// (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ8); that needs each flag. This
+/// scans the PTY data for `CSI ? Pm h` / `CSI ? Pm l`, keeping an incomplete
+/// sequence at the end of one chunk until the next
+/// (<https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h2-Mouse-Tracking>).
+#[derive(Debug, Clone, Default)]
+struct MouseEncodingModes {
+    utf8_1005: bool,
+    sgr_1006: bool,
+    /// The start of a DEC private mode sequence cut off at the end of the last
+    /// chunk.
+    pending: Vec<u8>,
+}
+
+/// The longest incomplete `CSI ? Pm` kept for the next chunk; a longer one is
+/// not a mode change any program sends and is dropped.
+const MAX_PENDING_DEC_MODE_BYTES: usize = 64;
+
+/// How a DEC private mode sequence starting at an ESC parses.
+enum DecModeScan<'a> {
+    /// `CSI ? Pm h|l`: its length, whether it sets, and its parameter bytes.
+    Complete {
+        len: usize,
+        set: bool,
+        params: &'a [u8],
+    },
+    /// A prefix of one, cut off by the end of the data.
+    Incomplete,
+    /// Not a DEC private mode set/reset.
+    Other,
+}
+
+impl MouseEncodingModes {
+    /// Scan a chunk of PTY data.
+    fn scan(&mut self, data: &[u8]) {
+        if self.pending.is_empty() {
+            let tail = self.scan_complete(data);
+            self.keep_pending(&data[tail..]);
+        } else {
+            let mut joined = std::mem::take(&mut self.pending);
+            joined.extend_from_slice(data);
+            let tail = self.scan_complete(&joined);
+            self.keep_pending(&joined[tail..]);
+        }
+    }
+
+    /// Apply every complete DEC private mode change in `data`; return where an
+    /// incomplete one at its end starts (`data.len()` when there is none).
+    fn scan_complete(&mut self, data: &[u8]) -> usize {
+        let mut i = 0;
+        while i < data.len() {
+            if data[i] != 0x1b {
+                i += 1;
+                continue;
+            }
+            match Self::parse(&data[i..]) {
+                DecModeScan::Complete { len, set, params } => {
+                    for param in params.split(|&b| b == b';') {
+                        match param {
+                            b"1005" => self.utf8_1005 = set,
+                            b"1006" => self.sgr_1006 = set,
+                            _ => {}
+                        }
+                    }
+                    i += len;
+                }
+                DecModeScan::Incomplete => return i,
+                DecModeScan::Other => i += 1,
+            }
+        }
+        data.len()
+    }
+
+    /// Parse the sequence at the start of `bytes`, which starts with ESC.
+    fn parse(bytes: &[u8]) -> DecModeScan<'_> {
+        const INTRODUCER: &[u8] = b"\x1b[?";
+        let prefix = bytes.len().min(INTRODUCER.len());
+        if bytes[..prefix] != INTRODUCER[..prefix] {
+            return DecModeScan::Other;
+        }
+        if bytes.len() < INTRODUCER.len() {
+            return DecModeScan::Incomplete;
+        }
+        let params_end = bytes[INTRODUCER.len()..]
+            .iter()
+            .position(|&b| !(b.is_ascii_digit() || b == b';'))
+            .map(|n| n + INTRODUCER.len());
+        match params_end {
+            None => DecModeScan::Incomplete,
+            Some(end) if bytes[end] == b'h' || bytes[end] == b'l' => DecModeScan::Complete {
+                len: end + 1,
+                set: bytes[end] == b'h',
+                params: &bytes[INTRODUCER.len()..end],
+            },
+            Some(_) => DecModeScan::Other,
+        }
+    }
+
+    fn keep_pending(&mut self, tail: &[u8]) {
+        self.pending.clear();
+        if tail.len() <= MAX_PENDING_DEC_MODE_BYTES {
+            self.pending.extend_from_slice(tail);
+        }
+    }
 }
 
 impl TerminalState {
@@ -297,7 +609,28 @@ impl TerminalState {
             frame_scrollback_plain: Vec::new(),
             last_captured_frame_plain: None,
             last_captured_frame_formatted: None,
+            main_screen_before_alternate: None,
+            mouse_encodings: MouseEncodingModes::default(),
+            scrollback_cap: scrollback,
+            frame_lines_dropped: 0,
+            full_reset_scan: FullResetScan::default(),
+            alternate_screen_pending: Vec::new(),
+            gutter: crate::screen_gutter::GutterTracker::default(),
         }
+    }
+
+    /// The gutter the program keeps at the edges of its screen, once the same
+    /// value has been measured on two consecutive full redraws or resizes;
+    /// `None` before (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ5).
+    pub fn measured_gutter(&self) -> Option<crate::screen_gutter::Gutter> {
+        self.gutter.applied()
+    }
+
+    /// Measure the gutter of the screen as it stands
+    /// ([`Self::measured_gutter`]).
+    fn measure_gutter(&mut self) {
+        let measured = crate::screen_gutter::measure_screen_gutter(self.parser.screen());
+        self.gutter.observe(measured);
     }
 
     /// Process PTY data through the vt100 parser.
@@ -308,7 +641,12 @@ impl TerminalState {
     /// Without this, scrolling in the session viewer would be impossible because the
     /// alternate screen buffer has no scrollback — `used_scrollback_lines()` returns 0.
     ///
-    /// This is the same technique tmux uses with its `alternate-screen off` option.
+    /// This is the same technique tmux uses with its `alternate-screen off` option,
+    /// with one difference: leaving the alternate screen redraws the main screen as
+    /// it was when the program switched away from it (as a terminal shows it), after
+    /// capturing the alternate screen's last frame into the frame scrollback. A
+    /// switch is therefore stripped but not ignored; see
+    /// [`Self::main_screen_before_alternate`].
     ///
     /// Additionally, for cursor-addressed TUI apps (which never produce natural scrollback),
     /// we detect full-screen redraws and capture the current screen content before the redraw
@@ -316,8 +654,168 @@ impl TerminalState {
     /// through past frames of TUI output.
     ///
     /// Reference: https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h3-Functions-using-CSI-_-ordered-by-the-character_s_
+    ///
+    /// A switch is recognised wherever the PTY reads cut it: the start of one
+    /// at the end of `data` is held back until the next call completes it or
+    /// shows it is something else.
     pub fn process_data(&mut self, data: &[u8]) {
-        let filtered = strip_alternate_screen_sequences(data);
+        self.mouse_encodings.scan(data);
+        let joined;
+        let data = if self.alternate_screen_pending.is_empty() {
+            data
+        } else {
+            let mut pending = std::mem::take(&mut self.alternate_screen_pending);
+            pending.extend_from_slice(data);
+            joined = pending;
+            &joined[..]
+        };
+        let held = incomplete_alternate_screen_switch_len(data);
+        let (data, tail) = data.split_at(data.len() - held);
+        self.alternate_screen_pending.extend_from_slice(tail);
+        for segment in split_alternate_screen_sequences(data) {
+            match segment {
+                AlternateScreenSegment::Data(bytes) => self.process_program_data(bytes),
+                AlternateScreenSegment::Enter => self.enter_alternate_screen(),
+                AlternateScreenSegment::Leave => self.leave_alternate_screen(),
+            }
+        }
+        self.enforce_scrollback_cap();
+    }
+
+    /// Discard the oldest frame scrollback lines while the lines held above the
+    /// screen (frame scrollback plus the parser's scrollback) exceed the cap.
+    ///
+    /// Frames are captured only while the parser has no scrollback of its own,
+    /// so every frame line is older than every parser scrollback line. Dropping
+    /// frame lines first therefore discards only the oldest lines, and by the
+    /// time the parser drops lines itself (its scrollback is full) no frame line
+    /// is left: the held lines stay one contiguous absolute range starting at
+    /// [`Self::first_line_index_in_memory`].
+    fn enforce_scrollback_cap(&mut self) {
+        let room = self.scrollback_cap.saturating_sub(self.parser.screen().used_scrollback_lines());
+        let excess = self.frame_scrollback_plain.len().saturating_sub(room);
+        if excess == 0 {
+            return;
+        }
+        self.frame_scrollback_plain.drain(..excess);
+        self.frame_scrollback_formatted.drain(..excess);
+        self.frame_lines_dropped += excess;
+    }
+
+    /// [`Self::process_data`] for bytes without alternate-screen switches:
+    /// split them at each full reset (`ESC c`) and keep the held lines across
+    /// it before the parser performs it. Each piece then goes through the
+    /// frame capture on its own, so a reset starts it afresh (the parser's
+    /// scrollback is empty again) wherever the PTY reads were split.
+    fn process_program_data(&mut self, data: &[u8]) {
+        if !self.full_reset_scan.escape && !data.contains(&0x1b) {
+            self.process_main_screen_data(data);
+            return;
+        }
+        let mut start = 0;
+        for (i, &byte) in data.iter().enumerate() {
+            if self.full_reset_scan.completes_full_reset(byte) {
+                // `data[start..i]` ends with the reset's `ESC` (or it came
+                // in an earlier read); the parser performs the reset on `c`,
+                // which it is fed alone: the frame capture of the bytes after
+                // it must see the blank screen the reset leaves, not copy the
+                // screen kept here a second time.
+                self.process_main_screen_data(&data[start..i]);
+                self.keep_held_lines_across_full_reset();
+                self.process_main_screen_data(&data[i..=i]);
+                start = i + 1;
+            }
+        }
+        self.process_main_screen_data(&data[start..]);
+    }
+
+    /// A full reset is about to reach the parser, which replaces its screen
+    /// with a new one: an empty scrollback, a blank screen and no count of
+    /// dropped lines. Keep what the reset would discard from the recording
+    /// (`specs/ah-agent-record.md` section 7.7): the parser's scrollback and
+    /// screen rows move to the end of the frame scrollback, where they keep
+    /// their absolute indices, and its dropped lines are counted among
+    /// [`Self::frame_lines_dropped`], so [`Self::lines_dropped`] does not move
+    /// back and the first line after the reset follows the last one before it.
+    ///
+    /// Every screen row is kept, blank or not: a moment recorded on a blank
+    /// row (the cursor on an empty prompt line) keeps a line of its own. The
+    /// parser's scrollback is empty after the reset, so the kept lines are
+    /// older than every line that follows, the order
+    /// [`Self::enforce_scrollback_cap`] relies on.
+    ///
+    /// The reset also returns a terminal to its main screen, so a later leave
+    /// of the alternate screen has no main screen to redraw, and the next
+    /// frame captured is compared with nothing before it: it must not be
+    /// compacted into the lines kept here.
+    fn keep_held_lines_across_full_reset(&mut self) {
+        // A model nothing was drawn on has no lines to keep: its rows are the
+        // blank grid it was made with, and no moment stands on them. A
+        // terminal follower (`ah session view`) starts every attach this way:
+        // the screen snapshot it is painted from begins with a full reset, and
+        // keeping its blank grid put a screenful of empty "history" above the
+        // agent's screen, where the view then opened (2026-11-05).
+        if self.is_pristine() {
+            return;
+        }
+        let screen = self.parser.screen();
+        let parser_lines = screen.used_scrollback_lines() + screen.size().0 as usize;
+        for row in 0..parser_lines {
+            self.frame_scrollback_plain.push(screen.row_by_global_index(row));
+            self.frame_scrollback_formatted.push(FormattedLine::of_row(screen, row));
+        }
+        self.frame_lines_dropped += screen.dropped_off_scrollback_lines();
+        self.last_captured_frame_plain = None;
+        self.last_captured_frame_formatted = None;
+        self.main_screen_before_alternate = None;
+    }
+
+    /// Lines that have dropped off the top: frame scrollback lines discarded
+    /// by [`Self::enforce_scrollback_cap`] and lines the parser dropped from its
+    /// own scrollback. An absolute [`LineIndex`] is an [`InMemoryLineIndex`]
+    /// plus this.
+    fn lines_dropped(&self) -> usize {
+        self.frame_lines_dropped + self.parser.screen().dropped_off_scrollback_lines()
+    }
+
+    /// The program switched to the alternate screen: remember the main screen
+    /// so the matching leave can redraw it. A second switch without a leave in
+    /// between (a terminal ignores it) keeps the first saved screen.
+    fn enter_alternate_screen(&mut self) {
+        if self.main_screen_before_alternate.is_some() {
+            return;
+        }
+        self.main_screen_before_alternate = Some(SavedMainScreen::save(self.parser.screen()));
+    }
+
+    /// The program left the alternate screen: capture its last frame into the
+    /// frame scrollback (as a full-screen redraw would, so the session viewer
+    /// can still scroll to it), then redraw the main screen saved at the
+    /// switch. The cursor's visibility is the program's current one, which a
+    /// terminal does not restore on the leave. A leave without a switch (a
+    /// terminal ignores it) changes nothing.
+    fn leave_alternate_screen(&mut self) {
+        let Some(saved) = self.main_screen_before_alternate.take() else {
+            return;
+        };
+        if self.parser.screen().used_scrollback_lines() == 0 && !self.is_screen_blank() {
+            self.capture_frame_to_scrollback();
+        }
+        let redraw = saved.redraw(self.parser.screen());
+        self.parser.process(&redraw);
+        // The redraw ends with a complete sequence, so whatever escape the
+        // program's last bytes left open is over: a `c` next is printed.
+        self.full_reset_scan = FullResetScan::default();
+        self.indicator_lines_computed = false;
+        for snapshot in &mut self.snapshots {
+            snapshot.indicator_line = None;
+        }
+    }
+
+    /// [`Self::process_program_data`] for a piece of the program's bytes with
+    /// no full reset in it, or for the `c` that completes one, fed alone once
+    /// the held lines have been kept across it.
+    fn process_main_screen_data(&mut self, filtered: &[u8]) {
         if !filtered.is_empty() {
             // Later PTY output can write a tool marker onto the same line where
             // a snapshot was just recorded, so indicator positions must be
@@ -335,7 +833,7 @@ impl TerminalState {
         // Only triggers when the parser has no natural scrollback (cursor-addressed mode)
         // to avoid interfering with apps that produce scrollback normally (shells, etc.).
         if self.parser.screen().used_scrollback_lines() == 0 {
-            let positions = find_frame_boundary_positions(&filtered);
+            let positions = find_frame_boundary_positions(filtered);
             if positions.len() > 1 {
                 // Multiple frame boundaries in one chunk (common when a TUI produces
                 // output quickly and the PTY read batches multiple frames together).
@@ -351,9 +849,14 @@ impl TerminalState {
                 for (i, &pos) in positions.iter().enumerate() {
                     // Before processing this frame's data, capture the current screen
                     // into scrollback (the screen still shows the *previous* frame).
-                    if !self.is_screen_blank() {
+                    // A segment that scrolled the screen into the parser's scrollback
+                    // ends capture for the rest of the chunk, as it would for a later
+                    // chunk: frame lines must stay older than every scrollback line.
+                    if self.parser.screen().used_scrollback_lines() == 0 && !self.is_screen_blank()
+                    {
                         self.capture_frame_to_scrollback();
                     }
+                    self.measure_gutter();
 
                     let segment_end = positions.get(i + 1).copied().unwrap_or(filtered.len());
                     self.parser.process(&filtered[pos..segment_end]);
@@ -365,9 +868,26 @@ impl TerminalState {
             if !positions.is_empty() && !self.is_screen_blank() {
                 self.capture_frame_to_scrollback();
             }
+            self.process_measuring_gutter(filtered, &positions);
+            return;
         }
 
-        self.parser.process(&filtered);
+        let positions = find_frame_boundary_positions(filtered);
+        self.process_measuring_gutter(filtered, &positions);
+    }
+
+    /// Feed `data` to the parser, measuring the gutter at each of its frame
+    /// boundaries `positions` (at most one when frames are captured, any
+    /// number for a program whose output scrolls), where the screen holds the
+    /// finished previous frame.
+    fn process_measuring_gutter(&mut self, data: &[u8], positions: &[usize]) {
+        let mut start = 0;
+        for &position in positions {
+            self.parser.process(&data[start..position]);
+            self.measure_gutter();
+            start = position;
+        }
+        self.parser.process(&data[start..]);
     }
 
     /// Set callbacks with a write_reply function for PTY interaction
@@ -383,20 +903,45 @@ impl TerminalState {
     /// callback-tracked flag would stay `false` forever. (Bracketed paste was
     /// tracked by the callback until Agent Notification Channel M6 found it never
     /// set: the paste the recorder forwards, and the notice TUI injection types,
-    /// both depend on it.) The remaining flags are tracked via the `unhandled_csi`
-    /// callback.
+    /// both depend on it.) The mouse tracking modes `?1000`/`?1002`/`?1003` are
+    /// likewise the parser's, which keeps one current mode (xterm's model: a
+    /// later mode replaces an earlier one). The encodings `?1005`/`?1006` are
+    /// tracked independently of each other ([`MouseEncodingModes`]). The
+    /// remaining flags are tracked via the `unhandled_csi` callback.
     pub fn term_features(&self) -> TermFeatures {
         let mut feats = self.term_features.lock().unwrap().clone();
         let screen = self.parser.screen();
         feats.app_cursor_1 = screen.application_cursor();
         feats.bracketed_paste_2004 = screen.bracketed_paste();
+        let mode = screen.mouse_protocol_mode();
+        feats.mouse_1000 = mode == vt100::MouseProtocolMode::PressRelease;
+        feats.mouse_1002 = mode == vt100::MouseProtocolMode::ButtonMotion;
+        feats.mouse_1003 = mode == vt100::MouseProtocolMode::AnyMotion;
+        feats.utf8_mouse_1005 = self.mouse_encodings.utf8_1005;
+        feats.sgr_mouse_1006 = self.mouse_encodings.sgr_1006;
         feats
+    }
+
+    /// The program's cursor, as it last set it: its position on the screen
+    /// (row, column, 0-based, in the program's grid), whether it is shown
+    /// (DECTCEM) and the DECSCUSR shape parameter (see
+    /// [`TermFeatures::cursor_shape`]). A viewer that draws this grid puts
+    /// its own terminal's cursor there (`specs/ah-agent-record.md` §6.0.6).
+    pub fn program_cursor(&self) -> ProgramCursor {
+        let screen = self.parser.screen();
+        let (row, col) = screen.cursor_position();
+        ProgramCursor {
+            row,
+            col,
+            visible: !screen.hide_cursor(),
+            shape: self.term_features.lock().map(|feats| feats.cursor_shape).unwrap_or(0),
+        }
     }
 
     /// Record a snapshot associated with the current cursor position
     ///
     /// This captures both the line and column that were active when the snapshot was taken,
-    /// providing accurate positioning for gutter indicators and branch-points output.
+    /// providing accurate positioning for moments and branch-points output.
     /// Unlike byte-position approaches that can become stale, this associates snapshots
     /// with the exact cursor position that was active at snapshot time.
     ///
@@ -416,7 +961,7 @@ impl TerminalState {
         let screen_rows = screen.size().0 as usize;
 
         let lines_in_memory = self.total_output_lines_in_memory();
-        let lines_fallen_out = screen.dropped_off_scrollback_lines();
+        let lines_fallen_out = self.lines_dropped();
 
         // Equivalent to get_visible_line_absolute_index(ScreenLineIndex(cursor_row)):
         // starting_position_in_memory = frame_scrollback.len() + used_scrollback_lines
@@ -449,6 +994,17 @@ impl TerminalState {
 
     /// Check if the current screen is blank (all rows empty or whitespace-only).
     /// Used to avoid capturing empty frames before the TUI app has written any content.
+    /// Whether nothing has been drawn on this model or recorded against it:
+    /// a blank screen, no scrollback (the parser's or the frame
+    /// scrollback), no line dropped and no snapshot.
+    fn is_pristine(&self) -> bool {
+        self.snapshots.is_empty()
+            && self.frame_scrollback_plain.is_empty()
+            && self.parser.screen().used_scrollback_lines() == 0
+            && self.lines_dropped() == 0
+            && self.is_screen_blank()
+    }
+
     fn is_screen_blank(&self) -> bool {
         let screen = self.parser.screen();
         let rows = screen.size().0 as usize;
@@ -483,10 +1039,10 @@ impl TerminalState {
         // This is reasonably small (<= terminal rows), so O(n^2) overlap checks
         // are fine and keep the logic simple and robust.
         let mut new_plain: Vec<String> = Vec::with_capacity(rows);
-        let mut new_formatted: Vec<Vec<u8>> = Vec::with_capacity(rows);
+        let mut new_formatted: Vec<FormattedLine> = Vec::with_capacity(rows);
         for r in 0..rows {
             new_plain.push(screen.row_by_global_index(r));
-            new_formatted.push(screen.row_by_global_index_formatted(r));
+            new_formatted.push(FormattedLine::of_row(screen, r));
         }
 
         // Trim trailing blank rows — cursor-addressed TUI apps often leave the
@@ -619,9 +1175,8 @@ impl TerminalState {
                                     for (idx, line) in new_plain.iter().enumerate() {
                                         self.frame_scrollback_plain[start + idx] = line.clone();
                                     }
-                                    for (idx, bytes) in new_formatted.iter().enumerate() {
-                                        self.frame_scrollback_formatted[start + idx] =
-                                            bytes.clone();
+                                    for (idx, line) in new_formatted.iter().enumerate() {
+                                        self.frame_scrollback_formatted[start + idx] = line.clone();
                                     }
                                 } else {
                                     // Defensive fallback: if the doc is shorter than the frame,
@@ -692,6 +1247,10 @@ impl TerminalState {
     /// Resize the terminal
     pub fn resize(&mut self, cols: u16, rows: u16) {
         self.parser.screen_mut().set_size(rows, cols);
+        self.enforce_scrollback_cap();
+        // A resize re-measures the gutter (SVSB-AREQ5): the right gutter of a
+        // row that reached the old right edge changes with the width.
+        self.measure_gutter();
     }
 
     /// Get the current number of lines in the terminal (screen height)
@@ -725,16 +1284,82 @@ impl TerminalState {
         let idx = line_idx.as_usize();
         let fs_len = self.frame_scrollback_formatted.len();
         if idx < fs_len {
-            return self.frame_scrollback_formatted[idx].clone();
+            return self.frame_scrollback_formatted[idx].bytes.clone();
         }
         self.parser.screen().row_by_global_index_formatted(idx - fs_len)
+    }
+
+    /// The column count [`Self::line_content_formatted`] wrote the line at.
+    ///
+    /// A line of the frame scrollback keeps the width the terminal had when
+    /// it was captured, which can differ from the width now; every other
+    /// line has the terminal's current width (the parser cuts its own
+    /// scrollback to it on a resize).
+    pub fn line_formatted_cols(&self, line_idx: InMemoryLineIndex) -> u16 {
+        self.frame_scrollback_formatted
+            .get(line_idx.as_usize())
+            .map_or_else(|| self.parser.screen().size().1, |line| line.cols)
+    }
+
+    /// Every line held in memory (the frame scrollback, the parser's
+    /// scrollback and the screen), formatted and joined with `CR LF`.
+    /// Replayed into a fresh parser as wide as the terminal is now, it
+    /// rebuilds one row per held line, each as the session viewer draws it.
+    ///
+    /// A line of the frame scrollback keeps the width the terminal had when
+    /// it was captured ([`Self::line_formatted_cols`]), which can be wider
+    /// than now. Printed whole, such a line would wrap into an extra row and
+    /// move every row after it down one. Instead it is parsed again in a
+    /// parser one row high at its own width, and only its first columns, as
+    /// many as the terminal has now, are formatted. The viewer draws it cut
+    /// there too. A wide character whose second column falls past the cut is
+    /// left out: printed in the last column it would not fit, and the parser
+    /// would move it to the next row
+    /// (`issues/2026-11-09-the-terminal-snapshot-replays-wrap-a-frame-scrollback-line-wider-than-the-terminal-now.org`).
+    ///
+    /// The formatter writes a line's attributes as changes from the defaults
+    /// and leaves its last ones set, so each line is followed by an SGR reset:
+    /// otherwise the next line's cells with the default attributes, and the
+    /// blank cells it erases, would take the colours a line ended in (a line
+    /// cut inside coloured text, or as wide as the terminal with coloured
+    /// last cells).
+    pub fn snapshot_formatted(&self) -> Vec<u8> {
+        // SGR 0: every attribute back to its default (ECMA-48 8.3.117).
+        const SGR_RESET: &[u8] = b"\x1b[m";
+        let cols = self.parser.screen().size().1;
+        let mut out = Vec::new();
+        for i in 0..self.total_output_lines_in_memory() {
+            if i > 0 {
+                out.extend_from_slice(b"\r\n");
+            }
+            let idx = InMemoryLineIndex(i);
+            let formatted = self.line_content_formatted(idx);
+            let line_cols = self.line_formatted_cols(idx);
+            if line_cols <= cols {
+                out.extend_from_slice(&formatted);
+                out.extend_from_slice(SGR_RESET);
+                continue;
+            }
+            let mut line = vt100::Parser::new(1, line_cols, 0);
+            line.process(&formatted);
+            let screen = line.screen();
+            // A wide cell starting in the last column kept has its second
+            // column past the cut.
+            let last = cols.saturating_sub(1);
+            let straddles = screen.cell(0, last).is_some_and(vt100::Cell::is_wide);
+            let width = if straddles { last } else { cols };
+            let row = screen.rows_formatted(0, width).next().unwrap_or_default();
+            out.extend_from_slice(&row);
+            out.extend_from_slice(SGR_RESET);
+        }
+        out
     }
 
     /// Convert an absolute LineIndex to an InMemoryLineIndex if the line is still in memory
     /// Returns None if the line has scrolled out of the scrollback buffer
     pub fn line_index_to_in_memory(&self, line_idx: LineIndex) -> Option<InMemoryLineIndex> {
         let lines_in_memory = self.total_output_lines_in_memory();
-        let lines_fallen_out = self.parser.screen().dropped_off_scrollback_lines();
+        let lines_fallen_out = self.lines_dropped();
 
         if line_idx.as_usize() >= lines_fallen_out {
             let in_memory_idx = line_idx.as_usize() - lines_fallen_out;
@@ -767,6 +1392,13 @@ impl TerminalState {
     pub fn line_content_by_line_index_formatted(&self, line_idx: LineIndex) -> Option<Vec<u8>> {
         self.line_index_to_in_memory(line_idx)
             .map(|in_memory_idx| self.line_content_formatted(in_memory_idx))
+    }
+
+    /// [`Self::line_formatted_cols`] by absolute LineIndex. Returns None if
+    /// the line is no longer in memory.
+    pub fn line_formatted_cols_by_line_index(&self, line_idx: LineIndex) -> Option<u16> {
+        self.line_index_to_in_memory(line_idx)
+            .map(|in_memory_idx| self.line_formatted_cols(in_memory_idx))
     }
 
     /// Add a snapshot associated with a specific position (for live recording)
@@ -1858,7 +2490,7 @@ impl TerminalState {
     ///
     /// This method is idempotent — calling it multiple times is harmless.
     /// It should be called once after all PTY data has been processed (or
-    /// lazily before the first gutter render).
+    /// lazily before the first render).
     pub fn compute_indicator_lines(&mut self) {
         if self.indicator_lines_computed {
             return;
@@ -1866,7 +2498,7 @@ impl TerminalState {
         self.indicator_lines_computed = true;
 
         let total = self.total_output_lines_in_memory();
-        let fallen = self.parser.screen().dropped_off_scrollback_lines();
+        let fallen = self.lines_dropped();
 
         for snap_idx in 0..self.snapshots.len() {
             if self.snapshots[snap_idx].indicator_line.is_some() {
@@ -2247,6 +2879,13 @@ impl TerminalState {
         (size.0, size.1) // Return (rows, cols) standard order
     }
 
+    /// The text the terminal shows now, one line per row, without formatting or
+    /// scrollback. The activity record reads the idle prompt from it
+    /// (Live-Upgrades.md § Generic signals).
+    pub fn visible_text(&self) -> String {
+        self.parser.screen().contents()
+    }
+
     /// Get the underlying vt100 parser (for advanced operations)
     pub fn parser(&self) -> &vt100::Parser<TermCallbacks> {
         &self.parser
@@ -2296,8 +2935,19 @@ impl TerminalState {
     /// regardless of what is currently retained in memory due to scrollback limits.
     pub fn total_output_lines(&self) -> usize {
         let total_in_memory = self.total_output_lines_in_memory();
-        let dropped_off_scrollback_lines = self.parser.screen().dropped_off_scrollback_lines();
-        total_in_memory + dropped_off_scrollback_lines
+        total_in_memory + self.lines_dropped()
+    }
+
+    /// The absolute [`LineIndex`] of the oldest line still held in memory,
+    /// i.e. the absolute index of `InMemoryLineIndex(0)`.
+    ///
+    /// It is the number of lines that have dropped off the top of the
+    /// scrollback (frame scrollback lines included): 0 until the scrollback
+    /// reaches its cap, then advancing by one with every new line. The held
+    /// lines are the absolute range
+    /// `first_line_index_in_memory() .. total_output_lines()`.
+    pub fn first_line_index_in_memory(&self) -> LineIndex {
+        LineIndex(self.lines_dropped())
     }
 
     /// Get the current scrollback position (offset for display)
@@ -2318,7 +2968,7 @@ impl TerminalState {
         let screen = self.parser.screen();
 
         let frame_scrollback_lines = self.frame_scrollback_plain.len();
-        let lines_fallen_out = screen.dropped_off_scrollback_lines();
+        let lines_fallen_out = self.lines_dropped();
         let used_scrollback_lines = screen.used_scrollback_lines();
 
         LineIndex(
@@ -2343,7 +2993,7 @@ impl TerminalState {
 
         // Calculate the last visible line, but don't exceed the available lines
         let total_in_memory = self.total_output_lines_in_memory();
-        let lines_fallen_out = screen.dropped_off_scrollback_lines();
+        let lines_fallen_out = self.lines_dropped();
         let last_available = lines_fallen_out + total_in_memory - 1;
         let last_visible =
             LineIndex(first_visible.as_usize() + screen_rows - 1).min(LineIndex(last_available));
@@ -2425,13 +3075,70 @@ fn common_trailing_lines(prev: &[String], curr: &[String]) -> usize {
     prev.iter().rev().zip(curr.iter().rev()).take_while(|(a, b)| a == b).count()
 }
 
-/// Strip alternate screen DECSET/DECRST sequences from PTY data.
+/// A main screen saved when a program switched to the alternate screen, as
+/// the bytes that redraw it on a terminal: its visible contents, its cursor
+/// position and its drawing attributes.
+///
+/// Both renderings of an agent's output whose terminal has one screen use it
+/// to emulate the switch (`specs/ah-agent-record.md` § 7.2, "Alternate
+/// screen"): [`TerminalState`], for the session viewer, and the headless
+/// mirror that writes the agent's output to the pane (`--no-viewer`), which
+/// keeps its own model of the pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedMainScreen(Vec<u8>);
+
+impl SavedMainScreen {
+    /// Save `screen`, the main screen at the switch to the alternate screen.
+    pub fn save(screen: &vt100::Screen) -> Self {
+        let mut redraw = screen.contents_formatted();
+        redraw.extend_from_slice(&screen.cursor_state_formatted());
+        // `cursor_state_formatted` may change the drawing attributes it uses
+        // to reach the cursor; end on the saved screen's own.
+        redraw.extend_from_slice(&screen.attributes_formatted());
+        Self(redraw)
+    }
+
+    /// The bytes that redraw the saved screen over `current`, the screen as
+    /// the program leaves the alternate screen. They start by homing the
+    /// cursor and erasing the whole screen (`CSI H CSI J`), which tmux, with
+    /// its default `scroll-on-clear`, scrolls into the pane's history first.
+    /// The cursor's visibility stays `current`'s: a terminal does not restore
+    /// it on the leave.
+    pub fn redraw(self, current: &vt100::Screen) -> Vec<u8> {
+        let mut redraw = self.0;
+        redraw.extend_from_slice(if current.hide_cursor() {
+            b"\x1b[?25l"
+        } else {
+            b"\x1b[?25h"
+        });
+        redraw
+    }
+}
+
+/// A piece of PTY data as [`split_alternate_screen_sequences`] divides it.
+#[derive(Debug, PartialEq, Eq)]
+enum AlternateScreenSegment<'a> {
+    /// Bytes without alternate-screen switches.
+    Data(&'a [u8]),
+    /// `ESC[?1049h`, `ESC[?47h` or `ESC[?1047h`: the program switched to the
+    /// alternate screen.
+    Enter,
+    /// `ESC[?1049l`, `ESC[?47l` or `ESC[?1047l`: the program switched back to
+    /// the main screen.
+    Leave,
+}
+
+/// Split PTY data at its alternate screen DECSET/DECRST sequences, which are
+/// left out of the data segments.
 ///
 /// TUI applications (Codex, Claude Code, etc.) enter the alternate screen buffer via
 /// `ESC[?1049h` (and variants `?47h`, `?1047h`). The alternate screen has no scrollback,
 /// which makes the session viewer unable to scroll through past output. By filtering
 /// these sequences, all output stays on the main screen and accumulates in the scrollback
-/// buffer normally.
+/// buffer normally; the switches themselves are reported as [`AlternateScreenSegment::Enter`]
+/// and [`AlternateScreenSegment::Leave`], in their place in the stream, so the caller can
+/// redraw the main screen on the leave (Reference:
+/// <https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h2-The-Alternate-Screen-Buffer>).
 ///
 /// Matched sequences (case-sensitive, both set `h` and reset `l` variants):
 ///   - `ESC[?1049h` / `ESC[?1049l`  — xterm: save/restore cursor + alternate screen
@@ -2440,46 +3147,61 @@ fn common_trailing_lines(prev: &[String], curr: &[String]) -> usize {
 ///
 /// The filter scans for `ESC[?` and then checks if the parameter + final byte form one
 /// of the known alternate-screen sequences. Non-matching `ESC[?` sequences are passed
-/// through unchanged.
-fn strip_alternate_screen_sequences(data: &[u8]) -> Vec<u8> {
-    // Fast path: if no ESC byte is present, return as-is (zero-copy).
-    if !data.contains(&0x1b) {
-        return data.to_vec();
-    }
-
-    let mut out = Vec::with_capacity(data.len());
+/// through unchanged. Empty data segments are not produced.
+fn split_alternate_screen_sequences(data: &[u8]) -> Vec<AlternateScreenSegment<'_>> {
+    let mut segments = Vec::new();
+    let mut start = 0;
     let mut i = 0;
 
     while i < data.len() {
-        // Look for ESC (0x1b)
-        if data[i] == 0x1b {
-            // Try to match `ESC [ ?` prefix
-            if i + 2 < data.len() && data[i + 1] == b'[' && data[i + 2] == b'?' {
-                // Scan the parameter bytes (digits) after `ESC[?`
-                let param_start = i + 3;
-                let mut j = param_start;
-                while j < data.len() && data[j].is_ascii_digit() {
-                    j += 1;
-                }
+        // Look for `ESC [ ?`
+        if data[i] == 0x1b && i + 2 < data.len() && data[i + 1] == b'[' && data[i + 2] == b'?' {
+            // Scan the parameter bytes (digits) after `ESC[?`
+            let param_start = i + 3;
+            let mut j = param_start;
+            while j < data.len() && data[j].is_ascii_digit() {
+                j += 1;
+            }
 
-                // Check for the final byte `h` (set) or `l` (reset)
-                if j < data.len() && (data[j] == b'h' || data[j] == b'l') {
-                    let param = &data[param_start..j];
-                    // Check if this is an alternate-screen parameter
-                    if param == b"1049" || param == b"47" || param == b"1047" {
-                        // Skip this entire sequence
-                        i = j + 1;
-                        continue;
-                    }
+            // Check for the final byte `h` (set) or `l` (reset) of an
+            // alternate-screen parameter.
+            if j < data.len()
+                && (data[j] == b'h' || data[j] == b'l')
+                && matches!(&data[param_start..j], b"1049" | b"47" | b"1047")
+            {
+                if start < i {
+                    segments.push(AlternateScreenSegment::Data(&data[start..i]));
                 }
+                segments.push(if data[j] == b'h' {
+                    AlternateScreenSegment::Enter
+                } else {
+                    AlternateScreenSegment::Leave
+                });
+                i = j + 1;
+                start = i;
+                continue;
             }
         }
-
-        out.push(data[i]);
         i += 1;
     }
+    if start < data.len() {
+        segments.push(AlternateScreenSegment::Data(&data[start..]));
+    }
+    segments
+}
 
-    out
+/// The bytes of `data` without its alternate screen DECSET/DECRST sequences.
+#[cfg(test)]
+fn strip_alternate_screen_sequences(data: &[u8]) -> Vec<u8> {
+    split_alternate_screen_sequences(data)
+        .into_iter()
+        .filter_map(|segment| match segment {
+            AlternateScreenSegment::Data(bytes) => Some(bytes),
+            _ => None,
+        })
+        .flatten()
+        .copied()
+        .collect()
 }
 
 #[cfg(test)]
@@ -2515,6 +3237,11 @@ mod tests {
         path::PathBuf,
         time::{SystemTime, UNIX_EPOCH},
     };
+
+    /// Scrollback cap for the frame-capture tests: large enough that no captured
+    /// frame line is discarded. Frame lines count toward the cap (section 7.7 of
+    /// `specs/ah-agent-record.md`), so a cap of 0 would hold none of them.
+    const FRAME_TEST_SCROLLBACK: usize = 10_000;
 
     struct TestLog {
         path: PathBuf,
@@ -5047,6 +5774,71 @@ mod tests {
         );
     }
 
+    /// Once the scrollback passes its cap, the in-memory line count stops
+    /// growing while the absolute numbering keeps counting: an absolute
+    /// `LineIndex` is the in-memory index plus the lines that dropped off the
+    /// top. The session viewer works in the absolute numbering
+    /// (issues/2026-11-03-the-session-viewer-freezes-for-good-once-its-scrollback-passes-its-cap.org).
+    #[test]
+    fn test_absolute_line_index_is_in_memory_index_plus_dropped_lines_past_the_cap() {
+        let _log = TestLog::new("absolute_line_index_past_the_cap");
+        let mut state = TerminalState::new_with_scrollback(5, 40, 10);
+        for n in 1..=30 {
+            state.process_data(format!("line {n}\r\n").as_bytes());
+        }
+        state.process_data(b"MARKER\r\n$ ");
+
+        // 32 lines output (30 numbered, the marker, the prompt); 10 of
+        // scrollback plus 5 screen rows held; the other 17 dropped.
+        let in_memory = state.total_output_lines_in_memory();
+        let dropped = state.parser.screen().dropped_off_scrollback_lines();
+        assert_eq!(in_memory, 15, "scrollback cap plus screen rows");
+        assert_eq!(dropped, 17, "lines that fell off the top");
+        assert_eq!(state.total_output_lines(), in_memory + dropped);
+        assert_eq!(state.first_line_index_in_memory(), LineIndex(dropped));
+
+        // The oldest held line is absolute `dropped`, the newest is
+        // absolute `in_memory + dropped - 1`; anything older is gone.
+        assert_eq!(
+            state.line_index_to_in_memory(LineIndex(dropped)),
+            Some(InMemoryLineIndex(0))
+        );
+        assert_eq!(
+            state.line_content_by_line_index(LineIndex(dropped)).as_deref(),
+            Some("line 18")
+        );
+        assert_eq!(
+            state.line_content_by_line_index(LineIndex(in_memory + dropped - 2)).as_deref(),
+            Some("MARKER")
+        );
+        assert_eq!(
+            state.line_content_by_line_index(LineIndex(dropped - 1)),
+            None
+        );
+        assert_eq!(
+            state.line_index_to_in_memory(LineIndex(in_memory + dropped)),
+            None
+        );
+
+        // The visible screen and recorded moments use the same numbering.
+        assert_eq!(
+            state.get_visible_line_absolute_index(ScreenLineIndex(0)),
+            LineIndex(in_memory + dropped - 5)
+        );
+        let moment = state.record_snapshot(crate::AhrSnapshot::new(1));
+        assert_eq!(moment.line, LineIndex(in_memory + dropped - 1));
+
+        // One more line: the count held stays put, the absolute numbering
+        // advances.
+        state.process_data(b"\r\nNEXT\r\n$ ");
+        assert_eq!(state.total_output_lines_in_memory(), in_memory);
+        assert_eq!(state.total_output_lines(), in_memory + dropped + 2);
+        assert_eq!(
+            state.line_content_by_line_index(LineIndex(in_memory + dropped)).as_deref(),
+            Some("NEXT")
+        );
+    }
+
     /// Verifies word-wrapping handles extremely long lines and mixed content.
     #[test]
     fn test_word_wrapping_edge_cases() {
@@ -5103,8 +5895,8 @@ mod tests {
 
         let mut log = TestLog::new("visible_line_absolute_index_includes_frame_scrollback");
 
-        // Create a small terminal (5 rows, 40 cols, no scrollback)
-        let mut state = TerminalState::new_with_scrollback(5, 40, 0);
+        // Create a small terminal (5 rows, 40 cols)
+        let mut state = TerminalState::new_with_scrollback(5, 40, FRAME_TEST_SCROLLBACK);
 
         // --- Phase 1: no frame scrollback yet ---
         // Write some content to the first 3 rows using cursor-addressed positioning
@@ -5197,7 +5989,7 @@ mod tests {
 
         let mut log = TestLog::new("record_snapshot_consistent_with_visible_line_index");
 
-        let mut state = TerminalState::new_with_scrollback(5, 40, 0);
+        let mut state = TerminalState::new_with_scrollback(5, 40, FRAME_TEST_SCROLLBACK);
 
         // Draw initial frame
         state.process_data(b"\x1b[1;1HFrame 1 content");
@@ -5310,6 +6102,111 @@ mod tests {
             "With alternate screen stripped, scrollback should accumulate. \
              Got {lines_in_memory} lines, expected > 5 (screen height)"
         );
+    }
+
+    /// The switches are reported in their place in the stream, between the
+    /// data around them, and no empty data segment is produced.
+    #[test]
+    fn split_alternate_screen_sequences_keeps_the_switches_in_order() {
+        let data = b"Before\x1b[?1049hMiddle\x1b[?25l\x1b[?47lAfter\x1b[?1047h";
+        assert_eq!(
+            split_alternate_screen_sequences(data),
+            vec![
+                AlternateScreenSegment::Data(b"Before"),
+                AlternateScreenSegment::Enter,
+                AlternateScreenSegment::Data(b"Middle\x1b[?25l"),
+                AlternateScreenSegment::Leave,
+                AlternateScreenSegment::Data(b"After"),
+                AlternateScreenSegment::Enter,
+            ]
+        );
+        assert!(split_alternate_screen_sequences(b"").is_empty());
+    }
+
+    /// The visible rows of `state`, trailing blanks trimmed.
+    fn visible_rows(state: &TerminalState) -> Vec<String> {
+        let screen = state.parser().screen();
+        let first = screen.used_scrollback_lines();
+        (0..screen.size().0 as usize)
+            .map(|row| screen.row_by_global_index(first + row).trim_end().to_string())
+            .collect()
+    }
+
+    /// FC4 UXFIX 7 (`specs/ah-agent-record.md` § 7.2): agy 1.4.9 draws its
+    /// sign-in interstitial on the alternate screen and, once signed in,
+    /// leaves it and draws its session on the main screen, clearing only from
+    /// the cursor down (these bytes are the shape of its output under the
+    /// recorder, abridged). Leaving the alternate screen redraws the main
+    /// screen saved at the switch, so the interstitial ("You are currently
+    /// not signed in") is not left above the session as if it were current,
+    /// and the main screen's earlier line is back; the interstitial stays
+    /// reachable in the frame scrollback. Fails if the leave is ignored, as
+    /// it was when the switches were only stripped.
+    #[test]
+    fn leaving_the_alternate_screen_redraws_the_main_screen() {
+        let mut state = TerminalState::new_with_scrollback(10, 80, 100);
+        state.process_data(b"$ ai --ah-lite agy\r\n");
+        state.process_data(
+            b"\x1b[>q\x1b[c\x1b[?1049h\x1b[?25l\x1b[H\x1b[2J\n Welcome to the Antigravity CLI. \
+              You are currently not signed in.\r\n\n Signing in...",
+        );
+        assert!(
+            visible_rows(&state).iter().any(|row| row.contains("not signed in")),
+            "the interstitial is shown while the program is on the alternate screen"
+        );
+        state.process_data(
+            b"\r \x1b[?1049l\x1b[0 q\r\x1b[J\n  Antigravity CLI 1.4.9\r\n  user@example.com\r\n> ",
+        );
+        let rows = visible_rows(&state);
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row.contains("not signed in") || row.contains("Signing in")),
+            "the interstitial is gone after the leave: {rows:#?}"
+        );
+        assert_eq!(
+            rows[0], "$ ai --ah-lite agy",
+            "the main screen is back: {rows:#?}"
+        );
+        assert_eq!(rows[2], "  Antigravity CLI 1.4.9", "{rows:#?}");
+        assert_eq!(rows[3], "  user@example.com", "{rows:#?}");
+        assert!(
+            state.parser().screen().hide_cursor(),
+            "the cursor stays as the program last set it"
+        );
+        assert!(
+            state.frame_scrollback_plain.iter().any(|line| line.contains("not signed in")),
+            "the interstitial is kept in the frame scrollback: {:?}",
+            state.frame_scrollback_plain
+        );
+    }
+
+    /// A switch arriving in its own read, a second enter without a leave and
+    /// a leave without an enter are handled as a terminal handles them: the
+    /// main screen of the first enter is redrawn once, and a stray leave
+    /// changes nothing.
+    #[test]
+    fn alternate_screen_switches_across_reads_and_unpaired_ones() {
+        let mut state = TerminalState::new_with_scrollback(5, 40, 100);
+        state.process_data(b"main\r\n");
+        state.process_data(b"\x1b[?1049l");
+        assert_eq!(
+            visible_rows(&state)[0],
+            "main",
+            "a stray leave changes nothing"
+        );
+        state.process_data(b"\x1b[?1049h");
+        state.process_data(b"\x1b[H\x1b[2Jfirst");
+        state.process_data(b"\x1b[?1049h\x1b[H\x1b[2Jsecond");
+        state.process_data(b"\x1b[?1049l");
+        let rows = visible_rows(&state);
+        assert_eq!(
+            rows[0], "main",
+            "the main screen of the first enter: {rows:#?}"
+        );
+        assert!(rows.iter().all(|row| !row.contains("first") && !row.contains("second")));
+        state.process_data(b"\x1b[?1049l");
+        assert_eq!(visible_rows(&state)[0], "main");
     }
 
     // ── frame scrollback tests (cursor-addressed TUI) ──────────────────
@@ -5450,7 +6347,7 @@ mod tests {
         // Use a small screen with all rows populated (no trailing blank trimming).
         let rows = 4;
         let cols = 40;
-        let mut state = TerminalState::new_with_scrollback(rows, cols, 0);
+        let mut state = TerminalState::new_with_scrollback(rows, cols, FRAME_TEST_SCROLLBACK);
 
         // Frame i shows four consecutive "chat lines". Each subsequent frame shifts up by 1
         // and introduces one new line at the bottom (suffix(prev) == prefix(curr)).
@@ -5536,7 +6433,7 @@ mod tests {
 
         let rows = 10;
         let cols = 40;
-        let mut state = TerminalState::new_with_scrollback(rows, cols, 0);
+        let mut state = TerminalState::new_with_scrollback(rows, cols, FRAME_TEST_SCROLLBACK);
 
         let frame = |last_line: &str| -> Vec<u8> {
             let mut out = Vec::new();
@@ -5588,7 +6485,7 @@ mod tests {
 
         let rows = 6;
         let cols = 80;
-        let mut state = TerminalState::new_with_scrollback(rows, cols, 0);
+        let mut state = TerminalState::new_with_scrollback(rows, cols, FRAME_TEST_SCROLLBACK);
 
         let frame = |tool_line: &str| -> Vec<u8> {
             let mut out = Vec::new();
@@ -5698,6 +6595,44 @@ mod tests {
             plain.contains("Red text"),
             "Plain scrollback should contain the text, got: '{}'",
             plain
+        );
+    }
+
+    /// The formatted line the session viewer renders from carries the agent's
+    /// dim (SGR 2) and its end, both for a line on the screen and for one kept
+    /// in frame scrollback
+    /// (issues/2026-11-03-the-session-viewer-drops-the-dim-attribute-so-claude-codes-suggestions-look-typed.org).
+    #[test]
+    fn test_formatted_line_keeps_dim() {
+        let _log = TestLog::new("formatted_line_keeps_dim");
+
+        let mut state = TerminalState::new_with_scrollback(3, 40, 100);
+        state.process_data(b"\x1b[H> \x1b[2mTry \"refactor\"\x1b[0m typed\r\n");
+
+        let has_dim_then_reset = |formatted: &[u8]| {
+            let s = String::from_utf8_lossy(formatted);
+            let dim = s.find("\x1b[2mTry");
+            // vt100 ends attributes with a bare `ESC[m` (SGR 0) or SGR 22.
+            let reset = s.find("typed").map(|typed| &s[..typed]).and_then(|head| {
+                ["\x1b[m", "\x1b[0m", "\x1b[22m"].iter().filter_map(|sgr| head.rfind(sgr)).max()
+            });
+            matches!((dim, reset), (Some(d), Some(r)) if r > d)
+        };
+
+        let on_screen = state.line_content_by_line_index_formatted(LineIndex(0)).unwrap();
+        assert!(
+            has_dim_then_reset(&on_screen),
+            "screen line: {:?}",
+            String::from_utf8_lossy(&on_screen).replace('\x1b', "^[")
+        );
+
+        // A new frame moves the line into frame scrollback.
+        state.process_data(b"\x1b[HNew frame\r\n");
+        let scrolled = state.line_content_formatted(InMemoryLineIndex(0));
+        assert!(
+            has_dim_then_reset(&scrolled),
+            "frame scrollback line: {:?}",
+            String::from_utf8_lossy(&scrolled).replace('\x1b', "^[")
         );
     }
 
@@ -5883,6 +6818,73 @@ mod tests {
         );
     }
 
+    /// The mouse modes a program enables are reported by `term_features()`: the
+    /// tracking modes and SGR encoding from the vt100 parser (which never passed
+    /// them to the callback, so these flags used to stay `false`), and the
+    /// URXVT (`?1015`) and SGR-pixel (`?1016`) encodings, which the parser does
+    /// not know, from the callback. The live recorder mirrors them
+    /// (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ8).
+    #[test]
+    fn term_features_report_mouse_tracking_modes_and_encodings() {
+        let _log = TestLog::new("mouse_modes");
+        let mut state = TerminalState::new(24, 80);
+        let f = state.term_features();
+        assert!(!f.mouse_1000 && !f.mouse_1002 && !f.mouse_1003 && !f.sgr_mouse_1006);
+        assert!(!f.urxvt_mouse_1015 && !f.sgr_pixel_mouse_1016);
+
+        state.process_data(b"\x1b[?1000h\x1b[?1006h");
+        let f = state.term_features();
+        assert!(f.mouse_1000 && f.sgr_mouse_1006, "{f:?}");
+
+        state.process_data(b"\x1b[?1002h");
+        let f = state.term_features();
+        assert!(
+            f.mouse_1002 && !f.mouse_1000,
+            "a later mode replaces the earlier one: {f:?}"
+        );
+
+        state.process_data(b"\x1b[?1015h\x1b[?1016h");
+        let f = state.term_features();
+        assert!(f.urxvt_mouse_1015 && f.sgr_pixel_mouse_1016, "{f:?}");
+
+        state.process_data(b"\x1b[?1002l\x1b[?1006l\x1b[?1015l\x1b[?1016l");
+        let f = state.term_features();
+        assert!(!f.mouse_1002 && !f.sgr_mouse_1006, "{f:?}");
+        assert!(!f.urxvt_mouse_1015 && !f.sgr_pixel_mouse_1016, "{f:?}");
+    }
+
+    /// `?1005` (UTF-8) and `?1006` (SGR) are tracked as independent flags,
+    /// unlike the vt100 parser's single current encoding: enabling 1005 after
+    /// 1006 keeps 1006, resetting one leaves the other, compound parameter
+    /// lists count, and a sequence split across two chunks of PTY data is
+    /// still seen (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ8: SGR wins when
+    /// several are on, which needs both flags).
+    #[test]
+    fn term_features_track_utf8_and_sgr_mouse_encodings_independently() {
+        let _log = TestLog::new("mouse_encodings_independent");
+        let mut state = TerminalState::new(24, 80);
+        state.process_data(b"\x1b[?1000h\x1b[?1006h\x1b[?1005h");
+        let f = state.term_features();
+        assert!(f.sgr_mouse_1006 && f.utf8_mouse_1005, "{f:?}");
+
+        state.process_data(b"\x1b[?1006l");
+        let f = state.term_features();
+        assert!(!f.sgr_mouse_1006 && f.utf8_mouse_1005, "{f:?}");
+
+        state.process_data(b"\x1b[?1005;1006");
+        state.process_data(b"l\x1b[?10");
+        let f = state.term_features();
+        assert!(!f.sgr_mouse_1006 && !f.utf8_mouse_1005, "{f:?}");
+        state.process_data(b"06h");
+        let f = state.term_features();
+        assert!(f.sgr_mouse_1006 && !f.utf8_mouse_1005, "{f:?}");
+
+        // Other DEC modes and other CSI sequences change neither.
+        state.process_data(b"\x1b[?25l\x1b[1006h\x1b[?2004h");
+        let f = state.term_features();
+        assert!(f.sgr_mouse_1006 && !f.utf8_mouse_1005, "{f:?}");
+    }
+
     /// Regression: `term_features().app_cursor_1` must reflect the DECCKM state from the
     /// vt100 parser's built-in tracking (screen.application_cursor()), not from
     /// unhandled_csi callbacks. The parser handles `CSI ? 1 h/l` natively.
@@ -5921,6 +6923,55 @@ mod tests {
         );
     }
 
+    /// The program's cursor (`specs/ah-agent-record.md` §6.0.6): its position,
+    /// DECTCEM visibility and DECSCUSR shape, which the vt100 parser does not
+    /// model and the callbacks track. An undefined shape is ignored and a soft
+    /// reset (DECSTR) restores the default.
+    #[test]
+    fn program_cursor_tracks_position_visibility_and_shape() {
+        let _log = TestLog::new("program_cursor");
+        let mut state = TerminalState::new(24, 80);
+        assert_eq!(
+            state.program_cursor(),
+            ProgramCursor {
+                row: 0,
+                col: 0,
+                visible: true,
+                shape: 0
+            }
+        );
+
+        state.process_data(b"\x1b[11;5H\x1b[4 q");
+        assert_eq!(
+            state.program_cursor(),
+            ProgramCursor {
+                row: 10,
+                col: 4,
+                visible: true,
+                shape: 4
+            }
+        );
+
+        state.process_data(b"ab\x1b[?25l\x1b[9 q");
+        let cursor = state.program_cursor();
+        assert_eq!((cursor.row, cursor.col, cursor.visible), (10, 6, false));
+        assert_eq!(
+            cursor.shape, 4,
+            "an undefined DECSCUSR parameter is ignored"
+        );
+
+        state.process_data(b"\x1b[?25h\x1b[ q");
+        let cursor = state.program_cursor();
+        assert!(cursor.visible);
+        assert_eq!(
+            cursor.shape, 0,
+            "DECSCUSR without a parameter is the default"
+        );
+
+        state.process_data(b"\x1b[2 q\x1b[!p");
+        assert_eq!(state.program_cursor().shape, 0, "DECSTR resets the shape");
+    }
+
     // -----------------------------------------------------------------------
     // C1-C6: Frame scrollback compaction edge case regression tests
     // -----------------------------------------------------------------------
@@ -5932,7 +6983,7 @@ mod tests {
         let mut log = TestLog::new("frame_scrollback_single_line_frames");
 
         // 3-row screen, but each frame only writes 1 row of content (rows 1-2 blank).
-        let mut state = TerminalState::new_with_scrollback(3, 40, 0);
+        let mut state = TerminalState::new_with_scrollback(3, 40, FRAME_TEST_SCROLLBACK);
 
         // Frame 1: single content line on row 1.
         state.process_data(b"\x1b[HSingle line A");
@@ -5977,7 +7028,7 @@ mod tests {
     fn frame_scrollback_empty_first_frame_then_content() {
         let _log = TestLog::new("frame_scrollback_empty_first_frame_then_content");
 
-        let mut state = TerminalState::new_with_scrollback(5, 40, 0);
+        let mut state = TerminalState::new_with_scrollback(5, 40, FRAME_TEST_SCROLLBACK);
 
         // First "frame": cursor-home on blank screen → should not capture (blank).
         state.process_data(b"\x1b[H");
@@ -6023,7 +7074,7 @@ mod tests {
 
         let rows: u16 = 4;
         let cols: u16 = 30;
-        let mut state = TerminalState::new_with_scrollback(rows, cols, 0);
+        let mut state = TerminalState::new_with_scrollback(rows, cols, FRAME_TEST_SCROLLBACK);
 
         // Each frame shows 4 consecutive lines shifting up by 1.
         // Frame i shows lines [i, i+1, i+2, i+3].
@@ -6076,7 +7127,7 @@ mod tests {
 
         let rows: u16 = 10;
         let cols: u16 = 60;
-        let mut state = TerminalState::new_with_scrollback(rows, cols, 0);
+        let mut state = TerminalState::new_with_scrollback(rows, cols, FRAME_TEST_SCROLLBACK);
 
         // Build a frame with 9 fixed header rows and one streaming row at the bottom.
         // same_pos_ratio = 9/10 = 0.90 >= 0.85 threshold.
@@ -6161,7 +7212,7 @@ mod tests {
     fn frame_scrollback_line_count_nonzero_after_capture() {
         let _log = TestLog::new("frame_scrollback_line_count_nonzero_after_capture");
 
-        let mut state = TerminalState::new_with_scrollback(5, 40, 0);
+        let mut state = TerminalState::new_with_scrollback(5, 40, FRAME_TEST_SCROLLBACK);
 
         // First frame: write content.
         state.process_data(b"\x1b[HTUI content row 1\r\nTUI content row 2");
@@ -6192,7 +7243,7 @@ mod tests {
 
         let rows: u16 = 4;
         let cols: u16 = 40;
-        let mut state = TerminalState::new_with_scrollback(rows, cols, 0);
+        let mut state = TerminalState::new_with_scrollback(rows, cols, FRAME_TEST_SCROLLBACK);
 
         // Build 10 sync-output frames in a single byte buffer.
         // Each frame writes 4 rows using ESC[?2026h / ESC[?2026l.
@@ -6254,7 +7305,7 @@ mod tests {
 
         let rows: u16 = 3;
         let cols: u16 = 30;
-        let mut state = TerminalState::new_with_scrollback(rows, cols, 0);
+        let mut state = TerminalState::new_with_scrollback(rows, cols, FRAME_TEST_SCROLLBACK);
 
         // Build 5 ESC[H frames in one chunk.
         let mut big_chunk = Vec::new();
@@ -6295,7 +7346,7 @@ mod tests {
         // 8-row screen: 5 content rows + 3 chrome rows (separator, prompt, shortcuts)
         let rows: u16 = 8;
         let cols: u16 = 40;
-        let mut state = TerminalState::new_with_scrollback(rows, cols, 0);
+        let mut state = TerminalState::new_with_scrollback(rows, cols, FRAME_TEST_SCROLLBACK);
 
         // Chrome lines that appear at the bottom of every Codex frame.
         let chrome = [
@@ -6478,7 +7529,7 @@ mod tests {
         // Simulate a 10-row terminal: 5 content rows + 5 chrome rows
         let rows: u16 = 10;
         let cols: u16 = 50;
-        let mut state = TerminalState::new_with_scrollback(rows, cols, 0);
+        let mut state = TerminalState::new_with_scrollback(rows, cols, FRAME_TEST_SCROLLBACK);
 
         let chrome_lines = [
             "──────────────────────────────────────────────────",
@@ -6620,5 +7671,1220 @@ mod tests {
         assert_eq!(all[0].line, LineIndex(1));
         assert_eq!(all[1].line, LineIndex(3));
         assert_eq!(all[2].line, LineIndex(6));
+    }
+
+    // ── Frame scrollback past the scrollback cap (§7.7) ─────────────────
+
+    /// Every held line's content, keyed by its absolute `LineIndex`.
+    fn held_lines_by_absolute_index(state: &TerminalState) -> Vec<(usize, String)> {
+        let first = state.first_line_index_in_memory().as_usize();
+        (first..state.total_output_lines())
+            .map(|abs| {
+                let content = state
+                    .line_content_by_line_index(LineIndex(abs))
+                    .expect("a line between the oldest held and the newest is held");
+                (abs, content)
+            })
+            .collect()
+    }
+
+    /// Fails if `state` now shows content at an absolute index that held other
+    /// content before, i.e. if some line's absolute number shifted. Only lines
+    /// above the screen are compared: screen rows are still being drawn.
+    fn assert_absolute_numbering_stable(
+        log: &mut TestLog,
+        seen: &mut std::collections::BTreeMap<usize, String>,
+        state: &TerminalState,
+        step: &str,
+    ) {
+        let first_screen_row = state.get_visible_line_absolute_index(ScreenLineIndex(0));
+        for (abs, content) in held_lines_by_absolute_index(state) {
+            if abs >= first_screen_row.as_usize() {
+                break;
+            }
+            let trimmed = content.trim_end().to_string();
+            if let Some(earlier) = seen.get(&abs) {
+                if earlier != &trimmed {
+                    log.record(&format!(
+                        "{step}: LineIndex({abs}) {earlier:?} -> {trimmed:?}"
+                    ));
+                }
+                assert_eq!(
+                    earlier, &trimmed,
+                    "{step}: LineIndex({abs}) held {earlier:?} earlier and {trimmed:?} now; \
+                     the absolute numbering of section 7.7 must never shift"
+                );
+            } else {
+                seen.insert(abs, trimmed);
+            }
+        }
+    }
+
+    /// A full-screen agent's frames, captured into the frame scrollback on the
+    /// alternate screen, keep their absolute line numbers once the main
+    /// scrollback passes its cap and starts dropping lines (§7.7: the absolute
+    /// numbering never shifts). Fails if the frame lines are numbered after
+    /// the lines dropped from the main scrollback.
+    #[test]
+    fn frame_scrollback_lines_keep_their_absolute_index_past_the_cap() {
+        let mut log = TestLog::new("frame_scrollback_absolute_index_past_cap");
+        const CAP: usize = 10;
+        let mut state = TerminalState::new_with_scrollback(4, 40, CAP);
+        let mut seen = std::collections::BTreeMap::new();
+
+        // A full-screen agent draws three distinct frames on the alternate
+        // screen, then leaves it.
+        state.process_data(b"\x1b[?1049h");
+        for frame in 0..3 {
+            state.process_data(
+                format!("\x1b[H\x1b[2Jframe {frame} line A\r\nframe {frame} line B").as_bytes(),
+            );
+            assert_absolute_numbering_stable(&mut log, &mut seen, &state, "frames");
+        }
+        state.process_data(b"\x1b[?1049l");
+        assert_absolute_numbering_stable(&mut log, &mut seen, &state, "leave");
+        log.record(&format!(
+            "frame scrollback lines: {}",
+            state.frame_scrollback_line_count()
+        ));
+        assert_eq!(
+            state.line_content_by_line_index(LineIndex(0)).as_deref(),
+            Some("frame 0 line A"),
+            "the first captured frame line is the session's first line"
+        );
+
+        // The agent then prints on the main screen until the main scrollback
+        // has passed its cap, one line at a time ...
+        for n in 0..(CAP * 2) {
+            state.process_data(format!("main {n}\r\n").as_bytes());
+            let step = format!(
+                "main line {n} (oldest held {}, frame scrollback {})",
+                state.first_line_index_in_memory(),
+                state.frame_scrollback_line_count()
+            );
+            assert_absolute_numbering_stable(&mut log, &mut seen, &state, &step);
+        }
+        // ... and then many times over in one chunk.
+        let chunk: String = ((CAP * 2)..(CAP * 4)).map(|n| format!("main {n}\r\n")).collect();
+        state.process_data(chunk.as_bytes());
+        assert_absolute_numbering_stable(&mut log, &mut seen, &state, "one chunk past the cap");
+        assert_eq!(
+            state.line_content_by_line_index(LineIndex(6 + CAP * 4 - 1)).as_deref(),
+            Some(format!("main {}", CAP * 4 - 1).as_str()),
+            "the last main line follows the six frame lines in the absolute numbering"
+        );
+        assert!(
+            state.first_line_index_in_memory().as_usize() > 0,
+            "the main scrollback passed its cap and dropped lines"
+        );
+    }
+
+    /// The frame scrollback of a full-screen agent that keeps redrawing is
+    /// bounded like the main scrollback: frame lines count toward the same cap
+    /// and only the oldest lines are discarded (§7.7). Fails if the frame
+    /// scrollback grows without limit.
+    #[test]
+    fn frame_scrollback_is_bounded_by_the_scrollback_cap() {
+        let mut log = TestLog::new("frame_scrollback_bounded_by_cap");
+        const CAP: usize = 10;
+        const ROWS: usize = 4;
+        const FRAMES: usize = 100;
+        let mut state = TerminalState::new_with_scrollback(ROWS as u16, 40, CAP);
+        let mut seen = std::collections::BTreeMap::new();
+
+        state.process_data(b"\x1b[?1049h");
+        for frame in 0..FRAMES {
+            state.process_data(
+                format!("\x1b[H\x1b[2Jframe {frame} line A\r\nframe {frame} line B").as_bytes(),
+            );
+            let held = state.total_output_lines_in_memory();
+            log.record(&format!(
+                "frame {frame}: frame scrollback {} held {held} oldest held {}",
+                state.frame_scrollback_line_count(),
+                state.first_line_index_in_memory()
+            ));
+            assert!(
+                held <= CAP + ROWS,
+                "frame {frame}: {held} lines held, more than the cap {CAP} plus the \
+                 {ROWS}-row screen (frame scrollback {})",
+                state.frame_scrollback_line_count()
+            );
+            assert_absolute_numbering_stable(&mut log, &mut seen, &state, "frames");
+        }
+
+        // Frames 0..FRAMES-1 were captured (two lines each, in order); the
+        // last one is still on the screen. Only the oldest lines were dropped.
+        let newest_captured = FRAMES - 2;
+        assert_eq!(
+            state.line_content_by_line_index(LineIndex(2 * newest_captured)).as_deref(),
+            Some(format!("frame {newest_captured} line A").as_str()),
+            "the newest captured frame keeps its absolute index"
+        );
+        assert_eq!(
+            state.total_output_lines(),
+            2 * (FRAMES - 1) + ROWS,
+            "every captured frame line counts in the absolute numbering"
+        );
+        let oldest_held = state.first_line_index_in_memory().as_usize();
+        assert_eq!(
+            state.total_output_lines() - oldest_held,
+            state.total_output_lines_in_memory(),
+            "the held lines are the absolute range from the oldest held line"
+        );
+        assert_eq!(
+            state.line_content_by_line_index(LineIndex(oldest_held - 1)),
+            None,
+            "a line older than the oldest held one has no content"
+        );
+    }
+
+    /// A redraw whose segment scrolls the main screen ends frame capture for the
+    /// rest of its chunk, as it does for later chunks: frames are captured only
+    /// while the main scrollback is empty, so every frame line is older than
+    /// every main scrollback line (7.7). Fails if the next redraw in the same
+    /// chunk captures the screen into the frame scrollback, which numbers that
+    /// copy ahead of the older main lines and makes the held lines depend on how
+    /// the PTY reads were split.
+    #[test]
+    fn redraw_after_main_scrollback_in_one_chunk_captures_no_frame() {
+        let mut log = TestLog::new("redraw_after_main_scrollback_in_one_chunk");
+        const CAP: usize = 10;
+        const ROWS: u16 = 4;
+
+        // A redraw that prints eight lines down a four-row screen, so five of
+        // them scroll into the main scrollback, then a second redraw.
+        let mut scrolling_redraw = b"\x1b[H".to_vec();
+        for n in 0..8 {
+            scrolling_redraw.extend_from_slice(format!("main {n}\r\n").as_bytes());
+        }
+        let next_redraw: &[u8] = b"\x1b[Hredraw";
+
+        let mut one_chunk = TerminalState::new_with_scrollback(ROWS, 40, CAP);
+        one_chunk.process_data(&[scrolling_redraw.as_slice(), next_redraw].concat());
+
+        let mut two_chunks = TerminalState::new_with_scrollback(ROWS, 40, CAP);
+        two_chunks.process_data(&scrolling_redraw);
+        two_chunks.process_data(next_redraw);
+
+        let trimmed = |state: &TerminalState| -> Vec<(usize, String)> {
+            held_lines_by_absolute_index(state)
+                .into_iter()
+                .map(|(abs, content)| (abs, content.trim_end().to_string()))
+                .collect()
+        };
+        let held = trimmed(&one_chunk);
+        log.record(&format!(
+            "one chunk: frame scrollback {} held {held:?}",
+            one_chunk.frame_scrollback_line_count()
+        ));
+        assert_eq!(
+            one_chunk.frame_scrollback_line_count(),
+            0,
+            "no frame is captured once the main scrollback holds lines"
+        );
+        let printed: Vec<(usize, String)> = (0..5).map(|n| (n, format!("main {n}"))).collect();
+        assert_eq!(
+            held[..5],
+            printed[..],
+            "the main lines keep the absolute indices they were printed at"
+        );
+        assert_eq!(
+            held,
+            trimmed(&two_chunks),
+            "the held lines do not depend on how the output was split into reads"
+        );
+    }
+
+    // ── Full reset (RIS, `ESC c`) (§7.7) ────────────────────────────────
+
+    /// [`held_lines_by_absolute_index`] with each line's trailing blanks trimmed.
+    fn trimmed_held_lines(state: &TerminalState) -> Vec<(usize, String)> {
+        held_lines_by_absolute_index(state)
+            .into_iter()
+            .map(|(abs, content)| (abs, content.trim_end().to_string()))
+            .collect()
+    }
+
+    /// The absolute index of the held line whose content is `text`.
+    fn absolute_index_of(state: &TerminalState, text: &str) -> usize {
+        trimmed_held_lines(state)
+            .into_iter()
+            .find(|(_, content)| content == text)
+            .map(|(abs, _)| abs)
+            .unwrap_or_else(|| panic!("no held line is {text:?}"))
+    }
+
+    /// Feed `data` to `state` and fail if the absolute numbering went
+    /// backwards: neither the count of lines output nor the oldest held line
+    /// may decrease (§7.7).
+    fn process_keeping_numbering(
+        log: &mut TestLog,
+        state: &mut TerminalState,
+        data: &[u8],
+        step: &str,
+    ) {
+        let total_before = state.total_output_lines();
+        let oldest_before = state.first_line_index_in_memory();
+        state.process_data(data);
+        log.record(&format!(
+            "{step}: total {total_before} -> {}, oldest held {oldest_before} -> {}, \
+             frame scrollback {}",
+            state.total_output_lines(),
+            state.first_line_index_in_memory(),
+            state.frame_scrollback_line_count()
+        ));
+        assert!(
+            state.total_output_lines() >= total_before,
+            "{step}: total_output_lines went back from {total_before} to {}",
+            state.total_output_lines()
+        );
+        assert!(
+            state.first_line_index_in_memory() >= oldest_before,
+            "{step}: the oldest held line went back from {oldest_before} to {}",
+            state.first_line_index_in_memory()
+        );
+    }
+
+    /// Fails unless every line of `before` is still held with the same content
+    /// or has dropped off the top (is older than the oldest held line): an
+    /// absolute index never comes to mean another line (§7.7).
+    fn assert_lines_kept_or_dropped(
+        log: &mut TestLog,
+        before: &[(usize, String)],
+        state: &TerminalState,
+        step: &str,
+    ) {
+        let oldest_held = state.first_line_index_in_memory().as_usize();
+        for (abs, text) in before {
+            if *abs < oldest_held {
+                continue;
+            }
+            let now = state.line_content_by_line_index(LineIndex(*abs));
+            let now = now.as_deref().map(str::trim_end);
+            if now != Some(text.as_str()) {
+                log.record(&format!("{step}: LineIndex({abs}) {text:?} -> {now:?}"));
+            }
+            assert_eq!(
+                now,
+                Some(text.as_str()),
+                "{step}: LineIndex({abs}) held {text:?} before the reset; it must keep \
+                 it or be reported as dropped (oldest held {oldest_held})"
+            );
+        }
+    }
+
+    /// A full reset as the first thing a model is fed keeps nothing: there is
+    /// nothing drawn to keep. A terminal follower is painted from a screen
+    /// snapshot that begins with one; keeping the blank grid it started with
+    /// put a screenful of empty lines above the agent's screen
+    /// (2026-11-05, `ah session view`).
+    #[test]
+    fn a_full_reset_of_a_model_nothing_was_drawn_on_keeps_no_lines() {
+        let mut state = TerminalState::new_with_scrollback(40, 120, 1000);
+        state.resize(100, 29);
+        state.process_data(b"\x1bc\x1b[HFIRST-ROW\x1b[3;10HTHIRD-ROW");
+        assert_eq!(
+            state.frame_scrollback_line_count(),
+            0,
+            "no blank history kept"
+        );
+        assert_eq!(state.total_output_lines_in_memory(), 29, "just the screen");
+        assert_eq!(
+            state.line_content(InMemoryLineIndex(0)).trim_end(),
+            "FIRST-ROW",
+            "the first line held is the screen's first row"
+        );
+
+        // Once something was drawn, a reset keeps it as before (section 7.7).
+        state.process_data(b"\x1bcafter");
+        assert_eq!(
+            state.frame_scrollback_line_count(),
+            29,
+            "the drawn screen is kept"
+        );
+    }
+
+    /// A full reset (`ESC c`) clears the screen the agent sees but keeps the
+    /// lines recorded before it, at their absolute indices, and numbers the
+    /// lines after it past them (§7.7). Fails if the reset empties the held
+    /// scrollback and restarts the numbering, as the parser's own reset does.
+    #[test]
+    fn full_reset_keeps_the_lines_recorded_before_it() {
+        let mut log = TestLog::new("full_reset_keeps_lines");
+        let mut state = TerminalState::new_with_scrollback(4, 40, 100);
+
+        let before: String = (0..8).map(|n| format!("before {n}\r\n")).collect();
+        process_keeping_numbering(&mut log, &mut state, before.as_bytes(), "before");
+        process_keeping_numbering(&mut log, &mut state, b"moment line", "moment line");
+        let moment = state
+            .record_snapshot(crate::AhrSnapshot::new(1000).with_label("before-reset".to_string()));
+        process_keeping_numbering(&mut log, &mut state, b"\r\n", "newline");
+        let held_before = trimmed_held_lines(&state);
+        let newest_before = state.total_output_lines();
+        log.record(&format!("held before the reset: {held_before:?}"));
+
+        process_keeping_numbering(&mut log, &mut state, b"\x1bcafter 0\r\nafter 1", "reset");
+        assert_lines_kept_or_dropped(&mut log, &held_before, &state, "reset");
+        assert_eq!(
+            state.parser().screen().contents().trim_end(),
+            "after 0\nafter 1",
+            "the reset cleared the screen the agent sees"
+        );
+
+        let after: String = (2..12).map(|n| format!("\r\nafter {n}")).collect();
+        process_keeping_numbering(&mut log, &mut state, after.as_bytes(), "after");
+        assert_lines_kept_or_dropped(&mut log, &held_before, &state, "after");
+        assert_eq!(
+            state.line_content_by_line_index(moment.line).as_deref().map(str::trim_end),
+            Some("moment line"),
+            "the moment recorded before the reset still finds its line"
+        );
+        assert_eq!(
+            absolute_index_of(&state, "after 0"),
+            newest_before,
+            "the first line after the reset follows every line output before it"
+        );
+    }
+
+    /// A full reset after the scrollback cap has dropped lines keeps the count
+    /// of dropped lines: the oldest held line does not move back, a moment
+    /// whose line had dropped off stays reported as dropped, and one whose
+    /// line is held still finds it (§7.7).
+    #[test]
+    fn full_reset_past_the_cap_keeps_the_dropped_count() {
+        let mut log = TestLog::new("full_reset_past_cap");
+        const CAP: usize = 10;
+        let mut state = TerminalState::new_with_scrollback(4, 40, CAP);
+
+        process_keeping_numbering(&mut log, &mut state, b"early moment", "early");
+        let early =
+            state.record_snapshot(crate::AhrSnapshot::new(1000).with_label("early".to_string()));
+        let lines: String = (0..30).map(|n| format!("\r\nline {n}")).collect();
+        process_keeping_numbering(&mut log, &mut state, lines.as_bytes(), "past the cap");
+        process_keeping_numbering(&mut log, &mut state, b"\r\nlate moment", "late");
+        let late =
+            state.record_snapshot(crate::AhrSnapshot::new(2000).with_label("late".to_string()));
+        let oldest_before = state.first_line_index_in_memory();
+        assert!(
+            oldest_before > early.line,
+            "the early moment's line has dropped off before the reset"
+        );
+        process_keeping_numbering(&mut log, &mut state, b"\r\n", "newline");
+        let held_before = trimmed_held_lines(&state);
+        let newest_before = state.total_output_lines();
+
+        process_keeping_numbering(&mut log, &mut state, b"\x1bcafter 0", "reset");
+        assert_lines_kept_or_dropped(&mut log, &held_before, &state, "reset");
+        let after: String = (1..6).map(|n| format!("\r\nafter {n}")).collect();
+        process_keeping_numbering(&mut log, &mut state, after.as_bytes(), "after");
+        assert_lines_kept_or_dropped(&mut log, &held_before, &state, "after");
+
+        assert!(
+            !state.is_line_index_in_memory(early.line),
+            "the early moment's line stays reported as dropped"
+        );
+        assert_eq!(
+            state.line_content_by_line_index(late.line).as_deref().map(str::trim_end),
+            Some("late moment"),
+            "the late moment still finds its line"
+        );
+        assert_eq!(absolute_index_of(&state, "after 0"), newest_before);
+        assert!(
+            state.total_output_lines_in_memory() <= CAP + 4,
+            "the lines kept across the reset count toward the cap"
+        );
+    }
+
+    /// `ESC c` cut between two PTY reads is a full reset all the same (the
+    /// parser keeps the `ESC` until the next read), so it keeps the held lines
+    /// as one in a single read does. Fails if only a reset within one read is
+    /// noticed.
+    #[test]
+    fn full_reset_split_across_reads_keeps_the_lines() {
+        let mut log = TestLog::new("full_reset_split_across_reads");
+        let lines: String = (0..8).map(|n| format!("line {n}\r\n")).collect();
+
+        let mut one_read = TerminalState::new_with_scrollback(4, 40, 100);
+        one_read.process_data(lines.as_bytes());
+        one_read.process_data(b"\x1bcafter");
+
+        let mut two_reads = TerminalState::new_with_scrollback(4, 40, 100);
+        process_keeping_numbering(&mut log, &mut two_reads, lines.as_bytes(), "lines");
+        let held_before = trimmed_held_lines(&two_reads);
+        process_keeping_numbering(&mut log, &mut two_reads, b"\x1b", "ESC");
+        process_keeping_numbering(&mut log, &mut two_reads, b"cafter", "c");
+        assert_lines_kept_or_dropped(&mut log, &held_before, &two_reads, "split reset");
+        assert_eq!(
+            trimmed_held_lines(&two_reads),
+            trimmed_held_lines(&one_read),
+            "the held lines do not depend on where the reads split the reset"
+        );
+    }
+
+    /// Sequences that end in `c` without being `ESC c` are not a full reset:
+    /// Device Attributes (`CSI c`, `CSI > c`), an OSC string holding a `c`, and
+    /// an escape with an intermediate byte (`ESC # c`). They leave the parser's
+    /// scrollback where it is.
+    #[test]
+    fn sequences_ending_in_c_are_not_a_full_reset() {
+        for data in [
+            &b"\x1b[c"[..],
+            b"\x1b[>c",
+            b"\x1b[1c",
+            b"\x1b]0;c\x07",
+            b"\x1b]0;\x1b\\c",
+            b"\x1b#c",
+        ] {
+            let mut state = TerminalState::new_with_scrollback(4, 40, 100);
+            let lines: String = (0..8).map(|n| format!("line {n}\r\n")).collect();
+            state.process_data(lines.as_bytes());
+            let held_before = trimmed_held_lines(&state);
+            state.process_data(data);
+            assert_eq!(
+                state.frame_scrollback_line_count(),
+                0,
+                "{data:?} moved no line into the frame scrollback"
+            );
+            assert_eq!(
+                trimmed_held_lines(&state)[..5],
+                held_before[..5],
+                "{data:?} left the scrollback in place"
+            );
+        }
+    }
+
+    /// A full-screen agent that resets the terminal on the alternate screen
+    /// keeps its frames, including the one on the screen at the reset. The
+    /// reset also returns a terminal to its main screen, so leaving the
+    /// alternate screen afterwards does not bring back the main screen saved
+    /// before it. Fails if the frame on the screen is lost, or if the saved
+    /// main screen is drawn over the agent's output.
+    #[test]
+    fn full_reset_on_the_alternate_screen_keeps_the_frames() {
+        let mut log = TestLog::new("full_reset_on_the_alternate_screen");
+        let mut state = TerminalState::new_with_scrollback(4, 40, FRAME_TEST_SCROLLBACK);
+
+        process_keeping_numbering(&mut log, &mut state, b"$ agent", "prompt");
+        process_keeping_numbering(&mut log, &mut state, b"\x1b[?1049h", "enter");
+        for frame in 0..3 {
+            process_keeping_numbering(
+                &mut log,
+                &mut state,
+                format!("\x1b[H\x1b[2Jframe {frame} line A\r\nframe {frame} line B").as_bytes(),
+                "frame",
+            );
+        }
+        let held_before = trimmed_held_lines(&state);
+        log.record(&format!("held before the reset: {held_before:?}"));
+        process_keeping_numbering(&mut log, &mut state, b"\x1bc", "reset");
+        process_keeping_numbering(
+            &mut log,
+            &mut state,
+            b"\x1b[H\x1b[2Jafter reset",
+            "frame after the reset",
+        );
+        assert_lines_kept_or_dropped(&mut log, &held_before, &state, "reset");
+        assert_eq!(
+            absolute_index_of(&state, "frame 2 line A"),
+            absolute_index_of(&state, "frame 1 line B") + 1,
+            "the frame on the screen at the reset is kept after the earlier ones"
+        );
+
+        process_keeping_numbering(&mut log, &mut state, b"\x1b[?1049l", "leave");
+        assert_lines_kept_or_dropped(&mut log, &held_before, &state, "leave");
+        assert_eq!(
+            state.parser().screen().contents().trim_end(),
+            "after reset",
+            "the main screen saved before the reset is not drawn again"
+        );
+    }
+
+    /// The bytes a full reset is found at agree with the parser byte for byte
+    /// (`vte` 0.15's state machine): the scan and the parser are fed the same
+    /// bytes one at a time, and each must perform a reset on exactly the same
+    /// byte. The cases cover every way into and out of the parser's escape
+    /// state: an `ESC` ending a CSI sequence or a DCS, OSC or APC string,
+    /// `ESC ESC`, C0 controls, `DEL` and bytes from 0x80 (an 8-bit CSI or a
+    /// UTF-8 continuation, which `vte` ignores there) between `ESC` and `c`,
+    /// `CAN` and `SUB` cancelling the escape, an 8-bit CSI (`vte` executes
+    /// 0x9b as a C1 control, so the `c` after it is printed) and a `c` that is
+    /// a sequence's final byte or a string's content. Fails if the scan finds
+    /// a reset the parser does not perform, or misses one it does.
+    #[test]
+    fn full_reset_is_found_where_the_parser_performs_it() {
+        let mut log = TestLog::new("full_reset_found_where_the_parser_performs_it");
+        let lines: String = (0..8).map(|n| format!("line {n}\r\n")).collect();
+        for data in [
+            &b"\x1bc"[..],
+            b"\x1b[c",
+            b"\x1b[>c",
+            b"\x1b[1c",
+            b"\x1b[1;\x1bc",
+            b"\x1b]0;c\x07",
+            b"\x1b]0;\x1b\\c",
+            b"\x1b]0;title\x1bc",
+            b"\x1b#c",
+            b"\x1b c",
+            b"\x1bPc",
+            b"\x1bP1$qm\x1bc",
+            b"\x1b_c",
+            b"\x1b_apc\x1bc",
+            b"\x1b^pm\x1bc",
+            b"\x1b\x1bc",
+            b"\x1b\x18c",
+            b"\x1b\x1ac",
+            b"\x1b\nc",
+            b"\x1b\x7fc",
+            b"\x9bc",
+            b"\x1b\x9bc",
+            b"\x1b\x80c",
+            b"\xe2\x82\x1bc",
+            b"\x1b\xe2\x82\xacc",
+            b"\x1b\x1b[c",
+        ] {
+            let mut parser = vt100::Parser::new(4, 40, 100);
+            parser.process(lines.as_bytes());
+            let mut scan = FullResetScan::default();
+            let mut parser_resets = Vec::new();
+            let mut scan_resets = Vec::new();
+            for (i, &byte) in data.iter().enumerate() {
+                let scrollback_before = parser.screen().used_scrollback_lines();
+                if scan.completes_full_reset(byte) {
+                    scan_resets.push(i);
+                }
+                parser.process(&[byte]);
+                if scrollback_before > 0 && parser.screen().used_scrollback_lines() == 0 {
+                    parser_resets.push(i);
+                    parser.process(lines.as_bytes());
+                }
+            }
+            log.record(&format!(
+                "{data:?}: parser resets at {parser_resets:?}, scan at {scan_resets:?}"
+            ));
+            assert_eq!(
+                scan_resets, parser_resets,
+                "{data:?}: the scan finds a full reset on the bytes the parser performs one on"
+            );
+
+            let mut state = TerminalState::new_with_scrollback(4, 40, 100);
+            state.process_data(lines.as_bytes());
+            state.process_data(data);
+            assert_eq!(
+                state.frame_scrollback_line_count() > 0,
+                !parser_resets.is_empty(),
+                "{data:?}: the held lines are kept across a reset, and only across one"
+            );
+        }
+    }
+
+    /// A full-screen agent that resets the terminal and draws its next frame
+    /// in the same PTY read keeps the frame on the screen at the reset once,
+    /// as when the reset comes in a read of its own. Fails if the frame
+    /// capture before the next frame copies the screen the reset is about to
+    /// clear, which the reset has already kept.
+    #[test]
+    fn full_reset_and_the_next_frame_in_one_read_keep_the_frames_once() {
+        let mut log = TestLog::new("full_reset_and_next_frame_in_one_read");
+        let held_after = |reads: &[&[u8]]| {
+            let mut state = TerminalState::new_with_scrollback(4, 40, FRAME_TEST_SCROLLBACK);
+            state.process_data(b"\x1b[?1049h");
+            for frame in 0..3 {
+                state.process_data(
+                    format!("\x1b[H\x1b[2Jframe {frame} line A\r\nframe {frame} line B").as_bytes(),
+                );
+            }
+            for read in reads {
+                state.process_data(read);
+            }
+            trimmed_held_lines(&state)
+        };
+        let separate = held_after(&[b"\x1bc", b"\x1b[H\x1b[2Jafter reset"]);
+        let together = held_after(&[b"\x1bc\x1b[H\x1b[2Jafter reset"]);
+        log.record(&format!("separate reads: {separate:?}"));
+        log.record(&format!("one read: {together:?}"));
+        assert_eq!(
+            together, separate,
+            "the frames held do not depend on whether the reset shares a read with the next frame"
+        );
+        assert_eq!(
+            together.iter().filter(|(_, content)| content == "frame 2 line A").count(),
+            1,
+            "the frame on the screen at the reset is held once"
+        );
+    }
+
+    /// The row `row` of the screen, one string per cell (a wide character's
+    /// second cell is `"<wide>"`), the first `cols` cells.
+    fn cells(state: &TerminalState, row: u16, cols: u16) -> Vec<String> {
+        let screen = state.parser().screen();
+        (0..cols)
+            .map(|col| {
+                let cell = screen.cell(row, col).expect("cell on screen");
+                if cell.is_wide_continuation() {
+                    "<wide>".to_string()
+                } else {
+                    cell.contents().to_string()
+                }
+            })
+            .collect()
+    }
+
+    /// `specs/ah-agent-record.md` § 7.2, "Where the parser follows xterm":
+    /// after a character in the last column (a pending wrap), `CSI A` and
+    /// `CSI B` leave the cursor in the last column of the row they move to,
+    /// as tmux 3.6 does with these bytes, so the next character is printed
+    /// there. The fork kept the cursor past the last column, and the next
+    /// character wrapped onto column 1 of the row below the target row.
+    #[test]
+    fn a_vertical_move_ends_the_pending_wrap_in_the_last_column() {
+        let mut log = TestLog::new("a_vertical_move_ends_the_pending_wrap_in_the_last_column");
+        let full = "abcdefghijklmnopqrst";
+        for (name, reads, row) in [
+            ("down", vec![format!("\x1b[3;1H{full}\x1b[1BY")], 3u16),
+            ("up", vec![format!("\x1b[3;1H{full}\x1b[1AY")], 1),
+            ("down by two", vec![format!("\x1b[3;1H{full}\x1b[2BY")], 4),
+            ("default count", vec![format!("\x1b[3;1H{full}\x1b[BY")], 3),
+            // The move cut between two reads.
+            (
+                "down, cut",
+                vec![format!("\x1b[3;1H{full}\x1b["), "1BY".to_string()],
+                3,
+            ),
+        ] {
+            let mut state = TerminalState::new_with_scrollback(8, 20, 100);
+            for read in &reads {
+                state.process_data(read.as_bytes());
+            }
+            let rows = visible_rows(&state);
+            log.record(&format!("{name}: {rows:?}"));
+            let mut expected = vec![String::new(); 8];
+            expected[2] = full.to_string();
+            expected[usize::from(row)] = format!("{}Y", " ".repeat(19));
+            assert_eq!(
+                rows, expected,
+                "{name}: Y is in the last column of the row moved to"
+            );
+            assert_eq!(
+                state.parser().screen().cursor_position(),
+                (row, 20),
+                "{name}: the cursor waits after Y in the last column"
+            );
+        }
+        // A move that does not follow a last-column character changes nothing.
+        let mut state = TerminalState::new_with_scrollback(8, 20, 100);
+        state.process_data(b"\x1b[3;1Habc\x1b[1BY");
+        assert_eq!(visible_rows(&state)[3], "   Y");
+    }
+
+    /// `specs/ah-agent-record.md` § 7.2, "Where the parser follows xterm":
+    /// IND (`ESC D`) moves the cursor down one row and keeps its column, and
+    /// NEL (`ESC E`) also returns it to column 1, as tmux 3.6a does with
+    /// these bytes on an 8x20 screen. After a character in the last column
+    /// IND, like LF, keeps the cursor waiting to wrap, so the next character
+    /// wraps one row further; NEL's carriage return ends the wait. The fork
+    /// ignored both, so the next character was printed on the same row, or
+    /// wrapped onto the row right below a last-column character.
+    #[test]
+    fn ind_and_nel_move_down_as_in_tmux() {
+        let mut log = TestLog::new("ind_and_nel_move_down_as_in_tmux");
+        let full = "abcdefghijklmnopqrst";
+        for (name, bytes, expected_rows, cursor) in [
+            (
+                "IND, middle",
+                "\x1b[3;5Hab\x1bDX".to_string(),
+                vec![(2, "    ab".to_string()), (3, "      X".to_string())],
+                (3u16, 7u16),
+            ),
+            (
+                "IND, after a last-column character",
+                format!("\x1b[3;1H{full}\x1bDX"),
+                vec![(2, full.to_string()), (4, "X".to_string())],
+                (4, 1),
+            ),
+            (
+                "NEL, middle",
+                "\x1b[3;5Hab\x1bEX".to_string(),
+                vec![(2, "    ab".to_string()), (3, "X".to_string())],
+                (3, 1),
+            ),
+            (
+                "NEL, after a last-column character",
+                format!("\x1b[3;1H{full}\x1bEX"),
+                vec![(2, full.to_string()), (3, "X".to_string())],
+                (3, 1),
+            ),
+        ] {
+            let mut state = TerminalState::new_with_scrollback(8, 20, 100);
+            state.process_data(bytes.as_bytes());
+            let rows = visible_rows(&state);
+            let position = state.parser().screen().cursor_position();
+            log.record(&format!("{name}: {rows:?}, cursor {position:?}"));
+            let mut expected = vec![String::new(); 8];
+            for (row, text) in expected_rows {
+                expected[row] = text;
+            }
+            assert_eq!(rows, expected, "{name}: the screen tmux shows");
+            assert_eq!(position, cursor, "{name}: the cursor where tmux has it");
+        }
+    }
+
+    /// `specs/ah-agent-record.md` § 7.2, "Where the parser follows xterm":
+    /// an emoji base with VARIATION SELECTOR-16 is two columns wide, as in
+    /// tmux 3.6, Claude Code and `unicode-width`: the text after it starts
+    /// two columns on. The parser makes it a wide cell, so text taken from
+    /// the screen has it once, with no blank after it. A character that is
+    /// already wide, or one that with the selector is not an emoji
+    /// presentation sequence (`a` U+FE0F), keeps its width, and so does a
+    /// character in the last column.
+    #[test]
+    fn a_character_with_vs16_takes_two_columns() {
+        let mut log = TestLog::new("a_character_with_vs16_takes_two_columns");
+        let mut state = TerminalState::new_with_scrollback(6, 20, 100);
+        // Stale text under the second column must not survive.
+        state.process_data(b"\x1b[1;1HZZZZZZ\x1b[1;1H");
+        state.process_data("\u{26a0}\u{fe0f}X".as_bytes());
+        let row = cells(&state, 0, 4);
+        log.record(&format!("warning sign: {row:?}"));
+        assert_eq!(row, ["\u{26a0}\u{fe0f}", "<wide>", "X", "Z"]);
+        assert!(state.parser().screen().cell(0, 0).expect("cell").is_wide());
+        assert_eq!(state.parser().screen().cursor_position(), (0, 3));
+        assert_eq!(visible_rows(&state)[0], "\u{26a0}\u{fe0f}XZZZ");
+
+        // The selector cut from its base between two reads, and cut inside
+        // its own UTF-8 bytes.
+        let bytes = "\u{2714}\u{fe0f}X".as_bytes();
+        let mut state = TerminalState::new_with_scrollback(6, 20, 100);
+        state.process_data(&bytes[..3]);
+        state.process_data(&bytes[3..5]);
+        state.process_data(&bytes[5..]);
+        let row = cells(&state, 0, 3);
+        log.record(&format!("check mark, cut: {row:?}"));
+        assert_eq!(row, ["\u{2714}\u{fe0f}", "<wide>", "X"]);
+
+        // Already wide: no extra column.
+        let mut state = TerminalState::new_with_scrollback(6, 20, 100);
+        state.process_data("\u{1f600}\u{fe0f}X".as_bytes());
+        assert_eq!(cells(&state, 0, 3), ["\u{1f600}\u{fe0f}", "<wide>", "X"]);
+
+        // Not an emoji presentation sequence: one column, as unicode-width
+        // counts it. tmux 3.6 makes it two columns; the recorder keeps one
+        // on purpose, so the viewer's line is not shifted
+        // (`specs/ah-agent-record.md` § 7.2).
+        let mut state = TerminalState::new_with_scrollback(6, 20, 100);
+        state.process_data("a\u{fe0f}X".as_bytes());
+        assert_eq!(cells(&state, 0, 2), ["a\u{fe0f}", "X"]);
+
+        // Second-to-last column: the cursor waits after the second column.
+        let mut state = TerminalState::new_with_scrollback(6, 20, 100);
+        state.process_data("\x1b[1;19H\u{26a0}\u{fe0f}X".as_bytes());
+        let rows = visible_rows(&state);
+        log.record(&format!("second-to-last column: {rows:?}"));
+        assert_eq!(rows[1], "X", "X wraps to the next row");
+
+        // Last column: no second column. tmux 3.6 keeps the character there
+        // one column wide and ends the pending wrap: the cursor stays on it,
+        // and the next character is printed over it, not on the next row.
+        let mut state = TerminalState::new_with_scrollback(6, 20, 100);
+        state.process_data("\x1b[1;20H\u{26a0}\u{fe0f}".as_bytes());
+        assert_eq!(cells(&state, 0, 20)[19], "\u{26a0}\u{fe0f}");
+        assert_eq!(state.parser().screen().cursor_position(), (0, 19));
+        state.process_data(b"X");
+        let rows = visible_rows(&state);
+        log.record(&format!("last column: {rows:?}"));
+        assert_eq!(cells(&state, 0, 20)[19], "X", "X is printed over the sign");
+        assert_eq!(rows[1], "", "nothing wraps to the next row");
+
+        // In an OSC string (a window title), the selector draws nothing.
+        let mut state = TerminalState::new_with_scrollback(6, 20, 100);
+        state.process_data("\u{26a0}\u{fe0f}\x1b]0;t\u{26a0}\u{fe0f}\x07X".as_bytes());
+        assert_eq!(cells(&state, 0, 3), ["\u{26a0}\u{fe0f}", "<wide>", "X"]);
+    }
+
+    /// `specs/ah-agent-record.md` § 7.2, "Where the parser follows xterm":
+    /// an emoji ZWJ sequence, an emoji with a skin-tone modifier and a flag
+    /// are each one extended grapheme cluster, two columns wide as a whole
+    /// in tmux 3.6a and in `unicode-width`, by which the viewer lays the
+    /// line out. The parser puts each in one wide cell, so the text after
+    /// it starts two columns on; it gave every emoji in them a cell of its
+    /// own (four or six columns). A flag in the last column stays one
+    /// column wide there, as a character with VS16 does. Characters that
+    /// UAX #29 does not join, or whose cluster `unicode-width` measures
+    /// wider than two columns, keep their cells.
+    #[test]
+    fn an_emoji_cluster_takes_two_columns() {
+        let mut log = TestLog::new("an_emoji_cluster_takes_two_columns");
+        for cluster in [
+            "\u{2764}\u{fe0f}\u{200d}\u{1f525}",
+            "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}",
+            "\u{1f3f3}\u{fe0f}\u{200d}\u{1f308}",
+            "\u{1f44d}\u{1f3fd}",
+            "\u{1f1e7}\u{1f1ec}",
+        ] {
+            let mut state = TerminalState::new_with_scrollback(6, 20, 100);
+            // Stale text under the second column must not survive.
+            state.process_data(b"\x1b[1;1HZZZZZZ\x1b[1;1H");
+            // Cut between two reads, inside the cluster's UTF-8 bytes.
+            let bytes = format!("{cluster}X").into_bytes();
+            let cut = bytes.len() / 2;
+            state.process_data(&bytes[..cut]);
+            state.process_data(&bytes[cut..]);
+            let row = cells(&state, 0, 4);
+            log.record(&format!("{cluster:?}: {row:?}"));
+            assert_eq!(row, [cluster, "<wide>", "X", "Z"], "{cluster:?}");
+            assert_eq!(
+                state.parser().screen().cursor_position(),
+                (0, 3),
+                "{cluster:?}"
+            );
+            assert_eq!(visible_rows(&state)[0], format!("{cluster}XZZZ"));
+        }
+
+        // Second-to-last column: the cursor waits after the second column.
+        let mut state = TerminalState::new_with_scrollback(6, 20, 100);
+        state.process_data("\x1b[1;19H\u{2764}\u{fe0f}\u{200d}\u{1f525}X".as_bytes());
+        let rows = visible_rows(&state);
+        log.record(&format!("second-to-last column: {rows:?}"));
+        assert_eq!(rows[1], "X", "X wraps to the next row");
+
+        // A flag from the last column: one column wide, and the next
+        // character is printed over it, as tmux 3.6a does.
+        let mut state = TerminalState::new_with_scrollback(6, 20, 100);
+        state.process_data("\x1b[1;20H\u{1f1e7}\u{1f1ec}".as_bytes());
+        assert_eq!(cells(&state, 0, 20)[19], "\u{1f1e7}\u{1f1ec}");
+        assert_eq!(state.parser().screen().cursor_position(), (0, 19));
+        state.process_data(b"X");
+        let rows = visible_rows(&state);
+        log.record(&format!("flag in the last column: {rows:?}"));
+        assert_eq!(cells(&state, 0, 20)[19], "X");
+        assert_eq!(rows[1], "", "nothing wraps to the next row");
+
+        // Not joined: a ZWJ between two characters that are not emoji, and
+        // a heart without VS16 before the ZWJ (three columns in
+        // unicode-width, more than a cell holds).
+        let mut state = TerminalState::new_with_scrollback(6, 20, 100);
+        state.process_data("a\u{200d}bX".as_bytes());
+        assert_eq!(cells(&state, 0, 3), ["a\u{200d}", "b", "X"]);
+        let mut state = TerminalState::new_with_scrollback(6, 20, 100);
+        state.process_data("\u{2764}\u{200d}\u{1f525}X".as_bytes());
+        assert_eq!(
+            cells(&state, 0, 4),
+            ["\u{2764}\u{200d}", "\u{1f525}", "<wide>", "X"]
+        );
+    }
+
+    /// `specs/ah-agent-record.md` § 7.2, "Alternate screen": a switch is
+    /// recognised wherever the PTY reads cut it. Cut between two reads, the
+    /// enter used to reach the parser, which switched to its own alternate
+    /// grid: what the program drew there stopped reaching the frame
+    /// scrollback, and the leave did not redraw the saved main screen.
+    #[test]
+    fn alternate_screen_switches_cut_between_reads_are_recognised() {
+        let mut log = TestLog::new("alternate_screen_switches_cut_between_reads_are_recognised");
+        let enter = b"\x1b[?1049h\x1b[H\x1b[2Jon the alternate screen";
+        let leave = b"\x1b[?1049l";
+        for cut in 1..8 {
+            let mut state = TerminalState::new_with_scrollback(6, 40, 100);
+            state.process_data(b"main screen line\r\n");
+            state.process_data(&enter[..cut]);
+            state.process_data(&enter[cut..]);
+            assert!(
+                !state.parser().screen().alternate_screen(),
+                "enter cut after {cut} bytes: the parser stays on its one screen"
+            );
+            assert_eq!(visible_rows(&state)[0], "on the alternate screen");
+            state.process_data(&leave[..cut]);
+            state.process_data(&leave[cut..]);
+            let rows = visible_rows(&state);
+            log.record(&format!("cut after {cut}: {rows:?}"));
+            assert_eq!(
+                rows[0], "main screen line",
+                "leave cut after {cut}: main screen redrawn"
+            );
+        }
+        // A held-back start that turns out to be something else reaches the
+        // parser unchanged.
+        let mut state = TerminalState::new_with_scrollback(6, 40, 100);
+        state.process_data(b"ab\x1b[?10");
+        state.process_data(b"49x\x1b[1;5Hc");
+        assert_eq!(visible_rows(&state)[0], "ab  c");
+        let mut state = TerminalState::new_with_scrollback(6, 40, 100);
+        state.process_data(b"ab\x1b[");
+        state.process_data(b"Kc");
+        assert_eq!(visible_rows(&state)[0], "abc");
+    }
+
+    /// An agent's terminal can be one row high (a tmux pane shrunk to its
+    /// last row). A line that wraps there scrolls the row it wrapped from
+    /// into the scrollback, as tmux 3.6a does, and the next character is
+    /// printed in the first column. The vt100 fork panicked on that wrap, in
+    /// release builds too (`issues/2026-11-09-the-session-viewers-line-parser-panics-on-a-row-wider-than-1000-columns.org`).
+    #[test]
+    fn a_line_wraps_in_a_terminal_one_row_high() {
+        let mut log = TestLog::new("a_line_wraps_in_a_terminal_one_row_high");
+        let mut state = TerminalState::new_with_scrollback(1, 10, 100);
+        state.process_data(b"abcdefghijKLMNOPQRSTuv");
+        let rows = visible_rows(&state);
+        log.record(&format!("rows: {rows:?}"));
+        assert_eq!(rows, ["uv"]);
+        assert_eq!(state.parser().screen().cursor_position(), (0, 2));
+        let lines: Vec<String> = (0..3).map(|i| state.line_content(InMemoryLineIndex(i))).collect();
+        log.record(&format!("lines: {lines:?}"));
+        assert_eq!(lines, ["abcdefghij", "KLMNOPQRST", "uv"]);
+    }
+
+    /// A line of the frame scrollback keeps the width the terminal had when
+    /// it was captured: a consumer that parses it again (the session viewer)
+    /// needs a parser that wide, or the line wraps and its start is lost.
+    /// After a full reset (`ESC c`) keeps a 1400-column line formatted 1500
+    /// columns wide, and the terminal narrows to 1200, the line is still
+    /// 1500 columns wide, and the parser rebuilds it whole.
+    #[test]
+    fn a_frame_scrollback_line_keeps_the_width_it_was_formatted_at() {
+        let mut log = TestLog::new("a_frame_scrollback_line_keeps_the_width_it_was_formatted_at");
+        let mut state = TerminalState::new_with_scrollback(3, 1500, 100);
+        let line: String = (0..1400).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
+        state.process_data(line.as_bytes());
+        state.process_data(b"\x1bc");
+        state.resize(1200, 3);
+        let held = InMemoryLineIndex(0);
+        assert_eq!(state.line_content(held), line);
+        assert_eq!(state.line_formatted_cols(held), 1500);
+        let formatted = state.line_content_formatted(held);
+        let mut parser = vt100::Parser::new(1, state.line_formatted_cols(held), 0);
+        parser.process(&formatted);
+        let rebuilt = parser.screen().contents();
+        log.record(&format!("rebuilt {} chars", rebuilt.len()));
+        assert_eq!(rebuilt, line);
+        // A line on the screen has the terminal's width now.
+        let first_on_screen = InMemoryLineIndex(state.total_output_lines_in_memory() - 3);
+        assert_eq!(state.line_formatted_cols(first_on_screen), 1200);
+    }
+
+    /// A snapshot replayed into a parser as wide as the terminal is now has
+    /// one row per held line, although lines of the frame scrollback were
+    /// captured wider: each is cut to the width now, as the viewer draws it,
+    /// and the rows after it stay in place. A wide character whose second
+    /// column falls past the cut is left out; one that ends at the cut is
+    /// kept. Before, the snapshot printed each line whole, so a wider line
+    /// wrapped into an extra row
+    /// (`issues/2026-11-09-the-terminal-snapshot-replays-wrap-a-frame-scrollback-line-wider-than-the-terminal-now.org`).
+    #[test]
+    fn a_snapshot_cuts_a_frame_line_wider_than_the_terminal_now() {
+        let mut log = TestLog::new("a_snapshot_cuts_a_frame_line_wider_than_the_terminal_now");
+        let mut state = TerminalState::new_with_scrollback(3, 40, 100);
+        // In 40 columns: `中` in columns 19 and 20, across the cut at 20, and
+        // in columns 18 and 19, ending at it.
+        let across = format!("{}\u{4e2d}{}", "a".repeat(19), "b".repeat(19));
+        let ending = format!("{}\u{4e2d}{}", "c".repeat(18), "d".repeat(20));
+        state.process_data(format!("{across}\r\n{ending}\r\nshort").as_bytes());
+        // A full reset keeps the frame in the frame scrollback, at 40 columns.
+        state.process_data(b"\x1bc");
+        state.resize(20, 3);
+        state.process_data(b"after");
+        let total = state.total_output_lines_in_memory();
+        let held: Vec<(String, u16)> = (0..total)
+            .map(|i| {
+                let idx = InMemoryLineIndex(i);
+                (state.line_content(idx), state.line_formatted_cols(idx))
+            })
+            .collect();
+        log.record(&format!("held lines: {held:?}"));
+        assert_eq!(
+            held[..3],
+            [
+                (across.clone(), 40),
+                (ending.clone(), 40),
+                ("short".to_string(), 40)
+            ],
+            "the frame is held at the width it was captured at; log {}",
+            log.path.display()
+        );
+        let snapshot = state.snapshot_formatted();
+        log.record(&format!(
+            "snapshot: {:?}",
+            String::from_utf8_lossy(&snapshot)
+        ));
+        let mut parser = vt100::Parser::new(u16::try_from(total).unwrap(), 20, 0);
+        parser.process(&snapshot);
+        let rows: Vec<String> = parser.screen().rows(0, 20).collect();
+        log.record(&format!("replayed rows: {rows:?}"));
+        let mut expected = vec![
+            "a".repeat(19),
+            format!("{}\u{4e2d}", "c".repeat(18)),
+            "short".to_string(),
+        ];
+        // The lines after the frame are 20 columns wide already.
+        expected.extend(held[3..].iter().map(|(line, _)| line.clone()));
+        assert_eq!(
+            rows,
+            expected,
+            "one row per held line; log {}",
+            log.path.display()
+        );
+        assert_eq!(rows[3], "after", "the screen starts right after the frame");
+    }
+
+    /// The formatter writes a line's attributes as changes from the defaults
+    /// and leaves the last ones set, so a snapshot resets them after each
+    /// line: otherwise the next line's cells with the default attributes
+    /// would be replayed in the colours a line ended in. A line of the frame
+    /// scrollback cut inside coloured text ends in them, and so does a line
+    /// as wide as the terminal whose last cells are coloured.
+    #[test]
+    fn a_snapshot_resets_the_attributes_after_each_line() {
+        let mut log = TestLog::new("a_snapshot_resets_the_attributes_after_each_line");
+        let mut state = TerminalState::new_with_scrollback(3, 40, 100);
+        // A 40-column frame of three lines: red on blue, cut at 20 below,
+        // then two plain lines.
+        state.process_data(
+            format!("\x1b[31;44m{}\x1b[m\r\nplain\r\nend", "r".repeat(40)).as_bytes(),
+        );
+        state.process_data(b"\x1bc");
+        state.resize(20, 3);
+        // A line of the screen 20 columns wide ending on blue, then a plain line.
+        state.process_data(format!("\x1b[44m{}\x1b[m\r\nafter", "b".repeat(20)).as_bytes());
+        let total = state.total_output_lines_in_memory();
+        let held: Vec<String> =
+            (0..total).map(|i| state.line_content(InMemoryLineIndex(i))).collect();
+        log.record(&format!("held lines: {held:?}"));
+        assert_eq!(
+            held[..5],
+            [
+                "r".repeat(40),
+                "plain".to_string(),
+                "end".to_string(),
+                "b".repeat(20),
+                "after".to_string()
+            ]
+        );
+        let snapshot = state.snapshot_formatted();
+        log.record(&format!(
+            "snapshot: {:?}",
+            String::from_utf8_lossy(&snapshot)
+        ));
+        let mut parser = vt100::Parser::new(u16::try_from(total).unwrap(), 20, 0);
+        parser.process(&snapshot);
+        let screen = parser.screen();
+        let rows: Vec<String> = screen.rows(0, 20).collect();
+        log.record(&format!("replayed rows: {rows:?}"));
+        assert_eq!(
+            rows[..5],
+            held[..5]
+                .iter()
+                .map(|l| l.chars().take(20).collect::<String>())
+                .collect::<Vec<_>>()
+        );
+        for (row, colours) in [
+            (0, (vt100::Color::Idx(1), vt100::Color::Idx(4))),
+            (3, (vt100::Color::Default, vt100::Color::Idx(4))),
+        ] {
+            for col in [0, 19] {
+                let cell = screen.cell(row, col).unwrap();
+                assert_eq!(
+                    (cell.fgcolor(), cell.bgcolor()),
+                    colours,
+                    "row {row} col {col} keeps its colours; log {}",
+                    log.path.display()
+                );
+            }
+        }
+        // The plain lines after them: their text and the blank cells past it.
+        for row in [1, 4] {
+            for col in [0, 10, 19] {
+                let cell = screen.cell(row, col).unwrap();
+                log.record(&format!(
+                    "row {row} col {col}: fg {:?} bg {:?}",
+                    cell.fgcolor(),
+                    cell.bgcolor()
+                ));
+                assert_eq!(
+                    (cell.fgcolor(), cell.bgcolor()),
+                    (vt100::Color::Default, vt100::Color::Default),
+                    "row {row} col {col} has the default colours; log {}",
+                    log.path.display()
+                );
+            }
+        }
+    }
+
+    /// At one column the cut keeps a frame line's first character, and
+    /// leaves out a wide one, which does not fit: the snapshot still has one
+    /// row per held line.
+    #[test]
+    fn a_snapshot_cut_to_one_column_leaves_out_a_wide_character() {
+        let mut log = TestLog::new("a_snapshot_cut_to_one_column_leaves_out_a_wide_character");
+        let mut state = TerminalState::new_with_scrollback(3, 10, 100);
+        state.process_data("\u{4e2d}abc\r\nxyz".as_bytes());
+        state.process_data(b"\x1bc");
+        state.resize(1, 3);
+        let total = state.total_output_lines_in_memory();
+        let snapshot = state.snapshot_formatted();
+        log.record(&format!(
+            "snapshot: {:?}",
+            String::from_utf8_lossy(&snapshot)
+        ));
+        let mut parser = vt100::Parser::new(u16::try_from(total).unwrap(), 1, 0);
+        parser.process(&snapshot);
+        let rows: Vec<String> = parser.screen().rows(0, 1).collect();
+        log.record(&format!("replayed rows: {rows:?}"));
+        let mut expected = vec![String::new(), "x".to_string()];
+        expected.extend((2..total).map(|_| String::new()));
+        assert_eq!(
+            rows,
+            expected,
+            "one row per held line; log {}",
+            log.path.display()
+        );
+    }
+
+    /// A line holding an emoji cell the program kept apart from the cell
+    /// before it (a skin-tone modifier written before its base) is formatted
+    /// as a row on its own, and the formatter prints the base by moving back
+    /// along the row. That move named the row's own index (row 1), so in the
+    /// snapshot, replayed many rows high, the rest of the line was drawn
+    /// over the first row and its own row was left short. Each line now
+    /// stays on its row
+    /// (`issues/2026-11-10-a-terminal-snapshot-replays-an-emoji-cell-kept-apart-onto-its-first-row.org`).
+    #[test]
+    fn a_snapshot_keeps_an_emoji_cell_kept_apart_on_its_own_row() {
+        let mut log = TestLog::new("a_snapshot_keeps_an_emoji_cell_kept_apart_on_its_own_row");
+        let mut state = TerminalState::new_with_scrollback(3, 20, 100);
+        state.process_data("first\r\nsecond\r\n\x1b[3G\u{1f3fd}\x1b[1G\u{1f44d}".as_bytes());
+        let total = state.total_output_lines_in_memory();
+        let held: Vec<String> =
+            (0..total).map(|i| state.line_content(InMemoryLineIndex(i))).collect();
+        log.record(&format!("held lines: {held:?}"));
+        assert_eq!(held, ["first", "second", "\u{1f44d}\u{1f3fd}"]);
+        let snapshot = state.snapshot_formatted();
+        log.record(&format!(
+            "snapshot: {:?}",
+            String::from_utf8_lossy(&snapshot)
+        ));
+        let mut parser = vt100::Parser::new(u16::try_from(total).unwrap(), 20, 0);
+        parser.process(&snapshot);
+        let rows: Vec<String> = parser.screen().rows(0, 20).collect();
+        log.record(&format!("replayed rows: {rows:?}"));
+        assert_eq!(
+            rows,
+            held,
+            "one row per held line; log {}",
+            log.path.display()
+        );
+        // The two cells stay apart on the replayed row, as on the screen.
+        let cells: Vec<(String, bool)> = (0..4)
+            .filter_map(|col| parser.screen().cell(2, col))
+            .map(|cell| (cell.contents().to_string(), cell.is_wide()))
+            .collect();
+        assert_eq!(
+            cells,
+            [
+                ("\u{1f44d}".to_string(), true),
+                (String::new(), false),
+                ("\u{1f3fd}".to_string(), true),
+                (String::new(), false),
+            ],
+            "the base and the modifier apart; log {}",
+            log.path.display()
+        );
     }
 }

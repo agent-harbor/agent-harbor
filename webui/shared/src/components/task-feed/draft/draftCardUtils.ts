@@ -4,7 +4,10 @@
  */
 
 import type { CreateTaskRequest, DraftTask, DraftUpdate, ExtrasRequest } from '../../../api.js';
+import { TASK_EXECUTOR_LABEL, TASK_SERVER_LABEL } from '../../../api.js';
 import type { AgentSelection } from './ModelMultiSelect.js';
+import { accountChoiceSettings } from '../../../viewmodel/account-picker-vm.js';
+import type { LaunchAccountChoice } from './LaunchOptionsModal.js';
 
 export type DraftRepository = {
   id: string;
@@ -93,6 +96,21 @@ export const buildDraftTaskRequest = (input: {
    * the server falls through to the layered defaults exactly as before.
    */
   extras?: ExtrasRequest;
+  /**
+   * The fleet target chosen in the launch dialog (Self-Hosted-Fleet M14): the
+   * local daemon creates the task on `server`, which places it on `executor`
+   * or on an executor advertising every one of `requires`. Absent (or an
+   * empty server): the task runs on this machine.
+   */
+  fleet?: DraftFleetTarget;
+  /**
+   * What the launch dialog's Account rows chose for each agent of the draft
+   * (ACCP-AREQ2). An account is carried as that agent's `settings.account`, a
+   * strategy other than the default as its `settings.accountsStrategy`; a row
+   * left on the default adds neither. A choice whose agent is no longer the
+   * draft's at that position is ignored.
+   */
+  accountChoices?: LaunchAccountChoice[];
 }): CreateTaskRequest => {
   const primaryAgent = input.agents[0];
   if (!primaryAgent) {
@@ -115,12 +133,19 @@ export const buildDraftTaskRequest = (input: {
     runtime: {
       type: input.repository.mode === 'none' ? 'local' : 'devcontainer',
     },
-    agents: [
-      {
-        type: primaryAgent.type,
-        version: primaryAgent.version,
-      },
-    ],
+    agents: input.agents.map((agent, index) => {
+      const settings = accountChoiceSettings(
+        accountChoiceFor(input.accountChoices, index, agent.type),
+      );
+      return {
+        type: agent.type,
+        version: agent.version,
+        // An entry the draft launched more than once says so; one instance is
+        // the server's default and stays unsaid.
+        ...(agent.instances !== undefined && agent.instances > 1 ? { count: agent.instances } : {}),
+        ...(Object.keys(settings).length > 0 ? { settings } : {}),
+      };
+    }),
     output: {
       format: 'text',
       flavor: 'native',
@@ -131,7 +156,51 @@ export const buildDraftTaskRequest = (input: {
     request.extras = input.extras;
   }
 
+  const fleet = input.fleet;
+  if (fleet && fleet.server.trim()) {
+    request.labels = {
+      ...(request.labels ?? {}),
+      [TASK_SERVER_LABEL]: fleet.server.trim(),
+      ...(fleet.executor?.trim() ? { [TASK_EXECUTOR_LABEL]: fleet.executor.trim() } : {}),
+    };
+    const requires = (fleet.requires ?? []).map(requiredFeature).filter(entry => entry.feature);
+    if (requires.length > 0) {
+      request.requires = requires;
+    }
+  }
+
   return request;
+};
+
+/**
+ * The choice of the Account row at `index`, only while that row is still for
+ * the draft's agent at that position (a pin never lands on another agent).
+ */
+const accountChoiceFor = (
+  choices: LaunchAccountChoice[] | undefined,
+  index: number,
+  agentType: string,
+): LaunchAccountChoice['choice'] => {
+  const entry = choices?.[index];
+  return entry && entry.agent === agentType ? entry.choice : null;
+};
+
+/** A launch's fleet target (see `buildDraftTaskRequest`'s `fleet`). */
+export type DraftFleetTarget = {
+  server: string;
+  executor?: string;
+  requires?: string[];
+};
+
+/**
+ * One required feature as the task contract takes it: `name` or
+ * `name@<semver requirement>` (`os.linux`, `gpu.cuda@>=12`).
+ */
+export const requiredFeature = (text: string): { feature: string; versionReq?: string } => {
+  const [feature, versionReq] = text.trim().split('@', 2);
+  return versionReq?.trim()
+    ? { feature: (feature ?? '').trim(), versionReq: versionReq.trim() }
+    : { feature: (feature ?? '').trim() };
 };
 
 /**

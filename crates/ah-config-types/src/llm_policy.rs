@@ -15,6 +15,7 @@
 //! | `[credentials.routing]` / `[[credentials.routing.rules]]` | [`CredentialRoutingConfig`] / [`CredentialRoutingRule`] |
 //! | `[manager_agent.llm-policy]` | [`ManagerLlmPolicyConfig`] |
 //! | `[credentials.switching]` | [`CredentialSwitchingConfig`] |
+//! | `[credentials.interventions]` | [`CredentialInterventionsConfig`] |
 //!
 //! The policy itself — which layers may say what, and how the sets combine —
 //! lives in [`crate::policy_floor`] (the per-key monotonic floor) and in
@@ -239,51 +240,9 @@ pub struct CredentialRoutingConfig {
     pub rules: Vec<CredentialRoutingRule>,
 }
 
-/// `[manager_agent.llm-policy] triage-mode`.
-#[derive(
-    Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema,
-)]
-#[serde(rename_all = "kebab-case")]
-pub enum TriageMode {
-    /// The Manager uses the full workspace's intersection like any session.
-    #[default]
-    Intersection,
-    /// When the full workspace's intersection is empty the Manager triages from
-    /// the manifest only, with member worktrees parked, under this section's own
-    /// provider/account policy (`RAR-AREQ5`).
-    ManifestOnly,
-}
-
-/// `[manager_agent.llm-policy]` — the Manager's own credential policy for
-/// manifest-only triage of a workspace whose repositories have disjoint
-/// policies.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct ManagerLlmPolicyConfig {
-    /// `intersection` (default) or `manifest-only`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub triage_mode: Option<TriageMode>,
-    /// Providers the Manager may use while triaging from the manifest.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub allowed_providers: Option<Vec<String>>,
-    /// Accounts the Manager may use while triaging from the manifest.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub allowed_accounts: Option<Vec<String>>,
-}
-
-/// `[manager_agent]` as far as this crate types it.
-///
-/// Only `llm-policy` is typed here. The section's other keys (`enabled`,
-/// `heartbeat_interval_secs`, `[manager_agent.heartbeat]`, …) belong to the
-/// Manager Agent loop driver (`specs/Manager-Agent.md` §"Configuration"), so the
-/// table deliberately does **not** deny unknown fields.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "kebab-case")]
-pub struct ManagerAgentConfig {
-    /// `[manager_agent.llm-policy]`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub llm_policy: Option<ManagerLlmPolicyConfig>,
-}
+// Keep the existing public paths while sharing these self-contained types with
+// config-core's build-time schema generator.
+pub use crate::manager::{ManagerAgentConfig, ManagerLlmPolicyConfig, TriageMode};
 
 /// `[credentials.switching]`.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -297,6 +256,213 @@ pub struct CredentialSwitchingConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]
     pub wait_out_session_limit_up_to: Option<WaitOutThreshold>,
+    /// How long `401`s to an account must keep coming before the remote LLM
+    /// proxy marks the account unhealthy and moves sessions off it (decision
+    /// Q95 of `specs/Remote-LLM-Proxy-Account-Selection.md` § Account
+    /// health). Same syntax as `wait-out-session-limit-up-to`; default
+    /// `"3m"`, clamped to 30 s - 1 h.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]
+    pub auth_failure_persists_for: Option<WaitOutThreshold>,
+    /// The fewest `401`s, the first and the last at least
+    /// `auth-failure-persists-for` apart, that mark an account unhealthy
+    /// (decision Q95). Default 2; a smaller value counts as 2, so a single
+    /// `401` never marks an account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_failure_min_count: Option<u32>,
+    /// How often the remote LLM proxy re-checks an account its provider
+    /// refuses because its organization does not allow the subscription login
+    /// (RLP-AREQ7, `specs/Remote-LLM-Proxy-Account-Selection.md` § Tracking a
+    /// refusal to its resolution): the first re-check this long after the
+    /// refusal, then one per interval while it stands. Same syntax as
+    /// `wait-out-session-limit-up-to`; default `"1h"`, clamped to 10 minutes -
+    /// 24 hours. A re-check that finds the account served spends one request
+    /// of at most one output token of its quota.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]
+    pub organization_refusal_recheck_interval: Option<WaitOutThreshold>,
+}
+
+/// `[credentials.interventions]`: where the proxies may change an agent's
+/// credential or identity (`specs/3rd-Party-Agents/Credential-Switching.md`
+/// § Configuration flags (ACS-M2), ACS-AREQ1). Every key is optional; an
+/// unset key keeps today's behaviour, except `cloaking`, which is off.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct CredentialInterventionsConfig {
+    /// Remote proxy host: whether the proxy may substitute a credential for
+    /// any agent version (`unrestricted`, the default until ACS-M3), or only
+    /// for one whose strategy row records a source study or a blessing
+    /// (`recorded`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub substitution: Option<SubstitutionPolicy>,
+    /// Remote proxy host: whether OpenCode and Goose sessions may be served
+    /// by held Codex ChatGPT and grok logins (decisions Q39, Q57). Default
+    /// `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub borrowed_logins: Option<bool>,
+    /// Remote proxy host: whether the proxy answers the agent's own auth
+    /// requests (refresh grants, token-info, OIDC discovery, Cursor's key
+    /// exchange) for the logins it holds or serves. Default `true`; `false`
+    /// serves no account that needs them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_auth: Option<bool>,
+    /// The device: whether the local base-URL proxy may cloak a request as
+    /// another client (decision Q3). Default `off`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloaking: Option<CloakingMode>,
+    /// The device: the operator's acknowledgement of cloaking's risk;
+    /// `cloaking = "on"` takes effect only with `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloaking_risk_acknowledged: Option<bool>,
+}
+
+/// `credentials.interventions.substitution`.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum SubstitutionPolicy {
+    /// Substitute for every agent version (today's behaviour, decision Q4).
+    #[default]
+    Unrestricted,
+    /// Substitute only for an agent version whose strategy row records an
+    /// intervention (a source study or a blessing, ACS-AREQ1 rules 2 and 3).
+    Recorded,
+}
+
+/// `credentials.interventions.cloaking`.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum CloakingMode {
+    /// Never cloak (the default, decision Q3).
+    #[default]
+    Off,
+    /// Cloak where the base-URL proxy needs it, once the risk is
+    /// acknowledged.
+    On,
+}
+
+/// Strategy for selecting which credential account to use when multiple are available.
+///
+/// This controls how the system chooses between multiple active accounts for the same
+/// agent type during session creation. See M9 of Credentials-Management.status.md.
+///
+/// Key: `credentials.selection-strategy`. It is defined here, beside the
+/// configuration schema, so the schema that validates a layer and
+/// `ah_credentials::config::CredentialsConfig`, which reads it, share one closed
+/// set: a misspelled strategy fails the layer instead of reading as `default`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum SelectionStrategy {
+    /// Default behavior: use config defaults, most-recently-used, or prompt.
+    /// This matches the M5 priority chain without additional rotation logic.
+    #[default]
+    Default,
+
+    /// Round-robin selection: cycle through active accounts in order.
+    /// Tracks rotation state per agent type, wraps around when reaching the end.
+    /// Works even when no usage/limit data is available.
+    RoundRobin,
+
+    /// Highest-limit selection: pick the account with the largest remaining quota.
+    /// Uses cached telemetry data from M6 auto-verification.
+    /// Falls back to round-robin when no limit data is available.
+    HighestLimit,
+
+    /// Scored-policy selection (see `selection::score_account`): combines
+    /// weekly-pressure (depletion goal), fresh-window bonus, rolling-cap
+    /// risk, failure back-off, and a rotation tie-breaker into a single
+    /// score. Multi-account aware (so callers running N concurrent
+    /// reviewers can round-robin across slots while still respecting the
+    /// per-account concurrency cap). With no telemetry adapter wired for
+    /// an agent the policy degrades to "round-robin + concurrency cap +
+    /// health-probe back-off", strictly stronger than `RoundRobin`.
+    /// Kept side-by-side with `RoundRobin` and `HighestLimit` while we
+    /// collect operational data on which policy to keep.
+    ///
+    /// This is the strategy `specs/Remote-LLM-Proxy-Account-Selection.md`
+    /// ASTR-AREQ1 names `balanced` (the default automatic strategy of the
+    /// account picker and of REST launches). `balanced` is its canonical
+    /// spelling; `auto` is still accepted everywhere a strategy name is, as an
+    /// alias of it (`#[serde(alias)]` here, [`std::str::FromStr`] for the
+    /// command line).
+    #[serde(alias = "auto")]
+    Balanced,
+}
+
+/// The schema lists every spelling a layer may carry, `auto` (the alias of
+/// `balanced`, ASTR-AREQ1) included: a derived schema names only the canonical
+/// spellings, because `schemars` does not read `#[serde(alias)]`, and a layer
+/// that says `selection-strategy = "auto"` would then fail validation.
+impl schemars::JsonSchema for SelectionStrategy {
+    fn schema_name() -> String {
+        "SelectionStrategy".to_string()
+    }
+
+    fn json_schema(_generator: &mut schemars::gen::SchemaGenerator) -> schemars::schema::Schema {
+        schemars::schema::Schema::Object(schemars::schema::SchemaObject {
+            instance_type: Some(schemars::schema::InstanceType::String.into()),
+            enum_values: Some(
+                Self::CLI_VALUES
+                    .iter()
+                    .map(|name| serde_json::Value::String((*name).to_string()))
+                    .collect(),
+            ),
+            ..Default::default()
+        })
+    }
+}
+
+impl SelectionStrategy {
+    /// The set of human-readable strategy names accepted by the CLI flag
+    /// parser. Kept here (rather than on the clap side) so the spec, the
+    /// help text, and the parser stay in sync.
+    pub const CLI_VALUES: &'static [&'static str] = &[
+        "default",
+        "round-robin",
+        "highest-limit",
+        "balanced",
+        "auto",
+    ];
+
+    /// Render the strategy as the same kebab-case string the CLI parser
+    /// accepts. Useful for `--help` text, log lines, and round-trip tests.
+    pub fn as_cli_str(&self) -> &'static str {
+        match self {
+            SelectionStrategy::Default => "default",
+            SelectionStrategy::RoundRobin => "round-robin",
+            SelectionStrategy::HighestLimit => "highest-limit",
+            SelectionStrategy::Balanced => "balanced",
+        }
+    }
+}
+
+impl std::str::FromStr for SelectionStrategy {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        // Accept both kebab-case (the spec form) and snake_case (handy
+        // when the value lands here via `RUST_LOG`-style env vars).
+        match s.trim() {
+            "default" => Ok(SelectionStrategy::Default),
+            "round-robin" | "round_robin" | "roundrobin" => Ok(SelectionStrategy::RoundRobin),
+            "highest-limit" | "highest_limit" | "highestlimit" => {
+                Ok(SelectionStrategy::HighestLimit)
+            }
+            "balanced" | "auto" => Ok(SelectionStrategy::Balanced),
+            other => Err(format!(
+                "unknown selection strategy {other:?}; expected one of {:?}",
+                SelectionStrategy::CLI_VALUES
+            )),
+        }
+    }
 }
 
 /// `[credentials.selection]`: the scored selection's tunables that an
@@ -307,7 +473,7 @@ pub struct CredentialSwitchingConfig {
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct CredentialSelectionConfig {
     /// Hard cap on the live sessions one account serves under
-    /// `SelectionStrategy::Auto` (default 2). The remote LLM proxy host
+    /// `SelectionStrategy::Balanced` (default 2). The remote LLM proxy host
     /// applies it across every device's capture sessions
     /// (`specs/Remote-LLM-Proxy-Account-Selection.md`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -509,6 +675,54 @@ pub fn workspace_repository_llm_policy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ASTR-AREQ1 (`specs/Remote-LLM-Proxy-Account-Selection.md`): `balanced`
+    /// is the scored selection's name and `auto` is accepted wherever a strategy
+    /// name is, as its alias; the other names are unchanged.
+    #[test]
+    fn t_balanced_is_the_name_and_auto_its_alias() {
+        for spelling in ["balanced", "auto", " balanced "] {
+            assert_eq!(
+                spelling.parse::<SelectionStrategy>(),
+                Ok(SelectionStrategy::Balanced),
+                "{spelling:?}"
+            );
+        }
+        assert_eq!("default".parse(), Ok(SelectionStrategy::Default));
+        assert_eq!("round-robin".parse(), Ok(SelectionStrategy::RoundRobin));
+        assert_eq!("highest_limit".parse(), Ok(SelectionStrategy::HighestLimit));
+        // The canonical spelling is `balanced`, and it round-trips.
+        assert_eq!(SelectionStrategy::Balanced.as_cli_str(), "balanced");
+        assert_eq!(
+            SelectionStrategy::Balanced.as_cli_str().parse(),
+            Ok(SelectionStrategy::Balanced)
+        );
+        let error = "fastest".parse::<SelectionStrategy>().expect_err("not a strategy");
+        assert!(
+            error.contains("balanced") && error.contains("auto"),
+            "{error}"
+        );
+
+        // In a configuration file: written as `balanced`, read from either.
+        #[derive(Deserialize, Serialize)]
+        struct Doc {
+            #[serde(rename = "selection-strategy")]
+            strategy: SelectionStrategy,
+        }
+        for text in [
+            "selection-strategy = \"auto\"",
+            "selection-strategy = \"balanced\"",
+        ] {
+            let doc: Doc = toml::from_str(text).expect("parses");
+            assert_eq!(doc.strategy, SelectionStrategy::Balanced, "{text}");
+            assert_eq!(
+                toml::to_string(&doc).expect("serializes").trim(),
+                "selection-strategy = \"balanced\"",
+                "{text}"
+            );
+        }
+        assert!(toml::from_str::<Doc>("selection-strategy = \"fastest\"").is_err());
+    }
 
     #[test]
     fn t_sections_parse_with_spec_spellings() {

@@ -2232,7 +2232,94 @@ impl SessionStore {
                 "session id already belongs to another tenant",
             ));
         }
+        // The session's handle (Session-Handles.md SH-AREQ1), in the same
+        // transaction: a refused name rolls the row back with it. Only SQLite
+        // stores claim handles in this version (milestone M7 serves them on
+        // the hosted plane).
+        if !crate::db_time::conn_is_postgres(&mut *conn) {
+            crate::session_handles::SessionHandles::claim_for_row(
+                &mut *conn,
+                self.tenant.org_id().as_str(),
+                &record.id,
+                record.runtime_config.as_deref(),
+            )
+            .await?;
+        }
         Ok(())
+    }
+
+    /// The recording generation of `session_id` in the current tenant
+    /// (`sessions.recording_generation`, [`crate::RecordingGenerations`]):
+    /// `Some` when only the session's origin node uploads its recording,
+    /// under recording generations, so no sub-session's events may be
+    /// projected into it (Fleet-Session-Archive.md §3 "Session properties");
+    /// `None` for a recording the server ingests from the running session,
+    /// and when the tenant has no such session.
+    ///
+    /// Reads `sessions` only, so it answers on every principal that reads
+    /// session rows: a request store in its signed tenant transaction, and
+    /// the hosted background worker login through its cross-organization
+    /// policy on `sessions`, which holds no grant on the request-signed
+    /// `imported_sessions`.
+    pub async fn recording_generation(&self, session_id: &str) -> crate::Result<Option<i64>> {
+        let mut tx = self.begin_operation().await?;
+        let generation = crate::RecordingGenerations::get(
+            tx.as_mut(),
+            self.tenant.org_id().as_str(),
+            session_id,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(generation)
+    }
+
+    /// The sessions among `session_ids` that have filesystem snapshots in the
+    /// current tenant: a base or head snapshot, an AgentHarborFS branch, or a
+    /// snapshot or moment of their own in `fs_snapshots` (the session
+    /// timeline's). Derived from the session's snapshot state, never from how
+    /// the session was created (Fleet-Session-Archive.md §3 "Session
+    /// properties"): an imported session, a direct session and a
+    /// continuation have none until one is taken. Ids the tenant does not
+    /// hold are left out.
+    pub async fn ids_with_filesystem_snapshots(
+        &self,
+        session_ids: &[String],
+    ) -> crate::Result<HashSet<String>> {
+        const CHUNK_SIZE: usize = 500;
+
+        let mut tx = self.begin_operation().await?;
+        let mut with_snapshots = HashSet::new();
+        for chunk in session_ids.chunks(CHUNK_SIZE) {
+            if chunk.is_empty() {
+                continue;
+            }
+            let mut sql =
+                "SELECT id FROM sessions WHERE CAST(org_id AS TEXT) = ? AND id IN (".to_string();
+            for index in 0..chunk.len() {
+                if index > 0 {
+                    sql.push_str(", ");
+                }
+                sql.push('?');
+            }
+            sql.push_str(
+                ") AND (COALESCE(head_snapshot_id, '') <> '' \
+                 OR COALESCE(base_snapshot_id, '') <> '' \
+                 OR COALESCE(agentharborfs_branch_id, '') <> '' \
+                 OR EXISTS (SELECT 1 FROM fs_snapshots \
+                     WHERE fs_snapshots.session_id = sessions.id \
+                     AND CAST(fs_snapshots.org_id AS TEXT) = CAST(sessions.org_id AS TEXT)))",
+            );
+            let sql = portable_conn(tx.as_mut(), &sql);
+            let mut query = sqlx::query(&sql).bind(self.tenant.org_id().as_str());
+            for session_id in chunk {
+                query = query.bind(session_id);
+            }
+            for row in query.fetch_all(tx.as_mut()).await? {
+                with_snapshots.insert(row.try_get("id")?);
+            }
+        }
+        tx.commit().await?;
+        Ok(with_snapshots)
     }
 
     /// Get a session by its ID.
@@ -2374,16 +2461,48 @@ impl SessionStore {
     }
 
     /// Publish a terminal outcome without overwriting other session fields or
-    /// an outcome already published by another lifecycle owner.
+    /// an outcome already published by another lifecycle owner. Answers
+    /// whether the row changed; [`Self::publish_terminal_status_returning`]
+    /// answers what it now reads.
     pub async fn publish_terminal_status(
         &self,
         session_id: &str,
         status: &str,
         ended_at: &str,
     ) -> crate::Result<bool> {
+        Ok(self
+            .publish_terminal_status_returning(session_id, status, ended_at)
+            .await?
+            .is_some())
+    }
+
+    /// [`Self::publish_terminal_status`], answering the status the row now
+    /// reads, or `None` when it did not change (another lifecycle owner had
+    /// already ended it, or there is no such row).
+    ///
+    /// An `interrupted` that reaches a row reading `stopping` is written
+    /// `stopped`: the row holds an operator's stop in progress (the daemon
+    /// writes `stopping` before it signals a session's launch), and the
+    /// recorder or launch that the stop's `SIGTERM` ended reads that signal
+    /// as a lost execution because it cannot tell it from a reboot's
+    /// (`specs/Session-Activity-States.md` § How an execution ends, decision
+    /// 1). Decided in the one statement that writes, so a stop that lands
+    /// between a caller's read and this write is still kept.
+    pub async fn publish_terminal_status_returning(
+        &self,
+        session_id: &str,
+        status: &str,
+        ended_at: &str,
+    ) -> crate::Result<Option<String>> {
         if !matches!(
             status,
-            "completed" | "failed" | "cancelled" | "stopped" | "finished" | "reclaimed"
+            "completed"
+                | "failed"
+                | "cancelled"
+                | "stopped"
+                | "finished"
+                | "reclaimed"
+                | "interrupted"
         ) {
             return Err(crate::Error::generic(
                 "terminal publication requires terminal status",
@@ -2392,17 +2511,20 @@ impl SessionStore {
         let mut tx = self.begin_operation().await?;
         let sql = portable_conn(
             tx.as_mut(),
-            "UPDATE sessions SET status = ?, ended_at = ? WHERE id = ? AND CAST(org_id AS TEXT) = ? AND status NOT IN ('completed', 'failed', 'cancelled', 'stopped', 'finished', 'reclaimed')",
+            "UPDATE sessions SET status = CASE WHEN status = 'stopping' AND CAST(? AS TEXT) = 'interrupted' THEN 'stopped' ELSE ? END, ended_at = ? WHERE id = ? AND CAST(org_id AS TEXT) = ? AND status NOT IN ('completed', 'failed', 'cancelled', 'stopped', 'finished', 'reclaimed', 'interrupted') RETURNING status",
         );
-        let result = sqlx::query(&sql)
+        let written = sqlx::query(&sql)
+            .bind(status)
             .bind(status)
             .bind(ended_at)
             .bind(session_id)
             .bind(self.tenant.org_id().as_str())
-            .execute(tx.as_mut())
-            .await?;
+            .fetch_optional(tx.as_mut())
+            .await?
+            .map(|row| row.try_get::<String, _>("status"))
+            .transpose()?;
         tx.commit().await?;
-        Ok(result.rows_affected() == 1)
+        Ok(written)
     }
 
     pub async fn update_status(
@@ -2509,32 +2631,102 @@ impl SessionStore {
         Ok(result.rows_affected() == 1)
     }
 
-    /// Mark persisted `running` sessions for this tenant as stopped.
+    /// Mark persisted `running` sessions for this tenant as `interrupted`.
     ///
     /// The local daemon calls this once during startup to reconcile session rows
     /// that were owned by a previous daemon process. New sessions created by the
     /// current daemon are not present yet when this runs, so this only affects
-    /// stale rows left behind by an unclean shutdown.
-    pub async fn mark_running_sessions_stopped(&self, ended_at: &str) -> crate::Result<u64> {
+    /// stale rows left behind by an unclean shutdown: a crashed daemon or a
+    /// rebooted host lost their executions, and nobody decided they stop, so
+    /// they are `interrupted`, not `stopped`
+    /// (`specs/Session-Activity-States.md` § A stop or a lost execution does
+    /// not end a session, NI-OD5). Both are Dormant and resumable.
+    pub async fn mark_running_sessions_interrupted(&self, ended_at: &str) -> crate::Result<u64> {
+        Ok(self.mark_running_sessions_interrupted_returning_ids(ended_at).await?.len() as u64)
+    }
+
+    /// [`Self::mark_running_sessions_interrupted`], answering the ids of the
+    /// sessions it interrupted (in id order), so the caller can log each one.
+    pub async fn mark_running_sessions_interrupted_returning_ids(
+        &self,
+        ended_at: &str,
+    ) -> crate::Result<Vec<String>> {
         let mut tx = self.begin_operation().await?;
         let sql = portable_conn(
             tx.as_mut(),
             r#"
             UPDATE sessions
-            SET status = 'stopped',
+            SET status = 'interrupted',
                 ended_at = COALESCE(ended_at, ?)
             WHERE CAST(org_id AS TEXT) = ?
               AND status = 'running'
+            RETURNING id
             "#,
         );
-        let result = sqlx::query(&sql)
+        let rows = sqlx::query(&sql)
             .bind(ended_at)
+            .bind(self.tenant.org_id().as_str())
+            .fetch_all(tx.as_mut())
+            .await?;
+        tx.commit().await?;
+        let mut ids = rows
+            .iter()
+            .map(|row| row.try_get::<String, _>("id"))
+            .collect::<Result<Vec<_>, _>>()?;
+        ids.sort();
+        Ok(ids)
+    }
+
+    /// [`Self::mark_running_sessions_interrupted`], except for the sessions in
+    /// `spared`: those whose live recorder the daemon may still adopt, and
+    /// whose interruption the daemon's grace-aware recording reconciliation
+    /// decides (`specs/Auto-Daemonization.md` § Foreground reconnection).
+    /// Answers the ids of the sessions it interrupted, in id order.
+    pub async fn mark_running_sessions_interrupted_except(
+        &self,
+        ended_at: &str,
+        spared: &std::collections::HashSet<String>,
+    ) -> crate::Result<Vec<String>> {
+        if spared.is_empty() {
+            return self.mark_running_sessions_interrupted_returning_ids(ended_at).await;
+        }
+        let mut interrupted = Vec::new();
+        for row in self.list_by_status("running").await? {
+            if spared.contains(&row.id) {
+                continue;
+            }
+            if self.publish_terminal_status(&row.id, "interrupted", ended_at).await? {
+                interrupted.push(row.id);
+            }
+        }
+        interrupted.sort();
+        Ok(interrupted)
+    }
+
+    /// Make an `interrupted` session `running` again and clear its end: the
+    /// daemon adopted it when its recorder reconnected after a daemon restart,
+    /// and only the restart's reconciliation had interrupted it
+    /// (`specs/Auto-Daemonization.md` § Foreground reconnection). A `stopped`
+    /// row is revived too, because a daemon before NI-OD5 wrote its restart's
+    /// reconciliation as `stopped`; the caller decides that only a
+    /// reconciliation ended the session (the recording's
+    /// `daemon_restart_stopped` mark), so a deliberate stop is not revived.
+    /// Leaves any other status alone. Returns whether the row changed.
+    pub async fn revive_interrupted_session(&self, session_id: &str) -> crate::Result<bool> {
+        let mut tx = self.begin_operation().await?;
+        let sql = portable_conn(
+            tx.as_mut(),
+            "UPDATE sessions SET status = 'running', ended_at = NULL \
+             WHERE id = ? AND CAST(org_id AS TEXT) = ? \
+             AND status IN ('interrupted', 'stopped')",
+        );
+        let result = sqlx::query(&sql)
+            .bind(session_id)
             .bind(self.tenant.org_id().as_str())
             .execute(tx.as_mut())
             .await?;
-        let rows_affected = result.rows_affected();
         tx.commit().await?;
-        Ok(rows_affected)
+        Ok(result.rows_affected() == 1)
     }
 
     /// Mark active VM/devcontainer launch sessions for this tenant as failed.
@@ -2644,6 +2836,26 @@ impl SessionStore {
     pub async fn update_agent_config(&self, session_id: &str, config: &str) -> crate::Result<()> {
         let mut tx = self.begin_operation().await?;
         self.write_agent_config_on(tx.as_mut(), session_id, config).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Replace the row's `runtime_config` alone, leaving its lifecycle and
+    /// agent columns as they are: a direct session's re-registration
+    /// (`PUT /api/v1/sessions/{id}/direct`) rewrites the host and description
+    /// it stores there.
+    pub async fn update_runtime_config(&self, session_id: &str, config: &str) -> crate::Result<()> {
+        let mut tx = self.begin_operation().await?;
+        let sql = portable_conn(
+            tx.as_mut(),
+            "UPDATE sessions SET runtime_config = ? WHERE id = ? AND CAST(org_id AS TEXT) = ?",
+        );
+        sqlx::query(&sql)
+            .bind(config)
+            .bind(session_id)
+            .bind(self.tenant.org_id().as_str())
+            .execute(tx.as_mut())
+            .await?;
         tx.commit().await?;
         Ok(())
     }
@@ -2944,6 +3156,15 @@ impl SessionStore {
     /// Delete a session by its ID.
     ///
     /// Only deletes the session if it belongs to the current tenant.
+    ///
+    /// Deleting a session is what **ends** it (`specs/Executor-Enrollment.md`
+    /// §3.1.1, D8; §6.3): its placement on an organization's executor
+    /// (`hosted_executor_assignments`, which routes every post-run surface to
+    /// that executor) goes with it. So the session's `EndSession` command is
+    /// enqueued in this same transaction, before the row and its placement
+    /// are deleted: a guest-mode host then destroys the session's guest. A
+    /// session that was never placed enqueues nothing, and a delete that
+    /// removes no row enqueues nothing either.
     pub async fn delete(&self, session_id: &str) -> crate::Result<()> {
         use crate::session_git_state::Store;
         let removed = self.get(session_id).await?;
@@ -2952,16 +3173,28 @@ impl SessionStore {
             .await
             .map_err(|e| crate::Error::generic(e.to_string()))?;
         let mut tx = self.begin_operation().await?;
+        crate::hosted_executor_assignments::end_session_in_tx(
+            &mut tx,
+            session_id,
+            Some(self.tenant.org_id().as_str()),
+        )
+        .await?;
         let sql = portable_conn(
             tx.as_mut(),
             "DELETE FROM sessions WHERE id = ? AND CAST(org_id AS TEXT) = ?",
         );
-        sqlx::query(&sql)
+        let deleted = sqlx::query(&sql)
             .bind(session_id)
             .bind(self.tenant.org_id().as_str())
             .execute(tx.as_mut())
-            .await?;
-        tx.commit().await?;
+            .await?
+            .rows_affected();
+        if deleted == 0 {
+            // Nothing of this tenant's was deleted: nothing ended either.
+            tx.rollback().await?;
+        } else {
+            tx.commit().await?;
+        }
         if let Some(workspace) = removed.and_then(|row| row.workspace_path) {
             let id = session_id.to_owned();
             tokio::task::spawn_blocking(move || {
@@ -3086,6 +3319,12 @@ impl SessionStore {
               AND status IN (
                   'queued', 'provisioning', 'running', 'pausing', 'paused', 'resuming',
                   'stopping',
+                  -- `stopped` and `interrupted` are dormant and resumable: a
+                  -- deliberate stop or a lost execution neither ends the
+                  -- session nor releases its resources
+                  -- (`specs/Agent-Session-Supervision.md` SS-6), so the clone
+                  -- a resume needs must keep its origin.
+                  'stopped', 'interrupted',
                   -- `finished` means the WORK ended and this session's resources have
                   -- NOT been released, so it is still in use. It is the one terminal
                   -- status on this list, and leaving it off is how a starting point
@@ -3123,6 +3362,12 @@ impl SessionStore {
               AND status IN (
                   'queued', 'provisioning', 'running', 'pausing', 'paused', 'resuming',
                   'stopping',
+                  -- `stopped` and `interrupted` are dormant and resumable: a
+                  -- deliberate stop or a lost execution neither ends the
+                  -- session nor releases its resources
+                  -- (`specs/Agent-Session-Supervision.md` SS-6), so the clone
+                  -- a resume needs must keep its origin.
+                  'stopped', 'interrupted',
                   -- `finished` means the WORK ended and this session's resources have
                   -- NOT been released, so it is still in use. It is the one terminal
                   -- status on this list, and leaving it off is how a starting point
@@ -3574,6 +3819,33 @@ impl<'a> TaskLaunchParamsStore<'a> {
 
         tx.commit().await?;
         Ok(records)
+    }
+
+    /// Replace the labels recorded with `session_id`'s launch parameters (a
+    /// JSON object of string values, as [`Self::insert`] records them).
+    ///
+    /// The launch parameters are the durable copy of a session's labels that
+    /// every replica — and this one after a restart — reads a session's
+    /// labels from; a label the server writes after launch (a session's
+    /// validated `sdk.result`, its failure reason) is durable only once it is
+    /// written here. Returns how many rows changed (0 when the session has no
+    /// launch parameters in this tenant).
+    pub async fn set_labels(&self, session_id: &str, labels: &str) -> crate::Result<u64> {
+        let mut tx = self.begin_operation().await?;
+        let sql = portable_conn(
+            tx.as_mut(),
+            "UPDATE task_launch_params SET labels = ? WHERE session_id = ? \
+             AND CAST(org_id AS TEXT) = ?",
+        );
+        let updated = sqlx::query(&sql)
+            .bind(labels)
+            .bind(session_id)
+            .bind(self.tenant.org_id().as_str())
+            .execute(tx.as_mut())
+            .await?
+            .rows_affected();
+        tx.commit().await?;
+        Ok(updated)
     }
 
     fn map_row(row: &sqlx::any::AnyRow) -> crate::Result<TaskLaunchParamsRecord> {
@@ -5979,6 +6251,60 @@ impl FromStr for LoginStatus {
     }
 }
 
+/// What a `login_requests` row is (migration `20261113000200_approval_requests`).
+///
+/// One durable request substrate serves four kinds, all with the lifecycle
+/// of [`LoginStatus`] (`specs/Interactive-Login-Requests.md` § Approval
+/// requests, APR-AREQ2 and APR-AREQ4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestKind {
+    /// A provider login (every row that predates the approval kinds).
+    #[default]
+    Login,
+    /// An irreversible outward step an agent prepared, waiting on a person.
+    Approval,
+    /// A capability granted to one session (APR-AREQ4). `Pending` means in
+    /// force, `Withdrawn` revoked, `Expired` past its expiry.
+    CapabilityGrant,
+    /// A capability policy of one scope (organization or workspace): its
+    /// ceiling, defaults and profiles. A single `Pending` record per scope,
+    /// edited in place.
+    CapabilityPolicy,
+}
+
+impl RequestKind {
+    /// The kind's stored spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RequestKind::Login => "login",
+            RequestKind::Approval => "approval",
+            RequestKind::CapabilityGrant => "capability_grant",
+            RequestKind::CapabilityPolicy => "capability_policy",
+        }
+    }
+}
+
+impl std::fmt::Display for RequestKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for RequestKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "login" => Ok(RequestKind::Login),
+            "approval" => Ok(RequestKind::Approval),
+            "capability_grant" => Ok(RequestKind::CapabilityGrant),
+            "capability_policy" => Ok(RequestKind::CapabilityPolicy),
+            _ => Err(format!("Unknown request kind: {s}")),
+        }
+    }
+}
+
 /// Unique identifier for a login request in the database.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct LoginRequestId(pub i64);
@@ -6019,6 +6345,12 @@ pub struct LoginRequestRecord {
     pub completed_at: Option<String>,
     /// Optional generous outer bound (ISO 8601 format).
     pub expires_at: Option<String>,
+    /// What this row is; [`RequestKind::Login`] for a provider login.
+    pub kind: RequestKind,
+    /// The JSON document of an approval, grant or policy (the step, its
+    /// evidence, the decision and the audit trail); `None` for a login. The
+    /// store keeps it opaque: its shape is the REST contract's.
+    pub approval: Option<serde_json::Value>,
 }
 
 impl LoginRequestRecord {
@@ -6055,9 +6387,30 @@ pub struct CreateLoginRequestParams {
     pub expires_at: Option<String>,
 }
 
+/// Parameters for creating an approval request, a capability grant or a
+/// capability policy.
+#[derive(Debug, Clone)]
+pub struct CreateApprovalRequestParams {
+    /// Any kind but [`RequestKind::Login`].
+    pub kind: RequestKind,
+    /// Optional owning task.
+    pub task_id: Option<String>,
+    /// Optional session parked on the request.
+    pub session_id: Option<String>,
+    /// Who raised it (an agent) or granted it (a person).
+    pub owner: Option<String>,
+    /// The approval document (opaque to the store).
+    pub approval: serde_json::Value,
+    /// The expiry (ISO 8601), after which a pending row becomes `expired`.
+    pub expires_at: Option<String>,
+}
+
 /// Filter options for listing login requests.
 #[derive(Debug, Clone, Default)]
 pub struct LoginRequestFilter {
+    /// Filter by kind; `None` lists every kind (the expiry sweep). The login
+    /// routes pass [`RequestKind::Login`].
+    pub kind: Option<RequestKind>,
     /// Filter by task ID.
     pub task_id: Option<String>,
     /// Filter by session ID.
@@ -6113,7 +6466,8 @@ impl<'a> LoginRequestStore<'a> {
     fn row_projection(is_postgres: bool) -> String {
         if !is_postgres {
             return "id, provider, status, task_id, session_id, \
-                    owner, surface, profile_path, created_at, completed_at, expires_at"
+                    owner, surface, profile_path, created_at, completed_at, expires_at, \
+                    kind, approval"
                 .to_string();
         }
         let iso = |column: &str| {
@@ -6124,7 +6478,7 @@ impl<'a> LoginRequestStore<'a> {
         };
         format!(
             "CAST(id AS BIGINT) AS id, provider, status, task_id, session_id, \
-             owner, surface, profile_path, {}, {}, {}",
+             owner, surface, profile_path, {}, {}, {}, kind, approval",
             iso("created_at"),
             iso("completed_at"),
             iso("expires_at")
@@ -6210,6 +6564,14 @@ impl<'a> LoginRequestStore<'a> {
         Ok(record)
     }
 
+    /// Get a **login** request by its ID: a row of another kind (an approval
+    /// request, a grant, a policy) is absent here, so the login routes can
+    /// never read or move one (an approval is decided only by a person holding
+    /// its grant, which `/login-requests/{id}/transition` does not check).
+    pub async fn get_login(&self, id: LoginRequestId) -> crate::Result<Option<LoginRequestRecord>> {
+        Ok(self.get(id).await?.filter(|record| record.kind == RequestKind::Login))
+    }
+
     /// List login requests with optional filtering (scoped to the current tenant).
     pub async fn list(
         &self,
@@ -6232,6 +6594,9 @@ impl<'a> LoginRequestStore<'a> {
         }
         if filter.status.is_some() {
             sql.push_str(" AND status = ?");
+        }
+        if filter.kind.is_some() {
+            sql.push_str(" AND kind = ?");
         }
 
         // Order by the stored column, not the PostgreSQL text projection that
@@ -6267,6 +6632,9 @@ impl<'a> LoginRequestStore<'a> {
         }
         if let Some(status) = filter.status {
             query = query.bind(status.to_string());
+        }
+        if let Some(kind) = filter.kind {
+            query = query.bind(kind.as_str());
         }
 
         let rows = query.fetch_all(transaction.as_mut()).await?;
@@ -6358,6 +6726,157 @@ impl<'a> LoginRequestStore<'a> {
         )))
     }
 
+    /// Create an approval request, a capability grant or a capability policy and
+    /// return the created record. It starts `Pending`; it has no provider and
+    /// no profile, so the login columns hold the placeholders
+    /// `approval` and the empty string.
+    pub async fn create_approval(
+        &self,
+        params: &CreateApprovalRequestParams,
+    ) -> crate::Result<LoginRequestRecord> {
+        if params.kind == RequestKind::Login {
+            return Err(crate::Error::generic(
+                "create_approval needs an approval kind; use create for a login",
+            ));
+        }
+        let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+        let document = serde_json::to_string(&params.approval)
+            .map_err(|error| crate::Error::generic(format!("Unserializable approval: {error}")))?;
+
+        let mut transaction = self.begin_operation().await?;
+        let is_postgres = crate::db_time::conn_is_postgres(transaction.as_mut());
+        let timestamp = Self::timestamp_parameter(is_postgres);
+        let projection = Self::row_projection(is_postgres);
+        let sql = portable_conn(
+            transaction.as_mut(),
+            &format!(
+                r#"
+            INSERT INTO login_requests (
+                org_id, provider, status, task_id, session_id,
+                owner, surface, profile_path, created_at, completed_at, expires_at,
+                kind, approval
+            )
+            VALUES (?, 'approval', 'pending', ?, ?, ?, NULL, '', {timestamp}, NULL, {timestamp}, ?, ?)
+            RETURNING {projection}
+            "#
+            ),
+        );
+        let row = sqlx::query(&sql)
+            .bind(self.tenant.org_id().as_str())
+            .bind(&params.task_id)
+            .bind(&params.session_id)
+            .bind(&params.owner)
+            .bind(&now)
+            .bind(&params.expires_at)
+            .bind(params.kind.as_str())
+            .bind(document)
+            .fetch_one(&mut *transaction)
+            .await?;
+        let record = Self::map_row(&row)?;
+        transaction.commit().await?;
+        Ok(record)
+    }
+
+    /// Read, change and write back one row's approval document in a single
+    /// tenant transaction, optionally moving the row out of `Pending` in the
+    /// same step.
+    ///
+    /// `change` receives the row as stored and its document, edits the
+    /// document in place (a decision, an audit entry) and returns the terminal
+    /// status to move to, or `None` to leave the status alone. It runs with the
+    /// row locked: the first statement is a no-op `UPDATE` of the row, which
+    /// takes SQLite's writer lock (a deferred transaction that reads first and
+    /// then promotes itself fails with `SQLITE_BUSY` instead of waiting) and
+    /// PostgreSQL's row lock, so two concurrent changes (two audit entries, or
+    /// an approval racing a revocation) apply one after the other and each
+    /// sees the other's result. A status change applies only to a `Pending`
+    /// row and only to a terminal target, as in [`Self::transition`]; an error
+    /// from `change` rolls the whole step back.
+    pub async fn update_approval<F>(
+        &self,
+        id: LoginRequestId,
+        change: F,
+    ) -> crate::Result<LoginRequestRecord>
+    where
+        F: FnOnce(
+            &LoginRequestRecord,
+            &mut serde_json::Value,
+        ) -> crate::Result<Option<LoginStatus>>,
+    {
+        let mut transaction = self.begin_operation().await?;
+        let lock = portable_conn(
+            transaction.as_mut(),
+            "UPDATE login_requests SET approval = approval WHERE id = ? AND org_id = ?",
+        );
+        sqlx::query(&lock)
+            .bind(id.0)
+            .bind(self.tenant.org_id().as_str())
+            .execute(transaction.as_mut())
+            .await?;
+        let current = self
+            .get_on(transaction.as_mut(), id)
+            .await?
+            .ok_or_else(|| crate::Error::generic(format!("Login request {} not found", id)))?;
+        let mut document = current.approval.clone().unwrap_or(serde_json::Value::Null);
+        let next = change(&current, &mut document)?;
+        if let Some(next) = next {
+            if !current.is_pending() {
+                return Err(crate::Error::generic(format!(
+                    "Cannot transition login request in '{}' status",
+                    current.status
+                )));
+            }
+            if matches!(next, LoginStatus::Pending) {
+                return Err(crate::Error::generic(format!(
+                    "Invalid login request transition target '{}'",
+                    next
+                )));
+            }
+        }
+        let serialized = serde_json::to_string(&document)
+            .map_err(|error| crate::Error::generic(format!("Unserializable approval: {error}")))?;
+        let timestamp =
+            Self::timestamp_parameter(crate::db_time::conn_is_postgres(transaction.as_mut()));
+        match next {
+            Some(next) => {
+                let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+                let sql = portable_conn(
+                    transaction.as_mut(),
+                    &format!(
+                        "UPDATE login_requests SET status = ?, completed_at = {timestamp}, \
+                         approval = ? WHERE id = ? AND org_id = ? AND status = 'pending'"
+                    ),
+                );
+                sqlx::query(&sql)
+                    .bind(next.to_string())
+                    .bind(&now)
+                    .bind(serialized)
+                    .bind(id.0)
+                    .bind(self.tenant.org_id().as_str())
+                    .execute(transaction.as_mut())
+                    .await?;
+            }
+            None => {
+                let sql = portable_conn(
+                    transaction.as_mut(),
+                    "UPDATE login_requests SET approval = ? WHERE id = ? AND org_id = ?",
+                );
+                sqlx::query(&sql)
+                    .bind(serialized)
+                    .bind(id.0)
+                    .bind(self.tenant.org_id().as_str())
+                    .execute(transaction.as_mut())
+                    .await?;
+            }
+        }
+        let record = self
+            .get_on(transaction.as_mut(), id)
+            .await?
+            .ok_or_else(|| crate::Error::generic("Failed to retrieve updated login request"))?;
+        transaction.commit().await?;
+        Ok(record)
+    }
+
     /// Complete a login request (transition to `Completed`).
     pub async fn complete(&self, id: LoginRequestId) -> crate::Result<LoginRequestRecord> {
         self.transition(id, LoginStatus::Completed).await
@@ -6404,9 +6923,11 @@ impl<'a> LoginRequestStore<'a> {
     ///
     /// Expected column order:
     /// id, provider, status, task_id, session_id, owner, surface,
-    /// profile_path, created_at, completed_at, expires_at
+    /// profile_path, created_at, completed_at, expires_at, kind, approval
     fn map_row(row: &sqlx::any::AnyRow) -> crate::Result<LoginRequestRecord> {
         let status_str: String = row.try_get(2)?;
+        let kind_str: String = row.try_get(11)?;
+        let approval_str: Option<String> = row.try_get(12)?;
 
         Ok(LoginRequestRecord {
             id: LoginRequestId(row.try_get(0)?),
@@ -6420,6 +6941,13 @@ impl<'a> LoginRequestStore<'a> {
             created_at: row.try_get(8)?,
             completed_at: row.try_get(9)?,
             expires_at: row.try_get(10)?,
+            kind: RequestKind::from_str(&kind_str).map_err(crate::Error::generic)?,
+            approval: approval_str
+                .map(|document| serde_json::from_str(&document))
+                .transpose()
+                .map_err(|error| {
+                    crate::Error::generic(format!("Malformed approval document: {error}"))
+                })?,
         })
     }
 }
@@ -7715,7 +8243,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mark_running_sessions_stopped_reconciles_only_running_rows() {
+    async fn test_ni_od5_mark_running_sessions_interrupted_reconciles_only_running_rows() {
         let db = setup_test_db().await;
         let tenant_ctx = TenantContext::default();
         let session_store = SessionStore::new(db.pool(), &tenant_ctx);
@@ -7737,18 +8265,20 @@ mod tests {
             .expect("mark control session stopped");
 
         let marked = session_store
-            .mark_running_sessions_stopped("2026-06-17T05:00:00Z")
+            .mark_running_sessions_interrupted("2026-06-17T05:00:00Z")
             .await
-            .expect("mark running sessions stopped");
+            .expect("mark running sessions interrupted");
 
         assert_eq!(marked, 1);
 
+        // A row a previous daemon left running lost its execution; nobody
+        // decided it stops (NI-OD5).
         let stale = session_store
             .get("stale-running-session")
             .await
             .expect("get stale session")
             .expect("stale session exists");
-        assert_eq!(stale.status, "stopped");
+        assert_eq!(stale.status, "interrupted");
         assert_eq!(stale.ended_at.as_deref(), Some("2026-06-17T05:00:00Z"));
 
         let already_stopped = session_store
@@ -7760,6 +8290,148 @@ mod tests {
         assert_eq!(
             already_stopped.ended_at.as_deref(),
             Some("2026-06-01T00:00:00Z")
+        );
+    }
+
+    /// The ids answered are exactly the rows stopped, so the daemon's startup
+    /// can log each one.
+    #[tokio::test]
+    async fn mark_running_sessions_interrupted_returning_ids_names_the_rows_it_stopped() {
+        let db = setup_test_db().await;
+        let tenant_ctx = TenantContext::default();
+        let session_store = SessionStore::new(db.pool(), &tenant_ctx);
+        let org_id = tenant_ctx.org_id().as_str();
+        for id in ["stale-b", "stale-a", "ended"] {
+            test_insert_minimal_session_row(db.pool(), id, org_id)
+                .await
+                .expect("insert a session row");
+        }
+        session_store
+            .update_status("ended", "completed", Some("2026-06-01T00:00:00Z"))
+            .await
+            .expect("end one session");
+
+        let stopped = session_store
+            .mark_running_sessions_interrupted_returning_ids("2026-06-17T05:00:00Z")
+            .await
+            .expect("mark running sessions stopped");
+        assert_eq!(stopped, vec!["stale-a".to_string(), "stale-b".to_string()]);
+        assert!(
+            session_store
+                .mark_running_sessions_interrupted_returning_ids("2026-06-17T06:00:00Z")
+                .await
+                .expect("a second pass")
+                .is_empty()
+        );
+    }
+
+    /// NI-M7 (1): an `interrupted` published over a row reading `stopping`
+    /// (an operator's stop in progress, whose `SIGTERM` the recorder or
+    /// launch read as a lost execution) is written `stopped`; over a
+    /// `running` row it stays `interrupted`; an outcome over `stopping` is
+    /// written as it is; a row another owner already ended is left.
+    ///
+    /// @tag session-lifecycle
+    /// @tag unit
+    /// @spec specs/Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12
+    #[tokio::test]
+    async fn test_ni_m7_1_an_interrupted_publication_keeps_a_stop_in_progress() {
+        let db = setup_test_db().await;
+        let tenant_ctx = TenantContext::default();
+        let store = SessionStore::new(db.pool(), &tenant_ctx);
+        let org_id = tenant_ctx.org_id().as_str();
+        let ended = "2026-11-12T00:00:00Z";
+        for (id, row, published, expected) in [
+            (
+                "stop-in-progress",
+                "stopping",
+                "interrupted",
+                Some("stopped"),
+            ),
+            ("lost", "running", "interrupted", Some("interrupted")),
+            (
+                "completed-while-stopping",
+                "stopping",
+                "completed",
+                Some("completed"),
+            ),
+            ("already-stopped", "stopped", "interrupted", None),
+            ("already-cancelled", "cancelled", "interrupted", None),
+        ] {
+            test_insert_minimal_session_row(db.pool(), id, org_id).await.unwrap();
+            store.update_status(id, row, None).await.unwrap();
+            let written =
+                store.publish_terminal_status_returning(id, published, ended).await.unwrap();
+            assert_eq!(written.as_deref(), expected, "{published} over {row}");
+            let stored = store.get(id).await.unwrap().unwrap();
+            assert_eq!(
+                stored.status,
+                expected.unwrap_or(row),
+                "{published} over {row}: the row"
+            );
+            assert_eq!(
+                stored.ended_at.as_deref(),
+                expected.map(|_| ended),
+                "{published} over {row}: the end"
+            );
+        }
+    }
+
+    /// The daemon's start spares the rows whose live recorder it may still
+    /// adopt; a spared session revived later is `running` with no end, and a
+    /// row that was not interrupted (or `stopped` by a daemon before NI-OD5)
+    /// is never revived.
+    #[tokio::test]
+    async fn test_ni_od5_spared_running_rows_are_left_and_an_interrupted_row_can_be_revived() {
+        let db = setup_test_db().await;
+        let tenant_ctx = TenantContext::default();
+        let store = SessionStore::new(db.pool(), &tenant_ctx);
+        let org_id = tenant_ctx.org_id().as_str();
+        for id in ["adoptable", "abandoned", "finished"] {
+            test_insert_minimal_session_row(db.pool(), id, org_id).await.unwrap();
+        }
+        store
+            .update_status("finished", "completed", Some("2026-06-01T00:00:00Z"))
+            .await
+            .unwrap();
+
+        let spared = std::collections::HashSet::from(["adoptable".to_string()]);
+        let stopped = store
+            .mark_running_sessions_interrupted_except("2026-06-17T05:00:00Z", &spared)
+            .await
+            .unwrap();
+        assert_eq!(stopped, vec!["abandoned".to_string()]);
+        assert_eq!(
+            store.get("adoptable").await.unwrap().unwrap().status,
+            "running"
+        );
+        let abandoned = store.get("abandoned").await.unwrap().unwrap();
+        assert_eq!(abandoned.status, "interrupted");
+        assert_eq!(abandoned.ended_at.as_deref(), Some("2026-06-17T05:00:00Z"));
+        // Interrupted is final for the store's terminal publication: a later
+        // stop or outcome published by another lifecycle owner leaves it.
+        assert!(
+            !store
+                .publish_terminal_status("abandoned", "failed", "2026-06-17T06:00:00Z")
+                .await
+                .unwrap()
+        );
+
+        assert!(store.revive_interrupted_session("abandoned").await.unwrap());
+        let revived = store.get("abandoned").await.unwrap().unwrap();
+        assert_eq!(revived.status, "running");
+        assert_eq!(revived.ended_at, None);
+        // A row a daemon before NI-OD5 stopped at its start revives too.
+        store
+            .update_status("abandoned", "stopped", Some("2026-06-17T05:00:00Z"))
+            .await
+            .unwrap();
+        assert!(store.revive_interrupted_session("abandoned").await.unwrap());
+        assert!(!store.revive_interrupted_session("finished").await.unwrap());
+        assert!(!store.revive_interrupted_session("adoptable").await.unwrap());
+        assert_eq!(
+            store.get("finished").await.unwrap().unwrap().status,
+            "completed"
         );
     }
 
@@ -7809,6 +8481,42 @@ mod tests {
             serde_json::from_str(row.agent_config.as_deref().unwrap()).unwrap();
         assert_eq!(config["model"], "fable", "{config}");
         assert_eq!(config["count"], 1, "launch identity is retained: {config}");
+    }
+
+    /// `update_runtime_config` replaces the runtime configuration alone: the
+    /// status and the agent configuration stay as they were.
+    #[tokio::test]
+    async fn update_runtime_config_changes_only_the_runtime_config() {
+        let db = setup_test_db().await;
+        let tenant_ctx = TenantContext::default();
+        let session_store = SessionStore::new(db.pool(), &tenant_ctx);
+        test_insert_minimal_session_row(db.pool(), "runtime-only", tenant_ctx.org_id().as_str())
+            .await
+            .expect("insert session");
+        let agent = r#"{"agent":{"software":"claude","version":"1.2.3"},"model":"","count":1}"#;
+        session_store
+            .update_agent_config("runtime-only", agent)
+            .await
+            .expect("agent config");
+        let before = session_store.get("runtime-only").await.unwrap().expect("session exists");
+        let config = r#"{"workspace":{"snapshotProvider":"","mountPath":"","host":"build-07"}}"#;
+        session_store
+            .update_runtime_config("runtime-only", config)
+            .await
+            .expect("update the runtime config");
+        let row = session_store.get("runtime-only").await.unwrap().expect("session exists");
+        assert_eq!(row.runtime_config.as_deref(), Some(config));
+        assert_eq!(row.agent_config.as_deref(), Some(agent));
+        assert_eq!(row.status, before.status);
+        // Another tenant's row is out of reach.
+        let other =
+            TenantContext::new(TenantId::new("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb").unwrap());
+        SessionStore::new(db.pool(), &other)
+            .update_runtime_config("runtime-only", "{}")
+            .await
+            .expect("a no-op for another tenant");
+        let row = session_store.get("runtime-only").await.unwrap().expect("session exists");
+        assert_eq!(row.runtime_config.as_deref(), Some(config));
     }
 
     /// The acknowledged model replaces only the `default` launch placeholder.
@@ -13712,9 +14420,13 @@ impl StartingPointStore {
                     -- session's resources are still held; see
                     -- `starting_point_in_use`. `reclaimed` is not, because it
                     -- means they were given back.
+                    -- `stopped` and `interrupted` are on it for the reason
+                    -- `starting_point_in_use` gives: dormant, resumable,
+                    -- nothing released (SS-6).
                     AND sessions.status IN (
                         'queued', 'provisioning', 'running', 'pausing',
-                        'paused', 'resuming', 'stopping', 'finished'
+                        'paused', 'resuming', 'stopping', 'stopped',
+                        'interrupted', 'finished'
                     )
                     AND (
                         sessions.base_snapshot_id = starting_points.id
@@ -14337,9 +15049,13 @@ impl StartingPointStore {
                     -- session's resources are still held; see
                     -- `starting_point_in_use`. `reclaimed` is not, because it
                     -- means they were given back.
+                    -- `stopped` and `interrupted` are on it for the reason
+                    -- `starting_point_in_use` gives: dormant, resumable,
+                    -- nothing released (SS-6).
                     AND sessions.status IN (
                         'queued', 'provisioning', 'running', 'pausing',
-                        'paused', 'resuming', 'stopping', 'finished'
+                        'paused', 'resuming', 'stopping', 'stopped',
+                        'interrupted', 'finished'
                     )
                     AND (
                         sessions.base_snapshot_id = starting_points.id
@@ -16084,6 +16800,183 @@ mod starting_point_store_tests {
             "rejected claims must leave the closure protected; log={}",
             log.display()
         );
+    }
+
+    /// SS-6 (`specs/Agent-Session-Supervision.md`): a `stopped` or an
+    /// `interrupted` session is dormant and resumable, and neither releases
+    /// its resources, so each still pins the starting point and the image
+    /// artifact its clone came from. The outcome statuses (`completed`,
+    /// `failed`, `cancelled`) and `reclaimed` still do not, or nothing would
+    /// ever be collectable.
+    ///
+    /// Real SQLite database and the real store; no mocks.
+    ///
+    /// @tag session-lifecycle
+    /// @tag session-supervision
+    /// @spec specs/Agent-Session-Supervision.md
+    #[tokio::test]
+    async fn test_ss6_a_stopped_or_interrupted_session_still_pins_its_starting_point() {
+        let db = Database::open_in_memory().await.unwrap();
+        let tenant = TenantContext::default();
+        let sessions = SessionStore::new(db.pool(), &tenant);
+        for (status, pins) in [
+            ("stopped", true),
+            ("interrupted", true),
+            ("completed", false),
+            ("failed", false),
+            ("cancelled", false),
+            ("reclaimed", false),
+        ] {
+            let session_id = format!("ss6-pin-{status}");
+            let snapshot = format!("sp-ss6-{status}");
+            let artifact = format!("sp-artifact-ss6-{status}");
+            test_insert_minimal_session_row(db.pool(), &session_id, tenant.org_id().as_str())
+                .await
+                .expect("insert the session row");
+            let mut record = sessions.get(&session_id).await.unwrap().unwrap();
+            record.status = status.to_string();
+            record.base_snapshot_id = Some(snapshot.clone());
+            record.starting_point_artifact_identity = Some(artifact.clone());
+            sessions.update(&record).await.unwrap();
+            assert_eq!(
+                sessions.starting_point_in_use(&snapshot).await.unwrap(),
+                pins,
+                "`{status}` and the starting point it holds"
+            );
+            assert_eq!(
+                sessions.starting_point_artifact_in_use(&artifact).await.unwrap(),
+                pins,
+                "`{status}` and the image artifact it holds"
+            );
+        }
+    }
+
+    /// The destructive half of the SS-6 guard: the garbage collector's atomic
+    /// tombstone claim (`claim_for_gc_if_not_in_use`) and the ZFS closure
+    /// deletion claim (`claim_zfs_closure_for_delete`) each carry their own
+    /// copy of the status list, and each must refuse a starting point that a
+    /// `stopped` or `interrupted` session still holds, leave the record
+    /// active, and take it once that session ends with an outcome.
+    ///
+    /// Real SQLite database and the real stores; no mocks.
+    ///
+    /// @tag session-lifecycle
+    /// @tag session-supervision
+    /// @spec specs/Agent-Session-Supervision.md
+    #[tokio::test]
+    async fn test_ss6_a_stopped_or_interrupted_session_refuses_the_tombstone_claims() {
+        let log = zfs_publication_log("ss6-dormant-session-tombstone-claims");
+        let db = Database::open_in_memory().await.unwrap();
+        let tenant = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let sessions = SessionStore::new(db.pool(), &tenant);
+        for status in ["stopped", "interrupted"] {
+            // GC claim, by record id and by artifact identity.
+            let id = format!("sp-ss6-gc-{status}");
+            let identity = format!("sp-artifact-sha256-ss6-gc-{status}");
+            store
+                .insert(&CreateStartingPointParams {
+                    id: Some(id.clone()),
+                    kind: "clean-build".to_string(),
+                    repo_url: "https://example.invalid/ss6.git".to_string(),
+                    base_commit: format!("ss6-commit-{status}"),
+                    working_copy_patch: None,
+                    storage_json: serde_json::json!({
+                        "type": "image-artifact",
+                        "layer": 4,
+                        "provider": "oci",
+                        "reference": format!("registry.test/ss6-{status}:validated"),
+                    })
+                    .to_string(),
+                    disk_usage_bytes: 4096,
+                    creation_duration_ms: 1,
+                    artifact: Some(CreateStartingPointArtifactParams {
+                        artifact_json: serde_json::json!({"id": identity, "kind": "oci-image"})
+                            .to_string(),
+                        artifact_kind: "oci-image".to_string(),
+                        artifact_identity: identity.clone(),
+                        parent_artifact_identity: None,
+                        recipe_cache_key: Some(format!("ss6-key-{status}")),
+                        resolved_source_commit: format!("ss6-commit-{status}"),
+                        source_ref: Some("refs/heads/dev".to_string()),
+                        execution_environment_json: serde_json::json!({
+                            "kind": "devcontainer",
+                            "name": "docker",
+                        })
+                        .to_string(),
+                        architecture_json: serde_json::json!({
+                            "os": "linux",
+                            "arch": std::env::consts::ARCH,
+                        })
+                        .to_string(),
+                        provider_artifact_ref_json: serde_json::json!({
+                            "provider": "oci",
+                            "reference": format!("registry.test/ss6-{status}:validated"),
+                            "metadata": {},
+                        })
+                        .to_string(),
+                        artifact_size_bytes: 4096,
+                        artifact_build_duration_ms: 1,
+                        artifact_created_at: "2026-08-09T00:00:00Z".to_string(),
+                        artifact_last_used_at: None,
+                        artifact_use_count: 0,
+                        retention_class: "cache".to_string(),
+                    }),
+                })
+                .await
+                .unwrap();
+            let session_id = format!("session-ss6-gc-{status}");
+            test_insert_minimal_session_row(db.pool(), &session_id, tenant.org_id().as_str())
+                .await
+                .unwrap();
+            let mut session = sessions.get(&session_id).await.unwrap().unwrap();
+            session.base_snapshot_id = Some(id.clone());
+            session.starting_point_artifact_identity = Some(identity.clone());
+            session.status = status.to_string();
+            sessions.update(&session).await.unwrap();
+            assert!(
+                store.claim_for_gc_if_not_in_use(&id, Some(&identity)).await.unwrap().is_none(),
+                "a `{status}` session is resumable and holds its clone, so the GC claim must \
+                 be refused; log={}",
+                log.display()
+            );
+            assert_eq!(store.get(&id).await.unwrap().unwrap().status, "active");
+            session.status = "completed".to_string();
+            sessions.update(&session).await.unwrap();
+            assert!(
+                store.claim_for_gc_if_not_in_use(&id, Some(&identity)).await.unwrap().is_some(),
+                "an outcome releases the hold, so the claim must now succeed; log={}",
+                log.display()
+            );
+
+            // ZFS closure deletion claim.
+            let (zfs_id, closure, _intent) =
+                publish_test_zfs_closure(&db, &store, &format!("ss6-{status}")).await;
+            let zfs_session = format!("session-ss6-zfs-{status}");
+            test_insert_minimal_session_row(db.pool(), &zfs_session, tenant.org_id().as_str())
+                .await
+                .unwrap();
+            let mut holder = sessions.get(&zfs_session).await.unwrap().unwrap();
+            holder.base_snapshot_id = Some(zfs_id.clone());
+            holder.status = status.to_string();
+            sessions.update(&holder).await.unwrap();
+            assert!(
+                store.claim_zfs_closure_for_delete(&zfs_id, &closure).await.unwrap().is_none(),
+                "a `{status}` session still holds the ZFS closure; log={}",
+                log.display()
+            );
+            assert!(
+                store.get(&zfs_id).await.unwrap().is_some(),
+                "the record stays active"
+            );
+            holder.status = "completed".to_string();
+            sessions.update(&holder).await.unwrap();
+            assert!(
+                store.claim_zfs_closure_for_delete(&zfs_id, &closure).await.unwrap().is_some(),
+                "an outcome releases the hold; log={}",
+                log.display()
+            );
+        }
     }
 
     /// The garbage collector's atomic tombstone claim refuses a starting point

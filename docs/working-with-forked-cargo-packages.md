@@ -104,22 +104,49 @@ The output will include a `hash` field like:
 }
 ```
 
+If `nix-prefetch-git` is unavailable or stalls, compute the same value directly.
+`importCargoLock` fetches a git dependency with a plain `fetchgit`, so the hash
+is the hash of the checkout with `.git` removed:
+
+```bash
+git clone https://github.com/blocksense-network/fuser t
+git -C t checkout 342cb464cb9a66453467207d46593b26fd3bd8e8
+git -C t submodule update --init --recursive
+rm -rf t/.git && nix hash path --sri --type sha256 t
+```
+
+Check the method before you trust its answer: run it against a revision whose
+hash you already have and confirm it reproduces that hash exactly.
+
 #### 7. Update nix/packages.nix
 
-Add the hash to the shared `gitDepHashes` set in `nix/packages.nix`:
+Add the revision **and** its hash to the shared `gitDeps` set in
+`nix/packages.nix`:
 
 ```nix
-cargoLock = {
-  lockFile = ./Cargo.lock;
-  outputHashes = {
-    "fuser-0.16.0" = "sha256-zZplfN9wwBaxrwhrUmDR8RarW7fFpopvMdyv5GCowNY=";
-    "tui-textarea-0.7.0" = "sha256-2FQHtQ35Mgw8tMTUNq8rEBgPzIUYLhxx6wZGG0zjvdc=";
-    # ... other hashes ...
+gitDeps = {
+  "fuser-0.16.0" = {
+    rev = "342cb464cb9a66453467207d46593b26fd3bd8e8";
+    hash = "sha256-zZplfN9wwBaxrwhrUmDR8RarW7fFpopvMdyv5GCowNY=";
   };
+  # ... other dependencies ...
 };
 ```
 
-Note: All workspace package builds share the `gitDepHashes` set, so a single update keeps
+The key is `<name>-<version>` as `importCargoLock` spells it, and the revision is
+the one after `#` in that package's `source` in `Cargo.lock`. `gitDepHashes`
+below the set projects out the hashes, after asserting that every declared
+revision is the revision `Cargo.lock` names and that the two key sets are
+identical. So a bump that moves a fork in `Cargo.lock` and forgets this file
+stops evaluation everywhere, naming the entry left behind.
+
+That assertion exists because the failure is otherwise invisible: a
+fixed-output derivation is named by its hash, so a stale entry does not fail
+where the old path is already in the store or a binary cache. Nix never
+fetches, never compares, and **builds the previous source** — a green check on
+the wrong code. It fails only on the first host that has to fetch.
+
+Note: All workspace package builds share this one set, so a single update keeps
 their `cargoLock.outputHashes` values in sync.
 
 #### 8. Add Patch Section (Optional, for Local Development)

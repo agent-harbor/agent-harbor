@@ -408,7 +408,7 @@
 
 ** WA3: Full workspace baselines and parked-repo session views
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: WA2
    :complexity: large
    :requires: os.linux

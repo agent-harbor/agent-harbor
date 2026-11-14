@@ -48,6 +48,7 @@
 //! - M8 spec: `milestones/Multi-OS-Testing.status.md` section "M8"
 //! - FsSnapshot providers: `crates/ah-fs-snapshots/`
 
+use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -273,7 +274,7 @@ fn detect_zfs_capabilities(path: &Path) -> ProviderDetectionResult {
     let mount_output = std::process::Command::new("mount")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
-        .output();
+        .reliable_output();
 
     if let Ok(output) = mount_output {
         if output.status.success() {
@@ -328,7 +329,7 @@ fn detect_btrfs_capabilities(path: &Path) -> ProviderDetectionResult {
         .arg(path)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
-        .output();
+        .reliable_output();
 
     if let Ok(output) = stat_output {
         if output.status.success() {
@@ -348,7 +349,7 @@ fn detect_btrfs_capabilities(path: &Path) -> ProviderDetectionResult {
     let mount_output = std::process::Command::new("mount")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
-        .output();
+        .reliable_output();
 
     if let Ok(output) = mount_output {
         if output.status.success() {
@@ -775,7 +776,7 @@ impl FencedSyncManager {
             .current_dir(&self.detection_path)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .output()
+            .reliable_output()
             .map_err(|e| MutagenSyncError::FenceSnapshotFailed {
                 message: format!("Failed to create git stash: {}", e),
             })?;
@@ -789,7 +790,7 @@ impl FencedSyncManager {
                 .current_dir(&self.detection_path)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
-                .output()
+                .reliable_output()
                 .map_err(|e| MutagenSyncError::FenceSnapshotFailed {
                     message: format!("Failed to get HEAD commit: {}", e),
                 })?;

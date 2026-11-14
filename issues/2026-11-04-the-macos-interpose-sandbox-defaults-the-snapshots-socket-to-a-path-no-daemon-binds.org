@@ -1,0 +1,58 @@
+#+TITLE: The macOS interpose sandbox defaults the snapshots-daemon socket to a path no daemon binds
+
+* Issue
+  :PROPERTIES:
+  :status: fixed
+  :recorded: 2026-11-04
+  :observed_in: agent-harbor @ fe743e120e (agents; code reading during review of that change)
+  :area: crates/ah-cli/src/sandbox.rs (the macOS interpose environment, "Default daemon control socket for macOS interpose if not provided"), crates/ah-domain-types/src/workspace.rs (=DaemonPaths=), scripts/test-macos-interpose-e2e.sh
+  :END:
+
+* Observed
+
+  When =AH_FS_SNAPSHOTS_DAEMON_SOCKET= is unset, the macOS interpose sandbox
+  sets it, for the sandboxed process and its children, to:
+
+  #+begin_example
+  $HOME/Library/Caches/agent-harbor/run/ah-fs-snapshots-daemon.sock
+  #+end_example
+
+  No snapshots daemon binds that path. =DaemonPaths::socket_path=, which
+  client and daemon both resolve through, gives:
+  - =/var/run/agent-harbor/ah-fs-snapshots-daemon= for a =release= build,
+    or a =dev= build without =AH_DEV_MODE=: the LaunchDaemon's socket;
+  - =~/Library/Caches/agent-harbor/run/<workspace-id>/ah-fs-snapshots-daemon=
+    for a =dev= build in dev mode.
+
+  The hard-coded default has a =.sock= suffix and no workspace id, so it
+  matches neither channel. A sandboxed process that asks the snapshots daemon
+  for anything is pointed at a socket that does not exist.
+  scripts/test-macos-interpose-e2e.sh uses the same path, so the e2e test
+  agrees with the sandbox and not with the daemon.
+
+* Expected
+
+  The default is the socket =DaemonPaths::socket_path= resolves for the
+  running build: one rule for the client, the daemon and the sandbox.
+  specs/FS-Snapshots/FS-Snapshots-Overview.md lists the per-channel paths.
+
+* Resolution
+
+  Fixed by "fix(sandbox): pin the snapshots socket DaemonPaths resolves for
+  the macOS interpose child".
+  - =DaemonPaths::socket_path_without_override= is the resolution
+    =socket_path= uses when the variable is unset. The sandbox pins that for
+    its child (=interpose_snapshots_daemon_socket_to_pin= in
+    =crates/ah-cli/src/sandbox.rs=), so client, daemon and sandbox share one
+    rule.
+  - An inherited value is kept exactly when =socket_path= would honour it:
+    non-empty and valid UTF-8. With =HOME= unset or empty nothing is pinned,
+    as before. The macOS dev-mode socket lives under =HOME=, and resolving it
+    without one panics.
+  - scripts/test-macos-interpose-e2e.sh asks
+    =ah-fs-snapshots-daemonctl print-socket-path= instead of hard-coding the
+    path.
+  - Regression tests:
+    =interpose_sandbox_pins_the_snapshots_socket_daemon_paths_resolves= and
+    =interpose_sandbox_pins_no_snapshots_socket_without_home=. Both failed
+    against the old rule.

@@ -27,11 +27,26 @@
 //!
 //! Both roll the per-user results up to an org tier (via a `user_id → org_id`
 //! map) and a global tier, mirroring the base model's project → global rollup.
+//!
+//! The public telemetry badge adds a third per-user grouping:
+//! [`compute_user_badge_rollup`] builds a user's [`UserBadgeRollup`] over the
+//! rolling 7d / 30d / 90d windows, and [`public_badge_rollup`] applies the
+//! user's default-off [`TelemetryBadgeConfig`] to it
+//! (`specs/Public-Telemetry-Badges.md`).
 
 use crate::activity::SessionActivity;
+use crate::badge::{DeepResearchDerivation, GitThroughputDerivation};
+use crate::prevented_halts::PreventedHaltsDerivation;
+use crate::processor::{MetricProcessor, SessionContext};
 use crate::rollup::{ActivityAverages, average_activity};
 use crate::store::{AnalyticsStore, Metric};
-use std::collections::BTreeMap;
+use ah_domain_types::telemetry_badge::{
+    BadgeLedgerCommit, BadgeLedgerPullRequest, BadgeWindow, TelemetryBadgeConfig,
+    TelemetryBadgeVisibility, fold_message_duplicates,
+};
+use ah_rest_api_contract::SessionEvent;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Maps a session id to the platform user that owns it (its task's
 /// `created_by_user_id`). Sessions with no attributed user map to `None` and are
@@ -48,7 +63,7 @@ pub type UserOrgMembership = BTreeMap<String, String>;
 /// The three directions mirror the `Metric::Tokens` counter buckets the
 /// processor writes (`input` / `output` / `cached`, see
 /// [`crate::processor`]'s `tokens_and_models` derivation).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenTotals {
     /// Input (prompt) tokens.
     pub input: u64,
@@ -291,6 +306,460 @@ pub fn global_token_totals(store: &AnalyticsStore) -> TokenTotals {
         }
     }
     totals
+}
+
+// ─── Public telemetry badge rollup ──────────────────────────────────────────
+//
+// `specs/Public-Telemetry-Badges.md` § "Analytics Store & Rollup Extensions"
+// and § "Privacy & Opt-In Controls". A user's badge totals over the rolling
+// 7d / 30d / 90d windows, computed from two sources:
+//
+// - the user's sessions' recorded events, replayed per window through the
+//   same derivations the analytics view runs (tokens, prevented halts, deep
+//   research, and the inventory half of `GitThroughputDerivation`), so a
+//   badge never disagrees with the analytics view about what one session did;
+// - the per-user deduplicated ledger (`ah_local_db::BadgeLedgerStore`) for
+//   commits, line deltas and requests, so a commit recorded by several
+//   sessions, rebased or cherry-picked, counts once.
+//
+// Fingerprints are read here only as grouping keys; [`UserBadgeRollup`] holds
+// aggregate numbers and names of agent families and research providers,
+// never a fingerprint, commit id or session id.
+
+/// The materialization bucket: a user's rollup is computed at most once per
+/// 5-minute bucket (§ "Rate Limiting & Pre-Computed Materialization").
+pub const BADGE_ROLLUP_BUCKET_SECS: u64 = 300;
+
+/// The start of the 5-minute bucket containing `now` (Unix seconds): the
+/// instant a rollup materialized during that bucket is evaluated at, so every
+/// read within one bucket sees the same numbers.
+pub fn badge_rollup_bucket_start(now: u64) -> u64 {
+    now - now % BADGE_ROLLUP_BUCKET_SECS
+}
+
+/// How a session counts toward the badge's autonomous session runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BadgeSessionRunState {
+    /// Still running (queued, provisioning, running, paused, …).
+    Active,
+    /// Finished successfully.
+    Completed,
+    /// Failed or cancelled: not a run the badge counts.
+    Unsuccessful,
+}
+
+/// One of the user's sessions, as the badge rollup reads it.
+#[derive(Debug, Clone, Copy)]
+pub struct BadgeSessionInput<'a> {
+    /// The session id (the derivations attribute events by it).
+    pub session_id: &'a str,
+    /// The agent family that ran it (`Claude Code`, `Codex`, …), if known.
+    pub agent_family: Option<&'a str>,
+    /// Whether it counts as a run.
+    pub run_state: BadgeSessionRunState,
+    /// Its recorded events.
+    pub events: &'a [SessionEvent],
+}
+
+/// Git throughput over one window, from the per-user ledger.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitThroughputTotals {
+    /// Distinct commits first observed in the window.
+    pub commits: u64,
+    /// Their added lines.
+    pub lines_added: u64,
+    /// Their removed lines.
+    pub lines_removed: u64,
+    /// Requests first opened by a session in the window.
+    pub pull_requests_opened: u64,
+    /// Requests first merged by a session in the window.
+    pub pull_requests_merged: u64,
+}
+
+/// A user's totals over one rolling window.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BadgeWindowTotals {
+    /// LLM tokens by direction.
+    pub tokens: TokenTotals,
+    /// Agent families of the sessions with activity in the window, sorted.
+    pub agent_families: Vec<String>,
+    /// Completed and active sessions with activity in the window.
+    pub autonomous_sessions: u64,
+    /// Prevented-halt episodes (anti-halting recoveries) in the window.
+    pub prevented_halts: u64,
+    /// Deep-research briefs completed in the window.
+    pub deep_research_briefs: u64,
+    /// The providers of those briefs (`chatgpt_pro`, …), sorted.
+    pub deep_research_providers: Vec<String>,
+    /// Commits, lines and requests.
+    pub git: GitThroughputTotals,
+}
+
+/// The tracked test total (§ "Tracked Code & Tests").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BadgeTestTotal {
+    /// The sum of the latest reported count of every repository that has one.
+    pub count: u64,
+    /// `true` when some counted repository has no reported count, so the
+    /// total is a lower bound; `false` when every one reported a count.
+    pub partial: bool,
+}
+
+/// Tracked code, documentation and tests across the user's repositories.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodebaseTotals {
+    /// Repositories with an inventory sample in the retention window.
+    pub repositories: u64,
+    /// Sum of each repository's latest tracked code lines.
+    pub code_loc: u64,
+    /// Sum of each repository's latest tracked documentation lines.
+    pub doc_loc: u64,
+    /// The test total; `None` when no repository reported a count (unknown,
+    /// never 0).
+    pub tests: Option<BadgeTestTotal>,
+}
+
+/// A user's badge rollup (`UserBadgeRollup`), the value
+/// `badge_user_rollups` materializes. Unredacted: [`public_badge_rollup`]
+/// applies the user's settings before anything is shown.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserBadgeRollup {
+    /// The anchor of every window, Unix seconds.
+    pub evaluated_at: u64,
+    /// `[evaluated_at - 7d, evaluated_at]`.
+    pub days_7: BadgeWindowTotals,
+    /// `[evaluated_at - 30d, evaluated_at]`.
+    pub days_30: BadgeWindowTotals,
+    /// `[evaluated_at - 90d, evaluated_at]`.
+    pub days_90: BadgeWindowTotals,
+    /// Distinct projects with an attributed commit in the 90-day window.
+    pub active_projects: u64,
+    /// Distinct repositories with an attributed commit, request or inventory
+    /// sample in the 90-day window.
+    pub active_repos: u64,
+    /// Tracked size over the 90-day retention window.
+    pub codebase: CodebaseTotals,
+}
+
+impl UserBadgeRollup {
+    /// The totals of `window`.
+    pub fn window(&self, window: BadgeWindow) -> &BadgeWindowTotals {
+        match window {
+            BadgeWindow::Days7 => &self.days_7,
+            BadgeWindow::Days30 => &self.days_30,
+            BadgeWindow::Days90 => &self.days_90,
+        }
+    }
+
+    fn window_mut(&mut self, window: BadgeWindow) -> &mut BadgeWindowTotals {
+        match window {
+            BadgeWindow::Days7 => &mut self.days_7,
+            BadgeWindow::Days30 => &mut self.days_30,
+            BadgeWindow::Days90 => &mut self.days_90,
+        }
+    }
+}
+
+/// The window the tracked-size totals and the active counts look back over.
+const RETENTION_WINDOW: BadgeWindow = BadgeWindow::Days90;
+
+/// Parse a `key=value;key=value` counter or sample bucket.
+fn bucket_field<'b>(bucket: &'b str, key: &str) -> Option<&'b str> {
+    bucket.split(';').find_map(|part| part.strip_prefix(key)?.strip_prefix('='))
+}
+
+/// Compute a user's badge rollup at `evaluated_at` from their sessions and
+/// their ledger rows (`specs/Public-Telemetry-Badges.md` § "Rolling Windows",
+/// "Distinct Active Projects & Repos", "Tracked Code & Tests").
+///
+/// Events are counted in a window by their own timestamps, so a long session
+/// contributes to a window only what it did inside it; events after
+/// `evaluated_at` are outside every window. Ledger commits count at the first
+/// time any session observed them, requests at their first opening and first
+/// merge. A ledger row without a patch id that duplicates another row of its
+/// repository by message is folded into it first
+/// ([`fold_message_duplicates`]), so it counts once; `commits` must therefore
+/// be every row that feeds the badge, not a window's slice of them.
+pub fn compute_user_badge_rollup(
+    sessions: &[BadgeSessionInput<'_>],
+    commits: &[BadgeLedgerCommit],
+    pull_requests: &[BadgeLedgerPullRequest],
+    evaluated_at: u64,
+) -> UserBadgeRollup {
+    let mut rollup = UserBadgeRollup {
+        evaluated_at,
+        ..UserBadgeRollup::default()
+    };
+    let commits = fold_message_duplicates(commits);
+    let commits = commits.as_slice();
+    // Latest inventory value per (repository, field): (timestamp, value).
+    let mut inventory: BTreeMap<(String, String), (u64, u64)> = BTreeMap::new();
+
+    for window in BadgeWindow::ALL {
+        let mut store = AnalyticsStore::new();
+        let mut families = BTreeSet::new();
+        let mut runs = 0u64;
+        for session in sessions {
+            let in_window: Vec<SessionEvent> = session
+                .events
+                .iter()
+                .filter(|event| window.contains(evaluated_at, event.timestamp()))
+                .cloned()
+                .collect();
+            if in_window.is_empty() {
+                continue;
+            }
+            families.extend(session.agent_family.map(str::to_string));
+            if session.run_state != BadgeSessionRunState::Unsuccessful {
+                runs += 1;
+            }
+            // Fresh derivations per session and window: their dedup sets
+            // are per replay.
+            let mut processor = MetricProcessor::with_default_generic_derivations();
+            processor.register(Box::new(PreventedHaltsDerivation::new()));
+            processor.register(Box::new(DeepResearchDerivation::new()));
+            if window == RETENTION_WINDOW {
+                processor.register(Box::new(GitThroughputDerivation::new()));
+            }
+            processor.process(
+                &SessionContext::new(session.session_id),
+                &in_window,
+                &mut store,
+            );
+        }
+
+        let totals = rollup.window_mut(window);
+        totals.agent_families = families.into_iter().collect();
+        totals.autonomous_sessions = runs;
+        let mut providers = BTreeSet::new();
+        for counter in store.counters() {
+            match counter.metric {
+                Metric::Tokens => totals.tokens.add_bucket(&counter.bucket, counter.value),
+                Metric::PreventedHalt => {
+                    totals.prevented_halts = totals.prevented_halts.saturating_add(counter.value)
+                }
+                Metric::DeepResearchBriefs if counter.value > 0 => {
+                    totals.deep_research_briefs =
+                        totals.deep_research_briefs.saturating_add(counter.value);
+                    providers.extend(bucket_field(&counter.bucket, "provider").map(str::to_string));
+                }
+                _ => {}
+            }
+        }
+        totals.deep_research_providers = providers.into_iter().collect();
+        if window == RETENTION_WINDOW {
+            for sample in store.samples().filter(|s| s.metric == Metric::WorkspaceInventory) {
+                let (Some(repo), Some(field)) = (
+                    bucket_field(&sample.bucket, "repo_fingerprint"),
+                    bucket_field(&sample.bucket, "field"),
+                ) else {
+                    continue;
+                };
+                // Inventory values are non-negative integer counts.
+                let value = sample.value.max(0.0) as u64;
+                let held = inventory
+                    .entry((repo.to_string(), field.to_string()))
+                    .or_insert((sample.timestamp, value));
+                // The latest sample wins; equal timestamps resolve to the
+                // larger value so the result does not depend on order.
+                if (sample.timestamp, value) > *held {
+                    *held = (sample.timestamp, value);
+                }
+            }
+        }
+
+        let git = &mut totals.git;
+        for commit in commits.iter().filter(|c| window.contains(evaluated_at, c.first_observed_at))
+        {
+            git.commits += 1;
+            git.lines_added = git.lines_added.saturating_add(commit.lines_added);
+            git.lines_removed = git.lines_removed.saturating_add(commit.lines_removed);
+        }
+        let within = |at: Option<u64>| at.is_some_and(|at| window.contains(evaluated_at, at));
+        git.pull_requests_opened =
+            pull_requests.iter().filter(|request| within(request.opened_at)).count() as u64;
+        git.pull_requests_merged =
+            pull_requests.iter().filter(|request| within(request.merged_at)).count() as u64;
+    }
+
+    // Tracked size: the latest value per repository, summed. A repository's
+    // test count is its latest *reported* one (a later sample without a count
+    // writes no `tests` point, so an earlier count stays).
+    let mut repos_sampled: BTreeSet<&str> = BTreeSet::new();
+    let mut repos_with_tests = 0u64;
+    let mut codebase = CodebaseTotals::default();
+    let mut test_count = 0u64;
+    for ((repo, field), (_, value)) in &inventory {
+        repos_sampled.insert(repo);
+        match field.as_str() {
+            "code_loc" => codebase.code_loc = codebase.code_loc.saturating_add(*value),
+            "doc_loc" => codebase.doc_loc = codebase.doc_loc.saturating_add(*value),
+            "tests" => {
+                repos_with_tests += 1;
+                test_count = test_count.saturating_add(*value);
+            }
+            _ => {}
+        }
+    }
+    codebase.repositories = repos_sampled.len() as u64;
+    codebase.tests = (repos_with_tests > 0).then_some(BadgeTestTotal {
+        count: test_count,
+        partial: repos_with_tests < codebase.repositories,
+    });
+    rollup.codebase = codebase;
+
+    // Distinct active projects and repositories over the retention window.
+    let mut projects: BTreeSet<&str> = BTreeSet::new();
+    let mut repos: BTreeSet<&str> = repos_sampled;
+    for commit in commits
+        .iter()
+        .filter(|c| RETENTION_WINDOW.contains(evaluated_at, c.first_observed_at))
+    {
+        projects.insert(&commit.project_fingerprint);
+        repos.insert(&commit.repo_fingerprint);
+    }
+    for request in pull_requests {
+        let active = [request.opened_at, request.merged_at]
+            .into_iter()
+            .flatten()
+            .any(|at| RETENTION_WINDOW.contains(evaluated_at, at));
+        if active {
+            repos.insert(&request.repo_fingerprint);
+        }
+    }
+    rollup.active_projects = projects.len() as u64;
+    rollup.active_repos = repos.len() as u64;
+    rollup
+}
+
+/// One window of a [`PublicBadgeRollup`]: `None` marks a category the user
+/// keeps private (§ "Per-Category Masking"), never a zero.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicBadgeWindow {
+    /// Total tokens (`expose_token_counts`).
+    pub tokens_total: Option<u64>,
+    /// The cached / input / output split (`expose_token_breakdown`, and only
+    /// together with `expose_token_counts`: the split sums to the total).
+    pub token_breakdown: Option<TokenTotals>,
+    /// Agent families (`expose_agent_families`).
+    pub agent_families: Option<Vec<String>>,
+    /// Session runs (`expose_autonomous_sessions`).
+    pub autonomous_sessions: Option<u64>,
+    /// Anti-halting recoveries (`expose_prevented_halts`).
+    pub prevented_halts: Option<u64>,
+    /// Briefs (`expose_deep_research`).
+    pub deep_research_briefs: Option<u64>,
+    /// Their providers (`expose_deep_research`).
+    pub deep_research_providers: Option<Vec<String>>,
+    /// Commits, lines and requests (`expose_git_throughput`).
+    pub git: Option<GitThroughputTotals>,
+}
+
+/// What a user's public badge may show: the rollup with every category the
+/// user did not opt into removed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicBadgeRollup {
+    /// The anchor of every window, Unix seconds.
+    pub evaluated_at: u64,
+    /// Active projects (`expose_project_and_repo_counts`).
+    pub active_projects: Option<u64>,
+    /// Active repositories (`expose_project_and_repo_counts`).
+    pub active_repos: Option<u64>,
+    /// The 7-day window.
+    pub days_7: PublicBadgeWindow,
+    /// The 30-day window.
+    pub days_30: PublicBadgeWindow,
+    /// The 90-day window.
+    pub days_90: PublicBadgeWindow,
+    /// Tracked size (`expose_codebase_totals`).
+    pub codebase: Option<PublicCodebaseTotals>,
+}
+
+/// The tracked size a public badge may show (Card 8): code and
+/// documentation lines and the test total. Unlike [`CodebaseTotals`] it has
+/// no repository count, which `expose_codebase_totals` does not reveal: how
+/// many repositories a user works in is `expose_project_and_repo_counts`'s
+/// category.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicCodebaseTotals {
+    /// Sum of each repository's latest tracked code lines.
+    pub code_loc: u64,
+    /// Sum of each repository's latest tracked documentation lines.
+    pub doc_loc: u64,
+    /// The test total; `None` when unknown (never 0).
+    pub tests: Option<BadgeTestTotal>,
+}
+
+impl From<CodebaseTotals> for PublicCodebaseTotals {
+    fn from(totals: CodebaseTotals) -> Self {
+        Self {
+            code_loc: totals.code_loc,
+            doc_loc: totals.doc_loc,
+            tests: totals.tests,
+        }
+    }
+}
+
+impl PublicBadgeRollup {
+    /// The public totals of `window`.
+    pub fn window(&self, window: BadgeWindow) -> &PublicBadgeWindow {
+        match window {
+            BadgeWindow::Days7 => &self.days_7,
+            BadgeWindow::Days30 => &self.days_30,
+            BadgeWindow::Days90 => &self.days_90,
+        }
+    }
+}
+
+fn public_window(
+    visibility: &TelemetryBadgeVisibility,
+    totals: &BadgeWindowTotals,
+) -> PublicBadgeWindow {
+    fn shown<T>(flag: bool) -> impl FnOnce(T) -> Option<T> {
+        move |value| flag.then_some(value)
+    }
+    PublicBadgeWindow {
+        tokens_total: shown(visibility.expose_token_counts)(totals.tokens.total()),
+        token_breakdown: shown(visibility.expose_token_counts && visibility.expose_token_breakdown)(
+            totals.tokens,
+        ),
+        agent_families: shown(visibility.expose_agent_families)(totals.agent_families.clone()),
+        autonomous_sessions: shown(visibility.expose_autonomous_sessions)(
+            totals.autonomous_sessions,
+        ),
+        prevented_halts: shown(visibility.expose_prevented_halts)(totals.prevented_halts),
+        deep_research_briefs: shown(visibility.expose_deep_research)(totals.deep_research_briefs),
+        deep_research_providers: shown(visibility.expose_deep_research)(
+            totals.deep_research_providers.clone(),
+        ),
+        git: shown(visibility.expose_git_throughput)(totals.git),
+    }
+}
+
+/// The default-off gate and per-category redaction (§ "Privacy & Redaction
+/// Rules", items 1 and 2): `None` while the badge is disabled — the default
+/// for every user — and otherwise the rollup with each category the user has
+/// not opted into replaced by `None`.
+pub fn public_badge_rollup(
+    config: &TelemetryBadgeConfig,
+    rollup: &UserBadgeRollup,
+) -> Option<PublicBadgeRollup> {
+    if !config.enabled {
+        return None;
+    }
+    let visibility = &config.visibility;
+    let counts = visibility.expose_project_and_repo_counts;
+    Some(PublicBadgeRollup {
+        evaluated_at: rollup.evaluated_at,
+        active_projects: counts.then_some(rollup.active_projects),
+        active_repos: counts.then_some(rollup.active_repos),
+        days_7: public_window(visibility, &rollup.days_7),
+        days_30: public_window(visibility, &rollup.days_30),
+        days_90: public_window(visibility, &rollup.days_90),
+        codebase: visibility
+            .expose_codebase_totals
+            .then(|| PublicCodebaseTotals::from(rollup.codebase)),
+    })
 }
 
 #[cfg(test)]

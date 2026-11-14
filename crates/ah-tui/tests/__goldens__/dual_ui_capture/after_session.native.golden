@@ -1,32 +1,32 @@
 ╔════════════════════════════════════════════════════════════════════════════════════════════════════╗
-║  ╭───────────────────────────────────────────────╮                                                 ║
-║  │ >_ OpenAI Codex (v0.144.1)                    │                                                 ║
-║  │                                               │                                                 ║
-║  │ model:       gpt-5.2-codex   /model to change │                                                 ║
-║  │ directory:   ~                                │                                                 ║
-║  │ permissions: YOLO mode                        │                                                 ║
-║  ╰───────────────────────────────────────────────╯                                                 ║
+║╭───────────────────────────────────────────────╮                                                   ║
+║│ >_ OpenAI Codex (v0.144.1)                    │                                                   ║
+║│                                               │                                                   ║
+║│ model:       gpt-5.2-codex   /model to change │                                                   ║
+║│ directory:   ~                                │                                                   ║
+║│ permissions: YOLO mode                        │                                                   ║
+║╰───────────────────────────────────────────────╯                                                   ║
 ║                                                                                                    ║
-║    Tip: Our most capable model yet. GPT-5.6 Sol can tackle complex code changes, dig into research,║
-║    produce polished documents, and take on your most ambitious work. Sol is highly capable at lower║
-║    reasoning efforts—try starting lower, then turn it up for harder jobs.                          ║
-║                                                                                                    ║
-║                                                                                                    ║
-║  › Run echo command to print hello and redirect to terminal-output.txt                             ║
+║  Tip: Our most capable model yet. GPT-5.6 Sol can tackle complex code changes, dig into research,  ║
+║  produce polished documents, and take on your most ambitious work. Sol is highly capable at lower  ║
+║  reasoning efforts—try starting lower, then turn it up for harder jobs.                            ║
 ║                                                                                                    ║
 ║                                                                                                    ║
-║  • Ran echo "hello from terminal" > terminal-output.txt                                            ║
-║    └ (no output)                                                                                   ║
-║                                                                                                    ║
-║  ──────────────────────────────────────────────────────────────────────────────────────────────────║
-║                                                                                                    ║
-║  • I executed the echo command which wrote "hello from terminal" to terminal-output.txt            ║
-║                                                                                                    ║
-║  ──────────────────────────────────────────────────────────────────────────────────────────────────║
+║› Run echo command to print hello and redirect to terminal-output.txt                               ║
 ║                                                                                                    ║
 ║                                                                                                    ║
-║  › Implement {feature}                                                                             ║
+║• Ran echo "hello from terminal" > terminal-output.txt                                              ║
+║  └ (no output)                                                                                     ║
 ║                                                                                                    ║
-║    gpt-5.2-codex default · ~                                                                       ║
-║ ⛨ 0 halts prevented • ◳ 0 changes recorded · 0 MB    100/100 ↕   Context: 0%  F4 Switch to AH TUI  ║
+║────────────────────────────────────────────────────────────────────────────────────────────────────║
+║                                                                                                    ║
+║• I executed the echo command which wrote "hello from terminal" to terminal-output.txt              ║
+║                                                                                                    ║
+║────────────────────────────────────────────────────────────────────────────────────────────────────║
+║                                                                                                    ║
+║                                                                                                    ║
+║› Implement {feature}                                                                               ║
+║                                                                                                    ║
+║  gpt-5.2-codex default · ~                                                                         ║
+║  ⛨ 0 halts prevented • ◳ 0 changes recorded · 0 MB                            F4 Switch to AH TUI  ║
 ╚════════════════════════════════════════════════════════════════════════════════════════════════════╝

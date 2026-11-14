@@ -28,8 +28,12 @@
 //! 3. **the refused key has no effective value** in the report — a refused resolution
 //!    must never fall back to the permissive one (M16 census row `LP04`).
 
+use ah_process_output::ReliableOutput;
 use std::path::Path;
 use std::process::Command;
+
+#[path = "common/user_profile.rs"]
+mod user_profile;
 
 use ah_config_types::credential_storage::{CredentialStorageMode, PLAINTEXT_ACKNOWLEDGED_KEY};
 use ah_config_types::policy_floor::{FloorRefusalKind, SecurityCriticalKey};
@@ -56,13 +60,21 @@ impl Workspace {
 
     fn with_configs(repo_config: Option<&str>, user_config: Option<&str>) -> Self {
         let root = tempfile::tempdir().expect("tempdir");
-        let repo = root.path().join("repo");
-        let ah_home = root.path().join("ah-home");
+        // Canonical, as the discovered repository root is
+        // (`config_core::paths::discover_repo_root` canonicalizes), so the report's
+        // `repository:` line compares equal to this fixture's path.
+        let root_path = dunce::canonicalize(root.path()).expect("canonicalize tempdir");
+        let repo = root_path.join("repo");
+        let ah_home = root_path.join("ah-home");
         // A nested working directory, so the upward walk residual 2 adds has something
         // to walk. A test that ran in the repo root would pass against a discovery that
         // only ever looked at the starting directory.
         std::fs::create_dir_all(repo.join("src").join("deep").join("deeper"))
             .expect("mkdir nested");
+        // A repository is a version-control root: discovery walks up to the nearest
+        // one (`specs/Configuration.md` §"Repository discovery"), and its
+        // `.agents/config.toml` is the repository layer.
+        std::fs::create_dir_all(repo.join(".git")).expect("mkdir .git");
         std::fs::create_dir_all(repo.join(".agents")).expect("mkdir .agents");
         std::fs::create_dir_all(&ah_home).expect("mkdir ah-home");
         if let Some(contents) = repo_config {
@@ -73,7 +85,7 @@ impl Workspace {
             std::fs::write(ah_home.join("config.toml"), contents).expect("write user config");
         }
         Self {
-            root_path: root.path().to_path_buf(),
+            root_path,
             _root: root,
             repo,
             ah_home,
@@ -105,13 +117,16 @@ impl Workspace {
         cmd.args(args)
             .env("AH_HOME", &self.ah_home)
             .env("HOME", &self.ah_home)
+            .envs(user_profile::user_profile_env(
+                &self._root.path().join("profile"),
+            ))
             .current_dir(cwd);
         match grant {
             Some(value) => cmd.env(THIRD_PARTY_GRANT_ENV, value),
             None => cmd.env_remove(THIRD_PARTY_GRANT_ENV),
         };
         cmd.env_remove("AH_API_BASE_URL");
-        cmd.output().expect("the ah binary runs")
+        cmd.reliable_output().expect("the ah binary runs")
     }
 }
 
@@ -436,16 +451,17 @@ fn t_explain_security_reports_the_repo_layer_without_an_explicit_flag() {
     let workspace = Workspace::with_repo_config(REPO_SETS_SECURITY_KEYS);
 
     // The **precondition** for the positive control below: nothing above the workspace
-    // holds a `.agents` directory, so "outside any repository" really is outside one. A
-    // developer whose `$HOME` or `/tmp` carried a `.agents` would otherwise see the
-    // control silently discover that instead, and the test would pass for the wrong
-    // reason.
+    // is a version-control root, so "outside any repository" really is outside one. A
+    // developer whose `$HOME` or `/tmp` was a checkout would otherwise see the control
+    // silently discover that instead, and the test would pass for the wrong reason.
     let outside = workspace.outside();
     let mut ancestor = outside.as_path();
     loop {
         assert!(
-            !ancestor.join(".agents").is_dir() || ancestor == workspace.repo,
-            "{} holds a .agents directory, so the out-of-repository control is not \
+            !config_core::paths::VCS_ROOT_MARKERS
+                .iter()
+                .any(|marker| ancestor.join(marker).exists()),
+            "{} is a version-control root, so the out-of-repository control is not \
              outside a repository",
             ancestor.display()
         );

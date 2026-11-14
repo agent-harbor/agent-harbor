@@ -6,83 +6,47 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::PathBuf;
-use std::str::FromStr;
 
-/// Strategy for selecting which credential account to use when multiple are available.
+/// The account selection strategy (`credentials.selection-strategy`). It is
+/// defined beside the configuration schema so the schema that validates a
+/// layer and [`CredentialsConfig`], which reads it, share one closed set.
+pub use ah_config_types::llm_policy::SelectionStrategy;
+
+/// The narrow, CRED-AREQ10 override that lets a process identified as a
+/// test/automation harness ([`ah_domain_types::test_harness::under_test_harness`])
+/// resolve [`CredentialsConfig::storage_dir`]'s OS-default fallback anyway.
 ///
-/// This controls how the system chooses between multiple active accounts for the same
-/// agent type during session creation. See M9 of Credentials-Management.status.md.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
-)]
-#[serde(rename_all = "kebab-case")]
-pub enum SelectionStrategy {
-    /// Default behavior: use config defaults, most-recently-used, or prompt.
-    /// This matches the M5 priority chain without additional rotation logic.
-    #[default]
-    Default,
+/// Named with the same leading-underscore "internal, unsupported hook"
+/// convention as [`ah_core`]'s `_AH_TEST_HOME` (see that module's doc comment):
+/// production code must never set it, and no test's ambient environment sets
+/// it by accident. It is deliberately a *second* variable rather than an
+/// overload of an existing one (`AH_HOME`, `_AH_TEST_HOME`) — those name an
+/// isolated directory to use *instead of* the real store, which is the normal,
+/// safe way to isolate a test. This one instead says "yes, I specifically mean
+/// the real on-device store", so it must not be satisfiable by merely setting
+/// `AH_HOME` to some truthy-looking value.
+pub const REAL_CREDENTIAL_STORE_TEST_OVERRIDE_ENV: &str = "_AH_ALLOW_REAL_CREDENTIAL_STORE_IN_TEST";
 
-    /// Round-robin selection: cycle through active accounts in order.
-    /// Tracks rotation state per agent type, wraps around when reaching the end.
-    /// Works even when no usage/limit data is available.
-    RoundRobin,
+/// The exact value [`REAL_CREDENTIAL_STORE_TEST_OVERRIDE_ENV`] must hold for
+/// the override to take effect. A bare "1"/"true"/presence check would be
+/// exactly the kind of flag a test's ambient environment (or a copy-pasted
+/// `.env` file) sets without anyone meaning it; requiring this exact sentinel
+/// — mirroring `ah_mux::tmux::resolve_tmux_socket`'s `TMUX_TEST_SOCKET`
+/// exact-value/prefix check for the same reason — makes it something a caller
+/// can only produce by reading this constant or this doc comment.
+pub const REAL_CREDENTIAL_STORE_TEST_OVERRIDE_SENTINEL: &str =
+    "i-mean-the-real-on-device-credential-store";
 
-    /// Highest-limit selection: pick the account with the largest remaining quota.
-    /// Uses cached telemetry data from M6 auto-verification.
-    /// Falls back to round-robin when no limit data is available.
-    HighestLimit,
-
-    /// Scored-policy selection (see `selection::score_account`): combines
-    /// weekly-pressure (depletion goal), fresh-window bonus, rolling-cap
-    /// risk, failure back-off, and a rotation tie-breaker into a single
-    /// score. Multi-account aware (so callers running N concurrent
-    /// reviewers can round-robin across slots while still respecting the
-    /// per-account concurrency cap). With no telemetry adapter wired for
-    /// an agent the policy degrades to "round-robin + concurrency cap +
-    /// health-probe back-off", strictly stronger than `RoundRobin`.
-    /// Kept side-by-side with `RoundRobin` and `HighestLimit` while we
-    /// collect operational data on which policy to keep.
-    Auto,
+/// Whether the [`REAL_CREDENTIAL_STORE_TEST_OVERRIDE_ENV`] override is active.
+fn real_credential_store_test_override_active() -> bool {
+    real_credential_store_test_override_active_with(|name| std::env::var(name).ok())
 }
 
-impl SelectionStrategy {
-    /// The set of human-readable strategy names accepted by the CLI flag
-    /// parser. Kept here (rather than on the clap side) so the spec, the
-    /// help text, and the parser stay in sync.
-    pub const CLI_VALUES: &'static [&'static str] =
-        &["default", "round-robin", "highest-limit", "auto"];
-
-    /// Render the strategy as the same kebab-case string the CLI parser
-    /// accepts. Useful for `--help` text, log lines, and round-trip tests.
-    pub fn as_cli_str(&self) -> &'static str {
-        match self {
-            SelectionStrategy::Default => "default",
-            SelectionStrategy::RoundRobin => "round-robin",
-            SelectionStrategy::HighestLimit => "highest-limit",
-            SelectionStrategy::Auto => "auto",
-        }
-    }
-}
-
-impl FromStr for SelectionStrategy {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        // Accept both kebab-case (the spec form) and snake_case (handy
-        // when the value lands here via `RUST_LOG`-style env vars).
-        match s.trim() {
-            "default" => Ok(SelectionStrategy::Default),
-            "round-robin" | "round_robin" | "roundrobin" => Ok(SelectionStrategy::RoundRobin),
-            "highest-limit" | "highest_limit" | "highestlimit" => {
-                Ok(SelectionStrategy::HighestLimit)
-            }
-            "auto" => Ok(SelectionStrategy::Auto),
-            other => Err(format!(
-                "unknown selection strategy {other:?}; expected one of {:?}",
-                SelectionStrategy::CLI_VALUES
-            )),
-        }
-    }
+/// [`real_credential_store_test_override_active`] with an injected lookup, so
+/// the guard's unit tests do not depend on process-global environment state.
+fn real_credential_store_test_override_active_with(env: impl Fn(&str) -> Option<String>) -> bool {
+    env(REAL_CREDENTIAL_STORE_TEST_OVERRIDE_ENV).as_deref()
+        == Some(REAL_CREDENTIAL_STORE_TEST_OVERRIDE_SENTINEL)
 }
 
 /// Credentials-related configuration section
@@ -129,6 +93,13 @@ pub struct CredentialsConfig {
     #[serde(default)]
     pub entitlement: EntitlementCredentialsConfig,
 
+    /// `[credentials.minting]`: which accounts this device's daemon may mint
+    /// a credential in unattended (`on-demand-accounts`,
+    /// `specs/Vault-Account-Credentials-Operations.md` § Minting a credential
+    /// in an existing account, decision Q85).
+    #[serde(default)]
+    pub minting: crate::vault_account::MintingConfig,
+
     /// Base configuration directory (resolved by config-core)
     /// This is set when extracting from resolved configuration
     #[serde(skip)]
@@ -161,6 +132,10 @@ pub struct CodexCredentialsConfig {
     /// This executor's identity for the Codex custody record (`credentials.codex.host-id`).
     #[serde(default)]
     pub host_id: Option<String>,
+    /// `custody-preserving` (default) or `device-only`: which re-login routes a Codex account may
+    /// use. See `ah_credentials::codex_policy`.
+    #[serde(default)]
+    pub reauth_policy: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, Default)]
@@ -301,6 +276,25 @@ impl CredentialsConfig {
 
     /// Get the credentials storage directory path
     /// Precedence: storage_path > AH_HOME > base_config_dir > dirs::config_dir
+    ///
+    /// # CRED-AREQ10: the fourth priority is guarded
+    ///
+    /// The fourth priority below is the OS-default, on-device credential
+    /// store (`specs/Credentials-Management.md` § Storage Structure):
+    /// `~/.config/agent-harbor/credentials` on Linux,
+    /// `~/Library/Application Support/agent-harbor/credentials` on macOS. It is
+    /// reached only when **none** of `storage_path`, `ah_home_override`,
+    /// `AH_HOME`, nor `base_config_dir` were supplied — i.e. nothing, isolated
+    /// or not, informed this resolution at all. An ad-hoc or test-harness
+    /// invocation that constructs `CredentialsConfig::default()` and calls
+    /// `storage_dir()` straight away (skipping the config-core resolution
+    /// every real `ah` command performs) lands exactly here. That is the
+    /// shape of the incident CRED-AREQ10 exists to catch: a non-interactive
+    /// automated process wrote placeholder accounts into two fleet devices'
+    /// real credential stores because nothing redirected it away from this
+    /// branch. See [`real_credential_store_test_override_active`] for the
+    /// narrow escape hatch and [`ah_domain_types::test_harness`] for the
+    /// detection this reuses rather than re-deriving.
     pub fn storage_dir(&self) -> Result<PathBuf, crate::Error> {
         // First priority: explicit storage path from config
         if let Some(custom_path) = &self.storage_path {
@@ -321,7 +315,28 @@ impl CredentialsConfig {
             return Ok(base_dir.join("credentials"));
         }
 
-        // Fourth priority: fallback to standard config directory
+        // Fourth priority: fallback to the real, on-device OS-default
+        // directory. CRED-AREQ10: refuse, loudly, when this process can be
+        // identified as a test/automation harness rather than an interactive
+        // human invocation, unless the narrow override says this is deliberate.
+        // A silent redirect to some substitute directory here would hide the
+        // exact defect class this guard exists to catch — a caller that never
+        // isolated itself in the first place — from whoever wrote the harness,
+        // so this fails the call instead.
+        if ah_domain_types::test_harness::under_test_harness()
+            && !real_credential_store_test_override_active()
+        {
+            return Err(crate::Error::Config(format!(
+                "refusing to resolve the OS-default on-device credential store \
+                 (~/.config/agent-harbor/credentials or its platform equivalent) from what \
+                 looks like a test/automation harness (CRED-AREQ10, specs/Credential-Automation.md). \
+                 Nothing isolated this call: set `credentials.storage-path`, `AH_HOME`, or pass a \
+                 resolved base config directory so the real on-device store is never touched by an \
+                 unattended run. If this run genuinely means to use the real on-device store, set \
+                 `{REAL_CREDENTIAL_STORE_TEST_OVERRIDE_ENV}={REAL_CREDENTIAL_STORE_TEST_OVERRIDE_SENTINEL}`."
+            )));
+        }
+
         let base_dir = dirs::config_dir().ok_or_else(|| {
             crate::Error::Config("Could not determine config directory".to_string())
         })?;
@@ -383,9 +398,10 @@ pub use crate::routing::{
     RuleEvaluationError,
 };
 pub use ah_config_types::llm_policy::{
-    CredentialRoutingConfig, CredentialRoutingRule, CredentialSelectionConfig,
-    CredentialSwitchingConfig, DefaultUnmatchedPolicy, ManagerAgentConfig, ManagerLlmPolicyConfig,
-    RoutingMatchValue, RoutingRuleMatch, TriageMode, UpstreamLlmProvider, WaitOutThreshold,
+    CloakingMode, CredentialInterventionsConfig, CredentialRoutingConfig, CredentialRoutingRule,
+    CredentialSelectionConfig, CredentialSwitchingConfig, DefaultUnmatchedPolicy,
+    ManagerAgentConfig, ManagerLlmPolicyConfig, RoutingMatchValue, RoutingRuleMatch,
+    SubstitutionPolicy, TriageMode, UpstreamLlmProvider, WaitOutThreshold,
 };
 pub use ah_config_types::repo::RepoLlmPolicyConfig;
 
@@ -1111,9 +1127,17 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
-    /// Verifies storage_dir returns custom path when set, or default path otherwise.
+    /// Verifies storage_dir returns custom path when set, or the
+    /// `ah_home_override` path otherwise. Uses `ah_home_override` (a TempDir,
+    /// never a real path) rather than reading the ambient `AH_HOME` the
+    /// process happens to have been started with, so the test's outcome does
+    /// not depend on the environment it runs in -- in particular, it never
+    /// reaches (and so is unaffected by) the CRED-AREQ10 guard on the
+    /// unconfigured OS-default fallback exercised separately below.
     #[test]
     fn test_credentials_config_storage_dir() {
+        let ah_home = tempfile::TempDir::new().expect("create temp AH_HOME");
+
         // Test with custom storage path
         let mut config = CredentialsConfig {
             storage_path: Some("/custom/path".into()),
@@ -1125,8 +1149,9 @@ mod tests {
             proxy_auto_switch: false,
             codex: Default::default(),
             entitlement: Default::default(),
+            minting: Default::default(),
             base_config_dir: None,
-            ah_home_override: None,
+            ah_home_override: Some(ah_home.path().to_path_buf()),
         };
 
         assert_eq!(
@@ -1134,23 +1159,188 @@ mod tests {
             std::path::PathBuf::from("/custom/path")
         );
 
-        // Test without custom storage path (should use default logic)
+        // Test without custom storage path: the second-priority
+        // `ah_home_override` wins over everything below it.
         config.storage_path = None;
-        let storage_dir = config.storage_dir().unwrap();
-        // Should use the standard agent-harbor credentials suffix even when
-        // the platform config root itself is user-customized.
-        assert_eq!(storage_dir.file_name().unwrap(), "credentials");
-        if let Ok(ah_home) = std::env::var("AH_HOME") {
-            assert_eq!(
-                storage_dir,
-                std::path::Path::new(&ah_home).join("credentials")
-            );
-        } else {
-            assert_eq!(
-                storage_dir.parent().unwrap().file_name().unwrap(),
-                "agent-harbor"
-            );
+        assert_eq!(
+            config.storage_dir().unwrap(),
+            ah_home.path().join("credentials")
+        );
+    }
+
+    /// Saves and restores a set of environment variables around a test body,
+    /// so CRED-AREQ10 guard tests that set `NEXTEST`/`AH_TEST_HARNESS`/
+    /// `AH_DEV_MODE`/the override sentinel never leak a changed value to a
+    /// test that runs after them in the same process (relevant to a plain,
+    /// non-nextest `cargo test`; nextest itself gives every test its own
+    /// process).
+    struct EnvRestore(Vec<(&'static str, Option<String>)>);
+
+    impl EnvRestore {
+        fn capture(names: &[&'static str]) -> Self {
+            Self(names.iter().map(|&name| (name, std::env::var(name).ok())).collect())
         }
+    }
+
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            for (name, value) in &self.0 {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+    }
+
+    /// The env vars every CRED-AREQ10 guard test below touches.
+    const GUARD_ENV_VARS: &[&str] = &[
+        ah_domain_types::test_harness::NEXTEST_ENV,
+        ah_domain_types::test_harness::AH_TEST_HARNESS_ENV,
+        "AH_DEV_MODE",
+        "AH_HOME",
+        REAL_CREDENTIAL_STORE_TEST_OVERRIDE_ENV,
+    ];
+
+    /// A `CredentialsConfig` with nothing at all set: no `storage_path`, no
+    /// `ah_home_override`, no `AH_HOME` (cleared by the caller), no
+    /// `base_config_dir`. The only way to reach `storage_dir()`'s fourth
+    /// priority -- the real OS-default fallback CRED-AREQ10 guards.
+    fn unconfigured() -> CredentialsConfig {
+        CredentialsConfig {
+            storage_path: None,
+            ah_home_override: None,
+            base_config_dir: None,
+            ..Default::default()
+        }
+    }
+
+    /// CRED-AREQ10, scenario (a): a process bearing the marker cargo-nextest
+    /// sets on every test process (and that a test harness driving a real
+    /// `ah` binary as a subprocess inherits) must be refused when it would
+    /// otherwise fall through to the real on-device credential store, with
+    /// nothing having redirected it away.
+    ///
+    /// This is the in-process half of the proof; `ah-cli`'s
+    /// `credential_store_test_harness_guard.rs` proves the same refusal
+    /// through an actual `ah` subprocess, which is the shape the real
+    /// incident took.
+    #[test]
+    #[serial_test::serial(cred_areq10_guard_env)]
+    fn under_test_harness_without_override_refuses_the_os_default_fallback() {
+        let _restore = EnvRestore::capture(GUARD_ENV_VARS);
+        std::env::set_var(ah_domain_types::test_harness::NEXTEST_ENV, "1");
+        std::env::remove_var(ah_domain_types::test_harness::AH_TEST_HARNESS_ENV);
+        std::env::remove_var("AH_DEV_MODE");
+        std::env::remove_var("AH_HOME");
+        std::env::remove_var(REAL_CREDENTIAL_STORE_TEST_OVERRIDE_ENV);
+
+        let error = unconfigured()
+            .storage_dir()
+            .expect_err("a NEXTEST process with nothing redirected must be refused");
+        let message = error.to_string();
+        assert!(
+            message.contains("CRED-AREQ10"),
+            "the refusal must name the requirement it enforces; got: {message}"
+        );
+        assert!(
+            message.contains(REAL_CREDENTIAL_STORE_TEST_OVERRIDE_ENV),
+            "the refusal must name the override that lifts it; got: {message}"
+        );
+    }
+
+    /// The same proof for the explicit `AH_TEST_HARNESS` marker
+    /// `scripts/run-test-suite.sh` (and non-Rust harnesses) export, which
+    /// `ah_domain_types::test_harness::under_test_harness` treats the same as
+    /// `NEXTEST`.
+    #[test]
+    #[serial_test::serial(cred_areq10_guard_env)]
+    fn ah_test_harness_marker_without_override_refuses_the_os_default_fallback() {
+        let _restore = EnvRestore::capture(GUARD_ENV_VARS);
+        std::env::remove_var(ah_domain_types::test_harness::NEXTEST_ENV);
+        std::env::set_var(ah_domain_types::test_harness::AH_TEST_HARNESS_ENV, "1");
+        std::env::remove_var("AH_DEV_MODE");
+        std::env::remove_var("AH_HOME");
+        std::env::remove_var(REAL_CREDENTIAL_STORE_TEST_OVERRIDE_ENV);
+
+        assert!(unconfigured().storage_dir().is_err());
+    }
+
+    /// CRED-AREQ10, scenario (b): a developer's ordinary interactive dev
+    /// shell sets `AH_DEV_MODE=1` (see this very workspace's own
+    /// `agent-harbor/AGENTS.md`), never `NEXTEST` or `AH_TEST_HARNESS`. Dev
+    /// mode and "running under an automated harness" are different facts, and
+    /// the guard must not conflate them -- otherwise every normal interactive
+    /// `ah` invocation in a dev shell would start failing.
+    #[test]
+    #[serial_test::serial(cred_areq10_guard_env)]
+    fn interactive_dev_shell_without_test_harness_markers_is_not_refused() {
+        let _restore = EnvRestore::capture(GUARD_ENV_VARS);
+        std::env::remove_var(ah_domain_types::test_harness::NEXTEST_ENV);
+        std::env::remove_var(ah_domain_types::test_harness::AH_TEST_HARNESS_ENV);
+        std::env::set_var("AH_DEV_MODE", "1");
+        std::env::remove_var("AH_HOME");
+        std::env::remove_var(REAL_CREDENTIAL_STORE_TEST_OVERRIDE_ENV);
+
+        let storage_dir = unconfigured()
+            .storage_dir()
+            .expect("an interactive dev-shell invocation must not be refused");
+        assert_eq!(storage_dir.file_name().unwrap(), "credentials");
+    }
+
+    /// CRED-AREQ10, scenario (c): the narrow override only lifts the guard
+    /// when set to its exact sentinel -- a value a harness's ambient
+    /// environment setting some other truthy-looking flag (`"1"`, here
+    /// standing in for an accidental value) must not satisfy.
+    #[test]
+    #[serial_test::serial(cred_areq10_guard_env)]
+    fn the_override_requires_its_exact_sentinel_not_a_truthy_value() {
+        let _restore = EnvRestore::capture(GUARD_ENV_VARS);
+        std::env::set_var(ah_domain_types::test_harness::NEXTEST_ENV, "1");
+        std::env::remove_var(ah_domain_types::test_harness::AH_TEST_HARNESS_ENV);
+        std::env::remove_var("AH_DEV_MODE");
+        std::env::remove_var("AH_HOME");
+
+        std::env::set_var(REAL_CREDENTIAL_STORE_TEST_OVERRIDE_ENV, "1");
+        assert!(
+            unconfigured().storage_dir().is_err(),
+            "a merely truthy value must not satisfy the override"
+        );
+
+        std::env::set_var(
+            REAL_CREDENTIAL_STORE_TEST_OVERRIDE_ENV,
+            REAL_CREDENTIAL_STORE_TEST_OVERRIDE_SENTINEL,
+        );
+        assert!(
+            unconfigured().storage_dir().is_ok(),
+            "the exact sentinel must lift the guard"
+        );
+    }
+
+    /// [`real_credential_store_test_override_active_with`] in isolation (no
+    /// global environment touched): only the exact sentinel activates it, not
+    /// presence, not a prefix, not a case variant.
+    #[test]
+    fn override_lookup_accepts_only_the_exact_sentinel() {
+        let lookup = |values: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                values.iter().find(|(key, _)| *key == name).map(|(_, value)| value.to_string())
+            }
+        };
+
+        assert!(real_credential_store_test_override_active_with(lookup(&[
+            (
+                REAL_CREDENTIAL_STORE_TEST_OVERRIDE_ENV,
+                REAL_CREDENTIAL_STORE_TEST_OVERRIDE_SENTINEL,
+            )
+        ])));
+        assert!(!real_credential_store_test_override_active_with(lookup(&[
+            (REAL_CREDENTIAL_STORE_TEST_OVERRIDE_ENV, "1",)
+        ])));
+        assert!(!real_credential_store_test_override_active_with(lookup(&[
+            (REAL_CREDENTIAL_STORE_TEST_OVERRIDE_ENV, "true",)
+        ])));
+        assert!(!real_credential_store_test_override_active_with(|_| None));
     }
 
     /// Tests default account lookup returns correct agent mappings or None.
@@ -1170,6 +1360,7 @@ mod tests {
             proxy_auto_switch: false,
             codex: Default::default(),
             entitlement: Default::default(),
+            minting: Default::default(),
             base_config_dir: None,
             ah_home_override: None,
         };

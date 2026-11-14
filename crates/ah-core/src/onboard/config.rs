@@ -6,10 +6,19 @@
 //! Writes user's multiplexer and agent selections to the user-scoped
 //! configuration file (`~/.config/agent-harbor/config.toml`). Preserves
 //! existing configuration keys via read-modify-write.
+//!
+//! A selection a pin covers is **not written** (`specs/Configuration.md`
+//! §"Admin-enforced values"): a pin bound below the user scope — a system pin,
+//! say — masks the user value out of the merge, so writing it would report
+//! success for a value that never takes effect. Each such key is returned as a
+//! [`PinnedWrite`] for the caller to show, and the admin-enforced value stays in
+//! effect.
 
 use super::types::UserSelections;
+use config_core::Scope;
+use config_core::provenance::{PinnedWrite, Provenance};
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tracing::{debug, info};
 
 /// Read existing selections from the user config if available.
@@ -67,19 +76,220 @@ pub fn read_existing_selections() -> (Option<String>, Vec<String>) {
 const NEW_FILE_HEADER: &str =
     "# Agent Harbor Configuration\n# Updated by `ah onboard` — feel free to edit manually\n\n";
 
+/// The `[onboarding].version` a completion record carries: the release that
+/// recorded it (`specs/User-Onboarding.md`, First-Use Detection Rule).
+pub const ONBOARDING_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Create the directory `config_path` lives in, if it does not exist.
+fn create_parent_dir(config_path: &Path) -> Result<(), OnboardConfigError> {
+    match config_path.parent() {
+        Some(parent) => std::fs::create_dir_all(parent).map_err(|e| OnboardConfigError::Io {
+            path: parent.to_path_buf(),
+            source: e,
+        }),
+        None => Ok(()),
+    }
+}
+
+/// Set the `[onboarding]` completion record on `document`: `completed = true`,
+/// the time it was completed, and the release that recorded it.
+fn set_completion_record(
+    document: &mut config_core::writer::toml_edit::Document,
+    completed_at: &str,
+) -> anyhow::Result<()> {
+    config_core::writer::set_dotted_item(
+        document,
+        "onboarding.completed",
+        &toml::Value::Boolean(true),
+    )?;
+    config_core::writer::set_dotted_item(
+        document,
+        "onboarding.completed_at",
+        &toml::Value::String(completed_at.to_owned()),
+    )?;
+    config_core::writer::set_dotted_item(
+        document,
+        "onboarding.version",
+        &toml::Value::String(ONBOARDING_VERSION.to_owned()),
+    )
+}
+
+/// Record that onboarding is complete in the user configuration file, leaving
+/// the selections as they are, and return the `completed_at` it wrote.
+///
+/// This is the write `POST /api/onboard/complete` makes. It goes through the
+/// same compare-and-swap writer as the selections, so an edit another writer
+/// makes meanwhile is kept.
+pub fn mark_onboarding_completed() -> Result<String, OnboardConfigError> {
+    let config_path = user_config_path();
+    create_parent_dir(&config_path)?;
+    let completed_at = chrono::Utc::now().to_rfc3339();
+    let edit = |document: &mut config_core::writer::toml_edit::Document| {
+        set_completion_record(document, &completed_at)
+    };
+    config_core::writer::edit_config_cas(
+        &config_path,
+        &edit,
+        &config_core::writer::CasOptions::default(),
+    )
+    .map_err(|err| OnboardConfigError::Io {
+        path: config_path.clone(),
+        source: io::Error::other(format!("{err:#}")),
+    })?;
+    info!(path = %config_path.display(), "Recorded onboarding completion");
+    Ok(completed_at)
+}
+
+/// Whether onboarding has been completed, read from the user configuration
+/// file (`[onboarding].completed == true`).
+///
+/// A missing or unreadable file counts as not completed, so the wizard runs.
+/// The read failure is logged at debug level only: the loader that runs before
+/// any caller reaches this already reports a malformed file.
+pub fn is_onboarding_completed() -> bool {
+    let config_path = user_config_path();
+    let content = match std::fs::read_to_string(&config_path) {
+        Ok(content) => content,
+        Err(e) => {
+            debug!(path = %config_path.display(), error = %e, "No readable user config; onboarding is not complete");
+            return false;
+        }
+    };
+    match content.parse::<toml::Table>() {
+        Ok(table) => onboarding_completed_in(&table),
+        Err(e) => {
+            debug!(path = %config_path.display(), error = %e, "User config does not parse; onboarding is not complete");
+            false
+        }
+    }
+}
+
+/// The completion rule over a parsed user config.
+///
+/// An explicit `[onboarding].completed` decides by itself: only boolean `true`
+/// completes. When the key is absent, a config that already has
+/// `[general].agents` set is treated as onboarded, because it was written by
+/// an onboarding run from before the completion record existed, and upgrading
+/// users must not be prompted again. Fresh installs have neither and enter the
+/// wizard.
+fn onboarding_completed_in(table: &toml::Table) -> bool {
+    if let Some(completed) = table
+        .get("onboarding")
+        .and_then(|onboarding| onboarding.as_table())
+        .and_then(|onboarding| onboarding.get("completed"))
+    {
+        return completed.as_bool() == Some(true);
+    }
+    table
+        .get("general")
+        .and_then(|general| general.as_table())
+        .and_then(|general| general.get("agents"))
+        .and_then(|agents| agents.as_array())
+        .is_some_and(|agents| !agents.is_empty())
+}
+
 /// Persist onboarding selections to the user-scoped config file.
+/// The keys onboarding selections are written as, by the name the loader reads
+/// them (`[general]` is hoisted to the root): `general.multiplexer` is the key
+/// `multiplexer`.
+pub const SELECTION_KEYS: [&str; 2] = ["multiplexer", "agents"];
+
+/// What [`persist_selections`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistedSelections {
+    /// The user configuration file.
+    pub path: PathBuf,
+    /// The keys written ([`SELECTION_KEYS`] spelling). Empty when every key was
+    /// pinned; the file is then touched only for a completion record it was
+    /// asked to hold, and otherwise not at all.
+    pub written: Vec<&'static str>,
+    /// The keys **not** written because a pin bound below the user scope covers
+    /// them: the admin-enforced value is used. Each names the key, the pinning
+    /// scope and the pinned path, never a value.
+    pub enforced: Vec<PinnedWrite>,
+}
+
+/// The pins a user-scope write is checked against, for a writer with no
+/// configuration resolution of its own: the discovered system and user files
+/// (`config_core::load_all`). A caller that holds a fuller resolution (the CLI,
+/// with the workspace file and database layers) passes its own provenance to
+/// [`persist_selections_at`] instead.
+pub fn user_scope_pins() -> Result<Provenance, OnboardConfigError> {
+    let paths = config_core::paths::discover_paths(None);
+    config_core::load_all(&paths, None)
+        .map(|resolved| resolved.provenance)
+        .map_err(|error| OnboardConfigError::Pins {
+            detail: format!("{error:#}"),
+        })
+}
+
+/// The selection keys a pin keeps out of the user scope, as the refusals a
+/// writer reports.
+pub fn enforced_selection_keys(pins: &Provenance) -> Vec<PinnedWrite> {
+    SELECTION_KEYS
+        .iter()
+        .filter_map(|key| pins.refuse_pinned_write("save", key, Scope::User).err())
+        .collect()
+}
+
+/// Persist onboarding selections and the `[onboarding]` completion record to
+/// the user-scoped config file, skipping a key a pin covers
+/// ([`persist_selections_at`] with [`user_scope_pins`]).
+pub fn persist_selections(
+    selections: &UserSelections,
+) -> Result<PersistedSelections, OnboardConfigError> {
+    let pins = user_scope_pins()?;
+    persist_selections_at(&user_config_path(), selections, &pins, true)
+}
+
+/// Persist onboarding selections to `config_path`, the user-scope file,
+/// checked against `pins`.
 ///
 /// A **patch** of `[general].multiplexer` and `[general].agents`, committed
 /// through the shared compare-and-swap writer (`specs/Configuration.md`,
 /// "Writing configuration files"):
 /// 1. the existing file is read as a format-preserving document, so every other
 ///    key, comment and blank line survives;
-/// 2. only the two onboarding keys are set (a new file also gets a header
-///    comment);
+/// 2. only the onboarding keys no pin bound below the user scope covers are set
+///    (a new file also gets a header comment);
 /// 3. the result is swapped into place atomically, and re-applied on top of a
 ///    change another writer made in the meantime instead of overwriting it.
-pub fn persist_selections(selections: &UserSelections) -> Result<(), OnboardConfigError> {
-    let config_path = user_config_path();
+///
+/// A pinned key is left as the file had it and reported in
+/// [`PersistedSelections::enforced`]; when both are pinned and nothing else is
+/// asked for, the file is not written at all. The keys to write are decided
+/// once, before the commit, so the patch a conflict re-applies cannot write a
+/// pinned one.
+///
+/// With `mark_completed`, the same patch records the completion
+/// (`[onboarding].completed = true`, `completed_at`, `version`), so the
+/// selections and the record cannot disagree on disk. Only the wizard's final
+/// write passes `true`: a save made mid-wizard (the GUI's `select-tools` call)
+/// must not mark the run complete, or an abandoned wizard would never be
+/// offered again (`specs/User-Onboarding.md`, Error Handling).
+pub fn persist_selections_at(
+    config_path: &Path,
+    selections: &UserSelections,
+    pins: &Provenance,
+    mark_completed: bool,
+) -> Result<PersistedSelections, OnboardConfigError> {
+    let config_path = config_path.to_path_buf();
+    let enforced = enforced_selection_keys(pins);
+    let written: Vec<&'static str> = SELECTION_KEYS
+        .into_iter()
+        .filter(|key| !enforced.iter().any(|refusal| refusal.key == *key))
+        .collect();
+    if written.is_empty() && !mark_completed {
+        info!(
+            path = %config_path.display(),
+            "Every onboarding selection is admin-enforced; the user config is not written"
+        );
+        return Ok(PersistedSelections {
+            path: config_path,
+            written,
+            enforced,
+        });
+    }
 
     info!(
         path = %config_path.display(),
@@ -88,18 +298,15 @@ pub fn persist_selections(selections: &UserSelections) -> Result<(), OnboardConf
         "Persisting onboard selections to user config"
     );
 
-    // Ensure parent directory exists
-    if let Some(parent) = config_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| OnboardConfigError::Io {
-            path: parent.to_path_buf(),
-            source: e,
-        })?;
-    }
+    create_parent_dir(&config_path)?;
 
     let agents = toml::Value::Array(
         selections.agents.iter().map(|a| toml::Value::String(a.clone())).collect(),
     );
     let multiplexer = toml::Value::String(selections.multiplexer.clone());
+    // Stamped once, before the commit: a conflict re-applies this same patch,
+    // and a retry must not move the completion time.
+    let completed_at = chrono::Utc::now().to_rfc3339();
     // Set by the patch when `[general]` is not a table, to report it as such.
     let general_not_a_table = std::cell::Cell::new(false);
     let patch = |base: &str| -> anyhow::Result<String> {
@@ -108,8 +315,38 @@ pub fn persist_selections(selections: &UserSelections) -> Result<(), OnboardConf
             general_not_a_table.set(true);
             anyhow::bail!("[general] key exists but is not a table");
         }
-        config_core::writer::set_dotted_item(&mut document, "general.multiplexer", &multiplexer)?;
-        config_core::writer::set_dotted_item(&mut document, "general.agents", &agents)?;
+        // Only the selections no pin covers (decided above, once).
+        if written.contains(&"multiplexer") {
+            config_core::writer::set_dotted_item(
+                &mut document,
+                "general.multiplexer",
+                &multiplexer,
+            )?;
+        }
+        if written.contains(&"agents") {
+            config_core::writer::set_dotted_item(&mut document, "general.agents", &agents)?;
+        }
+        if mark_completed {
+            set_completion_record(&mut document, &completed_at)?;
+        } else if document
+            .get("onboarding")
+            .and_then(|onboarding| onboarding.as_table_like())
+            .is_none_or(|onboarding| onboarding.get("completed").is_none())
+        {
+            // This save must not change whether the run counts as complete. Without
+            // a record, the legacy rule would read the agents this save writes as a
+            // finished run, so an abandoned wizard would never be offered again.
+            // Record the state the file had before the save: `false` for a run that
+            // was not complete, and nothing when the legacy rule already held.
+            let before: toml::Table = base.parse()?;
+            if !onboarding_completed_in(&before) {
+                config_core::writer::set_dotted_item(
+                    &mut document,
+                    "onboarding.completed",
+                    &toml::Value::Boolean(false),
+                )?;
+            }
+        }
         let rendered = document.to_string();
         Ok(if base.trim().is_empty() {
             format!("{NEW_FILE_HEADER}{rendered}")
@@ -136,7 +373,11 @@ pub fn persist_selections(selections: &UserSelections) -> Result<(), OnboardConf
     })?;
 
     info!("Onboard selections persisted successfully");
-    Ok(())
+    Ok(PersistedSelections {
+        path: config_path,
+        written,
+        enforced,
+    })
 }
 
 /// Return user-scoped configuration file path.
@@ -201,6 +442,11 @@ pub enum OnboardConfigError {
 
     #[error("Invalid config structure: {detail}")]
     InvalidStructure { detail: String },
+
+    /// The configuration could not be resolved to check the write against
+    /// its pins. Nothing was written.
+    #[error("could not read the configuration's pins: {detail}")]
+    Pins { detail: String },
 }
 
 #[cfg(test)]
@@ -493,5 +739,235 @@ mod tests {
 
         std::env::remove_var("AH_USER_CONFIG_LOCATION");
         std::env::remove_var("XDG_CONFIG_HOME");
+    }
+
+    /// The pins of a system file holding `system` (and no other layer).
+    fn system_pins(dir: &Path, system: &str) -> Provenance {
+        let paths = config_core::paths::Paths {
+            system: dir.join("system.toml"),
+            user: dir.join("absent-user.toml"),
+            repo: None,
+            repo_user: None,
+            cli_config: None,
+        };
+        std::fs::write(&paths.system, system).unwrap();
+        config_core::load_all(&paths, None).expect("resolve").provenance
+    }
+
+    /// THE DEFECT: onboarding wrote `[general] multiplexer`/`agents` with no pin
+    /// check, so a system-pinned multiplexer was silently discarded by the merge
+    /// after `ah onboard` reported it saved. A pinned key is not written and is
+    /// reported (scope and pinned path); an unpinned one still is.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_pinned_selection_is_not_written_and_is_reported() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[general]\nmultiplexer = \"screen\"\n").unwrap();
+        let pins = system_pins(
+            dir.path(),
+            "enforced = [\"multiplexer\"]\nmultiplexer = \"tmux\"\n",
+        );
+        let selections = UserSelections {
+            multiplexer: "zellij".to_string(),
+            agents: vec!["codex".to_string()],
+        };
+
+        let persisted = persist_selections_at(&path, &selections, &pins, false).expect("persist");
+
+        assert_eq!(persisted.written, vec!["agents"]);
+        assert_eq!(persisted.enforced.len(), 1);
+        assert_eq!(
+            persisted.enforced[0].to_string(),
+            "Cannot save 'multiplexer' in user scope: it is enforced by the system scope's pin \
+             on 'multiplexer', which a user value cannot override"
+        );
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !content.contains("zellij"),
+            "the pinned key was written:\n{content}"
+        );
+        assert!(content.contains("multiplexer = \"screen\""), "{content}");
+        assert!(
+            content.contains("\"codex\""),
+            "the unpinned key was not written:\n{content}"
+        );
+    }
+
+    /// A pin on a table covering both keys, or on each key: nothing is written
+    /// and the file is not touched.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn when_every_selection_is_pinned_the_file_is_not_written() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        let pins = system_pins(dir.path(), "enforced = [\"multiplexer\", \"agents\"]\n");
+        let selections = UserSelections {
+            multiplexer: "zellij".to_string(),
+            agents: vec!["codex".to_string()],
+        };
+
+        let persisted = persist_selections_at(&path, &selections, &pins, false).expect("persist");
+
+        assert!(persisted.written.is_empty());
+        let mut keys: Vec<&str> = persisted.enforced.iter().map(|e| e.key.as_str()).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["agents", "multiplexer"]);
+        assert!(
+            !path.exists(),
+            "the user file was created although nothing was saved"
+        );
+    }
+
+    /// With no pin, both selections are written, as before.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn with_no_pin_both_selections_are_written() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        let pins = system_pins(dir.path(), "");
+        let selections = UserSelections {
+            multiplexer: "zellij".to_string(),
+            agents: vec!["codex".to_string()],
+        };
+
+        let persisted = persist_selections_at(&path, &selections, &pins, false).expect("persist");
+
+        assert_eq!(persisted.written, SELECTION_KEYS.to_vec());
+        assert!(persisted.enforced.is_empty());
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(content.contains("multiplexer = \"zellij\""), "{content}");
+        assert!(content.contains("\"codex\""), "{content}");
+    }
+
+    /// The completion record is written by the wizard's final save, together
+    /// with the selections, and by `mark_onboarding_completed` on its own. A
+    /// save made mid-wizard does not complete the run.
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_persist_selections_writes_onboarding_completed_metadata() {
+        let _env = crate::test_env::EnvRestore::home();
+        let dir = TempDir::new().unwrap();
+        std::env::set_var("AH_HOME", dir.path());
+        assert!(
+            !is_onboarding_completed(),
+            "a fresh install is not onboarded"
+        );
+
+        let selections = UserSelections {
+            multiplexer: "tmux".to_string(),
+            agents: vec!["codex".to_string()],
+        };
+        let pins = system_pins(dir.path(), "");
+        persist_selections_at(&user_config_path(), &selections, &pins, false).expect("persist");
+        assert!(
+            !is_onboarding_completed(),
+            "a save made mid-wizard must not complete onboarding"
+        );
+        let content = std::fs::read_to_string(user_config_path()).unwrap();
+        assert!(
+            content.contains("completed = false"),
+            "the agents of an unfinished run must not read as a finished one: {content}"
+        );
+
+        persist_selections(&selections).expect("persist should succeed");
+        let content = std::fs::read_to_string(user_config_path()).unwrap();
+        let table: toml::Table = content.parse().unwrap();
+        let onboarding = table["onboarding"].as_table().expect("[onboarding] table");
+        assert_eq!(onboarding["completed"].as_bool(), Some(true), "{content}");
+        assert_eq!(onboarding["version"].as_str(), Some(ONBOARDING_VERSION));
+        let completed_at = onboarding["completed_at"].as_str().expect("completed_at string");
+        chrono::DateTime::parse_from_rfc3339(completed_at).expect("RFC 3339 timestamp");
+        assert_eq!(table["general"]["multiplexer"].as_str(), Some("tmux"));
+        assert!(is_onboarding_completed());
+
+        // A later save made mid-wizard (a settings change through select-tools)
+        // leaves the completed record as it is.
+        let changed = UserSelections {
+            multiplexer: "tmux".to_string(),
+            agents: vec!["gemini".to_string()],
+        };
+        persist_selections_at(&user_config_path(), &changed, &pins, false).expect("persist");
+        assert!(
+            is_onboarding_completed(),
+            "a later save must not reopen the wizard"
+        );
+        let content = std::fs::read_to_string(user_config_path()).unwrap();
+        assert!(content.contains("completed = true"), "{content}");
+
+        // On its own, in a fresh home, the record is written and the time it
+        // wrote is the one returned.
+        let other = TempDir::new().unwrap();
+        std::env::set_var("AH_HOME", other.path());
+        let marked = mark_onboarding_completed().expect("mark");
+        let content = std::fs::read_to_string(user_config_path()).unwrap();
+        assert!(
+            content.contains(&format!("completed_at = \"{marked}\"")),
+            "{content}"
+        );
+        assert!(content.contains("completed = true"), "{content}");
+        assert!(is_onboarding_completed());
+
+        std::env::remove_var("AH_HOME");
+    }
+
+    /// The completion rule: an explicit `completed` decides by itself, and a
+    /// config with agents from before the record existed counts as onboarded.
+    #[test]
+    fn test_is_onboarding_completed_honours_explicit_flag_and_legacy_agents() {
+        let parse = |text: &str| text.parse::<toml::Table>().unwrap();
+        assert!(!onboarding_completed_in(&parse("")), "a fresh install");
+        assert!(
+            onboarding_completed_in(&parse("[general]\nagents = [\"codex\"]\n")),
+            "a config from before the record keeps its onboarding"
+        );
+        assert!(
+            !onboarding_completed_in(&parse("[general]\nagents = []\n")),
+            "an empty agent list is not a selection"
+        );
+        assert!(onboarding_completed_in(&parse(
+            "[onboarding]\ncompleted = true\n"
+        )));
+        assert!(
+            !onboarding_completed_in(&parse(
+                "[general]\nagents = [\"codex\"]\n[onboarding]\ncompleted = false\n"
+            )),
+            "an explicit false wins over legacy agents"
+        );
+        assert!(
+            !onboarding_completed_in(&parse("[onboarding]\ncompleted = \"true\"\n")),
+            "only a boolean completes"
+        );
+    }
+
+    /// The select-tools rule on a config an earlier onboarding wrote before
+    /// the completion record existed: the legacy rule already counts it as
+    /// onboarded, so a mid-wizard save adds no record and the user is not
+    /// sent back into the wizard. The file on disk is the evidence.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_mid_wizard_save_on_a_legacy_onboarded_config_writes_no_record() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[general]\nagents = [\"codex\"]\n").unwrap();
+        let pins = system_pins(dir.path(), "");
+        let selections = UserSelections {
+            multiplexer: "tmux".to_string(),
+            agents: vec!["gemini".to_string()],
+        };
+
+        persist_selections_at(&path, &selections, &pins, false).expect("persist");
+
+        let content = std::fs::read_to_string(&path).unwrap();
+        let table: toml::Table = content.parse().unwrap();
+        assert!(
+            table.get("onboarding").is_none(),
+            "a legacy onboarded config must not gain a record:\n{content}"
+        );
+        assert!(content.contains("\"gemini\""), "{content}");
+        assert!(
+            onboarding_completed_in(&table),
+            "the save must leave the config onboarded:\n{content}"
+        );
     }
 }

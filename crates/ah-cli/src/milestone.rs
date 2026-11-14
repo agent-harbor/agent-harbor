@@ -5,9 +5,10 @@
 
 //! `ah milestone` — Milestone file management and verification commands.
 
+use ah_config_types::milestones::{MilestonesConfig, SpecApprovalMode};
 use clap::{Args, Subcommand};
 use orgize::Org;
-use orgize::ast::{Headline, OrgTable, OrgTableRow, PropertyDrawer};
+use orgize::ast::{Headline, List, ListItem, OrgTable, OrgTableRow, PropertyDrawer};
 use rowan::ast::AstNode;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -53,6 +54,7 @@ pub enum MilestoneCommands {
     /// 1. Milestone file lints properly (structural validation)
     /// 2. Completed milestones have all deliverable checkboxes checked
     /// 3. Verification criteria for completed milestones are met
+    /// 4. Per-entry specification approval satisfies the configured policy
     Check {
         /// Milestone file to check (auto-discovers if omitted)
         file: Option<PathBuf>,
@@ -66,9 +68,10 @@ pub enum MilestoneCommands {
     ///
     /// Check-then-close: runs `ah lint` plus the same gates as `ah milestone
     /// check` (structural integrity, all deliverables `[x]`, verification
-    /// criteria satisfied) and ONLY if every gate passes flips the milestone's
-    /// `:status:` to `completed`. On any failure it exits non-zero, prints the
-    /// failing gate, and leaves `:status:` unchanged.
+    /// criteria and per-entry specification approval satisfied) and ONLY if
+    /// every gate passes flips the milestone's `:status:` to `completed`. On
+    /// any failure it exits non-zero, prints the failing gate, and leaves
+    /// `:status:` unchanged.
     Complete {
         /// Milestone ID to close (e.g. `M2`).
         id: String,
@@ -111,7 +114,12 @@ pub enum MilestoneCommands {
     },
 }
 
-pub async fn run(args: &MilestoneArgs, repo_root: &Path) -> anyhow::Result<()> {
+pub async fn run(
+    args: &MilestoneArgs,
+    repo_root: &Path,
+    config: &crate::config::Config,
+) -> anyhow::Result<()> {
+    let policy = config.milestones().cloned().unwrap_or_default();
     match &args.command {
         MilestoneCommands::Create {
             name,
@@ -126,13 +134,13 @@ pub async fn run(args: &MilestoneArgs, repo_root: &Path) -> anyhow::Result<()> {
             }
         }
         MilestoneCommands::Check { file, run_tests } => {
-            check_milestone(file.as_deref(), repo_root, *run_tests).await
+            check_milestone(file.as_deref(), repo_root, *run_tests, &policy).await
         }
         MilestoneCommands::Complete {
             id,
             file,
             run_tests,
-        } => complete_milestone(id, file.as_deref(), repo_root, *run_tests).await,
+        } => complete_milestone(id, file.as_deref(), repo_root, *run_tests, &policy).await,
         MilestoneCommands::Announce { id, file } => {
             announce_milestone(id, file.as_deref(), repo_root).await
         }
@@ -339,12 +347,13 @@ async fn check_milestone(
     file: Option<&Path>,
     repo_root: &Path,
     run_tests: bool,
+    policy: &MilestonesConfig,
 ) -> anyhow::Result<()> {
     let path = resolve_milestone_file(file, repo_root)?;
     println!("Checking: {}\n", path.display());
 
     // Gate 1: Lint (structural validation)
-    print!("  [1/3] Structural lint... ");
+    print!("  [1/4] Structural lint... ");
     let lint_args = crate::lint::LintArgs {
         files: vec![path.clone()],
         fix: false,
@@ -362,7 +371,7 @@ async fn check_milestone(
     }
 
     // Gate 2: Completed milestones have all deliverables checked
-    print!("  [2/3] Deliverable completeness... ");
+    print!("  [2/4] Deliverable completeness... ");
     let milestones = parse_milestones_from_file(&path)?;
     let mut completeness_ok = true;
     for ms in &milestones {
@@ -382,7 +391,7 @@ async fn check_milestone(
     }
 
     // Gate 3: Verification criteria
-    print!("  [3/3] Verification criteria... ");
+    print!("  [3/4] Verification criteria... ");
     let mut verification_ok = true;
     for ms in &milestones {
         if ms.status == "completed" || ms.status == "done" {
@@ -416,7 +425,27 @@ async fn check_milestone(
         }
     }
 
-    if completeness_ok && verification_ok {
+    // Gate 4: per-entry specification approval. Pending entries remain legal
+    // in plans, so only completion claims (completed milestones) are checked.
+    print!("  [4/4] Per-entry specification approval... ");
+    let mut failures = Vec::new();
+    let mut advisories = Vec::new();
+    for ms in milestones.iter().filter(|ms| ms.status == "completed" || ms.status == "done") {
+        match spec_approval_gate(ms, policy.spec_approval) {
+            Ok(pending) => advisories.extend(pending),
+            Err(error) => failures.push(error),
+        }
+    }
+    let approval_ok = failures.is_empty();
+    println!("{}", if approval_ok { "PASS" } else { "FAIL" });
+    for error in &failures {
+        println!("    {error}");
+    }
+    for diagnostic in &advisories {
+        println!("    Advisory: {diagnostic}");
+    }
+
+    if completeness_ok && verification_ok && approval_ok {
         println!("\nAll gates passed.");
         Ok(())
     } else {
@@ -430,10 +459,10 @@ async fn check_milestone(
 
 /// Close a single milestone through the check-then-close gate.
 ///
-/// Runs `ah lint` (structural integrity) plus the per-milestone completeness and
-/// verification gates for the *target* milestone, and only on full success flips
-/// its `:status:` to `completed` via the surgical writer. On any failure it
-/// returns an error and leaves the file unchanged.
+/// Runs `ah lint` (structural integrity) plus completeness, verification and
+/// per-entry specification approval gates for the *target* milestone, and only
+/// on full success flips its `:status:` to `completed` via the surgical writer.
+/// On any failure it returns an error and leaves the file unchanged.
 ///
 /// This is the mechanism `ah review` invokes on pass so the outer agentic loop
 /// never has to hand-edit `:status:`.
@@ -442,12 +471,13 @@ pub async fn complete_milestone(
     file: Option<&Path>,
     repo_root: &Path,
     run_tests: bool,
+    policy: &MilestonesConfig,
 ) -> anyhow::Result<()> {
     let path = resolve_milestone_file(file, repo_root)?;
     println!("Completing milestone {id} in: {}\n", path.display());
 
     // Gate 1: structural lint of the whole file.
-    print!("  [1/3] Structural lint... ");
+    print!("  [1/4] Structural lint... ");
     let lint_args = crate::lint::LintArgs {
         files: vec![path.clone()],
         fix: false,
@@ -470,13 +500,8 @@ pub async fn complete_milestone(
         .find(|m| m.id == id)
         .ok_or_else(|| anyhow::anyhow!("Milestone {id} not found in {}", path.display()))?;
 
-    if target.status == "completed" || target.status == "done" {
-        println!("Milestone {id} is already completed; nothing to do.");
-        return Ok(());
-    }
-
     // Gate 2: the target milestone's deliverables are all checked.
-    print!("  [2/3] Deliverable completeness... ");
+    print!("  [2/4] Deliverable completeness... ");
     let unchecked: Vec<&Deliverable> = target.deliverables.iter().filter(|d| !d.checked).collect();
     if !unchecked.is_empty() {
         println!("FAIL");
@@ -491,7 +516,7 @@ pub async fn complete_milestone(
     println!("PASS");
 
     // Gate 3: the target milestone's verification criteria are satisfied.
-    print!("  [3/3] Verification criteria... ");
+    print!("  [3/4] Verification criteria... ");
     let unmet: Vec<&Verification> = target
         .verifications
         .iter()
@@ -514,6 +539,13 @@ pub async fn complete_milestone(
 
     if run_tests {
         println!("\n  (--run-tests) referenced tests would run here before closing.");
+    }
+
+    report_spec_approval_gate(target, policy.spec_approval)?;
+
+    if target.status == "completed" || target.status == "done" {
+        println!("Milestone {id} is already completed; all gates passed.");
+        return Ok(());
     }
 
     // All gates passed — flip :status: to completed via the surgical writer.
@@ -606,7 +638,7 @@ pub async fn announce_milestone(
         Some(recipient) => println!("Announced milestone {id} to session {recipient}."),
         None => println!(
             "Milestone {id} is completed; no session to notify (neither \
-             AH_SUPERVISOR_SESSION_ID nor AH_SESSION_ID names one, or its database is \
+             AH_NOTIFY_SESSION_ID (alias AH_SUPERVISOR_SESSION_ID) nor AH_SESSION_ID names one, or its database is \
              unavailable)."
         ),
     }
@@ -965,6 +997,136 @@ pub struct Milestone {
     pub requires: Vec<String>,
     pub deliverables: Vec<Deliverable>,
     pub verifications: Vec<Verification>,
+    /// Raw per-entry review records from this milestone's Spec Changes subtree.
+    pub spec_changes: Vec<SpecChange>,
+}
+
+/// One Spec Changes list entry. Values stay raw to end-of-line, including Org
+/// markup and outer quotes; only approval classification interprets quotes.
+#[derive(Debug, Default)]
+pub struct SpecChange {
+    pub fields: HashMap<String, String>,
+    pub duplicate_fields: Vec<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SpecApproval {
+    Pending,
+    Approved,
+    Editorial,
+}
+
+/// Interpret exactly the grammar in Milestones-Files.md § "Review Record".
+/// Merely starting with `approved` is not evidence of an approval.
+fn classify_spec_approval(raw: &str) -> anyhow::Result<SpecApproval> {
+    let value = if raw.len() >= 2
+        && ((raw.starts_with('\'') && raw.ends_with('\''))
+            || (raw.starts_with('"') && raw.ends_with('"')))
+    {
+        &raw[1..raw.len() - 1]
+    } else {
+        raw
+    };
+    match value {
+        "pending" => return Ok(SpecApproval::Pending),
+        "editorial" => return Ok(SpecApproval::Editorial),
+        _ => {}
+    }
+    if is_valid_approved_record(value) {
+        Ok(SpecApproval::Approved)
+    } else {
+        anyhow::bail!("malformed spec approval {raw:?}")
+    }
+}
+
+/// Whether `value` is exactly `approved <date> by <who> (feedback <id>)` or
+/// `approved <date> by <who> (relayed by <relay>)` with a strict date.
+fn is_valid_approved_record(value: &str) -> bool {
+    let Some((date, record)) =
+        value.strip_prefix("approved ").and_then(|rest| rest.split_once(" by "))
+    else {
+        return false;
+    };
+    if !is_strict_calendar_date(date) {
+        return false;
+    }
+    let Some((who, reference)) = record.strip_suffix(')').and_then(|record| {
+        record
+            .rsplit_once(" (feedback ")
+            .or_else(|| record.rsplit_once(" (relayed by "))
+    }) else {
+        return false;
+    };
+    !who.trim().is_empty() && !reference.trim().is_empty()
+}
+
+/// Exactly ten ASCII bytes in `YYYY-MM-DD` form naming a real calendar day.
+/// The byte check comes first because chrono's `%Y` also accepts signed and
+/// extended years (`+2026`, `20261`), which the record grammar forbids.
+fn is_strict_calendar_date(date: &str) -> bool {
+    date.len() == 10
+        && date.bytes().enumerate().all(|(index, byte)| match index {
+            4 | 7 => byte == b'-',
+            _ => byte.is_ascii_digit(),
+        })
+        && chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_ok()
+}
+
+/// Central completion policy, shared by check, complete and review. The caller
+/// selects the target: planning-time pending entries are not structural errors.
+/// Returns pending-entry diagnostics in advisory mode; malformed records always
+/// fail so a misspelling cannot silently approve a change.
+fn spec_approval_gate(
+    milestone: &Milestone,
+    mode: SpecApprovalMode,
+) -> anyhow::Result<Vec<String>> {
+    let mut pending = Vec::new();
+    for (index, change) in milestone.spec_changes.iter().enumerate() {
+        let context = format!(
+            "milestone {} Spec Changes entry {}",
+            milestone.id,
+            index + 1
+        );
+        if !change.duplicate_fields.is_empty() {
+            anyhow::bail!("{context}: duplicate fields {:?}", change.duplicate_fields);
+        }
+        for field in ["spec", "summary", "commits", "approval"] {
+            if change.fields.get(field).is_none_or(|value| value.trim().is_empty()) {
+                anyhow::bail!("{context}: missing {field}");
+            }
+        }
+        let spec = &change.fields["spec"];
+        match classify_spec_approval(&change.fields["approval"])
+            .map_err(|error| anyhow::anyhow!("{context} ({spec}): {error}"))?
+        {
+            SpecApproval::Pending => pending.push(format!("{context} ({spec}): approval pending")),
+            SpecApproval::Approved | SpecApproval::Editorial => {}
+        }
+    }
+    if mode == SpecApprovalMode::Required && !pending.is_empty() {
+        anyhow::bail!(
+            "per-entry specification approval required: {}",
+            pending.join("; ")
+        );
+    }
+    Ok(pending)
+}
+
+fn report_spec_approval_gate(milestone: &Milestone, mode: SpecApprovalMode) -> anyhow::Result<()> {
+    print!("  [4/4] Per-entry specification approval... ");
+    match spec_approval_gate(milestone, mode) {
+        Ok(pending) => {
+            println!("PASS");
+            for diagnostic in pending {
+                println!("    Advisory: {diagnostic}");
+            }
+            Ok(())
+        }
+        Err(error) => {
+            println!("FAIL");
+            Err(error)
+        }
+    }
 }
 
 pub struct Deliverable {
@@ -1404,6 +1566,7 @@ fn parse_milestone_headline(headline: Headline) -> Option<Milestone> {
         ),
         deliverables: parse_deliverables(&headline),
         verifications: parse_verification(&headline),
+        spec_changes: parse_spec_changes(&headline),
     })
 }
 
@@ -1594,6 +1757,43 @@ fn parse_verification(milestone: &Headline) -> Vec<Verification> {
     headline_list_entries(&verification)
         .into_iter()
         .filter_map(|entry| parse_verification_entry(&entry))
+        .collect()
+}
+
+fn parse_spec_changes(milestone: &Headline) -> Vec<SpecChange> {
+    // Collect every matching direct subsection, including the allowed heading
+    // suffixes. A second review-record section must not hide pending entries.
+    milestone
+        .headlines()
+        .filter(|headline| {
+            headline_title(headline).to_ascii_lowercase().starts_with("spec changes")
+        })
+        .filter_map(|headline| headline.section())
+        .flat_map(|section| section.syntax().children().filter_map(List::cast).collect::<Vec<_>>())
+        .flat_map(|list| list.syntax().children().filter_map(ListItem::cast).collect::<Vec<_>>())
+        .map(|item| {
+            let mut change = SpecChange::default();
+            // orgize wraps the record body in LIST_ITEM_CONTENT. Read only
+            // its immediate paragraphs, excluding nested lists and blocks.
+            for paragraph in item
+                .syntax()
+                .children()
+                .filter(|node| node.kind() == orgize::SyntaxKind::LIST_ITEM_CONTENT)
+                .flat_map(|body| body.children().collect::<Vec<_>>())
+                .filter_map(orgize::ast::Paragraph::cast)
+            {
+                for line in paragraph.raw().lines() {
+                    let Some((key, value)) = line.trim().split_once(':') else {
+                        continue;
+                    };
+                    let key = key.trim().to_ascii_lowercase();
+                    if change.fields.insert(key.clone(), value.trim().to_string()).is_some() {
+                        change.duplicate_fields.push(key);
+                    }
+                }
+            }
+            change
+        })
         .collect()
 }
 
@@ -1797,6 +1997,232 @@ fn parse_verification_entry(text: &str) -> Option<Verification> {
 mod tests {
     use super::*;
 
+    // No mocks: the domain test parses the same valid Org fixture as the real
+    // compiled CLI integration test and executes the production semantic gate.
+    #[test]
+    fn test_milestone_per_entry_spec_approval_gate() {
+        use std::io::Write;
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.result/fm1-tests");
+        std::fs::create_dir_all(&directory).unwrap();
+        let (mut log, path) = tempfile::Builder::new()
+            .prefix("spec-approval-domain-")
+            .suffix(".log")
+            .tempfile_in(directory)
+            .unwrap()
+            .keep()
+            .unwrap();
+        // Log before each assertion: even an unwinding assertion preserves the
+        // exact input and production result in this test's unique full log.
+        struct FailureLog(PathBuf);
+        impl Drop for FailureLog {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    eprintln!(
+                        "Spec approval log: {} ({} bytes)",
+                        self.0.display(),
+                        std::fs::metadata(&self.0).unwrap().len()
+                    );
+                }
+            }
+        }
+        let _failure = FailureLog(path);
+        let approved = include_str!("../tests/fixtures/per-entry-spec-approval.milestones.org");
+        let pending = approved.replacen(
+            "approval: approved 2026-11-04 by operator (relayed by fm-mgr)",
+            "approval: pending",
+            1,
+        );
+        let check = |source: &str, mode| {
+            let milestones = parse_milestones(source);
+            let target = milestones.iter().find(|ms| ms.id == "M1").unwrap();
+            spec_approval_gate(target, mode)
+        };
+        writeln!(log, "pending fixture:\n{pending}").unwrap();
+        let rejected = check(&pending, SpecApprovalMode::Required);
+        writeln!(log, "{rejected:?}").unwrap();
+        assert!(rejected.is_err(), "required pending must refuse completion");
+        assert!(
+            rejected.unwrap_err().to_string().contains("approval required"),
+            "required pending must refuse completion"
+        );
+        let advisory = check(&pending, SpecApprovalMode::Advisory).unwrap();
+        writeln!(log, "advisory: {advisory:?}").unwrap();
+        assert_eq!(advisory.len(), 1);
+        assert!(advisory[0].contains("specs/Fixture.md"));
+        let result = check(approved, SpecApprovalMode::Required);
+        writeln!(log, "approved fixture:\n{approved}\n{result:?}").unwrap();
+        assert!(result.unwrap().is_empty());
+        let milestones = parse_milestones(approved);
+        let target = &milestones[1];
+        assert_eq!(target.spec_changes.len(), 2);
+        assert_eq!(
+            target.spec_changes[0].fields["summary"],
+            "Preserve [[file:Fixture.md][links]], =markup= and \"quotes\": exactly."
+        );
+        assert_eq!(target.spec_changes[1].fields["approval"], "'editorial'");
+        assert!(target.depends_on.is_empty());
+        assert!(!milestones[0].deliverables[0].checked);
+        // M0/FM0 checkbox state never controls approval: checking the planning
+        // milestone neither approves M1's pending entry nor is required when
+        // M1's entries are approved (M0 stays unchecked in `approved`).
+        let m0_checked = pending
+            .replacen(
+                "[ ] Specification planning",
+                "[x] Specification planning",
+                1,
+            )
+            .replacen("- [ ] M0:", "- [x] M0:", 1);
+        assert!(parse_milestones(&m0_checked)[0].deliverables[0].checked);
+        let result = check(&m0_checked, SpecApprovalMode::Required);
+        writeln!(log, "checked M0 with pending M1: {result:?}").unwrap();
+        assert!(
+            result.is_err(),
+            "a checked M0 must not approve M1's entries"
+        );
+        // A leap-day approval names a real calendar day and passes.
+        let leap = approved.replacen("2026-11-04", "2028-02-29", 1);
+        assert!(check(&leap, SpecApprovalMode::Required).unwrap().is_empty());
+        for raw in [
+            "approved",
+            "approved yesterday by operator (feedback abc)",
+            "approved 2026-02-30 by operator (feedback abc)",
+            "approved +10000-11-04 by operator (feedback abc)",
+            "approved -0001-11-04 by operator (feedback abc)",
+            // Signed, extended and non-canonical dates: the grammar is exactly
+            // ASCII YYYY-MM-DD naming a real calendar day.
+            "approved +2026-11-04 by operator (feedback abc)",
+            "approved -2026-11-04 by operator (feedback abc)",
+            "approved 20261-11-04 by operator (feedback abc)",
+            "approved 2026-1-04 by operator (feedback abc)",
+            "approved 2026-11-4 by operator (feedback abc)",
+            "approved 2026/11/04 by operator (feedback abc)",
+            "approved 2026-13-01 by operator (feedback abc)",
+            "approved 2025-02-29 by operator (feedback abc)",
+            "approved 2026-11-31 by operator (feedback abc)",
+            "approved \u{ff12}\u{ff10}\u{ff12}\u{ff16}-11-04 by operator (feedback abc)",
+            "approved  2026-11-04 by operator (feedback abc)",
+            "approved 2026-11-04 by  (feedback abc)",
+            "approved 2026-11-04 by operator (feedback )",
+            "approved 2026-11-04 by operator (relayed by )",
+            "approved 2026-11-04 by operator",
+            "APPROVED 2026-11-04 by operator (feedback abc)",
+            "=editorial=",
+            "[editorial]",
+            "\"'editorial'\"",
+            "'editorial\"",
+            "unknown",
+        ] {
+            let source = pending.replacen("approval: pending", &format!("approval: {raw}"), 1);
+            for mode in [SpecApprovalMode::Required, SpecApprovalMode::Advisory] {
+                let result = check(&source, mode);
+                writeln!(log, "{raw:?} {mode:?}: {result:?}").unwrap();
+                assert!(result.is_err(), "malformed approval accepted: {raw:?}");
+            }
+        }
+        for field in ["spec", "summary", "commits", "approval"] {
+            let mut source = approved.to_string();
+            let record_start = source.find("*** Spec Changes").unwrap();
+            let start = record_start + source[record_start..].find(&format!("{field}: ")).unwrap();
+            let end = start + source[start..].find('\n').unwrap();
+            source.replace_range(start..end, &format!("{field}: "));
+            let result = check(&source, SpecApprovalMode::Required);
+            writeln!(log, "missing {field}: {result:?}").unwrap();
+            assert!(result.is_err());
+        }
+        for raw in [
+            "editorial",
+            "\"editorial\"",
+            "'pending'",
+            "\"pending\"",
+            "approved 2026-11-04 by A Human (feedback fb-81c2)",
+            "approved 2026-11-04 by Alice (operator) (feedback fb-1)",
+            "approved 2026-11-04 by operator (relayed by Morgan (manager))",
+            "'approved 2026-11-04 by operator (relayed by fm-mgr)'",
+        ] {
+            let result = classify_spec_approval(raw);
+            writeln!(log, "valid {raw:?}: {result:?}").unwrap();
+            assert!(result.is_ok());
+        }
+        let source_block = approved.replacen(
+            "approval: 'editorial'",
+            "#+begin_src text\n      approval: editorial\n      #+end_src",
+            1,
+        );
+        let result = check(&source_block, SpecApprovalMode::Required);
+        writeln!(log, "embedded source-block approval: {result:?}").unwrap();
+        assert!(
+            result.is_err(),
+            "an approval example is not an approval field"
+        );
+        let legacy = approved.replacen(
+            "    - spec: specs/Editorial.md\n      summary: Correct a link.\n      commits: pending\n      approval: 'editorial'",
+            "    - =specs/Editorial.md= (links)", 1);
+        let result = check(&legacy, SpecApprovalMode::Required);
+        writeln!(log, "unstructured entry: {result:?}").unwrap();
+        assert!(
+            result.is_err(),
+            "an unstructured entry cannot implicitly approve a change"
+        );
+        for suffix in ["", " — Details"] {
+            let source =
+                pending.replacen("*** Spec Changes", &format!("*** Spec Changes{suffix}"), 1);
+            let result = check(&source, SpecApprovalMode::Required);
+            writeln!(log, "section suffix {suffix:?}: {result:?}").unwrap();
+            assert!(result.is_err());
+            let source =
+                approved.replacen("*** Spec Changes", &format!("*** Spec Changes{suffix}"), 1);
+            assert!(check(&source, SpecApprovalMode::Required).unwrap().is_empty());
+        }
+        let extra = "*** Spec Changes — More
+    - spec: specs/More.md
+      summary: More behavior.
+      commits: pending
+      approval: pending
+
+";
+        let source = approved.replacen(
+            "*** Verification
+    - test_name: test_per_entry_fixture",
+            &format!(
+                "{extra}*** Verification
+    - test_name: test_per_entry_fixture"
+            ),
+            1,
+        );
+        let result = check(&source, SpecApprovalMode::Required);
+        writeln!(log, "second matching subsection: {result:?}").unwrap();
+        assert!(result.is_err());
+        let second_approved = source.replacen(
+            "approval: pending",
+            "approval: approved 2026-11-04 by operator (relayed by fm-mgr)",
+            1,
+        );
+        let result = check(&second_approved, SpecApprovalMode::Required);
+        writeln!(log, "approved second matching subsection: {result:?}").unwrap();
+        assert!(result.unwrap().is_empty());
+        let pending_example = pending.replacen(
+            "approval: pending",
+            "approval: pending
+      #+begin_example
+      approval: editorial
+      #+end_example",
+            1,
+        );
+        let result = check(&pending_example, SpecApprovalMode::Required);
+        writeln!(log, "outer pending with approved example: {result:?}").unwrap();
+        assert!(result.is_err());
+        let duplicate = approved.replacen(
+            "approval: 'editorial'",
+            "approval: pending\n      approval: editorial",
+            1,
+        );
+        assert!(check(&duplicate, SpecApprovalMode::Required).is_err());
+        // No record is dropped merely because another record approved a spec.
+        let last_pending = approved.replacen("approval: 'editorial'", "approval: pending", 1);
+        assert!(check(&last_pending, SpecApprovalMode::Required).is_err());
+        writeln!(log, "duplicate and final-entry rejection passed").unwrap();
+    }
+
     const GATE_ORG: &str = r#"#+TITLE: Gate Test
 
 * Milestones
@@ -1877,6 +2303,7 @@ mod tests {
                 requires: Vec::new(),
                 deliverables: Vec::new(),
                 verifications: Vec::new(),
+                spec_changes: Vec::new(),
             }
         }
 

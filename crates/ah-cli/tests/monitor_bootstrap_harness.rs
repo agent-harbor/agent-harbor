@@ -48,6 +48,7 @@
 
 #![allow(clippy::disallowed_methods)]
 
+use ah_process_output::ReliableOutput;
 use std::collections::HashMap;
 use std::io::{BufRead as _, Write as _};
 use std::net::SocketAddr;
@@ -306,6 +307,7 @@ impl Proxy {
         let (ca_cert_path, ca_key_path) = write_ca_to_dir(&ca, dir.path()).expect("write CA");
         let bootstrap = MonitorBootstrap::new(spec.clone()).expect("bootstrap");
         let mitm = TlsMitmProxy::bind(TlsMitmConfig {
+            spend_gate: None,
             listen_addr: "127.0.0.1:0".parse().expect("address"),
             ca_cert_path: ca_cert_path.clone(),
             ca_key_path,
@@ -322,6 +324,7 @@ impl Proxy {
             event_tx: None,
             request_shield_runtime: None,
             response_rehydrator: None,
+            telemetry: None,
             shield_event_tx: None,
             pattern_event_tx: None,
             allowlist: None,
@@ -706,7 +709,7 @@ fn pinned_claude_binary(version: &str) -> PathBuf {
         if !candidate.is_file() {
             continue;
         }
-        let Ok(output) = Command::new(&candidate).arg("--version").output() else {
+        let Ok(output) = Command::new(&candidate).arg("--version").reliable_output() else {
             continue;
         };
         let reported = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -860,10 +863,11 @@ async fn run_real_claude_code(
     let agent = ah_agents::claude::ClaudeAgent::with_binary_path(claude.to_string_lossy());
     let mut command = agent.prepare_launch(config).await.expect("prepare the Claude launch");
 
-    // `Monitor` is gated server-side (`tengu_amber_sentinel`, default off).
-    // Offline, Claude Code reads the gate from the cached feature values in
-    // `.claude.json`; this is the test environment's stand-in for the
-    // provider enabling it. Everything else is the launch as built.
+    // Through 2.1.309 `Monitor` is gated server-side (`tengu_amber_sentinel`,
+    // default off); 2.1.310 dropped the gate, so for a newer pin the seed is
+    // inert. Offline, Claude Code reads the gate from the cached feature
+    // values in `.claude.json`; this is the test environment's stand-in for
+    // the provider enabling it. Everything else is the launch as built.
     let claude_json = home.join(".claude.json");
     let mut seeded: Value = serde_json::from_str(
         &std::fs::read_to_string(&claude_json).expect("the adapter seeded .claude.json"),
@@ -1104,9 +1108,10 @@ async fn run_real_claude_code(
 /// every request carries the pinned conversation id; ending the session ends
 /// the monitor and Claude Code.
 ///
-/// The server-side `tengu_amber_sentinel` gate cannot be satisfied by a
-/// provider offline, so the test seeds Claude Code's cached feature values with
-/// it, which is where Claude Code reads it when it makes no network fetches.
+/// The server-side `tengu_amber_sentinel` gate (claude-code up to 2.1.309)
+/// cannot be satisfied by a provider offline, so the test seeds Claude Code's
+/// cached feature values with it, which is where Claude Code reads it when it
+/// makes no network fetches.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_real_claude_code_runs_the_bootstrapped_monitor() {
     let mut log = TestLog::new("real_claude_code_monitor_bootstrap");
@@ -1126,7 +1131,7 @@ async fn test_real_claude_code_runs_the_bootstrapped_monitor() {
 const LAUNCHED_SESSION: &str = "ses-m9-agent-start";
 
 /// A claude-code version just below the record's verified range
-/// (2.1.140..=2.1.300), whose `Monitor` tool is not verified.
+/// (2.1.140..=2.1.312), whose `Monitor` tool is not verified.
 const UNVERIFIED_CLAUDE_VERSION: &str = "2.1.139";
 
 /// The key the stand-in agent is given as `ANTHROPIC_API_KEY`: what makes
@@ -1201,15 +1206,15 @@ if base:
 /// through the production `AH_CLAUDE_BINARY` seam, and return it. It answers
 /// `--version` with `version` — which decides whether the capability record
 /// verifies the session — and otherwise runs [`STAND_IN_CLAUDE_PY`], recording
-/// into `dir/agent`.
+/// into `records`.
 ///
 /// The `sh` half drops the command-trace shim the transparent-capture wrapper
 /// preloads before it starts the interpreter. The stand-in reaches the proxy
 /// through `ANTHROPIC_BASE_URL`, as Claude Code does, so the shim's connect
 /// redirection plays no part; and on macOS its `arm64` dylib cannot be loaded
 /// into an `arm64e` system interpreter, which would abort the stand-in.
-fn write_stand_in_claude(dir: &Path, version: &str) -> PathBuf {
-    let out = dir.join("agent");
+fn write_stand_in_claude(dir: &Path, records: &Path, version: &str) -> PathBuf {
+    let out = records.to_path_buf();
     std::fs::create_dir_all(&out).expect("create the stand-in's record directory");
     std::fs::write(out.join("request.json"), first_turn().to_string())
         .expect("write the stand-in's first request");
@@ -1681,7 +1686,14 @@ async fn launch_with_ah_agent_start(
         let status = Command::new("git").args(git).current_dir(&work).status().expect("run git");
         assert!(status.success(), "git {git:?} failed");
     }
-    let claude = write_stand_in_claude(dir.path(), version);
+    // What the stand-in agent and the proxy front record goes INSIDE the
+    // workspace, the one directory every sandbox posture lets the launch
+    // write: a `ah claude` cell runs under the default sandbox, and the macOS
+    // profile grants the workspace and the launch's own temporary directory,
+    // not the fixture's root beside them
+    // (specs/Agent-Notification-Channel.md, ANC-AREQ2).
+    let records = work.join(".fixture-records");
+    let claude = write_stand_in_claude(dir.path(), &records.join("agent"), version);
     let upstream = FakeUpstream::start().await;
     let (proxy, shim) = llm_api_proxy_and_shim();
 
@@ -1732,7 +1744,7 @@ async fn launch_with_ah_agent_start(
         .env("AH_REQUEST_CAPTURE_OUT_DIR", &capture_dir)
         .env("AH_LOG_LEVEL", "info")
         .kill_on_drop(true);
-    let wrapper_argv_file = dir.path().join("llm-api-proxy.argv");
+    let wrapper_argv_file = records.join("llm-api-proxy.argv");
     let managed = match path {
         ProxyPath::TransparentCapture => {
             let front = write_recording_proxy_front(dir.path(), &proxy, &wrapper_argv_file);
@@ -1788,7 +1800,7 @@ async fn launch_with_ah_agent_start(
             .ok()
             .map(|text| serde_json::from_str::<Value>(&text).expect("the stand-in records JSON"))
     };
-    let launch = read_json(dir.path().join("agent").join("launch.json"));
+    let launch = read_json(records.join("agent").join("launch.json"));
     let agent_argv: Vec<String> = launch
         .as_ref()
         .and_then(|launch| serde_json::from_value(launch["argv"].clone()).ok())
@@ -1796,7 +1808,7 @@ async fn launch_with_ah_agent_start(
     let agent_base_url = launch
         .as_ref()
         .and_then(|launch| launch["anthropic_base_url"].as_str().map(str::to_string));
-    let response = read_json(dir.path().join("agent").join("response.json"));
+    let response = read_json(records.join("agent").join("response.json"));
 
     // ---- the proxy's end ----
     let (handed, wrapper_session, prepared_answer, note_handed) = match path {
@@ -1958,9 +1970,37 @@ fn assert_bootstrap_wired(run: &AgentStartRun) {
 
     // ---- Claude is allowed exactly the command the proxy will have it run ----
     assert_eq!(
-        settings,
-        json!({"permissions": {"allow": [permission_allow_rule("Bash", &spec.command)]}}),
+        settings["permissions"],
+        json!({"allow": [permission_allow_rule("Bash", &spec.command)]}),
         "{variant}: Claude's process settings allow exactly the bound command, and nothing else"
+    );
+    // The process settings carry one more entry, which is not the
+    // bootstrap's: an interactive Claude Code in the verified range is
+    // launched with Agent Harbor's status-line command, which reports its
+    // prompt cache (`specs/Inbox-Prioritization.md` § "Sources, in order of
+    // precedence", item 1). Pinned here so the settings stay those two
+    // entries and nothing broader (`specs/Agent-Notification-Channel.md`
+    // § "Launching the agent for it").
+    let status_line = &settings["statusLine"];
+    assert!(
+        status_line["type"] == "command"
+            && status_line["command"]
+                .as_str()
+                .is_some_and(|command| command.ends_with(" agent status-line")),
+        "{variant}: the status line is Agent Harbor's own command: {settings}"
+    );
+    let mut keys: Vec<&str> = settings
+        .as_object()
+        .expect("--settings is a JSON object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        ["permissions", "statusLine"],
+        "{variant}: Claude's process settings hold the allow rule and the status line, and \
+         nothing else"
     );
     let (written, scanned) = run.settings_files_mentioning("agent monitor");
     assert!(

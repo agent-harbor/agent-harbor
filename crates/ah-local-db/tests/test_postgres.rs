@@ -463,6 +463,7 @@ async fn durable_ha_stores_roundtrip_on_real_postgres() {
             shard_id: Some(sid.clone()),
             region: Some("us-east-1".into()),
             attributes: Some(r#"{"instance_type":"m5.large"}"#.into()),
+            expires_at: None,
         })
         .await
         .expect("M1 intend() multi-bind INSERT must succeed on Postgres");
@@ -697,6 +698,8 @@ async fn hosted_enrollment_stores_roundtrip_on_real_postgres() {
         issued_at: now_unix - 1,
         expires_at: now_unix + 3_600,
         revoked_at: None,
+        session: None,
+        managed: None,
     };
     let svids = IssuedSvidStore::new(pool);
     svids.record_issued(&issued).await.expect("record issued SVID on Postgres");

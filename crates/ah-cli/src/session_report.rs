@@ -888,14 +888,8 @@ pub fn store_report(dir: &Path, report: &SessionReport) -> Result<PathBuf> {
 /// Read `subject_id`'s report out of `dir`.
 pub fn load_report(dir: &Path, subject_id: &str) -> Result<SessionReport> {
     let path = report_path(dir, subject_id)?;
-    let encoded = std::fs::read_to_string(&path).with_context(|| {
-        format!(
-            "no report for `{subject_id}`: nothing has been assembled at {}. A run assembles \
-             its report when it starts, so either the id is wrong or the run was started by \
-             another installation",
-            path.display()
-        )
-    })?;
+    let encoded = std::fs::read_to_string(&path)
+        .with_context(|| missing_report_message(subject_id, &path, false))?;
     serde_json::from_str(&encoded)
         .with_context(|| format!("could not decode the session report at {}", path.display()))
 }
@@ -1247,9 +1241,16 @@ pub fn render(report: &SessionReport, detail: bool, artifacts: bool) -> String {
                 out.push(format!("  {line}"));
             }
             if report.conclusion_truncated {
+                // A report file keeps its first lines (the `outcome:` line
+                // leads); the final-message fallback keeps its last, and the
+                // whole of it is in the detached log.
+                let (end, whole) = match report.conclusion_source {
+                    Some(crate::session_settle::ConclusionSource::ReportFile) => ("first", "file"),
+                    _ => ("last", "detached log"),
+                };
                 out.push(format!(
-                    "  (cut to its first {} lines / {} KiB; ah session report {} --artifacts \
-                     has the whole file)",
+                    "  (cut to its {end} {} lines / {} KiB; ah session report {} --artifacts \
+                     has the whole {whole})",
                     crate::session_settle::REPORT_LINES,
                     crate::session_settle::REPORT_BYTES / 1024,
                     report.subject_id,
@@ -1301,9 +1302,71 @@ pub fn render(report: &SessionReport, detail: bool, artifacts: bool) -> String {
     out.join("\n")
 }
 
+/// Why `subject_id` has no report at `path`, for a reader who has only the id.
+///
+/// `held` is whether this installation's daemon database holds a session row
+/// for the id. When it does the id is right and the session is this
+/// installation's — it simply never had a report assembled (a session recorded
+/// before foreground launches assembled reports, an unrecorded launch that
+/// registered its own row under `ah agent record`, or one whose report store
+/// could not be written) — and blaming the id would send the reader looking for
+/// a different one. Only an id nothing here holds is called wrong.
+#[must_use]
+pub fn missing_report_message(subject_id: &str, path: &Path, held: bool) -> String {
+    if held {
+        format!(
+            "no report for `{subject_id}`: the local daemon holds this session, but no report \
+             was assembled for it at {}. The launch that started it assembled none or could \
+             not write it; `ah session show {subject_id}` has what the daemon recorded",
+            path.display()
+        )
+    } else {
+        format!(
+            "no report for `{subject_id}`: nothing has been assembled at {}. A run assembles \
+             its report when it starts, so either the id is wrong or the run was started by \
+             another installation",
+            path.display()
+        )
+    }
+}
+
+/// Whether this installation's daemon database holds a session row for
+/// `session_id`.
+///
+/// Read from the database file directly rather than over REST: answering a
+/// refusal must neither start a daemon nor wait for one.
+async fn daemon_holds_session(session_id: &str) -> bool {
+    match ah_local_db::Database::default_daemon_path() {
+        Ok(database) => database_holds_session(&database, session_id).await,
+        Err(_) => false,
+    }
+}
+
+/// Whether the daemon database at `database` holds a session row for
+/// `session_id`.
+///
+/// The file is opened read-only and unmigrated
+/// ([`ah_local_db::connection::open_sqlite_read_only`]): the database belongs
+/// to the daemon, which may be running and may be of another version, so a
+/// refusal must not migrate it, and a file that does not exist is not created
+/// — it holds nothing. Any failure to read it answers `false`, which keeps the
+/// refusal that does not presume the session exists.
+async fn database_holds_session(database: &Path, session_id: &str) -> bool {
+    let Ok(pool) = ah_local_db::connection::open_sqlite_read_only(database).await else {
+        return false;
+    };
+    let held = ah_local_db::SessionStore::tenant_id_for_session(&pool, session_id).await;
+    pool.close().await;
+    matches!(held, Ok(Some(_)))
+}
+
 /// `ah session report <id>`.
-pub fn run(args: SessionReportArgs, json: bool) -> Result<()> {
+pub async fn run(args: SessionReportArgs, json: bool) -> Result<()> {
     let dir = reports_dir()?;
+    let path = report_path(&dir, &args.id)?;
+    if !path.exists() && daemon_holds_session(args.id.trim()).await {
+        bail!("{}", missing_report_message(args.id.trim(), &path, true));
+    }
     let report = load_report(&dir, &args.id)?;
     if json {
         crate::rest_cli::print_json(&report)
@@ -1316,6 +1379,62 @@ pub fn run(args: SessionReportArgs, json: bool) -> Result<()> {
 mod tests {
     use super::*;
     use ah_notification_routing::WorkerVerdict;
+
+    /// A missing report blames the id only when nothing here holds the
+    /// session; a session the daemon holds is told it has no report and sent
+    /// to `ah session show` (issue
+    /// `2026-10-31-a-foreground-direct-launch-has-no-session-report-and-no-session-finished`).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_missing_report_blames_the_id_only_when_nothing_holds_the_session() {
+        let path = Path::new("/store/ses_1.json");
+        let unknown = missing_report_message("ses_1", path, false);
+        assert!(unknown.contains("either the id is wrong"), "{unknown}");
+        let held = missing_report_message("ses_1", path, true);
+        assert!(
+            held.contains("the local daemon holds this session")
+                && held.contains("ah session show ses_1")
+                && held.contains("/store/ses_1.json"),
+            "{held}"
+        );
+        assert!(!held.contains("the id is wrong"), "{held}");
+    }
+
+    /// The daemon-database probe behind that refusal answers from a session
+    /// row, and never creates the daemon's database when there is none.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_session_probe_reads_the_daemon_database_and_never_creates_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let database = dir.path().join("daemon.sqlite");
+        let held = "5a1c9e0f-0d6b-4c2e-9a57-3b8f1e2d4c60";
+        assert!(!database_holds_session(&database, held).await);
+        assert!(
+            !database.exists(),
+            "probing a missing database must not create it"
+        );
+
+        let sessions = crate::run_sessions::RunSessions::with_database_path(&database, held)
+            .await
+            .expect("open a session database");
+        sessions
+            .register_launch(&crate::run_sessions::LaunchRunDescriptor {
+                unit: "claude",
+                role: crate::detach::FOREGROUND_LAUNCH_ROLE,
+                worker_noun: "workers",
+                prompt: "ah claude: a held session".into(),
+                workspace_path: dir.path(),
+                workspace_provider: None,
+                agent: Some(ah_domain_types::AgentSoftware::Claude),
+                workers: &[],
+                priority: Default::default(),
+                description: None,
+                name: None,
+            })
+            .await;
+        assert!(database_holds_session(&database, held).await);
+        assert!(!database_holds_session(&database, "0badc0de-0d6b-4c2e-9a57-3b8f1e2d4c60").await);
+    }
 
     fn six_reviewers(failing: usize) -> Vec<WorkerVerdict> {
         (0..6)

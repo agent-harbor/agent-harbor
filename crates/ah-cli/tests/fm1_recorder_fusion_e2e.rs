@@ -13,9 +13,13 @@
 //! `CodexSessionWatcher`, and routes each parsed SessionEvent through the fusion
 //! buffer into the AHR.
 
+use ah_process_output::ReliableWaitWithOutput;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+
+#[path = "common/user_profile.rs"]
+mod user_profile;
 
 use ah_recorder::{AhrEvent, AhrReader};
 use ah_rest_api_contract::types::SessionEvent;
@@ -44,7 +48,7 @@ fn run_with_timeout(mut cmd: Command, timeout: Duration) -> std::process::Output
             }
         }
     }
-    child.wait_with_output().expect("collect output")
+    child.reliable_wait_with_output().expect("collect output")
 }
 
 fn claude_user_message(cwd: &std::path::Path, content: &str) -> String {
@@ -142,7 +146,12 @@ fn e2e_recorded_session_ahr_carries_fused_tool_events() {
         // Also set CODEX_HOME on the recorder process so its watcher-root
         // discovery resolves the codex native session dir even if `--env` is not
         // reflected back into the recorder's own environment.
-        .env("CODEX_HOME", &codex_home);
+        .env("CODEX_HOME", &codex_home)
+        // The recorder's own state root: it lists the native session it pins
+        // in `$AH_HOME/recorded-native-sessions.jsonl`, which must never be
+        // the real user's.
+        .envs(user_profile::user_profile_env(&tmp.path().join("profile")))
+        .env("AH_HOME", tmp.path().join("ah-home"));
 
     let output = run_with_timeout(cmd, Duration::from_secs(60));
 
@@ -248,7 +257,12 @@ fn e2e_passthrough_recorded_session_ahr_carries_fused_tool_events() {
         // Also set CODEX_HOME on the recorder process so its watcher-root
         // discovery resolves the codex native session dir even if `--env` is not
         // reflected back into the recorder's own environment.
-        .env("CODEX_HOME", &codex_home);
+        .env("CODEX_HOME", &codex_home)
+        // The recorder's own state root: it lists the native session it pins
+        // in `$AH_HOME/recorded-native-sessions.jsonl`, which must never be
+        // the real user's.
+        .envs(user_profile::user_profile_env(&tmp.path().join("profile")))
+        .env("AH_HOME", tmp.path().join("ah-home"));
 
     let output = run_with_timeout(cmd, Duration::from_secs(60));
 
@@ -358,7 +372,12 @@ fn e2e_local_claude_recording_excludes_ambient_same_workspace_session() {
         // This is deliberately process ambient rather than a `--env` child
         // override. Discovery must stay in AH_HOME even though the shell child
         // inherits this unrelated native-agent home.
-        .env("CLAUDE_CONFIG_DIR", &ambient_claude_config);
+        .env("CLAUDE_CONFIG_DIR", &ambient_claude_config)
+        // The recorder's own state root too: it lists the native session it
+        // pins in `$AH_HOME/recorded-native-sessions.jsonl`, which must never
+        // be the real user's.
+        .envs(user_profile::user_profile_env(&tmp.path().join("profile")))
+        .env("AH_HOME", &ah_home);
     let output = run_with_timeout(command, Duration::from_secs(60));
 
     let log_dir =
@@ -530,7 +549,11 @@ fn e2e_remote_command_never_consumes_changed_host_native_session() {
         .arg("host-command-must-not-run")
         .current_dir(&workspace)
         .env("CLAUDE_CONFIG_DIR", &claude_config)
-        .env("AH_REMOTE_COMMAND_EXEC_SOCKET", &socket_path);
+        .env("AH_REMOTE_COMMAND_EXEC_SOCKET", &socket_path)
+        // Never the real user's state root (the ledger of recorded native
+        // sessions lives there).
+        .envs(user_profile::user_profile_env(&tmp.path().join("profile")))
+        .env("AH_HOME", tmp.path().join("ah-home"));
 
     let output = run_with_timeout(command, Duration::from_secs(60));
     let request = server.join().expect("mock remote server panicked");

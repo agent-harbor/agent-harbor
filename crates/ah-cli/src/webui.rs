@@ -85,9 +85,21 @@ pub async fn run_thin<W: std::io::Write>(args: WebuiArgs, mut out: W) -> Result<
         return Ok(());
     }
 
+    // SETPW-AREQ4: a link for another computer names an address it can open.
+    // A daemon bound to every interface advertises `0.0.0.0`, which names no
+    // host to anyone else, so the link names this machine instead.
+    let link_base = if args.login_url {
+        reachable_base_url(
+            &url,
+            configured_assigned_name().as_deref(),
+            &this_host_name(),
+        )
+    } else {
+        url.clone()
+    };
     let login_url = if args.open || args.login_url {
         match request_ui_credential(&mut stream, UI_CREDENTIAL_LOGIN_CODE).await {
-            Ok(code) => Some(login_url_for(&url, &code)),
+            Ok(code) => Some(login_url_for(&link_base, &code)),
             Err(err) if !args.login_url => {
                 warn!(
                     error = %format!("{err:#}"),
@@ -104,7 +116,7 @@ pub async fn run_thin<W: std::io::Write>(args: WebuiArgs, mut out: W) -> Result<
     if args.login_url {
         // The user asked for the one-time URL itself (for a browser on
         // another display); it is printed, never logged.
-        let login_url = login_url.as_deref().unwrap_or(&url);
+        let login_url = login_url.as_deref().unwrap_or(&link_base);
         writeln!(out, "{login_url}").context("writing the login URL to stdout")?;
     } else {
         writeln!(out, "{}", url).context("writing URL to stdout")?;
@@ -250,6 +262,44 @@ async fn ensure_daemon_url(
     Ok((stream, format!("{url}/")))
 }
 
+/// `base_url` (`http://<ip>:<port>/`) with its host made one another computer
+/// can open: an unspecified address (`0.0.0.0`, `[::]`) becomes `assigned_name`
+/// (`webui.assigned-name`, the hub's home name) when set, else `host_name`.
+/// Any other address is kept: a loopback-bound daemon is reachable only here.
+pub fn reachable_base_url(base_url: &str, assigned_name: Option<&str>, host_name: &str) -> String {
+    let Ok(mut url) = url::Url::parse(base_url) else {
+        return base_url.to_string();
+    };
+    let unspecified = match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_unspecified(),
+        Some(url::Host::Ipv6(ip)) => ip.is_unspecified(),
+        _ => false,
+    };
+    let name = assigned_name
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(host_name);
+    if !unspecified || name.is_empty() || url.set_host(Some(name)).is_err() {
+        return base_url.to_string();
+    }
+    url.to_string()
+}
+
+/// `webui.assigned-name` from the user configuration, when it is set.
+fn configured_assigned_name() -> Option<String> {
+    let config = crate::config::load_config(None, None, None).ok()?;
+    config
+        .resolved_json
+        .pointer("/webui/assigned-name")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+}
+
+/// This machine's host name, as the network knows it.
+fn this_host_name() -> String {
+    gethostname::gethostname().to_string_lossy().into_owned()
+}
+
 /// The one-time login URL for `base_url` (which ends with `/`).
 pub fn login_url_for(base_url: &str, code: &str) -> String {
     let path = ah_rest_server::data_auth::UI_LOGIN_PATH.trim_start_matches('/');
@@ -376,9 +426,77 @@ fn open_browser(url: &str) -> Result<()> {
     Ok(())
 }
 
+/// Open a web address that came from a server (`ah session traffic --open`,
+/// the traffic view's `o` key) in the default browser.
+///
+/// Only an absolute `http`/`https` URL is opened, so a launcher is never
+/// handed something it would read as a file. On Windows the launcher runs
+/// through `cmd /C start`, which parses `& | ^ < > "` as shell syntax, so a URL
+/// that holds one is refused rather than run.
+pub(crate) fn open_web_url(url: &str) -> Result<()> {
+    let parsed = url::Url::parse(url).with_context(|| format!("not a URL: {url}"))?;
+    anyhow::ensure!(
+        matches!(parsed.scheme(), "http" | "https"),
+        "refusing to open a non-web URL: {url}"
+    );
+    if cfg!(target_os = "windows") {
+        anyhow::ensure!(
+            !parsed.as_str().contains(['&', '|', '^', '<', '>', '"']),
+            "refusing to open a URL the Windows shell would parse: {url}"
+        );
+    }
+    open_browser(parsed.as_str())
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn login_url_names_a_reachable_host() {
+        use super::reachable_base_url;
+        assert_eq!(
+            reachable_base_url(
+                "http://0.0.0.0:39030/",
+                Some("hub.home.arpa"),
+                "nixos-ci-bare-001"
+            ),
+            "http://hub.home.arpa:39030/"
+        );
+        assert_eq!(
+            reachable_base_url("http://0.0.0.0:39030/", None, "nixos-ci-bare-001"),
+            "http://nixos-ci-bare-001:39030/"
+        );
+        assert_eq!(
+            reachable_base_url("http://[::]:39030/", Some("  "), "hub"),
+            "http://hub:39030/"
+        );
+        assert_eq!(
+            reachable_base_url("http://127.0.0.1:39030/", Some("hub.home.arpa"), "hub"),
+            "http://127.0.0.1:39030/",
+            "a loopback daemon is reachable only here, and says so"
+        );
+        let link = super::login_url_for(
+            &reachable_base_url("http://0.0.0.0:39030/", None, "hub"),
+            "code",
+        );
+        assert_eq!(link, "http://hub:39030/api/v1/auth/ui-login?code=code");
+        assert!(!link.contains("0.0.0.0"));
+    }
+
     use super::*;
+
+    /// A server-supplied address is opened only when it is a web URL: a file
+    /// path or a script URL is refused before any launcher runs.
+    #[test]
+    fn open_web_url_refuses_what_is_not_a_web_address() {
+        for url in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "/tmp/x.html",
+            "not a url",
+        ] {
+            assert!(open_web_url(url).is_err(), "{url} was accepted");
+        }
+    }
 
     #[test]
     #[serial_test::parallel(env)]

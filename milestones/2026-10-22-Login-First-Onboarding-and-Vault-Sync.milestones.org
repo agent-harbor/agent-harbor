@@ -2,11 +2,11 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M1: Persist [onboarding].completed metadata and auto-trigger onboarding on first interactive ah / ah tui / ah webui use
-  :last_updated: 2026-10-22
-  :current_milestone: M1
+  :next_steps: None in this initiative: M0 to M6 are complete (M5 reviewed and landed 2026-11-12). Outside it, the Electron wizard still lacks Step 8 (Manager Name & Voice, planned in User-Onboarding.md § Manager Name and Voice Setup) and the provider-auth window of § Provider Auth Windows. A human decision is pending on issues/2026-11-08-login-unless-enrolled-never-promotes-a-same-named-automatic-enrollment.org (a declarative enrollment named like a signed-in hub stays automatic under --unless-enrolled).
+  :last_updated: 2026-11-12
+  :current_milestone: M5 (M0-M6 completed)
   :executive_summary: Automatic first-use onboarding trigger for CLI and Desktop App, login-first onboarding wizard step order (Connect & Vault Sync -> Run Modes -> Multiplexer/System Setup -> Agents -> Browser Migration), immediate E2E credential vault pull and materialization after sign-in, and smart-skipping of coding-agent credentials and browser sessions already imported and synced in the user's account.
-  :status: active
+  :status: completed
   :END:
 
 * Introduction
@@ -61,31 +61,31 @@
 
 ** M1: Onboarding Completion Tracking and Automatic First-Use CLI Trigger
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Extend `persist_selections` and add `mark_onboarding_completed` / `is_onboarding_completed` in `crates/ah-core/src/onboard/config.rs` to write and read `[onboarding].completed = true`, `completed_at`, and `version` in the resolved user `config.toml`.
-    - [ ] Wire `POST /api/onboard/complete` and `GET /api/onboard/status` in `crates/ah-rest-server/src/handlers/onboard.rs` to persist and report `[onboarding].completed` from the resolved user `config.toml`.
-    - [ ] Add `should_auto_run_onboarding` in `crates/ah-cli/src/main.rs` so interactive invocations of `ah` (no subcommand), `ah tui`, and `ah webui` automatically run `OnboardArgs::run`, reload `ConfigResult`, and continue into the requested UI when `[onboarding].completed` is not `true` (bypassed when `--non-interactive`, `--json`, non-TTY stdio, or `AH_SKIP_ONBOARDING=1` is present).
+    - [X] Extend `persist_selections` and add `mark_onboarding_completed` / `is_onboarding_completed` in `crates/ah-core/src/onboard/config.rs` to write and read `[onboarding].completed = true`, `completed_at`, and `version` in the resolved user `config.toml`.
+    - [X] Wire `POST /api/onboard/complete` and `GET /api/onboard/status` in `crates/ah-rest-server/src/handlers/onboard.rs` to persist and report `[onboarding].completed` from the resolved user `config.toml`.
+    - [X] Add `should_auto_run_onboarding` in `crates/ah-cli/src/main.rs` so interactive invocations of `ah` (no subcommand), `ah tui`, and `ah webui` automatically run `OnboardArgs::run`, reload `ConfigResult`, and continue into the requested UI when `[onboarding].completed` is not `true` (bypassed when `--non-interactive`, `--json`, non-TTY stdio, or `AH_SKIP_ONBOARDING=1` is present).
 
 *** Verification
     - test_name: test_persist_selections_writes_onboarding_completed_metadata
       file: crates/ah-core/src/onboard/config.rs
       description: Verifies that persist_selections and mark_onboarding_completed atomically write [onboarding].completed = true, completed_at, and version to config.toml and is_onboarding_completed reads them back accurately
-      status: pending
+      status: passing
 
     - test_name: test_first_use_auto_triggers_onboarding_only_for_interactive_ui_entrypoints
       file: crates/ah-cli/src/main.rs
       description: Verifies that ah, ah tui, and ah webui trigger onboarding when [onboarding].completed is false on an interactive TTY, whereas subcommands, --non-interactive, --json, and AH_SKIP_ONBOARDING=1 never block on onboarding
-      status: pending
+      status: passing
 
     - test_name: test_rest_onboard_complete_persists_completion_to_user_config
       file: crates/ah-rest-server/tests/onboard_api_test.rs
       description: Verifies that POST /api/onboard/complete writes [onboarding].completed = true to config.toml and subsequent GET /api/onboard/status returns onboarding_completed = true
-      status: pending
+      status: passing
 
 *** Implementation Details
     Preserve backwards compatibility for existing user configs that already set
@@ -93,39 +93,159 @@
     are not unexpectedly re-prompted, while fresh installs without
     `[onboarding].completed` automatically enter the wizard on first `ah` launch.
 
+    Completion record. The wizard's final write (`persist_selections`, which
+    calls `persist_selections_at(.., mark_completed = true)`) writes the
+    selections and `[onboarding].completed = true`, `completed_at` (RFC 3339) and
+    `version` (the crate version) in one compare-and-swap edit of the user
+    config.toml. `mark_onboarding_completed` writes the record alone and backs
+    `POST /api/onboard/complete`. `is_onboarding_completed` reads the user config
+    file: only boolean `true` completes an explicit key, and when the key is
+    absent a non-empty `[general].agents` counts as onboarded (the legacy rule).
+    `GET /api/onboard/status` reports the same value.
+
+    select-tools rule. `POST /api/onboard/select-tools` saves selections mid-wizard
+    with `mark_completed = false`. If the file has no completion record and was not
+    already onboarded, that save writes `[onboarding].completed = false`: otherwise
+    the legacy rule would read the agents it just wrote as a finished run, and an
+    abandoned wizard would never be offered again. A save never changes an existing
+    record.
+
+    Spec amendment (made in this milestone, `specs/User-Onboarding.md`, First-Use
+    Detection Rule): the rule now states that only the wizard's final save and
+    `POST /api/onboard/complete` record completion; it documents the select-tools
+    rule above; and it corrects the trigger signature to `is_onboarding_completed()`,
+    which reads the user config file rather than taking a resolved config.
+
+    Automatic trigger. `should_auto_run_onboarding` (ah-cli) runs the wizard for
+    bare `ah`, `ah tui` and `ah webui` only, when completion is not recorded, stdin
+    and stdout are terminals, and `--non-interactive`, `--json` and
+    `AH_SKIP_ONBOARDING` (`1` or `true`) are absent. A cancelled wizard exits
+    without opening the UI; a completed one reloads the configuration and continues
+    into the requested UI.
+
+    Verification run (2026-11-04):
+    - The three named tests pass: test_persist_selections_writes_onboarding_completed_metadata
+      (ah-core), test_first_use_auto_triggers_onboarding_only_for_interactive_ui_entrypoints
+      (ah-cli), test_rest_onboard_complete_persists_completion_to_user_config
+      (ah-rest-server). Each was run with `env -u LD_PRELOAD env -u
+      AH_STATIC_SYSCALL_INTERCEPTION_METHOD just test-rust-package-focused`, inside
+      `./scripts/nix-env.sh -c`, and exited 0. An earlier run of the same tests
+      with the command-trace shim's `LD_PRELOAD` still set also passed.
+    - `just test-rust-package ah-core`: 855 passed, 3 skipped.
+    - `just test-rust-package-focused ah-cli onboard`: 60 passed. The full ah-cli
+      package was not run (per the review brief).
+    - `just test-rust-package ah-rest-server`: 3068 run, 7 failed. The seven, and
+      their status after a clean rerun (`LD_PRELOAD` unset, same filters):
+        - acp_models::acp_session_new_includes_model_catalog: fails in both runs
+          and on origin/agents. Pre-existing, outside M1.
+        - devcontainer_image_task_launch_live::devcontainer_oci_image_task_launch_live_uses_production_rest_client_real_ah_target:
+          fails in both runs and on origin/agents. Pre-existing, outside M1.
+        - rate_limit_wake_resumes_own_workspace::a_parked_session_on_a_btrfs_subvolume_resumes_from_its_own_subvolume:
+          fails in both runs and on origin/agents. Pre-existing, outside M1.
+        - rest_session_releases_git_workspace_after_restart (three tests: cancel,
+          stop with restart, stop without restart): failed in the full M1 run and
+          on origin/agents, but passed on M1 in the clean rerun. Environment-sensitive;
+          not reproduced on M1 as a failure.
+        - workspace_feed_credentials::a_multi_tenant_sweeps_git_processes_carry_no_ambient_credentials:
+          failed in the full M1 run with `unexpected variable LD_PRELOAD` (the
+          command-trace shim leaking into a git child). Passed on origin/agents and
+          on M1 in the clean rerun.
+      origin/agents was checked in a temporary worktree at c39f0ea53bb (platform
+      submodule at its pinned commit); the worktree was removed afterwards.
+    - Unrelated failures: the ah-cli package was not run in full, so its unrelated
+      failures from the earlier run (about 129 across live anti-halting, fleet,
+      direct sessions, VM recipes, account limits, ACP, snapshots and syscall
+      interception) are unverified against a baseline. None of their output
+      mentions onboarding.
+    - Environment: this session exports `AH_STATIC_SYSCALL_INTERCEPTION_METHOD=supervisor`,
+      which breaks `config::tests::test_static_syscall_interception_method_precedence_and_default`.
+      The M1 runs unset it. The command-trace shim's `LD_PRELOAD` is also removed for the
+      clean reruns. After the nextest summary of some runs, a glibc malloc abort and a
+      `corrupted double-linked list` message appeared during ephemeral Postgres
+      teardown. The tests had already reported ok. Not investigated further.
+    - Formatting: `just fmt-rust-check` exits 1 on four files M1 does not touch
+      (crates/llm-api-proxy/src/remote/relay.rs, crates/llm-api-proxy/src/remote/relay_dial.rs,
+      crates/llm-api-proxy/tests/device_relay.rs, crates/ah-tui/tests/snapshot_indicator_integration.rs),
+      which already fail on the base branch. No M1 file appears in its output. The recipe
+      must run inside `./scripts/nix-env.sh -c`, because a bare shell lacks `cargo-fmt`.
+    - Lint: `./scripts/nix-env.sh -c` running `just lint-rust` exits 0.
+
+    Re-review (2026-11-07, Opus re-review):
+    - Named tests verified: each exists under its milestone name, is not
+      `#[ignore]`d or cfg'd out on Linux, and checks real effects (config.toml on
+      disk; the real `Cli` grammar; the REST server in-process against an
+      isolated `AH_HOME`). `git show d5d73d2c5ef` deletes or weakens no existing
+      test.
+      Every command ran inside `./scripts/nix-env.sh -c` with `LD_PRELOAD` and
+      `AH_STATIC_SYSCALL_INTERCEPTION_METHOD` unset, on the tree with the fixes below unless noted.
+      - test_persist_selections_writes_onboarding_completed_metadata: passes
+        (`just test-rust-package-focused ah-core -E 'test(...)'` together with the
+        new legacy test and the two M2 detection tests, before 05a17bcedf7:
+        4 run, 4 passed; and in the full ah-core run below, after it).
+      - test_first_use_auto_triggers_onboarding_only_for_interactive_ui_entrypoints:
+        passes (`just test-rust-package-focused ah-cli -E 'test(...) | test(...)'`
+        with the M2 CLI test: 2 run, 2 passed).
+      - test_rest_onboard_complete_persists_completion_to_user_config: passes
+        (`just test-rust-package-focused ah-rest-server -E 'test(...)'`: 1 run,
+        1 passed).
+      - Suites: `just test-rust-package ah-core` 886 passed, 3 skipped;
+        `just test-rust-package-focused ah-cli onboard` 63 passed;
+        `-E 'binary(onboard_wizard_e2e)'` 5 passed;
+        `just test-rust-package-focused ah-rest-server -E 'binary(onboard_api_test)'`
+        13 passed. `just lint-rust` exits 0.
+    - Checked against the plan and the First-Use Detection Rule and Automatic CLI
+      Trigger: only the wizard's final save (`persist_selections_at(.., true)`)
+      and `POST /api/onboard/complete` record completion; a select-tools save
+      writes `completed = false` only with no record and not already onboarded,
+      and never changes a record; the gate is bypassed by `--non-interactive`,
+      `--json`, non-TTY stdio and `AH_SKIP_ONBOARDING` `1`/`true`.
+    - Findings:
+      - Defect (medium), fixed in 92f35f193dc: the gate also fired for the
+        `ah tui dashboard` / `ah tui acp-client` subcommands Agent Harbor runs in
+        multiplexer panes. The test now covers them, and the spec's Automatic CLI
+        Trigger names them as direct subcommands.
+      - Test gap (low), fixed in bc51979a949: nothing covered the legacy half of
+        the select-tools rule. `a_mid_wizard_save_on_a_legacy_onboarded_config_writes_no_record`
+        (ah-core) checks on disk that a save on a config with pre-record
+        `[general].agents` adds no `[onboarding]` record and stays onboarded.
+
 *** Key Source Files
-    - crates/ah-core/src/onboard/config.rs - Onboarding configuration persistence and completion check
-    - crates/ah-cli/src/main.rs - First-use auto-onboarding gate before default TUI/WebUI launch
-    - crates/ah-rest-server/src/handlers/onboard.rs - REST status and completion handlers
+    - crates/ah-core/src/onboard/config.rs - Completion record write and read, select-tools completion rule, persist_selections_at
+    - crates/ah-core/src/onboard.rs - Re-exports the completion API
+    - crates/ah-cli/src/main.rs - should_auto_run_onboarding gate, reload after the wizard
+    - crates/ah-cli/src/onboard/mod.rs - Wizard final write records completion
+    - crates/ah-rest-server/src/handlers/onboard.rs - REST status, completion and select-tools handlers
+    - crates/ah-rest-server/tests/onboard_api_test.rs - REST completion persistence test
+    - specs/User-Onboarding.md - First-Use Detection Rule amendment (select-tools rule, trigger signature)
 
 ** M2: Vault-Aware Credential and Browser Detection with Smart-Skip Metadata
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Define `CredentialSource` (`VaultSynced`, `LocalRegistry`, `SystemImportable`, `None`) and add `already_synced: bool` and `credential_source: CredentialSource` to `DetectedAgent` in `crates/ah-core/src/onboard/types.rs` and `AgentInfo` in `crates/ah-rest-server/src/handlers/onboard.rs`.
-    - [ ] Update `detect_agents` in `crates/ah-core/src/onboard/detection.rs` to inspect the Agent Harbor credential registry (`ah_credentials::storage::load_registry`) and vault sync ledger (`vault/sync.toml`) first, marking agents satisfied by synced vault objects as `CredentialSource::VaultSynced` (`already_synced = true`) and local registry entries as `CredentialSource::LocalRegistry` (`already_synced = true`).
-    - [ ] Add `already_synced: bool` to `ServiceCookieStatus` in `crates/ah-core/src/onboard/types.rs` and update `detect_browser_profiles` / `migrate_browser_cookies` in `crates/ah-core/src/onboard/detection.rs` to inspect cookies already materialized in Agent Harbor's managed browser profiles (`~/.local/share/agent-browser-profiles/`) and skip already-synced AI services.
-    - [ ] Remove the pre-wizard `if !has_authenticated_agent { anyhow::bail!(...) }` guard from `crates/ah-cli/src/onboard/mod.rs` so `ah onboard` launches even when zero agents are authenticated prior to Step 1 login and vault sync.
+    - [X] Define `CredentialSource` (`VaultSynced`, `LocalRegistry`, `SystemImportable`, `None`) and add `already_synced: bool` and `credential_source: CredentialSource` to `DetectedAgent` in `crates/ah-core/src/onboard/types.rs` and `AgentInfo` in `crates/ah-rest-server/src/handlers/onboard.rs`.
+    - [X] Update `detect_agents` in `crates/ah-core/src/onboard/detection.rs` to inspect the Agent Harbor credential registry (`ah_credentials::storage::load_registry`) and vault sync ledger (`vault/sync-state.toml`) first, marking agents satisfied by synced vault objects as `CredentialSource::VaultSynced` (`already_synced = true`) and local registry entries as `CredentialSource::LocalRegistry` (`already_synced = true`).
+    - [X] Add `already_synced: bool` to `ServiceCookieStatus` in `crates/ah-core/src/onboard/types.rs` and update `detect_browser_profiles` / `migrate_browser_cookies` in `crates/ah-core/src/onboard/detection.rs` to inspect cookies already materialized in Agent Harbor's managed browser profiles (`~/.local/share/agent-browser-profiles/`) and skip already-synced AI services.
+    - [X] Remove the pre-wizard `if !has_authenticated_agent { anyhow::bail!(...) }` guard from `crates/ah-cli/src/onboard/mod.rs` so `ah onboard` launches even when zero agents are authenticated prior to Step 1 login and vault sync.
 
 *** Verification
     - test_name: test_detect_agents_identifies_vault_synced_and_local_registry_credentials
       file: crates/ah-core/src/onboard/detection.rs
-      description: Verifies that detect_agents marks agents present in accounts.toml and vault/sync.toml as VaultSynced with already_synced = true, and agents with only raw home files as SystemImportable with already_synced = false
-      status: pending
+      description: Verifies that detect_agents marks agents present in accounts.toml and vault/sync-state.toml as VaultSynced with already_synced = true, and agents with only raw home files as SystemImportable with already_synced = false
+      status: passing
 
     - test_name: test_detect_browser_profiles_marks_services_already_in_managed_profile
       file: crates/ah-core/src/onboard/detection.rs
       description: Verifies that when the managed agent browser profile already contains active cookies for ChatGPT and Claude, detect_browser_profiles sets already_synced = true for those services and migrate_browser_cookies skips them
-      status: pending
+      status: passing
 
     - test_name: test_onboard_starts_when_installed_agents_are_not_yet_authenticated
       file: crates/ah-cli/tests/onboard_wizard_e2e.rs
       description: Verifies that ah onboard does not bail before opening the wizard when agents are installed but unauthenticated prior to Step 1 sign-in
-      status: pending
+      status: passing
 
 *** Implementation Details
     Add a helper `DetectedBrowserProfile::has_unsynced_services(&self) -> bool`
@@ -134,38 +254,105 @@
     this predicate to skip the Browser Credential Migration step altogether when
     vault sync already covers every local browser service.
 
+    As built:
+    - Vault-sync ledger: `vault/sync-state.toml` with the existing
+      `ah_vault::SyncState` schema, not the `vault/sync.toml` name this
+      milestone first gave. A synced account is one whose
+      `ah_vault::object_id(name, software.cli_arg())` is in the ledger AND
+      whose account is in the registry. Detection reads the ledger and never
+      writes it.
+    - Milestone text corrected at the two `sync.toml` mentions (deliverable and
+      verification description). No other milestone text changed.
+    - Step decision: the pre-wizard bail is removed, so `ah onboard` opens with
+      zero authenticated agents. The Agents step keeps its existing Enter
+      re-prompt when nothing selectable is chosen. That is a re-prompt, not a
+      bail, and it does not refuse startup. Sign-in still follows the Agents
+      step until M4 reorders the wizard, so until then a user with no
+      authenticated agent can only cancel from that step.
+    - `ah-core` gained a dependency on `ah-vault` (Cargo.toml and Cargo.lock).
+    - Minor note: `stored_credentials` reads the ledger and registry with
+      blocking file I/O inside the async `detect_agents`. The reads are small
+      and happen once per call; left as is.
+    - Unrelated pre-existing failures in ah-cli (about 129, not run here) and
+      in ah-rest-server (`acp_session_new_includes_model_catalog`,
+      `devcontainer_image_task_launch_live`, `rate_limit_wake_resumes_own_workspace`)
+      are not in M2 scope.
+
+    Re-review (2026-11-07, Opus re-review):
+    - Named tests verified: each exists under its milestone name, is not
+      `#[ignore]`d (the two `cfg(unix)` ones run on Linux), and uses real files:
+      an `accounts.toml` and `vault/sync-state.toml` written by their own
+      writers, real Chromium cookie databases, and the real `ah onboard` binary
+      in a PTY. `git show 269ac282c74` deletes or weakens no existing test.
+      Every command ran inside `./scripts/nix-env.sh -c` with `LD_PRELOAD` and
+      `AH_STATIC_SYSCALL_INTERCEPTION_METHOD` unset, on the tree with the fix below unless noted.
+      - test_detect_agents_identifies_vault_synced_and_local_registry_credentials
+        and test_detect_browser_profiles_marks_services_already_in_managed_profile:
+        pass (`just test-rust-package-focused ah-core -E 'test(...)'` with the M1
+        ah-core tests, before 05a17bcedf7: 4 run, 4 passed;
+        `-E 'test(test_detect_agents)'` after it: 2 run, 2 passed; and the full
+        ah-core run).
+      - test_onboard_starts_when_installed_agents_are_not_yet_authenticated:
+        passes (`just test-rust-package-focused ah-cli -E 'test(...)'`, with the M1
+        CLI test: 2 run, 2 passed; `-E 'binary(onboard_wizard_e2e)'`: 5 passed).
+      - Suites as recorded under M1: ah-core 886 passed, 3 skipped; ah-cli
+        `onboard` 63 passed; onboard_api_test 13 passed; `just lint-rust` exits 0.
+    - Checked against the plan and specs: `VaultSynced` needs the account's
+      `ah_vault::object_id(name, software.cli_arg())` in `vault/sync-state.toml`
+      and the account in the registry (the same id `vault_bridge` seals under);
+      detection never writes the ledger; the `has_authenticated_agent` bail is
+      gone and `ah onboard` opens with no authenticated agent.
+    - Findings:
+      - Defect (medium), fixed in 05a17bcedf7: `detect_agents` read the
+        registry and ledger through `CredentialsConfig::default()`, while the
+        sign-in sync, imports and re-authentication write the directory the
+        configuration names. With `[credentials] storage-path` (or a moved user
+        configuration) just-synced agents read as not authenticated and were
+        offered for import again. `detect_agents` now resolves the configuration
+        (`onboarding_credentials_config`), `ah onboard` passes its own
+        (`detect_agents_in`), and
+        `test_detect_agents_reads_the_registry_a_configured_storage_path_names`
+        covers it (it fails with the old default lookup).
+      - Spec amendment: `specs/User-Onboarding.md`, Step 4 Smart-Skip Behavior
+        item 1, now names the credentials directory detection reads.
+
 *** Key Source Files
-    - crates/ah-core/src/onboard/types.rs - `CredentialSource`, `DetectedAgent`, and `ServiceCookieStatus` types
-    - crates/ah-core/src/onboard/detection.rs - Vault-aware agent and browser cookie detection
-    - crates/ah-cli/src/onboard/mod.rs - Precondition checks for `ah onboard`
+    - crates/ah-core/src/onboard/types.rs - `CredentialSource`, `DetectedAgent`, `ServiceCookieStatus`, `has_unsynced_services`
+    - crates/ah-core/src/onboard/detection.rs - Vault-aware agent and browser cookie detection, managed-profile check
+    - crates/ah-core/src/onboard.rs - re-exports `CredentialSource`
+    - crates/ah-core/Cargo.toml - adds `ah-vault` dependency
+    - crates/ah-cli/src/onboard/mod.rs - pre-wizard authentication bail removed
+    - crates/ah-cli/src/onboard/wizard.rs - browser step gated on `has_unsynced_services`
+    - crates/ah-cli/tests/onboard_wizard_e2e.rs - zero-authenticated start test
+    - crates/ah-rest-server/src/handlers/onboard.rs - `AgentInfo` carries `already_synced` and `credential_source`
 
 ** M3: Immediate Post-Login Account & Vault Synchronization in Onboarding Backend
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1, M2
    :complexity: large
    :END:
 
 *** Deliverables
-    - [ ] Define `VaultSyncSummary` (`synced`, `synced_agents`, `synced_browser_profiles`, `synced_services`, `error`) on `PlatformConnectionStatus` in `crates/ah-core/src/onboard/connection.rs` and expose it in `GET /api/onboard/status` and `GET /api/onboard/sign-in/status` in `crates/ah-rest-server/src/handlers/onboard.rs`.
-    - [ ] Implement `sync_account_vault_after_sign_in` in `crates/ah-cli/src/onboard/backend.rs` and wire it into `crate::login::sign_in` / onboarding sign-in completion: unlock the local vault (using OS keystore / passkey / configured passphrase), run `VaultSyncClient::sync_once(&mut vault, SyncDirection::Pull)`, materialize synced agent credentials (`vault_bridge::materialize_into_registry`) and synced browser profiles (`vault_bridge::materialize_browser_profiles_from_vault`), and populate `VaultSyncSummary`.
-    - [ ] Wire `POST /api/onboard/import-credentials`, `POST /api/onboard/reauth-provider`, and `POST /api/onboard/migrate-cookies` (plus TUI equivalents) to seal newly imported credentials and browser profiles into the vault (`vault_bridge::seal_account_after_store`, `vault_bridge::seal_browser_profile`) and push them when signed in.
+    - [X] Define `VaultSyncSummary` (`synced`, `synced_agents`, `synced_browser_profiles`, `synced_services`, `error`) on `PlatformConnectionStatus` in `crates/ah-core/src/onboard/connection.rs` and expose it in `GET /api/onboard/status` and `GET /api/onboard/sign-in/status` in `crates/ah-rest-server/src/handlers/onboard.rs`.
+    - [X] Implement `sync_account_vault_after_sign_in` in `crates/ah-cli/src/onboard/backend.rs` and wire it into `crate::login::sign_in` / onboarding sign-in completion: unlock the local vault (using OS keystore / passkey / configured passphrase), run `VaultSyncClient::sync_once(&mut vault, SyncDirection::Pull)`, materialize synced agent credentials (`vault_bridge::materialize_into_registry`) and synced browser profiles (`vault_bridge::materialize_browser_profiles_from_vault`), and populate `VaultSyncSummary`.
+    - [X] Wire `POST /api/onboard/import-credentials`, `POST /api/onboard/reauth-provider`, and `POST /api/onboard/migrate-cookies` (plus TUI equivalents) to seal newly imported credentials and browser profiles into the vault (`vault_bridge::seal_account_after_store`, `vault_bridge::seal_browser_profile`) and push them when signed in.
 
 *** Verification
     - test_name: test_sign_in_during_onboarding_pulls_and_materializes_vault_objects
       file: crates/ah-cli/src/onboard/backend.rs
       description: Verifies that completing sign-in against a server holding sealed agent credentials and browser profiles pulls and materializes them into accounts.toml and agent-browser-profiles and returns an accurate VaultSyncSummary
-      status: pending
+      status: passing
 
     - test_name: test_rest_sign_in_status_reports_vault_sync_summary_and_refreshes_agents
       file: crates/ah-rest-server/tests/onboard_api_test.rs
-      description: Verifies that GET /api/onboard/sign-in/status includes vault_sync with synced_agents and synced_services and subsequent GET /api/onboard/status reports those agents as vault-synced
-      status: pending
+      description: Verifies that GET /api/onboard/sign-in/status includes vaultSync with syncedAgents and syncedServices and subsequent GET /api/onboard/status reports those agents as vault-synced
+      status: passing
 
     - test_name: test_onboarding_import_and_cookie_migration_seal_into_vault
       file: crates/ah-rest-server/tests/onboard_api_test.rs
       description: Verifies that importing a local agent credential or migrating unsynced browser cookies during onboarding seals the new objects into the unlocked vault
-      status: pending
+      status: passing
 
 *** Implementation Details
     Ensure vault sync failures (for example, an unreachable relay or a vault
@@ -173,6 +360,71 @@
     in `VaultSyncSummary.error` so sign-in and fleet enrollment still succeed and
     the remaining onboarding steps gracefully fall back to local credential
     import.
+
+    As built:
+    - The pull is `sync_account_vault_after_sign_in` in
+      `crates/ah-cli/src/onboard/backend.rs`. It runs after `login::sign_in`
+      succeeds, on the REST backend's sign-in task and on the TUI wizard's
+      connect task, and applies pulled objects with the same
+      `apply_pulled_objects` that `ah credentials pull` uses. The vault is
+      unlocked without a prompt (OS keystore, systemd credential, passphrase
+      file, `AH_VAULT_PASSPHRASE`); a locked vault, a missing vault or a relay
+      error lands in `VaultSyncSummary.error`. `login::sign_in` itself is not
+      changed, so `ah login` does not pull.
+    - Wire form: `vaultSync` with camelCase keys inside the camelCase
+      connection block of both `GET /api/onboard/status`
+      (`platformConnection.vaultSync`) and `GET /api/onboard/sign-in/status`.
+      The spec's sign-in/status example used snake_case, which contradicted
+      the status example and the rest of that body; the example and the
+      verification description above were amended.
+    - Import and re-auth go through `ah credentials import` / `reauth`, which
+      seal (or, for a single-holder login, keep local) as they do on the CLI.
+      Cookie migration seals the managed profile (writing its `metadata.json`
+      when the migration created the profile). Each then pushes with
+      `credentials::sync::sync_pass`, so single-holder logins are never
+      uploaded. The TUI browser step seals in the wizard and pushes after the
+      wizard exits. The TUI has no import or re-auth action yet (M4 adds them).
+    - Plain `ah login` does not pull. The deliverable names
+      "`crate::login::sign_in` / onboarding sign-in completion", and
+      User-Onboarding.md § Step 1 puts the pull in onboarding ("onboarding runs
+      an immediate pull sync"); the pull for `ah login` itself is step 4 of
+      Platform-Login-and-Credential-Sync.md § `ah login`, outside this
+      milestone.
+
+    Review (2026-11-07, after rebasing onto `origin/agents` 4bd55dfbc99):
+    - The three verification tests were read and run; each drives the real
+      code path (real vaults, registries, cookie databases and profile
+      directories in temporary directories; the relay and the device grant
+      are stand-ins, justified in each test module's header) and asserts the
+      materialized files, not only the summary.
+    - Fixed in review: `POST /api/onboard/reauth-provider` re-authenticated
+      the account by bare name, so with two agents holding an account of the
+      same name it could re-authenticate one and seal the other; it now
+      selects `<agent>:<name>`. The import placeholder test, whose name and
+      `is_boolean()` assertion predated the import, became
+      `test_import_credentials_without_backend_reports_the_refusal` and
+      asserts `success == false` with the reason.
+    - `just test-rust-package-focused ah-cli -E
+      'test(test_sign_in_during_onboarding_pulls_and_materializes_vault_objects)'`:
+      1 passed. `just test-rust-package-focused ah-rest-server -E
+      'binary(onboard_api_test)'`: 13 passed (both vault-sync tests among
+      them). `just test-rust-package-focused ah-cli onboard`: 63 passed.
+      `-E 'binary(onboard_wizard_e2e)'`: 5 passed. `just test-rust-package
+      ah-core`: 884 passed, 3 skipped. `just test-rust-package
+      ah-rest-server`: 3279 passed, 4 failed, 9 skipped; the four
+      (`acp_session_new_includes_model_catalog`,
+      `devcontainer_oci_image_task_launch_live_uses_production_rest_client_real_ah_target`,
+      `a_parked_session_on_a_btrfs_subvolume_resumes_from_its_own_subvolume`,
+      and `e2e_gw_operation_contract_and_idempotency`, a debug-build stack
+      overflow) fail identically on `origin/agents` without this change.
+      `just lint-rust`: clean. After a further rebase onto `origin/agents`
+      31ed5378529, the `ah-cli onboard` filter (63) and `onboard_api_test`
+      (13) were run again and passed.
+    - Found and filed, out of scope: the status examples' nested
+      `enrollment.executorId`; `browser-profiles` dropping `already_synced`;
+      `imported_from` never set; the REST import printing JSON to the
+      server's stdout; the seal behind import and re-auth prompting on the
+      server's terminal (`issues/2026-11-07-*`).
 
 *** Key Source Files
     - crates/ah-core/src/onboard/connection.rs - `VaultSyncSummary` and `PlatformConnectionStatus`
@@ -182,32 +434,32 @@
 
 ** M4: Login-First TUI Onboarding Wizard and Dynamic Post-Sync Step Skipping
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M2, M3
    :complexity: large
    :END:
 
 *** Deliverables
-    - [ ] Reorder `WizardPhase` and `StepPlan::compute` in `crates/ah-cli/src/onboard/wizard.rs` to the login-first sequence: `Connect` (Step 1) -> `RunModes` (Step 2) -> `Multiplexer` (Step 3) -> `Agents` (Step 4) -> `BrowserMigration` (Step 5).
-    - [ ] Update `settle_connect` in `crates/ah-cli/src/onboard/wizard.rs` so that when Step 1 sign-in and vault sync complete, the wizard refreshes `agents`, `browser_profiles`, and `modes`, pre-selects newly synced agents (`already_synced == true`), and recomputes `StepPlan` (dynamically omitting `BrowserMigration` when all local browser services are now `already_synced`).
-    - [ ] Update Step 4 (`render_agent_step` / `handle_agent_key`) in `crates/ah-cli/src/onboard/wizard.rs` to display `✓ synced from vault` for `VaultSynced` agents, skip prompting to import local credentials for `already_synced` agents, and provide in-wizard local import (`i`) and web re-auth (`a`) for unsynced installed agents.
-    - [ ] Update Step 5 (`render_browser_step` / `handle_browser_key`) and the completion summary (`render_complete`) in `crates/ah-cli/src/onboard/wizard.rs` to display already-synced service notes and skip migrating cookies that were already synced from the vault.
+    - [X] Reorder `WizardPhase` and `StepPlan::compute` in `crates/ah-cli/src/onboard/wizard.rs` to the login-first sequence: `Connect` (Step 1) -> `RunModes` (Step 2) -> `Multiplexer` (Step 3) -> `Agents` (Step 4) -> `BrowserMigration` (Step 5).
+    - [X] Update `settle_connect` in `crates/ah-cli/src/onboard/wizard.rs` so that when Step 1 sign-in and vault sync complete, the wizard refreshes `agents`, `browser_profiles`, and `modes`, pre-selects newly synced agents (`already_synced == true`), and recomputes `StepPlan` (dynamically omitting `BrowserMigration` when all local browser services are now `already_synced`).
+    - [X] Update Step 4 (`render_agent_step` / `handle_agent_key`) in `crates/ah-cli/src/onboard/wizard.rs` to display `✓ synced from vault` for `VaultSynced` agents, skip prompting to import local credentials for `already_synced` agents, and provide in-wizard local import (`i`) and web re-auth (`a`) for unsynced installed agents.
+    - [X] Update Step 5 (`render_browser_step` / `handle_browser_key`) and the completion summary (`render_complete`) in `crates/ah-cli/src/onboard/wizard.rs` to display already-synced service notes and skip migrating cookies that were already synced from the vault.
 
 *** Verification
     - test_name: test_step_plan_orders_connect_and_run_modes_before_mux_agents_and_browser
       file: crates/ah-cli/src/onboard/wizard.rs
       description: Verifies that StepPlan::compute places Connect and RunModes as Steps 1 and 2 before Multiplexer, Agents, and BrowserMigration
-      status: pending
+      status: passing
 
     - test_name: test_post_login_vault_sync_refreshes_wizard_state_and_skips_synced_steps
       file: crates/ah-cli/src/onboard/wizard.rs
       description: Verifies that after Connect succeeds with synced vault credentials and browser sessions, Agents pre-selects the synced agents without import prompts and StepPlan drops BrowserMigration when all local services are covered
-      status: pending
+      status: passing
 
     - test_name: e2e_onboard_login_first_syncs_vault_and_skips_imported_credentials
       file: crates/ah-cli/tests/onboard_wizard_e2e.rs
       description: End-to-end test driving ah onboard through Step 1 sign-in, verifying vault credentials and browser profiles are pulled, synced agents are pre-selected in Step 4, and already-synced browser cookies are skipped in Step 5
-      status: pending
+      status: passing
 
 *** Implementation Details
     When the user is already signed in before running `ah onboard`, run a
@@ -216,42 +468,584 @@
     re-running `ah onboard` skips Step 1 (`Connect`) and immediately reflects all
     vault-synced credentials.
 
+    As built (implementation, 2026-11-07; reviewed 2026-11-08, below):
+    - Step order: `WizardPhase` is declared in run order and
+      `StepPlan::compute(has_unsynced_browser_profiles, ask_connect, modes)`
+      builds Connect, RunModes, Multiplexer, Agents, BrowserMigration, each
+      optional step only when it has something to ask. The wizard opens on the
+      plan's first step. `ask_connect` (`StepPlan::asks_connect`: signed out
+      and no recorded skip) is decided once and carried through every
+      recompute, so Connect keeps its number after its own sign-in. Backspace
+      now works on the multiplexer step, and does not re-enter a connect step
+      whose sign-in succeeded.
+    - Post-sign-in refresh: the sign-in task reports `Syncing` while it pulls,
+      then re-runs `detect_agents_in` and `detect_browser_profiles`
+      (`detect_after_sign_in`) and carries the result in
+      `ConnectProgress::Succeeded.refreshed`. `settle_connect` folds it in
+      once: agents are replaced keeping the user's choices and pre-selecting
+      newly synced ones, browser profiles are replaced, remote tasks loses its
+      `not-signed-in` reason, and the plan is recomputed. The modes are
+      re-derived rather than re-probed: the probe needs the borrowed
+      `ConfigResult` the sign-in task cannot hold, and `not-signed-in` is the
+      only reason a sign-in clears (spec amended, below).
+    - Agent step: per-source suffixes (`✓ synced from vault`,
+      `✓ authenticated`, `• local credentials found (press i to import)`,
+      `✗ not authenticated (press a to authenticate)`); vault-synced and
+      registry agents are pre-selected at start too; the cursor rests on
+      installed unauthenticated agents. `i` / `a` record a request that the
+      event loop runs with the terminal released, through
+      `backend::import_agent_credential` / `backend::reauth_agent_provider`
+      (the functions the REST import and re-auth handlers now share), with
+      the account name `default`; the agents are re-detected afterwards.
+      Neither is offered for an `already_synced` agent.
+    - Browser step: only profiles with an unsynced service are listed; each
+      row shows the unsynced services and a note naming the synced ones.
+      Migration already skipped synced services (`migrate_browser_cookies`,
+      M2). The completion screen gained an account section (account, vault
+      counts or the pull's error), `(synced from vault)` agent suffixes and
+      the synced browser services; its layout pins "Press any key".
+    - Pre-wizard pull: `ah onboard` resolves the platform connection before
+      agent detection and, when signed in, runs
+      `backend::sync_account_vault_with_stored_session` (bounded at 30 s) and
+      stores the summary on the connection.
+    - `DetectedAgent`, `DetectedBrowserProfile` and `ServiceCookieStatus`
+      (ah-core) derive `PartialEq, Eq` so the refreshed detection can travel
+      in `ConnectProgress`.
+    - Spec amendments (`specs/User-Onboarding.md`): Step 1 behaviour item 3
+      (re-derived modes, kept connect step, preserved deselections) and new
+      item 4 (the `Syncing` display); Step 4 Smart-Skip items 5 and 7 (cursor
+      on installed agents; `i`/`a` semantics, account `default`, terminal
+      released while they run); Completion Screen example and a paragraph on
+      the account and browser sections; Re-Running Behavior (best-effort pull
+      bounded at 30 s, errors shown on the completion screen).
+    - Existing tests changed for the reorder: in `wizard.rs`,
+      `test_onboard_step_count_adapts_to_skipped_steps`,
+      `the_title_reports_the_step_out_of_the_steps_that_run`,
+      `advancing_past_the_last_step_completes_rather_than_wrapping`,
+      `both_checkboxes_are_on_by_default_and_space_toggles_them`,
+      `test_onboard_reports_denied_enrollment_without_failing`,
+      `a_signed_out_machine_is_asked_to_connect_and_a_signed_in_one_is_not`,
+      `a_recorded_skip_stops_the_next_run_asking_again` (new step numbers and
+      successors), and `test_wizard_agent_navigation_skips_unauthenticated`,
+      renamed `test_wizard_agent_navigation_reaches_unauthenticated_but_skips_uninstalled`
+      (the cursor must reach an agent `a` can authenticate). In
+      `onboard_wizard_e2e.rs` the four flows now drive connect and run-modes
+      before the multiplexer and agent steps (`skip_sign_in`,
+      `complete_required_steps`).
+    - Verification run (2026-11-07/08), each inside `./scripts/nix-env.sh -c`
+      with `LD_PRELOAD`, `AH_STATIC_SYSCALL_INTERCEPTION_METHOD` and `TMUX`
+      unset, on the final tree:
+      - The three named tests: `just test-rust-package-focused ah-cli -E
+        'test(...) | test(...) | test(...)'`: 3 run, 3 passed.
+      - `just test-rust-package-focused ah-cli onboard`: 69 passed (the six
+        `onboard_wizard_e2e` tests among them;
+        `-E 'binary(onboard_wizard_e2e)'` alone: 6 passed).
+      - `just test-rust-package ah-core`: 886 passed, 3 skipped.
+      - `just test-rust-package-focused ah-rest-server -E
+        'binary(onboard_api_test)'`: 13 passed (the import and re-auth
+        handlers now call the shared backend functions).
+      - `just lint-rust` exits 0; `prek run --files` on every changed file
+        passes (clippy of the touched packages, rustfmt, markdown and
+        milestone lint).
+
+    Review (2026-11-08, after rebasing onto `origin/agents` 6e271354f41;
+    the later rebase onto ba1c38882ea brought only documentation):
+    - The three verification tests were read and run. The step-plan test
+      drives the real key handlers through all five steps and back; the
+      refresh test writes what a pull materializes with the registry's,
+      ledger's and cookie store's own writers and folds the sign-in task's
+      own `detect_after_sign_in` through `settle_connect`; the e2e test
+      drives the real binary through a pty against the shared mock vault
+      relay, with the other device's objects sealed and pushed by the
+      `ah credentials` library code, and asserts the registry, the managed
+      profile's cookies and what the other device pulls back. Stand-ins are
+      justified where they are used, and the e2e file header now points at
+      them.
+    - Every changed existing test was compared with its pre-M4 version. Each
+      change is the reorder's (new step numbers, run-modes now advancing to
+      the multiplexer instead of completing, connect now first) or, for the
+      renamed navigation test, the spec's new rule that the cursor reaches
+      an installed unauthenticated agent; no assertion was dropped, and the
+      renamed test and the step-count test gained assertions (Space refused
+      on an unselectable agent, a not-installed agent skipped both ways, the
+      multiplexer and agent numbers). The e2e helper checks the multiplexer
+      and agent steps by title rather than by `Step 1/` / `Step 2/`, since
+      their number now depends on the flow; the new e2e asserts `Step 3/5`
+      and `Step 4/5`.
+    - Fixed in review: the `Syncing` line read `...` where § Step 1 item 4
+      has `…`; the state had no test, and
+      `the_connect_step_reports_the_sync_that_follows_an_approved_sign_in`
+      now asserts its two lines, that no choice is offered and that keys
+      start or skip nothing while it shows.
+    - Accepted as specified: the spec offers auto-import on toggle only as
+      an alternative to `i` ("import them (`i`) or auto-import on toggle",
+      § Step 4 item 4), and the deliverable names `i`, so its absence is not
+      a gap. The completion example's "— 4 machines in your fleet" moved out
+      of the account section because the fleet line above it already
+      reports the fleet size (`fleet_summary`).
+    - Known gap, filed: `a` cannot succeed in the wizard. It is refused for
+      every agent with a registry account (`already_synced`), and for every
+      other agent `ah credentials reauth` fails because the account does not
+      exist; reconciling the spec's `reauth <account> --method web` with
+      `reauth`'s existing-account contract needs a decision
+      (`issues/2026-11-08-onboarding-authenticate-cannot-sign-in-an-agent-that-has-no-account-yet.org`).
+    - The push after the browser migration re-uploaded the unchanged pulled
+      Claude login at version 2 (measured: `acct_work_claude` 1 -> 2). It is
+      the sync engine's push re-PUTting every ledger object and resolving
+      the resulting conflict on the local mtime, not onboarding code; the
+      evidence was added to the existing
+      `issues/2026-10-18-a-removed-account-keeps-its-vault-object-and-the-next-push-re-uploads-it.org`.
+      Also filed: the completion screen lacks § Completion Screen's "This
+      Computer" section and the fleet next step
+      (`issues/2026-11-08-the-onboarding-completion-screen-omits-this-computer-and-the-fleet-next-step.org`).
+    - Runs on the rebased tree, each inside `./scripts/nix-env.sh -c` with
+      `LD_PRELOAD`, `AH_STATIC_SYSCALL_INTERCEPTION_METHOD` and `TMUX` unset:
+      the three named tests, 3 passed; `just test-rust-package-focused
+      ah-cli onboard`, 70 passed; `-E 'binary(onboard_wizard_e2e)'`, 6
+      passed; `just test-rust-package-focused ah-rest-server -E
+      'binary(onboard_api_test)'`, 13 passed; `just test-rust-package
+      ah-core`, 887 passed, 3 skipped; `just lint-rust`, exit 0.
+
 *** Key Source Files
     - crates/ah-cli/src/onboard/wizard.rs - Login-first TUI wizard state machine, step plan, and rendering
     - crates/ah-cli/src/onboard/mod.rs - Pre-wizard vault pull when already signed in and completion persistence
     - crates/ah-cli/tests/onboard_wizard_e2e.rs - TUI onboarding E2E tests
+    - crates/ah-cli/src/onboard/backend.rs - Shared import / re-auth helpers and the stored-session vault pull
+    - crates/ah-core/src/onboard/types.rs - Detection types compare equal (`PartialEq, Eq`)
 
-** M5: Desktop / WebUI Login-First Onboarding Wizard and E2E Verification
+** M5: Desktop (Electron) Login-First Onboarding Wizard and E2E Verification
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M3, M4
    :complexity: medium
    :END:
 
+   Retargeted by operator decision of 2026-11-12 (relayed by fm-mgr): "target
+   the Electron wizard. Reorder electron-app's onboarding wizard to
+   login-first, add the vault badges, pre-select and skip, add the Browser
+   Migration screen, and poll sign-in status. Move M5's named tests into
+   electron-app Playwright suites, and amend the milestone and spec." The
+   WebUI files this milestone first named (`webui/app/src/routes/onboarding.tsx`
+   and its tests) are the commercial organization sign-up wizard and are not
+   touched.
+
 *** Deliverables
-    - [ ] Update the GUI / WebUI onboarding wizard step machine to place **Connect Account & Sync Vault** (Step 2) and **Run Modes** (Step 3) immediately after **Welcome** (Step 1), ahead of System Setup, FSKit Activation, Agent Setup, and Browser Cookie Migration.
-    - [ ] Update the GUI Agent Setup and Browser Cookie Migration views to render `Synced from Vault ✓` badges, pre-select vault-synced agents, hide/skip the `Import Credentials` action for agents where `already_synced == true`, and skip the Browser Cookie Migration step when all discovered local browser cookies are `already_synced`.
-    - [ ] Add Vitest unit tests and Playwright E2E tests in `webui/app/src/routes/__tests__/onboarding.test.tsx` and `webui/e2e-tests/tests/onboarding-flow.spec.ts` verifying login-first step order, vault sync confirmation, and credential/browser smart-skipping.
+    - [X] Reorder the Electron wizard's step plan (`electron-app/src/main/onboarding-wizard/`) to the login-first sequence: **Welcome** (Step 1) -> **Connect Account & Sync Vault** (Step 2) -> **Run Modes** (Step 3) -> System Setup -> FSKit Activation -> Agent Setup -> Browser Cookie Migration -> Completion, with dynamic step skipping and one "Step X of Y" source for the main process and the renderer's header.
+    - [X] Make the connect step poll `GET /api/onboard/sign-in/status` after `POST /api/onboard/sign-in` until the sign-in is approved and the post-sign-in `vaultSync` summary arrives (showing a "Syncing" state meanwhile), then re-read `GET /api/onboard/status` and `GET /api/onboard/browser-profiles`, recompute the plan, and show the account and the synced vault counts.
+    - [X] Update Agent Setup to render `Synced from Vault ✓` / `Authenticated ✓` badges, pre-select vault-synced agents while keeping the user's deselections, offer `Import Credentials` only for `credential_source == "system-importable"` (never for `already_synced == true`) and `Authenticate` through `POST /api/onboard/reauth-provider`.
+    - [X] Add the Browser Cookie Migration screen (unsynced services only, a note naming the synced ones, `POST /api/onboard/migrate-cookies`), skipped when every discovered local browser session is `already_synced`; the completion screen reports the account and the vault counts.
+    - [X] Add the named tests to the electron-app Playwright suites: the `unit` project (`src/main/onboarding-wizard/__tests__/`) for the step order, vault counts and smart-skipping, and the `electron` project (`tests/e2e/`) for first-use launch, sign-in with vault sync, pre-selected synced agents and persisted completion against a real `ah server`.
+
+*** Spec Changes
+    - spec: specs/User-Onboarding.md
+      sections: GUI Onboarding (Electron Wizard): Wizard Module Structure; Wizard Flow; Progress Indicator; Step 2: Connect Account & Sync Vault; Step 6: Agent Setup; Step 7: Browser Credential Migration; Step 9: Completion Screen; State Management; Testing Strategy: GUI Onboarding Tests
+      summary: Names the Electron wizard (main and renderer directories, the plan and decision modules) as this section's implementation, distinct from the WebUI's organization sign-up wizard; the connect step is not offered when the status carries no platformConnection; Step 8 (Manager Name & Voice) is noted as not yet in the wizard, so counts are one lower; the plan is decided per run and only steps ahead of the current one are re-decided, and Back passes over a successful connect step; the sign-in poll is bounded (10 minutes for approval, then up to 30 s for the vault pull, showing "Syncing" meanwhile) and is followed by a status re-read; the vault line counts browser profiles; system-importable agents are selectable but not pre-selected, re-reads keep deselections, Authenticate uses account and browser profile `default`; the browser step chooses nothing up front and never sends a fully synced profile; the completion account line and a failed completion keeping the wizard open; WizardState carries the plan; the GUI tests are the electron-app Playwright suites. Review (2026-11-12) corrected why platformConnection can be absent (no backend, or the connection could not be resolved, as get_status documents), made a selection the run's agent step already confirmed stand on Back, and extended the e2e description with the browser step and the config.toml record.
+      commits: the commit that lands M5 (feat(electron): login-first onboarding wizard with vault sync)
+      approval: approved 2026-11-12 by operator, relayed by fm-mgr
 
 *** Verification
     - test_name: onboarding wizard runs connect and vault sync before agent and browser setup
-      file: webui/app/src/routes/__tests__/onboarding.test.tsx
-      description: Verifies that the GUI onboarding wizard presents Connect Account as Step 2 and Run Modes as Step 3, displays synced vault counts after login, and skips importing already-synced agent and browser credentials
-      status: pending
+      file: electron-app/src/main/onboarding-wizard/__tests__/login-first-wizard.test.ts
+      description: Verifies that the GUI onboarding wizard presents Connect Account as Step 2 and Run Modes as Step 3 with a header that agrees with the step count, polls sign-in through the Syncing state and displays synced vault counts after login, skips importing already-synced agent and browser credentials, and drops the Browser Migration step when all local browser services are synced
+      status: passing
 
     - test_name: e2e onboarding flow auto-launches on first use and skips vault-synced credentials
-      file: webui/e2e-tests/tests/onboarding-flow.spec.ts
-      description: Playwright E2E test verifying first-use automatic redirect to onboarding, sign-in with vault sync, pre-selected synced agents, and persistence of onboarding_completed
-      status: pending
+      file: electron-app/tests/e2e/onboarding-login-first.spec.ts
+      description: Electron E2E against a real ah server: the wizard opens on first use, signs in on Step 2 through the device grant and the vault pull, pre-selects the vault-synced agent without an import (offering Import only for the agent with a local login), offers only the local browser session the vault does not hold and migrates it without overwriting the synced one, and onboarding completion persists (`[onboarding].completed` in config.toml, the server's onboarding_completed and the next launch opening no wizard)
+      status: passing
 
 *** Implementation Details
     Bind the GUI wizard step list dynamically to `GET /api/onboard/status` and
     re-fetch `/api/onboard/status` and `/api/onboard/browser-profiles` as soon as
-    `GET /api/onboard/sign-in/status` reports `signed_in: true`, ensuring the
-    remaining step count and agent/browser skip flags update immediately in the
-    UI.
+    `GET /api/onboard/sign-in/status` reports `signedIn: true` (and, for the
+    skip flags, its `vaultSync` summary, which is absent until the post-sign-in
+    pull finishes), ensuring the remaining step count and agent/browser skip
+    flags update immediately in the UI.
+
+    Progress (2026-11-08, implementation agent; GUI work not started):
+    - Prerequisite closed: `GET /api/onboard/browser-profiles` now reports
+      `already_synced` for each service (`ServiceInfo` in
+      `crates/ah-rest-server/src/handlers/onboard.rs`), covered by
+      `vault_sync::test_browser_profiles_reports_already_synced_for_each_service`
+      in `crates/ah-rest-server/tests/onboard_api_test.rs`. The issue
+      `issues/2026-11-07-onboard-browser-profiles-drops-already-synced-from-each-service.org`
+      is resolved (deleted).
+    - Blocked on a decision: the files this milestone names
+      (`webui/app/src/routes/onboarding.tsx`, its test and
+      `webui/e2e-tests/tests/onboarding-flow.spec.ts`) are the commercial
+      post-sign-up organization wizard (Create Organization -> Choose Plan ->
+      Invite Team, `platform/src/onboarding/OnboardingWizard.tsx`, Platform
+      Commercial M3), not machine onboarding; nothing in `webui/` calls
+      `/api/onboard/*`. The GUI wizard this milestone reorders is the Electron
+      one (`electron-app/src/main/onboarding-wizard/`,
+      `electron-app/src/renderer/onboarding/`), which User-Onboarding.md § GUI
+      Onboarding names and whose tests are Playwright (`unit` and `electron`
+      projects), not Vitest. Which wizard M5 targets, and where its named
+      tests live, needs a human decision.
+
+    As built (implementation, 2026-11-12):
+    - Plan: `step-plan.ts` (new, pure) holds `STEP_ORDER`, `computeStepPlan`,
+      `mergeStepPlan`, `nextStepIn` / `previousStepIn` / `stepNumberIn` and
+      `planWizardSteps`. `WizardState` persists the plan (`steps`) and
+      `askConnect`; `WizardStateManager` navigates by it and the renderer's
+      header numbers by it, so the two can no longer disagree (known defect:
+      `getCurrentStepNumber` and the renderer's `stepNumber()` skipped the
+      connect and run-modes steps). `askConnect` is decided once per run, and
+      a re-read re-decides only steps still ahead of the current one. Back
+      passes over a successful connect step.
+    - Connect: `pollSignIn` (`vault-sync-steps.ts`) polls the sign-in status
+      through `wizard:sign-in-status` (known defect: it was never polled),
+      reports the waiting and syncing phases, and ends on `vaultSync`, the
+      approval bound, the sync bound or Cancel. The main process records
+      `signedIn` and the vault summary as soon as they are known.
+      `wizard:sign-in` no longer records `signedIn` from the device-code
+      prompt, which never carries it. A status without `platformConnection`
+      (no onboarding backend, sign-in refused) does not offer the step.
+    - Agents: `agentRowView` decides badges and actions; Import only for
+      `system-importable` (known defect: it was offered for every installed,
+      unauthenticated agent), Authenticate for installed agents Agent Harbor
+      holds nothing for. `initialAgentSelection` / `mergeAgentSelection`
+      pre-select held agents and keep deselections on re-read.
+    - Browser step: `browser-migration-screen.tsx` (new) over
+      `browserProfilesToOffer`; `wizard:migrate-cookies` and
+      `wizard:reauth-provider` IPC and `WizardApiClient.browserProfiles` /
+      `migrateCookies` / `reauthProvider` are new. A server that cannot list
+      browser profiles skips the step.
+    - Renderer: navigation now returns the persisted state, so the
+      completion screen lists the agents Agent Harbor saved (it showed none
+      after a selection, because the renderer kept its first copy); the
+      completion screen reports the account and the vault, marks synced
+      agents, and stays open with the reason if completion is not recorded.
+      The welcome text and the connect step's title and buttons follow
+      § GUI Step 1 and Step 2.
+    - Spec amended (`specs/User-Onboarding.md`, listed under Spec Changes).
+    - Tests. Unit: the named test plus seven focused ones in
+      `login-first-wizard.test.ts`. E2E: `onboarding-login-first.spec.ts`
+      drives the wizard's own screens against a real `ah server`; the other
+      machine's vault and its sealed Claude Code login are made and pushed by
+      the real `ah credentials init` / `mint --from-stdin` / `push`; the
+      device grant and vault relay are a TypeScript stand-in
+      (`tests/helpers/vault-relay-stand-in.ts`, the twin of the Rust suites'),
+      justified in the e2e file's header. `tests/helpers/ah-server.ts` gained a
+      `root` option so a test can stage the wrapped vault key and an agent
+      shim before the server starts. No existing test was changed.
+    - Not built: the provider-auth `BrowserWindow` of § Provider Auth Windows
+      (Authenticate relies on the backend's `BROWSER` wrapper), and Step 8
+      (Manager Name & Voice, planned in its own section).
+    - Verification run (2026-11-12), each inside `./scripts/nix-env.sh -c`
+      with `LD_PRELOAD` and `AH_STATIC_SYSCALL_INTERCEPTION_METHOD` unset, on
+      the final tree after `just electron-build-webui
+      electron-build-mock-server`, `build:dev` and `cargo build -p ah-cli
+      --bin ah`:
+      - `yarn workspace agent-harbor-gui playwright test --project=unit
+        src/main/onboarding-wizard/__tests__/`: 13 passed (the named test
+        among them).
+      - `./scripts/xvfb-run-test.sh yarn workspace agent-harbor-gui
+        playwright test --project=electron tests/e2e/onboarding-wizard.spec.ts
+        tests/e2e/onboarding-fleet-connect.spec.ts
+        tests/e2e/onboarding-login-first.spec.ts`: 9 passed (the named e2e
+        among them).
+      - The whole `unit` project: 1327 passed, 4 failed, 1 flaky, 25 skipped.
+        The four (`automation-rpc.test.ts` cookie priming x2,
+        `background-process-problems.test.ts` SIGABRT,
+        `release-build-recipes.test.ts`) fail identically on the base tree
+        with this change stashed.
+      - `yarn workspace agent-harbor-gui run type-check`: only the two
+        errors in the untouched
+        `src/main/browser-automation/adapters/__tests__/chat-history-gemini.test.ts`.
+        `run lint`: clean. `prek run --files` on every changed file: passed.
+      - `just test-rust-package-focused ah-rest-server -E
+        'binary(onboard_api_test)'`: 14 passed (no Rust changed).
+
+    Review (2026-11-12, review agent):
+    - Named tests verified: both exist under their milestone names, neither is
+      skipped, `fixme`d or `only`, and each asserts real effects. The unit test
+      drives the functions `WizardStateManager` persists and navigates by,
+      with REST bodies shaped as `handlers/onboard.rs` serializes them. The
+      e2e runs the real `ah server` and the real `ah credentials init` / `mint`
+      / `push`, and checks the first-use auto-launch (no click opens the
+      wizard), the next launch opening none, and the completion on the
+      server, in the GUI's store and (added in review) as
+      `[onboarding].completed = true` in `config.toml` on disk. Every stand-in
+      (device grant and vault relay, agent shims, the shared wrapped UMK, and
+      the review's Chromium cookie databases) is justified in the e2e file's
+      header, and the relay's in its own header.
+    - The rule "Connect is not offered without `platformConnection`" is the
+      server's documented meaning, not a device to keep the mock-server specs
+      unchanged: `get_status` leaves the block out "rather than defaulted"
+      precisely so a wizard does not show a sign-in step it cannot judge, and
+      every sign-in endpoint answers 501 without a backend. It does also keep
+      `onboarding-wizard.spec.ts` (mock server, no block) passing unchanged:
+      the old code offered Connect there too, but only after Agent Setup,
+      which that spec never passes, while login-first without the rule would
+      put a sign-in that cannot work at Step 2 of every mock-server run. The spec amendment and the `asksConnect` comment
+      said the block's absence means "no onboarding backend" only; review
+      corrected both (the server also omits it when it cannot resolve the
+      connection).
+    - Browser-step coverage: the milestone's e2e text did not require the
+      browser step, but the screen, its IPC and `WizardApiClient`'s two new
+      browser calls had no test at all. Review extended the named e2e: the
+      other machine pushes a managed `default` profile holding a Claude
+      session, this machine's local Chrome holds a Claude and a ChatGPT
+      session (Chromium `Cookies` databases written with `node:sqlite` in the
+      schema `ChromiumCookieStore` creates), and Codex has a local
+      `~/.codex/auth.json`. The e2e now checks Step 5 of 6 offers only ChatGPT
+      with the "(Claude already synced from vault ✓)" note and nothing chosen
+      up front, migrates "1 cookie", keeps its number, and the managed
+      profile ends with the vault's Claude session and the local ChatGPT one;
+      on Step 4 Codex is offered Import and not pre-selected. The
+      omission of the step when every session is synced stays a unit check.
+    - Fixes:
+      - Defect (medium), `connect-account-screen.tsx`: Cancel followed by a
+        new "Sign in" reset the shared `cancelled` flag, so the abandoned
+        poll loop (asleep between polls) resumed beside the new one, and its
+        `finally` cleared the new attempt's "Syncing…". Each attempt now has
+        a number and the wait belongs to the newest only.
+      - Defect (low), `initialAgentSelection`: going Back to the agent step
+        after confirming it re-ticked a synced agent the user had unticked
+        (§ GUI Step 6 Behavior 3). A selection the run's agent step already
+        confirmed now stands (unit test extended).
+      - Spec (`User-Onboarding.md` § Wizard Flow): the reason the block can be
+        absent, as above; § GUI Onboarding Tests and the e2e description here
+        name the browser step and the `config.toml` record.
+    - Amendments judged faithful, none widening scope beyond the operator's
+      decision: Step 8 noted as not built (counts one lower); the bounded
+      poll (10 min approval, 30 s pull) and its "Syncing" state; K counting
+      browser profiles; a `vaultSync.error` shown as a warning;
+      `system-importable` agents selectable but not pre-selected (matches
+      `detect_agents_in`, which reports them `authenticated`); Authenticate
+      with account and profile `default` (the TUI's `a`); the browser step
+      choosing nothing up front; a failed completion keeping the wizard open.
+      Not built and recorded above: the provider-auth `BrowserWindow`.
+    - Pre-existing failures verified on a clean tree (everything stashed, HEAD
+      1909ba6abc9): the three unit files gave 4 failed, 176 passed, exactly
+      the four this milestone lists, each failing all three attempts; `run
+      type-check` gave the same two `chat-history-gemini.test.ts` errors. The
+      cookie-priming pair is recorded in
+      `issues/2026-11-03-seven-automation-rpc-cookie-priming-tests-fail-on-macos-because-they-expect-linux-only-priming.org`
+      and the type errors in
+      `issues/2026-11-03-the-electron-type-check-fails-on-two-possibly-null-indexes-in-chat-history-gemini-test.org`;
+      the other two are filed separately.
+    - Verification after rebasing onto origin/agents (each item below ran on
+      35cbba86112, 49c931b61b5 and 8d031848ce9, except the whole `unit`
+      project and `prek`, run on 35cbba86112 only; the last rebase, onto
+      17398286e6f, brought no Electron, onboarding or credential change), on the
+      final tree after `cargo build -p ah-cli --bin ah`, `just
+      electron-build-webui electron-build-mock-server` and `build:dev`, each
+      inside `./scripts/nix-env.sh -c` with `LD_PRELOAD` and
+      `AH_STATIC_SYSCALL_INTERCEPTION_METHOD` unset:
+      - `--project=unit src/main/onboarding-wizard/__tests__/`: 13 passed.
+      - `./scripts/xvfb-run-test.sh ... --project=electron` over
+        `onboarding-wizard.spec.ts`, `onboarding-fleet-connect.spec.ts` and
+        `onboarding-login-first.spec.ts`: 9 passed.
+      - `run type-check`: only the two `chat-history-gemini.test.ts` errors.
+        `run lint`: clean.
+      - `just test-rust-package-focused ah-rest-server -E
+        'binary(onboard_api_test)'`: 14 passed.
+      - The whole `unit` project: 1328 passed, 4 failed (the four above), 25
+        skipped. `prek run --files` on every changed file: passed.
 
 *** Key Source Files
-    - webui/app/src/routes/onboarding.tsx - WebUI onboarding route shell
-    - webui/app/src/routes/__tests__/onboarding.test.tsx - Onboarding unit tests
-    - webui/e2e-tests/tests/onboarding-flow.spec.ts - Playwright E2E onboarding test suite
+    - electron-app/src/main/onboarding-wizard/step-plan.ts - Login-first step plan, navigation and step numbering
+    - electron-app/src/main/onboarding-wizard/vault-sync-steps.ts - Sign-in polling, vault-sync wording, agent badges and pre-selection, browser offers
+    - electron-app/src/main/onboarding-wizard/wizard-state.ts - Persisted wizard state and its plan
+    - electron-app/src/main/onboarding-wizard/wizard-window.ts - Wizard IPC (sign-in status, migrate-cookies, reauth-provider)
+    - electron-app/src/main/onboarding-wizard/wizard-api-client.ts - REST client for the onboarding endpoints
+    - electron-app/src/renderer/onboarding/app.tsx - Wizard shell and header
+    - electron-app/src/renderer/onboarding/connect-account-screen.tsx - Step 2 sign-in, polling and confirmation
+    - electron-app/src/renderer/onboarding/agent-setup-screen.tsx - Step 6 badges, import and authenticate
+    - electron-app/src/renderer/onboarding/browser-migration-screen.tsx - Step 7 browser session migration
+    - electron-app/src/renderer/onboarding/completion-screen.tsx - Completion with the account and vault summary
+    - electron-app/tests/helpers/vault-relay-stand-in.ts - Device grant and vault relay stand-in for the e2e
+    - electron-app/tests/helpers/ah-server.ts - Real `ah server` harness (new `root` option)
+
+** M6: `ah enroll` folded into `ah login`
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M0
+   :complexity: large
+   :END:
+
+   Operator decision of 2026-11-04: `ah enroll` is retired and every
+   capability it has moves to `ah login` (CLI/login.md § Planned Changes),
+   so one command connects a machine to a server, interactively or
+   unattended.
+
+*** Deliverables
+    - [x] ah login takes the unattended forms: --bootstrap-token[-file], the identity-provider options, --fleet-url, --unless-enrolled; a bootstrap token against a hub with an automatic enrollment promotes it, as ah enroll install does. --api-key-file stays the OSS sign-in only; the unattended form refuses it (the API-key mint was removed in favor of daemon-owned headless enrollment, Self-Hosted-Fleet.md §3.2).
+    - [x] ah login list, status, pause, resume, set-default, reload and share --team manage enrollments; ah logout --enrollment <NAME> removes an operator enrollment and wipes its identity; ah login service controls the enrollment service unit, gated by the ah-enroll-admin group.
+    - [x] ah login status reports each enrollment's dialed address, connection attempt and identity expiry, and answers automatic enrollments from the daemon that owns them.
+    - [x] The NixOS ah-enrollment-daemon module and its fleet test use ah login (bootstrapTokenFile enrollments; the apiKeyFile option was removed).
+    - [x] Remove ah enroll; update CLI/login.md, CLI/server.md, Executor-Enrollment.md and every spec, doc and test that names it (about 111 occurrences in 16 specs).
+
+*** Spec Changes
+    - spec: specs/CLI/login.md
+      sections: Planned Changes; ah login; Unattended enrollment and enrollment management; ah logout
+      summary: Every ah enroll capability moves to ah login, with a mapping from each old form to its new one. Phase A specified the unattended form, the enrollment subcommands, ah login status and ah logout --enrollment; the merge with the API-key enrollment work added --api-key-file to the unattended form (later removed: headless enrollment with an API key belongs to the per-user daemon). Phase B2 marks the move implemented (ah enroll removed), keeps the mapping as a migration table, keeps the --server to --hub rename planned, lists every flag and subcommand in the ah login and ah logout synopses, and takes over the option semantics CLI/server.md § ah enroll used to hold.
+      commits: ef995810a6 376f45c89a 91ad0b39fb 8217ebae18 5a8c3c818f
+      approval: approved 2026-11-04 by operator (decision given in session; the new names are a proposal)
+    - spec: specs/CLI/server.md
+      sections: ah enroll; ah server remote-tasks; ah server enrollment-agent; ah executors mint-token; ah executor enroll
+      summary: ah enroll is noted as available through ah login (phase A), then replaced by a pointer to CLI/login.md (phase B2); the other sections name the ah login forms.
+      commits: 91ad0b39fb 5a8c3c818f
+      approval: approved 2026-11-04 by operator (the ah enroll to ah login decision; this applies it)
+    - spec: specs/Executor-Enrollment.md
+      sections: 2.3 Data-driven enrollment management; 2.3.1; 2.3.2; 2.4.4; 3.7; SPIRE example
+      summary: Promotion through ah login, the unused-token rule and the daemon hand-over (phase A, 2.4.4); every operator command is the ah login or ah logout --enrollment form, and § 2.3 is titled for ah login (phase B2).
+      commits: 91ad0b39fb 5a8c3c818f
+      approval: approved 2026-11-04 by operator (the ah enroll to ah login decision; this applies it)
+    - spec: specs/Fleet-Observability.md
+      sections: 4.2
+      summary: ah login status answers automatic enrollments through GetFleetEnrollments and reports the connection field (phase A); the note on ah enroll says it was folded into ah login (phase B2).
+      commits: 91ad0b39fb 5a8c3c818f
+      approval: approved 2026-11-04 by operator (Fleet-Observability decisions)
+    - spec: specs/Auto-Daemonization.md
+      summary: Names ah login status, ah login list and ah login service enable where ah enroll was named (phase B2).
+      commits: 5a8c3c818f
+      approval: editorial
+    - spec: specs/Self-Hosted-Fleet.md
+      sections: 3.2; 3.3
+      summary: The operator and declarative enrollment paths run the unattended ah login (phase B2). § 2's dated gap list keeps ah enroll.
+      commits: 5a8c3c818f
+      approval: editorial
+    - spec: specs/Credentials-Integration-Guide.md
+      summary: Every ah enroll install example is the unattended ah login with the same identity options, and ah enroll daemon enable is ah login service enable (phase B2). The examples drop the options neither command ever had (--api-key, --identity-vault-auth-method, --expected-server-id, --trust-bundle, --expected-server-san), the Vault example passes --identity-vault-token, and § 4.3 marks the k8s-projected-token provider planned.
+      commits: 5a8c3c818f
+      approval: editorial
+    - spec: specs/REST-Service/API.md
+      summary: Names ah login service set, the unattended ah login, ah login share and ah server bootstrap-from-carrier where ah enroll was named (phase B2).
+      commits: 5a8c3c818f
+      approval: editorial
+    - spec: specs/Configuration.md
+      summary: ah login service enable, and --state-dir on ah login and ah logout (phase B2).
+      commits: 5a8c3c818f
+      approval: editorial
+    - spec: specs/Cloud-VM-Base-Images.md
+      summary: The access group and post-boot enrollment name the ah login forms (phase B2).
+      commits: 5a8c3c818f
+      approval: editorial
+    - spec: specs/Cloud-VM-Bootstrap-Wire.md
+      summary: More enrollments are added with the unattended ah login (phase B2).
+      commits: 5a8c3c818f
+      approval: editorial
+    - spec: specs/User-Onboarding.md
+      summary: ah login status, and the sign-in test asserts no unattended ah login (phase B2).
+      commits: 5a8c3c818f
+      approval: editorial
+    - spec: specs/Platform-Login-and-Credential-Sync.md
+      summary: Names the unattended ah login where ah enroll was named (phase B2).
+      commits: 5a8c3c818f
+      approval: editorial
+    - spec: specs/Docs-Site-PRD.md
+      summary: The docs site documents ah login (signed in and unattended) instead of ah enroll (phase B2).
+      commits: 5a8c3c818f
+      approval: editorial
+    - spec: specs/Packaging.md
+      summary: The enrollment-daemon unit is activated by ah login service enable (phase B2).
+      commits: 5a8c3c818f
+      approval: editorial
+    - spec: specs/Repository-Layout.md
+      summary: ah-cli has no enroll subcommand; the enroll module backs ah login (phase B2).
+      commits: 5a8c3c818f
+      approval: editorial
+
+*** Verification
+    - test_name: test_login_m6_an_unattended_bootstrap_token_enrolls_the_host
+      file: crates/ah-cli/tests/login_enroll_m6.rs
+      description: ah login --bootstrap-token-file enrolls a host with no interactive sign-in, and a second run with --unless-enrolled changes nothing.
+      status: passing
+    - test_name: test_login_m6_api_key_file_is_only_a_sign_in
+      file: crates/ah-cli/src/login/enrollment.rs
+      description: ah login --api-key-file alone is the OSS sign-in, and the unattended form refuses it, so no unattended ah login mints a bootstrap token with an API key.
+      status: passing
+    - test_name: test_login_m6_an_enrollment_outlives_the_sign_in
+      file: crates/ah-cli/tests/login_enroll_m6.rs
+      description: An operator enrollment (ah login --bootstrap-token-file, including one promoted from an automatic row) stays connected after ah logout of the user's session, and ah logout --enrollment removes it.
+      status: passing
+    - test_name: test_login_m6_ah_enroll_is_unknown
+      file: crates/ah-cli/tests/login_enroll_m6.rs
+      description: ah enroll is an unknown command, and ah --help names ah login for enrollment.
+      status: passing
+    - test_name: just test-nixos-fleet-hub
+      description: The NixOS fleet hub test enrolls its executors through ah login.
+      status: passing
+
+*** Implementation Details
+    Phase A (91ad0b39fb) put the whole `ah enroll` surface on `ah login`,
+    running the same code. `LoginArgs` gained an optional subcommand
+    (`login::enrollment::LoginCommands`: `list`, `status`, `pause`, `resume`,
+    `set-default`, `reload`, `share`, `service`), the flattened
+    `OperatorEnrollmentArgs` (`--bootstrap-token[-file]`, `--fleet-url`,
+    `--unless-enrolled`, the `--identity-*` options), `--enrollment`,
+    `--default` and the location flags `--state-dir`/`--control-socket`.
+    Three forms are told apart after parsing, not by clap: a subcommand takes
+    no sign-in or unattended flag (`validate_subcommand`); any operator
+    option, `--enrollment` or `--default` selects the unattended form
+    (`is_unattended`), which refuses the sign-in flags
+    (`validate_unattended`) and then calls
+    `enroll::install_operator_enrollment`; everything else is the sign-in.
+    `--api-key-file` is only the OSS sign-in; the unattended form refuses it
+    (its earlier bootstrap-token mint was removed: headless enrollment with an
+    API key belongs to the per-user daemon, Self-Hosted-Fleet.md §3.2).
+    `AH_EXECUTOR_BOOTSTRAP_TOKEN` is read only by the unattended form, so an
+    ambient token never turns a sign-in into an operator enrollment. `ah logout --enrollment <NAME>` calls
+    `enroll::remove_enrollment`, which refuses an automatic row (signing out
+    removes those).
+
+    `ah login status` answers each row from the daemon that owns it: operator
+    rows from the enrollment-agent's control socket, automatic rows from the
+    per-user daemon over a new control-socket request,
+    `GetFleetEnrollments` (`ah-core::control_plane_wire`, served in
+    `ah-server::rpc`). Rows no daemon reports are printed from the registry
+    and the certificate on disk with `no_live_status`. Promotion of an
+    automatic row keeps its SVID; a bootstrap token given with it is left
+    unused (staging it would make the `Hello` name an executor the SVID was
+    not issued to), and the per-user daemon is told to drop the row's
+    connection loop so the enrollment-agent takes it over.
+
+    Phase B1 (ea9454bf45) removed `ah enroll` from the command tree. The
+    `crate::enroll` module stays as the registry layer behind `ah login` and
+    `ah logout --enrollment`. Every hint and message names its `ah login`
+    form, the NixOS `ah-enrollment-daemon` module runs
+    `ah login --server … --enrollment … --unless-enrolled` (with
+    `--bootstrap-token-file`) before each start, and the
+    fleet-connect guards flag the unattended `ah login` and the enrollment
+    subcommands as well as the retired `ah enroll`.
+
+    Phase B2 brought the specs and docs in line: every spec that named
+    `ah enroll` names the `ah login` form, CLI/server.md § ah enroll is a
+    pointer to CLI/login.md (which now holds the option semantics), and
+    CLI/login.md § Planned Changes records the move as implemented with the
+    old-to-new table kept for migration. The `--server` to `--hub` rename
+    (FOBS-AREQ16) was not part of M6 and stays planned. The docs site, the
+    `llms*.txt` copies and docs/Component-Architecture.md name the
+    `ah login` forms, and the platform repo's BYO executor setup command
+    (`platform/src/viewmodel/byo-executors-vm.ts`) runs the unattended
+    `ah login --server … --fleet-url … --enrollment … --default` instead of
+    `ah enroll install`. Open issues that named `ah enroll` carry a note
+    with the `ah login` form.
+
+    Left open, for a human decision:
+    issues/2026-11-08-login-unless-enrolled-never-promotes-a-same-named-automatic-enrollment.org.
+    `--unless-enrolled` returns before the promotion, so a declarative
+    enrollment that shares its name with a signed-in hub's automatic one
+    stays automatic, and `ah logout` then removes it.
+
+*** Key Source Files
+    - crates/ah-cli/src/login/enrollment.rs - The unattended form, the enrollment subcommands and their validation
+    - crates/ah-cli/src/login/mod.rs - LoginArgs: the three forms of ah login and their dispatch
+    - crates/ah-cli/src/logout.rs - ah logout --enrollment
+    - crates/ah-cli/src/enroll/mod.rs - Registry operations behind ah login: install_operator_enrollment (promotion, --unless-enrolled), remove_enrollment, status rendering
+    - crates/ah-cli/src/enroll/control_protocol.rs - Enrollment-agent status fields (connection, dialed address, attempt, identity expiry)
+    - crates/ah-core/src/control_plane_wire.rs - GetFleetEnrollments request and reply
+    - crates/ah-server/src/rpc/server.rs - The per-user daemon answers GetFleetEnrollments
+    - crates/ah-cli/src/fleet/mod.rs - Hand-over of a promoted automatic row from the per-user daemon
+    - nix/nixos-modules/ah-enrollment-daemon.nix - Declarative enrollments run the unattended ah login
+    - crates/ah-cli/tests/login_enroll_m6.rs - End-to-end tests of the unattended form, logout --enrollment and the removal of ah enroll
+    - specs/CLI/login.md - The ah login and ah logout contract
+    - platform/src/viewmodel/byo-executors-vm.ts - The hosted BYO executor setup command (platform repo)
+
+*** Modules to Study & Entry Points
+    - crates/ah-cli/src/enroll/mod.rs - EnrollCommands and DaemonCommands, the capabilities to move
+    - specs/Executor-Enrollment.md - § 2.3 operator enrollment, § 2.4 automatic enrollment
+    - nix/nixos-modules/ah-enrollment-daemon.nix - the declarative enrollments that use --unless-enrolled

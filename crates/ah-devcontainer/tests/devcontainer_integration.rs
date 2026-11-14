@@ -29,6 +29,7 @@
 //! exec/copy/stop coverage independent from the manager's start path when a
 //! test needs custom setup.
 
+use ah_process_output::ReliableOutput;
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -140,7 +141,7 @@ fn start_alpine_container(
             "sleep",
             "infinity",
         ])
-        .output();
+        .reliable_output();
 
     match &start_output {
         Ok(o) if o.status.success() => {

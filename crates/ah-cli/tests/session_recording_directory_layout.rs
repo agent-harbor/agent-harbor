@@ -34,6 +34,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableWaitWithOutput;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -87,7 +88,7 @@ fn run_with_timeout(mut cmd: Command, timeout: Duration) -> std::process::Output
             None => std::thread::sleep(Duration::from_millis(100)),
         }
     }
-    child.wait_with_output().expect("collect launcher output")
+    child.reliable_wait_with_output().expect("collect launcher output")
 }
 
 /// Every `.ahr` anywhere under `root`, sorted, so the assertions can be about
@@ -143,6 +144,13 @@ fn direct_launcher_records_terminal_stream_into_the_session_recording_directory(
     .current_dir(&workdir)
     .env("AH_HOME", &ah_home)
     .env("AH_CLAUDE_BINARY", &fake_agent)
+    // The stand-in needs no credential, but `ah`'s non-interactive Claude
+    // preflight refuses a launch it cannot authenticate. Without this the
+    // test passed only where the preflight found the developer's own login
+    // (on macOS, Claude Code's `Claude Code-credentials` Keychain item) and
+    // failed on a host whose login Keychain is locked or empty. A fixed,
+    // invalid key makes the launch independent of whoever runs it.
+    .env("ANTHROPIC_API_KEY", "sk-ant-not-a-real-key")
     // What an AH-spawned agent shell (a reviewer among them) is marked with; carried so this run takes the same
     // no-multiplexer, no-human-watching branches a reviewer does.
     .env("IN_AGENT_SHELL", "review")

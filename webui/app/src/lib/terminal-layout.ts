@@ -6,11 +6,11 @@
  *
  * The agent terminal is a **fixed grid** (cols×rows) taken from the recorded
  * `meta`/`RecResize` or the live `PtyResize` — the WebUI never resizes the
- * shared agent PTY to fit the browser. Instead, switching to the Terminal view
- * adapts the surrounding layout to the grid: it widens the center column and
- * collapses the files sidebar to make room, fit-scales or horizontally scrolls
- * when the grid is still too wide, and letterboxes when it is smaller. The prior
- * layout is restored on switch-back.
+ * shared agent PTY to fit the browser. The Terminal view fits the grid into the
+ * center column as the sidebars leave it: it renders 1:1 and letterboxes when
+ * the grid is smaller, fit-scales when it is somewhat wider, and horizontally
+ * scrolls when even the minimum scale does not fit. It never closes a sidebar
+ * (TDP-AREQ16).
  *
  * These are pure functions so the sizing policy is unit-testable without a DOM.
  */
@@ -30,10 +30,8 @@ export interface CellMetrics {
 export interface TerminalViewLayoutInput {
   grid: TerminalGrid;
   metrics: CellMetrics;
-  /** Total width available to the center column when both sidebars are shown. */
+  /** Width the center column has, with the sidebars as the viewer has them. */
   availableWidthPx: number;
-  /** Width reclaimed by collapsing the files sidebar. */
-  filesSidebarWidthPx: number;
   /** Chrome padding around the terminal grid (borders/gutters). */
   paddingPx?: number;
   /** Minimum readable scale before switching to horizontal scroll. */
@@ -44,8 +42,6 @@ export interface TerminalViewLayout {
   /** Natural 1:1 pixel width the grid wants (including padding). */
   gridWidthPx: number;
   gridHeightPx: number;
-  /** Whether the files sidebar should be collapsed to widen the center column. */
-  collapseFiles: boolean;
   /** The width the center column should request for the terminal. */
   desiredCenterWidthPx: number;
   /** Fit-scale factor in (0, 1]; 1 means render at 1:1. */
@@ -77,12 +73,10 @@ export function terminalPixelHeight(
 /**
  * Decide how the center column should accommodate the fixed terminal grid.
  *
- * Policy:
- *  - If the grid fits in the currently available width, render 1:1 (letterbox
- *    the leftover) and leave the sidebar as-is.
- *  - Otherwise collapse the files sidebar to reclaim width. If it now fits,
- *    render 1:1.
- *  - If still too wide, fit-scale down to `minScale`.
+ * Policy, within the width the center column has:
+ *  - If the grid fits, render 1:1 and letterbox the leftover.
+ *  - Otherwise fit-scale down to `minScale`, which is the least the terminal
+ *    may be shrunk to and still be readable.
  *  - If even `minScale` overflows, keep `minScale` and horizontally scroll.
  */
 export function computeTerminalViewLayout(input: TerminalViewLayoutInput): TerminalViewLayout {
@@ -92,12 +86,10 @@ export function computeTerminalViewLayout(input: TerminalViewLayoutInput): Termi
   const gridWidthPx = terminalPixelWidth(input.grid, input.metrics, paddingPx);
   const gridHeightPx = terminalPixelHeight(input.grid, input.metrics, paddingPx);
 
-  // Fits without touching the sidebar.
   if (gridWidthPx <= input.availableWidthPx) {
     return {
       gridWidthPx,
       gridHeightPx,
-      collapseFiles: false,
       desiredCenterWidthPx: gridWidthPx,
       scale: 1,
       letterbox: gridWidthPx < input.availableWidthPx,
@@ -105,31 +97,42 @@ export function computeTerminalViewLayout(input: TerminalViewLayoutInput): Termi
     };
   }
 
-  // Collapse the files sidebar to reclaim room.
-  const widthWithSidebarCollapsed = input.availableWidthPx + input.filesSidebarWidthPx;
-  if (gridWidthPx <= widthWithSidebarCollapsed) {
-    return {
-      gridWidthPx,
-      gridHeightPx,
-      collapseFiles: true,
-      desiredCenterWidthPx: gridWidthPx,
-      scale: 1,
-      letterbox: gridWidthPx < widthWithSidebarCollapsed,
-      scroll: false,
-    };
-  }
-
-  // Still too wide even with the sidebar collapsed: fit-scale down.
-  const rawScale = widthWithSidebarCollapsed / gridWidthPx;
-  const scale = Math.max(minScale, rawScale);
-  const scroll = rawScale < minScale;
+  const rawScale = input.availableWidthPx / gridWidthPx;
   return {
     gridWidthPx,
     gridHeightPx,
-    collapseFiles: true,
-    desiredCenterWidthPx: widthWithSidebarCollapsed,
-    scale,
+    desiredCenterWidthPx: input.availableWidthPx,
+    scale: Math.max(minScale, rawScale),
     letterbox: false,
-    scroll,
+    scroll: rawScale < minScale,
+  };
+}
+
+/** The terminal's font size. It is fixed: the browser never scales it (TDP-AREQ10). */
+export const TERMINAL_FONT_PX = 13;
+
+export interface ViewerGridInput {
+  /** The space the terminal may use (the pane's content box). */
+  widthPx: number;
+  heightPx: number;
+  /** The size of one cell at the fixed font. */
+  cellWidthPx: number;
+  cellHeightPx: number;
+}
+
+/**
+ * This viewer's size: the whole cells its pane holds at the fixed font, "like a
+ * real terminal" (operator, 2026-11-05: "the browser should not scale the font.
+ * The browser should compute effective size by keeping the fonts at a fixed
+ * size"). It is reported to the terminal sizing work, which sizes the agent's
+ * pty as the minimum over the active viewers. A pane with no size (hidden, or a
+ * warm page) has no viewer grid.
+ */
+export function viewerGridForPane(input: ViewerGridInput): TerminalGrid | null {
+  if (!(input.widthPx > 0) || !(input.heightPx > 0)) return null;
+  if (!(input.cellWidthPx > 0) || !(input.cellHeightPx > 0)) return null;
+  return {
+    cols: Math.max(1, Math.floor(input.widthPx / input.cellWidthPx)),
+    rows: Math.max(1, Math.floor(input.heightPx / input.cellHeightPx)),
   };
 }

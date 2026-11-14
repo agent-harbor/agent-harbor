@@ -42,6 +42,7 @@ import {
   type ListChatsOptions,
   type ChatSummary,
   type LoginStatus,
+  type VerifyLoginOptions,
 } from '../types.js';
 import {
   grokSelectors,
@@ -54,6 +55,13 @@ import {
   grokFeatureSelectors,
 } from './selectors.js';
 import { ChatError } from '../errors.js';
+import { voiceModeControlsFor } from '../../voice/providers.js';
+import {
+  PageVoiceSession,
+  type VoiceModeControls,
+  type WebVoiceSessionAdapter,
+  type WebVoiceSessionOptions,
+} from '../../voice/web-voice-session.js';
 
 /**
  * Options for Grok image generation.
@@ -123,7 +131,7 @@ export interface GrokService {
  * This adapter automates the Grok web interface at https://grok.com
  * for prompt submission, response streaming, and conversation management.
  */
-export class GrokAdapter extends ChatServiceAdapter implements GrokService {
+export class GrokAdapter extends ChatServiceAdapter implements GrokService, WebVoiceSessionAdapter {
   /** Unique service identifier */
   readonly serviceId = 'grok';
 
@@ -236,6 +244,27 @@ export class GrokAdapter extends ChatServiceAdapter implements GrokService {
     return grokSelectors.responseContainer;
   }
 
+  // ==========================================================================
+  // Voice mode (WebVoiceSessionAdapter, specs/Voice-Backend-System.md)
+  // ==========================================================================
+
+  /**
+   * How to drive this service's web voice mode. The selectors are not yet
+   * verified on a logged-in UI (`verification`); run `probeVoiceMode` first.
+   */
+  voiceModeControls(): VoiceModeControls {
+    return voiceModeControlsFor(this.serviceId);
+  }
+
+  /**
+   * Start a voice conversation on `frame` by clicking the voice-mode control.
+   * The browser must have been started by `launchVoiceBrowser` (fake
+   * microphone, muted output, audio tap installed before the page loaded).
+   */
+  startVoiceSession(frame: Frame, options?: WebVoiceSessionOptions): Promise<PageVoiceSession> {
+    return PageVoiceSession.start(frame, this.voiceModeControls(), options);
+  }
+
   messageSelector(role: MessageRole): Selector {
     switch (role) {
       case MessageRole.User:
@@ -272,12 +301,20 @@ export class GrokAdapter extends ChatServiceAdapter implements GrokService {
    * Checks for X (Twitter) authentication indicators (profile image) or
    * logged-out indicators (sign-in links).
    *
+   * With `options.readOnly` the Terms of Service update gate (`/tos-gate`)
+   * is not answered: the page is reported as `unknown` with gate
+   * `terms_gate` (types.ts `VerifyLoginOptions`).
+   *
    * @param frame - The Playwright Frame containing the Grok UI
+   * @param options - `readOnly`: click nothing
    * @returns Login status indicating authenticated, not_authenticated, or unknown
    */
-  async verifyLogin(frame: Frame): Promise<LoginStatus> {
+  async verifyLogin(frame: Frame, options?: VerifyLoginOptions): Promise<LoginStatus> {
     const currentUrl = typeof frame.url === 'function' ? frame.url() : '';
 
+    if (currentUrl.includes('/tos-gate') && options?.readOnly) {
+      return { status: 'unknown', gate: 'terms_gate' };
+    }
     // Dismiss Grok's Terms of Service update gate (/tos-gate) when present
     if (currentUrl.includes('/tos-gate') && typeof frame.evaluate === 'function') {
       await frame
@@ -331,7 +368,7 @@ export class GrokAdapter extends ChatServiceAdapter implements GrokService {
         if (hasGrokSession) {
           await frame.goto('https://grok.com', { waitUntil: 'domcontentloaded' });
           await new Promise(resolve => setTimeout(resolve, 2000));
-          return this.verifyLogin(frame);
+          return this.verifyLogin(frame, options);
         }
       } catch {
         // Ignore fallback navigation errors

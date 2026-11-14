@@ -57,7 +57,7 @@ use ah_credentials::enrollment::{
     validate_provider_scope,
 };
 
-use super::cdp_consent::CdpMintSettings;
+use super::cdp_consent::{BROWSER_ARGS_ENV, CdpMintSettings};
 use super::email_forwarding::{LoginMailboxEnrollment, resolve_client};
 use super::enroll_token::CdpSetupTokenMinter;
 
@@ -412,7 +412,18 @@ pub async fn run_enroll(
             .clone()
             .or_else(ChromiumLaunch::find_executable)
             .ok_or_else(|| anyhow!("no Chromium found; pass --browser <path>"))?;
-        let launch = ChromiumLaunch::new(executable, user_data_dir, window);
+        let mut launch = ChromiumLaunch::new(executable, user_data_dir, window);
+        // The same diagnostic and test knob as the consent mint's browser
+        // and `ah credentials login`'s (`specs/CLI/credentials.md`): extra
+        // shell-quoted switches, such as `--no-sandbox` in a container, or
+        // `--use-mock-keychain` where a test must keep a macOS Chromium off
+        // the login Keychain. Nothing is added without it.
+        launch.extra_args = match std::env::var(BROWSER_ARGS_ENV) {
+            Ok(value) => shell_words::split(&value).with_context(|| {
+                format!("{BROWSER_ARGS_ENV} is not a valid shell-quoted argument list")
+            })?,
+            Err(_) => Vec::new(),
+        };
         let browser = tokio::task::spawn_blocking(move || CdpBrowser::launch(&launch))
             .await
             .context("launch the enrollment browser")?

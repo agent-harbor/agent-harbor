@@ -58,7 +58,7 @@ use futures::future::BoxFuture;
 use serde_json::Value;
 
 use super::capture::CaptureSession;
-use super::injection::{InjectionError, UpstreamCredentialSource};
+use super::injection::{InjectionError, RemoteAccounts};
 use crate::mitm::{MitmCapture, UpstreamHeaders, UpstreamRefusal, UpstreamRequestHooks};
 
 /// Error code: a request to an auth host that is neither a placeholder
@@ -347,7 +347,10 @@ pub(crate) fn rewrite_discovery(mut document: Value, issuer_host: &str) -> Value
 /// the proxy ([`UpstreamRequestHooks::answer_locally`]); none is forwarded.
 pub(crate) struct AuthHostHooks {
     session: Arc<CaptureSession>,
-    credentials: Arc<dyn UpstreamCredentialSource>,
+    /// The proxy's accounts: the session's bound account is resolved
+    /// through them, so one removed or made inactive moves an unnamed
+    /// session here too (decision Q118).
+    accounts: Arc<RemoteAccounts>,
     device_id: String,
     issuers: Arc<IssuerUpstream>,
 }
@@ -355,13 +358,13 @@ pub(crate) struct AuthHostHooks {
 impl AuthHostHooks {
     pub(crate) fn new(
         session: Arc<CaptureSession>,
-        credentials: Arc<dyn UpstreamCredentialSource>,
+        accounts: Arc<RemoteAccounts>,
         device_id: String,
         issuers: Arc<IssuerUpstream>,
     ) -> Self {
         Self {
             session,
-            credentials,
+            accounts,
             device_id,
             issuers,
         }
@@ -381,8 +384,7 @@ impl AuthHostHooks {
     /// due), then a placeholder pair is returned. Only an account whose
     /// placeholder refreshes on `origin_host` is answered.
     async fn answer_placeholder_refresh(&self, origin_host: &str) -> UpstreamRefusal {
-        let selection = self.session.selection();
-        let credential = match self.credentials.resolve(&selection).await {
+        let credential = match self.accounts.bound_credential(&self.session).await {
             Ok(credential) => credential,
             Err(error) => {
                 tracing::info!(
@@ -473,8 +475,7 @@ impl AuthHostHooks {
         else {
             return refused("not a placeholder token");
         };
-        let selection = self.session.selection();
-        let credential = match self.credentials.resolve(&selection).await {
+        let credential = match self.accounts.bound_credential(&self.session).await {
             Ok(credential) => credential,
             Err(error) => return injection_refusal(&error),
         };
@@ -580,6 +581,16 @@ impl UpstreamRequestHooks for AuthHostHooks {
                          launch through the proxy again",
                     )
                 }
+                AuthRequest::Discovery | AuthRequest::Jwks
+                    if !self.accounts.source.settings().interventions.answer_auth =>
+                {
+                    refusal(
+                        403,
+                        super::injection::AUTH_ANSWERS_DISABLED,
+                        "the proxy host's configuration turns off its answers to the agent's \
+                         own auth requests (answer-auth = false)",
+                    )
+                }
                 AuthRequest::Discovery => {
                     self.answer_issuer_document(origin_host, target, true).await
                 }
@@ -637,12 +648,12 @@ impl UpstreamRequestHooks for AuthHostHooks {
         &'a self,
         _origin_host: &'a str,
         _status: u16,
-        _credential_generation: Option<u64>,
+        _attempt: crate::mitm::UpstreamAttempt<'a>,
     ) -> BoxFuture<'a, ()> {
         Box::pin(async {})
     }
 
-    fn record_exchange(&self, capture: &MitmCapture) {
+    fn record_exchange(&self, capture: &MitmCapture, _detour: Option<&str>) {
         self.session.record_exchange(capture, &self.account_label());
     }
 }

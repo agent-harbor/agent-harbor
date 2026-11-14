@@ -20,6 +20,9 @@
 //! - B6 — `stale_pid_file_is_replaced` and `live_pid_file_is_rejected`
 //! - B7 — `status_reports_running_then_not_running`
 
+#[path = "common/env_snapshot.rs"]
+mod env_snapshot;
+
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -55,6 +58,13 @@ impl TestEnv {
         std::fs::create_dir_all(&ah_home).expect("create AH_HOME");
         std::env::set_var("AH_HOME", &ah_home);
         std::env::set_var("AH_DAEMON_DB_PATH", ah_home.join("daemon.sqlite"));
+        // The daemon's enrollment reconciler keeps its registry under
+        // `$XDG_STATE_HOME/agent-harbor/enrollment-daemon` (else
+        // `~/.local/state/…`), which `AH_HOME` does not move: a daemon that
+        // lived long enough to reconcile wrote it into the developer's profile.
+        let state_home = tmp.path().join("xdg-state");
+        std::fs::create_dir_all(&state_home).expect("create XDG_STATE_HOME");
+        std::env::set_var("XDG_STATE_HOME", &state_home);
         let pid_file = tmp.path().join("daemon.pid");
         let control_sock = tmp.path().join("daemon.sock");
         Self {
@@ -66,7 +76,7 @@ impl TestEnv {
 
     fn serve_args(&self, idle_timeout: u64) -> ServeArgs {
         ServeArgs {
-            idle_timeout,
+            idle_timeout: Some(idle_timeout),
             daemon_child: false,
             pid_file: Some(self.pid_file.clone()),
             control_sock: Some(self.control_sock.clone()),
@@ -220,8 +230,9 @@ async fn wait_for_control_endpoint_gone(path: &Path, timeout: Duration) -> bool 
 
 /// B1 + B2: PID file is written atomically with the documented shape.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn pid_file_is_atomic_and_well_formed() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new();
     let args = env.serve_args(60);
 
@@ -239,7 +250,16 @@ async fn pid_file_is_atomic_and_well_formed() {
     let raw = std::fs::read_to_string(&env.pid_file).expect("read PID file");
     let parsed: DaemonPidFile = serde_json::from_str(&raw).expect("parse PID file");
     assert_eq!(parsed.pid, std::process::id());
-    assert_eq!(parsed.version, env!("CARGO_PKG_VERSION"));
+    // The PID file's `version` is the payload identity every strict client
+    // compares with its own (f54d688f2c, `specs/Live-Upgrades.md` § Daemon
+    // identity), not the bare crate version: this daemon runs in-process, so
+    // it is the identity `own_payload_version` computes in this process.
+    assert_eq!(parsed.version, daemon::own_payload_version());
+    assert!(
+        parsed.version.starts_with(env!("CARGO_PKG_VERSION")),
+        "the identity starts with this build's version: {}",
+        parsed.version
+    );
     assert!(
         chrono::DateTime::parse_from_rfc3339(&parsed.started_at).is_ok(),
         "started_at must be RFC 3339, got: {}",
@@ -267,8 +287,9 @@ async fn pid_file_is_atomic_and_well_formed() {
 // pipe, which carries a security descriptor rather than a mode bit.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn control_socket_has_0600_permissions() {
+    let _env = env_snapshot::EnvSnapshot::take();
     use std::os::unix::fs::PermissionsExt;
     let env = TestEnv::new();
     let args = env.serve_args(60);
@@ -295,8 +316,9 @@ async fn control_socket_has_0600_permissions() {
 
 /// B4: idle timeout exit removes PID file and socket.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn idle_timeout_exit_cleans_pid_and_socket() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new();
     let args = env.serve_args(1);
 
@@ -365,8 +387,9 @@ async fn idle_timeout_exit_cleans_pid_and_socket() {
 // console control events) are covered by `ShutdownSignals` in the runtime.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn sigterm_triggers_graceful_shutdown() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new();
     let args = env.serve_args(60);
 
@@ -428,8 +451,9 @@ async fn sigterm_triggers_graceful_shutdown() {
 
 /// B6 (a): A pre-existing PID file pointing at a live PID makes startup fail.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn live_pid_file_is_rejected() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new();
     // A PID that is definitely alive. This used to be hardcoded to 1 ("init —
     // guaranteed alive on every Unix box"), which on Windows is not a running
@@ -447,7 +471,10 @@ async fn live_pid_file_is_rejected() {
         fleet: None,
         acp_sock: None,
         task_manager_sock: None,
+        database: None,
         build: None,
+        commit: None,
+        log_file: None,
     };
     write_pid_file_atomic(&env.pid_file, &bogus).expect("seed PID file");
 
@@ -473,8 +500,9 @@ async fn live_pid_file_is_rejected() {
 /// B6 (b): A pre-existing PID file with a dead PID is unlinked, daemon
 /// starts, and writes its own PID file.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn stale_pid_file_is_replaced() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new();
     std::fs::create_dir_all(env.pid_file.parent().unwrap()).unwrap();
     // Use a PID that's almost certainly not alive. `kill(2)` rejects
@@ -489,7 +517,10 @@ async fn stale_pid_file_is_replaced() {
         fleet: None,
         acp_sock: None,
         task_manager_sock: None,
+        database: None,
         build: None,
+        commit: None,
+        log_file: None,
     };
     write_pid_file_atomic(&env.pid_file, &stale).expect("seed stale PID file");
 
@@ -509,8 +540,9 @@ async fn stale_pid_file_is_replaced() {
 
 /// B7: `compute_status` + `render_status` distinguish running vs. not running.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn status_reports_running_then_not_running() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new();
     let args = env.serve_args(60);
 
@@ -551,7 +583,9 @@ async fn status_reports_running_then_not_running() {
 
 /// Sanity-check that `daemon::resolve_pid_file_path` honors the env var.
 #[test]
+#[serial_test::serial(env)]
 fn env_var_overrides_pid_file_path() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let dir = tempfile::tempdir().unwrap();
     let target = dir.path().join("custom.pid");
     let prev = std::env::var("AH_DAEMON_PID_FILE").ok();

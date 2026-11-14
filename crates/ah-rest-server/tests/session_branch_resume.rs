@@ -209,6 +209,7 @@ fn task_request(
         origin: None,
         sub_session_launch: None,
         priority: None,
+        allowed_tools: None,
     }
 }
 
@@ -428,7 +429,7 @@ async fn a_branch_of_a_resumable_agent_resumes_the_seeded_session() -> anyhow::R
         log.record(format!("{name}: config {config:?}"));
         assert!(config.resume_mode, "{name}");
         assert_eq!(config.workspace_path, workspace, "{name}");
-        let args = config.to_cli_args();
+        let args = config.to_cli_args().unwrap();
         let target = resume_target(&agent_type, &args)
             .unwrap_or_else(|| panic!("{name}: resume arguments in {args:?}"));
         // Qwen resumes by the session ID its file is named after.

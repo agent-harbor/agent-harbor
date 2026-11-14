@@ -1,0 +1,9 @@
+---
+source: crates/ah-tui/tests/snapshot_session_viewer_scrollback_cap.rs
+expression: "content_rows(&frame(&mut vm)).join(\"\\n\")"
+---
+line 30
+MARKER-PAST-CAP
+$ echo next
+NEXT-LINE
+$

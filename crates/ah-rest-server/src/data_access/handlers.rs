@@ -492,6 +492,116 @@ pub async fn end_step_up(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// `POST /api/v1/auth/step-up/clipboard-copy` body (SDS27). The UI reports
+/// **what** it copied — the conversation, the field, the byte length — never
+/// the value, which the daemon has no need to see.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ClipboardCopyRequest {
+    /// The conversation the revealed value came from.
+    pub conversation_id: String,
+    /// Which field was copied (`message`, `source-url`, `title`, …).
+    pub field: String,
+    /// The length in bytes of the copied value.
+    pub bytes: u64,
+}
+
+/// `POST /api/v1/auth/step-up/clipboard-copy` response: whether and when the
+/// clipboard will be cleared on this host.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipboardCopyAck {
+    /// Seconds until the daemon clears the clipboard, or `null` when this host
+    /// has no programmatic clear (the UI clears it itself).
+    pub clear_after_seconds: Option<u64>,
+}
+
+impl DataAccess {
+    /// Audit a revealed value copied to the clipboard and arm a
+    /// clear-after-timeout (SDS27). A copy is only possible while a step-up
+    /// grant lifts masking, so a caller without a live grant is refused: there
+    /// is no revealed value to copy. The audit record names the conversation,
+    /// the field and the byte count, never the value.
+    pub async fn clipboard_copy(
+        self: &Arc<Self>,
+        db: &ah_local_db::Database,
+        org_id: &str,
+        principal: &DataPrincipal,
+        request: ClipboardCopyRequest,
+    ) -> Result<ClipboardCopyAck, ServerError> {
+        let credential = human_credential(principal)?;
+        let (_, audit_principal, _) = identify(principal);
+        let now = Instant::now();
+        // The value is visible only while a grant lifts masking; without one
+        // there is nothing revealed to copy.
+        let grant = self.live_grant(&credential).ok_or_else(|| {
+            self.step_up_required(
+                HumanAccess::StepUp,
+                "copying a revealed value needs a live step-up grant".to_string(),
+            )
+        })?;
+        let scheduled = self.clipboard.arm(now);
+        let clear_scheduled = matches!(scheduled, super::clipboard::Scheduled::Clear { .. });
+        // The record first: a copy that cannot be audited is not acknowledged,
+        // like a read that cannot be audited is not served.
+        audit::append(
+            db,
+            org_id,
+            &audit_principal,
+            audit::AuditEntry {
+                verb: audit::VERB_CLIPBOARD,
+                resource: Some("clipboard-copy"),
+                outcome: PolicyDecisionOutcome::Allow,
+                reason_code: "clipboard-copy",
+            },
+            &audit::ClipboardDetail {
+                principal: audit_principal.clone(),
+                conversation: request.conversation_id,
+                field: request.field,
+                bytes: request.bytes,
+                clear_scheduled,
+                grant: Some(audit::AuditGrant {
+                    method: grant.method.as_str(),
+                    expires_at: grant.expires_at_unix(),
+                }),
+            },
+        )
+        .await
+        .map_err(|error| {
+            tracing::error!(error = %error, "could not audit a clipboard copy");
+            ServerError::ServiceUnavailable(
+                "the clipboard copy could not be recorded in the audit log".to_string(),
+            )
+        })?;
+        // Arm the clear in the background. A newer copy supersedes this one, so
+        // only the most recent revealed value is ever cleared.
+        if let super::clipboard::Scheduled::Clear { generation, due_at } = scheduled {
+            let access = Arc::clone(self);
+            tokio::spawn(async move {
+                let wait = due_at.saturating_duration_since(Instant::now());
+                tokio::time::sleep(wait).await;
+                access.clipboard.clear_if_due(generation, Instant::now());
+            });
+        }
+        Ok(ClipboardCopyAck {
+            clear_after_seconds: clear_scheduled.then(|| self.clipboard.timeout().as_secs().max(1)),
+        })
+    }
+}
+
+pub async fn clipboard_copy(
+    State(state): State<AppState>,
+    Extension(principal): Extension<DataPrincipal>,
+    Extension(tenant): Extension<TenantContext>,
+    Json(request): Json<ClipboardCopyRequest>,
+) -> ServerResult<Json<ClipboardCopyAck>> {
+    let ack = state
+        .data_access
+        .clipboard_copy(&state.db, &org_of(&tenant), &principal, request)
+        .await?;
+    Ok(Json(ack))
+}
+
 /// `PUT /api/v1/auth/step-up/passphrase`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

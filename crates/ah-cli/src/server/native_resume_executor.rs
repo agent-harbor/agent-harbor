@@ -111,6 +111,17 @@ pub(crate) async fn resume_native_here(
                 .to_string(),
         ));
     }
+    // The hub never recorded this session, so it holds no assembled prompt
+    // for it (Enabled-Practices EP2): one here is not something this path
+    // can deliver as the source ran with it, and running without it would
+    // drop instructions silently.
+    if request.prompt_snapshot.is_some() {
+        return Err(PullRpcError::prompt_snapshot_refused(
+            "resume_agent: a native session the hub never recorded has no assembled prompt to \
+             resume with; the request carries one"
+                .to_string(),
+        ));
+    }
     let agent = resumable_agent(&request.agent, executor)?;
     let subject = format!("native session {}:{native_session_id}", agent.as_str());
     require_agent_binary(agent, executor, &subject)?;
@@ -154,7 +165,8 @@ pub(crate) async fn resume_native_here(
         agent_binary(agent).to_string(),
         native_session_id,
         &launch,
-    );
+    )
+    .map_err(|error| refusal(RESUME_SOURCE_UNUSABLE_CODE, format!("{error:#}")))?;
     let workdir = resume_workdir()?;
     let recording = workdir.path().join("continuation.ahr");
     let output_log = workdir.path().join("agent-output.log");
@@ -172,6 +184,11 @@ pub(crate) async fn resume_native_here(
             argv: &argv,
             cwd: &cwd,
             follow_native_session: Some(&located.transcript),
+            // Resumed in place: its history before the resume is not in the
+            // continuation's recording, so the recorder does not list it and
+            // a later import still uploads it (Fleet-Session-Archive.md §3
+            // "Exclusions").
+            follow_in_place: true,
         },
         &recording,
         RecordOutput::File(output_log.clone()),

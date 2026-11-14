@@ -142,19 +142,18 @@ pub async fn create_snapshot(
     let label = build_label(session, event);
     let mut request = SnapshotRequest::from_workspace(&session.workspace.mount_path);
     request.label = Some(label.clone());
-    request.provider = parse_snapshot_provider(&session.workspace.snapshot_provider);
+    let Some(provider) = session_snapshot_provider(session) else {
+        debug!(
+            session_id = %session.id,
+            "Skipping auto snapshot: the session did not opt into continuous snapshots"
+        );
+        return Ok(None);
+    };
+    request.provider = provider;
     // Automatic snapshots are rollback points for a mutable session workspace,
     // not source-only checkpoints. New and ignored files must be retained so a
     // later diff or restore observes exactly what the agent observed.
     request.options = SnapshotOptions::all_files();
-
-    if matches!(request.provider, SnapshotProviderKind::Disable) {
-        debug!(
-            session_id = %session.id,
-            "Skipping auto snapshot because workspace snapshot provider is disabled"
-        );
-        return Ok(None);
-    }
 
     let Some(permit) = SnapshotPermit::begin(&session.id) else {
         debug!(
@@ -371,17 +370,30 @@ async fn build_diff_plan(
     })
 }
 
-fn parse_snapshot_provider(value: &str) -> SnapshotProviderKind {
+/// The provider a session's automatic (per-event) snapshots use, or `None`
+/// when the session did not opt into them.
+///
+/// Continuous snapshots are opt-in on every launch path
+/// (`specs/FS-Snapshots/FS-Snapshots-Overview.md` § "Continuous snapshots are
+/// opt-in"). A session opts in by naming a provider in its workspace
+/// `snapshot_provider`. The value REST requests carry there by default is a
+/// working-copy mode (`isolated`, `in_place`, …) or nothing; those, `auto` and
+/// `disable` all mean no automatic snapshots. They used to mean
+/// auto-detection, which on a ZFS host snapshotted the whole dataset under an
+/// in-place session's workspace after every tool event.
+pub fn session_snapshot_provider(session: &Session) -> Option<SnapshotProviderKind> {
+    parse_named_snapshot_provider(&session.workspace.snapshot_provider)
+}
+
+fn parse_named_snapshot_provider(value: &str) -> Option<SnapshotProviderKind> {
     match value.trim().to_ascii_lowercase().as_str() {
-        "" | "auto" => SnapshotProviderKind::Auto,
-        "zfs" => SnapshotProviderKind::Zfs,
-        "btrfs" => SnapshotProviderKind::Btrfs,
+        "zfs" => Some(SnapshotProviderKind::Zfs),
+        "btrfs" => Some(SnapshotProviderKind::Btrfs),
         "agentharborfs" | "agent_harbor_fs" | "agent-harbor-fs" => {
-            SnapshotProviderKind::AgentHarborFs
+            Some(SnapshotProviderKind::AgentHarborFs)
         }
-        "git" => SnapshotProviderKind::Git,
-        "disable" | "none" => SnapshotProviderKind::Disable,
-        _ => SnapshotProviderKind::Auto,
+        "git" => Some(SnapshotProviderKind::Git),
+        _ => None,
     }
 }
 
@@ -501,6 +513,7 @@ pub fn snapshot_for_file(session_id: &str, path: &Path) -> Option<SnapshotRef> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_process_output::ReliableOutput;
     use ah_repo::test_helpers::create_git_repo;
     use ah_rest_api_contract::{Session, SessionEvent};
     use serde_json::json;
@@ -566,7 +579,7 @@ mod tests {
             .args(args)
             .current_dir(repo)
             .env("GIT_TERMINAL_PROMPT", "0")
-            .output()
+            .reliable_output()
             .unwrap_or_else(|err| {
                 panic!(
                     "failed to execute git {args:?}: {err}; full log: {}",
@@ -729,7 +742,7 @@ mod tests {
             .args(["worktree", "list", "--porcelain"])
             .current_dir(shadow_repo)
             .env("GIT_TERMINAL_PROMPT", "0")
-            .output()
+            .reliable_output()
             .unwrap_or_else(|err| {
                 panic!(
                     "list the worktrees of {}: {err}; full log: {}",
@@ -798,6 +811,39 @@ leaked_readonly_mounts={leaked:?}"
                 log_path.display()
             ),
             None => panic!("diff event missing; full log: {}", log_path.display()),
+        }
+    }
+
+    /// D1: a REST session's automatic snapshots are opt-in. The defaults the
+    /// task handlers store (`isolated`, `in_place`), `auto`, `disable` and
+    /// nothing all mean off; only a named provider opts in. These values used
+    /// to map to auto-detection, which snapshotted the whole ZFS dataset under
+    /// an in-place session after every tool event.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn automatic_snapshots_need_a_named_provider() {
+        let log_path = write_test_log(
+            "automatic_snapshots_need_a_named_provider",
+            "REST auto-snapshot opt-in\n",
+        );
+        for (value, expected) in [
+            ("isolated", None),
+            ("in_place", None),
+            ("in-place", None),
+            ("", None),
+            ("auto", None),
+            ("disable", None),
+            ("git", Some(SnapshotProviderKind::Git)),
+            ("ZFS", Some(SnapshotProviderKind::Zfs)),
+        ] {
+            let mut session = test_session("opt-in", Path::new("/w"), &log_path);
+            session.workspace.snapshot_provider = value.to_string();
+            assert_eq!(
+                session_snapshot_provider(&session),
+                expected,
+                "{value:?}; full log: {}",
+                log_path.display()
+            );
         }
     }
 

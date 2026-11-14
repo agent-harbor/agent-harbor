@@ -500,7 +500,7 @@ out, detached, at the pinned commits.
 
 **Tracked branches.** ✓ Implemented by WA2. `track` declares the branches of the
 repository that the workspace event feed follows
-([Coordinator → What it is fed](Coordinator-Agent.md#what-it-is-fed)). It
+([Workspace Feed → What the feed carries](Workspace-Feed.md#what-the-feed-carries)). It
 affects neither the closure nor what is materialized. Each entry is a branch
 name, written without `refs/heads/` and valid under
 [`git check-ref-format --branch`](https://git-scm.com/docs/git-check-ref-format);

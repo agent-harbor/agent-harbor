@@ -11,6 +11,7 @@
 //! loop, which renders it into every reviewer's prompt
 //! (`ah-lib/loops/review-prompts.ts`).
 
+use ah_process_output::ReliableOutput;
 use anyhow::Context as _;
 use std::path::PathBuf;
 
@@ -117,7 +118,7 @@ pub(crate) fn changed_files(
 
 /// Run a git command and capture stdout.
 pub(crate) fn run_git(args: &[&str], pathspecs: &[PathBuf]) -> anyhow::Result<String> {
-    let output = git_command(args, pathspecs).output()?;
+    let output = git_command(args, pathspecs).reliable_output()?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         anyhow::bail!("git {} failed: {}", args.join(" "), stderr.trim());
@@ -147,7 +148,7 @@ pub(crate) fn git_command(args: &[&str], pathspecs: &[PathBuf]) -> std::process:
 pub(crate) fn git_repo_root() -> anyhow::Result<PathBuf> {
     let output = std::process::Command::new("git")
         .args(["rev-parse", "--show-toplevel"])
-        .output()
+        .reliable_output()
         .context("failed to run git rev-parse --show-toplevel")?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);

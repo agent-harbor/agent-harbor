@@ -52,6 +52,37 @@ pub struct SdkAuthContext {
     pub active_team_id: Option<String>,
     pub subject: String,
     pub role: String,
+    /// Who the server issued the token TO, when it was issued to one
+    /// execution rather than to a task's Manager or a REST caller
+    /// ([`SdkOrigin`]). Signed, so a caller can neither forge nor drop it.
+    pub origin: Option<SdkOrigin>,
+    /// The session whose launch the token was minted for
+    /// ([`SdkTokenClaims::session_id`]), when it was. Signed, but a consumer
+    /// still re-checks that the session belongs to [`Self::task_id`] in the
+    /// request's tenant before acting on it.
+    pub session_id: Option<String>,
+}
+
+/// The execution an SDK token was issued to.
+///
+/// Graph-Workflows GW4 (`specs/Graph-Workflows.md` §"Graph validation",
+/// recursion limits): the runtime bounds a run's nested-workflow path,
+/// including graphs started through commands and routers. A registered
+/// workflow command or router runs as a `workflow` operation, and the token
+/// its execution is given names that operation, so a run it starts is nested
+/// within the path that operation recorded (for a run's node, under that
+/// run), and an operation it creates records the same path — derived from
+/// this signed claim, never from anything the request says
+/// ([`crate::handlers::operations::caller_nesting`]). A token carrying an
+/// origin is also narrower than its role ([`refuse_outside_execution_scope`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum SdkOrigin {
+    /// The execution of one operation of the token's task.
+    Operation {
+        #[serde(rename = "operationId")]
+        operation_id: String,
+    },
 }
 
 /// JWT claims for a Manager SDK token.
@@ -71,6 +102,24 @@ pub struct SdkTokenClaims {
     #[serde(rename = "teamId", skip_serializing_if = "Option::is_none", default)]
     pub active_team_id: Option<String>,
     pub role: String,
+    /// The execution the token was issued to ([`SdkOrigin`]); absent on a
+    /// Manager's or a REST caller's token.
+    #[serde(rename = "origin", skip_serializing_if = "Option::is_none", default)]
+    pub origin: Option<SdkOrigin>,
+    /// The session whose launch the token was minted for
+    /// (`specs/Task-Orchestration-SDK.md` § "Authentication and scope", "The
+    /// session claim"): present only on a token the server mints for one
+    /// session's launch ([`SdkTokenIssuer::mint_session_launch_token`]),
+    /// absent on every other (a REST caller's, an `ah exec` workflow's, an
+    /// operation execution's). Covered by the token's HS256 signature like
+    /// every claim, so a holder can neither add, change nor drop it. It
+    /// grants nothing: `POST /api/v1/ask` reads it only to attribute a
+    /// completed deep-research brief to the session
+    /// (`specs/Public-Telemetry-Badges.md` § "Deep research briefs"), after
+    /// re-checking that the session belongs to this token's task and tenant.
+    /// `default` keeps every token minted before the claim existed verifying.
+    #[serde(rename = "sessionId", skip_serializing_if = "Option::is_none", default)]
+    pub session_id: Option<String>,
 }
 
 /// The environment variable that carries the deployment's SDK token signing
@@ -234,16 +283,82 @@ impl SdkTokenIssuer {
         org_id: Option<&str>,
         active_team_id: Option<&str>,
     ) -> Result<String, ServerError> {
-        let exp = chrono::Utc::now().timestamp() + self.ttl_secs;
-        let claims = SdkTokenClaims {
+        self.mint_claims(SdkTokenClaims {
             sub: format!("{role}:{task_id}"),
-            exp: exp as usize,
+            exp: 0,
             scope: SDK_SCOPE.to_string(),
             task_id: task_id.to_string(),
             org_id: org_id.map(str::to_string),
             active_team_id: active_team_id.map(str::to_string),
             role: role.to_string(),
-        };
+            origin: None,
+            session_id: None,
+        })
+    }
+
+    /// Mint the manager-scoped SDK token given to the launch of session
+    /// `session_id` of `task_id`: a [`Self::mint_manager_token_for_tenant`]
+    /// token that also carries the session claim
+    /// ([`SdkTokenClaims::session_id`]), so a deep-research ask made with it
+    /// is attributed to that session. Only a minter that launches one
+    /// specific session calls this; every other keeps minting without the
+    /// claim.
+    pub fn mint_session_launch_token(
+        &self,
+        task_id: &str,
+        org_id: Option<&str>,
+        session_id: &str,
+    ) -> Result<String, ServerError> {
+        if session_id.trim().is_empty() {
+            return Err(ServerError::Internal(
+                "a session-launch SDK token needs a session id".to_string(),
+            ));
+        }
+        self.mint_claims(SdkTokenClaims {
+            sub: format!("manager:{task_id}"),
+            exp: 0,
+            scope: SDK_SCOPE.to_string(),
+            task_id: task_id.to_string(),
+            org_id: org_id.map(str::to_string),
+            active_team_id: None,
+            role: "manager".to_string(),
+            origin: None,
+            session_id: Some(session_id.to_string()),
+        })
+    }
+
+    /// Mint the token the execution of operation `operation_id` of `task_id`
+    /// is given (Graph-Workflows GW4): task-scoped like any SDK token, carrying
+    /// `role` — the role the operation was created under, so the execution
+    /// acts with its creator's authority and no more — and its ORIGIN, the
+    /// operation, which the server reads to place any run the execution
+    /// starts under the run whose node it executes ([`SdkOrigin`]).
+    pub fn mint_operation_token(
+        &self,
+        task_id: &str,
+        role: &str,
+        org_id: Option<&str>,
+        operation_id: &str,
+    ) -> Result<String, ServerError> {
+        self.mint_claims(SdkTokenClaims {
+            sub: format!("operation:{operation_id}"),
+            exp: 0,
+            scope: SDK_SCOPE.to_string(),
+            task_id: task_id.to_string(),
+            org_id: org_id.map(str::to_string),
+            active_team_id: None,
+            role: role.to_string(),
+            origin: Some(SdkOrigin::Operation {
+                operation_id: operation_id.to_string(),
+            }),
+            session_id: None,
+        })
+    }
+
+    /// Sign `claims`, expiring this issuer's TTL from now.
+    fn mint_claims(&self, mut claims: SdkTokenClaims) -> Result<String, ServerError> {
+        let exp = chrono::Utc::now().timestamp() + self.ttl_secs;
+        claims.exp = exp as usize;
         encode(
             &Header::new(Algorithm::HS256),
             &claims,
@@ -568,15 +683,41 @@ pub fn manager_sdk_environment_for_tenant(
     ])
 }
 
+/// Build the manager SDK environment variables of the launch of session
+/// `session_id`: as [`manager_sdk_environment_for_tenant`], with the token
+/// carrying the session claim ([`SdkTokenIssuer::mint_session_launch_token`]).
+pub fn manager_sdk_environment_for_session_launch(
+    issuer: &SdkTokenIssuer,
+    task_id: &str,
+    org_id: Option<&str>,
+    session_id: &str,
+    sdk_base_url: &str,
+) -> Result<Vec<(String, String)>, ServerError> {
+    Ok(vec![
+        (
+            "AH_SDK_TOKEN".to_string(),
+            issuer.mint_session_launch_token(task_id, org_id, session_id)?,
+        ),
+        ("AH_SDK_BASE_URL".to_string(), sdk_base_url.to_string()),
+    ])
+}
+
 /// Resolve the SDK base URL to inject into manager/loop-driver processes.
 pub fn sdk_base_url_for_state(state: &AppState) -> Option<String> {
-    let port = state
-        .server_port
-        .or_else(|| std::env::var("AH_SERVER_PORT").ok().and_then(|s| s.parse().ok()))
-        .or_else(|| {
-            let port = state.config.bind_addr.port();
-            (port != 0).then_some(port)
-        })?;
+    match state.server_port {
+        Some(port) => Some(format!("http://127.0.0.1:{port}/api/v1")),
+        None => sdk_base_url_for_config(&state.config),
+    }
+}
+
+/// The SDK base URL of the server `config` describes, for processes it
+/// launches on its own host: `AH_SERVER_PORT`, else the configured bind port.
+/// `None` when neither names a port (a server bound to an ephemeral port).
+pub fn sdk_base_url_for_config(config: &crate::config::ServerConfig) -> Option<String> {
+    let port = std::env::var("AH_SERVER_PORT").ok().and_then(|s| s.parse().ok()).or_else(|| {
+        let port = config.bind_addr.port();
+        (port != 0).then_some(port)
+    })?;
     Some(format!("http://127.0.0.1:{port}/api/v1"))
 }
 
@@ -631,6 +772,8 @@ pub async fn sdk_auth_middleware(
         active_team_id: claims.active_team_id,
         subject: claims.sub,
         role: claims.role,
+        origin: claims.origin,
+        session_id: claims.session_id,
     });
     next.run(req).await
 }
@@ -690,6 +833,10 @@ async fn authorize_sdk_request(
         return Err(sdk_forbidden());
     };
 
+    if claims.origin.is_some() {
+        refuse_outside_execution_scope(method, rest)?;
+    }
+
     if let Some(verdict) = authorize_unscoped_sdk_path(method, rest) {
         return verdict;
     }
@@ -715,6 +862,52 @@ async fn authorize_sdk_request(
     Err(sdk_forbidden())
 }
 
+/// What a token issued to an operation's EXECUTION ([`SdkOrigin`]) may not do
+/// that a token of the same role otherwise could (Graph-Workflows GW4,
+/// `specs/Graph-Workflows.md` §"Workflow runs").
+///
+/// A registered workflow command or router acts within the run node it
+/// executes. Its token reaches what that needs — reading the task, creating
+/// and controlling operations, delivering wait events, starting and
+/// cancelling workflow runs (each role-gated as for any token) — and every
+/// operation or run it creates records its nested-workflow path
+/// ([`crate::handlers::operations::caller_nesting`]). What it may NOT do is
+/// put work into the task outside that path, or steer the work of others:
+///
+/// - spawn a sub-session (`POST /tasks/{id}/sub-sessions`) or branch one
+///   (`POST /sessions/{id}/branch`) — a session it needs is a `session`
+///   operation it creates (or a `session` node of a run it starts), which
+///   records its path like any operation;
+/// - replace the task graph (`PUT /tasks/{id}/graph`) or the loop state
+///   (`PUT /tasks/{id}/loop-state`) — the Manager's plan, not a node's;
+/// - change any session (`DELETE`, `pause`, `resume`, `stop`, `result`):
+///   on a session it may only read.
+///
+/// Minting a token and creating a task are out of reach of every SDK token
+/// already. Checked BEFORE the general allowlist, which never sees the
+/// claims; everything this lets through is still held to that allowlist.
+fn refuse_outside_execution_scope(method: &Method, rest: &str) -> Result<(), ServerError> {
+    let refused = if let Some((_, tail)) = parse_task_path(rest) {
+        matches!(
+            (method, tail),
+            (&Method::POST, "/sub-sessions") | (&Method::PUT, "/graph" | "/loop-state")
+        )
+    } else if parse_session_path(rest).is_some() {
+        method != Method::GET
+    } else {
+        false
+    };
+    if refused {
+        return Err(ServerError::Forbidden(format!(
+            "a workflow command's execution token cannot {method} {rest}: it may create \
+             operations and workflow runs, which inherit its nested-workflow path, but not \
+             spawn, branch or change a session directly, or replace the task's graph or loop \
+             state"
+        )));
+    }
+    Ok(())
+}
+
 /// The SDK routes that carry no task id in their path, and the methods each
 /// allows. `None` means `rest` is not one of them.
 ///
@@ -734,7 +927,65 @@ fn authorize_unscoped_sdk_path(method: &Method, rest: &str) -> Option<Result<(),
         "/sdk" => Some(allow_method(method, &[Method::GET])),
         "/manager/notifications" => Some(allow_method(method, &[Method::POST])),
         "/ask" => Some(allow_method(method, &[Method::POST])),
-        _ => None,
+        // An agent raises an approval request for an irreversible outward step
+        // and waits on it (APR-AREQ1). The handlers scope an SDK caller to its
+        // own task's requests.
+        "/approval-requests" => Some(allow_method(method, &[Method::GET, Method::POST])),
+        // An agent starts a first message from an agent mailbox to a new
+        // address and reads or delivers its own (EML-AREQ2). The handlers scope
+        // an SDK caller to its own task's requests. The organization's
+        // suppression list is a person's and stays out of reach.
+        "/email/outbound" => Some(allow_method(method, &[Method::POST])),
+        _ => rest
+            .strip_prefix("/approval-requests/")
+            .map(|tail| authorize_approval_request_tail(method, tail))
+            .or_else(|| {
+                rest.strip_prefix("/email/outbound/")
+                    .map(|tail| authorize_first_email_tail(method, tail))
+            }),
+    }
+}
+
+/// The routes under `/email/outbound/{id}` an SDK token reaches: reading the
+/// message and delivering it once approved. The id is one segment.
+fn authorize_first_email_tail(method: &Method, tail: &str) -> Result<(), ServerError> {
+    let (id, rest) = match tail.split_once('/') {
+        Some((id, rest)) => (id, Some(rest)),
+        None => (tail, None),
+    };
+    if id.is_empty() {
+        return Err(sdk_forbidden());
+    }
+    match rest {
+        None => allow_method(method, &[Method::GET]),
+        Some("deliver") => allow_method(method, &[Method::POST]),
+        Some(_) => Err(sdk_forbidden()),
+    }
+}
+
+/// The routes under `/approval-requests/{id}` an SDK token reaches: reading and
+/// withdrawing its own request, and `decision`, which no agent may use to
+/// approve (APR-AREQ2). `decision` is reachable on purpose: the handler
+/// refuses the agent's credential and audits the attempt on the request, which
+/// a gateway refusal here could not.
+fn authorize_approval_request_tail(method: &Method, tail: &str) -> Result<(), ServerError> {
+    // Only `{id}`, `{id}/decision` and `{id}/withdraw`; the id is one segment.
+    let (id, rest) = match tail.split_once('/') {
+        Some((id, rest)) => (id, Some(rest)),
+        None => (tail, None),
+    };
+    if id.is_empty() {
+        return Err(sdk_forbidden());
+    }
+    match rest {
+        None => allow_method(method, &[Method::GET]),
+        Some("decision" | "withdraw") => allow_method(method, &[Method::POST]),
+        // The agent's guarded actions on the request's prepared surface and the
+        // verification of a confirmation page (APR-AREQ3). The surface's handle
+        // and heartbeat (`surface`, `surface/heartbeat`) are a person's: the
+        // handle is full control of the page, payment fields included.
+        Some("surface/actions" | "surface/verify") => allow_method(method, &[Method::POST]),
+        Some(_) => Err(sdk_forbidden()),
     }
 }
 
@@ -791,6 +1042,11 @@ fn authorize_task_sdk_tail(method: &Method, tail: &str) -> Result<(), ServerErro
         // GW2: the wait-event buffer. Delivery is role-gated in
         // `handlers::operations`; listing is open to every session of the task.
         "/wait-events" => allow_method(method, &[Method::GET, Method::POST]),
+        // GW4: workflow-graph runs. Starting and cancelling are role-gated in
+        // `handlers::workflow_runs`; reading, listing and waiting are open to
+        // every session of the task.
+        "/workflow-runs" => allow_method(method, &[Method::GET, Method::POST]),
+        tail if tail.starts_with("/workflow-runs/") => authorize_workflow_run_tail(method, tail),
         "/milestones" => allow_method(method, &[Method::GET]),
         "/milestones/append" => allow_method(method, &[Method::POST]),
         tail if tail == "/context-files" || tail.starts_with("/context-files/") => allow_method(
@@ -826,6 +1082,22 @@ fn authorize_operation_tail(method: &Method, tail: &str) -> Result<(), ServerErr
     }
 }
 
+/// `/workflow-runs/{runId}[/action]`, checked like
+/// [`authorize_operation_tail`]: the shape and the method here, the id by the
+/// handler (an id `workflow_run_id` could not produce is a `404`).
+fn authorize_workflow_run_tail(method: &Method, tail: &str) -> Result<(), ServerError> {
+    let rest = tail.strip_prefix("/workflow-runs/").unwrap_or_default();
+    let (id, action) = split_first_segment(rest);
+    if id.is_empty() {
+        return Err(sdk_forbidden());
+    }
+    match action {
+        "" | "/wait" => allow_method(method, &[Method::GET]),
+        "/cancel" => allow_method(method, &[Method::POST]),
+        _ => Err(sdk_forbidden()),
+    }
+}
+
 fn authorize_session_sdk_tail(method: &Method, tail: &str) -> Result<(), ServerError> {
     match tail {
         // `readSession` is the durable counterpart to `subscribeEvents`.
@@ -843,7 +1115,10 @@ fn authorize_session_sdk_tail(method: &Method, tail: &str) -> Result<(), ServerE
     }
 }
 
-async fn session_belongs_to_task(
+/// Whether `session_id` is a session of `task_id` in `tenant_ctx`'s tenant:
+/// the list is read through the tenant, so a session another tenant owns is
+/// never found.
+pub(crate) async fn session_belongs_to_task(
     state: &AppState,
     tenant_ctx: &TenantContext,
     session_id: &str,
@@ -983,6 +1258,80 @@ mod tests {
         assert!(parse_session_path("/ask").is_none());
     }
 
+    // An agent starts a first email, reads it and delivers it once approved
+    // (EML-AREQ2); the suppression list is a person's.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn first_email_routes_are_the_agents_but_not_the_suppression_list() {
+        let allowed = |method: Method, rest: &str| {
+            authorize_unscoped_sdk_path(&method, rest).is_some_and(|result| result.is_ok())
+        };
+        assert!(allowed(Method::POST, "/email/outbound"));
+        assert!(!allowed(Method::GET, "/email/outbound"));
+        assert!(allowed(Method::GET, "/email/outbound/7"));
+        assert!(!allowed(Method::DELETE, "/email/outbound/7"));
+        assert!(allowed(Method::POST, "/email/outbound/7/deliver"));
+        assert!(!allowed(Method::GET, "/email/outbound/7/deliver"));
+        assert!(!allowed(Method::POST, "/email/outbound/"));
+        assert!(!allowed(Method::POST, "/email/outbound/7/other"));
+        assert!(!allowed(Method::GET, "/email/suppressions"));
+        assert!(!allowed(
+            Method::DELETE,
+            "/email/suppressions/dealer@example.test"
+        ));
+    }
+
+    // An agent raises an approval request, reads its own and withdraws it
+    // (APR-AREQ1). It reaches `decision` too, but only so that the handler can
+    // refuse the attempt and audit it (APR-AREQ2); capabilities are a
+    // person's to grant and stay out of reach.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn approval_request_routes_are_the_agents_to_raise_and_read() {
+        let allowed = |method: Method, rest: &str| {
+            authorize_unscoped_sdk_path(&method, rest).expect("known route").is_ok()
+        };
+        assert!(allowed(Method::POST, "/approval-requests"));
+        assert!(allowed(Method::GET, "/approval-requests"));
+        assert!(!allowed(Method::DELETE, "/approval-requests"));
+        assert!(allowed(Method::GET, "/approval-requests/7"));
+        assert!(!allowed(Method::POST, "/approval-requests/7"));
+        assert!(allowed(Method::POST, "/approval-requests/7/withdraw"));
+        assert!(!allowed(Method::GET, "/approval-requests/7/withdraw"));
+        assert!(allowed(Method::POST, "/approval-requests/7/decision"));
+        assert!(!allowed(Method::PUT, "/approval-requests/7/decision"));
+        assert!(!allowed(Method::POST, "/approval-requests/"));
+        assert!(!allowed(Method::POST, "/approval-requests/7/other"));
+        // The agent's guarded surface actions, but never the person's handle.
+        assert!(allowed(
+            Method::POST,
+            "/approval-requests/7/surface/actions"
+        ));
+        assert!(allowed(Method::POST, "/approval-requests/7/surface/verify"));
+        assert!(!allowed(
+            Method::GET,
+            "/approval-requests/7/surface/actions"
+        ));
+        assert!(!allowed(Method::GET, "/approval-requests/7/surface"));
+        assert!(!allowed(Method::POST, "/approval-requests/7/surface"));
+        assert!(!allowed(
+            Method::POST,
+            "/approval-requests/7/surface/heartbeat"
+        ));
+        // Capability policy and grants are a person's.
+        for path in [
+            "/capability-policy",
+            "/capability-policy/workspace",
+            "/capability-grants",
+            "/capability-grants/7/revoke",
+        ] {
+            assert!(
+                authorize_unscoped_sdk_path(&Method::POST, path).is_none(),
+                "{path}"
+            );
+        }
+    }
+
     // The mint route is the credential factory. An SDK token reaching it — even
     // one naming the very task in the path — could refresh itself past a
     // revocation, and any future loosening of the path-id comparison would
@@ -1082,6 +1431,67 @@ mod tests {
         assert!(authorize_task_sdk_tail(&Method::GET, &format!("{id}/wait/more")).is_err());
         assert!(authorize_task_sdk_tail(&Method::POST, &format!("{id}/delete")).is_err());
         assert!(authorize_task_sdk_tail(&Method::GET, "/operations/").is_err());
+        // GW4 workflow runs: the collection, one run, its wait and cancel;
+        // nothing else.
+        let run = "/workflow-runs/run_0123456789abcdef0123456789abcdef";
+        assert!(authorize_task_sdk_tail(&Method::POST, "/workflow-runs").is_ok());
+        assert!(authorize_task_sdk_tail(&Method::GET, "/workflow-runs").is_ok());
+        assert!(authorize_task_sdk_tail(&Method::DELETE, "/workflow-runs").is_err());
+        assert!(authorize_task_sdk_tail(&Method::GET, run).is_ok());
+        assert!(authorize_task_sdk_tail(&Method::POST, run).is_err());
+        assert!(authorize_task_sdk_tail(&Method::GET, &format!("{run}/wait")).is_ok());
+        assert!(authorize_task_sdk_tail(&Method::POST, &format!("{run}/cancel")).is_ok());
+        assert!(authorize_task_sdk_tail(&Method::GET, &format!("{run}/cancel")).is_err());
+        assert!(authorize_task_sdk_tail(&Method::POST, &format!("{run}/resume")).is_err());
+        assert!(authorize_task_sdk_tail(&Method::GET, "/workflow-runs/").is_err());
+    }
+
+    /// Graph-Workflows GW4: an execution's token creates operations and runs
+    /// (which inherit its nested-workflow path) and reads everything a token
+    /// of its role reads, but creates, changes or replaces no session, graph
+    /// or loop state — so nothing it starts escapes its path.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn an_execution_token_creates_only_what_inherits_its_path() {
+        let run = "/tasks/t-1/workflow-runs/run_0123456789abcdef0123456789abcdef";
+        let operation = "/tasks/t-1/operations/op_0123456789abcdef0123456789abcdef";
+        for (method, rest) in [
+            (Method::POST, "/tasks/t-1/operations".to_string()),
+            (Method::GET, "/tasks/t-1/operations".to_string()),
+            (Method::POST, format!("{operation}/cancel")),
+            (Method::POST, format!("{operation}/resume")),
+            (Method::POST, "/tasks/t-1/wait-events".to_string()),
+            (Method::POST, "/tasks/t-1/workflow-runs".to_string()),
+            (Method::POST, format!("{run}/cancel")),
+            (Method::GET, run.to_string()),
+            (Method::GET, "/tasks/t-1".to_string()),
+            (Method::GET, "/tasks/t-1/sessions".to_string()),
+            (Method::GET, "/tasks/t-1/graph".to_string()),
+            (Method::GET, "/tasks/t-1/loop-state".to_string()),
+            (Method::GET, "/sessions/s-1".to_string()),
+            (Method::GET, "/sessions/s-1/events".to_string()),
+            (Method::GET, "/sdk".to_string()),
+        ] {
+            assert!(
+                refuse_outside_execution_scope(&method, &rest).is_ok(),
+                "{method} {rest}"
+            );
+        }
+        for (method, rest) in [
+            (Method::POST, "/tasks/t-1/sub-sessions"),
+            (Method::PUT, "/tasks/t-1/graph"),
+            (Method::PUT, "/tasks/t-1/loop-state"),
+            (Method::POST, "/sessions/s-1/branch"),
+            (Method::POST, "/sessions/s-1/result"),
+            (Method::POST, "/sessions/s-1/pause"),
+            (Method::POST, "/sessions/s-1/resume"),
+            (Method::POST, "/sessions/s-1/stop"),
+            (Method::DELETE, "/sessions/s-1"),
+        ] {
+            let err = refuse_outside_execution_scope(&method, rest)
+                .expect_err(&format!("{method} {rest} is refused to an execution token"));
+            assert_eq!(err.into_response().status(), StatusCode::FORBIDDEN);
+        }
     }
 
     #[test]

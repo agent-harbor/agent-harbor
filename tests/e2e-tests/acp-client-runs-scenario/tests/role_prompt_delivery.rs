@@ -29,6 +29,7 @@
 //! the flag and absent without it. That makes the cell fail both when delivery
 //! breaks and when the probe stops discriminating.
 
+use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -303,7 +304,10 @@ fn scenarios_dir() -> PathBuf {
 fn init_git_workspace(workspace: &Path) -> Result<()> {
     std::fs::create_dir_all(workspace)?;
     let run = |args: &[&str]| {
-        std::process::Command::new("git").args(args).current_dir(workspace).output()
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(workspace)
+            .reliable_output()
     };
     let git_init = run(&["init"])?;
     if !git_init.status.success() {
@@ -328,7 +332,7 @@ fn init_git_workspace(workspace: &Path) -> Result<()> {
 /// M10's fourth-from-last deliverable, asserted where it can actually fail:
 /// `ah-lib/tests/role-prompt-capabilities.test.ts` proves every role prompt
 /// carries the include marker and
-/// `role_prompt::tests::test_every_working_role_prompt_states_the_in_session_capabilities`
+/// `ah_prompt_assembly::role::tests::test_every_working_role_prompt_states_the_in_session_capabilities`
 /// proves the marker expands — but neither can see the gap this cell exists
 /// for, which is capability text that is present in the repository and absent
 /// from what the agent was told. Read off the LLM API Proxy's capture, so "the

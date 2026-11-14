@@ -236,6 +236,10 @@ const MIGRATION_STATE_SQL: &str = r#"
         )
 "#;
 
+/// The values [`MIGRATION_STATE_SQL`] reads for a database at the current
+/// schema, in its column order.
+const CURRENT_SCHEMA_STATE: (i64, i64, i64, i64, i64, i64, i64) = (0, 1, 0, 1, 1, 1, 1);
+
 /// Whether the migration lock table exists — probed before the migration
 /// transaction opens. See [`NotificationStore::run_migrations`].
 const MIGRATION_LOCK_TABLE_EXISTS_SQL: &str = "SELECT EXISTS(SELECT 1 FROM sqlite_master \
@@ -442,6 +446,30 @@ async fn validate_table_columns(
     Ok(())
 }
 
+/// Put the store's database into WAL mode, assigning `journal_mode` only when
+/// the file is not already in it.
+///
+/// WAL is persistent in the database header, so a file already in WAL needs
+/// nothing, and reading its mode takes no lock. A `:memory:` database reports
+/// `memory` and cannot change; that result is accepted, as it was when the
+/// assignment ran on every connection.
+async fn ensure_wal(pool: &SqlitePool) -> Result<(), StoreError> {
+    let mode: String = sqlx::query_scalar("PRAGMA journal_mode").fetch_one(pool).await?;
+    if mode.eq_ignore_ascii_case("wal") {
+        return Ok(());
+    }
+    let applied: String = sqlx::query_scalar("PRAGMA journal_mode = WAL").fetch_one(pool).await?;
+    // A file that stays out of WAL loses the guarantee that a reader takes no
+    // write lock, so refuse it rather than run in rollback mode quietly.
+    if !applied.eq_ignore_ascii_case("wal") && !mode.eq_ignore_ascii_case("memory") {
+        return Err(StoreError::Db(sqlx::Error::Protocol(format!(
+            "SQLite refused the WAL journal-mode transition: previous mode {mode:?}, \
+             resulting mode {applied:?}"
+        ))));
+    }
+    Ok(())
+}
+
 async fn validate_notification_schema(
     transaction: &mut Transaction<'_, Sqlite>,
 ) -> Result<(), StoreError> {
@@ -580,10 +608,13 @@ impl NotificationStore {
         } else {
             format!("sqlite:{url}")
         };
+        // No `journal_mode` on the connect options: sqlx would issue
+        // `PRAGMA journal_mode = WAL` on every pooled connection, and assigning
+        // it while the file is already in WAL can ask SQLite for a transition
+        // lock the busy handler cannot wait on. `ensure_wal` assigns it once.
         let options = SqliteConnectOptions::from_str(&sqlite_url)
             .map_err(|e| StoreError::Blob(format!("invalid sqlite URL: {e}")))?
             .create_if_missing(true)
-            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
             .busy_timeout(Duration::from_secs(5));
         let pool = SqlitePoolOptions::new()
             .min_connections(1)
@@ -591,6 +622,7 @@ impl NotificationStore {
             .acquire_timeout(Duration::from_secs(10))
             .connect_with(options)
             .await?;
+        ensure_wal(&pool).await?;
         let store = Self::new(pool);
         store.run_migrations().await?;
         Ok(store)
@@ -600,6 +632,28 @@ impl NotificationStore {
     /// dependency wiring.
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
+    }
+
+    /// Whether the database already holds the current notification schema,
+    /// decided by reads alone.
+    ///
+    /// The probe runs in a deferred transaction whose statements are all reads.
+    /// In WAL mode a reader never blocks the daemon's writer, and a reader does
+    /// not need the write lock, so this returns while another connection holds
+    /// it. A schema that is not current returns `false` and the caller takes the
+    /// migration path. A current schema that fails the exact catalog validation
+    /// is an error, as it was before this probe existed.
+    async fn schema_is_current(&self) -> Result<bool, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let state: (i64, i64, i64, i64, i64, i64, i64) =
+            sqlx::query_as(MIGRATION_STATE_SQL).fetch_one(&mut *tx).await?;
+        if state != CURRENT_SCHEMA_STATE {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        validate_notification_schema(&mut tx).await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// Apply the embedded genesis schema and validate the resulting catalog.
@@ -613,6 +667,13 @@ impl NotificationStore {
     /// while its other tables are not.
     pub async fn run_migrations(&self) -> Result<(), StoreError> {
         use sqlx::Executor;
+
+        // A store already at the current schema needs no migration, and takes
+        // no write lock to find that out: the daemon writes this file
+        // constantly, and a launch that queued behind it would start late.
+        if self.schema_is_current().await? {
+            return Ok(());
+        }
 
         // The lock table is created INSIDE the transaction only when it does
         // not exist yet. It must not otherwise be the transaction's first
@@ -707,7 +768,7 @@ impl NotificationStore {
 
         let migrated_state: (i64, i64, i64, i64, i64, i64, i64) =
             sqlx::query_as(MIGRATION_STATE_SQL).fetch_one(&mut *tx).await?;
-        if migrated_state != (0, 1, 0, 1, 1, 1, 1) {
+        if migrated_state != CURRENT_SCHEMA_STATE {
             return Err(StoreError::Db(sqlx::Error::Protocol(format!(
                 "notification schema finished in unexpected state: \
                  notifications(tenant_id={}, org_id={}, trust={}), \
@@ -1391,6 +1452,142 @@ impl NotificationStore {
         Ok(())
     }
 
+    /// Move an open notification to [`NotificationState::Expired`]; a
+    /// notification already in a terminal state is left as it is (a
+    /// response that won the race keeps its `Completed`). Returns whether
+    /// this call expired it.
+    pub async fn expire_if_open(
+        &self,
+        org_id: &str,
+        id: NotificationId,
+    ) -> Result<bool, StoreError> {
+        let done = sqlx::query(
+            "UPDATE notifications \
+             SET state = 'expired', completed_at = COALESCE(completed_at, ?) \
+             WHERE id = ? AND org_id = ? \
+             AND state NOT IN ('completed','failed','expired','retracted')",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .bind(id.to_string())
+        .bind(org_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// Move an open notification to [`NotificationState::Retracted`] (its
+    /// source withdrew it: the requester was cancelled or died); a terminal
+    /// notification is left as it is. Returns whether this call retracted it.
+    pub async fn retract_if_open(
+        &self,
+        org_id: &str,
+        id: NotificationId,
+    ) -> Result<bool, StoreError> {
+        let done = sqlx::query(
+            "UPDATE notifications \
+             SET state = 'retracted', completed_at = COALESCE(completed_at, ?) \
+             WHERE id = ? AND org_id = ? \
+             AND state NOT IN ('completed','failed','expired','retracted')",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .bind(id.to_string())
+        .bind(org_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// Set one key of a notification's `payload.extras` to `value`, whatever
+    /// the notification's state.
+    ///
+    /// Unlike [`Self::update_notification_payload`] (the level-triggered
+    /// in-place update, which never touches a terminal row), this is an
+    /// annotation the source keeps current through and after the
+    /// notification's life: the browser handoff measurements of
+    /// `specs/Browser-Automation/README.md` § "Handoff measurements" are
+    /// written while the person works and again once the flow's outcome is
+    /// known, after the response completed the notification. Title, body
+    /// and every other extras key are left untouched. The read-modify-write
+    /// runs in one immediate transaction so two writers of different keys
+    /// never lose each other's update.
+    pub async fn set_payload_extra(
+        &self,
+        org_id: &str,
+        id: NotificationId,
+        key: &str,
+        value: serde_json::Value,
+    ) -> Result<(), StoreError> {
+        self.update_payload_extras(org_id, id, move |extras| {
+            extras.insert(key.to_string(), value);
+        })
+        .await
+    }
+
+    /// Remove `payload.extras[key]` of notification `id` (a no-op when the
+    /// key is absent), under the same transaction as
+    /// [`Self::set_payload_extra`]. Used to drop a secret a notification no
+    /// longer needs (a handoff's remote-view URL once the handoff ended).
+    pub async fn remove_payload_extra(
+        &self,
+        org_id: &str,
+        id: NotificationId,
+        key: &str,
+    ) -> Result<(), StoreError> {
+        self.update_payload_extras(org_id, id, move |extras| {
+            extras.remove(key);
+        })
+        .await
+    }
+
+    /// Read-modify-write of notification `id`'s `payload.extras` object in
+    /// one immediate transaction.
+    async fn update_payload_extras(
+        &self,
+        org_id: &str,
+        id: NotificationId,
+        update: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
+    ) -> Result<(), StoreError> {
+        let mut conn = self.pool.acquire().await?;
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+        let result: Result<(), StoreError> = async {
+            let row = sqlx::query("SELECT payload FROM notifications WHERE id = ? AND org_id = ?")
+                .bind(id.to_string())
+                .bind(org_id)
+                .fetch_optional(&mut *conn)
+                .await?
+                .ok_or(StoreError::NotificationNotFound(id))?;
+            let blob: Vec<u8> = row.try_get("payload")?;
+            let mut payload: NotificationPayload = serde_json::from_slice(&blob)
+                .map_err(|e| StoreError::Blob(format!("payload: {e}")))?;
+            if !payload.extras.is_object() {
+                payload.extras = serde_json::Value::Object(serde_json::Map::new());
+            }
+            if let Some(extras) = payload.extras.as_object_mut() {
+                update(extras);
+            }
+            let blob = serde_json::to_vec(&payload)
+                .map_err(|e| StoreError::Blob(format!("payload: {e}")))?;
+            sqlx::query("UPDATE notifications SET payload = ? WHERE id = ? AND org_id = ?")
+                .bind(&blob)
+                .bind(id.to_string())
+                .bind(org_id)
+                .execute(&mut *conn)
+                .await?;
+            Ok(())
+        }
+        .await;
+        match result {
+            Ok(()) => {
+                sqlx::query("COMMIT").execute(&mut *conn).await?;
+                Ok(())
+            }
+            Err(error) => {
+                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                Err(error)
+            }
+        }
+    }
+
     /// Transition a notification to [`NotificationState::Retracted`],
     /// stamping `completed_at`.  Used by the source-initiated
     /// `retract_by_correlation` path; the caller is responsible for
@@ -1541,7 +1738,9 @@ fn notification_kind_as_str(k: NotificationKind) -> &'static str {
         NotificationKind::PrMerged => "PrMerged",
         NotificationKind::ExecutorUnhealthy => "ExecutorUnhealthy",
         NotificationKind::QuotaExceeded => "QuotaExceeded",
+        NotificationKind::ScheduledTaskFailed => "ScheduledTaskFailed",
         NotificationKind::ResourceCleanupSuggested => "ResourceCleanupSuggested",
+        NotificationKind::SessionCacheExpiring => "SessionCacheExpiring",
     }
 }
 
@@ -1572,7 +1771,9 @@ fn notification_kind_from_str(s: &str) -> Option<NotificationKind> {
         "PrMerged" => NotificationKind::PrMerged,
         "ExecutorUnhealthy" => NotificationKind::ExecutorUnhealthy,
         "QuotaExceeded" => NotificationKind::QuotaExceeded,
+        "ScheduledTaskFailed" => NotificationKind::ScheduledTaskFailed,
         "ResourceCleanupSuggested" => NotificationKind::ResourceCleanupSuggested,
+        "SessionCacheExpiring" => NotificationKind::SessionCacheExpiring,
         _ => return None,
     })
 }

@@ -1,0 +1,51 @@
+#+TITLE: The Arch and Alpine repositories are unsigned, x86_64 only, and the key URLs the documentation gives answer 404
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-12
+  :observed_in: agent-harbor @ b9fd82b1f52 (agents); live URLs probed anonymously 2026-11-12
+  :area: .github/workflows/release.yml (=just build-alpine-repo-unsigned=, =just build-arch-repo-unsigned=), scripts/build-arch-repo.sh, scripts/build-alpine-repo.sh, docs/Linux-Repository-Setup.md
+  :END:
+
+* Observed
+
+  The release workflow builds both repositories with the =-unsigned= recipes.
+  =https://arch.agent-harbor.com/gpg-key.asc= and
+  =https://apk.agent-harbor.com/keys/agent-harbor.rsa.pub=, which
+  =docs/Linux-Repository-Setup.md= tells users to import, answer 404. Only the
+  x86_64 indexes exist (=arch.../aarch64/agent-harbor.db.tar.gz= and
+  =apk.../v3.19/main/aarch64/APKINDEX.tar.gz= answer 404). The root URLs of both
+  repositories answer 404 by design (static index layout).
+
+* Expected
+
+  Packaging.md, Linux Package Repositories: "Packages are GPG-signed. Alpine uses
+  RSA keys". Signed repositories need the keys published at the documented URLs.
+
+* Evidence
+
+  =curl -sI= on the four URLs above (all 404) and on
+  =arch.agent-harbor.com/x86_64/agent-harbor.db.tar.gz= and
+  =apk.agent-harbor.com/v3.19/main/x86_64/APKINDEX.tar.gz= (both 200).
+
+* Suggested direction
+
+  Either sign the repositories and publish the keys, or amend the spec and the
+  setup guide to say they are unsigned and show the =--allow-untrusted= or
+  =SigLevel= settings users need. The choice is the owner's.
+
+* Related
+
+  specs/Public/Packaging.md (Authoritative Requirements PKG-AREQ1..4, Public Release Channels). Campaign milestones: public-release-channels PRC2 (bring lagging channels current).
+
+* PRC2 assessment (2026-11-13)
+
+  Left open on purpose. PKG-AREQ1 to 4 do not require signing: the Arch and Alpine
+  indexes are reachable and current (probe =arch= and =apk= OK, 0.6.17). The unsigned
+  build is the workflow's stated choice ("Alpine and Arch repos are built without
+  signing for now"), the key URLs 404 because there are no keys, and x86_64-only is the
+  scope of every Linux build. Signing, or amending Packaging.md and
+  docs/Linux-Repository-Setup.md to say "unsigned" with the =SigLevel= and
+  =--allow-untrusted= settings, is the owner's decision (recorded in the issue's
+  Suggested direction). Nothing in PRC2 changed it.

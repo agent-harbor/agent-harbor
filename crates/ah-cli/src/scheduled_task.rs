@@ -8,6 +8,7 @@
 //! endpoint; the command line surface is documented in
 //! `specs/CLI.md` §"Scheduled Tasks".
 
+use ah_domain_types::scheduled_task::{ScheduleSpec, ScheduleTrigger};
 use anyhow::Result;
 use clap::{Args, Subcommand, ValueEnum};
 use serde_json::{Value, json};
@@ -55,6 +56,9 @@ pub struct ListArgs {
     /// Filter: only paused (true) / only enabled (false).
     #[arg(long = "paused")]
     pub paused: Option<bool>,
+    /// Include practice-owned tasks reconciliation retired.
+    #[arg(long = "include-retired")]
+    pub include_retired: bool,
 }
 
 #[derive(Args)]
@@ -163,25 +167,47 @@ impl ConcurrencyOpt {
 ///   * `every:<SECS>` → Interval trigger
 ///   * `rrule:<RULE>` → RRule trigger
 ///
-/// Returns the wire-shape JSON object.  This is kept in a dedicated
-/// helper so the integration test can call it without the REST round-
-/// trip.
+/// Returns the wire-shape JSON object, serialized from the typed
+/// [`ScheduleSpec`] the server deserializes, so the trigger's `kind` tag
+/// cannot drift from the server's (issue
+/// `2026-10-11-the-cli-sends-rrule-schedules-under-a-tag-the-server-rejects`:
+/// a hand-written `"rrule"` was refused, the server's tag is `"r_rule"`).
+/// This is kept in a dedicated helper so the integration test can call it
+/// without the REST round-trip.
 pub fn schedule_spec_from_cli(spec: &str, timezone: &str, jitter_secs: u32) -> Result<Value> {
     let trigger = if let Some(rest) = spec.strip_prefix("every:") {
         let every_secs: u64 = rest
             .parse()
             .map_err(|_| anyhow::anyhow!("invalid interval seconds in --schedule every:{rest}"))?;
-        json!({ "kind": "interval", "every_secs": every_secs, "anchor_at": null })
+        ScheduleTrigger::Interval {
+            every_secs,
+            anchor_at: None,
+        }
     } else if let Some(rest) = spec.strip_prefix("rrule:") {
-        json!({ "kind": "rrule", "rule": rest.to_string() })
+        ScheduleTrigger::RRule {
+            rule: rest.to_string(),
+        }
     } else {
-        json!({ "kind": "cron", "expression": spec.to_string() })
+        ScheduleTrigger::Cron {
+            expression: spec.to_string(),
+        }
     };
-    Ok(json!({
-        "trigger": trigger,
-        "timezone": timezone,
-        "jitter_secs": jitter_secs,
-    }))
+    schedule_spec_value(trigger, timezone, jitter_secs)
+}
+
+/// The wire JSON of a [`ScheduleSpec`] with `trigger`, `timezone` and
+/// `jitter_secs`.
+fn schedule_spec_value(
+    trigger: ScheduleTrigger,
+    timezone: &str,
+    jitter_secs: u32,
+) -> Result<Value> {
+    Ok(serde_json::to_value(ScheduleSpec {
+        trigger,
+        timezone: timezone.to_string(),
+        jitter_secs,
+        natural_language_hint: None,
+    })?)
 }
 
 /// Map the operator-facing `--misfire <SPEC>` flag onto the JSON
@@ -278,8 +304,48 @@ impl ListArgs {
         if let Some(p) = self.paused {
             path.push_str(&format!("paused={p}&"));
         }
-        let value: Value = target.get_json(&path).await?;
+        if self.include_retired {
+            path.push_str("include_retired=true&");
+        }
+        let mut value: Value = target.get_json(&path).await?;
+        if let Some(items) = value.get_mut("items").and_then(Value::as_array_mut) {
+            items.iter_mut().for_each(annotate_managed);
+        }
         print_json_value(value)
+    }
+}
+
+/// Add `managed_by` to a scheduled task's JSON when a practice owns it:
+/// "practice <title>" — the owning Extension's title, else its name — so
+/// `list` and `show` say which practice manages the task, and that its
+/// parameters change through that practice's options
+/// (`specs/Enabled-Practices.md` § "Practice-owned server resources").
+fn annotate_managed(task: &mut Value) {
+    let Some(owner) = task.get("owner").filter(|owner| owner.is_object()) else {
+        return;
+    };
+    let practice = owner
+        .get("extension_title")
+        .and_then(Value::as_str)
+        .or_else(|| owner.get("extension").and_then(Value::as_str))
+        .unwrap_or_default()
+        .to_string();
+    task["managed_by"] = json!(format!("practice {practice}"));
+}
+
+/// The server's own explanation of a refused request: a scheduled-task
+/// refusal carries it as `detail` (for a practice-owned task, the owning
+/// Extension and the option that controls the field), which is relayed
+/// instead of the raw response.
+fn relay_refusal(error: anyhow::Error) -> anyhow::Error {
+    let message = error.to_string();
+    let detail = message
+        .find('{')
+        .and_then(|start| serde_json::from_str::<Value>(&message[start..]).ok())
+        .and_then(|body| body.get("detail").and_then(Value::as_str).map(str::to_string));
+    match detail {
+        Some(detail) => anyhow::anyhow!("refused: {detail}"),
+        None => error,
     }
 }
 
@@ -287,16 +353,21 @@ impl IdArgs {
     pub async fn run(self, config: &Config, _label: &str, method: &str) -> Result<()> {
         let target = self.rest.client(config)?;
         let path = format!("/api/v1/scheduled-tasks/{}", self.id);
-        let value: Value = match method {
-            "GET" => target.get_json(&path).await?,
+        let mut value: Value = match method {
+            "GET" => target.get_json(&path).await.map_err(relay_refusal)?,
             "DELETE" => {
-                let _: Value = target.delete_empty_ok(&path).await?;
+                let _: Value = target.delete_empty_ok(&path).await.map_err(relay_refusal)?;
                 json!({ "status": "deleted", "id": self.id })
             }
-            "POST_PAUSE" => target.post_empty(&format!("{path}/pause")).await?,
-            "POST_RESUME" => target.post_empty(&format!("{path}/resume")).await?,
+            "POST_PAUSE" => {
+                target.post_empty(&format!("{path}/pause")).await.map_err(relay_refusal)?
+            }
+            "POST_RESUME" => {
+                target.post_empty(&format!("{path}/resume")).await.map_err(relay_refusal)?
+            }
             _ => unreachable!("unknown ScheduledTaskCommands IdArgs verb"),
         };
+        annotate_managed(&mut value);
         print_json_value(value)
     }
 }
@@ -312,7 +383,7 @@ impl TriggerArgs {
             body["labels"] = json!(self.labels);
         }
         let path = format!("/api/v1/scheduled-tasks/{}/trigger", self.id);
-        let value: Value = target.post_json(&path, &body).await?;
+        let value: Value = target.post_json(&path, &body).await.map_err(relay_refusal)?;
         print_json_value(value)
     }
 }
@@ -355,29 +426,22 @@ impl ValidateScheduleArgs {
             self.interval_secs,
             self.rrule.as_deref(),
         ) {
-            (Some(expr), None, None) => json!({
-                "kind": "cron",
-                "expression": expr,
-            }),
-            (None, Some(secs), None) => json!({
-                "kind": "interval",
-                "every_secs": secs,
-                "anchor_at": null,
-            }),
-            (None, None, Some(rule)) => json!({
-                "kind": "rrule",
-                "rule": rule,
-            }),
+            (Some(expr), None, None) => ScheduleTrigger::Cron {
+                expression: expr.to_string(),
+            },
+            (None, Some(secs), None) => ScheduleTrigger::Interval {
+                every_secs: secs,
+                anchor_at: None,
+            },
+            (None, None, Some(rule)) => ScheduleTrigger::RRule {
+                rule: rule.to_string(),
+            },
             _ => anyhow::bail!(
                 "validate-schedule requires exactly one of --cron / --interval-secs / --rrule"
             ),
         };
         let body = json!({
-            "schedule": {
-                "trigger": trigger,
-                "timezone": self.timezone,
-                "jitter_secs": self.jitter,
-            },
+            "schedule": schedule_spec_value(trigger, &self.timezone, self.jitter)?,
             "count": self.count,
         });
         let value: Value =
@@ -414,8 +478,11 @@ mod tests {
     #[serial_test::parallel(env)]
     fn schedule_spec_rrule_round_trip() {
         let v = schedule_spec_from_cli("rrule:FREQ=DAILY;BYHOUR=9", "America/New_York", 0).unwrap();
-        assert_eq!(v["trigger"]["kind"], "rrule");
+        // The server's tag (`ScheduleTrigger` is snake_case-tagged).
+        assert_eq!(v["trigger"]["kind"], "r_rule");
         assert_eq!(v["trigger"]["rule"], "FREQ=DAILY;BYHOUR=9");
+        let parsed: ScheduleSpec = serde_json::from_value(v).expect("the server's shape");
+        assert!(matches!(parsed.trigger, ScheduleTrigger::RRule { .. }));
     }
 
     #[test]
@@ -438,6 +505,31 @@ mod tests {
     fn misfire_policy_invalid_rejected() {
         assert!(misfire_policy_from_cli("nope").is_err());
         assert!(misfire_policy_from_cli("runall:abc").is_err());
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn managed_tasks_are_annotated_and_refusals_relayed() {
+        let mut owned = json!({
+            "id": "t1",
+            "owner": { "extension": "fixture-practice", "extension_title": "Fixture practice" },
+        });
+        annotate_managed(&mut owned);
+        assert_eq!(owned["managed_by"], "practice Fixture practice");
+        let mut manual = json!({ "id": "t2", "owner": null });
+        annotate_managed(&mut manual);
+        assert!(manual.get("managed_by").is_none());
+
+        let refused = anyhow::anyhow!(
+            "REST request failed with HTTP 409 Conflict: {}",
+            json!({ "error": "scheduled_task_managed", "detail": "managed by practice X" })
+        );
+        assert_eq!(
+            relay_refusal(refused).to_string(),
+            "refused: managed by practice X"
+        );
+        let other = anyhow::anyhow!("connection refused");
+        assert_eq!(relay_refusal(other).to_string(), "connection refused");
     }
 
     #[test]

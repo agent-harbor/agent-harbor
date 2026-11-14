@@ -6,7 +6,9 @@
 //! This crate provides a Ratatui-based TUI for creating, monitoring,
 //! and managing agent coding sessions with seamless multiplexer integration.
 
+pub mod account_limits;
 pub mod acp_client;
+pub(crate) mod activity_tree;
 pub mod agent_session_loop;
 pub mod click_to_open;
 pub mod clock;
@@ -14,14 +16,28 @@ pub mod compositor;
 pub mod dashboard_loop;
 pub mod error;
 pub mod event;
+pub mod follower_updates;
 pub mod golden;
 pub mod inline_prompt;
+pub mod lineage;
+pub mod live_keys;
+pub mod live_mouse;
+pub mod live_relay;
+pub mod live_usage_feed;
+pub mod llm_traffic;
 pub mod msg;
 pub mod native_tui_question_pipe;
 pub mod notification_inject;
+/// The headless passthrough recorder's control connection to the task
+/// manager, fed from its own session socket.
+pub mod passthrough_control_bridge;
 pub mod record;
+mod record_native_sessions;
 pub mod recorder_control_link;
 pub mod replay;
+pub mod runner_adopt;
+pub mod runner_handover;
+pub mod runner_upgrade;
 pub mod scheduled_tasks;
 /// The recorded session's safety machinery: its removal policy, its
 /// enforcement self-test, and the gate the question pipe asks before it
@@ -31,6 +47,11 @@ pub mod session_safety;
 pub mod session_viewer_deps;
 pub mod settings;
 pub mod shell_completion;
+/// The investigating agent session a silence incident starts, its read-only
+/// boundary, its per-session budget and the verdict it ends with.
+/// @spec specs/Halt-Discovery.md
+pub mod silence_investigation;
+pub mod status_widgets;
 pub mod switchable;
 pub mod task;
 pub mod terminal;
@@ -101,7 +122,7 @@ pub use view_model::{
     ViewModel,
     phase_to_status_text,
 };
-pub use viewer::{ViewerConfig, ViewerEventLoop};
+pub use viewer::{ViewerConfig, ViewerContextBreakdown, ViewerEventLoop};
 
 use ratatui::{Terminal, backend::TestBackend};
 

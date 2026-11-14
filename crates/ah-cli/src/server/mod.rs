@@ -45,12 +45,24 @@ pub mod agent_result_retention;
 // confined below the workspace root (Hosted-Tenant-Isolation §"The server's own
 // filesystem").
 pub mod executor_workspace;
+// Batch K2c-1 — the guest half of a guest session on a managed host: the hidden
+// `ah server guest-runner` that serves one session's pull-RPCs inside its guest.
+pub mod guest_runner;
+// Batch K2c-1 — the host half: the transport into a session's guest, the guest
+// provisioner, and the router that forwards every session-scoped verb.
+pub mod guest_sessions;
 // SC7 — in-VM `LocalServices` impl that spawns the agent CLI when the
 // dispatcher routes an `ExecuteAgent` request to it.
 pub mod in_vm_local_services;
 // Self-Hosted-Fleet M5 — the executor's recording-upload token, issued by the
 // hub over the enrollment's SVID-authenticated connection.
 pub mod recording_credentials;
+// Batch K1 — the enrollment daemon renews the SVID it redeemed itself, and
+// tells the gateway over the live connection.
+pub mod svid_renewal;
+// Batch K2a — whether the account agent sessions run as can become root, the
+// informational label of Executor-Enrollment §3.1.1 (`Hello`, `ah health`).
+pub mod session_root_probe;
 // Fleet-Session-Archive FSA7 — the executor's half of resuming an archived
 // session on an enrolled executor (`ResumeAgent`).
 pub mod archived_resume_executor;
@@ -68,6 +80,9 @@ pub mod service_activator;
 // SafetyActionStore conditional create + provider idempotency + ledger import
 // on recovery). Provider credentials live ONLY here.
 pub mod safety_controller;
+
+/// `ah server set-password`: the WebUI sign-in password (Self-Hosted-Fleet §3.9).
+pub mod set_password;
 
 use anyhow::Result;
 use clap::{Args, Subcommand};
@@ -113,7 +128,7 @@ pub enum ServerCommands {
     ///
     /// Reads `$STATE/agent-harbor/enrollment-daemon/enrollments.toml`
     /// and serves the control-socket protocol used by
-    /// `ah enroll {reload,status,pause,resume,…}`. The actual QUIC
+    /// `ah login {reload,status,pause,resume,…}`. The actual QUIC
     /// connection pool lands in M10; M9 ships the CLI surface and
     /// hot-reload plumbing.
     #[command(name = "enrollment-agent")]
@@ -174,6 +189,8 @@ pub enum ServerCommands {
     /// (`specs/Executor-Enrollment.md` §6.9).
     #[command(name = "workspace-op", hide = true)]
     WorkspaceOp(executor_workspace::WorkspaceOpArgs),
+    #[command(name = "guest-runner", hide = true)]
+    GuestRunner(guest_runner::GuestRunnerArgs),
     /// SC22 C2 — Install the unified Agent Harbor server as a macOS
     /// LaunchAgent (per-user) or LaunchDaemon (system-wide). Copies
     /// `com.agent-harbor.server.plist` into the matching launchd
@@ -205,14 +222,45 @@ pub enum ServerCommands {
     ActivateRoot(crate::daemon::activate::ActivateRootArgs),
     /// Measure the server's RSS, FD, thread, and idle CPU footprint.
     Footprint(crate::daemon::footprint::FootprintArgs),
+    /// Set the password the hub's WebUI signs in with (Self-Hosted-Fleet
+    /// §3.9). Reads it from a file, the terminal or standard input, never from
+    /// an argument or an environment variable; stores only its hash.
+    #[command(name = "set-password")]
+    SetPassword(set_password::SetPasswordArgs),
+}
+
+impl ServerArgs {
+    /// Whether this is the per-user startup service: `ah server start
+    /// --at-startup`, or the flat form with the same flag.
+    pub fn is_startup_service(&self) -> bool {
+        match &self.command {
+            Some(ServerCommands::Start(args)) => args.at_startup,
+            None => self.access_point.at_startup,
+            Some(_) => false,
+        }
+    }
+}
+
+/// What the startup service prints when the configuration that holds
+/// `daemon.autostart` cannot be loaded, before it exits 0.
+///
+/// The setting is unknown, and the service reads an unknown setting as off,
+/// exactly as it reads an absent one: a malformed file is the user's to fix,
+/// and failing would make a supervisor that restarts failures (launchd's
+/// `KeepAlive = { SuccessfulExit = false; }`, systemd's `Restart=on-failure`)
+/// retry a start that cannot succeed until the file changes.
+pub fn startup_service_unreadable_config_message(error: &anyhow::Error) -> String {
+    format!(
+        "run at startup is treated as off because the configuration could not be loaded \
+         ({error:#}), so the startup service exits without starting a daemon; fix the \
+         configuration, then any `ah` command starts one on demand"
+    )
 }
 
 impl ServerArgs {
     pub async fn run(self, config: &crate::config::ConfigResult, json: bool) -> Result<()> {
         match self.command {
-            Some(ServerCommands::Start(args)) => {
-                apply_server_start_defaults(with_server_config(args, config)).run().await
-            }
+            Some(ServerCommands::Start(args)) => run_server_start(args, config).await,
             Some(ServerCommands::ExecutorGateway(args)) => args.run_executor_gateway().await,
             Some(ServerCommands::EnrollmentAgent(args)) => args.run().await,
             Some(ServerCommands::BootstrapFromCarrier(args)) => args.run().await,
@@ -224,24 +272,78 @@ impl ServerArgs {
             Some(ServerCommands::CollectOutputFiles(args)) => args.run().await,
             Some(ServerCommands::ReadWorkspaceFile(args)) => args.run().await,
             Some(ServerCommands::WorkspaceOp(args)) => args.run().await,
+            Some(ServerCommands::GuestRunner(args)) => args.run().await,
             #[cfg(target_os = "macos")]
             Some(ServerCommands::Install(args)) => args.run().await,
-            Some(ServerCommands::Autostart(args)) => args.run(json).await,
+            Some(ServerCommands::Autostart(args)) => args.run(config, json).await,
             Some(ServerCommands::RemoteTasks(args)) => args.run(config, json).await,
             Some(ServerCommands::Status(args)) => args.run(json).await,
             Some(ServerCommands::ActivateInstalledVersion(args)) => args.run().await,
             Some(ServerCommands::CleanupInstalledVersion(args)) => args.run().await,
             Some(ServerCommands::ActivateRoot(args)) => args.run().await,
             Some(ServerCommands::Footprint(args)) => args.run().await,
+            Some(ServerCommands::SetPassword(args)) => args.run(config).await,
             // Backwards-compatible flat form `ah server <access-point-flags>`:
             // identical to `ah server start <flags>`, so apply the same
             // SC2 unified-server defaults.
-            None => {
-                apply_server_start_defaults(with_server_config(self.access_point, config))
-                    .run()
-                    .await
-            }
+            None => run_server_start(self.access_point, config).await,
         }
+    }
+}
+
+/// `ah server start` (and its flat form): the startup service's run-at-startup
+/// gate first, then the SC2 unified-server defaults.
+///
+/// The gate runs before anything else — before the instance lock, a socket or
+/// the PID file — so a service whose user turned run at startup off leaves no
+/// trace and exits 0, which its supervisor does not restart
+/// (`crate::daemon::runtime::startup_service_should_exit`).
+async fn run_server_start(
+    args: AccessPointArgs,
+    config: &crate::config::ConfigResult,
+) -> Result<()> {
+    if let Some(message) =
+        crate::daemon::runtime::startup_service_should_exit(args.at_startup, &config.resolved_json)
+    {
+        use std::io::Write as _;
+        tracing::info!(message, "startup service exiting");
+        // The supervisor's journal is where the user looks; a write that
+        // fails there has nowhere better to go, so it is not an error.
+        let _ = writeln!(std::io::stderr(), "{message}");
+        return Ok(());
+    }
+    let at_startup = args.at_startup;
+    let result = apply_server_start_defaults(with_server_config(args, config)).run().await;
+    startup_service_outcome(at_startup, result)
+}
+
+/// The startup service's exit beside a daemon that is already serving.
+///
+/// An on-demand start that finds the instance lock held fails with
+/// `DaemonAlreadyRunning`, which `main` maps to exit status 3. The startup
+/// service (`--at-startup`) instead ends with success, 0: the daemon it would
+/// have started is already serving, so the service has nothing left to do.
+/// Exit 0 is what lets launchd keep the LaunchAgent's
+/// `KeepAlive = { SuccessfulExit = false; }`, which restarts only a job that
+/// exited unsuccessfully, i.e. a real crash: launchd has no counterpart of
+/// systemd's `SuccessExitStatus=` with which to exempt status 3. The unit's
+/// `SuccessExitStatus=3` stays, for units written before this.
+fn startup_service_outcome(at_startup: bool, result: Result<()>) -> Result<()> {
+    match result {
+        Err(error)
+            if at_startup
+                && error
+                    .downcast_ref::<crate::daemon::runtime::DaemonAlreadyRunning>()
+                    .is_some() =>
+        {
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr(),
+                "{error:#}; the startup service has nothing to start, so it exits successfully"
+            );
+            Ok(())
+        }
+        other => other,
     }
 }
 

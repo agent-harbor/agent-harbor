@@ -476,3 +476,9 @@ The auto-detection algorithm, workspace identity, `.ah-workspace` format, the
 `.ah/config.toml` treatment, enrollment, the workspace catalog (including
 deletion), `ah workspace migrate` and the DB workspace layer above already
 reflect the implemented part of the proposal.
+
+A workspace is either a named collection of repositories (around which Agent Harbor
+may create a synthetic workspace for workspace-level state) or a repository that
+declares the collection; Agent Harbor does not assume a Reprobuild workspace. Named
+starting points over a workspace or a subset, and the contraction of them by a
+session, are in [Named Starting Points](Named-Starting-Points.md).

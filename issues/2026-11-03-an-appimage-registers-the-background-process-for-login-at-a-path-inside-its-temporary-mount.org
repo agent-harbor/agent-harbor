@@ -1,0 +1,185 @@
+#+TITLE: An AppImage registers the Background Process for login at a path inside its temporary mount, so the next login starts nothing
+
+* Issue
+  :PROPERTIES:
+  :status: resolved (2026-11-08, milestones/2026-11-02-Background-Process-Packaging.milestones.org, BPP-M2i; the image's own type-2 runtime at a real login is still NEEDS-HOST there)
+  :recorded: 2026-11-03
+  :observed_in: agent-harbor @ 06ee342f68 (origin/agents) plus the uncommitted BPP-M2 Linux packaging change, read in the source and confirmed on home-pc in the private headless desktop of =just test-linux-appimage-background=
+  :area: electron-app/src/main/background-process.ts (=ensureBackgroundProcessRunning=); electron-app/src/main/index.ts (the =ensureBackgroundProcessRunning= call); crates/ah-core/src/resident/autostart.rs (=render_linux_systemd_unit=)
+  :END:
+
+  Every packaged launch runs =ah-background install --binary <path>=, where
+  =<path>= is =<resourcesPath>/cli/ah-background=. For an AppImage,
+  =resourcesPath= is inside the image's mount, which the AppImage runtime
+  creates under a fresh random name (=/tmp/.mount_<name><random>/=) on each
+  launch and removes when the GUI exits. So the =systemd --user= unit
+  =agent-harbor-background.service= gets an =ExecStart= that names a path
+  which no longer exists after the GUI quits, and certainly not at the next
+  login.
+
+* Observed
+
+  - =background-process.ts= passes =['install', '--binary', binary]= with
+    =binary = getBackgroundProcessBinaryPath(...)=, which for a packaged Linux
+    app is =join(process.resourcesPath, 'cli', 'ah-background')=.
+  - =index.ts= already knows the stable path of the image: it passes
+    =AH_BACKGROUND_APP_BIN= as =process.env['APPIMAGE'] ?? process.execPath=,
+    so the tray's "Open Agent Harbor" relaunches through the image. The
+    login registration has no such indirection.
+  - =render_linux_systemd_unit= writes =ExecStart= from the spec's argv
+    verbatim, with =Restart=on-failure= and =RestartSec=5s=.
+  - On home-pc the BPP-M2 smoke test (=appimage-run=, which extracts the image
+    into =$XDG_CACHE_HOME/appimage-run/<sha256>/= rather than mounting it)
+    recorded =ExecStart= under that extraction directory; see the
+    =login_registration_exec_start= field of its =evidence.json.log=. With
+    =appimage-run= that directory happens to persist. With the AppImage
+    runtime's own FUSE mount it does not.
+
+* Expected
+
+  Not fully specified. [[file:../specs/Agent-Harbor-GUI.md][Agent-Harbor-GUI.md]]
+  § "Native OS Integration" requires the GUI to make sure Tier 1 is
+  installed and running, and to pass "the AppImage path for an AppImage" so
+  that Tier 1 can start the GUI. § "Background Process Problems (proposed)",
+  Scope, records that the expected path "for an AppImage is inside its
+  temporary mount", but neither section says what the login registration
+  should name. [[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md]]
+  (the =systemd --user= row of the autostart table) requires a registration
+  that starts Tier 1 at login, and one that names a vanished path does not.
+
+  Proposed: an AppImage registers a command that survives the mount. For
+  example, the image path itself with an argument that makes the GUI's main
+  process exec the bundled launcher and exit, or a copy of the launcher and
+  its runtime (=resources/lib/ah-background/=) under the side-by-side
+  AppImage root that [[file:../specs/Packaging.md][Packaging.md]] already
+  defines for AppImage installs.
+
+* Evidence
+
+  - Source: =electron-app/src/main/background-process.ts=
+    (=ensureBackgroundProcessRunning=, the =execFile(binary, ['install',
+    '--binary', binary], ...)= call); =electron-app/src/main/index.ts= (the
+    =appBinary: ... process.env['APPIMAGE'] ...= argument).
+  - Runtime: =tests/linux_appimage_background_smoke.py= now asserts the
+    registration lands in the private =XDG_CONFIG_HOME= and names the
+    packaged launcher; its evidence records the =ExecStart= it saw.
+
+* Suggested direction
+
+  Decide the registration target for AppImages in Agent-Harbor-GUI.md (with
+  BPP-M3's proposal, which already lists the per-platform registration), then
+  make =ensureBackgroundProcessRunning= pass it when =APPIMAGE= is set, with a
+  test that runs the AppImage through its own runtime (not =appimage-run=),
+  quits it, and checks that the registered =ExecStart= still exists.
+
+* 2026-11-05: proposal for the operator (BPP-M2i)
+
+  The approved specs do not decide what an AppImage registers, so nothing was
+  implemented. [[file:../specs/Agent-Harbor-GUI.md][Agent-Harbor-GUI.md]] §
+  "Background Process Login Start From an AppImage" (then proposed) compares
+  registering =$APPIMAGE= with a flag, a verified per-user copy under
+  =$XDG_DATA_HOME/agent-harbor/background/<id>/= (recommended), and no login
+  start from an AppImage. It covers updates, moves, AppImageLauncher
+  integration and removal, and NixOS =appimage-run=. Its Decision Needed is
+  for the operator. BPP-M2i in
+  [[file:../milestones/2026-11-02-Background-Process-Packaging.milestones.org][the milestone file]]
+  implements the chosen option, and BPP-M2 depends on it.
+
+  Two findings made while drafting it are recorded there as facts:
+  - The unit's =Restart=on-failure= / =RestartSec=5s= makes systemd retry an
+    =ExecStart= that no longer exists (=203/EXEC=) every 5 s for the whole
+    session, below the default start limit of 5 in 10 s, so the current state
+    is likely a retry loop at every login, not just "nothing starts" (fact A3,
+    read from systemd.service(5); not observed).
+  - A Tier 1 started at login gets no =AH_BACKGROUND_AH_BIN= and uses the
+    =ah= on =PATH=, which an AppImage does not provide (fact A5).
+
+* 2026-11-05: proposal revised (BPP-M2i)
+
+  At the operator's request the proposal now leads with a fourth option,
+  =AppRun= dispatch, and recommends it. The unit runs =$APPIMAGE
+  --background-process=; the program =AppRun= =exec=s, =agent-harbor-gui=,
+  becomes a dispatcher that =exec=s the bundled =ah-background= from the mount
+  without starting Electron, so nothing is copied. electron-builder 25.1.8 has
+  no option to supply =AppRun=, so the dispatcher is installed by
+  =afterPack.cjs= in place of the renamed Electron executable. The copy option
+  is kept as Option 3. The earlier finding about =203/EXEC= retries is
+  corrected: since commit 96aac56a6e the unit's start limit stops them after
+  five starts at each login.
+
+* 2026-11-08: resolved (BPP-M2i)
+
+  The operator (Zahary Karadjov, relayed by voice-mgr) chose Option 1,
+  =AppRun= dispatch, with its three defaults, and
+  [[file:../specs/Agent-Harbor-GUI.md][Agent-Harbor-GUI.md]] § "Background
+  Process Login Start From an AppImage" is now approved and implemented:
+
+  - =afterPack.cjs= renames the fused Electron executable to
+    =agent-harbor-gui.bin= and installs
+    =electron-app/build-resources/linux-dispatcher.sh= as =agent-harbor-gui=,
+    the file =AppRun= =exec=s. With =--background-process= first it =exec=s
+    =resources/cli/ah-background= from the same image, with
+    =AH_BACKGROUND_APP_BIN=$APPIMAGE= and the image's own
+    =AH_BACKGROUND_AH_BIN=; everything else reaches Electron unchanged.
+    =scripts/linux-background-package.py verify= checks both files.
+  - On the runtime's mount (=APPDIR= named =.mount_*=, or
+    =appimage_extracted_*= under =APPIMAGE_EXTRACT_AND_RUN=) the GUI runs
+    =ah-background install --appimage $APPIMAGE=, which writes
+    =ExecStart=$APPIMAGE --background-process= with
+    =APPIMAGELAUNCHER_DISABLE=1= and =ConditionPathExists=$APPIMAGE=, and
+    spawns =$APPIMAGE --background-process= itself (rule 3). Under
+    =appimage-run= it keeps registering the extracted launcher (rule 2).
+  - The registered command therefore names the image file, which outlives
+    the mount; a moved or deleted image is skipped at login, and the next
+    launch rewrites the unit.
+
+  Verified on home-pc through =appimage-run= (the smoke now runs the
+  registered =ExecStart== and =appimage-run <image> --background-process=
+  after the GUI quits). The image's own type-2 runtime at a real login is
+  NEEDS-HOST (home-pc's =/lib64/ld-linux-x86-64.so.2= is NixOS's stub loader).
+
+* 2026-11-12: review follow-up (BPP-M2i)
+
+  An independent review of BPP-M2i found that the fix did not hold for an
+  image the runtime extracts, and several smaller defects. The operator
+  (Zahary Karadjov) approved implementation amendments (2) to (9) of
+  2026-11-08 as amended by that review, and approved the
+  follow-up amendments, in principle on 2026-11-12 and in their final text
+  on 2026-11-13 (BPP-M2i
+  Spec Changes):
+
+  - The original bug came back in one form: both AppImage runtimes accept
+    =--appimage-extract-and-run= as an argument and then set only
+    =APPIMAGE=, =APPDIR= and =ARGV0=. The GUI required
+    =APPIMAGE_EXTRACT_AND_RUN= as well, so a GUI started with the argument
+    registered =<extraction>/resources/cli/ah-background= again. The
+    extended smoke shows it on the image built on 2026-11-08 (sha256
+    5003d3c4...): its unit's =ExecStart== is
+    =.../tmp/appimage_extracted_<md5>/resources/cli/ah-background=. The GUI
+    now recognises =appimage_extracted_*= by name and passes
+    =--extract-base <dir>= to =install=.
+  - Extract-and-run: =NO_CLEANUP=1= so a start that finds Tier 1 running does
+    not remove the shared directory; a private extraction base under
+    =${XDG_CACHE_HOME:-~/.cache}/agent-harbor/appimage-extract= (mode 0700)
+    so a GUI quitting cannot remove Tier 1's files and no other user can
+    plant files under the predictable =/tmp= name; =install= prunes unused
+    extractions of other images.
+  - =APPIMAGE_SILENT_INSTALL=1= in the unit: =AppRun= runs under =set -e=,
+    so a declined (or undisplayable) licence dialog exits 1 and the unit
+    retried it up to five times.
+  - =ConditionFileIsExecutable== instead of =ConditionPathExists==.
+  - While the login unit runs, the GUI starts no Tier 1 of its own (it no
+    longer leaks its runtime's keepalive descriptor and =AppRun='s
+    variables into Tier 1) and reads the unit's state for Background
+    Process Problems.
+  - =Environment== no longer doubles =$=, which systemd does not expand
+    there.
+
+  The real runtime remains NEEDS-HOST (BPP-M2i Outstanding Tasks: an Incus
+  Ubuntu container).
+
+* Related
+
+  - milestones/2026-11-02-Background-Process-Packaging.milestones.org, BPP-M2
+    (Linux packages ship the Background Process; the AppImage starts it) and
+    BPP-M3 (a missing Background Process is visible).

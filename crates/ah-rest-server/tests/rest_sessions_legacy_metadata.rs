@@ -121,6 +121,13 @@ async fn spawn_server(recordings_dir: &Path) -> RunningServer {
     };
     let deps = DefaultServerDependencies::new_read_only(config.clone()).await.expect("deps");
     let (state, mut abort_handles) = deps.into_state_with_abort_handles();
+    // The recordings written before the server started get their summary rows
+    // from the start-up backfill, in the background; the lists below read the
+    // rows only, so wait for it as a caller of a server that was just started
+    // over existing recordings must (agent-harbor#673).
+    ah_rest_server::recording_summaries::catch_up(&state)
+        .await
+        .expect("recording summaries of the recordings written before the server started");
     let server = Server::with_state(config, state).await.expect("server");
     let bound = server.bind().await.expect("bind server");
     let addr = bound.local_addr();
@@ -379,12 +386,11 @@ fn test_session_record(
 }
 
 /// The agent the server projects for a session whose `agent_config` it cannot
-/// read: Claude with the Claude Code quality-first default model.
+/// read: Claude with the built-in Claude model name.
 ///
-/// The model comes from the shared policy, not a literal: the server takes it
-/// from `model_defaults::provider_model("claude")` (`specs/Configuration.md`
-/// §"Quality-first model defaults"), so a literal here goes stale whenever the
-/// policy moves — `"sonnet"` did when the default became `fable`.
+/// The model comes from `model_defaults::provider_model("claude")`, not a
+/// literal (`specs/Model-Selection.md` §"What remains of `model_defaults`"), so
+/// a literal here goes stale whenever the built-in name moves.
 fn persisted_default_agent_choice() -> AgentChoice {
     AgentChoice {
         agent: AgentSoftwareBuild {

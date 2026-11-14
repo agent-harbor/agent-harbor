@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 pub mod access_point;
+pub(crate) mod access_point_session_ids;
 pub mod account_resolution;
 pub mod agentharborfs_helpers;
 pub mod audit;
@@ -25,13 +26,22 @@ pub mod followers;
 pub mod fs;
 pub mod fuzzy_select;
 pub mod issue;
+pub mod launch_credentials;
 /// How `ah agent start` waits for an agent it spawned instead of `exec`ing:
 /// signal forwarding, exit status and the adopted row's settlement.
 pub(crate) mod launch_wait;
+/// The Git worktree a launch prepares for itself, removed on every exit of
+/// the launch (`ah agent start` and `ah sandbox` arm the same guard).
+pub(crate) mod launch_worktree;
+pub mod limit_rollover;
 pub mod managed_home_env;
 pub mod models;
+// MACSB-AREQ2: only the macOS sandbox arm uses it; its tests run everywhere.
+#[cfg(any(target_os = "macos", test))]
+pub mod model_egress;
 pub mod monitor;
 pub mod notification_hook;
+pub mod status_line;
 pub mod turn_boundary;
 // `network` and `request_domain` wire the (currently Unix-only) egress-broker
 // stack into agent launch. The broker itself depends on Unix-domain sockets,
@@ -42,15 +52,20 @@ pub mod network;
 pub mod operations_worker;
 pub mod placement;
 pub mod prewarm;
+pub mod prompt_assembly;
 pub mod reconciler;
 pub mod remote_llm_proxy;
 pub mod repo_llm_policy;
 #[cfg(unix)]
 pub mod request_domain;
 pub mod request_sudo;
+pub mod send_email;
 pub mod session_affinity;
 pub mod session_isolation;
 pub mod session_restart;
+/// `ah agent silence-verdict`: how an investigating agent session ends
+/// (`specs/Halt-Discovery.md` § "Investigation of silent sessions").
+pub mod silence_verdict;
 pub mod start;
 pub mod static_hybrid;
 pub mod static_supervise;

@@ -145,7 +145,7 @@ Used to stop stale SSE clients once the sweep settles.")
 
 (defun agent-harbor-sidebar--failure-status-p (status)
   "Return non-nil when STATUS is a failure-like terminal state."
-  (member status '("failed" "cancelled" "stopped")))
+  (member status '("failed" "cancelled" "stopped" "interrupted")))
 
 (defun agent-harbor-sidebar--terminal-status-p (status)
   "Return non-nil when STATUS is terminal."

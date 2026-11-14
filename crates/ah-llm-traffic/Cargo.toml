@@ -1,0 +1,28 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-llm-traffic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "The LLM traffic visualizer's model: a session's captured exchanges assembled, parsed per provider API, grouped into threads and lanes, filtered and exported (specs/LLM-Traffic-Visualizer.md)"
+
+[dependencies]
+# Every body and header value is redacted once more as it is assembled, with
+# the rules the proxy and the recorder already applied, so no surface built on
+# this crate can show a credential an older recording kept.
+ah-credentials = { workspace = true }
+# The session events the model is built from (`LlmTraffic`, `LlmRequest`).
+ah-rest-api-contract = { workspace = true }
+chrono = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+# The OpenAPI schemas of the wire model, which the REST server documents
+# (`/api/v1/openapi.json`); off for the CLI and the terminal UI.
+utoipa = { version = "5", optional = true }
+
+[features]
+utoipa = ["dep:utoipa"]

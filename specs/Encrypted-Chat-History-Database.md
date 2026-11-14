@@ -44,7 +44,11 @@ item 5 is addressed by encrypting `daemon.sqlite` (SDS3,
    are indexed.
 5. ☐ Open (SDS3). **Plaintext copies.** Coding sessions are indexed from
    `session_events.payload` and `task_launch_params.prompt`, which remain
-   plaintext in `daemon.sqlite`, as does `channel_messages.content`.
+   plaintext in `daemon.sqlite`, as do `channel_messages.content` and the
+   task prompt and first-prompt title of each recording's summary in
+   `recording_summaries`
+   ([Session-Activity-States.md § Recording summaries are kept as recordings are written](Session-Activity-States.md#recording-summaries-are-kept-as-recordings-are-written);
+   operator decision, 2026-11-11).
 
 ---
 
@@ -56,7 +60,7 @@ Agent Harbor unifies **coding sessions** (`.ahr` terminal/event recordings and s
    - Supervised Agent Harbor coding tasks and `.ahr` session recordings (`events.ahr` / `recording.ahr`).
    - `.ahr` files are already Brotli-compressed block streams (`AHRC` magic) and are additionally **sealed at rest in an `AHRE` v1 key-committing AEAD envelope** under a domain-separated subkey (`K_ahr` → per-session `K_ahr_dek`), with transparent read-path passthrough for legacy unencrypted `AHRC` files.
    - Normalized prompts, assistant turns, and command/event summaries extracted from coding sessions are indexed into the exact same encrypted `chat_sessions` + `chat_blind_index` tables with `session_kind = "coding"`.
-   - ☐ Native agent sessions imported into a server ([`Fleet-Session-Archive.md`](./Fleet-Session-Archive.md), planned in FSA5) are recorded sessions there and are indexed the same way, as coding sessions, from their `events.ahr` when the upload is finalized. Their full content is indexed, tool calls and bounded tool output included. FSA5 also gives these tables a tenant column, created by migrations in both database dialects, so that a multi-tenant server keeps each tenant's sessions apart (Fleet-Session-Archive.md §4, "Tenancy and dialect").
+   - ✓ Every recorded session of a server, live or imported from a native store ([`Fleet-Session-Archive.md`](./Fleet-Session-Archive.md) §4, FSA5), has one coding-session entry here: its whole `events.ahr`, tool calls and bounded tool output included, rebuilt when its upload is finalized, extended when a live session's recording is appended, and brought up to date before a search. FSA5 gave `chat_sessions` and `chat_blind_index` a tenant column (`org_id`) and `chat_sessions` the recording sequence an entry covers (`index_source_seq`), and created the three tables the index uses by migration `20261028000100_chat_history_session_index` in both database dialects; each session is indexed under its tenant and searched only by it (`GET /api/v1/search/sessions`). The session index's entries, ranking and bounds are specified there.
 2. **Human-facing interactive chat surfaces (`session_kind = "chat"`, `origin_kind = "human"`):**
    - Native Slint UI (`ah-slint-ui` / desktop launcher chat window)
    - Terminal UI dashboard (`ah-tui`)
@@ -71,8 +75,9 @@ Unlike ephemeral temp-file logs, users expect both their coding and chat history
 At the same time, Agent Harbor strictly separates **coding sessions**, **human-typed chat conversations**, and **agent-performed `ah ask` consultations**:
 
 - Every indexed session carries `session_kind: SessionKind` (`Coding` vs `Chat`), enabling instant filtering via `SessionKindFilter` (`All`, `Coding`, `Chat`) in the WebUI, Slint UI, TUI, and CLI.
-- When an agent runs `ah ask` inside `IN_AGENT_SHELL`, `AskArgs::resolve_incognito_with_env` (`crates/ah-cli/src/ask.rs`) defaults to `--incognito=true` so the query runs in an ephemeral/temporary provider session and does not pollute the user's web chat sidebar; its full transcript is already captured in the enclosing agent session's `.ahr` recording (`events.ahr`).
-- Even when an agent explicitly overrides `--incognito=no` inside `IN_AGENT_SHELL`, that conversation is tagged with `origin = "agent_ask"` (`in_agent_shell = true`) so default human-facing chat history views and background backfill never conflate autonomous agent tool calls with human conversations.
+- **Flag renamed (operator decision, 2026-11-04).** `ah ask --incognito` is now `ah ask --private`, so it no longer clashes with the session launch flag `--incognito` of [Fleet-Monitoring.md](Fleet-Monitoring.md); the old spelling and `--no-incognito` are retired. The code still ships the old spelling (`AskArgs` in `crates/ah-cli/src/ask.rs`, with the `incognito` field, `resolve_incognito_with_env` and the `incognito` column), so the rename is a pending code change. No spec promises compatibility, so no alias is specified.
+- When an agent runs `ah ask` inside `IN_AGENT_SHELL`, `AskArgs::resolve_incognito_with_env` (`crates/ah-cli/src/ask.rs`) defaults to `--private=true` so the query runs in an ephemeral/temporary provider session and does not pollute the user's web chat sidebar; its full transcript is already captured in the enclosing agent session's `.ahr` recording (`events.ahr`).
+- Even when an agent explicitly overrides `--private=no` inside `IN_AGENT_SHELL`, that conversation is tagged with `origin = "agent_ask"` (`in_agent_shell = true`) so default human-facing chat history views and background backfill never conflate autonomous agent tool calls with human conversations.
 
 ---
 
@@ -184,7 +189,11 @@ every later release matches and is not asked. An ad-hoc-signed build (every
 Nix build: the standalone `ah` and the app's bundled daemon) has no team, and
 its designated requirement is its cdhash. Every rebuild, and so every pin
 bump, is a new application to the Keychain, whatever its path, and macOS asks
-the user again.
+the user again. The item is also kept in the partition of the binary that
+created it (`cdhash:<cdhash>` for an ad-hoc build), which only a read that
+may show a dialog can extend; the analysis, with its sources, is in
+[Remote-LLM-Proxy-Trust.md § Keychain access after an upgrade](Remote-LLM-Proxy-Trust.md#keychain-access-after-an-upgrade)
+(decision Q108).
 
 **No wait is unbounded.** `ChatHistoryMasterKeyLoader` calls the store on a
 worker thread (`ah_vault::keystore_prompt::PendingKeystoreCall`) and waits a
@@ -496,6 +505,17 @@ CREATE TABLE IF NOT EXISTS chat_blind_index (
 CREATE INDEX IF NOT EXISTS idx_chat_blind_index_session
     ON chat_blind_index (session_id);
 
+-- FSA5 (Fleet-Session-Archive.md §4): migration
+-- 20261028000100_chat_history_session_index creates chat_history_meta,
+-- chat_sessions and chat_blind_index in both dialects (on SQLite only when
+-- they do not exist) and appends `org_id TEXT NOT NULL` (tenant zero by
+-- default) to chat_sessions and chat_blind_index and `index_source_seq
+-- INTEGER` (the recording sequence a recorded session's entry covers) to
+-- chat_sessions, with idx_chat_sessions_org_updated (org_id, updated_at
+-- DESC) and idx_chat_blind_index_org_token (org_id, token_kind, token_hmac,
+-- session_id). ensure_schema appends the same columns to a store opened on
+-- an unmigrated pool.
+
 -- Encrypted in-memory BM25 / FTS segment snapshots for warm daemon startup.
 CREATE TABLE IF NOT EXISTS chat_fts_snapshots (
     snapshot_id              TEXT PRIMARY KEY NOT NULL,
@@ -685,7 +705,7 @@ pub enum ChatOrigin {
     AgentAsk {
         /// True when `IN_AGENT_SHELL` was active during the `ah ask` invocation.
         in_agent_shell: bool,
-        /// Whether `--incognito` was enabled (defaults to `true` inside `IN_AGENT_SHELL`).
+        /// Whether `--private` was enabled (defaults to `true` inside `IN_AGENT_SHELL`).
         incognito: bool,
         /// Optional ID of the enclosing Agent Harbor session that ran `ah ask`.
         ahr_session_id: Option<String>,
@@ -706,15 +726,15 @@ pub enum ChatSurface {
 }
 ```
 
-### 5.2 Coupling with `IN_AGENT_SHELL`, `--incognito`, and `.ahr` Recordings
+### 5.2 Coupling with `IN_AGENT_SHELL`, `--private`, and `.ahr` Recordings
 
 1. **Default Ephemeral Behavior Inside `IN_AGENT_SHELL` (`crates/ah-cli/src/ask.rs`):**
-   - `AskArgs::resolve_incognito_with_env` inspects `IN_AGENT_SHELL`. When an agent invokes `ah ask` inside an Agent Harbor shell without `--no-incognito` / `--incognito=false`, `incognito` resolves to `true`.
+   - `AskArgs::resolve_incognito_with_env` inspects `IN_AGENT_SHELL`. When an agent invokes `ah ask` inside an Agent Harbor shell without `--no-private` / `--private=false`, `incognito` resolves to `true`.
    - Under `incognito = true`, the browser adapter uses an ephemeral/temporary chat mode (e.g., `https://chatgpt.com/?temporary-chat=true` or fresh incognito context), so no persistent thread is created in the user's cloud sidebar.
    - The consultation is already recorded as part of the enclosing session's `.ahr` archive (`specs/ah-agent-record.md`). If also indexed in `chat_sessions` for cross-session auditability, it is stored with `origin_kind = 'agent_ask'`, `in_agent_shell = 1`, `incognito = 1`, and linked via `ahr_session_id` / `ahr_path`.
 
-2. **Explicit `--incognito=no` Override Inside `IN_AGENT_SHELL`:**
-   - If an agent or tool explicitly passes `ah ask --incognito=false` (or `--no-incognito`) inside `IN_AGENT_SHELL`, the cloud provider creates a remote thread with a `provider_conversation_id`.
+2. **Explicit `--private=no` Override Inside `IN_AGENT_SHELL`:**
+   - If an agent or tool explicitly passes `ah ask --private=false` (or `--no-private`) inside `IN_AGENT_SHELL`, the cloud provider creates a remote thread with a `provider_conversation_id`.
    - Immediately upon completion of `ah ask`, the CLI records `(provider, profile_name, provider_conversation_id)` in `chat_sessions` with **`origin_kind = 'agent_ask'`** and `in_agent_shell = 1`.
 
 3. **Backfill Deduplication & Origin Preservation Rule (Monotonic `agent_ask` Precedence):**
@@ -991,7 +1011,11 @@ push` uses), opens it with the unlocked vault (non-interactively:
   `AH_VAULT_PASSPHRASE`, the passphrase file or the OS keystore) and reads
   its cookies' creation times. When the relay cannot be reached, the copy this
   device last synced is used and a note says so. Refresh:
-  `ah credentials pull`.
+  `ah credentials pull`. A device-bound session (Google hosts, so every
+  Gemini profile) is never pushed
+  ([Credential-Minting-and-Sync.md](Credential-Minting-and-Sync.md), sync
+  policy by tier), so the vault holds no copy of it and a note says so; its
+  only comparison is the source browser.
 - **The source browser.** `ah browser-profiles import-cookies` records where
   the cookies came from as `sourceBrowserProfile` in the profile's
   `metadata.json` ([Agent-Browser-Profiles.md](Agent-Browsers/Agent-Browser-Profiles.md)).
@@ -1284,9 +1308,15 @@ ends with the `error` (the first line of it), not with the retry time
   `503 Service Unavailable` with problem type
   `https://docs.example.com/errors/history-unavailable` and the reason in
   `detail`; there is no fallback key.
+- The history is the personal history of a single-user server's user. A
+  multi-tenant server answers these endpoints, and `/api/v1/history/*`,
+  `501 Not Implemented`; it serves its tenants' recorded sessions only
+  through the tenant-scoped `GET /api/v1/search/sessions`
+  ([`Fleet-Session-Archive.md`](./Fleet-Session-Archive.md) §4, "Tenancy and
+  dialect", FSA5).
 
 - **`GET /api/v1/chat-history/sessions?q=&kind=&provider=&not_provider=&account=&profile=&origin=&model=&after=&before=&has=&limit=`:**
-  - Opens `EncryptedChatHistoryStore` against the daemon's SQLite pool (`state.db.pool()`), after indexing live coding sessions from `SessionStore` when the result can contain coding sessions. That indexing (`sync_live_coding_sessions`) looks only at the first 100 sessions the store lists, indexes those of them not yet indexed (the task prompt and at most 64 events of each, user input and thoughts only), and never refreshes a session it indexed. ☐ [`Fleet-Session-Archive.md`](./Fleet-Session-Archive.md) §4 (FSA5) replaces it with indexing at finalize, and on append for live sessions.
+  - Opens `EncryptedChatHistoryStore` against the daemon's SQLite pool (`state.db.pool()`), after bringing the coding sessions up to date when the result can contain coding sessions (`index_recorded_sessions`): every recorded session whose entry is missing or older than its recording is indexed whole from its `events.ahr` and session row, up to 32 before the answer and the rest in the background ([`Fleet-Session-Archive.md`](./Fleet-Session-Archive.md) §4, FSA5). This replaced a sync that indexed only the first 100 listed sessions, from the task prompt and at most 64 events, once.
   - Parameters (implementation: `crates/ah-rest-server/src/handlers/chat_history/filters.rs` and `crates/ah-local-db/src/chat_history/structured.rs`). They are exactly what `historyQueryToRestParams` in `webui/shared/src/lib/history-query.ts` emits. A list parameter takes comma-separated alternatives (OR); different parameters combine with AND; an absent or empty parameter does not filter:
 
     | Parameter      | Values                                                                             | Matches                                                                                            |

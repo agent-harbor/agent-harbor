@@ -99,6 +99,26 @@ The daemon limits how much content any one principal can read in a time
 window. Exceeding the limit requires a step-up confirmation (2FA-like:
 user presence or a password) before the budget is raised.
 
+**Amended 2026-11-05 (proposed, pending approval by the operator).** The
+operator decided, in these words:
+
+> "The 'Confirm it is you to keep reading your history' screen is now hitting
+> on every task transition. I think we should make sure this screen is not
+> displayed when accessing data from the agent harbor app (the defensive
+> mechanism was intended for third-party apps that try rapidly dump
+> information). Going to a next task every second or so is perfectly fine user
+> activity."
+
+The Agent Harbor app's own reads, made by an authenticated first-party UI
+session at human pace, never show the step-up prompt. They are charged to a
+separate navigation budget, counted per page view, whose ceiling is sized for
+continuous navigation. Over that ceiling a first-party read is paced
+(`429 read-budget-exhausted` with a retry time), not prompted. Third-party
+principals keep this requirement as written: exceeding their budget requires a
+step-up, and agent sessions and REST credentials never step up. The design, its
+alternatives and what it gives up are in
+[§ First-party navigation](#first-party-navigation-proposed-sds-areq6-amendment).
+
 ### SDS-AREQ7: Credentials are masked in responses, on every surface
 
 Responses mask secrets (API keys, tokens, passwords) found in content. A step-up
@@ -152,10 +172,19 @@ Same-user malware is assumed to be able to capture the screen and run OCR on
 it, so anything an Agent Harbor UI displays can be extracted. The goal is not
 to prevent that, which is impossible on an ordinary desktop, but to make a
 **full extraction** slow, visible and incomplete: displaying content costs read
-budget like fetching it, secrets stay masked unless revealed one at a time, and
-every reveal is audited. Observed: an automated loop that pages through the
-history in the GUI exhausts the principal's read budget at the same point as
-the equivalent API loop, and gets masked secrets throughout.
+budget like fetching it, secrets stay masked unless a step-up lifts masking for
+the grant, and every reveal is audited. Observed: an automated loop that pages
+through the history in the GUI exhausts the principal's read budget at the same
+point as the equivalent API loop, and gets masked secrets throughout.
+
+**Amended 2026-11-05 (proposed).** A first-party UI session is not held to the
+third-party budget, so the observation above holds for third-party principals
+only. A same-user loop that drives the app's own UI session is held to the
+first-party navigation ceiling instead: it is still charged per page view,
+still gets masked secrets, and is still audited, but it reaches the ceiling
+without a step-up prompt. The same-user threat is therefore bounded by that
+ceiling and the audit alert, not by the prompt, for a process that uses an
+app launch path. See [§ First-party navigation](#first-party-navigation-proposed-sds-areq6-amendment).
 
 ## Current state
 
@@ -167,13 +196,19 @@ What exists today, stated plainly so the planned work is measured against it:
   default for a loopback daemon. Since SDS5 the data endpoints refuse that
   path and require a session token, a UI credential or a validated REST
   credential ([as implemented](#daemon-authentication-as-implemented-sds5)).
-  The rest of the loopback REST API still takes it.
+  Since the Fleet-Session-Archive FSA5 follow-up the session search
+  (`/api/v1/search/sessions`, `/api/v1/sessions/{id}/excerpt`) is a
+  `session-history` data endpoint too. The rest of the loopback REST API still
+  takes it, including a session's `/events`, `/conversation` and `/recording`
+  routes, which serve one recording's events.
 - Since SDS6 every content read through those endpoints is charged to the
   principal's read budget, masked, and recorded in the hash-chained audit log;
   a human over budget, or reading a `human-access = "step-up"` source, steps up
   first ([as implemented](#step-up-budgets-masking-and-audit-as-implemented-sds6)).
   The CLI's `ah chat-history` reads still open the store directly outside a
-  session.
+  session. Since Fleet-Session-Archive FSA11 a multi-tenant server charges,
+  masks and audits its session search too, per organization and user
+  ([§ "Read budgets on a multi-tenant server"](#read-budgets-on-a-multi-tenant-server)).
 - Since SDS8 agents read history only through the daemon, one source at a
   time: `ah history`, `ah mcp history` and the live chat tools call
   `/api/v1/history/*` with the session's token, and the conversation model
@@ -187,6 +222,9 @@ What exists today, stated plainly so the planned work is measured against it:
   and § Known Defects.
 - Since SDS1 every sandbox profile hides Agent Harbor's own state: the daemon
   and CLI databases, key files, `recordings/` and the credential `vault/`
+  (since 2026-11-13 also the credential registry's `credentials/keys/` and
+  `credentials/temp/`, and the remote-server API keys `keys/*.apikey` beside
+  the user configuration)
   (`crates/ah-domain-types/src/agent_harbor_state.rs`; see
   [Session availability](#session-availability-three-conditions-all-required)).
   Since SDS9 the local stores of the mail and chat clients are hidden too
@@ -438,13 +476,26 @@ A session `S` can read source `D` only when all three hold:
 
 - Agent Harbor's state: the daemon database (`daemon.sqlite`) and CLI state
   database (`state.db`) with their SQLite companions, the key files
-  (`chat-history.master.key`, `sandbox-capability.key`), the vault, recordings.
+  (`chat-history.master.key`, `sandbox-capability.key`), the vault, recordings,
+  the credential registry's key files (`credentials/keys/`) and its login
+  acquisition directory (`credentials/temp/`), and the
+  remote-server API keys `ah server add` stores beside the user configuration
+  (`keys/<name>.apikey`, in every directory a user `config.toml` can live in).
+  A stored key authenticates as the user to a model provider or to an Agent
+  Harbor server, outside the governed path; the daemon and the launcher read
+  them outside the sandbox, and a session gets an account only by projection.
   ✓ Delivered by SDS1 on Linux (sandbox-core masks each existing entry),
   macOS (Seatbelt deny rules) and Windows (the AgentHarborFS blacklist), and in
   every resolved `SandboxSpec` (`resolve_sandbox_spec` step 6). The set names
   entries inside Agent Harbor's directories, not the directories, so the
   daemon socket under `$AH_HOME` stays reachable, and a session's own
   read-write `recordings/<session>/artifacts` carve-out stays writable.
+  With the daemon database hidden, a session's notification readers (its
+  hook, Active Proxy note, own monitor and TUI injection) reach its queue
+  only through the drain endpoints the launcher binds outside the sandbox:
+  `ah agent start`'s sandbox arms and `ah sandbox --session-id` do so on
+  Linux and macOS alike ([Agent-Notification-Channel.md § "Who hosts
+  it"](Agent-Notification-Channel.md)).
 - The local stores of the mail and chat clients the adapters use.
   ✓ Delivered by SDS9 in the same set (`crates/ah-domain-types/src/client_stores.rs`,
   joined in `agent_harbor_sensitive_paths_on_host`), and the exports and
@@ -496,7 +547,21 @@ Account-Limits-Dashboard AL7 they serve the daemon's credential registry
 (account names, credential kinds and expiry, enrolled factor labels,
 browser-session origins and each account's `limits_summary`), the same
 account data as `/api/v1/account-limits`, and a separate source would grant
-the same names twice. A request with any other method on that tree is not a
+the same names twice. The `GET` and `HEAD` requests of the session search,
+`/api/v1/search/sessions` and `/api/v1/sessions/{id}/excerpt` (exactly these
+two paths, so no other route under `/api/v1/sessions/` is classified), are
+data endpoints of the `session-history` source: they serve the full text of
+every recorded session through the session index, the coding-session entries
+of the chat history store
+([Fleet-Session-Archive.md](Fleet-Session-Archive.md) §4). Their reads are
+charged, masked and audited as SDS6 describes for the history reads, a search
+as one snippet per hit and an excerpt as one transcript, in both deployment
+modes: a multi-tenant server applies the same defenses per organization and
+user ([§ "Read budgets on a multi-tenant server"](#read-budgets-on-a-multi-tenant-server),
+Fleet-Session-Archive FSA11). The session's other
+routes (`/events`, `/conversation`, `/recording`) are not data endpoints yet
+and keep the tenant-zero path (Current state). A request with any other
+method on the credentials tree is not a
 data endpoint: it keeps the owner model of
 [Credential-Automation.md](Credential-Automation.md) M12, and the daemon's
 registry-backed provider refuses every such action (`400`). A data credential
@@ -519,7 +584,10 @@ An `AhSdkToken` is not a data credential: it names a task, not granted
 sources, and the SDK route allowlist already refuses data endpoints. A
 multi-tenant deployment keeps its own authentication (hosted cookie, JWT),
 which never falls back to tenant zero; it refuses the three local credentials
-above.
+above. Its data principal is the REST caller the tenant middleware
+authenticated, which the session search attributes to the caller's
+organization and user
+([§ "Read budgets on a multi-tenant server"](#read-budgets-on-a-multi-tenant-server)).
 
 **Session capability token.** The daemon signs it with the same deployment key
 as SDK tokens (`SdkTokenIssuer`, HS256), under its own scope `session`, so
@@ -660,8 +728,12 @@ loopback REST API still takes the tenant-zero path, so exposing the daemon's
 main port to a sandbox would expose all of it (the defect the
 `test_sandbox_reaches_only_the_host_loopback_ports_it_names` test records). The
 daemon therefore serves the same application on a second loopback port that
-accepts only `AhSessionToken` (on data endpoints) and `AhSdkToken` (on SDK
-routes) and refuses every other request with `401`. Its gate verifies each
+accepts only `AhSessionToken` (on data endpoints, the live chat tools and
+the browser handoff routes of
+[Browser-Command.md § From inside a sandbox](Browser-Automation/Browser-Command.md#handing-the-page-to-a-person))
+and `AhSdkToken` (on SDK routes) and refuses every other request with `401`.
+Behind the gate every route takes the main port's layers, the notification
+routes included, so an SDK token there is held to the SDK route allowlist. Its gate verifies each
 token's signature, expiry and scope itself rather than only its scheme, so
 what the port admits never depends on a later layer recognizing the header;
 a scheme with no token after it is no token. `AH_DAEMON_SESSION_URL` names
@@ -702,9 +774,11 @@ principal. Methods, configured by `step-up-methods`:
   sources.
 
 A grant raises the principal's read budget and satisfies
-`human-access = "step-up"`. Lifting masking is a separate, per-item grant with
-its own small budget ([Display is disclosure](#display-is-disclosure)), so one
-step-up does not unmask a whole conversation on screen.
+`human-access = "step-up"`. The same grant also lifts masking: a step-up
+unmasks the conversation grant-wide for the grant's lifetime
+([Display is disclosure](#display-is-disclosure)), not one value at a time, and
+the lift ends when the grant does. Lifting masking is not separately budgeted;
+it rides the step-up grant.
 
 ### Read budgets
 
@@ -715,14 +789,119 @@ for interactive browsing. Over budget, content requests return
 a step-up: its budget is what its grant says. Budgets are separate from the
 request-rate limiter, which counts requests, not content.
 
+### First-party navigation (proposed SDS-AREQ6 amendment)
+
+**Status: proposed, not approved.** Nothing in this section is implemented.
+Approval is by the operator; the approver is named here when it is given. The
+milestone is [2026-11-05-Human-Paced-History-Reads.milestones.org](../milestones/2026-11-05-Human-Paced-History-Reads.milestones.org).
+
+**The problem.** The defaults of § "Read budgets" size the human budget to
+`sessions-per-hour = 30`. A person walking the inbox at one task per second,
+with the next task preloaded, reads about 7,200 transcripts an hour, so the
+step-up prompt appears within a minute of ordinary navigation. The budget was
+meant to stop a program that dumps the history, and it cannot tell a program
+from a person by rate.
+
+**Options considered.**
+
+- **A. A separate navigation budget for first-party UI sessions, counted per
+  page view (recommended).** A transcript fetch, a list page or a search
+  results page is one page view. The first-party ceiling is large enough for
+  continuous navigation. Over it, the read is paced, not prompted. Third-party
+  principals keep the existing budget and the step-up.
+- **B. Rate shaping only** (a sustained rate with a burst allowance, tripping on
+  dump-like patterns). Rejected as the control. A person clicking one task per
+  second and a script doing the same are indistinguishable by rate, and a burst
+  allowance large enough for preloading also admits a fast dump. The existing
+  request-rate limiter still applies to every principal.
+- **C. A step-up that lasts the UI session (hours).** Rejected. The prompt
+  still appears once per session, which the operator asked to stop, and a grant
+  that lasts hours removes the per-read check for everything the session does.
+
+**Principal classes.** A UI credential carries a `kind` set when it is minted:
+
+| Kind          | Set when the credential is minted by                                                              | Budget ledger                        |
+| ------------- | ------------------------------------------------------------------------------------------------- | ------------------------------------ |
+| `first-party` | The Electron GUI launch (`MintUiCredential`, GUI token) and `ah webui --open`                     | First-party navigation ledger        |
+| `third-party` | Every other mint path, including `ah webui --login-url`, pending the decision in § Open questions | Human ledger (as in the table above) |
+
+The kind is part of the stored credential, and no request can set or change it.
+Agent sessions and REST credentials are unchanged.
+
+**Proposed defaults**, per data source, in the same layering as the other
+read-budget keys:
+
+```toml
+[data-sources.llm-chat-history]          # and [data-sources.session-history]
+first-party-read-budget = { page-views-per-hour = 10000, snippets-per-hour = 20000, bytes-per-hour = "1GiB" }
+```
+
+Sizing: one transition per second with preloading reads two transcripts per
+second, which is 7,200 an hour, so 10,000 leaves headroom. A full dump of a
+large history at the ceiling takes hours, and the burst alert fires at 80% of
+the ceiling, long before it completes.
+
+**What a first-party read does at the ceiling.** It is refused with `429
+read-budget-exhausted` and a retry time. The UI shows that reading is paused
+until then. It does not show a step-up prompt. The refusal is audited and
+alerted once per window, as for every other principal.
+
+**Layering.** The first-party budget is a relaxation of the human default. User
+and organization layers may set it. A repository or workspace layer may only
+lower it, as for the other read-budget keys, and `policy_floor` enforces that.
+
+**Explicit user settings are kept.** A source whose `human-access` is `step-up`
+or `locked` still requires a grant and still prompts. The user chose that
+configuration (SDS-AREQ8), and the operator's decision concerns the default.
+
+**Unmasking is unchanged.** Revealing one masked value still needs a step-up
+and its own small budget ([§ Display is disclosure](#display-is-disclosure)).
+The operator's decision covers the navigation screen. Whether it should cover
+reveals too is in § Open questions.
+
+**Audit.** Every first-party read records the kind `first-party-ui` on the
+policy decision log entry, with the same fields as other reads, so the audit
+can separate them. The alert text names the principal kind.
+
+**What this gives up, and what it keeps.** This is stated plainly, because the
+step-up was the control against same-user software.
+
+- _Gives up._ Same-user software that uses an app launch path, such as
+  `ah webui --open`, is a first-party client. It no longer meets the step-up
+  prompt for reads, and it reaches the first-party ceiling, not the 30 per hour
+  of the third-party budget. The daemon accepts the launch path from an
+  unsandboxed process, so it cannot tell that process from the app. The
+  protection that remains is the ceiling, the audit and its alert, and masking.
+- _Keeps._ A sandboxed agent cannot mint a UI credential, because the control
+  socket attests an unsandboxed peer. A browser page cannot read the data,
+  because the cookie is refused on same-site and cross-site requests. A
+  REST credential and agent sessions keep their budgets and never step up. A
+  third-party UI credential keeps the step-up. Masking and audit apply to
+  every kind. Per-item reveals keep their step-up.
+- _OCR._ Nothing here changes [SDS-AREQ12](#sds-areq12-whatever-the-ui-displays-is-assumed-to-be-extracted):
+  anything the app displays can be read from the screen. The first-party
+  ceiling is what bounds a full extraction through the app, and it is slower
+  and more visible than an unbounded loop, but it is not zero.
+
+**Open questions for the operator.**
+
+1. The hub WebUI on the macbook-2012 host: which launch path signs it in?
+   `ah webui --open` makes it first-party. `ah webui --login-url` makes it
+   third-party, so it would keep the prompt.
+2. Scripted REST clients with an API key: the spec says they never step up, so
+   a scripted loop meets `429` at its budget and there is no step-up point.
+   Should a REST credential ever step up?
+3. Should per-item reveals keep the step-up, as proposed, or follow the
+   navigation decision?
+
 ### Masking
 
 Before content leaves the daemon, secrets are replaced with typed placeholders
 (`[masked: api-key …1a2b]`). Masking reuses the detectors of
 [Outbound-Secret-Shielding.md](Outbound-Secret-Shielding.md) plus high-entropy
 token heuristics. Masking is applied server-side for every principal, so the
-WebUI, Electron, TUI and CLI all show the masked form. A per-item unmask grant
-returns that one value unmasked, for that principal only, for a short time
+WebUI, Electron, TUI and CLI all show the masked form. A live step-up grant
+lifts masking grant-wide, for that principal only, for the grant's lifetime
 ([Display is disclosure](#display-is-disclosure)). Agent sessions always get
 masked content.
 
@@ -735,13 +914,12 @@ The UIs are a read path like any other (SDS-AREQ12):
   principal's read budget exactly as the API fetch of the same content would
   be. Over budget, the UI shows titles and metadata only, with the
   step-up prompt.
-- **Unmasking is per item, short-lived and separately budgeted.** Step-up
-  reveals one masked value (one secret in one message), not a whole
-  conversation. The revealed value is shown for a short time (default 30
-  seconds) and then masked again, and it is not left on screen when the view
-  changes. Unmask grants have their own small budget (default 10 per hour),
-  separate from the read budget. Copying a revealed value to the clipboard is
-  audited, and the clipboard is cleared after a timeout where the OS allows it.
+- **Unmasking is grant-wide and rides the step-up grant.** A step-up lifts
+  masking for the whole conversation, for that principal only, and the revealed
+  content is shown for the grant's lifetime and masked again when the grant
+  ends. Lifting masking is not separately budgeted; it rides the step-up grant.
+  Copying a revealed value to the clipboard is audited, and the clipboard is
+  cleared after a timeout where the OS allows it.
 - **Capture exclusion is cheap friction, not protection.** Windows that show
   revealed secrets set `WDA_EXCLUDEFROMCAPTURE` on Windows
   (`SetWindowDisplayAffinity`) and `setContentProtection(true)` in Electron on
@@ -813,15 +991,22 @@ satisfy.
 **Principals and budgets.** Budgets count content in a sliding hour, per
 principal:
 
-| Principal            | Budget ledger                                                                                           | Over budget                                                                                                       |
-| -------------------- | ------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| Human UI credentials | One ledger shared by every GUI token and WebUI session, so minting a fresh credential does not reset it | `403 step-up-required` without a grant; `429 read-budget-exhausted` with a grant (the raised budget is spent too) |
-| Agent session        | One ledger per session id                                                                               | `429 read-budget-exhausted`; an agent never steps up                                                              |
-| REST credential      | One ledger                                                                                              | `429 read-budget-exhausted`                                                                                       |
+| Principal                                | Budget ledger                                                                                                     | Over budget                                                                                                       |
+| ---------------------------------------- | ----------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| First-party UI session (proposed, below) | One navigation ledger shared by every first-party UI credential, counted per page view                            | `429 read-budget-exhausted` with a retry time; never `step-up-required`                                           |
+| Third-party UI credential                | One ledger shared by every UI credential that is not first-party, so minting a fresh credential does not reset it | `403 step-up-required` without a grant; `429 read-budget-exhausted` with a grant (the raised budget is spent too) |
+| Agent session                            | One ledger per session id                                                                                         | `429 read-budget-exhausted`; an agent never steps up                                                              |
+| REST credential                          | One ledger on a single-user server; one per (organization, user) on a multi-tenant server                         | `429 read-budget-exhausted`                                                                                       |
 
 A transcript fetch (`GET …/sessions/{id}`) is one session; a list or search
 (`GET …/sessions`) is one snippet per result; bytes are the serialized
-response. The handler builds the response, then charges it in one locked step
+response. The session search of `session-history` is charged the same way:
+`GET /api/v1/search/sessions` one snippet per hit, and
+`GET /api/v1/sessions/{id}/excerpt` one session, because repeated excerpts
+with different `around` text would otherwise read a whole session without
+touching the transcript budget. A multi-tenant server charges, masks and
+audits them too, per organization and user
+([§ "Read budgets on a multi-tenant server"](#read-budgets-on-a-multi-tenant-server)). The handler builds the response, then charges it in one locked step
 with the check, so concurrent reads cannot together exceed the budget, and a
 response that does not fit is not sent. A cheap check before the store is
 opened refuses a principal whose budget is already spent. A dimension a read
@@ -830,7 +1015,13 @@ A live step-up grant multiplies the human budget by ten. The facets and status
 endpoints carry no content and are not charged. `step-up-required` lists the
 methods usable now in `errors.stepUpMethods`; `read-budget-exhausted` gives
 `errors.retryAfterSeconds` when the read will fit again. The ledgers are in
-daemon memory: a restart resets them, as it signs every UI out.
+daemon memory: a restart resets them, as it signs every UI out. They are
+bounded: at most 10,000 principals (`MAX_PRINCIPALS`) and 50,000 reads per
+principal in the window. A new principal that finds the ledger full first
+drops every ledger whose window is empty, then evicts the least recently used
+one, which starts afresh; it is never refused for lack of room, since a
+refusal would let a burst of principals deny every later one (what this
+leaves open: [§ "Read budgets on a multi-tenant server"](#read-budgets-on-a-multi-tenant-server)).
 
 **Step-up grants.** A grant is bound to the UI credential that earned it (the
 SHA-256 digest of the GUI token or WebUI session), lasts `[step-up] lifetime`,
@@ -936,15 +1127,15 @@ URL, tags and metadata values. Agent sessions always get masked content. A
 human gets masked content unless the source sets `masking = false` or, as the
 SDS6 milestone specifies, the UI credential holds a live step-up grant.
 
-**Open conflict, for the operator.** The grant-wide lift follows the SDS6
-milestone and the Key Integration Tests line "After a step-up it succeeds,
-unmasked", which SDS6's verification test implements. It conflicts with
-§ "Step-up" ("Lifting masking is a separate, per-item grant with its own
-small budget") and with § "Display is disclosure" (SDS-AREQ12, SDS27), under
-which one step-up never unmasks a whole conversation. The operator has not
-decided which governs; the Key Integration Tests line is left as written
-until they do. `ContentRead::masks` in `crate::data_access` is the one place
-the decision is made, so SDS27's per-item unmasking replaces it there.
+**Resolved by the operator (2026-10-29): masking lifts grant-wide.** The
+operator decided that a step-up lifts masking for the whole grant — the entire
+conversation, for the grant's lifetime — not one value at a time. This is the
+SDS6 behaviour as shipped, and the Key Integration Tests line "After a step-up
+it succeeds, unmasked" stands as written. The earlier per-item unmasking of
+§ "Step-up" and § "Display is disclosure" (SDS-AREQ12, SDS27) is not adopted;
+those sections now state the grant-wide rule. `ContentRead::masks` in
+`crate::data_access` remains the one place the decision is made, and SDS27
+implements the grant-wide rule there.
 
 **Audit.** Three verbs in the policy decision log: `data-source.read` (every
 read, admitted or refused), `data-source.step-up` (every attempt the lockout admits; an attempt refused during a lockout is not recorded, the lockout raises a notification instead) and
@@ -998,7 +1189,8 @@ accepted:
 - **Restarts.** Budgets, grants and the lockout reset when the daemon
   restarts.
 - **Other data endpoints.** Budgets, masking, `human-access` and the read
-  audit cover the two history sources. The `account-limits` data endpoints
+  audit cover the two history sources, including the session search's two
+  `session-history` routes in both deployment modes. The `account-limits` data endpoints
   (`/api/v1/account-limits` and, since Account-Limits-Dashboard AL7, the
   reads of `/api/v1/credentials`), added alongside SDS6, are authenticated
   like every data endpoint (SDS5) but are not yet budgeted, masked or
@@ -1006,6 +1198,77 @@ accepted:
 - **Platforms.** The macOS and Windows presence prompts type-check for those
   targets but have not yet run on those platforms (pending CI and a manual
   check).
+
+#### Read budgets on a multi-tenant server
+
+Fleet-Session-Archive FSA11 (operator direction, 2026-11-06): the defenses
+above guard against a program that mines recorded sessions through Agent
+Harbor's APIs, and that risk is the same on the hosted platform. A
+multi-tenant server's session-history data endpoints, the session search
+(`GET /api/v1/search/sessions`) and the excerpt
+(`GET /api/v1/sessions/{id}/excerpt`), therefore get the same budget, masking
+and audit as on a single-user server, with these differences:
+
+- **Principal.** The data-auth layer admits the REST caller the tenant
+  middleware authenticates (it refuses the local daemon's session and UI
+  tokens). The read is attributed to the request's organization and to the
+  most specific stable identity the middleware establishes: the platform
+  user id, which is a Bearer JWT's `sub` (its organization membership
+  rechecked live on the hosted request pool) or the hosted browser session's
+  user. An `AhSdkToken` names a task, not a user; every such caller of one
+  organization shares one unattributed ledger, so minting another token
+  does not start afresh. The multi-tenant server refuses `ApiKey`
+  credentials, so no API-key identity arises.
+- **Budget.** One ledger per (organization, user), with the
+  `[data-sources.session-history]` budget of the server's configuration. One
+  user's exhausted budget never limits another user of the organization, nor
+  the same user id in another organization. Over budget is
+  `429 read-budget-exhausted` with `errors.retryAfterSeconds`.
+- **Where the ledger lives.** In the server process's memory, like the
+  single-user daemon's: the same ledger, keyed by (organization, user),
+  bounded with eviction as above, and reset on a restart. This holds per
+  server process: if the hosted platform ran several replicas behind one
+  endpoint, each would keep its own ledger, and a caller whose requests are
+  spread across them would get that many budgets. A shared store (for
+  example the database) is needed only then; until it exists, that is the
+  stated limit of this defense.
+- **What the bound leaves open.** Eviction is least recently used, so a
+  caller that has spent its budget gets a fresh one if at least 10,000 other
+  principals read after its last read within the hour. On a multi-tenant
+  server a principal is an authenticated (organization, user) pair whose
+  user id comes from a validated JWT or a hosted session, with membership
+  rechecked live, and minting more SDK tokens adds none; a caller can
+  therefore force its own eviction only by controlling about 10,000
+  platform accounts or organizations that each read within the hour. The
+  same flood resets other callers' budgets but never reads or charges
+  another organization's data. A single-user daemon's principals are its
+  human, its REST clients (one shared ledger) and its live agent sessions,
+  one each; forcing an eviction there takes about 10,000 sessions that each
+  read within the hour. This residual risk is accepted: the
+  alternative, refusing new principals while the ledger is full, would let
+  that flood deny every other tenant's reads instead.
+- **Alerts.** The burst and exhaustion alerts of a tenant's caller name its
+  organization and user, so they never go to the deployment's alert sink,
+  which addresses tenant zero's owners: they are written to the server log
+  (`ah_audit`, `data_access_alert`, with the organization). Routing them to
+  the organization's own owners is not built.
+- **Masking.** Always on: the caller is not a human UI, and hosted has no
+  step-up that could lift it. Hits (title, snippet, working directory, native
+  path, pull-request URLs) and excerpts (title, every turn) are masked as on a
+  single-user server, until a hosted step-up exists.
+- **Audit.** Every read, admitted or refused, appends a `data-source.read`
+  record to the caller's organization's `policy_decision_log` chain, in that
+  organization's signed tenant transaction (Hosted-Tenant-Isolation.md, class
+  R, `SELECT, INSERT`). The actor column is the tenant-scoped pseudonym of
+  the user (`hash_actor(org, "rest-credential:user:<id>")`); the detail names
+  the principal's kind (`rest-credential`) but never the user id, the query
+  or any content. A read that cannot be audited is not served (`503`).
+
+The attribution is made by the session search's handlers
+(`DataPrincipal::attributed_to_tenant`). The personal chat history answers
+`501` on a multi-tenant server until Fleet-Session-Archive FSA12, which is
+where its routes take the same attribution; the account-limits trees are not
+budgeted (§ "What SDS6 does not stop").
 
 ### Data sources, grants and routing as implemented (SDS7)
 
@@ -2030,6 +2293,6 @@ Planned (see the milestones file for exact names):
 - The third transcript fetch over a budget of two returns `step-up-required`. After a step-up it succeeds, unmasked.
 - Paging through history in the WebUI with a scripted browser exhausts the read
   budget after the same amount of content as the equivalent API loop.
-- A per-item unmask reveals one value, re-masks it after the timeout, and is
-  refused beyond the unmask budget; each reveal and each clipboard copy appears
-  in the audit log.
+- A step-up lifts masking grant-wide: the whole conversation is unmasked for
+  the grant's lifetime and masked again when the grant ends; each reveal and
+  each clipboard copy appears in the audit log.

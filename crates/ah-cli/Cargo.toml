@@ -73,6 +73,9 @@ ah-macos-keychain = { workspace = true }
 ah-macos-launcher = { workspace = true }
 ah-sandbox-macos = { workspace = true }
 core-foundation = { workspace = true }
+# Where the drop-in replacements for the protected system binaries are
+# (`sandbox_tools_dir`), found as every other launcher finds them.
+exec-image-compat = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 aes = "0.8"
@@ -86,6 +89,9 @@ sha1 = "0.10"
 
 # Platform-specific dependencies
 [target.'cfg(unix)'.dependencies]
+# Department SaaS Connectors M2: the credential broker whose relay `credentials::service_credentials::broker_bridge`
+# loads sealed connector credentials into (the broker crate is Unix-only).
+ah-credential-broker = { workspace = true }
 ah-fs-snapshots-daemon = { workspace = true }
 libc = "0.2"
 nix = { workspace = true, features = ["fs", "ioctl", "term", "user"] }
@@ -97,6 +103,17 @@ winapi = { version = "0.3", features = [
   "fileapi",
   "winioctl",
   "errhandlingapi",
+] }
+# SDS15 `native-desktop-snapshot`: the UI Automation reader of `ah desktop
+# snapshot` (COM `IUIAutomation`, the foreground window, its display
+# affinity and process image name). Optional until it has been compiled and
+# run on Windows; the same major `ah-agents` already links.
+windows = { version = "0.52", optional = true, features = [
+  "Win32_Foundation",
+  "Win32_System_Com",
+  "Win32_System_Threading",
+  "Win32_UI_Accessibility",
+  "Win32_UI_WindowsAndMessaging",
 ] }
 windows-sys = { version = "0.60", features = [
   "Win32_Foundation",
@@ -152,6 +169,10 @@ windows-sys = { version = "0.60", features = [
   # `src/session_file_audit/crash_dumps.rs`.
   "Win32_System_Diagnostics_Debug",
   "Win32_System_Kernel",
+  # K2a: whether the account agent sessions run as belongs to the local
+  # Administrators group (`NetUserGetLocalGroups`), the informational
+  # session-root label. See `src/server/session_root_probe.rs`.
+  "Win32_NetworkManagement_NetManagement",
 ] }
 
 # Windows-only test helper used by
@@ -282,6 +303,9 @@ name = "milestone_lint_deployed_version_activation_docs"
 path = "tests/milestone_lint_installed_version_activation_docs.rs"
 
 [features]
+# The attached viewer's `Ctrl+^ F4` program seam (AH_ATTACH_TUI_COMMAND), for
+# the test suite only: a production build ignores the variable.
+attach-tui-seam = []
 # All snapshot providers enabled by default. Runtime availability checks
 # determine which providers can actually be used on each platform:
 # - git: all platforms
@@ -310,6 +334,14 @@ test-support = []
 # daemon holding an invented credential would otherwise send it to the
 # provider. Never enabled by a release or Nix package build.
 account-limits-test-support = ["ah-account-limits/test-support"]
+# SDS15: the native accessibility snapshot readers behind `ah desktop
+# snapshot --substrate native` on macOS (AX API) and Windows (UI Automation).
+# OFF by default because neither has been compiled or run yet (no macOS or
+# Windows toolchain on the Linux host they were written on); turn it on, and
+# then on by default, once a macOS and a Windows run have verified them
+# (milestone SDS15, Outstanding Tasks). Linux reads AT-SPI through GuiAssert
+# and needs no feature.
+native-desktop-snapshot = ["dep:windows"]
 
 # Voice backends. These re-expose the corresponding `ah-voice` Cargo features
 # so a release `ah.exe` can be built with voice support compiled in. They are
@@ -357,6 +389,7 @@ vault-tpm = ["ah-vault/tpm"]
 test-mock = []
 
 [dependencies]
+ah-process-output = { workspace = true }
 
 # AH core dependencies
 agent-browser-profiles = { workspace = true }
@@ -371,6 +404,8 @@ ah-access-pointd = { workspace = true }
 # agent implies (`limit_provider_for`), to show a differing one inline. The
 # `credentials_status` tests also seed the daemon database with its types.
 ah-account-limits = { workspace = true }
+# The hub-view reader (milestone AL40): the daemon's relay resolves its hub.
+ah-account-limits-hub = { workspace = true }
 ah-acp-bridge = { workspace = true }
 ah-activation-store = { workspace = true }
 ah-agents = { workspace = true }
@@ -382,6 +417,9 @@ ah-authenticator = { workspace = true }
 # and the account-limits browser collector's run pacing (milestone AL13).
 ah-automation-pacing = { workspace = true }
 ah-automation-sessions = { workspace = true }
+# `ah ask --deep-research` identifies the briefs it records with its session
+# (Public-Telemetry-Badges).
+ah-badge-attribution = { workspace = true }
 ah-bot-manager = { workspace = true }
 # Breakage Ingestion BI5b: `ah breakage-reports` and the device daemon's
 # outbox and sender run the client runtime (`breakage_reports_cmd`).
@@ -410,6 +448,11 @@ ah-devcontainer = { workspace = true }
 # `ah_device_id::resolve_device_name` (Executor-Enrollment.md §2.4.3).
 ah-device-id = { workspace = true }
 ah-domain-types = { workspace = true, features = ["clap"] }
+ah-org-context = { workspace = true }
+ah-recovery-capability = { workspace = true }
+# SDS15: `ah desktop snapshot`, `detect-changes` and `detect-windows` are thin
+# CLIs over the capture building blocks (specs/Screen-Activity-Archive.md).
+ah-screen-activity = { workspace = true }
 # Human-cadence jitter only (substrate_pacing.rs): never keys, tokens or
 # anything else that must be unpredictable.
 rand = { version = "0.8", features = ["std", "std_rng"] }
@@ -447,6 +490,9 @@ ah-fs-snapshots-traits = { workspace = true, features = ["clap"] }
 ah-hang-diag = { workspace = true }
 ah-identity-provider = { workspace = true, features = ["spiffe", "vault"] }
 ah-ipc = { workspace = true }
+# SDS21: `ah health` reports the Tier-1 key-custody protection level and the
+# budget it tightens to (`health::key_custody`).
+ah-key-custody = { workspace = true }
 ah-lib-loader = { workspace = true }
 ah-local-db = { workspace = true }
 ah-logging = { workspace = true }
@@ -454,9 +500,14 @@ ah-logging = { workspace = true }
 # chat-completions answers with the helper `HttpManagerLlm` uses
 # (`ah_manager_agent::openai_chat`); already linked through ah-rest-server.
 ah-manager-agent = { workspace = true }
+# Session prompt assembly (base prompt, role prompt, `[[prompt_fragments]]`),
+# shared with the REST server (Enabled-Practices EP2).
+ah-prompt-assembly = { workspace = true }
 
 # UI and TUI dependencies
-ah-analytics = { workspace = true }
+ah-agent-activity = { workspace = true }
+# `otel`: the token and cost instruments of `ah telemetry test-export`.
+ah-analytics = { workspace = true, features = ["otel"] }
 # `ah agent pty-snapshot|send-keys|kill|list-background`: the recorder control
 # protocol they speak, the key sequences they render, and the crash-recovery
 # sweep `ah` runs at startup (Agent Notification Channel M11 phase 3).
@@ -467,6 +518,10 @@ ah-git-materializer = { workspace = true }
 # SDS9: `ah history sync` reports and the Apple Messages store reader.
 ah-history-adapters = { workspace = true }
 ah-llm-cost = { workspace = true }
+# `ah session traffic` (`specs/LLM-Traffic-Visualizer.md`).
+ah-llm-traffic = { workspace = true }
+# The live usage records (LRC-AREQ1): built, read and de-duplicated.
+ah-llm-usage = { workspace = true }
 ah-mux = { workspace = true, features = ["ah-native"] }
 ah-mux-core = { workspace = true }
 # TPWI M23: the native root of trust that gates credential unwrap on a local
@@ -478,7 +533,14 @@ ah-native-root = { workspace = true }
 # per-session event queue this crate owns (queue, event shape, and the
 # session-record resolver that scopes a session id to its own organization).
 ah-notification-routing = { workspace = true }
+# `[telemetry.otel]`: vendor presets, exporter installation and status
+# (`ah telemetry`).
+ah-otel = { workspace = true }
 ah-passthrough-protocol = { workspace = true }
+# Plugin Framework X10: `main` calls `ah_plugin_host::reaper::main_if_requested()`
+# first, so the `ah` binary (daemon and foreground proxy alike) serves as its own
+# plugin hosts' per-generation reaper on Linux / macOS.
+ah-plugin-host = { workspace = true }
 # The private command-supervisor re-exec handled in `main` (Unix), and on Linux
 # `process_tree`: stopping what an agent leaves in its branch view
 # (`branch_context::leftovers`).
@@ -525,6 +587,7 @@ ah-vm-recipe = { workspace = true }
 ah-voice = { workspace = true, default-features = false }
 ah-workflows = { workspace = true }
 ah-workspace-delta = { workspace = true }
+ah-workspace-template = { workspace = true }
 anyhow = { workspace = true }
 async-trait = "0.1"
 atty = "0.2"
@@ -533,6 +596,7 @@ blake3 = "1.8"
 browser-credentials-migration = { workspace = true }
 cap-fs-ext = { workspace = true }
 cap-std = { workspace = true }
+urlencoding = "2.1"
 
 # Time handling
 chrono = { workspace = true }
@@ -686,6 +750,17 @@ ah-authenticator = { workspace = true }
 # command-trace shim from the build directory; `testing::require_fresh`
 # refuses a stale one rather than letting the test pass vacuously.
 ah-command-relay = { workspace = true }
+# Build-cache sharing, not a test dependency of its own: `ah-rest-server`'s
+# dev-dependencies turn `test-support` on for this crate and ah-starting-point, so any build that
+# selects both packages' tests (cargo-test-catalog's `shared-pgcrypto` prebuild,
+# `-p ah-cli -p ah-rest-server ...`) resolved ah-core with them and `-p ah-cli`
+# alone without. ah-core sits under nearly every crate, so the two resolutions
+# hashed every crate above it differently and the prebuild compiled the whole
+# ah-* stack twice, the second copy cold after any change to ah-cli or the
+# platform submodule (57 min at load ~130 on hms, 2026-10-29). Enabling them
+# here makes the two selections resolve alike. Both features only add fixture
+# APIs, and the workspace test build already compiles ah-cli's tests with them.
+ah-core = { workspace = true, features = ["test-support"] }
 # Credential-Automation M23 CM5 part A2: `forwarding_setup_browser_m23` drives the
 # real setup window against the hermetic Gmail mock.
 ah-cred-test-server = { path = "../ah-cred-test-server" }
@@ -696,6 +771,9 @@ ah-credentials-tests = { path = "../ah-credentials-tests" }
 # SDS10: `e2e_endpoint_broker_hides_credential_and_enforces_read_only` runs a
 # password-requiring PostgreSQL cluster for the endpoint broker.
 ah-endpoint-broker = { workspace = true, features = ["test-support"] }
+# Department SaaS Connectors M3: the gateway and proposal tests drive a local
+# stub MCP server and the connector manifests (`ah_extensions::test_support`).
+ah-extensions = { workspace = true, features = ["test-support"] }
 # Task-Resource-Management M12: the live Tart+Incus container substrate for the
 # two-replica non-cooperative-crash cell gate (macOS-via-Tart / Linux-direct).
 ah-m15-substrate = { workspace = true }
@@ -706,7 +784,12 @@ ah-manager-agent = { workspace = true }
 # access point's executor connection handler against a hosted catalog that
 # `ah-migrate` converges, through the platform's restricted-login fixtures.
 ah-migrate = { path = "../ah-migrate" }
+# OpenTelemetry M4: in-process OTLP/HTTP and OTLP/gRPC collectors.
+ah-otel = { workspace = true, features = ["test-support"] }
 ah-platform-api = { path = "../../platform/crates/ah-platform-api" }
+# SDS15 `desktop_snapshot_cli`: the private headless session, fixture scene
+# and fake operator desktop `ah desktop snapshot` is tested in.
+ah-private-desktop = { workspace = true }
 # Agent Notification Channel M10: `ah agent evidence show` tests build the
 # process tree and descriptors the `HangDiagnosticEngine` records in a bundle.
 ah-proc-inspect = { workspace = true }
@@ -715,6 +798,16 @@ ah-proc-inspect = { workspace = true }
 # (`ah-remote-session-daemon`, located in target/ at test time).
 ah-remote-exec = { workspace = true, features = ["test-support"] }
 ah-remote-session-daemon = { workspace = true }
+# SDS17: the screen-activity delivery e2e seeds a real archive index to search.
+ah-screen-archive = { workspace = true }
+# GA7 / DMI-AREQ1 boundary test: hosts a real daemon control socket with the
+# test-support null task manager, for the thin client to talk to.
+ah-server = { workspace = true, features = ["test-support"] }
+# `session_supervision_registry_single_source` checks the capability report
+# against the recovery capability registry.
+ah-session-supervision = { path = "../ah-session-supervision" }
+# Build-cache sharing, like `ah-core` above: `ah-rest-server` enables it too.
+ah-starting-point = { workspace = true, features = ["test-support"] }
 # WA2: locates the fault-injecting project materializer fixture built by
 # `ah-git-materializer` (another package's binary).
 ah-test-paths = { workspace = true }
@@ -760,7 +853,17 @@ h2 = "0.4"
 http = "1"
 http-body = "1"
 http-body-util = "0.1"
-hyper-util = { version = "0.1", features = ["client"] }
+# `client` for the hyper client tests; the server features serve the
+# recording proxy of the Federated-Remote-Daemon M3 brokering tests one
+# accepted connection at a time (crates/ah-server/tests/common/recording_proxy.rs).
+hyper-util = { version = "0.1", features = [
+  "client",
+  "server-auto",
+  "tokio",
+  "service",
+  "http1",
+  "http2",
+] }
 jsonwebtoken = { version = "10.0", default-features = false, features = [
   "rust_crypto",
 ] }
@@ -809,3 +912,17 @@ x509-parser = "0.16"
 unexpected_cfgs = { level = "warn", check-cfg = [
   'cfg(feature, values("clap"))',
 ] }
+
+# The LU-M3 viewer tests drive `AH_ATTACH_TUI_COMMAND`, which only a build with
+# this feature reads, so they build only with it.
+[[test]]
+name = "live_upgrades_m3"
+path = "tests/live_upgrades_m3.rs"
+required-features = ["attach-tui-seam"]
+
+# The LU-M6 viewer tests shorten the viewer's reconnect window with
+# `AH_ATTACH_RECONNECT_WINDOW_MS`, which only a build with this feature reads.
+[[test]]
+name = "viewer_runner_replacing_lu_m6"
+path = "tests/viewer_runner_replacing_lu_m6.rs"
+required-features = ["attach-tui-seam"]

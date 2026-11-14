@@ -37,6 +37,7 @@
 #![allow(clippy::disallowed_methods)]
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -175,6 +176,8 @@ impl Fake {
 const INHERITED_SESSION_VARIABLES: &[&str] = &[
     "AH_SESSION_ID",
     "AH_SUPERVISOR_SESSION_ID",
+    "AH_NOTIFY_SESSION_ID",
+    "AH_PARENT_SESSION_ID",
     "AH_TENANT_ID",
     "AH_DAEMON_DB_PATH",
     "AH_SOCKET_DIR",
@@ -339,7 +342,7 @@ impl Fixture {
         let git = std::process::Command::new("git")
             .args(["init", "-q", "."])
             .current_dir(&workspace)
-            .output()
+            .reliable_output()
             .expect("git init");
         assert!(git.status.success(), "git init failed: {git:?}");
         let fixture_script = Path::new(env!("CARGO_MANIFEST_DIR"))

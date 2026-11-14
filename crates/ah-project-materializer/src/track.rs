@@ -110,6 +110,7 @@ mod tests {
     //! None: the oracle is the real `git check-ref-format --branch`.
 
     use super::*;
+    use ah_process_output::ReliableOutput;
     use std::process::Command;
 
     /// Names that exercise every rule, valid and invalid.
@@ -148,7 +149,7 @@ mod tests {
             .args(["check-ref-format", "--branch", name])
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .output()
+            .reliable_output()
             .expect("run git check-ref-format")
             .status
             .success()

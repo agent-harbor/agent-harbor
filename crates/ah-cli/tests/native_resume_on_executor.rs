@@ -21,7 +21,7 @@
 //! * the hub is a real single-user `ah server start` **process** (REST and
 //!   fleet QUIC, BYO executors enabled, file-backed SQLite);
 //! * each executor is a real `ah server enrollment-agent` **process**,
-//!   enrolled through the real `ah enroll install` with a token minted by the
+//!   enrolled through the real `ah login --bootstrap-token-file` with a token minted by the
 //!   operator route, connected over mTLS QUIC;
 //! * the native session is a synthetic Claude Code transcript placed in the
 //!   executor's own store (`$CLAUDE_CONFIG_DIR/projects/<slug>/<id>.jsonl`),
@@ -81,6 +81,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 #[path = "common/archived_session_fixture.rs"]
 mod archived_session_fixture;
 #[path = "common/executor_resume_harness.rs"]
@@ -640,7 +641,7 @@ fn ah_with_codex_store(
         .env("RUST_LOG", "warn")
         .env("NO_COLOR", "1")
         .stdin(std::process::Stdio::null())
-        .output()
+        .reliable_output()
         .with_context(|| format!("run ah {args:?}"))?;
     log.record(format!(
         "ah {args:?}: {}\nstdout: {}\nstderr: {}",

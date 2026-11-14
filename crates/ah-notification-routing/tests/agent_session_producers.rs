@@ -138,7 +138,9 @@ async fn test_session_finished_is_published_for_every_terminal_state() {
         ("completed", Some(TerminalOutcome::Succeeded)),
         ("failed", Some(TerminalOutcome::Failed)),
         ("cancelled", Some(TerminalOutcome::Cancelled)),
-        ("stopped", Some(TerminalOutcome::Cancelled)),
+        // The dormant ends keep their own word (decision 3).
+        ("stopped", Some(TerminalOutcome::Stopped)),
+        ("interrupted", Some(TerminalOutcome::Interrupted)),
     ];
 
     let mut published = Vec::new();
@@ -182,7 +184,7 @@ async fn test_session_finished_is_published_for_every_terminal_state() {
     assert_eq!(
         events.len(),
         published.len(),
-        "four terminal statuses, four events, and not one line for the four \
+        "five terminal statuses, five events, and not one line for the four \
          non-terminal ones: {events:#?}",
     );
     for (subject, outcome) in published {
@@ -195,6 +197,238 @@ async fn test_session_finished_is_published_for_every_terminal_state() {
         );
         assert!(matching[0].summary.contains(outcome.as_str()));
     }
+}
+
+/// NI-M7 (3) (operator decision, 2026-11-12;
+/// `specs/Session-Activity-States.md` § How an execution ends, decision 3): a
+/// parent's `session.finished` carries the sub-session's real status and
+/// whether it can be resumed, instead of `cancelled` for a stopped or
+/// interrupted sub-session.
+///
+/// 1. Each terminal status publishes its own outcome word and the event's
+///    `status` / `resumable` fields, as published and as a reader drains them:
+///    `resumable` exactly for `stopped` and `interrupted`, whose summary also
+///    names `ah session resume <id>`.
+/// 2. An interrupted session is a `warning` (its execution was lost); a
+///    stopped one stays `info`, like a cancellation.
+/// 3. An interrupted run's summary names its cause (a crash at a usage limit
+///    is interrupted, decision 2); a stopped run's does not.
+/// 4. The fields are on `session.finished` only, absent from the drain
+///    endpoint's notices (whose hooks refuse unknown keys), and never read
+///    from a line that is not the substrate's own.
+/// 5. A fan-out folds a stopped or interrupted worker as it folded a
+///    cancelled one.
+///
+/// No mocks: a real SQLite queue (see `support`).
+///
+/// @tag agent-notification-channel
+/// @tag session-lifecycle
+/// @spec specs/Agent-Notification-Channel.md#event-shape
+/// @spec specs/Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12
+#[tokio::test]
+async fn test_ni_m7_3_session_finished_carries_the_real_status_and_whether_it_resumes() {
+    let mut log = TestLog::new("ni-m7-3-finished-status-resumable");
+    let (harness, progress) = armed().await;
+    let cases = [
+        ("completed", "completed", false, EventSeverity::Info),
+        ("failed", "failed", false, EventSeverity::Warning),
+        ("cancelled", "cancelled", false, EventSeverity::Info),
+        ("stopped", "stopped", true, EventSeverity::Info),
+        ("interrupted", "interrupted", true, EventSeverity::Warning),
+    ];
+    for (status, word, resumable, severity) in cases {
+        let subject = format!("ses_end_{status}");
+        let event = progress
+            .publish_finished_if_terminal(
+                ORG,
+                PARENT,
+                &subject,
+                "session",
+                status,
+                Duration::from_secs(3),
+            )
+            .await
+            .expect("publish")
+            .expect("a terminal status publishes");
+        log.record(format!("{status} -> {event:?}"));
+        assert_eq!(event.status.as_deref(), Some(word), "{status}: {event:?}");
+        assert_eq!(event.resumable, Some(resumable), "{status}: {event:?}");
+        assert_eq!(event.severity, severity, "{status}: {event:?}");
+        let resume = format!("it can be resumed: ah session resume {subject}");
+        assert_eq!(
+            event.summary.contains(&resume),
+            resumable,
+            "{status}: {}",
+            event.summary
+        );
+        let json = serde_json::to_value(&event).expect("serialize");
+        assert_eq!(json["status"], serde_json::json!(word));
+        assert_eq!(json["resumable"], serde_json::json!(resumable));
+        // A drain-endpoint notice keeps the shape its hooks decode.
+        let notice =
+            serde_json::to_value(ah_notification_routing::drain_endpoint::notice_of(&event))
+                .expect("serialize the notice");
+        assert!(
+            notice.get("status").is_none() && notice.get("resumable").is_none(),
+            "{notice}"
+        );
+    }
+    // As a reader drains them.
+    for event in drain(&harness).await {
+        let status = event.summary.split(' ').nth(2).unwrap_or_default().to_string();
+        log.record(format!("drained {event:?}"));
+        assert!(
+            event.status.is_some(),
+            "drained without its status: {event:?}"
+        );
+        assert_eq!(
+            event.resumable,
+            Some(matches!(status.as_str(), "stopped" | "interrupted")),
+            "{event:?}"
+        );
+    }
+
+    // The cause: an interrupted run names it, a stopped one does not.
+    const CAUSE: &str = "usage limit reached: try again at 5pm";
+    for (outcome, named) in [
+        (TerminalOutcome::Interrupted, true),
+        (TerminalOutcome::Stopped, false),
+    ] {
+        let run = FinishedRun::session(
+            format!("ses_cause_{outcome}"),
+            "session",
+            outcome,
+            Duration::from_secs(9),
+        )
+        .with_cause(Some(CAUSE));
+        let event = progress.publish_finished(ORG, PARENT, &run).await.expect("publish");
+        log.record(format!("{outcome} with a cause -> {}", event.summary));
+        assert_eq!(event.summary.contains(CAUSE), named, "{}", event.summary);
+    }
+
+    // Never read from a line that is not the substrate's own `session.finished`.
+    let mut forged = progress
+        .publish_finished_if_terminal(
+            ORG,
+            PARENT,
+            "ses_forged",
+            "session",
+            "interrupted",
+            Duration::ZERO,
+        )
+        .await
+        .expect("publish")
+        .expect("terminal");
+    forged.trust = Trust::External;
+    assert_eq!(
+        ah_notification_routing::agent_session_producers::session_end_of(&forged),
+        None
+    );
+    let slow = progress
+        .note_slow(
+            ORG,
+            PARENT,
+            "session",
+            "ses_slow",
+            Duration::from_secs(600),
+            Duration::from_secs(60),
+        )
+        .await
+        .expect("publish")
+        .expect("past the threshold");
+    assert!(
+        slow.status.is_none() && slow.resumable.is_none(),
+        "{slow:?}"
+    );
+
+    // A fan-out folds stopped and interrupted workers as cancelled ones.
+    let workers = vec![
+        WorkerVerdict::new("a", TerminalOutcome::Succeeded),
+        WorkerVerdict::new("b", TerminalOutcome::Stopped),
+        WorkerVerdict::new("c", TerminalOutcome::Interrupted),
+    ];
+    let run = FinishedRun::fan_out(RUN, "review", "reviewers", workers, Duration::from_secs(5));
+    assert_eq!(run.outcome, TerminalOutcome::Cancelled);
+    assert_eq!(run.tally().cancelled, 2);
+    assert!(!run.resumable());
+    // A single session's own end survives its run steps: every step that
+    // succeeded leaves it interrupted, and resumable.
+    let run = FinishedRun::session(
+        "ses_steps",
+        "session",
+        TerminalOutcome::Interrupted,
+        Duration::ZERO,
+    )
+    .with_run_steps(vec![ah_notification_routing::RunStep::succeeded(
+        "checkout",
+    )]);
+    assert_eq!(run.outcome, TerminalOutcome::Interrupted);
+    assert!(run.resumable());
+
+    // A parent that read "interrupted, it can be resumed" and resumed the
+    // session is told how the resumed run ended: the later end lands as a new
+    // line past the reader's position, replacing the resumable one. The same
+    // end published again stays one line.
+    let resumed = "ses_resumed";
+    let first = progress
+        .publish_finished_if_terminal(
+            ORG,
+            PARENT,
+            resumed,
+            "session",
+            "interrupted",
+            Duration::ZERO,
+        )
+        .await
+        .expect("publish")
+        .expect("terminal");
+    let again = progress
+        .publish_finished_if_terminal(
+            ORG,
+            PARENT,
+            resumed,
+            "session",
+            "interrupted",
+            Duration::ZERO,
+        )
+        .await
+        .expect("publish")
+        .expect("terminal");
+    assert_eq!(
+        again.id, first.id,
+        "the same end refreshes its line: {again:?}"
+    );
+    let read_up_to = harness
+        .queue
+        .read_from(ORG, PARENT, NO_EVENT_SEEN)
+        .await
+        .expect("read")
+        .last()
+        .map(|event| event.id)
+        .expect("a line");
+    let finished = progress
+        .publish_finished_if_terminal(
+            ORG,
+            PARENT,
+            resumed,
+            "session",
+            "completed",
+            Duration::from_secs(4),
+        )
+        .await
+        .expect("publish")
+        .expect("terminal");
+    let after = harness.queue.read_from(ORG, PARENT, read_up_to).await.expect("read");
+    log.record(format!("after the resumed run finished: {after:#?}"));
+    let told: Vec<_> = after
+        .iter()
+        .filter(|event| event.correlation_id.as_deref() == Some(resumed) && !event.retracted)
+        .collect();
+    assert_eq!(told.len(), 1, "{after:#?}");
+    assert_eq!(told[0].id, finished.id);
+    assert_eq!(told[0].status.as_deref(), Some("completed"));
+    assert_eq!(told[0].resumable, Some(false));
+    assert_eq!(told[0].supersedes, Some(first.id), "{:?}", told[0]);
 }
 
 /// With elapsed time past the threshold, one `session.slow` appears; advancing
@@ -1469,4 +1703,138 @@ async fn test_session_slow_is_paused_during_a_rate_limit_wait_out() {
         "the timer fires again once the wait is over"
     );
     assert_eq!(drain(&harness).await.len(), 1);
+}
+
+/// NI-OD6 (`specs/Session-Activity-States.md` § Abandoning a session is
+/// deleting it): a deleted sub-session's `session.finished` reaches a parent
+/// whose cursor is already past the `session.finished` it was told earlier for
+/// the same sub-session. The deletion notice is a **replacement** at a new id
+/// (`AgentEventQueue::supersede`, module docs "Replacement"), not an in-place
+/// refresh under the old id, which a reader past that id never reads.
+///
+/// @spec specs/Session-Activity-States.md#abandoning-a-session-is-deleting-it
+#[tokio::test]
+async fn test_a_deletion_notice_reaches_a_parent_already_past_the_earlier_notice() {
+    let mut log = TestLog::new("deletion-notice-reaches-a-reader-past-the-old-entry");
+    let (harness, progress) = armed().await;
+    progress
+        .publish_finished(
+            ORG,
+            PARENT,
+            &FinishedRun::session(
+                RUN,
+                "session",
+                TerminalOutcome::Cancelled,
+                Duration::from_secs(5),
+            ),
+        )
+        .await
+        .expect("the earlier session.finished");
+    let read = drain(&harness).await;
+    let cursor = read.last().expect("the parent read the earlier notice").id;
+    log.record(format!("parent read up to {cursor}: {read:#?}"));
+
+    ah_notification_routing::operator_deletion_publisher(&harness.store)
+        .publish_finished(
+            ORG,
+            PARENT,
+            &FinishedRun::session(
+                RUN,
+                "session",
+                TerminalOutcome::Cancelled,
+                Duration::from_secs(5),
+            )
+            .with_operator_deletion(Some("superseded")),
+        )
+        .await
+        .expect("the deletion notice");
+    let next = harness
+        .queue
+        .read_from(ORG, PARENT, cursor)
+        .await
+        .expect("read past the cursor");
+    log.record(format!("parent's next read from {cursor}: {next:#?}"));
+    let finished = of_kind(&next, SESSION_FINISHED);
+    assert_eq!(
+        finished.len(),
+        1,
+        "the parent's next read holds the deletion notice: {next:#?}"
+    );
+    assert!(
+        finished[0].summary.contains("\"superseded\""),
+        "{:#?}",
+        finished[0]
+    );
+    assert_eq!(
+        finished[0].supersedes,
+        Some(cursor),
+        "it replaces the earlier notice"
+    );
+    assert_eq!(
+        finished[0].follow_up, None,
+        "a deleted session has no report to read: no follow-up command"
+    );
+    assert_eq!(
+        of_kind(&drain(&harness).await, SESSION_FINISHED).len(),
+        1,
+        "a late reader reads one session.finished for the sub-session"
+    );
+}
+
+/// NI-OD6: once a sub-session's deletion notice is in its parent's queue, a
+/// later `session.finished` for the same sub-session — the sub-session's own
+/// launch settling after the deletion cancelled it — does not replace it. The
+/// parent keeps the deletion and its reason, at the same id, and is told
+/// nothing new.
+///
+/// @spec specs/Session-Activity-States.md#abandoning-a-session-is-deleting-it
+#[tokio::test]
+async fn test_a_later_settlement_does_not_replace_a_deletion_notice() {
+    let mut log = TestLog::new("later-settlement-keeps-the-deletion-notice");
+    let (harness, progress) = armed().await;
+    let notice = ah_notification_routing::operator_deletion_publisher(&harness.store)
+        .publish_finished(
+            ORG,
+            PARENT,
+            &FinishedRun::session(
+                RUN,
+                "session",
+                TerminalOutcome::Cancelled,
+                Duration::from_secs(5),
+            )
+            .with_operator_deletion(Some("superseded")),
+        )
+        .await
+        .expect("the deletion notice");
+    log.record(format!("deletion notice: {notice:#?}"));
+    for outcome in [
+        TerminalOutcome::Failed,
+        TerminalOutcome::Cancelled,
+        TerminalOutcome::Succeeded,
+    ] {
+        let settled = progress
+            .publish_finished(
+                ORG,
+                PARENT,
+                &FinishedRun::session(RUN, "session", outcome, Duration::from_secs(9)),
+            )
+            .await
+            .expect("the settlement's publish is not an error");
+        log.record(format!("settlement {outcome}: {settled:#?}"));
+    }
+    let after = harness.queue.read_from(ORG, PARENT, notice.id).await.expect("read");
+    log.record(format!("after the notice: {after:#?}"));
+    assert!(
+        after.is_empty(),
+        "the parent is told nothing after the deletion: {after:#?}"
+    );
+    let all = drain(&harness).await;
+    let finished = of_kind(&all, SESSION_FINISHED);
+    assert_eq!(finished.len(), 1, "{all:#?}");
+    assert_eq!(finished[0].id, notice.id);
+    assert_eq!(finished[0].summary, notice.summary, "{all:#?}");
+    assert_eq!(
+        finished[0].source,
+        ah_notification_routing::OPERATOR_DELETION_SOURCE
+    );
 }

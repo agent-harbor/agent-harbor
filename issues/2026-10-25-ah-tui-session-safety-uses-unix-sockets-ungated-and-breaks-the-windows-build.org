@@ -1,0 +1,67 @@
+#+TITLE: ah-tui's session_safety uses Unix sockets ungated and breaks the Windows build
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-10-25
+  :resolved: 2026-11-05
+  :observed_in: agent-harbor @ 19397038a5b (origin/agents); present since 9d9e27cca62
+  :area: crates/ah-tui/src/session_safety.rs (=HeadlessGate=, =serve_headless_gate=, the =serve_unix= import)
+  :END:
+
+* Observed
+
+  =crates/ah-tui/src/session_safety.rs= is compiled on every target
+  (=pub mod session_safety;= in =crates/ah-tui/src/lib.rs= is not gated), but
+  uses Unix-only items with no =cfg=:
+
+  - line 53 imports =serve_unix= from =ah_agents::safety_permission_prompt=,
+    where it is declared =#[cfg(unix)]= (=crates/ah-agents/src/safety_permission_prompt.rs=
+    line 889);
+  - =impl Drop for HeadlessGate= (line 167) calls
+    =std::os::unix::net::UnixStream::connect=;
+  - =serve_headless_gate= (line 427) calls
+    =std::os::unix::net::UnixListener::bind= and then =serve_unix= (line 446).
+
+  =ah-tui= therefore does not compile for a Windows target, and neither does
+  any crate that depends on it (=ah-cli=, and through its dev-dependency on
+  =ah-cli=, =ah-rest-server='s tests). Found during the FSA4 review residuals
+  (Fleet Session Archive): a Linux cross check,
+  =cargo clippy -p ah-rest-server --tests --target x86_64-pc-windows-gnu=
+  (rustc 1.94.1 with the Windows std), stopped in =ah-tui= on these items
+  before reaching =ah-rest-server=. Confirmed again on 19397038a5b by reading
+  the code at the lines above; the cross build was not repeated.
+
+* Expected
+
+  The workspace builds on Windows: =.github/workflows/ci.yml= job
+  =test-rust-windows= builds and tests it there (=just test-rust-shard=).
+  Whether the headless permission-prompt gate should exist on Windows (a
+  named pipe or an AF_UNIX socket, which Windows 10 1803+ supports) is not
+  specified by =specs/Agent-Safety-Prompts.md=. Proposed: gate the headless
+  gate on =cfg(unix)= and have =serve_headless_gate= report it unavailable
+  elsewhere, as a failed bind is already handled ("Failing to bind is not
+  fatal and not an acceptance").
+
+* Evidence
+
+  - =git show origin/agents:crates/ah-tui/src/session_safety.rs | grep -n 'serve_unix\|os::unix'=
+    prints lines 53, 167, 427 and 446, with no =cfg= on the enclosing items.
+  - =git log -S serve_unix -- crates/ah-tui/src/session_safety.rs= names
+    9d9e27cca62 (=feat(agent-start): the sandbox posture, the in-sandbox safety
+    preflight and the agent's home=).
+
+* Resolution
+
+  Fixed by 9a1e79456 (=fix(windows): restore the hook-exact clippy on Windows
+  again=), as proposed: the headless gate and its =serve_unix= import are
+  =cfg(unix)=, and off unix =serve_headless_gate= only warns, so a headless
+  agent's safety prompts are denied, as when binding fails. Verified on
+  2026-11-05: =cargo check --workspace --all-targets= on native Windows
+  reports no error in =ah-tui=.
+
+* Related
+
+  - issues/2026-10-25-ah-cli-launch-wait-uses-libc-types-on-windows-where-libc-is-not-a-dependency.org
+  - issues/2026-10-25-the-guiassert-desktop-session-calls-an-artifacts-dir-helper-that-does-not-exist-on-windows.org
+  - issues/2026-10-10-windows-ci-test-shards-never-reach-their-test-step.org (why CI did not report it)

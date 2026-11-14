@@ -99,7 +99,7 @@ use ah_account_limits::{
     CollectorOutcome, CollectorRank, CredentialFacts, Freshness, IntervalBounds, LimitSource,
     ObservationId, SignedInState, WindowValues, classify_freshness,
     exercise::{ExerciseOutcome, compare},
-    exponential_backoff_ms, next_collection,
+    exponential_backoff_ms, is_five_hour_limit_marker, next_collection,
     schedule::{DRIFT_BACKOFF_MS, HOST_CALLS_PER_MINUTE, MINUTE_MS},
 };
 use ah_config_types::account_limits::{AccountLimitsCollectorKind, AccountLimitsSettings};
@@ -133,6 +133,18 @@ const MAX_CREDENTIAL_FILES: usize = 512;
 pub trait SchedulerClock: Send + Sync {
     /// Now.
     fn now_ms(&self) -> i64;
+
+    /// Wait until this clock reads `at_ms` (milestone AL44: a manual
+    /// refresh waiting for a slot of the per-host cap). The default sleeps
+    /// on the runtime's timer; a clock that is not the wall clock moves
+    /// itself instead ([`ManualClock`]).
+    fn wait_until(
+        &self,
+        at_ms: i64,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        let delay_ms = u64::try_from(at_ms.saturating_sub(self.now_ms())).unwrap_or(0);
+        Box::pin(tokio::time::sleep(Duration::from_millis(delay_ms)))
+    }
 }
 
 /// The system clock.
@@ -170,6 +182,16 @@ impl ManualClock {
 impl SchedulerClock for ManualClock {
     fn now_ms(&self) -> i64 {
         self.0.load(Ordering::SeqCst)
+    }
+
+    /// Moves the clock to `at_ms` (never back) rather than sleeping, so a
+    /// test of a wait does not wait.
+    fn wait_until(
+        &self,
+        at_ms: i64,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        self.0.fetch_max(at_ms, Ordering::SeqCst);
+        Box::pin(tokio::task::yield_now())
     }
 }
 
@@ -1260,6 +1282,12 @@ impl AccountLimitsScheduler {
         self.deps.clock.now_ms()
     }
 
+    /// Wait until the scheduler's clock reads `at_ms` (a manual refresh
+    /// waiting for a slot of the per-host cap; milestone AL44).
+    pub async fn wait_until(&self, at_ms: i64) {
+        self.deps.clock.wait_until(at_ms).await;
+    }
+
     /// The refreshes running now, oldest first (milestone AL25): what REST
     /// serves as each account's `refreshing`.
     pub fn in_flight(&self) -> Vec<InFlightRefresh> {
@@ -2316,6 +2344,9 @@ impl AccountLimitsScheduler {
         let mut failure = None;
         // The windows of a recorded success, for the fallback exercise.
         let mut reading = None;
+        // The drift of each optional member of a successful answer
+        // (milestone AL27), judged for a breakage report like a failure's.
+        let mut member_drifts = Vec::new();
         let exercise = match mode {
             RunMode::Exercise(primary) => Some(primary),
             RunMode::Scheduled | RunMode::Manual | RunMode::Stale => None,
@@ -2325,6 +2356,7 @@ impl AccountLimitsScheduler {
         }
         let (outcome, windows, can_fall_back) = match (result, exercise) {
             (Ok(collected), Some(primary)) => {
+                member_drifts = collected.member_drifts.clone();
                 // An exercise's reading is compared and discarded: no
                 // window, history row or fact is written, and the due time
                 // is left alone (the fallback did not serve the account).
@@ -2350,6 +2382,7 @@ impl AccountLimitsScheduler {
                 (CollectorOutcome::Ok, 0, false)
             }
             (Ok(collected), None) => {
+                member_drifts = collected.member_drifts.clone();
                 if let Some(variant) = collected.variant {
                     note_variant(&mut row, variant);
                 }
@@ -2458,6 +2491,9 @@ impl AccountLimitsScheduler {
         let error_code = failure.as_ref().map(CollectError::code);
         if let Some(error) = failure {
             self.report_failure(collector, reference, error, &row, started_ms);
+        }
+        for drift in member_drifts {
+            self.report_member_drift(collector, reference, drift, started_ms);
         }
         (
             CallResult::Called(outcome, windows, can_fall_back, error_code),
@@ -2751,6 +2787,40 @@ impl AccountLimitsScheduler {
             collector,
             matches!(error, CollectError::Throttled { .. }),
         );
+        let backoff_ms =
+            row.backoff_until_ms.map(|until| until.saturating_sub(started_ms)).unwrap_or(0);
+        self.hand_to_breakage(collector, account, error, streak, backoff_ms, started_ms);
+    }
+
+    /// Hand the drift of one optional member of a **successful** answer
+    /// (`CollectedLimits::member_drifts`, milestone AL27: a reshaped
+    /// `rate_limit_reset_credits`) to the breakage reporting. The collection
+    /// served the account, so the collector's state, its throttle streak and
+    /// its backoff are those of the success; only the report is the drift's.
+    fn report_member_drift(
+        &self,
+        collector: &dyn AccountLimitCollector,
+        account: &AccountRef,
+        drift: CollectError,
+        started_ms: i64,
+    ) {
+        if !matches!(drift, CollectError::Drift { .. }) {
+            return;
+        }
+        self.hand_to_breakage(collector, account, drift, 0, 0, started_ms);
+    }
+
+    /// [`SchedulerBreakage::observe`] of `error`, which `collector` met on
+    /// `account`, when the scheduler reports breakage.
+    fn hand_to_breakage(
+        &self,
+        collector: &dyn AccountLimitCollector,
+        account: &AccountRef,
+        error: CollectError,
+        consecutive_throttles: u32,
+        backoff_ms: i64,
+        started_ms: i64,
+    ) {
         let Some(breakage) = &self.breakage else {
             return;
         };
@@ -2770,14 +2840,12 @@ impl AccountLimitsScheduler {
         else {
             return;
         };
-        let backoff_ms =
-            row.backoff_until_ms.map(|until| until.saturating_sub(started_ms)).unwrap_or(0);
         breakage.observe(
             collector,
             FailedCollection {
                 account: account.clone(),
                 error,
-                consecutive_throttles: streak,
+                consecutive_throttles,
                 backoff_ms,
                 started_ms,
             },
@@ -2812,6 +2880,14 @@ impl AccountLimitsScheduler {
         let mut recorded = 0;
         for observation in &collected.windows {
             match store.record_observation(&self.deps.org_id, observation, None, now_ms).await {
+                // The count is the windows a refresh read, as its record and
+                // the CLI word it ("(3 windows)"): a 5-hour-limit marker
+                // (milestone AL48) is recorded with them but is no window.
+                Ok(_)
+                    if is_five_hour_limit_marker(
+                        observation.values.window_kind,
+                        &observation.values.scope,
+                    ) => {}
                 Ok(_) => recorded += 1,
                 Err(error) => warn!(%error, "account limits: a collected window was not recorded"),
             }
@@ -3472,6 +3548,7 @@ mod tests {
                 facts: None,
                 retry_after: None,
                 variant: None,
+                member_drifts: Vec::new(),
             })
         }
     }

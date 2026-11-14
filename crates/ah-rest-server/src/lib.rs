@@ -32,8 +32,10 @@ pub mod branch_maintenance_catalog;
 pub mod branch_maintenance_command_builder;
 pub mod branch_resource_intent;
 pub mod branch_resume;
+pub mod browser_handoffs;
 pub mod budget;
 pub mod cache_warmth;
+pub(crate) mod campaign_telemetry;
 pub mod channel_inbound;
 pub mod chat_install_state;
 pub mod chat_rbac;
@@ -45,6 +47,7 @@ pub mod conversation_export;
 pub mod credentials_provider;
 pub mod cross_agent_directory;
 pub mod cross_agent_human;
+pub mod daemon_channel;
 /// SDS5: daemon authentication for data endpoints and session capability tokens.
 pub mod data_access;
 pub mod data_auth;
@@ -53,10 +56,13 @@ pub mod devcontainer_image_launcher;
 pub mod domain_approvals;
 pub mod durable_session_inspection;
 pub mod editor_retarget;
+pub mod email_agent_threads;
+pub mod email_first_message;
 pub mod email_inbound;
 pub mod endpoint_brokers;
 pub mod enrollment;
 pub mod error;
+pub mod evaluation_scheduler;
 pub mod executor;
 pub mod executor_presence;
 pub mod executor_routing;
@@ -66,6 +72,7 @@ pub mod feedback_channels;
 pub mod feedback_relay;
 pub mod fleet_assignment;
 pub mod fleet_feed;
+pub mod fleet_upstream;
 pub mod gateway_event_ingest;
 pub mod git_invocation;
 pub mod github_inbound;
@@ -80,12 +87,15 @@ pub mod hosted_task_state_sync;
 pub mod hosted_workspace;
 pub mod inbound_email;
 pub mod inbound_messages;
+pub mod inbox;
+pub mod inbox_claims;
 pub mod irc_inbound;
 /// Stops and cancels that reach a session while its launch is in progress.
 pub mod launch_fence;
 pub mod linear_inbound;
 pub mod local_vm_image_launcher;
 pub mod manager_channel_handler;
+pub mod manager_session;
 pub mod matrix_inbound;
 pub mod middleware;
 pub mod milestone_parser;
@@ -101,6 +111,7 @@ pub mod operation_execution;
 pub mod operation_registry;
 pub mod outbound_address;
 pub mod output_schema;
+pub mod payment_methods;
 pub mod placement;
 pub mod plugin_frame_relay;
 pub mod plugin_frames;
@@ -108,30 +119,47 @@ pub mod plugin_host_supervisor;
 pub mod plugin_install;
 pub mod plugin_tenancy;
 pub mod plugin_webhook;
+pub mod practice_resources;
+pub mod proposal_store;
+pub mod proxy_usage;
 pub mod pty_stream;
 pub mod quic_recording_ingest;
 /// RAR5: wakes sessions parked until their account's rate-limit reset.
 pub mod rate_limit_wake;
+/// Live-Upgrades OD-5: the sessions a restarted daemon has not heard from yet.
+pub mod reconnect_window;
+pub mod recording_summaries;
 pub mod recording_upload_auth;
 pub mod registry_credentials_provider;
+pub mod request_activity;
 pub mod resume_machinery;
+pub mod review_record;
 pub mod safety_fallback;
 pub mod sandbox_defaults;
 pub mod sandbox_jobs;
 pub mod scheduled_launch;
 pub mod scheduled_task_system_handlers;
+pub mod screen_archive;
 pub mod sdk_auth;
 pub mod security_audit;
 pub mod server;
 pub mod service_activator;
 pub mod services;
+pub mod session_credentials;
+pub(crate) mod session_deletion;
 pub mod session_delivery;
 pub mod session_git;
+pub mod session_handles;
+pub mod session_index;
+pub mod session_lifecycle;
+pub mod session_presence;
+pub(crate) mod session_prompt;
 pub(crate) mod session_status_mirror;
 pub mod share_metering;
 pub mod side_effects;
 pub mod slack_inbound;
 pub mod starting_point_image_launcher;
+pub mod startup_reconciliation;
 pub mod state;
 pub mod sub_session_workspace;
 pub mod sudo_approvals;
@@ -154,6 +182,14 @@ pub mod task_graph;
 /// shared by program mode and graph execution.
 pub mod task_operations;
 pub mod task_socket;
+/// Public telemetry badges (badge M2): materializing a user's badge rollup
+/// per 5-minute bucket over the per-user deduplicated ledger, its default-off
+/// gate, and the settings save that invalidates it.
+pub mod telemetry_badges;
+pub mod terminal_logs;
+/// The screen snapshot an attaching terminal follower is painted from.
+pub mod terminal_snapshot;
+pub mod terminal_viewers;
 /// Test-only: which unit tests may change the process environment
 /// (`serial(env)`) and which run beside each other (`parallel(env)`).
 #[cfg(test)]
@@ -163,6 +199,7 @@ mod test_env;
 #[cfg(feature = "test-support")]
 pub mod test_harness;
 pub mod tray_metrics;
+pub mod upgrade_marks;
 /// LR3 — pluggable hook for the `POST /api/v1/vm-sessions/launch`
 /// handler. The handler co-locates the bootstrap-JWT mint + presence
 /// poll inside the server process; the launcher trait owns the
@@ -170,11 +207,19 @@ pub mod tray_metrics;
 /// dependencies).
 pub mod vm_session_launcher;
 pub mod webui_assets;
+/// The WebUI passkey of the OSS single-user hub (Self-Hosted-Fleet §3.9, step 2b):
+/// the sign-in mode, the relying party, the passkey store and the ceremony checks.
+pub mod webui_passkey;
+/// The WebUI password of the OSS single-user hub (Self-Hosted-Fleet §3.9, step 2a):
+/// the hash store, the sign-in endpoint and its throttle.
+pub mod webui_password;
+pub mod webui_session;
 pub mod whatsapp_inbound;
 /// Graph-Workflows GW3 — the server's validation of workflow-graph
 /// definitions: the contract crate's validator with this server's JSON Schema
 /// compiler, contract and limits.
 pub mod workflow_graph;
+pub mod workflow_run;
 /// WA1 — workspace catalog events (a workspace deleted from the catalog).
 pub mod workspace_events;
 pub mod workspace_feed;

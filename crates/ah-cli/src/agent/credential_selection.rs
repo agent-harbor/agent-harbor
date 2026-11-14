@@ -46,7 +46,7 @@ pub enum SelectionReason {
     FallbackRoundRobin { index: usize, total: usize },
     /// Fallback to most-recently-used when strategies don't apply.
     MostRecentlyUsed,
-    /// Selected via the scored-policy strategy (`SelectionStrategy::Auto`).
+    /// Selected via the scored-policy strategy (`SelectionStrategy::Balanced`).
     /// Surfaces the score relative to the runner-up so the operator can
     /// see how confident the pick was; `runner_up_score` is `None` when
     /// the policy was unanimous (single eligible candidate).
@@ -60,6 +60,10 @@ pub enum SelectionReason {
     /// operators can distinguish "policy was happy with the choice" from
     /// "policy gave up and we picked the least-bad option".
     PolicyFallbackMostRecentlyUsed,
+    /// Every candidate account is known to be at a limit (FC10): the one
+    /// whose limit lifts first was chosen, so that a launch which must start
+    /// anyway waits the least. `until` is when its limit lifts.
+    AllAtLimit { until: chrono::DateTime<Utc> },
 }
 
 impl std::fmt::Display for SelectionReason {
@@ -91,6 +95,11 @@ impl std::fmt::Display for SelectionReason {
                     "scored-policy excluded every account; fell back to most-recently-used"
                 )
             }
+            SelectionReason::AllAtLimit { until } => write!(
+                f,
+                "every account is at a usage limit; this one's lifts first, at {}",
+                until.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            ),
         }
     }
 }
@@ -157,7 +166,7 @@ pub async fn select_credential_with_repo_policy(
 
 /// [`select_credential_with_repo_policy`] with the live per-account session
 /// counts of the daemon session registry (`RAR4`): the scored strategy
-/// (`SelectionStrategy::Auto`) weighs each candidate by its real load — the
+/// (`SelectionStrategy::Balanced`) weighs each candidate by its real load — the
 /// rolling-cap risk term and the per-account concurrency cap — instead of
 /// assuming no other session runs on it. `limits` gives the accounts' usage
 /// windows, which the scored and highest-limit strategies read.
@@ -220,6 +229,44 @@ pub async fn select_credential_with_load(
         None => active_accounts.to_vec(),
     };
 
+    // FC10: an account known to be at a limit (a plan window reported at its
+    // limit with the reset still ahead, `AccountLimits::limited_until`) is
+    // never selected while a permitted account is not, whatever the strategy:
+    // an account with no data is usable. It is removed here, before the
+    // single-account shortcut and every strategy. When every permitted
+    // account is at a limit, the one whose limit lifts first is selected.
+    let now = Utc::now();
+    let (permitted, held): (Vec<Account>, Vec<Account>) = permitted
+        .into_iter()
+        .partition(|account| limits.account_limits(account).limited_until(now).is_none());
+    if !held.is_empty() {
+        info!(
+            agent = %agent.cli_arg(),
+            at_limit = ?held.iter().map(|account| account.name.as_str()).collect::<Vec<_>>(),
+            "Accounts known to be at a usage limit are not selected while another is free"
+        );
+    }
+    if permitted.is_empty() {
+        let (account, until) = held
+            .into_iter()
+            .filter_map(|account| {
+                let until = limits.account_limits(&account).limited_until(now)?;
+                Some((account, until))
+            })
+            .min_by_key(|(_, until)| *until)
+            .ok_or_else(|| anyhow::anyhow!("No active accounts available for {:?}", agent))?;
+        warn!(
+            account = %account.name,
+            agent = %agent.cli_arg(),
+            until = %until,
+            "Every account is at a usage limit; selected the one whose limit lifts first"
+        );
+        return Ok(SelectedCredential {
+            account,
+            reason: SelectionReason::AllAtLimit { until },
+        });
+    }
+
     if permitted.len() == 1 {
         let account = permitted[0].clone();
         debug!(
@@ -237,7 +284,7 @@ pub async fn select_credential_with_load(
     // permitted account (it ranks preferred tiers itself); the others run over
     // the best preferred tier present.
     match config.selection_strategy {
-        SelectionStrategy::Auto => {
+        SelectionStrategy::Balanced => {
             select_via_policy(
                 config,
                 agent,
@@ -255,7 +302,7 @@ pub async fn select_credential_with_load(
                 SelectionStrategy::HighestLimit => {
                     select_highest_limit(config, agent, &tier, limits).await
                 }
-                SelectionStrategy::Default | SelectionStrategy::Auto => {
+                SelectionStrategy::Default | SelectionStrategy::Balanced => {
                     select_most_recently_used(&tier)
                 }
             }
@@ -280,7 +327,7 @@ fn best_preferred_tier(
 }
 
 /// Select an account via the scored-policy strategy
-/// (`SelectionStrategy::Auto`). Wraps `selection::select_assignments` with
+/// (`SelectionStrategy::Balanced`). Wraps `selection::select_assignments` with
 /// `slots_needed=1` and converts the result back into the M9
 /// `SelectedCredential` shape. With a repository policy it calls
 /// `select_assignments_with_repo_policy`, whose `preferred-accounts` tiers
@@ -946,7 +993,7 @@ mod tests {
     }
 
     // =========================================================================
-    // SelectionStrategy::Auto — scored-policy selection
+    // SelectionStrategy::Balanced — scored-policy selection
     // =========================================================================
 
     /// Test: Auto strategy picks one of the active accounts when no
@@ -959,7 +1006,7 @@ mod tests {
         setup_storage(&temp_dir).await;
         let mut config = make_test_config(&temp_dir);
         let limits = no_usage();
-        config.selection_strategy = SelectionStrategy::Auto;
+        config.selection_strategy = SelectionStrategy::Balanced;
 
         let accounts = vec![
             make_account("a", AgentSoftware::Claude),
@@ -1003,7 +1050,7 @@ mod tests {
         setup_storage(&temp_dir).await;
         let mut config = make_test_config(&temp_dir);
         let mut limits = no_usage();
-        config.selection_strategy = SelectionStrategy::Auto;
+        config.selection_strategy = SelectionStrategy::Balanced;
 
         let reset_at = Some(Utc::now() + chrono::Duration::hours(5));
         let low = make_account_with_limit(
@@ -1043,7 +1090,7 @@ mod tests {
         setup_storage(&temp_dir).await;
         let mut config = make_test_config(&temp_dir);
         let limits = no_usage();
-        config.selection_strategy = SelectionStrategy::Auto;
+        config.selection_strategy = SelectionStrategy::Balanced;
 
         let future = Utc::now() + chrono::Duration::hours(1);
         let mut a = make_account("a", AgentSoftware::Claude);
@@ -1076,7 +1123,7 @@ mod tests {
         setup_storage(&temp_dir).await;
         let mut config = make_test_config(&temp_dir);
         let limits = no_usage();
-        config.selection_strategy = SelectionStrategy::Auto;
+        config.selection_strategy = SelectionStrategy::Balanced;
 
         let accounts = vec![make_account("solo", AgentSoftware::Claude)];
         let selected = select_credential(&config, &AgentSoftware::Claude, &accounts, &limits)
@@ -1084,6 +1131,123 @@ mod tests {
             .unwrap();
         assert_eq!(selected.account.name, "solo");
         assert!(matches!(selected.reason, SelectionReason::OnlyAccount));
+    }
+
+    // =========================================================================
+    // FC10: an account known to be at a limit
+    // =========================================================================
+
+    /// Seed `name`'s weekly window as at its limit: 100 % used, the reset
+    /// `reset_in` ahead, observed 12 minutes ago (the fleet report's reading).
+    fn seed_weekly_at_limit(
+        limits: &mut InMemoryLimitSnapshots,
+        name: &str,
+        reset_in: chrono::Duration,
+    ) {
+        let now = Utc::now();
+        limits.insert(
+            AgentSoftware::Claude,
+            name,
+            WindowKind::Weekly,
+            "",
+            RateLimitInfo {
+                usage_percent: Some(100),
+                reset_at: Some(now + reset_in),
+                window_seconds: Some(604_800),
+                observed_at: now - chrono::Duration::minutes(12),
+                ..RateLimitInfo::default()
+            },
+        );
+    }
+
+    /// FC10: whatever the strategy, a launch never selects an account whose
+    /// weekly limit is reached (reset ahead) while an account with no data
+    /// is active. The exhausted account is the most recently used one, so
+    /// `default` (most recently used), the rotation's first index and the
+    /// scored policy's rotation hint all used to land on it.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_no_strategy_selects_an_account_at_its_limit_over_one_with_no_data() {
+        let mut limits = no_usage();
+        seed_weekly_at_limit(
+            &mut limits,
+            "exhausted",
+            chrono::Duration::days(2) + chrono::Duration::hours(22),
+        );
+        let mut accounts: Vec<Account> = ["exhausted", "no-data-1", "no-data-2", "no-data-3"]
+            .iter()
+            .map(|name| make_account(name, AgentSoftware::Claude))
+            .collect();
+        // Most recently used first, as `resolve_account` sorts them.
+        let base = Utc::now();
+        for (age, account) in accounts.iter_mut().enumerate() {
+            account.last_used = base - chrono::Duration::hours(age as i64);
+        }
+
+        for strategy in [
+            SelectionStrategy::Balanced,
+            SelectionStrategy::Default,
+            SelectionStrategy::RoundRobin,
+            SelectionStrategy::HighestLimit,
+        ] {
+            // A fresh rotation per strategy and per launch: each pick below
+            // is the first launch's.
+            for launch in 0..3 {
+                let temp_dir = TempDir::new().unwrap();
+                setup_storage(&temp_dir).await;
+                let mut config = make_test_config(&temp_dir);
+                config.selection_strategy = strategy;
+                let selected =
+                    select_credential(&config, &AgentSoftware::Claude, &accounts, &limits)
+                        .await
+                        .unwrap();
+                assert_ne!(
+                    selected.account.name, "exhausted",
+                    "{strategy:?}, launch {launch}: {:?}",
+                    selected.reason
+                );
+            }
+        }
+
+        // With only the exhausted account and one other, the other is used,
+        // not the single-account shortcut's "only account".
+        let temp_dir = TempDir::new().unwrap();
+        setup_storage(&temp_dir).await;
+        let config = make_test_config(&temp_dir);
+        let selected = select_credential(&config, &AgentSoftware::Claude, &accounts[..2], &limits)
+            .await
+            .unwrap();
+        assert_eq!(selected.account.name, "no-data-1");
+    }
+
+    /// FC10: when every account is at a limit the launch is not refused: the
+    /// account whose limit lifts first is selected, with a reason that says
+    /// so.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_when_every_account_is_at_its_limit_the_soonest_reset_is_selected() {
+        let temp_dir = TempDir::new().unwrap();
+        setup_storage(&temp_dir).await;
+        let mut limits = no_usage();
+        seed_weekly_at_limit(&mut limits, "late", chrono::Duration::days(4));
+        seed_weekly_at_limit(&mut limits, "soon", chrono::Duration::hours(2));
+        let accounts = vec![
+            make_account("late", AgentSoftware::Claude),
+            make_account("soon", AgentSoftware::Claude),
+        ];
+        for strategy in [SelectionStrategy::Balanced, SelectionStrategy::Default] {
+            let mut config = make_test_config(&temp_dir);
+            config.selection_strategy = strategy;
+            let selected = select_credential(&config, &AgentSoftware::Claude, &accounts, &limits)
+                .await
+                .unwrap();
+            assert_eq!(selected.account.name, "soon", "{strategy:?}");
+            assert!(
+                matches!(selected.reason, SelectionReason::AllAtLimit { .. }),
+                "{strategy:?}: {:?}",
+                selected.reason
+            );
+        }
     }
 
     // =========================================================================
@@ -1267,7 +1431,7 @@ mod tests {
             let temp_dir = TempDir::new().unwrap();
             setup_storage(&temp_dir).await;
             let mut config = make_test_config(&temp_dir);
-            config.selection_strategy = SelectionStrategy::Auto;
+            config.selection_strategy = SelectionStrategy::Balanced;
             let only_personal = vec![personal.clone()];
             let error = select_credential_with_repo_policy(
                 &config,
@@ -1354,7 +1518,7 @@ mod tests {
             let temp_dir = TempDir::new().unwrap();
             setup_storage(&temp_dir).await;
             let mut config = make_test_config(&temp_dir);
-            config.selection_strategy = SelectionStrategy::Auto;
+            config.selection_strategy = SelectionStrategy::Balanced;
             let selected = select_credential_with_repo_policy(
                 &config,
                 &agent,
@@ -1404,7 +1568,7 @@ mod tests {
             let temp_dir = TempDir::new().unwrap();
             setup_storage(&temp_dir).await;
             let mut config = make_test_config(&temp_dir);
-            config.selection_strategy = SelectionStrategy::Auto;
+            config.selection_strategy = SelectionStrategy::Balanced;
             let selected =
                 select_credential_with_repo_policy(&config, &agent, &pair, Some(&policy), &limits)
                     .await
@@ -1442,7 +1606,7 @@ mod tests {
                 vec!["corp-claude-2"]
             );
             for strategy in [
-                SelectionStrategy::Auto,
+                SelectionStrategy::Balanced,
                 SelectionStrategy::Default,
                 SelectionStrategy::HighestLimit,
                 SelectionStrategy::RoundRobin,
@@ -1502,7 +1666,7 @@ mod tests {
             let temp_dir = TempDir::new().unwrap();
             setup_storage(&temp_dir).await;
             let mut config = make_test_config(&temp_dir);
-            config.selection_strategy = SelectionStrategy::Auto;
+            config.selection_strategy = SelectionStrategy::Balanced;
             let selected =
                 select_credential_with_repo_policy(&config, &agent, &pair, Some(&open), &limits)
                     .await

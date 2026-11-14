@@ -19,9 +19,9 @@
 //! (`ah_config_types::inbox::InboxConfig`), so a misspelled level reaches this
 //! resolver instead of silently dropping its whole file.
 
+use crate::layered_setting::LayeredSetting;
 use ah_domain_types::SessionPriority;
-use anyhow::{Result, bail};
-use config_core::Scope;
+use anyhow::Result;
 use config_core::provenance::Provenance;
 use std::path::{Path, PathBuf};
 
@@ -67,14 +67,12 @@ pub fn resolve_session_priority_with_source(
     flag: Option<SessionPriority>,
     provenance: &Provenance,
 ) -> Result<ResolvedPriority> {
-    let env = validated_layers(provenance, ENV_PRIORITY_KEY)?;
-    let files = validated_layers(provenance, DEFAULT_PRIORITY_KEY)?;
-    // `changes` lists layers in the order they were merged, lowest precedence
-    // first, so the last entry is the effective value of each key.
-    let chosen = flag
-        .map(|level| (level, FLAG_LABEL.to_string()))
-        .or_else(|| env.last().map(|(scope, level)| (*level, layer_label(*scope))))
-        .or_else(|| files.last().map(|(scope, level)| (*level, layer_label(*scope))));
+    // Resolved even under the flag, so an invalid layer is still reported.
+    let layered = PRIORITY_SETTING.effective::<SessionPriority>(provenance)?;
+    let chosen = match flag {
+        Some(level) => Some((level, FLAG_LABEL.to_string())),
+        None => layered.map(|(scope, level)| (level, PRIORITY_SETTING.layer_label(scope))),
+    };
     Ok(match chosen {
         Some((level, source)) => ResolvedPriority {
             level,
@@ -122,11 +120,12 @@ pub fn unstored_priority_warning(resolved: &ResolvedPriority, why: &str) -> Opti
 /// Print [`unstored_priority_warning`] to stderr, when there is one.
 ///
 /// Stderr on purpose: the warning is for the person or agent that typed the
-/// command, and stdout may be an agent's output a caller parses.
-#[allow(clippy::disallowed_methods)]
+/// command, and stdout may be an agent's output a caller parses. Best effort:
+/// stderr may be a terminal that is gone, and a failed write must not panic
+/// (`specs/Logging-Guidelines.md` § Panics).
 pub fn warn_if_priority_unstored(resolved: &ResolvedPriority, why: &str) {
     if let Some(warning) = unstored_priority_warning(resolved, why) {
-        eprintln!("{warning}");
+        let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("{warning}\n"));
     }
 }
 
@@ -222,6 +221,40 @@ pub fn session_record_holder(task_manager_socket: Option<&Path>) -> Option<Sessi
     })
 }
 
+/// Refuse a launch whose `--name` (`requested`) a live session holds, without
+/// `--replace` (`specs/Session-Handles.md` SH-AREQ5), before the launch does
+/// anything: the refusal names the holder
+/// ([`ah_local_db::Error::SessionNameHeld`]).
+///
+/// `recorded` is whether this launch records itself (no `--no-record`), and
+/// so whether its row will be one of its own, not yet written, rather than
+/// the row of the session an enclosing recorder reports (`AH_SESSION_ID`).
+/// Checked against the row the launch will register, which is never its own
+/// competitor ([`crate::run_sessions::RunSessions::refuse_a_held_launch_name`]).
+/// Nothing is checked for a launch whose launcher already registered its row
+/// (a detached child, a recorded launch's `--no-record` child): that launcher
+/// checked the name before it started this process.
+pub async fn refuse_a_held_launch_name(
+    requested: Option<&crate::run_sessions::RequestedName>,
+    recorded: bool,
+) -> anyhow::Result<()> {
+    let Some(requested) = requested else {
+        return Ok(());
+    };
+    if crate::detach::detached_child_session_id().is_some()
+        || non_empty_env(LAUNCH_SESSION_REGISTERED_ENV).is_some()
+    {
+        return Ok(());
+    }
+    let session_id = if recorded {
+        None
+    } else {
+        non_empty_env(SESSION_ID_ENV)
+    }
+    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    crate::run_sessions::RunSessions::refuse_a_held_launch_name(&session_id, requested).await
+}
+
 /// The session row an unrecorded launch registered itself, because the
 /// recorder it runs under reports to the local daemon and nothing had written
 /// the row yet; settled with [`AdoptedSessionRow::settle`] when the launch
@@ -236,6 +269,18 @@ pub struct AdoptedSessionRow {
 }
 
 impl AdoptedSessionRow {
+    /// The row of `session_id` that `sessions` registered, with no stop-signal
+    /// handling: what a test that settles a real row through
+    /// [`Self::settle`] needs.
+    #[cfg(test)]
+    pub(crate) fn for_tests(sessions: crate::run_sessions::RunSessions, session_id: &str) -> Self {
+        Self {
+            sessions,
+            session_id: session_id.to_string(),
+            stop_signals: None,
+        }
+    }
+
     /// Where the row lives, which the launch hands to
     /// `AgentStartArgs::adopted_session_row` so that a launch ending in
     /// `process::exit` settles it first ([`settle_adopted_session_row`]).
@@ -281,14 +326,15 @@ pub struct AdoptedRowLocation {
     /// The daemon database the row was registered in.
     pub database_path: PathBuf,
     /// The launch's stop-signal handling, for the launch to take over when it
-    /// spawns its agent ([`AdoptedRowLocation::stop_signals`]).
+    /// spawns its agent ([`AdoptedRowLocation::stop_signals`]). Read on Unix only.
+    #[cfg_attr(not(unix), allow(dead_code))]
     stop_signals: Option<crate::agent::launch_wait::AdoptedStopSignals>,
 }
 
 impl AdoptedRowLocation {
     /// The row of `session_id` in the daemon database at `database_path`, with
     /// no stop-signal handling: what a test that settles a real row needs.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn for_tests(session_id: &str, database_path: &Path) -> Self {
         Self {
             session_id: session_id.to_string(),
@@ -300,6 +346,7 @@ impl AdoptedRowLocation {
     /// The stop-signal handling installed before the row was registered, if
     /// any, which the launch takes over before it spawns or re-runs itself
     /// (`crate::agent::launch_wait::AdoptedStopSignals::take`).
+    #[cfg(unix)]
     pub(crate) fn stop_signals(&self) -> Option<&crate::agent::launch_wait::AdoptedStopSignals> {
         self.stop_signals.as_ref()
     }
@@ -386,13 +433,53 @@ impl LaunchAdoption {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdoptedRunEnd {
     /// The agent exited successfully: the row reads `completed`.
+    ///
+    /// No end of an agent reads `failed`: an unsuccessful exit nobody
+    /// stopped is [`Self::Interrupted`] (`specs/Session-Activity-States.md`
+    /// § How an execution ends, decision 2), and a failure the launch
+    /// observes itself is settled from its result
+    /// ([`AdoptedSessionRow::settle`]).
     Succeeded,
-    /// The agent failed on its own: the row reads `failed`.
-    Failed,
-    /// The launch was told to terminate (`SIGTERM`, `SIGHUP`, or a `SIGINT`
+    /// The launch was told to stop (the sandbox's `SIGQUIT`, or a `SIGINT`
     /// its agent then exited on) and stopped its agent: the row reads
     /// `stopped`, the status `ah session stop` writes for the same fact.
     Stopped,
+    /// The launch lost its terminal (`SIGHUP`) or received a `SIGTERM` (a
+    /// reboot or a logout), and its agent ended with it, or the agent, which
+    /// nobody stopped, died by a signal or exited with a non-zero code (a
+    /// crash): nobody decided the run stops, so the row reads `interrupted`,
+    /// a lost execution that stays resumable
+    /// (`specs/Session-Activity-States.md` § A stop or a lost execution does
+    /// not end a session, NI-OD5, and § How an execution ends, decisions 1
+    /// and 2).
+    Interrupted,
+}
+
+impl AdoptedRunEnd {
+    /// How a run the launch ended on stop signal `signal` reads: a hangup or
+    /// a `SIGTERM` is a lost execution (`interrupted`), any other stop signal
+    /// (`SIGINT`, the sandbox's `SIGQUIT`) a deliberate stop (`stopped`).
+    ///
+    /// A launch cannot tell a reboot's or a logout's `SIGTERM` from any
+    /// other. A daemon that stops the launch with one (`ah session stop` of a
+    /// detached launch) writes `stopping` to the row before it signals, and
+    /// the settlement keeps that stop over this `interrupted`
+    /// (`crate::detach::settle_interrupted_launch_session`).
+    ///
+    /// `signal` is a C `int` (`std::ffi::c_int`, what `libc::c_int` names on
+    /// Unix): `libc` is a dependency on Unix only.
+    pub fn of_stop_signal(signal: std::ffi::c_int) -> Self {
+        // Windows has neither signal: every stop there is deliberate.
+        #[cfg(unix)]
+        const LOST: [std::ffi::c_int; 2] = [libc::SIGHUP, libc::SIGTERM];
+        #[cfg(not(unix))]
+        const LOST: [std::ffi::c_int; 0] = [];
+        if LOST.contains(&signal) {
+            Self::Interrupted
+        } else {
+            Self::Stopped
+        }
+    }
 }
 
 /// Settle the row an unrecorded launch registered from a process about to
@@ -402,8 +489,8 @@ pub enum AdoptedRunEnd {
 ///
 /// A launch killed outright (`SIGKILL`) settles nothing; its row stays
 /// `running` until the daemon's startup sweep
-/// (`crate::daemon::runtime`'s `mark_running_sessions_stopped`) reads it as
-/// `stopped`, which remains the backstop for that case.
+/// (`crate::daemon::runtime`'s `mark_running_sessions_interrupted`) reads it as
+/// `interrupted`, which remains the backstop for that case.
 pub async fn settle_adopted_session_row(location: &AdoptedRowLocation, end: AdoptedRunEnd) {
     let sessions = crate::run_sessions::RunSessions::with_database_path(
         &location.database_path,
@@ -411,17 +498,24 @@ pub async fn settle_adopted_session_row(location: &AdoptedRowLocation, end: Adop
     )
     .await;
     match end {
-        AdoptedRunEnd::Succeeded | AdoptedRunEnd::Failed => {
+        AdoptedRunEnd::Succeeded => {
             crate::detach::settle_launch_session(
                 sessions.as_ref(),
                 &location.session_id,
-                terminal_outcome(end == AdoptedRunEnd::Succeeded),
+                terminal_outcome(true),
             )
             .await;
         }
         AdoptedRunEnd::Stopped => {
             crate::detach::settle_stopped_launch_session(sessions.as_ref(), &location.session_id)
                 .await;
+        }
+        AdoptedRunEnd::Interrupted => {
+            crate::detach::settle_interrupted_launch_session(
+                sessions.as_ref(),
+                &location.session_id,
+            )
+            .await;
         }
     }
 }
@@ -446,10 +540,15 @@ pub async fn settle_adopted_session_row(location: &AdoptedRowLocation, end: Adop
 /// it moments after it signalled readiness.)
 async fn join_recording_daemon() {
     let started = std::time::Instant::now();
-    match ah_server::ensure_daemon_running(ah_tui::record::recording_daemon_ensure_options()).await
+    match crate::run_sessions::within_launch_daemon_wait(
+        "joining the daemon this launch's recorder reports to",
+        ah_server::ensure_daemon_running(ah_tui::record::recording_daemon_ensure_options()),
+    )
+    .await
     {
-        Ok(stream) => drop(stream),
-        Err(error) => tracing::warn!(
+        None => {}
+        Some(Ok(stream)) => drop(stream),
+        Some(Err(error)) => tracing::warn!(
             elapsed_ms = started.elapsed().as_millis() as u64,
             "could not reach the daemon this launch's recorder reports to before registering \
              the session row: {error:#}"
@@ -486,34 +585,58 @@ fn terminal_outcome(succeeded: bool) -> ah_notification_routing::TerminalOutcome
 ///   than the local daemon) is reported as not applied; an inherited
 ///   `AH_PRIORITY` or configured default is the ambient setting the owner
 ///   resolved too.
+///
+/// Fails only when that registration refuses the launch's `--name`, held by a
+/// live session without `--replace` (`specs/Session-Handles.md` SH-AREQ5); the
+/// launch must then not start.
 pub async fn settle_unrecorded_launch_priority(
     resolved: &ResolvedPriority,
     task_manager_socket: Option<&Path>,
     launch: impl FnOnce() -> crate::detach::LaunchSession,
     unstored_why: &str,
-) -> LaunchAdoption {
+) -> anyhow::Result<LaunchAdoption> {
     let (socket, session_id) = match session_record_holder(task_manager_socket) {
         None => {
             warn_if_priority_unstored(resolved, unstored_why);
-            return LaunchAdoption::default();
+            return Ok(LaunchAdoption::default());
         }
         Some(SessionRecordHolder::RemoteServer | SessionRecordHolder::Launcher) => {
-            return LaunchAdoption::default();
+            return Ok(LaunchAdoption::default());
         }
         Some(SessionRecordHolder::TaskManager { socket, session_id }) => (socket, session_id),
+    };
+    let mut launch = launch();
+    // Every way out below but the registration leaves the row to its owner,
+    // and the row's name with it: a `--name` this launch asked for is then
+    // not the session's, and is said to be dropped rather than dropped in
+    // silence.
+    let requested_name = launch.name.clone();
+    let name_unrecorded = |why: &str| {
+        crate::detach::warn_if_name_unrecorded(requested_name.as_ref(), why);
     };
     let stored = match session_id.filter(|_| is_local_daemon_socket(&socket)) {
         Some(session_id) => {
             let sessions = crate::run_sessions::RunSessions::open(&session_id).await;
             match sessions.as_ref() {
                 Some(opened) => match daemon_row(opened).await {
-                    DaemonRow::Stored(level) => Some(level),
+                    DaemonRow::Stored(level) => {
+                        name_unrecorded(
+                            "the session this launch runs in already has a row, written by the \
+                             recorder's owner, and keeps the name that owner gave it",
+                        );
+                        Some(level)
+                    }
                     // Not written over: the registration below is a full
                     // upsert, so a row that exists but could not be read would
                     // lose its owner's columns (and level) to this launch's.
-                    DaemonRow::Unreadable => None,
+                    DaemonRow::Unreadable => {
+                        name_unrecorded(
+                            "the row of the session this launch runs in could not be read, so \
+                             it is left as it is",
+                        );
+                        None
+                    }
                     DaemonRow::Absent => {
-                        let mut launch = launch();
                         launch.priority = resolved.level;
                         // From before the row exists, a stop signal must not
                         // end this launch by its default action and leave the
@@ -540,18 +663,29 @@ pub async fn settle_unrecorded_launch_priority(
                             crate::detach::FOREGROUND_LAUNCH_ROLE,
                             false,
                         )
-                        .await
+                        // A `--name` a live session holds refuses the launch
+                        // here, before its agent starts (SH-AREQ5).
+                        .await?
                         .registered();
-                        return LaunchAdoption::after_registration(
+                        return Ok(LaunchAdoption::after_registration(
                             pending,
                             registered.map(|sessions| (sessions, session_id)),
-                        );
+                        ));
                     }
                 },
-                None => None,
+                None => {
+                    name_unrecorded("the session database could not be opened");
+                    None
+                }
             }
         }
-        None => None,
+        None => {
+            name_unrecorded(
+                "this launch reports to a task manager other than this machine's daemon, which \
+                 owns its session record",
+            );
+            None
+        }
     };
     if resolved.is_explicit() && stored != Some(resolved.level) {
         warn_if_priority_unstored(
@@ -560,7 +694,7 @@ pub async fn settle_unrecorded_launch_priority(
              level when it created it; change it with `ah session priority`",
         );
     }
-    LaunchAdoption::default()
+    Ok(LaunchAdoption::default())
 }
 
 /// What the daemon database holds for the session an unrecorded launch runs
@@ -610,52 +744,15 @@ fn non_empty_env(name: &str) -> Option<String> {
 /// How `--priority` is named when it is the layer that chose the level.
 const FLAG_LABEL: &str = "--priority";
 
-/// Every level `key` was set to, lowest-precedence layer first, each
-/// validated, with an error naming the layer of the first invalid one.
-fn validated_layers(provenance: &Provenance, key: &str) -> Result<Vec<(Scope, SessionPriority)>> {
-    let Some(changes) = provenance.changes.get(key) else {
-        return Ok(Vec::new());
-    };
-    let mut levels = Vec::with_capacity(changes.len());
-    for (scope, value) in changes {
-        let parsed = value.as_str().map(str::parse::<SessionPriority>);
-        match parsed {
-            Some(Ok(level)) => levels.push((*scope, level)),
-            Some(Err(error)) => {
-                bail!(
-                    "invalid {} in {}: {error}",
-                    key_label(key),
-                    layer_label(*scope)
-                )
-            }
-            None => bail!(
-                "invalid {} in {}: expected a string, one of urgent, high, normal, low; got {value}",
-                key_label(key),
-                layer_label(*scope)
-            ),
-        }
-    }
-    Ok(levels)
-}
-
-/// How the setting is spelled where the user wrote it.
-fn key_label(key: &str) -> &'static str {
-    if key == ENV_PRIORITY_KEY {
-        "session priority"
-    } else {
-        "[inbox] default-priority"
-    }
-}
-
-/// The layer, as a user would look for it.
-fn layer_label(scope: Scope) -> String {
-    match scope {
-        Scope::Env => format!("the {PRIORITY_ENV_VAR} environment variable"),
-        Scope::Flags => "the command-line flags".to_string(),
-        Scope::CliConfig => "the --config file".to_string(),
-        other => format!("the {} configuration layer", other.policy_tag()),
-    }
-}
+/// `--priority`'s environment and file spellings (`crate::layered_setting`).
+const PRIORITY_SETTING: LayeredSetting = LayeredSetting {
+    env_var: PRIORITY_ENV_VAR,
+    env_key: ENV_PRIORITY_KEY,
+    env_label: "session priority",
+    file_key: DEFAULT_PRIORITY_KEY,
+    file_label: "[inbox] default-priority",
+    expected: "one of urgent, high, normal, low",
+};
 
 #[cfg(test)]
 mod tests {
@@ -823,6 +920,63 @@ mod tests {
         );
     }
 
+    /// The `--config` file sits above `AH_PRIORITY`, as for every other key,
+    /// and a file that writes the environment's bare top-level `priority` is
+    /// not taken for the environment (both were once ranked by key, not by
+    /// layer).
+    ///
+    /// @tag inbox-prioritization
+    /// @spec specs/Configuration.md
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_priority_ranks_layers_by_scope() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = dir.path();
+        let write = |name: &str, body: &str| {
+            let path = dir.join(format!("{name}.toml"));
+            std::fs::write(&path, body).expect("write layer");
+            path
+        };
+        let load = |system: &str, user: &str, cli: Option<&str>, env: Option<&str>| {
+            let paths = config_core::paths::Paths {
+                system: write("system", system),
+                user: write("user", user),
+                repo: None,
+                repo_user: None,
+                cli_config: cli.map(|body| write("cli", body)),
+            };
+            match env {
+                Some(value) => unsafe { std::env::set_var(PRIORITY_ENV_VAR, value) },
+                None => unsafe { std::env::remove_var(PRIORITY_ENV_VAR) },
+            }
+            let resolved = config_core::load_all(&paths, None).expect("load layers");
+            resolve_session_priority(None, &resolved.provenance).expect("resolve")
+        };
+        let quiet = "ui = \"tui\"\n";
+
+        assert_eq!(
+            load(
+                quiet,
+                quiet,
+                Some("[inbox]\ndefault-priority = \"urgent\"\n"),
+                Some("low")
+            ),
+            SessionPriority::Urgent,
+            "the --config file beats AH_PRIORITY"
+        );
+        assert_eq!(
+            load(
+                "priority = \"urgent\"\n",
+                "[inbox]\ndefault-priority = \"low\"\n",
+                None,
+                None
+            ),
+            SessionPriority::Low,
+            "a top-level key in a file does not pose as the environment"
+        );
+    }
+
     /// The resolver names the layer that chose the level, by the same exact
     /// phrase its errors use, and the warning a launch prints when it cannot
     /// store the level quotes it; a level nobody set produces no warning.
@@ -968,6 +1122,8 @@ mod tests {
             agent: None,
             workers: &[],
             priority: SessionPriority::Low,
+            description: None,
+            name: None,
         })
         .await;
         assert_eq!(
@@ -1003,5 +1159,32 @@ mod tests {
             DaemonRow::Unreadable,
             "an unreadable row must not be classified as absent (which registers over it)"
         );
+    }
+
+    /// NI-M7 (1): a launch that received a `SIGTERM` (a reboot, a logout)
+    /// or a `SIGHUP` lost its execution, `interrupted`; a `SIGINT` (a
+    /// person's Ctrl-C) and the sandbox's `SIGQUIT` are deliberate stops,
+    /// `stopped`. Every settlement of a launch's row reads its stop signal
+    /// through this one rule.
+    ///
+    /// @tag session-lifecycle
+    /// @tag unit
+    /// @spec specs/Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_ni_m7_1_a_launchs_sigterm_is_interrupted_and_its_sigint_or_sigquit_stopped() {
+        for (signal, end) in [
+            (libc::SIGTERM, AdoptedRunEnd::Interrupted),
+            (libc::SIGHUP, AdoptedRunEnd::Interrupted),
+            (libc::SIGINT, AdoptedRunEnd::Stopped),
+            (libc::SIGQUIT, AdoptedRunEnd::Stopped),
+        ] {
+            assert_eq!(
+                AdoptedRunEnd::of_stop_signal(signal),
+                end,
+                "signal {signal}"
+            );
+        }
     }
 }

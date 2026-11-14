@@ -59,6 +59,42 @@ login file.
   account's prompt cache cold; nothing tells the client which account served
   it.
 
+## Which versions it trusts
+
+_Studied at revision `6e6afab99a1939525ecb6bb1f0873c8e7a9df877`
+(2026-11-03), for ACS-AREQ1's blessed versions._
+
+CLIProxyAPI gates on versions, in the opposite direction from ACS-AREQ1:
+rewriting is its default, and leaving a request untouched is what needs
+verification.
+
+- **Cloaking** disguises a request as the official Claude Code CLI: the
+  billing header and its `cch` signature, the "You are Claude Code…" system
+  identity, a `metadata.user_id`, Claude Code's beta set and a
+  `claude-cli/2.1.280` user agent (`defaultClaudeFingerprintUserAgent` in
+  `internal/runtime/executor/helps/claude_device_profile.go`). Its modes are
+  `auto` (the default), `always` and `never`/`uncloak`
+  (`CloakConfig` in `internal/config/config_types.go`).
+- **Pass-through** is for "confirmed" native Claude Code only
+  (`DetectClaudeCodeRequest` in `helps/claude_client_detection.go`). A
+  request is confirmed when it carries all four strong signals, comes from
+  an entrypoint whose wire behaviour was verified (`cli`, `sdk-cli`,
+  `sdk-ts`, `claude-vscode`: "Other first-party-looking entrypoints are
+  cloaked until their CPA-reachable request shape has been captured and
+  reviewed"), and, for the Haiku helper requests that carry no Claude Code beta marker, matches beta
+  sequences captured from named versions (2.1.220, 2.1.280) exactly.
+- **The version window** is the measured baseline as a floor: the same
+  major and minor version, and a patch at or above the baseline's
+  (`plausibleClaudeCLIVersion`). A request outside it is not refused: the
+  device-profile pipeline replaces its software tuple with the baseline's
+  (`normalizeClaudeDeviceProfile`).
+
+What ACS-AREQ1 takes from it is the bar for a blessing: a version's
+requests are captured and reviewed before the proxy may touch them. What it
+does not take is the default. A version CLIProxyAPI has not reviewed is
+rewritten to look like one it has; a version ACS-AREQ1 has not blessed is
+left alone, and switched by stopping and resuming the session.
+
 ## Compared with this design
 
 | Concern                     | CLIProxyAPI                                                                                  | Agent Harbor (ACS)                                                                                                                                                                     |

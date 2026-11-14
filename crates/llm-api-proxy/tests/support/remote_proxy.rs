@@ -10,6 +10,7 @@
 // Each test binary uses a different subset of the fixtures.
 #![allow(dead_code)]
 
+use ah_process_output::ReliableOutput;
 pub use std::net::SocketAddr;
 pub use std::path::{Path, PathBuf};
 pub use std::process::{Child, Command, Stdio};
@@ -43,6 +44,26 @@ pub const HOST_CODEX_KEY: &str = "sk-fake-proxy-host-codex-key";
 /// Names of those default accounts.
 pub const HOST_CLAUDE_ACCOUNT: &str = "host-claude";
 pub const HOST_CODEX_ACCOUNT: &str = "host-codex";
+
+/// Proxy variables a spawned `serve-remote` must not inherit. Its outbound
+/// client honours them, so an ambient proxy in the developer's or CI's shell
+/// would carry the simulated provider traffic out of the test's own routing.
+const AMBIENT_PROXY_ENV: [&str; 6] = [
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+];
+
+/// Remove every [`AMBIENT_PROXY_ENV`] variable from a child's environment, so
+/// the child's routing depends only on what the test configures.
+fn drop_ambient_proxy_env(command: &mut Command) {
+    for name in AMBIENT_PROXY_ENV {
+        command.env_remove(name);
+    }
+}
 
 /// The `llm-api-proxy` binary: Cargo names it to this crate's own tests;
 /// another crate's tests that include these fixtures (`ah-cli`'s custody
@@ -188,7 +209,18 @@ where
 pub struct SimResponse {
     pub status: u16,
     pub headers: Vec<(String, String)>,
-    pub body: String,
+    /// The body's bytes as sent: a compressed body (with its
+    /// `content-encoding` among `headers`) is sent as it is.
+    pub body: Vec<u8>,
+}
+
+/// Whether a request's `Accept-Encoding` values offer `coding` (a list
+/// member, ignoring quality values; RFC 9110 § 12.5.3).
+pub fn offers_coding(accept_encoding: &[String], coding: &str) -> bool {
+    accept_encoding
+        .iter()
+        .flat_map(|value| value.split(','))
+        .any(|member| member.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case(coding))
 }
 
 impl SimResponse {
@@ -197,7 +229,7 @@ impl SimResponse {
         Self {
             status: 200,
             headers: vec![("content-type".into(), "application/json".into())],
-            body: PROVIDER_BODY.to_string(),
+            body: PROVIDER_BODY.into(),
         }
     }
 }
@@ -361,13 +393,14 @@ impl ProviderSim {
             .iter()
             .map(|(name, value)| format!("{name}: {value}\r\n"))
             .collect();
-        let response = format!(
-            "HTTP/1.1 {} {reason}\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n{}",
+        let mut response = format!(
+            "HTTP/1.1 {} {reason}\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n",
             answer.status,
             answer.body.len(),
-            answer.body
-        );
-        let _ = stream.write_all(response.as_bytes()).await;
+        )
+        .into_bytes();
+        response.extend_from_slice(&answer.body);
+        let _ = stream.write_all(&response).await;
         let _ = stream.shutdown().await;
     }
 
@@ -473,6 +506,9 @@ pub struct ProxySetup {
     /// so a test never sees the credentials of a unit the test runner itself
     /// may run in.
     pub credentials_directory: Option<PathBuf>,
+    /// Further environment variables of the proxy process (for example the
+    /// account-health test clock, decision Q95).
+    pub extra_env: Vec<(String, std::ffi::OsString)>,
 }
 
 impl ProxySetup {
@@ -525,6 +561,7 @@ impl ProxySetup {
             token_verifier_args: None,
             config_extra: String::new(),
             credentials_directory: None,
+            extra_env: Vec::new(),
         };
         setup.write_config();
         setup
@@ -579,6 +616,50 @@ impl ProxySetup {
             .expect("write account credentials");
     }
 
+    /// Remove an account from the proxy host's registry the way `ah
+    /// credentials remove` does for an account the vault does not hold
+    /// (`remove_account` in `crates/ah-cli/src/credentials/commands.rs`):
+    /// the registry entry, saved, then its key files. The running proxy
+    /// reads the registry again for every account it resolves.
+    pub async fn remove_account(&self, agent: ah_credentials::AgentSoftware, name: &str) {
+        let config = self.credentials_config();
+        let registry = ah_credentials::AccountRegistry::new(config.clone());
+        registry.load().await.expect("load registry");
+        registry
+            .remove_account_by_name_and_agent(name, &agent)
+            .await
+            .expect("remove account")
+            .expect("the account is in the registry");
+        registry.save().await.expect("save registry");
+        for encrypted in [true, false] {
+            let path =
+                ah_credentials::storage::credential_file_path(&config, name, &agent, encrypted)
+                    .expect("credential path");
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// Set an account's registry status (for example
+    /// `AccountStatus::Inactive`), as the registry records it when the
+    /// account is disabled, retired or its login expired, and save it.
+    pub async fn set_account_status(
+        &self,
+        agent: ah_credentials::AgentSoftware,
+        name: &str,
+        status: ah_credentials::AccountStatus,
+    ) {
+        let registry = ah_credentials::AccountRegistry::new(self.credentials_config());
+        registry.load().await.expect("load registry");
+        let mut account = registry
+            .remove_account_by_name_and_agent(name, &agent)
+            .await
+            .expect("take the account")
+            .expect("the account is in the registry");
+        account.status = status;
+        registry.add_account(account).await.expect("put the account back");
+        registry.save().await.expect("save registry");
+    }
+
     /// Set (or replace) the proxy host's default account for `agent` and
     /// rewrite the configuration file the running proxy re-reads.
     pub fn set_default_account(&mut self, agent: &str, account: &str) {
@@ -628,6 +709,7 @@ impl ProxySetup {
             .arg("--state-dir")
             .arg(&self.state_dir)
             .args(["--public-name", PUBLIC_NAME]);
+        drop_ambient_proxy_env(&mut command);
         match &self.token_verifier_args {
             Some(args) => {
                 command.args(args);
@@ -648,6 +730,7 @@ impl ProxySetup {
             command.arg("--upstream-ca-cert").arg(ca);
         }
         command.args(&self.extra_args);
+        command.envs(self.extra_env.iter().map(|(name, value)| (name, value)));
         match &self.credentials_directory {
             Some(dir) => {
                 command.env(ah_proxy_ca_custody::CREDENTIALS_DIRECTORY_ENV, dir);
@@ -676,7 +759,9 @@ impl ProxySetup {
 
     /// `serve-remote rotate-ca` on this state directory.
     pub fn rotate_ca(&self, log: &mut TestLog) {
-        let output = Command::new(proxy_binary())
+        let mut command = Command::new(proxy_binary());
+        drop_ambient_proxy_env(&mut command);
+        let output = command
             .env(ah_proxy_ca_custody::TEST_KEY_IN_FILE_ENV, "1")
             // Nothing the proxy calls itself may reach a real provider: a host
             // not routed to a simulator is refused (ah_credentials::outbound_guard).
@@ -684,7 +769,7 @@ impl ProxySetup {
             .args(["serve-remote", "rotate-ca", "--state-dir"])
             .arg(&self.state_dir)
             .args(["--public-name", PUBLIC_NAME])
-            .output()
+            .reliable_output()
             .expect("run rotate-ca");
         log.line(format!(
             "rotate-ca: {} stdout={} stderr={}",

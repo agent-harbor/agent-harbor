@@ -17,11 +17,20 @@ test-support = ["dep:sysinfo"]
 [dependencies]
 # Federated-Remote-Daemon M1: the upstream connection pool reads the
 # `[servers.<name>]` catalog entries.
+# Live-Upgrades LU-M2: the activation store's current build decides which daemon
+# a client may replace and which build a daemon is spawned from.
+ah-activation-store = { workspace = true }
 ah-config-types = { workspace = true }
+ah-connectivity = { workspace = true }
 ah-core = { workspace = true }
+ah-device-id = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-ipc = { workspace = true }
 ah-local-db = { workspace = true }
+ah-logging = { workspace = true }
+ah-notification-routing = { workspace = true }
+# `spawn::DetachedChild` is the shared reap-on-drop child handle.
+ah-proc-contain = { workspace = true }
 ah-recorder = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 ah-rest-client = { workspace = true }
@@ -31,12 +40,23 @@ ah-rest-server = { workspace = true }
 ah-vault-sync-client = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
+# Self-Hosted-Fleet M20: the daemon serves its sessions to every connected
+# server (`direct_upstream`): the REST handlers it answers the reverse stream
+# from, the reverse stream's base64 input, and the device-id header.
+axum = { version = "0.7", features = ["tokio", "json"] }
+base64 = { workspace = true }
 chrono = { workspace = true }
 dirs = { workspace = true }
 fs2 = { workspace = true }
 futures-util = "0.3"
+# GA7 / DMI-AREQ1: desktop capability tokens are drawn from the OS and
+# stored only by digest.
+hex = { workspace = true }
+rand_core = { version = "0.6", features = ["getrandom"] }
+reqwest = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 sysinfo = { workspace = true, optional = true }
 tokio = { workspace = true, features = [
   "rt",
@@ -56,6 +76,7 @@ url = { workspace = true }
 # it, proving the cross-machine leg of `--remote-via-daemon`.
 ah-connectivity = { workspace = true }
 ah-passthrough-protocol = { workspace = true }
+ah-process-output = { workspace = true }
 # Self dev-dependency so `cargo test -p ah-server` compiles (and therefore runs)
 # the unit tests inside the optional `test_support` module. Without it the
 # module is cfg'd out of the test build and its regression coverage silently
@@ -76,6 +97,9 @@ hyper-util = { version = "0.1", features = [
 ] }
 quinn = { workspace = true }
 rcgen = { workspace = true }
+# Federated-Remote-Daemon M3 routing tests: the recording proxy in
+# tests/common/recording_proxy.rs forwards each request to the real server.
+reqwest = { workspace = true }
 rustls = { workspace = true, features = ["std", "tls12", "aws-lc-rs"] }
 serde_json = { workspace = true }
 serial_test = "3"
@@ -101,6 +125,11 @@ ah-proc-inspect = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
+
+# `tests/detached_child_reaping.rs` asks which spawned pids are still children
+# of the test process (`ah_test_process_tree::children`).
+[target.'cfg(unix)'.dev-dependencies]
+ah-test-process-tree = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.60", features = [

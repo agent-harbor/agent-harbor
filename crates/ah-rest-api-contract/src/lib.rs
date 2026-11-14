@@ -8,43 +8,61 @@
 //! the mock server, production server, and REST client implementations.
 
 pub mod account_limits;
+pub mod account_picker;
+pub mod approvals;
 pub mod bindings;
 pub mod channels;
 pub mod cross_agent_messaging;
+pub mod direct_sessions;
 pub mod domain;
+pub mod email_outbound;
 pub mod endpoint;
 pub mod error;
 pub mod execution_profiles;
 pub mod fleet;
+pub mod fleet_servers;
 pub mod link_map;
 pub mod llm_proxy;
+pub mod llm_traffic_chunks;
+pub mod llm_traffic_sources;
 pub mod login_mailboxes;
 pub mod org;
+pub mod proposals;
 pub mod recording;
 pub mod redaction;
 pub mod sandbox_jobs;
+pub mod session_handles;
+pub mod session_lifecycle;
+pub mod session_search;
 pub mod sharing;
 pub mod speculation;
 pub mod sudo;
 pub mod suggestions;
 pub mod switch_os;
+pub mod telemetry_otel;
 pub mod types;
 pub mod validation;
 pub mod workflow;
 pub mod workflow_graph;
+pub mod workflow_run;
 
 pub use account_limits::*;
+pub use account_picker::*;
 pub use ah_domain_types::{
     AcpLaunchCommand, AgentCatalog, AgentChoice, AgentMetadata, LogLevel, SessionPriority,
 };
+pub use approvals::*;
 pub use bindings::*;
 pub use channels::*;
 pub use cross_agent_messaging::*;
+pub use direct_sessions::*;
 pub use domain::*;
+pub use email_outbound::*;
 pub use endpoint::*;
 pub use error::*;
 pub use execution_profiles::*;
 pub use fleet::*;
+pub use fleet_servers::*;
 pub use link_map::{
     LinkResolution, LinkSpan, LinkTarget, ResolvePathRequest, ResolvePathResponse, SPAN_ACTIVITY,
     SPAN_TERMINAL, SessionLinkSpansEvent,
@@ -56,7 +74,15 @@ pub use login_mailboxes::{
     OpenPendingLoginResponse, PendingLoginSummary, PositiveProbeRecord, TakePendingLoginResponse,
     login_mailbox_problem,
 };
+pub use proposals::{
+    CreateProposalRequest, CreateProposalResponse, DecideProposalRequest, Proposal,
+    ProposalDecisionInfo, ProposalEscalation, ProposalExecution, ProposalExecutionReceipt,
+    ProposalListResponse, ProposalRoutedLevel, ProposalRouting, ProposalStatus,
+};
 pub use recording::*;
+pub use session_handles::*;
+pub use session_lifecycle::*;
+pub use session_search::*;
 pub use speculation::*;
 pub use sudo::*;
 pub use switch_os::{
@@ -64,6 +90,7 @@ pub use switch_os::{
     SwitchOsFence, SwitchOsFencedFile, SwitchOsMaterialization, SwitchOsRequest, SwitchOsResponse,
     SwitchOsTargetAccount, TargetAccountCandidate, plan_switch_os_account,
 };
+pub use telemetry_otel::*;
 pub use types::*;
 
 /// Generate OpenAPI schema for the API contract types
@@ -118,6 +145,9 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             CreateTaskResponse,
             TaskLinks,
             Session,
+            SessionHandleView,
+            SessionReferenceCandidate,
+            AmbiguousSessionReference,
             TaskInfo,
             WorkspaceInfo,
             DevcontainerInfo,
@@ -146,6 +176,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             SessionSubAgentEvent,
             SessionDelegationEvent,
             SessionLlmRequestEvent,
+            SessionLlmUsageEvent,
             SessionContextFilesEvent,
             SessionOrchestrationEvent,
             SessionDeliverer,
@@ -158,6 +189,8 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             RosterEntry,
             SessionRoster,
             SessionParticipantsResponse,
+            AttachmentRole,
+            SessionAttachment,
             DowngradeParticipantRequest,
             SessionParticipantEvent,
             ContextInjectionTag,
@@ -166,6 +199,17 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             SessionEndOutcome,
             SessionStartedEvent,
             SessionAwaitingInputEvent,
+            SessionAwaitingInputKindEvent,
+            SessionActivityObservationEvent,
+            SessionGitCommitAttributedEvent, SessionGitCommitPatchIdEvent,
+            SessionGitCommitMessageDigestEvent,
+            SessionPullRequestAttributedEvent,
+            SessionRepoInventorySampleEvent,
+            SessionDeepResearchCompletedEvent,
+            BadgeForgeKind,
+            BadgePullRequestState,
+            DeepResearchProvider,
+            AwaitingInputKind,
             SessionResumedEvent,
             SessionEndedEvent,
             SessionProxyCredentialRotatedEvent,
@@ -178,9 +222,15 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             SessionAccountSwitchedEvent,
             SessionAgentQuestionKind,
             SessionAgentQuestionOption,
+            PermissionOptionKind,
             SessionAgentQuestionEvent,
             SessionLoginRequiredEvent,
+            SessionApprovalRequiredEvent,
             SessionPriorityChangedEvent,
+            SessionLlmTrafficEvent,
+            SessionLlmTrafficCapReachedEvent,
+            SessionProxySilenceEvent,
+            SessionInvestigationVerdictEvent,
             ah_domain_types::SessionPriority,
             UpdateSessionRequest,
             CacheWarmthState,
@@ -188,6 +238,25 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             CacheWarmthSource,
             SessionCacheWarmth,
             SessionCacheWarmthEvent,
+            InboxItemKind,
+            InboxBoostReason,
+            InboxBoost,
+            InboxSessionSummary,
+            InboxItem,
+            InboxResponse,
+            InboxDegradedServer,
+            CreateProposalRequest,
+            CreateProposalResponse,
+            DecideProposalRequest,
+            Proposal,
+            ProposalDecisionInfo,
+            ProposalEscalation,
+            ProposalExecution,
+            ProposalExecutionReceipt,
+            ProposalListResponse,
+            ProposalRoutedLevel,
+            ProposalRouting,
+            ProposalStatus,
             SessionEvent,
             // M4 click-to-open source map + resolve-path fallback
             LinkTarget,
@@ -271,6 +340,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             FollowerInfo,
             SessionEndpoints,
             SessionControlRequest,
+            DeleteSessionRequest,
             PaginationQuery,
             FilterQuery,
             LogQuery,
@@ -370,7 +440,87 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             suggestions::ResolveSuggestionResponse,
             suggestions::BatchResolveRequest,
             suggestions::BatchResolveResponse,
+            org::WorkspaceOrgChartResponse,
+            org::ExtensionCatalogSource,
+            org::TemplateOptionNode,
+            org::TemplateDirectoryNode,
+            org::TemplateRoleNode,
+            org::TemplateScheduleNode,
+            org::TemplateTriggerNode,
+            org::TemplateEscalationNode,
+            org::WorkspaceTemplateExtension,
+            org::WorkspaceTemplateCatalogResponse,
+            org::ApplyWorkspaceTemplateRequest,
+            org::ApplyWorkspaceTemplateResponse,
+            org::OrgRoleNode,
+            org::OrgPersonNode,
+            org::SpendEnvelopeNode,
+            org::EscalationChainProjection,
+            org::EscalationChainSource,
+            org::OracleHeartbeatNode,
+            org::OracleKind,
+            org::OracleLiveStatus,
+            org::OracleSessionStatus,
+            org::DepartmentScheduleHeartbeat,
+            org::HeartbeatKind,
+            org::HeartbeatLiveStatus,
+            org::HeartbeatRunStatus,
+            org::CircuitBreakerStatus,
+            org::CircuitBreakerStateNode,
+            org::BreakerWindowStatus,
+            org::OrgChartLiveSources,
+            org::OrgAutonomyMode,
             suggestions::BatchFailure,
+            // Approval requests and standing approvals (APR-AREQ1-APR-AREQ4)
+            ApprovalStepKind,
+            ApprovalDetail,
+            ApprovalStep,
+            ApprovalEvidence,
+            ApprovalActorKind,
+            ApprovalAuditEvent,
+            ApprovalAuditEntry,
+            ApprovalOutcome,
+            ApprovalDecisionRecord,
+            ApprovalCompletion,
+            ApprovalSurface,
+            SurfaceAction,
+            SurfaceField,
+            SurfaceActionResult,
+            ApprovalDocument,
+            ApprovalRequestLinks,
+            ApprovalRequest,
+            CreateApprovalRequest,
+            ApprovalVerdict,
+            ApprovalDecisionRequest,
+            WithdrawApprovalRequest,
+            ApprovalRequestList,
+            ApprovalListQuery,
+            PendingGrant,
+            Capability,
+            PeriodCap,
+            CapabilityLimits,
+            GrantSpec,
+            CeilingEntry,
+            PolicyScope,
+            CapabilityPolicyBody,
+            MessageTemplate,
+            CapabilityPolicy,
+            CapabilityPolicyDocument,
+            GrantUse,
+            CapabilityGrantDocument,
+            CapabilityGrantLinks,
+            CapabilityGrant,
+            CreateCapabilityGrants,
+            CapabilityGrantList,
+            CapabilityGrantQuery,
+            RevokeCapabilityGrant,
+            // First messages from agent mailboxes (EML-AREQ2)
+            SendFirstEmailRequest,
+            FirstEmailState,
+            SentEmailIds,
+            FirstEmailStatus,
+            EmailSuppressionView,
+            EmailSuppressionList,
             // Interactive login request types
             LoginStatus,
             CreateLoginRequest,
@@ -388,6 +538,16 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             KeepSignedInCapability,
             IssuedTokenCapability,
             LoginCapabilitiesResponse,
+            OnboardingMethodKind,
+            OnboardingCredentialKind,
+            OnboardingCustody,
+            OnboardingField,
+            OnboardingMethod,
+            LoginProviderSummary,
+            LoginProvidersResponse,
+            CreateAccountRequest,
+            AccountProbeView,
+            CreateAccountResponse,
             // Fleet shape types
             FleetMode,
             OsRequirement,
@@ -407,6 +567,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             FleetAvailabilityCheckResponse,
             // Executor summary types (M12)
             ExecutorSummaryResponse,
+            FleetServerExecutorSummary,
             OsExecutorCount,
             // Milestone progress types (M13)
             MilestoneProgressResponse,
@@ -600,6 +761,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             llm_proxy::LlmProxyRegistration,
             llm_proxy::LlmProxyHeldAccount,
             llm_proxy::LlmProxyHeldState,
+            llm_proxy::LlmProxyCustodianHealth,
             // Account limits dashboard (specs/Account-Limits-Dashboard.md) — /api/v1/account-limits/*
             account_limits::AccountLimitsSort,
             account_limits::AccountLimitsQuery,
@@ -616,6 +778,13 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             account_limits::SoftCredentialSummary,
             account_limits::HardCredentialSummary,
             account_limits::AccountLimitsList,
+            account_picker::AccountPickerQuery,
+            account_picker::AccountPickerStrategy,
+            account_picker::AccountPickerHeadroom,
+            account_picker::AccountPickerDisabledReason,
+            account_picker::AccountPickerDisabled,
+            account_picker::AccountPickerAccount,
+            account_picker::AccountPickerItems,
             account_limits::AccountLimitWindowUpdated,
             account_limits::AccountCredentialsUpdated,
             account_limits::AccountLimitObservationsBatch,
@@ -637,7 +806,28 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             account_limits::AccountLimitsRefreshFinished,
             account_limits::AccountRefreshAttempt,
             account_limits::AccountLastRefresh,
-            account_limits::AccountLimitsRefreshRecorded
+            account_limits::AccountVaultCredential,
+            account_limits::AccountVaultCredentialHolder,
+            account_limits::AccountVaultCredentialState,
+            account_limits::AccountLimitsRefreshRecorded,
+            account_limits::AccountResetCredits,
+            account_limits::AccountPacing,
+            account_limits::AccountLimitEtas,
+            account_limits::AccountLimitEta,
+            account_limits::AccountFiveHourLimit,
+            account_limits::AccountFiveHourEvidence,
+            account_limits::AccountPlan,
+            account_limits::AccountCredentialFactsUpload,
+            account_limits::AccountLimitsRoster,
+            account_limits::AccountLimitsRosterAccount,
+            account_limits::AccountLimitsDeviceStatus,
+            account_limits::AccountLimitsDeviceCollector,
+            account_limits::AccountLimitsDeviceRefreshing,
+            account_limits::AccountLimitsDeviceRefreshRecord,
+            account_limits::AccountLimitsDeviceStatusUpdated,
+            account_limits::AccountLimitsView,
+            account_limits::AccountLimitsViewQuery,
+            account_limits::AccountLimitsRefreshPushed
         ))
     )]
     struct ApiDoc;

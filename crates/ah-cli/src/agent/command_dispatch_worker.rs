@@ -38,6 +38,15 @@
 //!    dead-letters with an alert, and a `stale_shard_epoch` rejection is treated
 //!    as terminal (this gateway is no longer the owner of that shard's epoch).
 //!
+//! Before a command is sent, the worker re-checks the identity of the
+//! connection it is sent over (Executor-Enrollment §3.1.1, Batch K1): the
+//! issuance row of the SVID serial the command's `(cell_id, executor_id,
+//! org_id)` lease is bound to. A revoked or expired SVID is never delivered
+//! to: its connection is closed and the command requeued for the executor's
+//! next, re-authenticated connection. A session-scoped identity (a
+//! per-session VM's) is delivered only a command for its own session; any
+//! other is dead-lettered as terminal (`executor_session_scope`).
+//!
 //! The worker is leaderless: any gateway may run one. The executor-side journal
 //! (non-idempotent commands) and durable accepted-epoch (stale-epoch fence)
 //! prevent double execution on redelivery.
@@ -49,7 +58,10 @@ use ah_executor_control_proto::{
     AgentCredentialEnv, AgentCredentialFile, CREDENTIALS_REFUSED_CODE, PullRpcRequest,
     PullRpcResponse, RpcFencing, STALE_EPOCH_CODE, unary_call_fenced,
 };
-use ah_local_db::{AnyPool, ClaimedCommand, CommandStore, ConnectionBudget, ErrorClass, Workload};
+use ah_local_db::{
+    AnyPool, ClaimedCommand, CommandStore, ConnectionBudget, ErrorClass, ExecutorGatewayStore,
+    IssuedSvidStore, Workload,
+};
 use ah_rest_server::executor_presence::{ExecutorPresenceRegistry, PresenceScope};
 use serde::de::DeserializeOwned;
 use tracing::{info, warn};
@@ -384,6 +396,123 @@ async fn prepare_dispatch(
         }
     };
 
+    // Executor-Enrollment §3.1.1, D8: an `EndSession` is not sent to an
+    // executor built before it. Such an executor drops the frame, and the
+    // command would be retried until it dead-lettered; it holds nothing a
+    // session's end would release, so the command is completed without
+    // delivery. Only an inventory that positively lacks `sessions.end` says
+    // so: an empty one (cleared by an older connection's disconnect racing
+    // this one's Hello) is delivered to, since skipping it would leave a
+    // guest-mode host's guest running until its deadline, and an inventory
+    // that cannot be read now is retried.
+    if matches!(request, PullRpcRequest::EndSession { .. }) {
+        match end_session_support(pool, &cmd.executor_id, &cmd.org_id).await {
+            EndSessionSupport::Deliver => {}
+            EndSessionSupport::Predates => {
+                info!(
+                    command_id = %cmd.command_id,
+                    executor_id = %cmd.executor_id,
+                    "K2c: the executor does not advertise sessions.end; completing its \
+                     EndSession without delivery"
+                );
+                let _ = store
+                    .mark_succeeded(
+                        &cmd.command_id,
+                        Some(r#"{"skipped":"the executor does not advertise sessions.end"}"#),
+                        gateway_node,
+                    )
+                    .await;
+                return None;
+            }
+            EndSessionSupport::Unknown => {
+                let _ = store
+                    .record_failure(
+                        &cmd.command_id,
+                        ErrorClass::Retryable,
+                        ah_local_db::DEFAULT_MAX_ATTEMPTS,
+                        RETRY_BACKOFF_SECS,
+                        Some(r#"{"error":"the executor's inventory could not be read"}"#),
+                        gateway_node,
+                    )
+                    .await;
+                return None;
+            }
+        }
+    }
+
+    // Executor-Enrollment §3.1.1: re-check the identity the connection answers
+    // for before anything is delivered on it.
+    match delivery_identity(pool, cmd, &request).await {
+        DeliveryIdentity::Deliver => {}
+        DeliveryIdentity::Inactive(reason) => {
+            warn!(
+                target: "ah_audit",
+                event = "executor_connection_closed_svid_inactive",
+                command_id = %cmd.command_id,
+                executor_id = %cmd.executor_id,
+                org_id = %cmd.org_id,
+                reason = %reason,
+                "refusing to deliver a command over a connection whose SVID is no longer active; \
+                 closing it and requeueing the command"
+            );
+            crate::agent::access_point::close_for_inactive_svid(&conn);
+            let _ = store
+                .record_failure(
+                    &cmd.command_id,
+                    ErrorClass::Retryable,
+                    ah_local_db::DEFAULT_MAX_ATTEMPTS,
+                    RETRY_BACKOFF_SECS,
+                    Some(r#"{"error":"executor_identity_inactive"}"#),
+                    gateway_node,
+                )
+                .await;
+            return None;
+        }
+        DeliveryIdentity::Unknown(reason) => {
+            warn!(
+                command_id = %cmd.command_id,
+                executor_id = %cmd.executor_id,
+                reason = %reason,
+                "could not re-check the executor's identity before delivery; requeueing the command"
+            );
+            let _ = store
+                .record_failure(
+                    &cmd.command_id,
+                    ErrorClass::Retryable,
+                    ah_local_db::DEFAULT_MAX_ATTEMPTS,
+                    RETRY_BACKOFF_SECS,
+                    Some(r#"{"reason":"executor identity unavailable"}"#),
+                    gateway_node,
+                )
+                .await;
+            return None;
+        }
+        DeliveryIdentity::OutOfScope { bound_session } => {
+            warn!(
+                target: "ah_audit",
+                event = "executor_command_refused_session_scope",
+                command_id = %cmd.command_id,
+                executor_id = %cmd.executor_id,
+                org_id = %cmd.org_id,
+                bound_session = %bound_session,
+                command_session = ?request.session_id(),
+                "refusing a command for another session than the one this executor identity is \
+                 bound to (terminal)"
+            );
+            let _ = store
+                .record_failure(
+                    &cmd.command_id,
+                    ErrorClass::Terminal,
+                    ah_local_db::DEFAULT_MAX_ATTEMPTS,
+                    RETRY_BACKOFF_SECS,
+                    Some(r#"{"error":"executor_session_scope"}"#),
+                    gateway_node,
+                )
+                .await;
+            return None;
+        }
+    }
+
     let fencing = fencing_for(cmd);
 
     // Mark sent BEFORE the wire call: a crash after this leaves the command in
@@ -400,6 +529,48 @@ async fn prepare_dispatch(
         "M5: dispatching command over owned QUIC connection (fenced)"
     );
     Some((conn, fencing, request))
+}
+
+/// Whether an `EndSession` is delivered to `executor_id` of `org_id`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EndSessionSupport {
+    /// Its inventory advertises `sessions.end`, or is empty (see
+    /// [`end_session_support`]).
+    Deliver,
+    /// Its inventory is the Hello of an executor built before `EndSession`.
+    Predates,
+    /// Its inventory could not be read: retry later.
+    Unknown,
+}
+
+/// What `executor_id`'s inventory for `org_id` (what its live connection
+/// advertised at `Hello`) says about `EndSession`. Every daemon that has an
+/// inventory at all advertises several features; one that understands
+/// `EndSession` advertises `sessions.end` among them. An empty inventory is
+/// not evidence of an old executor: the disconnect of an older connection
+/// clears the rows its successor's Hello wrote when the two race, so it is
+/// delivered to (an old executor drops the frame, and the command is retried
+/// and eventually dead-lettered, which releases nothing it held).
+async fn end_session_support(pool: &AnyPool, executor_id: &str, org_id: &str) -> EndSessionSupport {
+    match ah_local_db::ExecutorFeaturesStore::new(pool)
+        .list_for_executor_of_org(executor_id, org_id)
+        .await
+    {
+        Ok(features) if features.is_empty() => EndSessionSupport::Deliver,
+        Ok(features) => {
+            if features.iter().any(|feature| {
+                feature.name.as_str() == ah_executor_control_proto::SESSION_END_FEATURE
+            }) {
+                EndSessionSupport::Deliver
+            } else {
+                EndSessionSupport::Predates
+            }
+        }
+        Err(error) => {
+            warn!(executor_id, %error, "could not read the executor's inventory");
+            EndSessionSupport::Unknown
+        }
+    }
 }
 
 /// Deliver a prepared command over `conn` and record its result.
@@ -446,6 +617,11 @@ async fn deliver(
                 code if code == ah_executor_control_proto::SESSION_IDENTITY_REFUSED_CODE => {
                     ErrorClass::Terminal
                 }
+                // A prompt snapshot the executor cannot deliver is refused the
+                // same way on a redelivery, which carries the same snapshot.
+                code if code == ah_executor_control_proto::PROMPT_SNAPSHOT_REFUSED_CODE => {
+                    ErrorClass::Terminal
+                }
                 // A hosted workspace operation's refusals are its answer: the
                 // same request is refused the same way again.
                 code if code == ah_executor_control_proto::workspace::PATH_REFUSED_CODE
@@ -461,6 +637,11 @@ async fn deliver(
                 // would run the agent whenever the owner happened to end, long
                 // after the caller was told it was refused; the caller asks
                 // again instead.
+                // A guest-mode host's refusals (Batch K2c) are its configuration's
+                // answer: a redelivery is refused the same way.
+                code if ah_executor_control_proto::guest::TERMINAL_GUEST_CODES.contains(&code) => {
+                    ErrorClass::Terminal
+                }
                 code if code == ah_executor_control_proto::RESUME_AGENT_UNAVAILABLE_CODE
                     || code == ah_executor_control_proto::RESUME_SOURCE_REFUSED_CODE
                     || code == ah_executor_control_proto::RESUME_SOURCE_UNUSABLE_CODE
@@ -539,13 +720,101 @@ async fn deliver(
     }
 }
 
+/// What the identity a claimed command would be delivered to permits.
+enum DeliveryIdentity {
+    /// Deliver it.
+    Deliver,
+    /// The SVID the executor's lease is bound to is revoked, expired, unknown
+    /// to the hosted store, or no SVID is bound at all.
+    Inactive(String),
+    /// The identity could not be read (a database error): requeue, try again.
+    Unknown(String),
+    /// A session-scoped identity, and the command is for another session (or
+    /// for none).
+    OutOfScope { bound_session: String },
+}
+
+/// Re-check the identity a claimed command would be delivered to
+/// (Executor-Enrollment §3.1.1): the issuance row of the serial the command's
+/// `(cell_id, executor_id, org_id)` lease is bound to, read on this gateway's
+/// own login. The lease's serial is the one the live connection answers for
+/// (bound at `Hello`, rebound on a renewal). A serial the store does not know
+/// is delivered to only off PostgreSQL, where the workstation access point
+/// admits development certificates (`access_point::check_presented_svid`).
+/// A connection with no lease row was registered without one and is
+/// delivered to as before.
+async fn delivery_identity(
+    pool: &AnyPool,
+    cmd: &ClaimedCommand,
+    request: &PullRpcRequest,
+) -> DeliveryIdentity {
+    let hosted = match ah_local_db::db_time::backend_is_postgres(pool).await {
+        Ok(hosted) => hosted,
+        Err(error) => return DeliveryIdentity::Unknown(error.to_string()),
+    };
+    let lease = match ExecutorGatewayStore::new(pool)
+        .get(&cmd.cell_id, &cmd.executor_id, &cmd.org_id)
+        .await
+    {
+        Ok(lease) => lease,
+        Err(error) => return DeliveryIdentity::Unknown(error.to_string()),
+    };
+    // No lease row at all: the connection was not admitted through a durable
+    // gateway lease (a gateway with no store, or a harness that registers a
+    // connection directly), so there is no bound identity to re-check. Every
+    // connection `access_point::handle_executor_connection` admits with a
+    // store has one, claimed before the connection is published.
+    let Some(lease) = lease else {
+        return DeliveryIdentity::Deliver;
+    };
+    // A lease whose serial was cleared was released: its connection is going.
+    let Some(serial) = lease.svid_serial else {
+        return DeliveryIdentity::Inactive("no SVID is bound to the executor's lease".to_string());
+    };
+    let row = match IssuedSvidStore::new(pool).get_by_serial(&serial).await {
+        Ok(row) => row,
+        Err(error) => return DeliveryIdentity::Unknown(error.to_string()),
+    };
+    let Some(row) = row else {
+        return if hosted {
+            DeliveryIdentity::Inactive(format!("SVID serial {serial} is not registered"))
+        } else {
+            DeliveryIdentity::Deliver
+        };
+    };
+    if row.revoked_at.is_some() {
+        return DeliveryIdentity::Inactive("the executor's SVID has been revoked".to_string());
+    }
+    if row.expires_at <= chrono::Utc::now().timestamp() {
+        return DeliveryIdentity::Inactive("the executor's SVID has expired".to_string());
+    }
+    if row.vm_id != cmd.executor_id || (hosted && row.tenant != cmd.org_id) {
+        return DeliveryIdentity::Inactive(
+            "the executor's lease is bound to another identity's SVID".to_string(),
+        );
+    }
+    match row.session {
+        Some(session) if request.session_id() != Some(session.session_id.as_str()) => {
+            DeliveryIdentity::OutOfScope {
+                bound_session: session.session_id,
+            }
+        }
+        _ => DeliveryIdentity::Deliver,
+    }
+}
+
 /// Map a command `(verb, payload)` to the executor [`PullRpcRequest`] it
 /// dispatches. The payload is the JSON-encoded request body. Returns `None` for
 /// an unsupported verb (→ terminal dead-letter).
 fn build_request(cmd: &ClaimedCommand) -> Option<PullRpcRequest> {
-    let payload: serde_json::Value = cmd
-        .payload
-        .as_deref()
+    request_of(&cmd.verb, cmd.payload.as_deref())
+}
+
+/// `build_request` for a command's stored `verb` and `payload`: the request
+/// a command delivers, also read back by the gateway to check what a later
+/// request on the connection is for (`access_point`).
+pub fn request_of(verb: &str, payload: Option<&str>) -> Option<PullRpcRequest> {
+    let payload: serde_json::Value = payload
         .and_then(|p| serde_json::from_str(p).ok())
         .unwrap_or(serde_json::Value::Null);
     // M7-BYO1 HTTP replicas enqueue the complete typed request under a
@@ -568,7 +837,7 @@ fn build_request(cmd: &ClaimedCommand) -> Option<PullRpcRequest> {
             .filter_map(|v| v.as_str().map(str::to_string))
             .collect::<Vec<_>>()
     };
-    match cmd.verb.as_str() {
+    match verb {
         "execute_agent" => {
             let credential_files: Vec<AgentCredentialFile> =
                 decode_payload_vec(&payload, "credential_files")?;
@@ -591,6 +860,7 @@ fn build_request(cmd: &ClaimedCommand) -> Option<PullRpcRequest> {
                 credential_reference: s("credential_reference"),
                 credential_projection: None,
                 output_files: string_array("output_files"),
+                prompt_snapshot: None,
             })
         }
         "get_session_diff" => Some(PullRpcRequest::GetSessionDiff {

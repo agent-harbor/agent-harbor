@@ -60,6 +60,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -439,16 +440,19 @@ fn e2e_cli_recorder_wrapped_agent_start_stores_configured_priority() {
 /// Twin, first in the same fixture: the same failing launch on its own exits
 /// non-zero, which gives the code the agent's failure produces. Under the
 /// recorder that code is the recorder's own exit status, and the row the launch
-/// registered reads `failed` (with its level) straight from the daemon
-/// database — not after a daemon restart, whose startup sweep would answer
-/// `stopped` for a row nobody settled.
+/// registered reads `interrupted` (with its level: a non-zero exit nobody
+/// stopped is a crash, `specs/Session-Activity-States.md` § How an execution
+/// ends, decision 2) straight from the daemon database — not after a daemon
+/// restart, whose startup sweep would answer `interrupted` for a row nobody
+/// settled.
 ///
 /// @tag inbox-prioritization
 /// @tag e2e
 /// @spec specs/Inbox-Prioritization.md#lifecycle
 #[test]
-fn e2e_cli_recorder_wrapped_agent_start_failing_agent_settles_failed() {
-    let fixture = Fixture::new("e2e_cli_recorder_wrapped_agent_start_failing_agent_settles_failed");
+fn e2e_cli_recorder_wrapped_agent_start_failing_agent_settles_interrupted() {
+    let fixture =
+        Fixture::new("e2e_cli_recorder_wrapped_agent_start_failing_agent_settles_interrupted");
     fixture.configure_default_priority("high");
     let missing = fixture.root.path().join("no-such-scenario.yaml");
     let failing_agent = format!(
@@ -477,8 +481,8 @@ fn e2e_cli_recorder_wrapped_agent_start_failing_agent_settles_failed() {
     );
     assert_eq!(
         fixture.terminal_row(&session_id),
-        ("high".to_string(), "failed".to_string()),
-        "the row of a launch whose agent failed is settled failed, at its level"
+        ("high".to_string(), "interrupted".to_string()),
+        "the row of a launch whose agent exited non-zero is settled interrupted, at its level"
     );
 }
 
@@ -926,7 +930,8 @@ fn e2e_cli_recorder_wrapped_sandboxed_agent_start_settles_completed() {
 /// [`e2e_cli_recorder_wrapped_sandboxed_agent_start_settles_completed`] with
 /// an agent that fails (mock-agent given a scenario file that does not
 /// exist): the recorder reports the launch's failure, and the row reads
-/// `failed`, at its level, straight from the daemon database.
+/// `interrupted` (a non-zero exit nobody stopped, NI-M7 (2)), at its level,
+/// straight from the daemon database.
 ///
 /// @tag inbox-prioritization
 /// @tag e2e
@@ -934,9 +939,10 @@ fn e2e_cli_recorder_wrapped_sandboxed_agent_start_settles_completed() {
 /// @spec specs/Inbox-Prioritization.md#lifecycle
 #[cfg(target_os = "linux")]
 #[test]
-fn e2e_cli_recorder_wrapped_sandboxed_agent_start_failing_agent_settles_failed() {
-    let fixture =
-        Fixture::new("e2e_cli_recorder_wrapped_sandboxed_agent_start_failing_agent_settles_failed");
+fn e2e_cli_recorder_wrapped_sandboxed_agent_start_failing_agent_settles_interrupted() {
+    let fixture = Fixture::new(
+        "e2e_cli_recorder_wrapped_sandboxed_agent_start_failing_agent_settles_interrupted",
+    );
     fixture.configure_default_priority("high");
     let missing = fixture.root.path().join("no-such-scenario.yaml");
     let failing_agent = format!(
@@ -960,8 +966,9 @@ fn e2e_cli_recorder_wrapped_sandboxed_agent_start_failing_agent_settles_failed()
     );
     assert_eq!(
         fixture.terminal_row(&session_id),
-        ("high".to_string(), "failed".to_string()),
-        "the row of a sandboxed launch whose agent failed is settled failed, at its level"
+        ("high".to_string(), "interrupted".to_string()),
+        "the row of a sandboxed launch whose agent exited non-zero is settled interrupted, at \
+         its level"
     );
 }
 
@@ -1590,6 +1597,11 @@ struct LlmProxy {
 
 impl LlmProxy {
     fn start(fixture: &Fixture, agent_type: &str) -> Self {
+        Self::start_with(fixture, &fixture.scenario, agent_type)
+    }
+
+    /// [`Self::start`] playing `scenario` instead of the fixture's.
+    fn start_with(fixture: &Fixture, scenario: &Path, agent_type: &str) -> Self {
         let dir = fixture.root.path().join("llm-api-proxy");
         std::fs::create_dir_all(&dir).expect("create the proxy directory");
         let request_log = dir.join("requests.jsonl");
@@ -1597,7 +1609,7 @@ impl LlmProxy {
         let child = Command::new(resolve_llm_api_proxy_bin())
             .current_dir(&dir)
             .args(["test-server", "--port", "0", "--scenario-file"])
-            .arg(&fixture.scenario)
+            .arg(scenario)
             .args(["--agent-type", agent_type, "--request-log"])
             .arg(&request_log)
             .args(["--log-body", "--minimize-logs"])
@@ -1659,7 +1671,11 @@ impl LlmProxy {
             ("DISABLE_AUTOUPDATER", "1".to_string()),
             ("HTTPS_PROXY", "http://127.0.0.1:9".to_string()),
             ("HTTP_PROXY", "http://127.0.0.1:9".to_string()),
+            // Both spellings: Node's HTTP stack honours the lowercase ones.
+            ("https_proxy", "http://127.0.0.1:9".to_string()),
+            ("http_proxy", "http://127.0.0.1:9".to_string()),
             ("NO_PROXY", "127.0.0.1,localhost".to_string()),
+            ("no_proxy", "127.0.0.1,localhost".to_string()),
         ]
     }
 
@@ -1693,7 +1709,7 @@ impl Drop for LlmProxy {
 // ---------------------------------------------------------------------------
 
 /// The statuses a session ends in (`ah session list`'s `status`).
-const TERMINAL_STATUSES: &[&str] = &["completed", "failed", "cancelled", "stopped"];
+const TERMINAL_STATUSES: &[&str] = &["completed", "failed", "cancelled", "stopped", "interrupted"];
 
 /// One session as `ah --json session list` reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1972,7 +1988,11 @@ impl CountingAgent {
             ("ANTHROPIC_BASE_URL", "http://127.0.0.1:9".to_string()),
             ("HTTPS_PROXY", "http://127.0.0.1:9".to_string()),
             ("HTTP_PROXY", "http://127.0.0.1:9".to_string()),
+            // Both spellings: Node's HTTP stack honours the lowercase ones.
+            ("https_proxy", "http://127.0.0.1:9".to_string()),
+            ("http_proxy", "http://127.0.0.1:9".to_string()),
             ("NO_PROXY", "127.0.0.1,localhost".to_string()),
+            ("no_proxy", "127.0.0.1,localhost".to_string()),
         ]
     }
 }
@@ -2130,7 +2150,7 @@ fn process_chain(pid: u32, stop: u32) -> Vec<u32> {
 fn ps_field(pid: u32, field: &str) -> Option<String> {
     let reported = Command::new("ps")
         .args(["-ww", "-o", &format!("{field}="), "-p", &pid.to_string()])
-        .output()
+        .reliable_output()
         .ok()?;
     let value = String::from_utf8_lossy(&reported.stdout).trim().to_string();
     (reported.status.success() && !value.is_empty()).then_some(value)
@@ -2167,7 +2187,7 @@ fn is_running(pid: u32) -> bool {
 fn descendants_of(ancestor: u32) -> Vec<u32> {
     let listed = Command::new("ps")
         .args(["-A", "-o", "pid=,ppid="])
-        .output()
+        .reliable_output()
         .map(|listed| String::from_utf8_lossy(&listed.stdout).into_owned())
         .unwrap_or_default();
     let links: Vec<(u32, u32)> = listed
@@ -2356,6 +2376,20 @@ impl Fixture {
             .env_remove("TMUX")
             .env_remove("TMUX_PANE")
             .env_remove("AH_TMUX_SOCKET")
+            // The request capture of whoever runs the test (an agent session
+            // runs under one): its proxy, the CA that proxy presents and its
+            // recorder are not this launch's, and a launch that inherited them
+            // would send its agent's traffic through that capture instead of
+            // to the scenario server.
+            .env_remove("AH_RECORDER_IPC_SOCKET")
+            .env_remove("AH_REQUEST_CAPTURE_ACTIVE")
+            .env_remove("NODE_EXTRA_CA_CERTS")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("HTTP_PROXY")
+            .env_remove("ALL_PROXY")
+            .env_remove("https_proxy")
+            .env_remove("http_proxy")
+            .env_remove("all_proxy")
             .env("TMUX_TEST_SOCKET", &self.tmux_socket)
             .args(argv);
         // Nothing of the developer's agent session or provider credentials
@@ -2963,7 +2997,7 @@ impl Fixture {
                 "-F",
                 "#{window_id} #{window_name}",
             ])
-            .output()
+            .reliable_output()
             .expect("list the task windows");
         let mut printed = String::new();
         for line in String::from_utf8_lossy(&listed.stdout).lines() {
@@ -2984,7 +3018,7 @@ impl Fixture {
                     "-t",
                     window,
                 ])
-                .output()
+                .reliable_output()
                 .expect("capture a task window");
             printed.push_str(&String::from_utf8_lossy(&captured.stdout));
         }
@@ -3054,7 +3088,7 @@ impl Fixture {
                 "-F",
                 "#{window_name}",
             ])
-            .output()
+            .reliable_output()
             .map(|listed| {
                 String::from_utf8_lossy(&listed.stdout)
                     .lines()
@@ -3325,7 +3359,7 @@ fn git(dir: &Path, args: &[&str]) {
         .env("GIT_AUTHOR_EMAIL", "fixture@test.invalid")
         .env("GIT_COMMITTER_NAME", "fixture")
         .env("GIT_COMMITTER_EMAIL", "fixture@test.invalid")
-        .output()
+        .reliable_output()
         .unwrap_or_else(|error| panic!("git {args:?} in {}: {error}", dir.display()));
     assert!(
         output.status.success(),
@@ -3334,4 +3368,207 @@ fn git(dir: &Path, args: &[&str]) {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+// ---------------------------------------------------------------------------
+// The agent-reported cache source (Inbox-Prioritization M3)
+// ---------------------------------------------------------------------------
+
+/// The cache warmth scenario: one turn answered with a 5-minute prompt-cache
+/// write, so Claude Code reports a warm cache with an `expires_at`.
+// Gated with its only consumer, the `#[cfg(target_os = "linux")]` test
+// `e2e_claude_code_status_line_feeds_cache_warmth` below. Ungated it is dead
+// on every other platform, and `-D warnings` turns that into
+// `error: could not compile launcher-commands-e2e`, which fails the workspace
+// clippy hook and so blocks every commit and push from a macOS worktree,
+// whatever it touched.
+#[cfg(target_os = "linux")]
+const CACHE_WRITE_SCENARIO: &str =
+    "tests/e2e-tests/acp-client-runs-scenario/scenarios/cache_warmth/claude_cache_turn.yaml";
+
+/// The prompt that scenario expects.
+#[cfg(target_os = "linux")]
+const CACHE_WRITE_PROMPT: &str = "CACHE-WARMTH-TURN-1";
+
+/// How long the interactive session may take to report its cache.
+#[cfg(target_os = "linux")]
+const CACHE_REPORT_BUDGET: Duration = Duration::from_secs(180);
+
+/// Inbox-Prioritization M3: an interactive `ah claude` (the status line runs
+/// only in Claude Code's interactive TUI, never under `--print`) runs real
+/// Claude Code, recorded, against the LLM API Proxy test server, in a
+/// terminal that `script(1)` provides. After the turn, Claude Code's status
+/// line reports its prompt cache to Agent Harbor's status-line command, the
+/// recorder records it as the session's `agent_cache_report`, and the local
+/// daemon's estimate is the report's: source `agent`, the `expires_at`
+/// Claude Code emitted as the deadline, exact, its 5-minute lifetime. It
+/// outranks the source this session would otherwise have, the activity
+/// fallback (the agent reaches the proxy by its base URL, so no traffic is
+/// captured; the report outranking captured traffic is
+/// `test_warmth_store_takes_the_agent_report_over_captured_traffic`).
+///
+/// The only stand-in is the LLM (the scenario server); `script(1)` is a real
+/// terminal, which an interactive launch needs.
+///
+/// @tag inbox-prioritization
+/// @tag e2e
+/// @spec specs/Inbox-Prioritization.md#sources-in-order-of-precedence
+#[test]
+#[cfg(target_os = "linux")]
+fn e2e_claude_code_status_line_feeds_cache_warmth() {
+    use std::os::unix::process::CommandExt as _;
+
+    let fixture = Fixture::new("e2e_claude_code_status_line_feeds_cache_warmth");
+    let scenario = launcher_commands_e2e::resolve_scenario_file(CACHE_WRITE_SCENARIO);
+    let proxy = LlmProxy::start_with(&fixture, &scenario, "claude");
+    let mut pinned = proxy.claude_pinning_env();
+    // The agent reaches the scenario server by its base URL; no capture.
+    pinned.push(("AH_REQUEST_CAPTURE", "off".to_string()));
+    let env: Vec<(&str, &str)> = pinned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+
+    // `ah claude` with its prompt, interactive and recorded (the default), in
+    // a terminal: `script -qefc <command> /dev/null`.
+    let launch = format!(
+        "{} claude --no-sandbox --working-copy in-place {}",
+        shell_quote(&resolve_ah_bin().to_string_lossy()),
+        shell_quote(CACHE_WRITE_PROMPT)
+    );
+    let template = fixture.ah_command(&[], &env);
+    let mut terminal = Command::new("script");
+    terminal.args(["-qefc", &launch, "/dev/null"]);
+    if let Some(dir) = template.get_current_dir() {
+        terminal.current_dir(dir);
+    }
+    for (key, value) in template.get_envs() {
+        match value {
+            Some(value) => terminal.env(key, value),
+            None => terminal.env_remove(key),
+        };
+    }
+    let transcript = fixture.root.path().join("terminal.log");
+    terminal
+        .process_group(0)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::fs::File::create(&transcript).expect("create the terminal log"))
+        .stderr(std::process::Stdio::null());
+    let mut child = terminal.spawn().expect("spawn script(1) (util-linux)");
+    fixture.remember_child(child.id());
+    // Kept open: the terminal stays interactive while the session runs.
+    let _stdin = child.stdin.take();
+
+    // Read through the daemon from the moment the session is listed, as the
+    // dashboard and the inbox do, until its estimate is the agent's report:
+    // the report reaches an estimate the daemon already holds
+    // (`issues/2026-11-07-a-local-daemon-session-read-before-its-recorder-reports-keeps-no-cache-warmth.org`).
+    let deadline = Instant::now() + CACHE_REPORT_BUDGET;
+    let (session_id, warmth) = loop {
+        let reported = fixture.listed_session_states().into_iter().find_map(|listed| {
+            let shown = fixture.ah(&["--json", "session", "show", &listed.id], &[]);
+            let session: serde_json::Value = serde_json::from_slice(&shown.stdout).ok()?;
+            let warmth = session["cacheWarmth"].clone();
+            (warmth["source"] == "agent").then_some((listed.id, warmth))
+        });
+        if let Some(found) = reported {
+            break found;
+        }
+        assert!(
+            child.try_wait().expect("poll the terminal").is_none(),
+            "the interactive launch ended before the cache was reported; terminal {}, {}",
+            transcript.display(),
+            proxy.log_hint()
+        );
+        assert!(
+            Instant::now() < deadline,
+            "no session's cacheWarmth came from the agent within {CACHE_REPORT_BUDGET:?}; \
+             terminal {}, {}",
+            transcript.display(),
+            proxy.log_hint()
+        );
+        std::thread::sleep(Duration::from_secs(2));
+    };
+    fixture.record(&format!("session {session_id}: cacheWarmth {warmth}"));
+    assert_eq!(warmth["state"], "warm", "{warmth}");
+
+    // End the interactive session (the whole terminal's process group), so
+    // the recording is complete, then read what the recorder recorded.
+    // SAFETY: a signal to this test's own process group.
+    unsafe {
+        libc::kill(-(child.id() as libc::pid_t), libc::SIGTERM);
+    }
+    let stopped_by = Instant::now() + Duration::from_secs(30);
+    while child.try_wait().expect("poll the terminal").is_none() && Instant::now() < stopped_by {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let (reports, recordings) = warm_cache_reports(&fixture.ah_home);
+    fixture.record(&format!("recordings {recordings:?}: reports {reports:?}"));
+    let report = reports
+        .iter()
+        .filter(|report| report.warm)
+        .max_by_key(|report| report.timestamp)
+        .unwrap_or_else(|| {
+            panic!(
+                "the recording holds Claude Code's warm cache report: {reports:?} in {recordings:?}"
+            )
+        });
+    let expires_at = report.expires_at.expect("the report carries expires_at");
+    assert_eq!(
+        report.ttl_secs,
+        Some(300),
+        "Claude Code's API-key lifetime: {report:?}"
+    );
+
+    let published: ah_rest_api_contract::SessionCacheWarmth =
+        serde_json::from_value(warmth.clone()).expect("cacheWarmth is the contract's shape");
+    assert_eq!(
+        published.deadline.map(|deadline| deadline.timestamp()),
+        i64::try_from(expires_at).ok(),
+        "the deadline is the expires_at Claude Code emitted: {warmth}"
+    );
+    assert_eq!(warmth["confidence"], "exact", "{warmth}");
+    assert_eq!(warmth["ttlSecs"], 300, "{warmth}");
+}
+
+/// The cache reports the recordings under `ah_home` hold (a recording still
+/// being written is read up to its last whole frame, or not at all), and the
+/// recordings.
+#[cfg(target_os = "linux")]
+fn warm_cache_reports(
+    ah_home: &Path,
+) -> (
+    Vec<ah_rest_api_contract::SessionAgentCacheReportEvent>,
+    Vec<PathBuf>,
+) {
+    let recordings: Vec<PathBuf> = walk_files(&ah_home.join("recordings"))
+        .into_iter()
+        .filter(|path| path.extension().is_some_and(|ext| ext == "ahr"))
+        .collect();
+    let reports = recordings
+        .iter()
+        .flat_map(|path| {
+            ah_recorder::llm_traffic::session_events_from_ahr(path).unwrap_or_default()
+        })
+        .filter_map(|event| match event {
+            ah_rest_api_contract::SessionEvent::AgentCacheReport(report) => Some(report),
+            _ => None,
+        })
+        .collect();
+    (reports, recordings)
+}
+
+/// Every file under `root`, recursively.
+#[cfg(target_os = "linux")]
+fn walk_files(root: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    files
 }

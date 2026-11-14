@@ -29,6 +29,7 @@
 //! @tag cli
 //! @spec specs/Agent-Notification-Channel.md
 
+use ah_process_output::ReliableOutput;
 use std::collections::HashMap;
 use std::fs::{File, metadata};
 use std::io::Write;
@@ -276,7 +277,7 @@ fn ah_in(ah_home: &Path, argv: &[String], log: &mut TestLog) -> std::process::Ou
         .env_remove("AH_REMOTE_SERVER")
         .env_remove("AH_REST_BASE_URL")
         .env_remove("AH_API_BASE_URL")
-        .output()
+        .reliable_output()
         .expect("run ah");
     log.record(format!(
         "ah {}\nstatus: {:?}\nstdout:\n{}\nstderr:\n{}",
@@ -353,6 +354,7 @@ fn task_request(workspace: &Path) -> CreateTaskRequest {
         requires: Vec::new(),
         origin: None,
         sub_session_launch: None,
+        allowed_tools: None,
     }
 }
 

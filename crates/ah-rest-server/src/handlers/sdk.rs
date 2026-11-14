@@ -100,6 +100,11 @@ const SDK_CAPABILITIES: &[&str] = &[
     "reconcileOperation",
     "deliverWaitEvent",
     "listWaitEvents",
+    "startWorkflowRun",
+    "readWorkflowRun",
+    "listWorkflowRuns",
+    "waitWorkflowRun",
+    "cancelWorkflowRun",
 ];
 
 /// Capabilities only `{manager, supervisor}` may call
@@ -118,6 +123,8 @@ const ROLE_GATED_CAPABILITIES: &[&str] = &[
     "resumeOperation",
     "reconcileOperation",
     "deliverWaitEvent",
+    "startWorkflowRun",
+    "cancelWorkflowRun",
 ];
 
 /// The roles the gated capabilities are open to.
@@ -171,6 +178,12 @@ pub struct SdkLimits {
     wait_event_payload_bytes: usize,
     /// How many unconsumed wait events this task may buffer.
     wait_event_buffer: usize,
+    /// The most workflow runs one task may hold.
+    workflow_runs: usize,
+    /// The most node instances one run may materialize.
+    workflow_run_instances: usize,
+    /// The longest one `waitWorkflowRun` call holds the request open.
+    workflow_run_wait_ms: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -608,6 +621,9 @@ pub async fn discover_sdk(
             execution_result_bytes: crate::task_operations::MAX_EXECUTION_RESULT_BYTES,
             wait_event_payload_bytes: ah_rest_api_contract::workflow::MAX_WAIT_EVENT_PAYLOAD_BYTES,
             wait_event_buffer: state.config.operations.wait_event_buffer,
+            workflow_runs: crate::workflow_run::MAX_RUNS_PER_TASK,
+            workflow_run_instances: crate::workflow_run::MAX_INSTANCES_PER_RUN,
+            workflow_run_wait_ms: crate::handlers::workflow_runs::MAX_RUN_WAIT_MILLIS,
         },
     }))
 }
@@ -1154,6 +1170,19 @@ async fn admit_sub_session(
     };
 
     let template = existing.first();
+    // A task bounded by a tool allow-list spawns only sub-sessions that run
+    // under it (the session below inherits it), so a sub-session agent whose
+    // launcher cannot enforce the list is refused here rather than at launch.
+    if request.execution_role.is_none()
+        && template.is_some_and(|session| session.allowed_tools.is_some())
+        && !agent.agent.software.supports_tool_allow_list()
+    {
+        return Err(ServerError::BadRequest(format!(
+            "task {task_id} runs under a tool allow-list (allowedTools), which a '{}' \
+             sub-session cannot enforce",
+            agent.agent.software.cli_arg()
+        )));
+    }
     let session_id = uuid::Uuid::new_v4().to_string();
     let now = chrono::Utc::now();
     let workspace_path = match inherited.as_ref() {
@@ -1378,10 +1407,18 @@ async fn admit_sub_session(
     );
     if let Some((_, stored)) = hosted_execution.as_deref() {
         // Only an executor that runs operation programs — and, for a
-        // registered command, registers exactly the pinned program — may be
-        // handed this session.
+        // registered command, registers exactly the pinned program; for a
+        // script, runs its pinned interpreter — may be handed this session.
         required_features.push(crate::hosted_placement::operation_program_requirement(
             hosted_workflow_pin(stored).as_deref(),
+            hosted_script_interpreter(stored),
+        ));
+    } else if hosted {
+        // An agent session whose role the server assembles a prompt for runs
+        // only on an executor that delivers it (Enabled-Practices EP2).
+        required_features.extend(crate::hosted_placement::prompt_snapshot_requirements(
+            &labels,
+            &agent.agent.software.to_string(),
         ));
     }
     // Fleet Connect M1 §2.4.5: WHOSE work this is. A self-enrolled machine is
@@ -1512,6 +1549,8 @@ async fn admit_sub_session(
             host: template.and_then(|session| session.workspace.host.clone()),
             devcontainer_details: template
                 .and_then(|session| session.workspace.devcontainer_details.clone()),
+
+            bound_clone: None,
         },
         vcs: template.map(|session| session.vcs.clone()).unwrap_or_else(|| VcsInfo {
             repo_url: None,
@@ -1534,12 +1573,19 @@ async fn admit_sub_session(
         starting_point_fallback_reason: None,
         head_snapshot: None,
         activity: Default::default(),
+        description: None,
+        handle: None,
+        withheld: Vec::new(),
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{session_id}"),
             events: format!("/api/v1/sessions/{session_id}/events"),
             logs: format!("/api/v1/sessions/{session_id}/logs"),
         },
         priority,
+        // A sub-session runs under its task's tool allow-list, as it runs under its
+        // sandbox: a bounded task must not be able to spawn an unbounded agent. An
+        // agent whose launcher cannot enforce the list refuses to start with it.
+        allowed_tools: template.and_then(|session| session.allowed_tools.clone()),
     };
 
     let launch_params = TaskLaunchParamsRecord {
@@ -1566,7 +1612,10 @@ async fn admit_sub_session(
         codex_workspace: Some(workspace_path),
     };
 
-    let internal = InternalSession {
+    let mut internal = InternalSession {
+        extras_request: None,
+        manager_request: None,
+        provisioned_workspace_cleanup: None,
         session: session.clone(),
         logs: Vec::new(),
         events: vec![ah_rest_api_contract::SessionEvent::status(
@@ -1699,6 +1748,8 @@ async fn admit_sub_session(
                         team: owning_team.clone(),
                         executor_id: executor_id.clone(),
                         request: execute,
+                        extras_request: None,
+                        workspace_uid: None,
                     },
                 ))
                 .await?,
@@ -1727,6 +1778,15 @@ async fn admit_sub_session(
                 })?,
             _ => false,
         };
+            // The continuation's row is created holding the handle the hand-over
+            // gave it, so a restart between its creation and its launch does not
+            // lose the workspace's release.
+            if handed_over {
+                if let Some(controller) = state.task_controller.as_ref() {
+                    internal.provisioned_workspace_cleanup =
+                        controller.held_workspace_cleanup(&session_id).await;
+                }
+            }
 
             if let Err(err) = state
                 .session_store
@@ -1913,6 +1973,7 @@ pub async fn submit_result(
             | SessionStatus::Failed
             | SessionStatus::Cancelled
             | SessionStatus::Stopped
+            | SessionStatus::Interrupted
     ) {
         return Err(ServerError::Conflict(format!(
             "session {session_id} has already ended ({}); a result is submitted by a \
@@ -2019,7 +2080,35 @@ async fn record_result(
         .session_store
         .update_session(&session_id, internal)
         .await
-        .map_err(|err| ServerError::Internal(format!("failed to record session result: {err}")))
+        .map_err(|err| ServerError::Internal(format!("failed to record session result: {err}")))?;
+    persist_session_labels(state, internal).await
+}
+
+/// Make the labels the server wrote on a session after its launch — its
+/// validated result, its failure reason — DURABLE: written to the launch
+/// parameters every replica reads a session's labels from
+/// ([`ah_local_db::TaskLaunchParamsStore::set_labels`]).
+///
+/// The session store's update keeps them only in this replica's cache, so
+/// without this another replica — or this one after a restart — reads a
+/// session that ended with a result as one that ended without it, and a
+/// `session` operation (or a workflow run's session node) bound to it would
+/// settle `output_missing` (Graph-Workflows GW4: a run survives any replica
+/// stopping).
+async fn persist_session_labels(state: &AppState, internal: &InternalSession) -> ServerResult<()> {
+    let tenant = match internal.session.org_id.as_deref() {
+        Some(org_id) => TenantContext::new(ah_local_db::TenantId::new(org_id).map_err(|err| {
+            ServerError::Internal(format!("session organization is unreadable: {err}"))
+        })?),
+        None => TenantContext::default(),
+    };
+    let labels = serde_json::to_string(&internal.session.task.labels)
+        .map_err(|err| ServerError::Internal(format!("failed to encode session labels: {err}")))?;
+    ah_local_db::TaskLaunchParamsStore::for_database(state.db.as_ref(), &tenant)
+        .set_labels(&internal.session.id, &labels)
+        .await
+        .map_err(|err| ServerError::Internal(format!("failed to persist session labels: {err}")))?;
+    Ok(())
 }
 
 /// End a session that never produced a conforming result.
@@ -2075,7 +2164,8 @@ async fn terminate_output_schema_unsatisfied(
         .session_store
         .update_session(&session_id, internal)
         .await
-        .map_err(|err| ServerError::Internal(format!("failed to fail the session: {err}")))
+        .map_err(|err| ServerError::Internal(format!("failed to fail the session: {err}")))?;
+    persist_session_labels(state, internal).await
 }
 
 pub async fn read_loop_state(
@@ -3069,6 +3159,21 @@ pub async fn ask(
             "ask prompt cannot be empty".to_string(),
         ));
     }
+    // An ask fans out to agent CLIs the task's tool allow-list does not bound,
+    // so a task that runs under one may not ask (`allowedTools`).
+    let tenant_for_check =
+        tenant_ctx.as_ref().map(|Extension(ctx)| ctx.clone()).unwrap_or_default();
+    if task_sessions(&state, &tenant_for_check, &sdk.task_id)
+        .await?
+        .iter()
+        .any(|session| session.allowed_tools.is_some())
+    {
+        return Err(ServerError::BadRequest(format!(
+            "task {} runs under a tool allow-list (allowedTools); an ask would run agents it \
+             does not bound",
+            sdk.task_id
+        )));
+    }
 
     // Two ceilings, and they bound different things. `AskAccounting` bounds the
     // NUMBER of asks, which is what catches a loop that is looping; the spend
@@ -3157,11 +3262,88 @@ pub async fn ask(
         );
     }
 
+    // Badge attribution of a deep-research ask to the session the token was
+    // minted for. Best effort for the same reason as the booking above.
+    if request.modality == crate::ask_service::AskModality::DeepResearch {
+        record_sdk_deep_research_briefs(&state, &tenant_ctx, &sdk, &results).await;
+    }
+
     Ok(Json(AskResponse {
         results,
         asks_spent: spent,
         ask_limit: state.ask_accounting.limit(),
     }))
+}
+
+/// Attribute the briefs of a completed deep-research ask to the calling
+/// session (`specs/Public-Telemetry-Badges.md` § "Deep research briefs"):
+/// one `SessionDeepResearchCompleted` event per provider whose brief
+/// completed — no error, non-empty content — added to the session the SDK
+/// token's session claim names ([`SdkAuthContext::session_id`]), so it lands
+/// in that session's durable event log and `events.ahr`. The event carries
+/// the blinded `brief_id` and the provider mapping `ah ask --deep-research`
+/// uses ([`ah_badge_attribution::research`]), never the brief.
+///
+/// Records nothing when the token carries no session claim (an `ah exec`
+/// workflow's token, a REST caller's), or when the claimed session is not a
+/// session of the token's task in the token's tenant: the claim is signed,
+/// but it is re-checked here so attribution never reaches a session outside
+/// the scope the rest of the token is confined to. Never fails the ask, whose
+/// answer the caller has already paid for; returns how many briefs it
+/// recorded.
+async fn record_sdk_deep_research_briefs(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    sdk: &SdkAuthContext,
+    results: &[crate::ask_service::AskProviderResult],
+) -> usize {
+    let Some(session_id) = sdk.session_id.as_deref().filter(|id| !id.trim().is_empty()) else {
+        return 0;
+    };
+    match crate::sdk_auth::session_belongs_to_task(state, tenant_ctx, session_id, &sdk.task_id)
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::warn!(
+                task_id = %sdk.task_id,
+                session_id,
+                "the SDK token's session claim names no session of its task; \
+                 the deep-research ask is not attributed"
+            );
+            return 0;
+        }
+        Err(err) => {
+            tracing::warn!(
+                task_id = %sdk.task_id,
+                session_id,
+                error = %err,
+                "could not check the SDK token's session claim; \
+                 the deep-research ask is not attributed"
+            );
+            return 0;
+        }
+    }
+
+    let completed_at = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
+    let mut recorded = 0;
+    for result in results.iter().filter(|r| r.error.is_none() && !r.content.trim().is_empty()) {
+        let event = ah_rest_api_contract::SessionEvent::session_deep_research_completed(
+            session_id,
+            ah_badge_attribution::research::provider_for(&result.provider),
+            ah_badge_attribution::research::brief_id(&result.content),
+            completed_at,
+        );
+        match state.session_store.add_session_event(session_id, event).await {
+            Ok(()) => recorded += 1,
+            Err(err) => tracing::warn!(
+                session_id,
+                provider = %result.provider,
+                "could not record a deep-research brief: {err:#}"
+            ),
+        }
+    }
+    recorded
 }
 
 /// How many providers this ask is about to reach.
@@ -3438,6 +3620,8 @@ async fn record_ask_session(
             host: template.and_then(|session| session.workspace.host.clone()),
             devcontainer_details: template
                 .and_then(|session| session.workspace.devcontainer_details.clone()),
+
+            bound_clone: None,
         },
         vcs: template.map(|session| session.vcs.clone()).unwrap_or_else(|| VcsInfo {
             repo_url: None,
@@ -3460,6 +3644,9 @@ async fn record_ask_session(
         starting_point_fallback_reason: None,
         head_snapshot: None,
         activity: Default::default(),
+        description: None,
+        handle: None,
+        withheld: Vec::new(),
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{session_id}"),
             events: format!("/api/v1/sessions/{session_id}/events"),
@@ -3467,6 +3654,7 @@ async fn record_ask_session(
         },
         // An ask is work done for the task: it sorts with the task's sessions.
         priority: template.map(|session| session.priority).unwrap_or_default(),
+        allowed_tools: None,
     };
 
     let launch_params = TaskLaunchParamsRecord {
@@ -3490,6 +3678,9 @@ async fn record_ask_session(
     };
 
     let internal = InternalSession {
+        extras_request: None,
+        manager_request: None,
+        provisioned_workspace_cleanup: None,
         session,
         logs: Vec::new(),
         events: vec![ah_rest_api_contract::SessionEvent::status(
@@ -3687,6 +3878,15 @@ async fn hosted_execution_operation(
     ))
 }
 
+/// The interpreter a `script` operation's executor must run (its pinned
+/// interpreter); `None` for any other kind.
+fn hosted_script_interpreter(stored: &crate::task_operations::StoredOperation) -> Option<&str> {
+    if stored.record.kind != ah_rest_api_contract::workflow::OperationKind::Script {
+        return None;
+    }
+    stored.record.pinned.as_ref()?.interpreter.as_deref()
+}
+
 /// The `<name>@<digest>` a `workflow` operation's executor must register;
 /// `None` for a script, which any `operations.program` executor runs.
 fn hosted_workflow_pin(stored: &crate::task_operations::StoredOperation) -> Option<String> {
@@ -3836,6 +4036,15 @@ pub(crate) fn task_workspace(
     Ok(PathBuf::from(workspace))
 }
 
+/// The sessions of task `task_id`, oldest first (creation time, then id).
+///
+/// The order is part of the contract: a sub-session that names no agent or
+/// working copy inherits the task's FIRST session's
+/// (`specs/Task-Orchestration-SDK.md` § "`spawnSession`", "Working
+/// copies of sub-sessions"), and the first is the session the task was
+/// created with. The session store answers in no defined order (its rows are
+/// merged through a map), so without this a task with two sessions inherited
+/// from either of them.
 pub(crate) async fn task_sessions(
     state: &AppState,
     tenant_ctx: &TenantContext,
@@ -3865,6 +4074,10 @@ pub(crate) async fn task_sessions_in(
             false,
         )
         .await
+        .map(|mut sessions| {
+            sessions.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+            sessions
+        })
         .map_err(|err| ServerError::Internal(format!("failed to list task sessions: {err}")))
 }
 
@@ -3879,10 +4092,10 @@ fn default_agent() -> AgentChoice {
             software: AgentSoftware::Claude,
             version: "latest".to_string(),
         },
-        model: ah_domain_types::model_defaults::provider_model("claude"),
+        model: "default".to_string(),
         count: 1,
         settings: HashMap::new(),
-        display_name: Some("Claude (quality default)".to_string()),
+        display_name: Some("Claude".to_string()),
         acp_stdio_launch_command: None,
         tier: None,
     }
@@ -4749,6 +4962,7 @@ mod tests {
     use super::*;
     use crate::models::DatabaseSessionStore;
     use ah_local_db::{CreateTaskParams, models::SessionStore as DbSessionStore};
+    use ah_process_output::ReliableOutput;
 
     /// A sub-session may name its agent with the ONE WORD a loop has.
     ///
@@ -4990,6 +5204,8 @@ mod tests {
             active_team_id: Some(team_a.as_str().to_string()),
             subject: "sdk-team-test".to_string(),
             role: "manager".to_string(),
+            origin: None,
+            session_id: None,
         };
         let request = |parent: &str| SpawnSubSessionRequest {
             role: "reviewer".to_string(),
@@ -5107,6 +5323,8 @@ mod tests {
             active_team_id: None,
             subject: format!("session:{role}"),
             role: role.to_string(),
+            origin: None,
+            session_id: None,
         }
     }
 
@@ -5198,6 +5416,46 @@ mod tests {
                 "role {role} must be able to record its own session's result"
             );
         }
+    }
+
+    /// A submitted result is DURABLE: another replica's session store — or
+    /// this replica's after a restart — reads it from the session's launch
+    /// parameters, not only from the replica that recorded it. Before GW4 the
+    /// result lived only in the recording replica's cache, so a `session`
+    /// operation read anywhere else settled `output_missing`.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_submitted_result_is_read_back_by_a_fresh_session_store() {
+        let task_id = "sdk-structured-result-durable";
+        let (state, tenant) = structured_result_fixture(task_id).await;
+        let sdk = sdk_context(task_id, &tenant, "manager");
+        let (_, Json(child)) = spawn_sub_session(
+            Extension(tenant.clone()),
+            Extension(sdk.clone()),
+            State(state.clone()),
+            Path(task_id.to_string()),
+            Json(spawn_request(Some(verdict_schema()), "review")),
+        )
+        .await
+        .expect("spawn");
+        submit_result(
+            Extension(tenant.clone()),
+            Extension(sdk),
+            State(state.clone()),
+            Path(child.id.clone()),
+            Json(serde_json::json!({"findings": []})),
+        )
+        .await
+        .expect("submit");
+        // A store with an empty cache, as another replica (or a restart) has.
+        let fresh = DatabaseSessionStore::new(Arc::clone(&state.db));
+        let sessions = task_sessions_in(&fresh, &tenant, task_id).await.expect("list");
+        let observed = observe_task_sessions_in(&fresh, &sessions).await;
+        assert_eq!(
+            observed.get(&child.id).and_then(|session| session.result.clone()),
+            Some(serde_json::json!({"findings": []})),
+            "the result is read back from durable state"
+        );
     }
 
     /// What DOES bound `submitResult`: the session must belong to the token's
@@ -5324,7 +5582,7 @@ mod tests {
                 .arg("-C")
                 .arg(dir)
                 .args(args)
-                .output()
+                .reliable_output()
                 .expect("run git");
             assert!(output.status.success(), "git {args:?}: {output:?}");
         };
@@ -5418,6 +5676,42 @@ mod tests {
         );
     }
 
+    /// A sub-session that names no agent runs the agent of the task's FIRST
+    /// session, however many sessions running other agents the task has
+    /// since: the inheritance reads the task's sessions oldest first, not in
+    /// the session store's (map) order. Found by the OpenTelemetry M5 campaign
+    /// test, whose unnamed Reviewer sometimes ran as the Codex Implementer
+    /// spawned just before it.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn an_unnamed_sub_session_inherits_the_first_sessions_agent() {
+        let task_id = "sdk-sub-session-inherits-first-agent";
+        let (state, tenant, _root, _repo) = workspace_fixture(task_id).await;
+        let first = spawn(&state, &tenant, task_id, spawn_request(None, "manage"))
+            .await
+            .expect("the first session");
+        // Creation times are stored to the millisecond: keep the first
+        // strictly the oldest.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        for index in 0..16 {
+            let mut sibling = spawn_request(None, &format!("implement part {index}"));
+            sibling.agent = Some(SubSessionAgent::Name("codex".to_string()));
+            spawn(&state, &tenant, task_id, sibling).await.expect("a Codex sibling");
+        }
+        for attempt in 0..3 {
+            let mut unnamed = spawn_request(None, "review");
+            unnamed.agent = None;
+            let child = spawn(&state, &tenant, task_id, unnamed).await.expect("spawn");
+            let record = state.session_store.get_session(&child.id).await.unwrap().unwrap();
+            assert_eq!(
+                record.session.agent.agent.software,
+                AgentSoftware::Claude,
+                "attempt {attempt}: the unnamed sub-session inherits {}'s agent",
+                first.id
+            );
+        }
+    }
+
     /// `workingCopy` and `workspace` are refused together.
     ///
     /// They give the tree different owners — the daemon releases a
@@ -5460,7 +5754,7 @@ mod tests {
             .arg(&repo)
             .args(["worktree", "add", "-q", "-b", "ah-review/run1"])
             .arg(&worktree)
-            .output()
+            .reliable_output()
             .expect("add a worktree");
         assert!(output.status.success(), "{output:?}");
 

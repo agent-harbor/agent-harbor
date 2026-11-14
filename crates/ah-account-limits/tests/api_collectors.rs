@@ -544,6 +544,117 @@ async fn e2e_chatgpt_wham_usage_collector_produces_windows() {
     assert_eq!(fixture.calls_of(OPENAI_OAUTH_TOKEN_CALLS), 0);
 }
 
+/// AL27: the `wham/usage` collector reads the account's banked resets from
+/// the same one answer (no other call: the fixture counts one) as the
+/// banked-reset row, beside the limits, and **never sends Codex's Luna
+/// Reserve opt-in** (`x-openai-codex-luna-reserve`), not even when the
+/// credential's own headers carry it. A reshaped `rate_limit_reset_credits`
+/// drifts alone: the collection succeeds with the limits and names the
+/// member's drift for the breakage report.
+#[tokio::test]
+async fn e2e_al27_chatgpt_wham_usage_collector_reads_banked_resets_and_never_sends_the_reserve_header()
+ {
+    use ah_account_limits::api_collectors::CODEX_LUNA_RESERVE_HEADER;
+    use ah_account_limits::{RESET_CREDITS_SCOPE, RESET_CREDITS_UNIT};
+    use ah_cred_test_server::usage::chatgpt_usage_body_with_reset_credits;
+
+    let fixture = Fixture::start().await;
+    let collector = ChatgptWhamUsageCollector::with_base_url(&fixture.url);
+    let login = chatgpt_account(Some(NOW_MS + 3_600_000));
+    fixture.state.set_usage_script(UsageScript::default().with(
+        UsageFixture::Chatgpt,
+        UsageReply::json(chatgpt_usage_body_with_reset_credits(
+            serde_json::json!({"available_count": 3}),
+        )),
+    ));
+    let collected = collector.collect(&login, &ctx()).await.expect("a 200 collects");
+    assert_eq!(
+        fixture.calls_of("chatgpt"),
+        1,
+        "the count rides the one usage call"
+    );
+    assert_eq!(collected.windows.len(), 5, "{:?}", collected.windows);
+    let banked = collected
+        .windows
+        .iter()
+        .find(|window| {
+            window.values.window_kind == WindowKind::Credits
+                && window.values.scope == RESET_CREDITS_SCOPE
+        })
+        .expect("the banked-reset row");
+    assert_eq!(banked.values.limit_value, Some(3.0));
+    assert_eq!(banked.values.unit.as_deref(), Some(RESET_CREDITS_UNIT));
+    assert_eq!(banked.values.status, WindowStatus::Ok);
+    assert_eq!(banked.values.source, LimitSource::ProviderApi);
+    assert!(collected.member_drifts.is_empty());
+    let headers = fixture.headers_of(UsageFixture::Chatgpt);
+    assert_eq!(
+        header_value(&headers, CODEX_LUNA_RESERVE_HEADER),
+        None,
+        "the passive reader never opts in to Luna Reserve: {headers:?}"
+    );
+    assert_sends_only(
+        &headers,
+        CHATGPT_WHAM_USAGE_CLIENT_HEADERS,
+        &["chatgpt-account-id"],
+    );
+
+    // Even a credential whose headers carry the opt-in does not send it.
+    let mut carrying = chatgpt_account(Some(NOW_MS + 3_600_000));
+    carrying.headers = AccountHeaders::new([
+        (
+            "authorization".to_string(),
+            format!("Bearer {CHATGPT_TOKEN}"),
+        ),
+        (
+            "chatgpt-account-id".to_string(),
+            CHATGPT_ACCOUNT_ID.to_string(),
+        ),
+        ("X-OpenAI-Codex-Luna-Reserve".to_string(), "1".to_string()),
+    ]);
+    collector.collect(&carrying, &ctx()).await.expect("a 200 collects");
+    let headers = fixture.headers_of(UsageFixture::Chatgpt);
+    assert_eq!(
+        header_value(&headers, CODEX_LUNA_RESERVE_HEADER),
+        None,
+        "{headers:?}"
+    );
+    // Negative control: the other account-bound header still goes out.
+    assert_eq!(
+        header_value(&headers, "chatgpt-account-id"),
+        Some(Some(CHATGPT_ACCOUNT_ID.to_string()))
+    );
+
+    // A reshaped member drifts alone.
+    fixture.state.set_usage_script(UsageScript::default().with(
+        UsageFixture::Chatgpt,
+        UsageReply::json(chatgpt_usage_body_with_reset_credits(
+            serde_json::json!({"available_count": "three"}),
+        )),
+    ));
+    let collected = collector.collect(&login, &ctx()).await.expect("the limits still collect");
+    assert_eq!(collected.windows.len(), 4, "the limits, no banked row");
+    assert!(
+        collected
+            .windows
+            .iter()
+            .all(|window| window.values.scope != RESET_CREDITS_SCOPE)
+    );
+    assert_eq!(collected.member_drifts.len(), 1);
+    match &collected.member_drifts[0] {
+        CollectError::Drift { surface, detail } => {
+            assert_eq!(*surface, "openai_chatgpt.wham_usage");
+            assert_eq!(detail.variant, "v1");
+            assert_eq!(
+                detail.changed_fields[0].path().as_string(),
+                "rate_limit_reset_credits.available_count"
+            );
+        }
+        other => panic!("a drift, not {other:?}"),
+    }
+    assert!(!format!("{:?}", collected.member_drifts).contains("three"));
+}
+
 /// Against the fixture, `loadCodeAssist` resolves the project and the tier,
 /// then one `retrieveUserQuota` POST names that project; each bucket
 /// becomes an `other` window scoped `<modelId>/<tokenType>` with
@@ -1890,4 +2001,276 @@ async fn test_deepseek_kimi_and_zai_collectors_follow_no_redirect() {
             "{which}: the redirect target was contacted: {followed:?}"
         );
     }
+}
+
+const MINIMAX_KEY: &str = "AL29MARKER-minimax-token-plan-key-4e0d";
+
+fn minimax_account() -> AccountRef {
+    keyed_account("work-m", LimitProvider::Minimax, MINIMAX_KEY)
+}
+
+/// No error of the AL29 leg carries the key or body text.
+fn assert_no_al29_leak(error: &CollectError) {
+    let text = format!("{error} {error:?}");
+    assert!(
+        !text.contains("AL29MARKER"),
+        "no credential in an error: {text}"
+    );
+    assert!(
+        !text.contains("MiniMax-M2") && !text.contains("login fail"),
+        "no body text in an error: {text}"
+    );
+}
+
+/// Milestone AL29: the `minimax.remains` collector reads one window per
+/// metered model, scoped by the model's name: the five-hour text model is
+/// `rolling_5h`, the daily speech model `daily`, and the unmetered image
+/// model (total 0) is skipped. Each window states its total in `requests`
+/// and its reset (the interval's `end_time`), and an **unknown** used share
+/// and status: the meaning of `current_interval_usage_count` is unconfirmed,
+/// so neither reading is stored (AL-AREQ9). The key is the bearer, only the
+/// fixed headers are sent (no group id), one call per collection.
+#[tokio::test]
+async fn e2e_minimax_remains_collector_states_totals_and_resets_not_a_guessed_share() {
+    use ah_account_limits::MinimaxRemainsCollector;
+    use ah_account_limits::api_collectors::MINIMAX_REMAINS_CLIENT_HEADERS;
+    use ah_cred_test_server::usage::MINIMAX_INTERVALS_MS;
+
+    let fixture = Fixture::start().await;
+    let minimax = MinimaxRemainsCollector::with_base_url(&fixture.url);
+    let account = minimax_account();
+    assert!(minimax.supports(&account));
+    assert!(!minimax.supports(&moonshot_account()));
+    assert_eq!(minimax.id().as_str(), "minimax.remains");
+    assert_eq!(minimax.calls_per_collection(&account), 1);
+
+    let collected = minimax.collect(&account, &ctx()).await.expect("a 200 collects");
+    assert_eq!(fixture.calls_of("minimax"), 1, "one call per collection");
+    assert_eq!(collected.windows.len(), 2, "{:?}", collected.windows);
+    let [(_, text_end), (_, speech_end)] = MINIMAX_INTERVALS_MS;
+    for (scope, kind, total, reset, seconds) in [
+        (
+            "minimax-m2",
+            WindowKind::Rolling5h,
+            1500.0,
+            text_end,
+            18_000,
+        ),
+        (
+            "speech-2.6-hd",
+            WindowKind::Daily,
+            200.0,
+            speech_end,
+            86_400,
+        ),
+    ] {
+        let window = collected
+            .windows
+            .iter()
+            .find(|window| window.values.scope == scope)
+            .unwrap_or_else(|| panic!("a {scope} window in {:?}", collected.windows));
+        let values = &window.values;
+        assert_eq!(values.window_kind, kind, "{scope}");
+        assert_eq!(values.limit_value, Some(total), "{scope}: the total");
+        assert_eq!(values.unit.as_deref(), Some("requests"), "{scope}");
+        assert_eq!(values.reset_at_ms, Some(reset), "{scope}: end_time");
+        assert_eq!(values.window_seconds, Some(seconds), "{scope}");
+        assert_eq!(values.used_percent, None, "{scope}: no guessed share");
+        assert_eq!(values.used, None, "{scope}: no guessed count");
+        assert_eq!(values.status, WindowStatus::Unknown, "{scope}");
+        assert_eq!(values.limit_provider, LimitProvider::Minimax);
+        assert_eq!(values.source, LimitSource::ProviderApi);
+        assert_eq!(
+            values.source_detail.as_deref(),
+            Some("/v1/api/openplatform/coding_plan/remains")
+        );
+    }
+    assert_eq!(collected.variant, Some("v1"));
+    assert_sends_only(
+        &fixture.headers_of(UsageFixture::Minimax),
+        MINIMAX_REMAINS_CLIENT_HEADERS,
+        &[],
+    );
+    assert_no_quota_spent(&fixture);
+}
+
+/// Milestone AL29: the MiniMax leg of the mapping test. The scripted 401,
+/// 403, 429 and drifted bodies map as for the AL20 collectors; an error
+/// envelope answered with HTTP 200 (a non-zero `base_resp.status_code`) and
+/// a usage count above the total (impossible under either reading of the
+/// member) are drift. No error carries the key or body text.
+#[tokio::test]
+async fn test_minimax_remains_collector_maps_failures_and_drift() {
+    use ah_account_limits::MinimaxRemainsCollector;
+
+    let fixture = Fixture::start().await;
+    let minimax = MinimaxRemainsCollector::with_base_url(&fixture.url);
+    let account = minimax_account();
+    let endpoint = UsageFixture::Minimax;
+    for (reply, expected) in scripted_failures("minimax.remains") {
+        fixture.state.set_usage_script(UsageScript::default().with(endpoint, reply));
+        let error = minimax.collect(&account, &ctx()).await.expect_err("scripted");
+        assert_eq!(error, expected);
+        assert_no_al29_leak(&error);
+        assert_eq!(fixture.calls_of("minimax"), 1, "one call per collection");
+    }
+    for body in [
+        serde_json::json!({"model_remains": [],
+                           "base_resp": {"status_code": 1004, "status_msg": "login fail"}}),
+        serde_json::json!({"model_remains": [
+            {"model_name": "MiniMax-M2", "start_time": 1_799_989_200_000_i64,
+             "end_time": 1_800_007_200_000_i64, "current_interval_total_count": 100,
+             "current_interval_usage_count": 101}]}),
+        serde_json::json!({"model_remains": [
+            {"model_name": "MiniMax-M2", "start_time": 1_800_007_200_000_i64,
+             "end_time": 1_799_989_200_000_i64, "current_interval_total_count": 100,
+             "current_interval_usage_count": 1}]}),
+        serde_json::json!({"model_remains": []}),
+    ] {
+        fixture.state.set_usage_script(
+            UsageScript::default().with(endpoint, UsageReply::json(body.clone())),
+        );
+        let error = minimax.collect(&account, &ctx()).await.expect_err("drift");
+        assert!(
+            matches!(&error, CollectError::Drift { surface, .. } if *surface == "minimax.remains"),
+            "{body}: {error:?}"
+        );
+        assert_no_al29_leak(&error);
+    }
+    assert_no_quota_spent(&fixture);
+}
+
+// ---------------------------------------------------------------------------
+// kimi_code.key_check (milestone AL32)
+// ---------------------------------------------------------------------------
+
+/// The Kimi Code membership's key, as the fixture is scripted for it.
+const KIMI_CODE_KEY: &str = "AL32MARKER-kimi-code-membership-7c1d";
+
+fn kimi_code_account() -> AccountRef {
+    AccountRef {
+        account_id: "opencode:kimi".into(),
+        agent: AgentSoftware::Opencode,
+        account_name: "kimi".into(),
+        limit_provider: LimitProvider::KimiCode,
+        credential_kind: Some(CredentialKindFact::StaticKey),
+        // The membership's own documentation presents the key as
+        // `ANTHROPIC_API_KEY`, which an Anthropic client sends as `x-api-key`.
+        headers: AccountHeaders::new([("x-api-key".to_string(), KIMI_CODE_KEY.to_string())]),
+        access_expires_at_ms: None,
+        oauth_scopes: None,
+        google_cloud_project: None,
+        browser_profile: None,
+    }
+}
+
+/// Milestone AL32: the `kimi_code.key_check` collector is the Kimi Code
+/// membership's only usage source. It makes **one minimal Messages request**
+/// to the membership's own base URL — not to the Kimi API Platform's balance
+/// endpoint, which refuses a membership key — and reads the answer's own
+/// rate-limit headers, which is the only usage a plan with no usage endpoint
+/// can state.
+///
+/// It serves a `kimi-code` account only, and at [`CollectorRank::QuotaProbe`],
+/// so the scheduler runs it only within `[credentials.account-limits.probe]`'s
+/// bounds; it is the second collector that spends model quota, and it spends
+/// one token.
+#[tokio::test]
+async fn e2e_kimi_code_key_check_reads_the_membership_answers_limit_headers() {
+    use ah_account_limits::key_check::{KIMI_CODE_KEY_CHECK, KIMI_CODE_MODEL};
+    use ah_account_limits::{CollectorRank, KimiCodeKeyCheckCollector};
+    use ah_cred_test_server::inference::{InferenceReply, InferenceScript};
+
+    let fixture = Fixture::start().await;
+    let collector = KimiCodeKeyCheckCollector::with_base_url(&fixture.url);
+    let account = kimi_code_account();
+
+    assert_eq!(collector.id(), KIMI_CODE_KEY_CHECK);
+    assert_eq!(collector.rank(), CollectorRank::QuotaProbe);
+    assert!(collector.supports(&account));
+    // Never another provider's account: the platform's key is not this one's.
+    assert!(!collector.supports(&moonshot_account()));
+    assert!(!collector.supports(&minimax_account()));
+    assert!(!collector.supports(&zai_account()));
+
+    // The gateway answers with the Anthropic unified family, the shape an
+    // Anthropic-compatible gateway would send.
+    fixture.state.set_inference_script(InferenceScript {
+        by_credential: [(
+            KIMI_CODE_KEY.to_string(),
+            InferenceReply::ok(vec![
+                (
+                    "anthropic-ratelimit-unified-status".to_string(),
+                    "allowed".to_string(),
+                ),
+                (
+                    "anthropic-ratelimit-unified-5h-remaining".to_string(),
+                    "80".to_string(),
+                ),
+                (
+                    "anthropic-ratelimit-unified-5h-limit".to_string(),
+                    "100".to_string(),
+                ),
+            ])
+            .for_account("kimi-code"),
+        )]
+        .into_iter()
+        .collect(),
+        default_reply: None,
+    });
+
+    let read = collector.collect(&account, &ctx()).await.expect("accepted");
+    assert!(
+        !read.windows.is_empty(),
+        "the answer's own rate-limit headers are the membership's usage"
+    );
+    assert!(
+        read.windows
+            .iter()
+            .all(|window| window.values.limit_provider == LimitProvider::KimiCode),
+        "every window is the membership's"
+    );
+    assert_eq!(read.variant, None, "no usage body is parsed");
+
+    // One request, to the Messages API, with the plan's own model and one
+    // token. The balance endpoint of the other Kimi product is never called.
+    let requests = fixture.state.messages_requests();
+    assert_eq!(requests.len(), 1, "one check per collection");
+    assert_eq!(requests[0].model.as_deref(), Some(KIMI_CODE_MODEL));
+    assert_eq!(requests[0].max_tokens, Some(1));
+    assert_eq!(fixture.calls_of("moonshot"), 0);
+    assert_eq!(
+        fixture.state.inference_calls().get("kimi-code").copied(),
+        Some(1),
+        "the scripted key was the one presented"
+    );
+
+    // A gateway that sends no rate-limit header family is not a failure: the
+    // key is good and the plan's quota stays unknown.
+    fixture.state.set_inference_script(InferenceScript {
+        by_credential: Default::default(),
+        default_reply: Some(InferenceReply::ok(Vec::new())),
+    });
+    let bare = collector.collect(&account, &ctx()).await.expect("still accepted");
+    assert!(bare.windows.is_empty());
+
+    // A refused key is the one verdict against the credential.
+    fixture.state.set_inference_script(InferenceScript {
+        by_credential: Default::default(),
+        default_reply: Some(InferenceReply {
+            status: 401,
+            headers: Vec::new(),
+            account: None,
+        }),
+    });
+    let refused = collector.collect(&account, &ctx()).await.expect_err("refused");
+    assert!(
+        matches!(refused, CollectError::Invalid { .. }),
+        "{refused:?}"
+    );
+    let text = format!("{refused} {refused:?}");
+    assert!(
+        !text.contains("AL32MARKER"),
+        "no credential in an error: {text}"
+    );
 }

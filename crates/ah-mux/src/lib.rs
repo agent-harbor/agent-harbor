@@ -39,6 +39,10 @@ pub mod zellij;
 // Re-export the native AH multiplexer
 #[cfg(all(unix, feature = "ah-native"))]
 pub use ah_mux_ah::AhMultiplexer;
+/// What the native multiplexer does when a pane's process ends on its own
+/// (a crashed viewer's in-place respawn, LU-M4).
+#[cfg(all(unix, feature = "ah-native"))]
+pub use ah_mux_ah::pane::{ExitPolicy, PaneState, RespawnCommand};
 
 #[cfg(feature = "emacs")]
 pub use emacs::EmacsMultiplexer;

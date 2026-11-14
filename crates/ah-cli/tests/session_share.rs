@@ -22,6 +22,7 @@
 //!
 //! @tag session-sharing cli
 
+use ah_process_output::ReliableOutput;
 use std::{
     fs,
     path::Path,
@@ -178,7 +179,7 @@ fn run_ah(ah_home: &Path, cwd: &Path, args: &[&str]) -> Result<std::process::Out
         .env_remove("AH_REMOTE_SERVER")
         .env_remove("AH_REST_BASE_URL")
         .current_dir(cwd)
-        .output()
+        .reliable_output()
         .with_context(|| format!("run ah {}", args.join(" ")))
 }
 

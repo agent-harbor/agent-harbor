@@ -82,13 +82,20 @@
 //! that makes a freshly written file fail to execute with `ETXTBSY` while
 //! other test threads spawn processes (see [`executable`]).
 //!
+//! # Reaping
+//!
+//! A test that proves code reaps the helpers it spawns asks the Linux-only
+//! `children` module which of them are still children of the test process.
+//!
 //! Unix only: on other targets the crate is empty.
 
 #![cfg(unix)]
 
+pub mod children;
 pub mod executable;
 mod scan;
 
+use ah_process_output::ReliableWaitWithOutput;
 pub use executable::{retry_while_text_file_busy, write_executable, write_executable_with_mode};
 
 use std::collections::BTreeMap;
@@ -234,7 +241,7 @@ impl ProcessTree {
             .stderr(Stdio::piped());
         let child = command.spawn()?;
         self.add_root(pid_of(child.id()), None);
-        child.wait_with_output()
+        child.reliable_wait_with_output()
     }
 
     /// Take the process `pid` — spawned from a command [`ProcessTree::tag`]ged

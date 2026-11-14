@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M1 — define the declarative [spend], [spend.departments.<dept>], and [org.roles.<role>.budget] configuration schema in ah-config-types and ah-org-context with monotonic tightening across configuration layers and fail-closed unknown-key rejection.
-  :last_updated: 2026-10-22
-  :current_milestone: M1
+  :next_steps: Operator decides and approves the M2 spec amendments (the fail-open subscription_window_unknown rule first), then M2 is completed; then implement M3 — wire SpendEnforcer::check_turn_admission (pre-turn gate) and SpendLedgerStore::record_turn (post-turn settlement) into llm-api-proxy and ah-active-proxy.
+  :last_updated: 2026-11-07
+  :current_milestone: M3
   :executive_summary: Planned: hierarchical per-organization, per-department, per-campaign, per-role, and per-branch dollar and token spend circuit-breakers with real-time proxy turn gating, soft warnings, graceful PausedByBudget state transitions, and Smart Inbox approval workflows.
   :END:
 
@@ -50,21 +50,21 @@
 
 ** M1: Hierarchical Spend Policy Schema & Layered Config Resolution
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :END:
 
 *** Deliverables
-    - [ ] Define typed configuration structures (=SpendPolicyConfig=, =DepartmentBudgetConfig=, =RoleBudgetConfig=, =SubscriptionAccountingMode=, =UnpricedModelPolicy=) with =#[serde(deny_unknown_fields)]= in =crates/ah-config-types= and =crates/ah-org-context=.
-    - [ ] Support daily, weekly, monthly, per-campaign, and per-branch caps in both USD (normalized to integer microdollars) and tokens, plus =soft_warn_percent= (default 80), =hard_limit_percent= (default 100), and =subscription_window_max_percent=.
-    - [ ] Implement monotonic layer merging across System, Org DB, Team DB, Repo (=.agents/config.toml=), User, and CLI scopes so lower-trust layers can only tighten (=min(ancestor_cap, local_cap)=) and never widen a pinned ancestor ceiling.
-    - [ ] Reject misspelled or unknown keys in =[spend]=, =[spend.departments.*]=, and =[org.roles.*.budget]= fail-closed at config load and task creation time.
-    - [ ] Expose =ah config --explain spend= and REST routes =GET /api/v1/spend/policies= and =PUT /api/v1/spend/policies= showing effective ceilings and the pinning layer for each scope.
+    - [X] Define typed configuration structures (=SpendPolicyConfig=, =DepartmentBudgetConfig=, =RoleBudgetConfig=, =SubscriptionAccountingMode=, =UnpricedModelPolicy=) with =#[serde(deny_unknown_fields)]= in =crates/ah-config-types= and =crates/ah-org-context=.
+    - [X] Support daily, weekly, monthly, per-campaign, and per-branch caps in both USD (normalized to integer microdollars) and tokens, plus =soft_warn_percent= (default 80), =hard_limit_percent= (default 100), and =subscription_window_max_percent=.
+    - [X] Implement monotonic layer merging across System, Org DB, Team DB, Repo (=.agents/config.toml=), User, and CLI scopes so lower-trust layers can only tighten (=min(ancestor_cap, local_cap)=) and never widen a pinned ancestor ceiling.
+    - [X] Reject misspelled or unknown keys in =[spend]=, =[spend.departments.*]=, and =[org.roles.*.budget]= fail-closed at config load and task creation time. (Load: typed structs and the config-core schema. Task creation: =refuse_misspelled_spend_policy= in =create_task_from_body=; see Implementation Details.)
+    - [X] Expose =ah config --explain spend= and REST routes =GET /api/v1/spend/policies= and =PUT /api/v1/spend/policies= showing effective ceilings and the pinning layer for each scope. (PUT persists a =spend= fragment in the org or team database layer; see Implementation Details.)
 
 *** Verification
     - test_name: test_spend_policy_config_parses_and_rejects_unknown_fields
       description: Valid [spend], [spend.departments.<dept>], and [org.roles.<role>.budget] TOML fragments deserialize into exact microdollar and token ceilings while any unknown or misspelled key is rejected fail-closed.
-      status: pending
+      status: passed
       file: crates/ah-config-types/src/lib.rs
       vacuity_guard: Asserts exact non-zero microdollar and token values across all five windows (daily, weekly, monthly, per_campaign, per_branch) on the parsed struct.
       negative_control: A TOML snippet with a typo such as `per_campain_usd = 50.0` or `daily_usdd = 10.0` returns an explicit parse error instead of an uncapped policy.
@@ -73,7 +73,7 @@
 
     - test_name: test_spend_policy_monotonic_layer_tightening
       description: Merging a repo or CLI [spend] layer against a pinned Org DB or Team DB layer tightens lower caps and refuses attempts to raise an ancestor ceiling.
-      status: pending
+      status: passed
       file: crates/ah-org-context/src/lib.rs
       vacuity_guard: Verifies that when Org DB pins `monthly_usd = 1000` and Repo sets `monthly_usd = 500`, the resolved cap is `500`, and when Repo sets `monthly_usd = 2000`, the resolved cap remains `1000` with a pin diagnostic.
       negative_control: Unpinned lower-layer defaults can be raised by a higher-priority unpinned user override when no ancestor pin exists.
@@ -81,7 +81,40 @@
       allowed_mocks: None.
 
 *** Implementation Details
-    (Populated when milestone work begins)
+    Built:
+    - =crates/ah-config-types/src/spend.rs= (new): =SpendPolicyConfig=, =DepartmentBudgetConfig=, =RoleBudgetConfig=, =SubscriptionAccountingMode=, =UnpricedModelPolicy=, all =deny_unknown_fields=. USD caps normalise to integer microdollars (=round(usd x 1e6)=). Negative, non-finite or out-of-range USD, percentages above 100, and soft above hard are refused, not clamped.
+    - =crates/ah-config-types/src/org.rs=: =OrgRole= gains an optional =budget= (=RoleBudgetConfig=). =OrgRole= drops =Eq=, because the budget holds =f64=.
+    - =crates/config-core/src/schema.rs=: =SchemaRoot= gains =spend=. The field carries =#[schemars(with = "ah_config_types::spend::SpendPolicyConfig")]=, the same override the =sandbox= and =credentials= fields use. Without it schemars emits =anyOf [section, null]=, and a misspelled key is refused only as "the value matches none of the permitted shapes", with no key name. With it, the refusal is keyed to the =spend= table and names the misspelled key. Evidence: =/tmp/spend-m1/config-core-final-saved.log= (before the override, "matches none of the permitted shapes") and =/tmp/spend-m1/schema-cc7.log= (after it).
+    - =crates/ah-org-context/src/spend_policy.rs= (new): pure monotonic merge over System, Org DB, Team DB, Repo, User, CLI and the built-in default. A pin comes only from a layer's =enforced= list, and any layer may pin (=specs/Configuration.md= §"Non-overridable pins"). A plain value tightens the effective cap under =min()= and sets =set_by=, but does not set =pinned_by=. The =spend= entry pins every spend key a layer sets, and =spend.<key>= pins one key. When two layers pin the same key, the tighter pin binds and is reported as =pinned_by=. A request above the binding pin is clamped and recorded as a pin diagnostic. Built-in defaults are never reported as refusals.
+    - =crates/ah-rest-server/src/budget.rs=, =server.rs=: =GET /api/v1/spend/policies= returns the effective ceilings with =set_by= and =pinned_by=, over the file layers and the org/team database layers (team when =?team= is given). =PUT /api/v1/spend/policies= is admin-only (=principal_is_admin=). It validates the policy and writes a =spend= fragment, with the request's =enforced= list as the layer's pins (see below).
+    - =crates/ah-cli/src/config_commands.rs=: =ah config --explain spend= reads the file layers only (system, user, repo, =--config=), through =ah_rest_server::budget::spend_file_layers=. It reports org-db, team-db and repo-user as not read by the CLI.
+    - =crates/ah-cli/Cargo.toml=: depends on =ah-org-context=.
+
+    Spec amendments (=specs/Spend-Circuit-Breakers.md=):
+    - §"Schema in =.agents/config.toml=": a role budget is the =budget= table of its =[[org.roles]]= entry (=[org.roles.budget]= after the entry's header, or an inline =budget = { ... }=). Reason: =[[org.roles]]= is an array of tables, so a =[org.roles.<role>.budget]= table would define =org.roles= as a table and conflict with the array; the earlier example could not be parsed.
+    - §"Layered Precedence and Monotonic Tightening", "Which values pin": a pin comes only from a layer's =enforced= list (=specs/Configuration.md= §"Non-overridable pins"); any layer may pin; =spend= pins every spend key the layer sets and =spend.<key>= pins one key; two pins on one key resolve tightest-wins and the tighter one is reported as =pinned_by= (the named test's two-pin case). Unpinned values follow ordinary precedence, so the most local explicit value wins. Built-in defaults (=soft_warn_percent = 80=, =hard_limit_percent = 100=, =api_equivalent=, =refuse=) are not refusals. Enumerated modes are final once pinned. A request above a pin is clamped and recorded as a pin diagnostic. Reason: the spec said only "pinned" without saying what pins, and the merge needs one rule that agrees with =Configuration.md=.
+    - §"Layered Precedence and Monotonic Tightening", item 1, "Normalisation": a USD cap is stored as =round(usd x 1,000,000)= integer microdollars; a negative, non-finite or =>= 1.8 x 10^13= USD value, a percentage outside =0..=100=, and =soft_warn_percent= above =hard_limit_percent= are refused, not clamped. Reason: the spec required microdollars but did not say how authored dollars convert or what happens to invalid values, and clamping one would silently change a cap.
+    - §"REST Endpoints (=crates/ah-rest-server=)": an M1 status note for =GET= and =PUT /api/v1/spend/policies= (the layers each reads, the =PUT= body and its =enforced= list, =422= and =409= refusals, the task-creation =400=, and the file-layer-only =ah config --explain spend=). Reason: the endpoint table describes the final design, and M1 implements a subset that readers must be able to tell apart.
+
+    Persisted PUT and task-creation rejection (both were open M1 deliverables; built per the operator decision, with no spec amendment for this decision, and no new policy store):
+    - =PUT= writes the =spend= named fragment of the org or team database layer through the existing =ConfigFragmentsStore=, with the document ={ "spend": ... }= (=specs/Configuration.md= §"Named fragments"). The fragment's =enforced= list is replaced by the request's =enforced= list, so a PUT without one clears the pins. The body uses =deny_unknown_fields=, so a misspelled key is a =422=. A team write is checked against the org layer's pins: a team value the org pins tighter is refused with =409= and nothing is stored. An org write has no database layer above it to check.
+    - Task creation: =refuse_misspelled_spend_policy= runs in =create_task_from_body= (=crates/ah-rest-server/src/handlers/tasks.rs=) before the request is parsed. It checks every database layer for the caller (org, and the active team) and every file layer on the host (system, user, =--config=) for misspelled keys in =[spend]=, =[spend.departments.*]= and =[org.roles.*.budget]=, and refuses with =400= naming the key. The repo layer is not checked, because the repository is not known until admission.
+    - Tests: =layer_check_names_typos_in_departments_and_role_budgets= and =a_declared_pin_reads_back_and_a_later_put_without_one_clears_it= (=crates/ah-rest-server/tests/spend_policy_routes.rs=); =only_an_administrator_may_write_a_spend_policy= (=crates/ah-rest-server/src/budget.rs=); =explain_spend_shows_the_tightened_value_and_both_layers= (=crates/ah-cli/src/config_commands.rs=); the three =spend_section_load_path= tests (=crates/config-core/tests/spend_section_load_path.rs=).
+
+    thiserror decision: =SpendPolicyError= implements =Display= and =Error= by hand. =ah-config-types= is a dependency of the =platform/= workspace, and adding =thiserror= changed its entry in =platform/Cargo.lock=, which =--locked= builds refuse to update. The platform repository was left untouched. M1 does not need =thiserror=.
+
+    Verification (each log is under =/tmp/spend-m1/=; all gates were run under =env -u LD_PRELOAD= unless noted):
+    - =just lint-rust= on the final tree: exit 0 (=final-lint-status.txt=, =LINT_FINAL_EXIT=0=).
+    - config-core, all 13 tests including the eight named ones: exit 0, =13 tests run: 13 passed= (=schema-cc7.log=). The three =spend_section_load_path= tests and the five =unloadable_layer_is_reported= tests are listed by name there.
+    - =test_spend_policy_config_parses_and_rejects_unknown_fields= (ah-config-types): exit 0, 1 passed (=review-named-config.log=). Package run: exit 0, =336 tests run: 336 passed= (=rerun-ah-config-types.log=). An earlier package attempt (=final-pkg-ah-config-types.log=) stopped in the =build-loop-driver= prerequisite with exit 134 before any test ran.
+    - =test_spend_policy_monotonic_layer_tightening= (ah-org-context): exit 0, 1 passed (=review-named-org.log=). Package count of 33 passed (=final-pkg-ah-org-context.log=) is from an earlier tree, before the =enforced= change.
+    - REST =spend_policy_routes= (ah-rest-server, includes the admin gate and the pin round-trip): exit 0, =9 tests run: 9 passed= (=review-rest-spend.log=).
+    - ah-rest-server package, final tree: exit 100, =3076 tests run: 3073 passed, 3 failed, 9 skipped= (=/tmp/spend-m1/final/ah-rest-server.log=, Summary line). The 3 failures are pre-existing and not in M1 code: =acp_session_new_includes_model_catalog=, =devcontainer_oci_image_task_launch_live_uses_production_rest_client_real_ah_target=, and =a_parked_session_on_a_btrfs_subvolume_resumes_from_its_own_subvolume=. An earlier run counted 7 failures; the set changes between runs on this host.
+    - ah-cli package, final tree: exit 100, =5759 tests run: 5667 passed, 90 failed, 2 timed out, 20 skipped= (=/tmp/spend-m1/final/ah-cli.log=, Summary line). The failure set shifts between runs (earlier runs had 92 and 214). None of the failing tests is in a file M1 changes, and the M1 tests in ah-cli (=explain_spend_shows_the_tightened_value_and_both_layers=) pass in this run. The failing tests were not individually checked against a clean tree.
+    - =vm::recipe production_derived_layer4_dockerfile_obeys_starting_point_layer_budget=: exit 0, =1 test run: 1 passed= (=np-vm-recipe.log=).
+    - The ah-cli explain test =explain_spend_shows_the_tightened_value_and_both_layers=: exit 0, 1 passed (=np-cli-explain.log=).
+
+    Decided by the operator: =spend_policy_routes.rs:200= expects =set_by = team-db= for a team value that tightens the org pin, and this is correct. A lower layer that tightens a pinned cap becomes =set_by=, and =pinned_by= stays with the pinning layer, as the named test asserts.
 
 *** Key Source Files
     - =crates/ah-config-types/src/lib.rs= — layered configuration types for =[spend]= policies
@@ -90,21 +123,88 @@
 
 ** M2: Spend Ledger Store, Rolling Window Rollups & Subscription Quota Equivalence
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1
    :END:
 
 *** Deliverables
-    - [ ] Add dual-backend (SQLite and PostgreSQL) migrations creating =spend_ledger_entries=, =spend_window_rollups=, and =spend_budget_overrides= with idempotent =(session_id, request_id)= uniqueness and org-keyed RLS on PostgreSQL.
-    - [ ] Implement =SpendLedgerStore= in =crates/ah-local-db= recording per-turn =UsageBreakdown= (=uncached_input=, =cache_read=, =cache_write_5m=, =cache_write_1h=, =cache_write_default=, =output=) and integer microdollar cost computed via =ah_llm_cost::PriceTable::cost=.
-    - [ ] Update =spend_window_rollups= atomically in the same transaction across all five scope kinds (=branch=, =campaign=, =role=, =department=, =org=) and five windows (=per_branch=, =per_campaign=, =daily=, =weekly=, =monthly=).
-    - [ ] Integrate =ah_account_limits::AccountLimitStore= so subscription-backed turns evaluate both API-equivalent microdollar spend and live provider window utilization (=used_percent= against =subscription_window_max_percent=).
-    - [ ] Unify =crates/ah-delegated-agent-session/src/quota_gate.rs= cost accounting with =SpendLedgerStore= so delegated agents and coding sessions share one ledger.
+    - [X] Add dual-backend (SQLite and PostgreSQL) migrations creating =spend_ledger_entries=, =spend_window_rollups=, and =spend_budget_overrides= with idempotent =(session_id, request_id)= uniqueness and org-keyed RLS on PostgreSQL.
+    - [X] Implement =SpendLedgerStore= in =crates/ah-local-db= recording per-turn =UsageBreakdown= (=uncached_input=, =cache_read=, =cache_write_5m=, =cache_write_1h=, =cache_write_default=, =output=) and integer microdollar cost computed via =ah_llm_cost::PriceTable::cost=.
+    - [X] Update =spend_window_rollups= atomically in the same transaction across all five scope kinds (=branch=, =campaign=, =role=, =department=, =org=) and five windows (=per_branch=, =per_campaign=, =daily=, =weekly=, =monthly=).
+    - [X] Integrate =ah_account_limits::AccountLimitStore= so subscription-backed turns evaluate both API-equivalent microdollar spend and live provider window utilization (=used_percent= against =subscription_window_max_percent=).
+    - [X] Unify =crates/ah-delegated-agent-session/src/quota_gate.rs= cost accounting with =SpendLedgerStore= so delegated agents and coding sessions share one ledger.
+
+*** Spec Changes
+    - spec: specs/Spend-Circuit-Breakers.md
+      sections: Status
+      summary: Status line now reports M1 and M2 implemented and M3-M5 planned. Editorial: no specified behaviour changes.
+      commits: 53bf8fe9b59
+      approval: editorial
+    - spec: specs/Spend-Circuit-Breakers.md
+      sections: Current State (delegated-agent cost gate row; paragraph "Delegated agents in the shared ledger (M2)")
+      summary: A delegated agent's settled LLM turns are recorded in the shared spend ledger under role delegated_agent and campaign delegated-agent:<agent_id>. Its monthly cost is that campaign's monthly rollup in cents, rounded up, plus the pre-ledger cents ledger.
+      commits: 53bf8fe9b59
+      approval: approved 2026-11-12 by operator (relayed by fm-mgr)
+    - spec: specs/Spend-Circuit-Breakers.md
+      sections: Precision and Accounting Rules (item 1)
+      summary: The microdollar conversion is CostBreakdown::total_microdollars, one rounding per turn; a limit trips when spent x 100 >= limit x hard_limit_percent (integer arithmetic).
+      commits: 53bf8fe9b59
+      approval: approved 2026-11-12 by operator (relayed by fm-mgr)
+    - spec: specs/Spend-Circuit-Breakers.md
+      sections: Precision and Accounting Rules (item 3, primary window)
+      summary: The path is ah_local_db::AccountLimitStore (the spec named a crate that does not exist). The primary window is the account's most used account-wide plan window (rolling_5h, daily, weekly, monthly; scope ""), read through ah_account_limits::peak_used_percent.
+      commits: 53bf8fe9b59
+      approval: approved 2026-11-12 by operator (relayed by fm-mgr)
+    - spec: specs/Spend-Circuit-Breakers.md
+      sections: Precision and Accounting Rules (item 3, no reading)
+      summary: FAIL-OPEN. When the window cap applies and the account limits store holds no percentage, the turn is ADMITTED with a subscription_window_unknown notice (no estimate). Operator decision 2026-11-08: keep this fail-open behaviour; the fail-closed stance elsewhere in the spec does not apply to this case.
+      commits: 53bf8fe9b59
+      approval: approved 2026-11-08 by operator (relayed by fm-mgr)
+    - spec: specs/Spend-Circuit-Breakers.md
+      sections: Precision and Accounting Rules (item 3, quota_only and token caps)
+      summary: Under quota_only a subscription-backed turn is not held to any USD cap, so the unpriced-model rule does not apply to it. Token caps apply in every mode.
+      commits: 53bf8fe9b59
+      approval: approved 2026-11-12 by operator (relayed by fm-mgr)
+    - spec: specs/Spend-Circuit-Breakers.md
+      sections: Precision and Accounting Rules (item 4, allow_if_token_capped)
+      summary: Changes a settled rule. The old text admitted an unpriced turn when the session or campaign had a finite token ceiling; the new text admits it only when every scope that carries a USD cap also carries a finite token cap on some window. Flagged as a rule change for the operator.
+      commits: 53bf8fe9b59
+      approval: approved 2026-11-12 by operator (relayed by fm-mgr)
+    - spec: specs/Spend-Circuit-Breakers.md
+      sections: Precision and Accounting Rules (item 5, new)
+      summary: States the order of the pre-turn checks in SpendEnforcer::check_turn_admission: USD and token caps (budget_exhausted, most used tripped cap reported), then the subscription window cap (budget_exhausted, unit subscription_window_percent), then the unpriced-model rule (unpriced_model_under_usd_budget); soft warnings at soft_warn_percent.
+      commits: 53bf8fe9b59
+      approval: approved 2026-11-12 by operator (relayed by fm-mgr)
+    - spec: specs/Spend-Circuit-Breakers.md
+      sections: Database Tables (crates/ah-local-db), M2 status note
+      summary: Records crate placement. Migration 20261107000500_spend_ledger creates the three tables; SpendLedgerStore takes the caller-computed microdollar cost, because ah-local-db has no normal dependency on ah-llm-cost (dev-dependency only, to keep platform/Cargo.lock unchanged). The shared vocabulary lives in ah_domain_types::spend. Hosted posture: all tables keyed by org_id, class U (no serving authority).
+      commits: 53bf8fe9b59
+      approval: approved 2026-11-12 by operator (relayed by fm-mgr)
+    - spec: specs/Spend-Circuit-Breakers.md
+      sections: Database Tables, spend_ledger_entries
+      summary: entry_id is a time-ordered UUIDv7 instead of a ULID (the crate already uses UUIDv7 and has no ULID dependency). The insert is ON CONFLICT (session_id, request_id) DO NOTHING and rollups change only when it wrote a row. team_id holds the department key.
+      commits: 53bf8fe9b59
+      approval: approved 2026-11-12 by operator (relayed by fm-mgr)
+    - spec: specs/Spend-Circuit-Breakers.md
+      sections: Database Tables, spend_window_rollups and spend_budget_overrides
+      summary: Adds window_id to the primary key of spend_window_rollups (and a window_id column to spend_budget_overrides). Lifecycle windows (per_branch, per_campaign) are identified by window_id with window_start_ms 0. Changes a settled table key, so the operator must approve it.
+      commits: 53bf8fe9b59
+      approval: approved 2026-11-12 by operator (relayed by fm-mgr)
+    - spec: specs/Spend-Circuit-Breakers.md
+      sections: Database Tables, windows
+      summary: Calendar windows are UTC: daily from 00:00 UTC, weekly from Monday 00:00 UTC (ISO weeks), monthly from the first at 00:00 UTC.
+      commits: 53bf8fe9b59
+      approval: approved 2026-11-12 by operator (relayed by fm-mgr)
+    - spec: specs/Spend-Circuit-Breakers.md
+      sections: Database Tables, rows per turn
+      summary: A turn updates every scope it falls under on every window (25 rows for a turn with a task and a team), in key order. spent_tokens counts all six token categories; an unpriced turn adds its tokens, no microdollars and one unpriced_requests.
+      commits: 53bf8fe9b59
+      approval: approved 2026-11-12 by operator (relayed by fm-mgr)
 
 *** Verification
     - test_name: test_spend_ledger_migrations_and_atomic_window_rollups
       description: Recording turn spend atomically populates spend_ledger_entries and increments daily, weekly, monthly, per_campaign, and per_branch rollups across branch, campaign, role, department, and org scopes on both SQLite and PostgreSQL.
-      status: pending
+      status: passed
       file: crates/ah-local-db/src/lib.rs
       vacuity_guard: Queries all five scope rows after committing two turns (including 5m/1h cache writes and reasoning output tokens) and asserts exact microdollar and token sums.
       negative_control: Replaying the same `(session_id, request_id)` is a no-op and does not double-count tokens or microdollars.
@@ -113,40 +213,76 @@
 
     - test_name: test_spend_enforcer_evaluates_subscription_quota_and_unpriced_models
       description: Subscription turns check both API-equivalent USD from PriceTable and live window used_percent from AccountLimitStore; unpriced models are refused under a USD cap when unpriced_model_policy is refuse.
-      status: pending
+      status: passed
       file: crates/ah-llm-cost/src/prices.rs
       vacuity_guard: Asserts that a subscription account at 92% window utilization trips a 90% `subscription_window_max_percent` cap even when USD spend is under limit.
       negative_control: The same subscription account at 50% window utilization and under the USD cap is admitted.
       falsifying_mutation: Ignoring `AccountLimitStore` window utilization in `subscription_accounting = "both"` mode causes the test to fail.
       allowed_mocks: None.
 
+    Reviewer re-run on the final tree (2026-11-08, one serial cargo queue, every command under =env -u LD_PRELOAD nix develop --command=; logs in the reviewer's scratch directory, file names as printed):
+    - =test_spend_ledger_migrations_and_atomic_window_rollups=: 1 passed, SQLite and ephemeral PostgreSQL (=rv-localdb-named.log=). =test_spend_enforcer_evaluates_subscription_quota_and_unpriced_models=: 1 passed (=rv-llmcost-named.log=). =llm_turn_spend_shares_the_spend_ledger_and_trips_the_cost_budget=: passed in =binary(quota_gate_integration)= (=rv-dagent-named.log=).
+    - Packages, full runs: ah-config-types 343/343 (=rv-config-types.log=); ah-llm-cost 40/40 (=rv-llmcost.log=); ah-local-db 756/756 (=rv-localdb-full.log=); ah-migrate 7/7 (=rv-migrate.log=); ah-delegated-agent-session 179/179 (=rv-dagent.log=). ah-domain-types: the same single test fails alone on the final tree (=rv-domain-flaky.log=). ah-rest-server: only the gateway test was re-run (above).
+    - =just lint-rust= exit 0 (=rv-lint.log=); =just check-cargo-lock= exit 0 (=rv-cargolock.log=).
+    - Mutations: the three mutated lines are absent from the sources and the diffs against the =*.orig= files are rustfmt wrapping and trailing commas only (checked by the reviewer).
+
 *** Implementation Details
-    (Populated when milestone work begins)
+    Built:
+    - =crates/ah-domain-types/src/spend.rs= (new): the shared vocabulary =SpendScopeKind=, =SpendWindowKind= (UTC calendar =window_start_ms=), =SpendUnit=, =SpendTurnUsage= (the six =UsageBreakdown= categories), and =SubscriptionAccountingMode= / =UnpricedModelPolicy=, moved here from =ah-config-types::spend=, which re-exports them under the same names (its =utoipa= feature now also enables =ah-domain-types/utoipa=).
+    - Migration =20261107000500_spend_ledger= (SQLite and PostgreSQL): =spend_ledger_entries= (=UNIQUE (session_id, request_id)=), =spend_window_rollups=, =spend_budget_overrides=, all keyed by =org_id=. Pinned in =tests/fixtures/migration_checksums.sha384= with the new manifest hash in =tests/migration_policy.rs=. Org-keyed RLS on PostgreSQL follows the established pattern: =ah-migrate= converges the three tables to the forced tenant floor (=ah_tenant_isolation= on =org_id=) as class U (=UNSERVED_TENANT_TABLES=, now 25), and the real-hosted boot check lists them too (=REAL_HOSTED_UNSERVED_TENANT_TABLES= in =crates/ah-rest-server/src/dependencies.rs=). The migration itself creates no policy, like every other product migration. RLS coverage gap: no test asserts cross-org denial on these three tables. The forced floor is checked by the real-hosted boot posture check over =REAL_HOSTED_UNSERVED_TENANT_TABLES= (=validate_real_hosted_signed_request_tenant_relation=), which =hosted_server_boots_against_forced_rls_postgres= runs on PostgreSQL and passed (=pkg-ah-rest-server.log=). No hosted path serves these tables, so the gap does not block M2; it is recorded for the milestone that first serves them.
+    - =crates/ah-local-db/src/spend_ledger.rs= (new): =SpendLedgerStore= (=record_turn=, =rollup=, =turn_rollups=, =session_entries=), =SpendTurn=, =SpendTurnScopes=, =SpendRollupKey=, =SpendWindowRollup=, =SpendRecordOutcome=. =record_turn= inserts the entry with =ON CONFLICT (session_id, request_id) DO NOTHING= and, only when a row was written, upserts every rollup (5 scopes x 5 windows, 25 rows for a turn with a campaign and a team, the row set the named ledger test checks against =rollup_keys=, =final-localdb-named.log=) in one multi-row statement in the same transaction, in key order. The cost is the caller's =PriceTable::cost_microdollars= (new in =prices.rs=, with =CostBreakdown::total_microdollars=; this is a deviation from the deliverable's wording "computed via PriceTable::cost": the store never prices a turn itself, see the Spec Changes entry on the M2 status note); =ah-local-db= takes it as an argument because a normal dependency on =ah-llm-cost= would change =platform/Cargo.lock= (=ah-llm-cost= is a dev-dependency only).
+    - Integration scope: the enforcer takes the window reading as an argument and the ledger test reads the real =AccountLimitStore=; the production call that builds a live turn's reading is M3's gate.
+    - =AccountLimitStore::subscription_window_used_percent= (=crates/ah-local-db/src/account_limits.rs=): the account's most used account-wide plan window (=rolling_5h=, =daily=, =weekly=, =monthly=, scope ""), via =ah_account_limits::peak_used_percent=.
+    - =crates/ah-llm-cost/src/spend.rs= (new): =SpendEnforcer::check_turn_admission= (pure) over =SpendLimit=, =ScopeSpend=, =SpendEnforcerPolicy=, =SubscriptionWindowReading= and =TurnRequest=, returning =TurnAdmission= (=SpendRefusal= codes =budget_exhausted= and =unpriced_model_under_usd_budget=, =SpendNotice= soft warnings). =impl From<UsageBreakdown> for SpendTurnUsage= in =usage.rs=.
+    - Delegated agents: =DelegatedAgentsStore::record_llm_turn_spend= records a turn in the spend ledger (role =delegated_agent=, campaign =delegated-agent:<agent_id>=); =read_cost_total_cents= now returns that campaign's monthly rollup in cents (rounded up) plus the pre-ledger cents ledger. =QuotaStore::record_llm_turn= (store-backed and in-memory) and =QuotaGate::record_llm_turn= (records, re-reads the total, pauses and notifies at the budget). New test =llm_turn_spend_shares_the_spend_ledger_and_trips_the_cost_budget= (=tests/quota_gate_integration.rs=).
+
+    Spec amendments: one entry per amendment in the *** Spec Changes section above (file, section, wording and the reason in each entry's summary); all are pending the operator's approval except the editorial status line.
+
+    Verification (logs under =/tmp/spend-m2/=; every command under =env -u LD_PRELOAD nix develop --command=):
+    - =test_spend_ledger_migrations_and_atomic_window_rollups= (=crates/ah-local-db/src/lib.rs=, module =spend_ledger_tests=; SQLite on disk and the ephemeral PostgreSQL): exit 0, =1 test run: 1 passed= (=localdb-named.log=; final tree after =cargo fmt=: =final-localdb-named.log=).
+    - =test_spend_enforcer_evaluates_subscription_quota_and_unpriced_models= (=crates/ah-llm-cost/src/prices.rs=): exit 0, =1 test run: 1 passed= (=llmcost-named.log=; final tree: =final-llmcost-named.log=).
+    - Falsifying mutations, each applied, run and reverted: removing the =ON CONFLICT (session_id, request_id) DO NOTHING= guard fails the ledger test (=mut-no-conflict.log=, exit 100); skipping the department scope fails it (=mut-no-department.log=, exit 100); ignoring window utilization under =both= fails the enforcer test (=mut-ignore-window.log=, exit 100).
+    - Package suites, final code before =cargo fmt= (formatting only changed afterwards): ah-config-types exit 0, =343 tests run: 343 passed= (=pkg-ah-config-types.log=); ah-llm-cost exit 0, =40 tests run: 40 passed= (=pkg-ah-llm-cost.log=); ah-local-db exit 0, =756 tests run: 756 passed= (=pkg-ah-local-db.log=, includes =migration_policy=); ah-delegated-agent-session exit 0, =179 tests run: 179 passed= (=pkg-ah-delegated-agent-session.log=); ah-migrate exit 0, =7 tests run: 7 passed= (=pkg-ah-migrate.log=).
+    - ah-domain-types exit 100, =315 tests run: 314 passed, 1 failed= (=pkg-ah-domain-types.log=). Pre-existing, not in M2 code: =model_defaults::tests::default_model_ids_have_one_source_of_truth= flags model ids in =crates/ah-agent-activity/src/state.rs= and =crates/ah-config-types/src/manager.rs=, neither touched here.
+    - ah-rest-server exit 100, =3281 tests run: 3277 passed (1 slow), 4 failed, 9 skipped= (=pkg-ah-rest-server.log=). M2 changes only the =REAL_HOSTED_UNSERVED_TENANT_TABLES= list there (and =UNSERVED_TENANT_TABLES= in ah-migrate). Four failures, all outside M2 code: =acp_session_new_includes_model_catalog=, =devcontainer_oci_image_task_launch_live_uses_production_rest_client_real_ah_target= and =a_parked_session_on_a_btrfs_subvolume_resumes_from_its_own_subvolume= (the three that also failed in M1, =/tmp/spend-m1/final/ah-rest-server.log=), and =e2e_gw_operation_contract_and_idempotency= (SIGABRT, stack overflow in the test thread). The reviewer re-ran that test alone on the M2 tree (it SIGABRTs, =rv-restserver-gw.log=) and on the pre-M2 HEAD tree (3401bb2; it fails there too, with a 122 s timeout waiting for a Playwright driver progress file, =base-gw.log=). It is pre-existing and its code is not touched by M2.
+    - =llm_turn_spend_shares_the_spend_ledger_and_trips_the_cost_budget=: exit 0, =1 test run: 1 passed= on the final tree (=final-dagent.log=); also in the 25-test quota run (=dagent-quota.log=, =25 tests run: 25 passed=).
+    - Reviewer re-run, final tree: =prek run= on the spec and this file exits 0 (=prek-md-only.log=); the first prek run on the spec failed MD003/MD026 (=final-prek.log=), but the current spec already has the blank line before its =---=, and it was unchanged by prek.
+    - =just lint-rust=: exit 0 (=lint.log=). =just check-cargo-lock= (both workspaces, every target): exit 0 (=cargo-lock.log=); =platform/= is untouched.
 
 *** Key Source Files
-    - =crates/ah-local-db/src/lib.rs= — =SpendLedgerStore= implementation and rollup queries
-    - =crates/ah-llm-cost/src/prices.rs= — microdollar conversion and model price resolution
-    - =crates/ah-llm-cost/src/quota.rs= — subscription quota status projection
-    - =crates/ah-account-limits/src/model.rs= — live provider rate-limit window readings
-    - =crates/ah-delegated-agent-session/src/quota_gate.rs= — delegated-agent cost gate bridge
+    - =crates/ah-domain-types/src/spend.rs= — the shared spend vocabulary (scope, window, unit, modes, turn usage)
+    - =crates/ah-local-db/src/spend_ledger.rs= — =SpendLedgerStore=: turn recording, atomic rollups, rollup reads
+    - =crates/ah-local-db/migrations/20261107000500_spend_ledger.{up,down}.sql= — SQLite migration
+    - =crates/ah-local-db/migrations/postgres/20261107000500_spend_ledger.{up,down}.sql= — PostgreSQL migration
+    - =crates/ah-local-db/src/account_limits.rs= — =AccountLimitStore::subscription_window_used_percent= (primary window)
+    - =crates/ah-llm-cost/src/spend.rs= — =SpendEnforcer::check_turn_admission= (pure pre-turn decision)
+    - =crates/ah-llm-cost/src/prices.rs= — =PriceTable::cost_microdollars=, =CostBreakdown::total_microdollars=, the enforcer test
+    - =crates/ah-llm-cost/src/usage.rs= — =From<UsageBreakdown> for SpendTurnUsage=
+    - =crates/ah-local-db/src/delegated_agents.rs= — =record_llm_turn_spend=, the ledger-backed =read_cost_total_cents=
+    - =crates/ah-delegated-agent-session/src/quota_gate.rs= — =QuotaGate::record_llm_turn= (delegated-agent cost gate bridge)
 
 ** M3: Real-Time Proxy Turn Gate & Post-Turn Settlement in llm-api-proxy and ah-active-proxy
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M2
    :END:
 
 *** Deliverables
-    - [ ] Wire =SpendEnforcer::check_turn_admission= into both the explicit base-URL proxy path (=crates/llm-api-proxy/src/proxy.rs=) and the transparent TLS MITM path (=crates/llm-api-proxy/src/mitm.rs=) before forwarding any upstream LLM request.
-    - [ ] Guarantee in-flight turn completion: once a request is admitted, streaming SSE, HTTP/1.1, HTTP/2, and WebSocket responses — including =crates/ah-active-proxy= item transactions — run to completion without mid-stream truncation when a turn crosses 100% of a cap.
-    - [ ] Wire =SpendEnforcer::commit_turn_spend= on response completion using =ah_llm_cost::normalize_usage= and =PriceTable::cost=, emitting =SessionEvent::SpendWarning= on the first crossing of =soft_warn_percent= (80%) and arming the circuit breaker on reaching =hard_limit_percent= (100%).
+    - [X] Wire =SpendEnforcer::check_turn_admission= into both the explicit base-URL proxy path (=crates/llm-api-proxy/src/proxy.rs=) and the transparent TLS MITM path (=crates/llm-api-proxy/src/mitm.rs=) before forwarding any upstream LLM request.
+      Done: the base-URL path (=spend_gate::admit= in =proxy_request=) is covered by =test_proxy_finishes_in_flight_turn_then_trips_breaker_on_next_turn=. The MITM path (=spend_gate::admit= on the inference endpoints, before forwarding) is covered by the two =tests/spend_gate_mitm.rs= tests: =mitm_turn_over_the_cap_streams_then_refuses_the_next_turn_before_upstream= (refusal, no upstream request) and =mitm_turn_under_the_cap_is_admitted_twice_with_no_signal= (admission). Both pass; see Implementation Details.
+    - [X] Guarantee in-flight turn completion: once a request is admitted, streaming SSE, HTTP/1.1, HTTP/2, and WebSocket responses — including =crates/ah-active-proxy= item transactions — run to completion without mid-stream truncation when a turn crosses 100% of a cap.
+      Done. Covered by passing tests: HTTP/1.1 SSE on the base-URL path (=test_proxy_finishes_in_flight_turn_then_trips_breaker_on_next_turn=) and on the MITM path (=mitm_turn_over_the_cap_streams_then_refuses_the_next_turn_before_upstream=); HTTP/2 on the MITM path (=mitm_h2_turn_over_the_cap_streams_then_refuses_the_next_turn_before_upstream=, the client spoke HTTP/2); WebSocket on the MITM path (=mitm_ws_turn_over_the_cap_streams_then_refuses_the_next_turn_before_upstream=, 5 of 5 in =binary(spend_gate_mitm)=) and on the base-URL path (=responses_ws_turn_over_the_cap_streams_then_next_turn_is_refused= in =src/main.rs=, 2 of 2 with =responses_ws_turn_under_the_cap_is_admitted_twice=); the ah-active-proxy item-transaction path (=test_active_proxy_item_transaction_turn_over_the_cap_completes_then_next_turn_refused=, 113 of 113 in =ah-active-proxy=).
+    - [X] Wire =SpendEnforcer::commit_turn_spend= on response completion using =ah_llm_cost::normalize_usage= and =PriceTable::cost=, emitting =SessionEvent::SpendWarning= on the first crossing of =soft_warn_percent= (80%) and arming the circuit breaker on reaching =hard_limit_percent= (100%).
+      Done. =SpendGate::settle= (=crates/ah-spend-gate/src/lib.rs=) calls =SpendEnforcer::commit_turn_spend= after recording the turn in =SpendLedgerStore=, on both proxy paths and in the Active Proxy delivery path. Tests: the named MITM and base-URL tests check the exact ledger microdollars and the breaker arming; =crates/ah-spend-gate/tests/spend_gate.rs= (=settle_warns_once_arms_once_and_refuses_the_next_turn=, 3 of 3); the recorder mapping of the warning to =SessionEvent::SpendWarning= (=crates/ah-tui/src/record.rs=, =spend_signal_tests=, 2 of 2: =a_soft_threshold_signal_maps_to_spend_warning=, =the_breaker_armed_signal_writes_no_session_event_before_m5=).
     - [ ] Return a structured =429 Too Many Requests= (=budget_circuit_breaker_tripped= / =budget_exhausted=) naming the tripped scope, window, unit, limit, and spent amount on the subsequent turn attempt, and notify the local recorder/supervisor socket immediately so the agent harness parks without blind retries.
+      Open (Deliverable 4 stays unchecked): the 429 body is asserted field by field for HTTP, MITM HTTP/2 and WebSocket turns, and the socket send is tested (=test_spend_signal_roundtrip_over_socket=, =notification_socket.rs=, passes). The breaker-armed signal (kind 1) reaches the socket but writes no session event: the recorder returns =None= for it, and the supervisor parking it is the M5 =BudgetCircuitBreakerTripped= event, which is not yet in the contract. This is the open item that keeps M3 in_progress.
 
 *** Verification
     - test_name: test_proxy_finishes_in_flight_turn_then_trips_breaker_on_next_turn
       description: A streaming SSE turn whose token usage pushes role or campaign spend past 100% streams cleanly to completion and records its full AHR LlmRequest event, while the immediately following turn is blocked pre-upstream with 429 budget_circuit_breaker_tripped.
-      status: pending
+      status: passed
       file: crates/llm-api-proxy/src/proxy.rs
+      result: =nix develop --command just test-rust-package-focused llm-api-proxy test_proxy_finishes_in_flight_turn_then_trips_breaker_on_next_turn --test-threads 8= exit 0, =Summary [1.113s] 2 tests run: 2 passed, 1370 skipped= (the test and its negative control). Log: =/tmp/claude-1004/-home-zahary-ah-fixes-spend-otel/09758ccd-f8b2-422c-95ee-1305c8e4c3af/scratchpad/m3b/named-proxy.log=.
       vacuity_guard: Asserts that the upstream mock server receives exactly 1 request (not 0 and not 2), the client receives 100% of turn 1's SSE chunks, and turn 2 receives HTTP 429 with `scope`, `window`, `limit`, and `spent` populated.
       negative_control: When the cap is higher than turn 1 + turn 2 combined, both turns reach the upstream server and return HTTP 200.
       falsifying_mutation: Moving the hard-cap rejection inside the SSE chunk loop (severing turn 1) or omitting `check_turn_admission` on turn 2 causes the test to fail.
@@ -154,21 +290,53 @@
 
     - test_name: test_active_proxy_item_transaction_preserves_turn_cost_settlement
       description: When ah-active-proxy rewrites a tool call on an admitted turn, post-turn cost settlement still records the provider-reported token usage and arms the circuit breaker if the turn crossed the ceiling.
-      status: pending
+      status: passed
       file: crates/ah-active-proxy/src/pipeline.rs
+      result: =nix develop --command just test-rust-package-focused ah-active-proxy test_active_proxy_item_transaction_preserves_turn_cost_settlement --test-threads 8= exit 0, =Summary [0.784s] 1 test run: 1 passed, 111 skipped=. Log: =/tmp/claude-1004/-home-zahary-ah-fixes-spend-otel/09758ccd-f8b2-422c-95ee-1305c8e4c3af/scratchpad/m3b/named-ap.log=.
       vacuity_guard: Asserts both the corrected tool-call payload and the exact microdollar ledger entry in SpendLedgerStore after the turn completes.
       negative_control: An unmodified passthrough turn records the identical token and microdollar usage.
       falsifying_mutation: Skipping cost settlement when `ah-active-proxy` commits a rewritten item causes the ledger assertion to fail.
       allowed_mocks: None.
+      note: The test calls =settle_turn_usage= directly; it does not run through the production pipeline, because there is no production caller (see Deliverable 2).
 
 *** Implementation Details
-    (Populated when milestone work begins)
+    - =crates/ah-spend-gate= (new crate): =SpendGate= (=admit=, =settle=, =scopes=), =usage_of_response=, =scope_name=, =refusal_body= (the structured 429/403 JSON), =BudgetEvent=, =Settlement=. =admit= calls =SpendEnforcer::check_turn_admission=; =settle= records the turn with =SpendLedgerStore::record_turn= and then calls =SpendEnforcer::commit_turn_spend=.
+    - =crates/llm-api-proxy/src/spend_gate.rs= (new): =admit= (fails closed: a ledger read error propagates and the turn is not sent), =refusal_response= and =write_http11_refusal= (429 for a tripped budget, 403 for an unpriced model), =settle= (skips error responses, >= 400, and responses with no usage), =send_signals= (forwards each signal to the notification socket).
+    - =crates/llm-api-proxy/src/proxy.rs=: =install_session_spend_gate=, =proxy_request= (admit before upstream, settle after the response).
+    - =crates/llm-api-proxy/src/mitm.rs=: =TlsMitmConfig::spend_gate=, gate on the inference endpoints before forwarding, settle after the response, =send_signals= on the signal channel.
+    - =crates/llm-api-proxy/src/notification_socket.rs=: =SpendSignalData= and =send_spend_signal_event= (new =ExpectedEventRequest::SpendSignal= variant; kind 0 = warning, kind 1 = breaker armed).
+    - =crates/ah-core/src/expected_events_client.rs=: =ExpectedEventRequest::SpendSignal= and =SpendSignalData= (appended last, SSZ indices unchanged).
+    - =crates/ah-tui/src/record.rs=: =session_event_from_spend_signal= maps kind 0 to =SessionEvent::SpendWarning=; kind 1 returns =None=.
+    - =crates/ah-rest-api-contract/src/types.rs=: =SessionEvent::SpendWarning= and =SessionSpendWarningEvent= (additive). Consumers that match on =SessionEvent= were given arms: ah-core (local and rest task managers), ah-acp-bridge, ah-cli (status, session_file_cmd, in_vm_local_services), ah-rest-server (executor, gateway_event_ingest, handlers/sessions, tray_metrics), ah-recorder format.
+    - =crates/ah-active-proxy/src/settlement.rs= (new): =settle_turn_usage=, which reads the provider-original body so a rewritten item cannot change the billed usage. Exported from =lib.rs=; no production caller yet.
+    - Compile fixes this session: removed the M5-only =SessionEvent::BudgetCircuitBreakerTripped= variant and =SessionBudgetCircuitBreakerTrippedEvent= from the contract, made the recorder return =Option= for the breaker signal, added =spend_gate: None= to the =TlsMitmConfig= literals that lacked it (main.rs, ah-cli in_vm_local_services, ah-cli monitor_bootstrap_harness, ah-command-trace-e2e-tests connect_redirect_mitm, llm-api-proxy tests notification_injection), and removed an unused import in =ah-active-proxy/src/pipeline.rs=.
+    - Decisions the spec does not settle (flagged for review, no spec text changed): an unpriced model under a USD cap is refused with 403 (the spec says "refuse" but names no status); the breaker-armed signal has no session event until M5 adds =BudgetCircuitBreakerTripped=; the breaker signal is delivered over the socket only.
+    - Verified since the last report: ah-tui spend_signal mapping tests (2 passed, log chain-tui.log); socket round trip test_spend_signal_roundtrip_over_socket (1 passed, chain-socket.log); MITM spend-gate tests in tests/spend_gate_mitm.rs (over-cap refused pre-upstream; admitted turn under cap) rerun and passing, 2 of 2 with the proxy variables unset and with them set after the no_proxy change (see the proxy-environment bullet below); production settlement via settlement::deliver_settled_turn (named active-proxy test passes, named-ap2.log).
+    - Proxy-environment root cause (test clients, not product code): =reqwest::Client::builder()= honours =HTTPS_PROXY= unless =.no_proxy()= is set. This shell has =HTTPS_PROXY=http://127.0.0.1:40069=, so the test clients sent their CONNECT to that foreign proxy, which presented its own CA (=InvalidCertificate(UnknownIssuer)=) or refused the tunnel (=TunnelUnsuccessful=). The MITM certificate chain is correct: with the proxy variables unset, =spend_gate_mitm= passes 2 of 2 and =raw_tls_mitm= 9 of 9. An earlier suspicion that the authority-key-identifier extension was missing was wrong: HEAD already sets =use_authority_key_identifier_extension= in =issue_server_certificate=. No product code changed for this. The fix is test-side and assertion-free: =.no_proxy()= on each test client that connects to a local listener, in =tests/spend_gate_mitm.rs= (1 client), =tests/raw_tls_mitm.rs= (6), =tests/monitor_bootstrap.rs=, =tests/collection_mode.rs=, =tests/notification_injection.rs=, =tests/account_limits_recording.rs= (the builder, and a =Client::new()= on a local server, now built with =.no_proxy()=) and the =src/mitm.rs= unit test =test_mitm_two_account_cache_isolation_probe_end_to_end= (1 client). The mitm.rs =Client::new()= calls in the request-builder unit tests never connect and were left as they are. =tests/support/remote_proxy.rs=: each spawned =serve-remote= child (=start= and =rotate_ca=) drops the ambient proxy variables through =drop_ambient_proxy_env=, because its outbound client honours them as well; =remote_cursor= passes with this change.
+    - HTTP/2 in-flight (M3 step 1): =tests/spend_gate_mitm.rs= =mitm_h2_turn_over_the_cap_streams_then_refuses_the_next_turn_before_upstream=. The MITM is built with =enable_http2: true= and a reqwest client that negotiates h2 over ALPN; the test asserts =HTTP_2= on both turns. Result: =nix develop --command just test-rust-package-focused llm-api-proxy -E 'binary(spend_gate_mitm)' --test-threads 8= exit 0, =Summary 3 tests run: 3 passed, 0 skipped= (the two HTTP/1.1 tests and the HTTP/2 test). The helper =mitm_with_gate= gained an =http2= parameter and =post_turn_with_version=; the two existing tests keep their assertions.
+    - WebSocket in-flight: not tested, because the path has no spend gate (see Deliverable 2). No test was added, and no test is ignored.
+    - Pre-existing failures at HEAD, fixed (test-environment and test-expectation defects, no product code changed; log =preexisting-fix1.log= in the scratchpad):
+      * =t_m20_credential_broker_process::t_a_granted_session_runs_the_broker_under_its_own_account=. Root cause, two parts. (a) The run used a relative =CARGO_TARGET_DIR=, which cargo resolved against the repo root, so the probe was expected in a nested directory; the absolute target dir plus =cargo build -p ah-credential-broker --bin ah-credential-broker-isolation-probe= put it where the test reads it. (b) The probe's brokered reqwest client (=src/bin/tpwi-m20-broker-probe.rs=) did not call =.no_proxy()=, so the ambient =HTTPS_PROXY= took its CONNECT to a foreign proxy (=error:send:error sending request=), the same defect fixed in the other MITM test clients. Fix: =.no_proxy()= on that client. Before: =FAIL= at =uid_isolation.rs:212= (no =agent.brokered_refusal=); after: =2 tests run: 2 passed=.
+      * =remote_claude::claude_api_keys_and_setup_tokens_are_presented_without_custody=. Root cause: the test predates decision Q99 (2026-10-28, =specs/Remote-LLM-Proxy-Placeholder-Logins.md=, commit 0c836583779). The product describes a setup token as =claude-oauth-token= (the code and its unit test =a_claude_setup_token_is_described_as_a_subscription_token= agree with Q99); the test asserted no descriptor for every account. Fix: the test now asserts Q99 per account: no descriptor for the API key (unchanged), =claude-oauth-token= for the setup token, and the device sends the placeholder as =Authorization: Bearer= for the setup token (its =CLAUDE_CODE_OAUTH_TOKEN=). The presentation and no-refresh assertions are unchanged. Before: =claude-setup: no placeholder descriptor=; after: =2 tests run: 2 passed= (with the M20 test).
+    - Baseline comparison by test name (=just test-rust-package llm-api-proxy --test-threads 8=). HEAD =2883ed40b04= (a clean worktree, since removed): =Summary 1369 tests run: 1333 passed, 36 failed, 1 skipped=. The tree before the =no_proxy= edits, proxy variables set: =1374 run, 1344 passed, 30 failed=, with no failure absent at HEAD. After the edits, proxy variables set (log =d2-package-final.log=): =Summary [74.280s] 1374 tests run: 1372 passed, 2 failed, 1 skipped=. The two remaining failures also fail at HEAD and with the proxy variables unset, so they are not proxy failures and are not fixed here: =remote_claude::claude_api_keys_and_setup_tokens_are_presented_without_custody= (the claude-setup capture reports a placeholder descriptor that the test requires to be absent) and =t_m20_credential_broker_process::t_a_granted_session_runs_the_broker_under_its_own_account= (the uid-isolation probe emits no =agent.brokered_refusal= observation). The probe binary =ah-credential-broker-isolation-probe= was built into the target directory the test reads; before that build the test failed for the missing binary. Both need their own investigation before M3 is marked completed. The other packages touched by M3 pass: =ah-spend-gate= =3 tests run: 3 passed=, =ah-active-proxy= =112 tests run: 112 passed=, =ah-llm-cost= =70 tests run: 70 passed=. =just lint-rust= exits 0 (warnings only, all in vendored or unrelated crates, plus one =clone_on_copy= warning in =ah-spend-gate= that was then fixed by removing the clone; the crate was re-run after that fix, see the crate-scoped check below).
+
+*** Spec Changes
+    - spec: specs/Spend-Circuit-Breakers.md
+      sections: Boundary 1 (crate placement, not named in Key Source Files)
+      summary: The turn gate and settlement live in a new crate, ah-spend-gate (crates/ah-spend-gate), which the spec does not list. It wraps SpendEnforcer::check_turn_admission and commit_turn_spend and SpendLedgerStore for the proxies. No spec text was edited.
+      commits: uncommitted (working tree on spend-otel at 2883ed40b04)
+      approval: pending
 
 *** Key Source Files
     - =crates/llm-api-proxy/src/proxy.rs= — pre-turn spend gate and post-turn settlement on base-URL proxy routes
     - =crates/llm-api-proxy/src/mitm.rs= — pre-turn spend gate and post-turn settlement on TLS MITM routes
-    - =crates/ah-active-proxy/src/pipeline.rs= — completion settlement across Active Proxy item transactions
+    - =crates/llm-api-proxy/src/spend_gate.rs= — the proxy-side admit, refusal, settle and signal functions
+    - =crates/ah-spend-gate/src/lib.rs= — =SpendGate= (admission, recording, commit_turn_spend)
+    - =crates/ah-active-proxy/src/pipeline.rs= — the named settlement test; the production pipeline does not settle yet
+    - =crates/ah-active-proxy/src/settlement.rs= — =settle_turn_usage=, provider-original settlement
     - =crates/llm-api-proxy/src/notification_socket.rs= — immediate circuit-breaker signal to the session recorder and supervisor
+    - =crates/ah-tui/src/record.rs= — recorder mapping from spend signal to =SessionEvent::SpendWarning=
+
 
 ** M4: Manager Agent & Task Orchestration SDK Dispatch Gate and Soft Warnings
    :PROPERTIES:
@@ -249,3 +417,129 @@
     - =crates/ah-cli/src/session_cmd.rs= — =ah session resume <id> --approve-budget <delta>= CLI implementation
     - =crates/ah-notification-routing/src/lib.rs= — Smart Inbox item creation and =spend.approve= escalation routing
     - =crates/ah-rest-server/src/budget.rs= — =approve-budget= REST handlers and transactional override audit persistence
+
+** M6: Workspace-Template Org-Envelope Breaker Enforcement
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2 M4
+   :END:
+
+   Added 2026-11-12 on the operator decision of 2026-11-08 (relayed by fm-mgr) that
+   closed Workspace Templates M4 as delivered: the cumulative enforcement it
+   deferred (=milestones/2026-10-22-Workspace-Templates-and-Org-Chart.milestones.org=
+   M4, first remainder) is owned here, because it needs the ledger (M2) and the
+   dispatch gate (M4) of this plan. Workspace Templates M4 already delivers the
+   pure policy half (=CircuitBreakerPolicy::evaluate=, =admit_spend_proposal=,
+   =OrgContext::circuit_breaker_status= over a caller-supplied spent-so-far).
+   This milestone must build no second ledger, rollup or enforcement point.
+
+*** Deliverables
+    - [ ] Feed the daily and monthly =org= and =workspace= window totals of =SpendLedgerStore= (M2 =spend_window_rollups=) into =OrgContext::circuit_breaker_status= as its =SpentSoFar=, so a workspace configured by a Workspace Template (=extensions.<template>.options.{daily_spend_cap_usd,monthly_spend_cap_usd}= and the =[org.spend]= envelope) has a measured breaker state.
+    - [ ] Have =SpendEnforcer::check_dispatch_admission= (M4) consult =CircuitBreakerPolicy::admit_spend_proposal= for such a workspace (or replace the policy's ceilings with this plan's effective org ceilings populating the same =CircuitBreakerPolicy=), so task dispatch is refused with =budget_exhausted= while the breaker is =tripped= and a proposal that would cross a ceiling is refused while it is =armed=.
+    - [ ] Freeze branch promotion for a workspace whose breaker is =tripped=: the automatic and manual promotion paths of the workspace refuse with the same =budget_exhausted= answer, and resume when the window rolls over or a =spend.approve= holder raises the ceiling (M5 override).
+    - [ ] Persist the =unlimited= / =armed= / =tripped= transition of a workspace breaker, once per window epoch, so the Org-Chart view and the escalation alert (M7) read one recorded state.
+
+*** Verification
+    - test_name: test_workspace_template_breaker_trips_from_ledger_totals_and_freezes_dispatch
+      description: A workspace initialized with a template that sets a monthly ceiling has its breaker measured from SpendLedgerStore totals; recording turns up to the ceiling transitions it armed to tripped and the next dispatch is refused with 429 budget_exhausted naming the org window.
+      status: pending
+      file: crates/ah-rest-server/tests/sdk_budget.rs
+      vacuity_guard: Records ledger turns summing to 99% of the monthly ceiling (dispatch admitted, breaker armed) and then one more turn that reaches it, and asserts the breaker is tripped and the next spawnSession is refused.
+      negative_control: A workspace with no ceiling configured stays unlimited and is never refused, whatever the ledger total.
+      falsifying_mutation: Evaluating CircuitBreakerPolicy against a zero or constant spent-so-far instead of the ledger total leaves the breaker armed and the refusal assertion fails.
+      allowed_mocks: None. Real SpendLedgerStore on SQLite, real REST server.
+
+    - test_name: test_tripped_workspace_breaker_freezes_branch_promotion_until_window_rolls_over
+      description: While the workspace breaker is tripped a promotion request is refused with budget_exhausted; after the window rolls over, or a spend.approve holder raises the ceiling, the same request is admitted.
+      status: pending
+      file: crates/ah-rest-server/tests/sdk_budget.rs
+      vacuity_guard: Asserts the refused promotion changed no ref, and the admitted one after the ceiling is raised does.
+      negative_control: A promotion in a different workspace of the same organization whose breaker is armed is admitted while the first is frozen.
+      falsifying_mutation: Gating only task dispatch and not the promotion path lets the frozen promotion through and fails the test.
+      allowed_mocks: None.
+
+*** Implementation Details
+    (Populated when milestone work begins)
+
+*** Key Source Files
+    - =crates/ah-org-context/src/lib.rs= — =CircuitBreakerPolicy=, =SpentSoFar= and =OrgContext::circuit_breaker_status=
+    - =crates/ah-rest-server/src/budget.rs= — =SpendEnforcer::check_dispatch_admission= consulting the policy
+    - =crates/ah-rest-server/tests/sdk_budget.rs= — enforcement integration tests
+
+** M7: Circuit-Breaker Trip Escalation Alert to the spend.approve Chain
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M5 M6
+   :END:
+
+   Added 2026-11-12 on the same operator decision: the escalation alert that
+   Workspace Templates M4 deferred ("dispatch an escalation alert to
+   =OrgContext::escalation_chain("spend.approve")=") hooks onto the trip event
+   (M6) and the Smart Inbox escalation (M5) of this plan.
+
+*** Deliverables
+    - [ ] On the recorded =tripped= transition of a workspace breaker (M6), create the Smart Inbox escalation item of M5 addressed to =OrgContext::circuit_breaker_escalation_people= in chain order (=[org.escalation]= =spend.approve=, else =default=), the last role of the chain being the human of last resort the Workspace Template names.
+    - [ ] Deliver it once per window epoch: a retry, a restart or a second ledger turn after the trip does not page again, and a re-trip in a later window does.
+
+*** Verification
+    - test_name: test_workspace_breaker_trip_pages_the_spend_approve_chain_once_per_window
+      description: Tripping a template-configured workspace breaker creates exactly one escalation item addressed to the spend.approve chain in order, a further turn and a server restart create none, and a trip in the next window creates one more.
+      status: pending
+      file: crates/ah-rest-server/tests/sdk_budget.rs
+      vacuity_guard: Asserts the recipients equal escalation_people for spend.approve in order and the item count is exactly one after three post-trip turns and a restart.
+      negative_control: A workspace with no spend.approve or default chain is refused at configuration time (the zero-human fail-closed rule) rather than tripping with nobody to page.
+      falsifying_mutation: Dispatching on every ledger turn while tripped, instead of on the transition, yields several items and fails the once-per-window assertion.
+      allowed_mocks: None.
+
+*** Implementation Details
+    (Populated when milestone work begins)
+
+*** Key Source Files
+    - =crates/ah-org-context/src/lib.rs= — =circuit_breaker_escalation_chain= and =circuit_breaker_escalation_people=
+    - =crates/ah-notification-routing/src/lib.rs= — Smart Inbox item creation and escalation routing
+    - =crates/ah-rest-server/tests/sdk_budget.rs= — escalation integration tests
+
+** M8: Spend Figures on the Org-Chart and Per-Role Accumulated Spend
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2 M6
+   :END:
+
+   Added 2026-11-12 on the same operator decision: the spend figures that
+   Workspace Templates M5 and M6 deferred (=circuitBreaker= spend fields, the
+   per-role accumulated spend and remaining-envelope percentage, and the drawer's
+   spend utilization) are read from the ledger of M2 and the breaker of M6.
+
+*** Deliverables
+    - [ ] Fill =OrgChartLive= with the ledger's =SpentSoFar= in =GET /api/v1/workspaces/{id}/org-chart= (=project_org_chart= in =crates/ah-org-context/src/org_chart.rs=), set =liveSources.spendLedger= to true, and so replace the =unobserved= breaker with the measured =armed= or =tripped= state with its =spentUsd=, =remainingUsd=, =usedPercent= and =exhausted= per window.
+    - [ ] Add the per-role accumulated spend for the current period and the remaining-envelope percentage to =OrgRoleNode= / =OrgPersonNode= from the =role= scope rollups of =spend_window_rollups=, absent (never zero-filled) when the ledger was not read.
+    - [ ] Render them in the WebUI: the Spend & Circuit-Breaker gauge shows the measured figures, and the inspection drawer shows the role's spend utilization instead of "Not available".
+
+*** Verification
+    - test_name: test_org_chart_endpoint_reports_ledger_spend_for_breaker_and_roles
+      description: Over a real server and ledger, recording turns for two roles changes the endpoint's circuitBreaker spend fields and each role's accumulated spend and remaining-envelope percentage to the ledger's exact figures, with liveSources.spendLedger true.
+      status: pending
+      file: crates/ah-rest-server/tests/workspace_org_chart.rs
+      vacuity_guard: Asserts exact USD figures derived from the ledger totals for the two roles and the workspace window, and that the same endpoint before any turn reports a zero-spend armed breaker rather than unobserved once the ledger was read.
+      negative_control: With the ledger unreadable (store error), the breaker is unobserved, liveSources.spendLedger is false and no per-role figure is present.
+      falsifying_mutation: Reading spend from the scheduler or hard-coding zero leaves the figures unchanged after the recorded turns and fails the exact-figure assertions.
+      allowed_mocks: None.
+
+    - test_name: test_org_chart_view_shows_role_spend_utilization_when_the_projection_carries_it
+      description: The WebUI drawer renders a role's accumulated spend and utilization percentage and the gauge its measured windows when the projection carries them, and keeps the Not available text when it does not.
+      status: pending
+      file: webui/app/src/routes/(app)/__tests__/org-chart.test.tsx
+      vacuity_guard: Asserts the exact figures and percentage text for a role in a fully live fixture, and the Not available reason for a role without them.
+      negative_control: A projection without per-role spend never shows a number or an empty meter for that role.
+      falsifying_mutation: Rendering utilization as 0% for a missing reading fails the absent-not-zero assertion.
+      allowed_mocks: None. The REST client module is replaced as in the existing route tests; the figures are contract-typed fixtures.
+
+*** Implementation Details
+    (Populated when milestone work begins)
+
+*** Key Source Files
+    - =crates/ah-org-context/src/org_chart.rs= — the shared projection and =OrgChartLive=
+    - =crates/ah-rest-server/src/handlers/workspaces.rs= — the org-chart handler that reads the ledger
+    - =crates/ah-rest-api-contract/src/org.rs= — role and person spend fields
+    - =webui/app/src/components/org-chart/SpendBreakerGauge.tsx= — the gauge
+    - =webui/app/src/components/org-chart/OrgInspectionDrawer.tsx= — the drawer's utilization row

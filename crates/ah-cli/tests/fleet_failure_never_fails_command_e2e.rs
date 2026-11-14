@@ -12,7 +12,7 @@
 //! Executor-Enrollment.md §2.4.2: "Steps 2-3 run in the background and never
 //! block the `ah` command that spawned the daemon. A self-enrollment failure —
 //! offline, expired login, server unreachable, permission denied — is recorded
-//! on the enrollment row and surfaced by `ah enroll status`, but it **never**
+//! on the enrollment row and surfaced by `ah login status`, but it **never**
 //! fails the user's actual command. Local work does not depend on the fleet
 //! being reachable."
 //!
@@ -31,6 +31,7 @@
 //! for its full 30-second budget. The daemon has to become ready, and the
 //! user's work has to run to completion, while that mint is still outstanding.
 
+use ah_process_output::ReliableOutput;
 use std::io::Read as _;
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -202,7 +203,7 @@ fn git(repo: &Path, args: &[&str]) -> Result<()> {
     let output = Command::new("git")
         .args(args)
         .current_dir(repo)
-        .output()
+        .reliable_output()
         .with_context(|| format!("run git {args:?}"))?;
     anyhow::ensure!(
         output.status.success(),
@@ -277,7 +278,7 @@ impl Fixture {
         let output = self
             .command()
             .args(args)
-            .output()
+            .reliable_output()
             .with_context(|| format!("run ah {}", args.join(" ")))?;
         log.record(format!(
             "$ ah {}\nstatus={:?}\n--- stdout ---\n{}\n--- stderr ---\n{}\n",
@@ -357,7 +358,7 @@ where
 ///
 /// With the platform session pointing at an unreachable server, `ah task` still
 /// drives a real agent session to completion; the failure appears only in
-/// `ah enroll status`.
+/// `ah login status`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 async fn e2e_enrollment_failure_never_fails_the_user_command() -> Result<()> {
@@ -560,7 +561,7 @@ async fn e2e_enrollment_failure_never_fails_the_user_command() -> Result<()> {
 
     let status_out = fixture.run_ah(
         &[
-            "enroll",
+            "login",
             "--state-dir",
             &fixture.enroll_state_dir().to_string_lossy(),
             "status",
@@ -569,13 +570,13 @@ async fn e2e_enrollment_failure_never_fails_the_user_command() -> Result<()> {
     )?;
     assert!(
         status_out.status.success(),
-        "ah enroll status must succeed; {}",
+        "ah login status must succeed; {}",
         log.context()
     );
     let rendered = String::from_utf8_lossy(&status_out.stdout);
     assert!(
         rendered.contains("last-error=") && rendered.contains("not-connected-because="),
-        "ah enroll status must name the failure: got {rendered:?}; {}",
+        "ah login status must name the failure: got {rendered:?}; {}",
         log.context()
     );
 

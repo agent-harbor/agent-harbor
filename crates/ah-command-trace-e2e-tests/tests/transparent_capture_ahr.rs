@@ -222,6 +222,8 @@ fn proxy_llm_api_call_notification_decodes_with_core_client_wire_shape() {
             cache_write_1h_tokens: 0,
             cache_observation_json: br#"{"schemaVersion":1}"#.to_vec(),
             remote_compaction: b"compaction_trigger".to_vec(),
+            exchange_id: b"x-1".to_vec(),
+            ..Default::default()
         },
     );
 
@@ -253,6 +255,53 @@ fn proxy_llm_api_call_notification_decodes_with_core_client_wire_shape() {
     assert_eq!(
         decoded.cache_observation_json.as_slice(),
         br#"{"schemaVersion":1}"#
+    );
+    assert_eq!(decoded.exchange_id.as_slice(), b"x-1");
+}
+
+/// HD-AREQ5: the proxy's LLM traffic notification decodes field for field in
+/// the recorder's mirror (`ah_core::expected_events_client::LlmTrafficData`),
+/// so a chunk, its cap and its exchange size reach the recorder intact.
+#[test]
+fn proxy_llm_traffic_notification_decodes_with_core_client_wire_shape() {
+    use ssz::{Decode, Encode};
+
+    let proxy_event = llm_api_proxy::notification_socket::ExpectedEventRequest::LlmTraffic(
+        llm_api_proxy::notification_socket::LlmTrafficData {
+            session_id: b"sess-1".to_vec(),
+            exchange_id: b"x-1".to_vec(),
+            kind: llm_api_proxy::notification_socket::llm_traffic_kinds::RESPONSE,
+            chunk_index: 2,
+            chunk_count: 3,
+            head_json: br#"{"transport":"http"}"#.to_vec(),
+            body: b"data: {}\n\n".to_vec(),
+            captured_bytes: 11,
+            max_bytes: 4096,
+            exchange_bytes: 1234,
+            received_at_ns: 1_706_400_000_000_000_000,
+        },
+    );
+    let wire = proxy_event.as_ssz_bytes();
+    let decoded = ah_core::expected_events_client::ExpectedEventRequest::from_ssz_bytes(&wire)
+        .expect("ah-core client must decode proxy LlmTraffic notifications");
+    let ah_core::expected_events_client::ExpectedEventRequest::LlmTraffic(decoded) = decoded else {
+        panic!("expected LlmTraffic");
+    };
+    assert_eq!(
+        decoded,
+        ah_core::expected_events_client::LlmTrafficData {
+            session_id: b"sess-1".to_vec(),
+            exchange_id: b"x-1".to_vec(),
+            kind: ah_core::expected_events_client::llm_traffic_kinds::RESPONSE,
+            chunk_index: 2,
+            chunk_count: 3,
+            head_json: br#"{"transport":"http"}"#.to_vec(),
+            body: b"data: {}\n\n".to_vec(),
+            captured_bytes: 11,
+            max_bytes: 4096,
+            exchange_bytes: 1234,
+            received_at_ns: 1_706_400_000_000_000_000,
+        }
     );
 }
 
@@ -406,6 +455,7 @@ async fn no_monitoring_ahr_records_degraded_capability_without_llm_events() {
     };
 
     let mut cmd = Command::new(ah);
+    clear_enclosing_session_env(&mut cmd);
     cmd.arg("agent")
         .arg("record")
         .arg("--headless")
@@ -443,6 +493,14 @@ async fn no_monitoring_ahr_records_degraded_capability_without_llm_events() {
     assert_eq!(monitoring["enabled"], false);
     assert_eq!(monitoring["llm_request_capture"], false);
     assert_eq!(monitoring["event_fusion"], "session-files-only");
+    // LLM-Traffic-Sources M3: the launch declares that it records nothing by
+    // design, so a reader may say "none" (`recording_off`).
+    let declaration = sources_declaration(&events);
+    assert_eq!(declaration.recording, "off");
+    assert_eq!(
+        declaration.off_reason.as_deref(),
+        Some("monitoring_disabled")
+    );
 }
 
 /// A stand-in agent for the host-home launch composition, launched through its
@@ -508,6 +566,56 @@ async fn run_recorded_host_home_launch(
     removed_env: &[&str],
     sender: Option<&Path>,
 ) -> HostHomeLaunch {
+    run_recorded_launch(
+        ah,
+        agent,
+        label,
+        env,
+        removed_env,
+        sender.map_or(StandInTraffic::None, StandInTraffic::Host),
+        false,
+    )
+    .await
+}
+
+/// What the stand-in agent sends.
+enum StandInTraffic<'a> {
+    /// Nothing.
+    None,
+    /// One non-inference probe and one inference request, with this
+    /// `https_origin_client` ([`write_request_sending_stand_in`]).
+    Host(&'a Path),
+    /// One inference request, to a backend it runs itself
+    /// ([`write_in_sandbox_request_stand_in`]).
+    // Constructed only by `sandboxed_capture_reaches_the_recorder_through_the_notification_sink`,
+    // which is `#[cfg(target_os = "linux")]` because the local sandbox is.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    InSandbox(InSandboxBackend<'a>),
+}
+
+/// The inference backend a sandboxed stand-in runs on its own loopback: the
+/// sandbox's network namespace cannot reach one on the host's. Built only
+/// with [`StandInTraffic::InSandbox`], so off Linux its fields are unread.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct InSandboxBackend<'a> {
+    client: &'a Path,
+    backend: &'a Path,
+    listen: SocketAddr,
+    response_body: &'a Path,
+    request_log: &'a Path,
+}
+
+/// [`run_recorded_host_home_launch`], with any [`StandInTraffic`], in the
+/// default local sandbox when `sandboxed`.
+async fn run_recorded_launch(
+    ah: &Path,
+    agent: &StandInAgent,
+    label: &str,
+    env: &[(&str, std::ffi::OsString)],
+    removed_env: &[&str],
+    traffic: StandInTraffic<'_>,
+    sandboxed: bool,
+) -> HostHomeLaunch {
     let log_path = unique_test_log(&format!("{label}-{}", agent.launcher));
     let temp = tempdir().expect("tempdir");
     let workspace = temp.path().join("workspace");
@@ -540,12 +648,9 @@ async fn run_recorded_host_home_launch(
         );
     }
 
-    let fake_agent_cli = ah_test_paths::find_executable("fake_agent_cli").unwrap_or_else(|| {
-        panic!(
-            "`fake_agent_cli` not found. Build it with: cargo build -p ah-agents \
-             (`just test-rust-package ah-command-trace-e2e-tests` pre-builds it)"
-        )
-    });
+    // Another package's binary: built for this run by the nextest setup
+    // script, so it is never an older build left in the target directory.
+    let fake_agent_cli = ah_test_paths::require_workspace_binary("fake_agent_cli");
     let argv_log = temp.path().join("argv.log");
     let env_log = temp.path().join("env.log");
     let stand_in = ah_agents::fake_agent_cli::install(
@@ -569,31 +674,37 @@ async fn run_recorded_host_home_launch(
         },
     )
     .expect("install the stand-in agent");
-    let stand_in = match sender {
-        Some(sender) => {
+    let stand_in = match traffic {
+        StandInTraffic::Host(sender) => {
             write_request_sending_stand_in(&temp.path().join("sender"), &stand_in, sender)
         }
-        None => stand_in,
+        StandInTraffic::InSandbox(backend) => {
+            write_in_sandbox_request_stand_in(&temp.path().join("sender"), &stand_in, &backend)
+        }
+        StandInTraffic::None => stand_in,
     };
 
     let ahr_path = temp.path().join("session.ahr");
     let mut cmd = Command::new(ah);
-    cmd.arg(agent.launcher)
-        .args([
-            "--no-sandbox",
-            "--working-copy",
-            "in-place",
-            "--fs-snapshots",
-            "disable",
-            "--home-isolation",
-            "host",
-            "--cwd",
-        ])
-        .arg(&workspace)
-        .current_dir(&workspace)
-        .env(agent.binary_env, &stand_in)
-        .env("AH_RECORD_OUT_FILE", &ahr_path)
-        .env("NO_COLOR", "1");
+    clear_enclosing_session_env(&mut cmd);
+    cmd.arg(agent.launcher);
+    if !sandboxed {
+        cmd.arg("--no-sandbox");
+    }
+    cmd.args([
+        "--working-copy",
+        "in-place",
+        "--fs-snapshots",
+        "disable",
+        "--home-isolation",
+        "host",
+        "--cwd",
+    ])
+    .arg(&workspace)
+    .current_dir(&workspace)
+    .env(agent.binary_env, &stand_in)
+    .env("AH_RECORD_OUT_FILE", &ahr_path)
+    .env("NO_COLOR", "1");
     for key in [
         "AH_REQUEST_CAPTURE",
         "AH_REQUEST_CAPTURE_ACTIVE",
@@ -712,6 +823,14 @@ fn assert_uncaptured_recording(launch: &HostHomeLaunch, agent: &StandInAgent, la
         "the agent must not be told that its requests are captured: {context}"
     );
     assert_eq!(launch.agent_capabilities["enabled"], true, "{context}");
+    // LLM-Traffic-Sources M3: with no wrapper to declare, the recorder
+    // declares that capture did not run (`capture_off`), never local capture.
+    let declaration = sources_declaration(&launch.events);
+    assert_eq!(declaration.recording, "on", "{context}");
+    assert_eq!(
+        declaration.session_events.capture, "none",
+        "an uncaptured launch declares capture none: {context}"
+    );
 }
 
 /// HL3 (G2): when `llm-api-proxy` cannot be found, the launch fails open and
@@ -791,21 +910,94 @@ async fn capture_wrapper_unavailable_records_degraded_capability() {
     assert_uncaptured_recording(&launch, &STAND_IN_CLAUDE, "configured-proxy-missing");
 }
 
-/// HL3 (G4): amp has no production capture route (`ampcode.com` speaks amp's
-/// own wire and is `HermeticTestOnly`), so an amp launch with capture on (the
-/// default) and every capture helper available runs without a wrapper. Its
-/// AHR must report exactly that: either it records a captured `LlmRequest`,
-/// or it records the degraded capability; it never claims capture without
-/// events. The stand-in sends no request, so the recording is degraded.
+/// An `AH_BIN` this test process inherited (as every test run from inside an
+/// `ah` session does: the Nix wrapper exports it, specs/Live-Upgrades.md
+/// § Daemon identity) must not reach the `ah` under test. `ah <agent>`
+/// re-launches itself through the program `AH_BIN` names, so an inherited one
+/// silently swaps the build under test for the installed one, which is how
+/// `capture_wrapper_unavailable_records_degraded_capability` came to see
+/// capture its helper-less `ah` cannot run (issue
+/// 2026-11-06-transparent-capture-tests-inherit-an-enclosing-sessions-ah-bin-so-the-ah-under-test-hands-its-launch-to-the-installed-one).
 ///
-/// Before the fix the recording claimed `llm_request_capture: true` with no
-/// event behind it.
+/// The inherited `AH_BIN` names a stand-in that records that it ran and then
+/// runs the real `ah` with `AH_BIN` cleared, so the launch succeeds either
+/// way and only the record decides.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_ah_under_test_never_runs_an_inherited_ah_bin() {
+    /// Sets an environment variable of this test process and restores it on
+    /// drop. nextest runs every test in its own process; the restore keeps a
+    /// plain `cargo test` run, which shares one, from leaking it afterwards,
+    /// though tests running beside this one there inherit it meanwhile.
+    struct InheritedEnv {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+    impl Drop for InheritedEnv {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    let temp = tempdir().expect("tempdir");
+    let marker = temp.path().join("inherited-ah-bin-ran");
+    let inherited_ah = temp.path().join("inherited-ah");
+    ah_test_process_tree::write_executable(
+        &inherited_ah,
+        format!(
+            "#!/bin/sh\nset -e\n: > '{marker}'\nunset AH_BIN\nexec '{ah}' \"$@\"\n",
+            marker = marker.display(),
+            ah = ah_path().display(),
+        ),
+    )
+    .expect("write the inherited ah stand-in");
+    let _inherited = InheritedEnv {
+        key: "AH_BIN",
+        previous: std::env::var_os("AH_BIN"),
+    };
+    std::env::set_var("AH_BIN", &inherited_ah);
+
+    run_recorded_host_home_launch(
+        &ah_path(),
+        &STAND_IN_CLAUDE,
+        "inherited-ah-bin",
+        &[],
+        &[],
+        None,
+    )
+    .await;
+    assert!(
+        !marker.exists(),
+        "the ah under test handed its launch to the AH_BIN this test inherited \
+         ({}); the launch harness must clear an enclosing session's launch variables",
+        inherited_ah.display()
+    );
+}
+
+/// HL3 (G4): an amp launch reports its capture capability truthfully. HL3's
+/// rule (milestones/2026-10-16-Host-Home-Launch-Composition.milestones.org,
+/// HL3) is that the AHR claims `llm_request_capture: true` only when a
+/// capture wrapper actually ran, and never reports capture off beside
+/// captured requests. A wrapper that ran while its agent sent nothing keeps
+/// the claim: the recorder connected to its socket.
+///
+/// When this test was written, `ampcode.com` was `HermeticTestOnly`, amp had
+/// no capture route, and the launch ran unwrapped, so it asserted the degraded
+/// profile. Remote-LLM-Proxy-Coverage G6 (commit 624b2f01e) made `ampcode.com`
+/// a `Production` provider host, and that table also drives local capture
+/// routes, so with every capture helper available amp now runs under the
+/// wrapper. The stand-in sends no request, so the truthful recording claims
+/// capture with no `LlmRequest`, which the old assertion rejected (issue
+/// 2026-11-06-two-request-capture-e2e-tests-fail-on-agents-...).
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
 #[tokio::test]
 async fn amp_launch_reports_capture_capability_truthfully() {
     let ah = ah_path();
-    // Make the proxy and shim discoverable as in a dev tree, so the only
-    // reason capture does not run is amp's missing route.
+    // Make the proxy and shim discoverable as in a dev tree, so nothing but
+    // amp's capture route decides whether capture runs.
     let proxy = llm_api_proxy_path();
     let shim = ah_command_trace_e2e_tests::find_shim_path();
     let launch = run_recorded_host_home_launch(
@@ -823,15 +1015,29 @@ async fn amp_launch_reports_capture_capability_truthfully() {
 
     let monitoring = monitoring_capabilities(&launch.events);
     let captured_requests = llm_request_events(&launch.events).len();
-    assert_eq!(
-        monitoring["llm_request_capture"] == true,
-        captured_requests > 0,
-        "amp's recording claims request capture exactly when it holds captured requests \
-         (claim={}, requests={captured_requests}); log={}",
-        monitoring["llm_request_capture"],
+    let claimed = monitoring["llm_request_capture"] == true;
+    // `ah agent start` hands the agent the captured profile only once it has
+    // built the capture wrapper around it.
+    let wrapped = launch.agent_capabilities["llm_request_capture"] == true;
+    let context = format!(
+        "claim={claimed}, wrapped={wrapped}, requests={captured_requests}; log={}",
         launch.log_path.display()
     );
-    assert_uncaptured_recording(&launch, &STAND_IN_AMP, "amp-capture-requested");
+    // G6: amp has a production capture route, so it runs wrapped.
+    assert!(wrapped, "amp runs under the capture wrapper; {context}");
+    assert!(
+        !claimed || wrapped,
+        "the recording claims request capture, but the agent did not run under the \
+         capture wrapper; {context}"
+    );
+    assert!(
+        claimed || captured_requests == 0,
+        "the recording holds captured requests but reports capture off; {context}"
+    );
+    assert!(
+        claimed,
+        "a wrapper the recorder attached to keeps the claim though amp sent nothing; {context}"
+    );
 }
 
 /// HL4 (G1): request capture is on by default. `ah claude` with no capture
@@ -946,6 +1152,117 @@ async fn default_capture_ahr_records_llm_request_without_opt_in_env() {
         launch.agent_capabilities["llm_request_capture"], true,
         "the agent is told that its requests are captured; {context}"
     );
+    // LLM-Traffic-Sources M3: the capture wrapper declares the launch's
+    // sources, and records no bodies without the opt-in.
+    let declaration = sources_declaration(&launch.events);
+    assert_eq!(declaration.recording, "on", "{context}");
+    assert_eq!(
+        declaration.session_events.capture, "local-mitm",
+        "the capture wrapper declares local capture; {context}"
+    );
+    assert!(
+        !declaration.session_events.bodies,
+        "no bodies without record-llm-traffic-in-ahr; {context}"
+    );
+}
+
+/// A **sandboxed** launch's captured requests reach the recorder
+/// (`specs/LLM-Request-Capture.md` § "The notification sink").
+///
+/// The capture wrapper runs inside the Linux local sandbox, which carries the
+/// recorder's endpoint directories read-only, so it cannot bind the
+/// notification socket the recorder connects to; before the sink, the session
+/// recorded no `LlmRequest` and superseded its capability with the degraded
+/// profile. The capture now connects to the recorder's sink instead.
+///
+/// The sandbox's network namespace has only its own loopback, so the
+/// stand-in runs the inference backend there ([`InSandboxBackend`]) and the
+/// route points the provider host's inference endpoints at it.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sandboxed_capture_reaches_the_recorder_through_the_notification_sink() {
+    let ah = ah_path();
+    let proxy = llm_api_proxy_path();
+    let shim = ah_command_trace_e2e_tests::find_shim_path();
+    let client = https_origin_client_path();
+    let backend = https_origin_client_path().with_file_name("http_canned_backend");
+    let temp = tempdir().expect("tempdir");
+    let case = TRANSPARENT_AHR_CASES
+        .iter()
+        .find(|case| case.agent == "claude")
+        .copied()
+        .expect("the claude capture case");
+    let response_body = temp.path().join("response.json");
+    std::fs::write(&response_body, case.response_body).expect("write the canned response");
+    let request_log = temp.path().join("backend-requests.log");
+    // Any port: the sandbox's loopback is its own. Taken from the host's
+    // free ones only so the route names a plausible address.
+    let listen = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .expect("pick a backend port");
+    // The upstream is never reached: only the inference request is sent, and
+    // the route sends it to the backend.
+    let route = format!(
+        "{}=https://{LOOPBACK_UPSTREAM_HOST}:9,backend=http://{listen}",
+        case.origin_host
+    );
+
+    let launch = run_recorded_launch(
+        &ah,
+        &STAND_IN_CLAUDE,
+        "sandboxed-capture",
+        &[
+            ("AH_LLM_API_PROXY_BIN", proxy.into_os_string()),
+            ("AH_CMDTRACE_SHIM_PATH", shim.into_os_string()),
+            ("AH_REQUEST_CAPTURE_ROUTES", route.into()),
+            ("AH_REQUEST_CAPTURE_ORIGINS", "127.0.0.1:9".into()),
+        ],
+        &["LLM_API_PROXY"],
+        StandInTraffic::InSandbox(InSandboxBackend {
+            client: &client,
+            backend: &backend,
+            listen,
+            response_body: &response_body,
+            request_log: &request_log,
+        }),
+        true,
+    )
+    .await;
+    let context = format!("log={}", launch.log_path.display());
+
+    let served = std::fs::read_to_string(&request_log).unwrap_or_default();
+    assert!(
+        served.starts_with("POST /v1/messages HTTP/1.1"),
+        "the inference request never reached the in-sandbox backend: {served:?}; {context}"
+    );
+    let llm_events = llm_request_events(&launch.events);
+    assert_eq!(
+        llm_events.len(),
+        1,
+        "the sandboxed capture's request reaches the recorder; {context}"
+    );
+    let usage = llm_events[0]
+        .usage
+        .as_ref()
+        .unwrap_or_else(|| panic!("the LlmRequest carries no token usage; {context}"));
+    assert_token_usage(case, usage);
+    let monitoring = monitoring_capabilities(&launch.events);
+    assert_eq!(
+        monitoring["llm_request_capture"], true,
+        "a sandboxed capture that reached the recorder is not degraded; {context}"
+    );
+    assert_eq!(monitoring["event_fusion"], "full", "{context}");
+    assert_eq!(
+        monitoring["transport"], "transparent-mitm-or-proxy",
+        "{context}"
+    );
+    // LLM-Traffic-Sources M3: the wrapper's declaration reaches the recorder
+    // through the sink too.
+    assert_eq!(
+        sources_declaration(&launch.events).session_events.capture,
+        "local-mitm",
+        "{context}"
+    );
 }
 
 /// Write a Claude stand-in at `dir/claude` that runs `fake` with its
@@ -980,6 +1297,53 @@ exec {sender} "$addr" 127.0.0.1 "${{AH_RAW_TLS_MITM_CA_CERT:?no MITM CA}}" /agen
 
 #[cfg(not(unix))]
 fn write_request_sending_stand_in(_dir: &Path, fake: &Path, _sender: &Path) -> PathBuf {
+    fake.to_path_buf()
+}
+
+/// Write a Claude stand-in at `dir/claude` that runs `fake` with its
+/// arguments, and then, for a launch given `ANTHROPIC_BASE_URL`, starts the
+/// [`InSandboxBackend`] on its own loopback and sends one `/v1/messages`
+/// request to that URL with the backend's client, trusting only the MITM CA
+/// the capture wrapper provides.
+#[cfg(unix)]
+fn write_in_sandbox_request_stand_in(
+    dir: &Path,
+    fake: &Path,
+    backend: &InSandboxBackend<'_>,
+) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    std::fs::create_dir_all(dir).expect("create sender stand-in dir");
+    let quote = |path: &Path| format!("'{}'", path.display().to_string().replace('\'', "'\\''"));
+    let script = format!(
+        r#"#!/bin/sh
+{fake} "$@" || exit $?
+case " $* " in *" --version "*|*" -v "*) exit 0 ;; esac
+[ -n "${{ANTHROPIC_BASE_URL:-}}" ] || exit 0
+addr=${{ANTHROPIC_BASE_URL#https://}}
+addr=${{addr%%/*}}
+exec {backend} {listen} {body} {log} -- {client} "$addr" 127.0.0.1 "${{AH_RAW_TLS_MITM_CA_CERT:?no MITM CA}}" /v1/messages
+"#,
+        fake = quote(fake),
+        backend = quote(backend.backend),
+        listen = backend.listen,
+        body = quote(backend.response_body),
+        log = quote(backend.request_log),
+        client = quote(backend.client),
+    );
+    let path = dir.join("claude");
+    std::fs::write(&path, script).expect("write sender stand-in");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+        .expect("make sender stand-in executable");
+    path
+}
+
+#[cfg(not(unix))]
+fn write_in_sandbox_request_stand_in(
+    _dir: &Path,
+    fake: &Path,
+    _backend: &InSandboxBackend<'_>,
+) -> PathBuf {
     fake.to_path_buf()
 }
 
@@ -1028,6 +1392,7 @@ async fn run_transparent_ahr_case(
     );
 
     let mut cmd = Command::new(ah);
+    clear_enclosing_session_env(&mut cmd);
     cmd.arg("agent")
         .arg("record")
         .arg("--headless")

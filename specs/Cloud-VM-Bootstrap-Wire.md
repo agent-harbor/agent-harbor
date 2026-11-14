@@ -127,7 +127,15 @@ Field rules:
   field is omitted and the in-guest enroller fetches the cloud-native
   identity proof at first boot. When `method = jwt_token`, the token
   MUST be a single-use JWT scoped to `(server_url, vm_id, tenant_id,
-project_id, jti)` with `token_expires_at` ≤ 15 min from issuance.
+project_id, jti)` with `token_expires_at` ≤ 15 min from issuance. A
+  per-session VM's token is also scoped to its session (`scope = "session"`,
+  `session_id`) and, when its launcher keeps one, to its `session_instance`
+  lease (`lease_id`), whose intent is committed before the token is minted,
+  and carries the session's hard deadline (`session_deadline`, Unix seconds),
+  past which no SVID is issued or renewed for it. A managed host's token,
+  which only the platform's orchestrator mints, also carries its managed
+  class (`executor_class = "managed"`, `managed_os`, `single_principal`)
+  ([Executor-Enrollment.md §3.1.1](Executor-Enrollment.md#311-identity-domains)).
 - `enrollment.server_tls_pin_sha256` pins the server's TLS leaf-cert
   SHA-256; the in-guest enroller validates the server cert against
   this pin BEFORE sending the enrollment token. Defends against an
@@ -547,7 +555,7 @@ multiplexes enrollments per
   long-lived process handles every enrollment in the host's
   enrollment registry. At first boot the registry has exactly
   one entry (seeded from the cloud-init payload); operators MAY
-  add more later via `ah enroll install` without rebuilding the
+  add more later via the unattended `ah login` without rebuilding the
   image.
 
 **Phase 1 — bootstrap script `ah-bootstrap.service`** _(oneshot,
@@ -641,7 +649,13 @@ _(the executor's presence subject)_
 - On crash/kill: systemd `Restart=always` brings it back; the
   retained SVID lets it skip Phase 2 entirely. SVID rotation is
   handled by the SPIRE agent / file-IDP watcher; the daemon picks
-  up new materials on the next reconnect.
+  up new materials on the next reconnect. An SVID the daemon
+  redeemed itself at Phase 2 is renewed by the daemon, two thirds
+  into its lifetime, over the same endpoint (`method = "svid_renewal"`),
+  and the live connection is kept across the renewal
+  ([Executor-Enrollment.md §3.1.1](Executor-Enrollment.md#311-identity-domains),
+  §3.7 "Renewal"). A per-session VM's identity is session-scoped and
+  renews only while its session is live.
 
 **Failure boundaries** (what to look for when presence goes wrong):
 
@@ -676,7 +690,11 @@ The combined design (this doc + REST-Service §"Credential bootstrap"
   firewalled; on-disk bootstrap deleted after use.
 * **Server can revoke any executor.** Revoking the executor's
   SPIFFE registration causes the next SVID rotation to fail; the
-  daemon shuts down on rotation failure.
+  daemon shuts down on rotation failure. Revoking an SVID the
+  server issued (`POST /api/v1/executors/{id}/revoke`) closes the
+  executor's live connection at the gateway's next check of it, and
+  nothing more is delivered on it
+  ([Executor-Enrollment.md §3.1.1](Executor-Enrollment.md#311-identity-domains)).
 
 ## 11. Execution principal context and epoch threading
 

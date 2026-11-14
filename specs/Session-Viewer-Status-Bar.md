@@ -1,0 +1,741 @@
+---
+title: Session Viewer Status Bar
+status: Approved (operator, 2026-11-05)
+last_updated: 2026-11-13
+---
+
+# Session Viewer Status Bar
+
+The status bar is the one-row strip at the bottom of the session viewer. This
+spec is its single source: which segments it shows in which view and when,
+their labels, colors and places, what each click target and key opens, how the
+row degrades when narrow, which overlays replace it, and the popups its
+segments open.
+
+It defines no data. What each figure means is defined by the spec that owns
+the data, linked from each segment:
+
+| Figure                                                   | Owner                                                                                                                                                                     |
+| -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Prevented halts                                          | [Prevented-Halts-Metric.md](Prevented-Halts-Metric.md)                                                                                                                    |
+| Recorded changes and their disk footprint                | [Session-Analytics.md § Snapshots & disk footprint](Session-Analytics.md)                                                                                                 |
+| Context occupancy and the context breakdown              | [LLM-Request-Capture.md § Context occupancy](LLM-Request-Capture.md#lrc-areq3) and [§ The context breakdown](LLM-Request-Capture.md#lrc-areq4)                            |
+| Session cost and spending rate (API-equivalent and real) | [LLM-Request-Capture.md § The session cost ledger](LLM-Request-Capture.md#lrc-areq2) and [Credentials-Management.md § Plan cost](Credentials-Management.md#mas-plan-cost) |
+| Runway to rotation                                       | [Account-Limits-Dashboard.md § Runway](Account-Limits-Dashboard.md#al-areq13)                                                                                             |
+| Inbox count                                              | [Agent-Activity-TUI-PRD.md § Inbox and Progress in the Status Line](Agent-Activity-TUI-PRD.md#inbox-and-progress-in-the-status-line)                                      |
+| Relay notices                                            | [ah-agent-record.md § Relay guarantees](ah-agent-record.md)                                                                                                               |
+
+The leader key, its followers and the command palette are specified in
+[ah-agent-record.md §6.0.5](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder);
+this spec places the leader caption (LRK-AREQ5) and the inbox segment
+(LRK-AREQ7). The dashboard TUI's footer ([TUI-PRD.md](TUI-PRD.md)) is
+another surface and is not covered here. The WebUI offers the cost, spending
+rate, context, runway and account features of this spec with similar
+interaction, on its task details page
+([WebUI-PRD.md § WebUI parity with the status row](WebUI-PRD.md#webui-status-row-parity),
+WPAR-AREQ1 to WPAR-AREQ4); it references the requirements here and does not
+restate them.
+
+## Views
+
+The session viewer has three presentations, and one shared renderer draws the
+status bar for all of them (`crates/ah-tui/src/view/status_bar.rs`), so the bar
+stays put across a runtime UI switch
+([ah-agent-record.md §6.0.2](ah-agent-record.md#602-runtime-ui-switch-native-tui--agent-activity)):
+
+- **Native live recorder**: the native view of `ah agent record` and every
+  recorded `ah <agent>` launch, where keys are the agent's
+  ([ah-agent-record.md §6.0.5](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder)).
+- **Native post-record viewer**: the native view of `ah session view` and
+  `.ahr` replay.
+- **Agent Activity view**: [Agent-Activity-TUI-PRD.md](Agent-Activity-TUI-PRD.md),
+  live or recorded.
+
+## Authoritative requirements
+
+Operator decisions of 2026-11-04 and 2026-11-05, approved 2026-11-05.
+
+<a id="svsb-areq1"></a>
+
+### SVSB-AREQ1: The changes segment follows the snapshot mode
+
+A session that runs with filesystem snapshots disabled (`--fs-snapshots
+disable`) shows no changes segment in any view, and the recorded-changes
+command is not offered. With snapshots enabled the segment is shown.
+_Why_: with snapshots disabled the count can only be 0. _Observed_: an
+`ah claude --fs-snapshots disable` session's row contains no `changes
+recorded`.
+
+<a id="svsb-areq2"></a>
+
+### SVSB-AREQ2: No scroll position in the row
+
+The row shows no scroll position (such as `42/61 ↕`) in any view. _Why_: it
+carries nothing the operator uses. _Observed_: no `↕` in any rendered row.
+
+<a id="svsb-areq3"></a>
+
+### SVSB-AREQ3: `N% ctx`, clickable
+
+The context figure reads `N% ctx` and is shown whenever a usage source is
+attached, including the native live recorder of a session launched through
+the remote LLM proxy. Clicking it, or the leader followed by its key in the
+native live recorder, opens the [context breakdown](#context-breakdown).
+_Why_: the long label wasted width and the figure was not explorable.
+_Observed_: a remote-proxy Claude Code session shows a nonzero `N% ctx` that
+opens the breakdown.
+
+**As implemented (M3, 2026-11-09).** The usage source is the session's
+usage records (LLM-Request-Capture.md LRC-AREQ1), which reach every view as
+session events (`llm_usage`, bridged into the core session event
+`LlmUsage`) and feed one usage ledger per view:
+
+- the native live recorder attaches its feed from the first frame, so the
+  segment reads `0% ctx` until the first main request completes;
+- the native post-record viewer reads the records of the recording it just
+  finalized, and the `.ahr` replay viewer (`ah agent replay --viewer`, which
+  the dashboard opens for a finished session) those of the recording it
+  replays;
+- `ah session view` reads them from the session's event stream (its history,
+  then live), from the daemon or the hub.
+
+A view with no records (a recording made before the recorder wrote them, a
+structured-only ACP session, which runs outside the recorder) shows no
+segment. The `.ahr` replay viewer, which is not a switchable view, opens the
+same popup from its row's `N% ctx` cells and from `keys:toggle-context-sidebar`
+(`F2`, a bare key there), and closes it on `Esc` or a click outside.
+`ah session attach` draws its own one-line
+chrome (Live-Upgrades-M3-Snapshot-Attach-Design.md § The viewer), not this
+row; its `Ctrl+^ F4` opens the AH TUI.
+
+The follower is `keys:toggle-context-sidebar` (`F2`), the binding that
+Agent-Activity-TUI-PRD.md § Context Sidebar gives the same content, pending
+the operator's confirmation
+(issues/2026-11-09-the-status-bar-spec-does-not-name-the-keys-that-follow-the-leader-to-open-its-popups.org).
+The command palette lists it as "Show the context breakdown". A click on the
+segment opens the popup in either view of the live recorder.
+
+<a id="svsb-areq4"></a>
+
+### SVSB-AREQ4: No switch affordance in the native live recorder
+
+The native live recorder's row shows no `Switch to AH TUI` affordance. The
+switch remains reachable as the leader followed by
+`keys:toggle-agent-activity-ui` and from the command palette. The Agent
+Activity view and the post-record viewer keep their affordance. _Why_: the
+leader already reaches it, and the row needs the width. _Observed_: the
+native live row contains no `Switch to AH TUI`.
+
+<a id="svsb-areq5"></a>
+
+### SVSB-AREQ5: The row's gutter matches the agent's
+
+In the native views the blank columns at the two ends of the row are measured
+from the session's third-party agent's own screen: the left gutter is the
+inset of the agent's bottom-most text row, and the right gutter is that row's
+right inset when the row reaches the right side and the left gutter otherwise
+([Gutters](#gutters) gives the rules). The row keeps the gutter table's inset
+until a gutter has been measured, and `tui.status-bar.gutter`
+([Configuration](#configuration)) can set the gutter instead. _Why_: the row
+should line up with the agent's own footer, whatever agent it is. _Observed_:
+in a Claude Code session the row's first glyph is in the same column as
+Claude Code's `⏵⏵ bypass permissions` line; in an agy session it is in the
+first column, where agy's `? for shortcuts` footer starts. _Amended 2026-11-12 (approved by the operator 2026-11-12;
+the measurement rules are the manager's design, delegated)._
+
+<a id="svsb-areq6"></a>
+
+### SVSB-AREQ6: The session cost, switchable between real and API-equivalent
+
+The row shows the session's cost in dollars. Clicking it opens the
+[cost popup](#cost-popup), which breaks the cost down and has a **Show real
+cost** checkbox choosing which figure the row shows: the real cost or the
+API-equivalent cost. The popup always shows the other figure too. The choice
+persists across sessions. _Why_: the operator wants to see what a session
+costs in money and how that compares with API list prices. _Observed_: the
+row's figure changes when the checkbox is toggled, survives a restart of the
+viewer, and the popup shows both figures.
+
+<a id="svsb-areq7"></a>
+
+### SVSB-AREQ7: Runway to rotation, with Switch Account
+
+The row shows how long the session's current account lasts before a rotation
+is needed. Clicking it opens the [account popup](#account-popup), which shows
+the active account and has a **Switch Account** button. The button opens the
+[account picker](Credentials-Management.md#account-picker) (ACCP-AREQ1,
+ACCP-AREQ3); choosing an item opens a confirmation that names the target and
+states what the switch costs, and confirming performs the operator-initiated
+switch. _Why_: the operator wants to anticipate and steer rotations, and to
+choose either an account or how Agent Harbor chooses one. _Observed_: the
+segment counts down with the fleet's burn rate; **Switch Account**, an account
+chosen and the confirmation accepted, moves the session's next request to that
+account, and an **Auto** entry moves it to the account its strategy picks.
+The Switch Account design is approved by the operator on 2026-11-12.
+
+<a id="svsb-areq8"></a>
+
+### SVSB-AREQ8: The row is a user-configurable template of named widgets
+
+What the row shows, and in what order, is a template the user sets in
+configuration, naming each widget by its name
+([Configuration](#configuration)). The defaults are the
+[default templates](#layout). A template can omit any widget except the relay
+notice and the leader-mode row, which Agent Harbor always shows because the
+operator must not lose them. A template that names an unknown widget is a
+configuration error that names it; the row shows the rest. _Why_: users want
+different things in the row, and extensions add their own. _Observed_: a
+template of `{cost} {spacer} {context}` renders exactly those two widgets.
+
+<a id="svsb-areq9"></a>
+
+### SVSB-AREQ9: Extensions contribute widgets
+
+An [Extension](Extensions.md) can contribute status-bar widgets, which a
+template names as `<plugin-id>.<widget-id>`. A contributed widget behaves like a
+built-in one: it is placed by the template, gives up its space by the same
+[narrow-row rules](#when-the-row-is-too-narrow), and its click opens what the
+Extension declares. It cannot draw outside its cells or take keys while the
+agent has them. _Why_: the row is where session-level signals live, and
+Agent Harbor cannot ship every signal a team wants. _Observed_: an Extension's
+widget named in the template renders, updates, shortens and opens its panel.
+
+<a id="svsb-areq10"></a>
+
+### SVSB-AREQ10: The spending rate, next to the total, by default
+
+The row shows the session's spending rate in dollars per hour (`$4.20/h`) next
+to its total cost, and the default templates show both. The rate follows the
+same **Show real cost** choice as the total (SVSB-AREQ6). Clicking it opens the
+cost popup. _Why_: the total says what the session has cost; the rate says
+what it is costing now. _Observed_: in a busy session the rate rises, in an
+idle one it falls toward `$0.00/h`, and toggling the checkbox switches both
+figures.
+
+## Segments
+
+| Segment           | Full label                          | Compact label                           | Shown when                                                                     | Click / key                                                       | Meaning                                                                                                       |
+| ----------------- | ----------------------------------- | --------------------------------------- | ------------------------------------------------------------------------------ | ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| Relay notice      | `⚠ <notice>`                       | clipped at its end                      | the relay is degraded, or a moment jump lands past the scrollback              | none                                                              | [ah-agent-record.md § Relay guarantees](ah-agent-record.md)                                                   |
+| Inbox             | `‹ N ›`                             | same                                    | an inbox source is attached (LRK-AREQ7)                                        | `‹` / `›` click; `keys:inbox-prev` / `keys:inbox-next`, no leader | [Agent-Activity-TUI-PRD.md § Inbox](Agent-Activity-TUI-PRD.md#inbox-and-progress-in-the-status-line)          |
+| Halts             | `⛨ N halts prevented`               | `⛨ N`                                   | always                                                                         | opens the Session Analytics session view                          | [Prevented-Halts-Metric.md](Prevented-Halts-Metric.md)                                                        |
+| Changes           | `◳ N changes recorded · S MB`       | `◳ N · S MB`, then `◳ N`                | snapshots enabled (SVSB-AREQ1)                                                 | opens the recorded-changes modal; `keys:show-recorded-changes`    | [Session-Analytics.md](Session-Analytics.md)                                                                  |
+| Cost              | `$12.34` / `~$12.34`                | same                                    | a usage source is attached                                                     | opens the [cost popup](#cost-popup)                               | [LLM-Request-Capture.md](LLM-Request-Capture.md#lrc-areq2)                                                    |
+| Spending rate     | `$4.20/h` / `~$4.20/h`              | same                                    | a usage source is attached                                                     | opens the [cost popup](#cost-popup)                               | [LLM-Request-Capture.md](LLM-Request-Capture.md#lrc-areq2)                                                    |
+| Runway            | `⟳ 1h40m` / `⟳ resets 2h`           | same                                    | the account has window observations                                            | opens the [account popup](#account-popup)                         | [Account-Limits-Dashboard.md](Account-Limits-Dashboard.md#al-areq13)                                          |
+| Shared            | `shared · N`                        | same                                    | a share of the session is active                                               | opens the Share popup                                             | [Session-Sharing.md](Session-Sharing.md)                                                                      |
+| Context           | `N% ctx`                            | same                                    | a usage source is attached                                                     | opens the [context breakdown](#context-breakdown)                 | [LLM-Request-Capture.md](LLM-Request-Capture.md#lrc-areq3)                                                    |
+| Switch affordance | `<key> Switch to <destination> TUI` | `<destination> TUI`                     | the session has a native view, except in the native live recorder (SVSB-AREQ4) | flips views                                                       | [ah-agent-record.md §6.0.2](ah-agent-record.md#602-runtime-ui-switch-native-tui--agent-activity)              |
+| ACP label         | `<agent> (ACP)`                     | same                                    | a structured-only ACP session                                                  | none (passive)                                                    | [ah-agent-record.md §6.0.2](ah-agent-record.md#602-runtime-ui-switch-native-tui--agent-activity)              |
+| Leader caption    | `<leader> to execute AH commands`   | `<leader> AH commands`, then `<leader>` | native live recorder (LRK-AREQ5)                                               | enters leader mode                                                | [ah-agent-record.md §6.0.5](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder) |
+
+Label details:
+
+- **Switch affordance.** `<key>` is the key bound to
+  `keys:toggle-agent-activity-ui` (user overrides honored), omitted when none
+  is bound. In the native post-record viewer the destination is `AH`; in the
+  Agent Activity view it is the recorded agent's concise name (`Codex`,
+  `Claude`), or `Native` when the agent is unknown.
+- **ACP label.** The agent name is the launch binary's file stem mapped to a
+  recognized agent (`codex-acp` → Codex, `claude-code-acp` → Claude), verbatim
+  otherwise. It occupies the switch affordance's slot.
+- **Cost.** The `~` prefix marks a figure that is the API-equivalent although
+  the real cost was chosen, because the account has no plan cost: its plan has
+  no prior row and no measurement, or no plan price
+  ([Plan cost](Credentials-Management.md#mas-plan-cost)). Every plan in the
+  prior table has a real cost from the session's first request.
+- **Runway.** `⟳ <duration>` is the time until the binding window reaches the
+  rotation point; `⟳ resets <duration>` when the window resets first.
+- **Leader caption.** `<leader>` is the key the operator types: `Ctrl+6`, or
+  `Ctrl+Shift+6` in hosts that deliver only the shifted form (LRK-AREQ2).
+- **Tool-execution followers.** The followers listing of
+  [ah-agent-record.md § Tool execution followers](ah-agent-record.md) has no
+  segment yet; its place is an [open question](#open-questions).
+
+## Layout
+
+The row is laid out from its view's template (SVSB-AREQ8). Widgets left of
+`{spacer}` form the left group, those right of it are right-aligned, and
+adjacent widgets in a group are separated by `•` (docked widgets: `switch`,
+`acp`, `leader`, by two spaces). The spacer is at least two columns wide, so
+the two groups never read as one. A widget that is not shown at the moment (the
+segment table's "Shown when") takes no space and no separator. The relay
+notice is not a template widget: it always takes the left edge.
+
+The default templates:
+
+| View                      | Default template                                                                                   |
+| ------------------------- | -------------------------------------------------------------------------------------------------- |
+| Native live recorder      | `{inbox} {halts} {changes} {cost} {cost-rate} {runway} {shared} {spacer} {context} {leader}`       |
+| Native post-record viewer | `{halts} {changes} {cost} {cost-rate} {shared} {spacer} {context} {switch}`                        |
+| Agent Activity view       | `{inbox} {halts} {changes} {cost} {cost-rate} {runway} {shared} {spacer} {context} {switch} {acp}` |
+
+Native live recorder of a Claude Code session, 202 columns:
+
+```text
+  ⛨ 0 halts prevented • $3.12 • $4.20/h • ⟳ 1h40m                                                               34% ctx  Ctrl+6 to execute AH commands
+```
+
+Native post-record viewer with snapshots:
+
+```text
+ ⛨ 3 halts prevented • ◳ 5 changes recorded · 412 MB • $3.12 • $0.00/h                       45% ctx  F4 Switch to AH TUI
+```
+
+Agent Activity view:
+
+```text
+ ⛨ 3 halts prevented • $3.12 • $4.20/h • ⟳ 1h40m                                           45% ctx  F4 Switch to Claude TUI
+```
+
+### Gutters
+
+The native views' row keeps a gutter of blank columns at each end, measured
+from the third-party agent's own screen (SVSB-AREQ5). The Agent Activity view
+and structured sessions use 1 at both ends.
+
+The measurement looks at the agent's screen only, the grid its output is drawn
+in, never at Agent Harbor's own rows:
+
+- **Blank cell.** A cell is blank when it shows no glyph (it is empty or holds
+  a space) and paints no background of its own (the default background, not
+  inverse video). A space on a colored background is a visible bar and is not
+  blank.
+- **Rule row.** A row whose non-blank cells all hold rule characters is a
+  separator, not text: the Box Drawing block (U+2500–U+257F, such as the `─`
+  rules Claude Code and agy draw around their prompts, `━ ═ ╭ ╯ │`), the Block
+  Elements block (U+2580–U+259F, such as opencode's `▀▀▀` edge under its
+  composer) and the ASCII `-`, `_` and `=` (Codex's non-interactive
+  `--------` rows).
+- **Measured row.** The bottom-most row of the screen that has a non-blank
+  cell and is not a rule row.
+- **Wide characters.** A two-column character covers its cell and the next;
+  the row's last non-blank column is the second of them.
+- **Left and right.** The left gutter is the number of blank cells before the
+  measured row's first non-blank cell. The right gutter is the number of blank
+  cells after its last non-blank cell **only when the row reaches the right
+  side**: when that number is at most the left gutter (right-aligned text, or
+  a full-width frame). Otherwise the right gutter mirrors the left: a
+  left-aligned short row says nothing about the right margin.
+- **Bound.** A gutter is 0 to 4 columns. A row whose first non-blank cell is
+  more than 4 cells in does not reach the left side either, and its left
+  gutter mirrors the right one: a right-aligned row (agy's model name alone
+  at the bottom while a draft is typed, grok's `Logged in with API key`) says
+  nothing about the left margin. A row that reaches neither side (centered
+  text) measures nothing.
+- **When.** The screen is measured on each full redraw, at the frame boundary
+  that starts it (cursor home `CSI H`, `CSI 1;1H`, or the start of a
+  synchronized update `CSI ? 2026 h`, where the screen holds the finished
+  previous frame), and on each resize of the agent's terminal. A screen that
+  measures nothing is not a measurement.
+- **No flicker.** The applied gutter changes only when the same new value has
+  been measured twice in a row.
+- **Fallback.** Until a value has been measured twice in a row, the row uses
+  the gutter table's inset at both ends:
+
+| Agent       | Inset |
+| ----------- | ----- |
+| Claude Code | 2     |
+| any other   | 1     |
+
+What the agents measure (their captured screens, 120 columns): Claude Code
+2 at both ends (`⏵⏵ … (shift+tab to cycle)`), agy 0 at both ends
+(`? for shortcuts` in the first column; in agy 1.3.5 followed by the model,
+right-aligned to the edge), Codex 2 at both ends when idle
+(`← for agents · ? for shortcuts`) and 2 at the left and 1 at the right after
+a turn, when the footer ends in a right-aligned `⚠ 1 warning  f2 to view`.
+
+`tui.status-bar.gutter` ([Configuration](#configuration)) sets the native
+views' gutter instead of measuring it; the Agent Activity view keeps 1.
+
+### When the row is too narrow
+
+The row never cuts a label mid-word. When everything does not fit, it gives
+up whole segments, in this order:
+
+1. the leader caption shortens to `<leader> AH commands`;
+2. the switch affordance shortens to `<destination> TUI`;
+3. the halts and changes labels take their compact forms;
+4. the changes segment drops its disk size;
+5. the leader caption shortens to `<leader>`;
+6. contributed widgets take their shorter forms, then drop, the rightmost
+   first;
+7. the spending rate;
+8. the runway;
+9. the shared badge;
+10. the changes segment, then the halts segment;
+11. the cost;
+12. `N% ctx`, last of all.
+
+`tui.status-bar.drop-order` ([Configuration](#configuration)) replaces steps
+6 to 12 with the user's own order of widget names; a widget it does not list
+drops before every listed one. The unlisted widgets of steps 6 to 12 drop in
+the default order; a listed contributed widget takes its shorter forms before
+it drops, like in step 6; and a listed widget outside steps 6 to 12 (the
+leader caption, say) drops at its place in the list.
+
+A row too narrow for the short forms with no indicator at all gives up the
+switch affordance, then the inbox segment, then the leader caption, and the
+rest lays out in the room left. The relay notice has priority over every
+other segment: on a row too narrow for both it keeps the whole row, clipped at
+its end. At 120 columns, with the inbox segment absent, every segment is shown
+(the leader caption may take its short form).
+
+## Leader mode
+
+While leader mode is active (LRK-AREQ3) the native live recorder's row lists
+the most prominent followers instead of its segments, in this order and cut
+from the right to fit, each with its resolved key: `? All commands`,
+`<toggle> Switch to AH TUI`, `<close> Close session`, `<view-switcher> Views`,
+`PgUp/PgDn Scroll`, `Esc Cancel`. Leaving leader mode restores the ordinary
+row.
+
+## Overlays that replace the row
+
+- **Exit confirmation** (native post-record viewer): keeps its prompt whole
+  and degrades the left group before it in the order above; only a row
+  narrower than the prompt clips it.
+- **Incremental search**: the search input replaces the row; its key hints are
+  right-aligned
+  ([Agent-Activity-TUI-PRD.md § Search and Filtering](Agent-Activity-TUI-PRD.md#search-and-filtering)).
+- **Fork tooltip** (Agent Activity view).
+- The relay notice is not an overlay: it takes the left edge of the ordinary
+  row (above).
+
+## Colors
+
+- Labels `color:muted`, values `color:text`.
+- Halts: the count in `color:success` when nonzero, `color:muted` at zero.
+- Context: `color:text` below 80%, `color:warning` from 80%, `color:error`
+  from 95%.
+- Cost: `color:text`; the `~` prefix in `color:muted`.
+- Runway: `color:text`; `color:warning` under 30 minutes; `color:error` while
+  the account is limited.
+- Switch affordance `color:accent`; ACP label `color:muted`; leader caption
+  `color:muted` with the key in `color:accent`.
+- Relay notice `color:warning`.
+- Background: the app surface.
+
+## Click targets and mouse
+
+Every segment with a click target in the [segment table](#segments) registers a
+hit zone for exactly the cells it is drawn in. In the native live recorder the
+row's events are the recorder's even while the agent tracks the mouse
+([ah-agent-record.md §6.0.5 LRK-AREQ8](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder));
+each popup is also reachable as a leader follower and from the command palette.
+
+## Popups
+
+Popups are `ah-mux-ah` overlays that expand upward from their segment, drawn in
+the viewer's overlay pass
+([ah-agent-record.md § Layered rendering](ah-agent-record.md)). `Esc` or a click
+outside closes them; while one is open it takes every key.
+
+### Cost popup
+
+Serves: SVSB-AREQ6.
+
+- The two figures, the shown one first: **real cost** and **API-equivalent
+  cost**, each with its basis (the plan-cost estimate's state, `prior`,
+  `blended` or `measured`, and its interval, per
+  [Plan cost](Credentials-Management.md#mas-plan-cost)).
+- A breakdown by model, by role (main conversation, subagents, compaction,
+  auxiliary calls), by token kind (uncached input, cache reads, 5-minute and
+  1-hour cache writes, output) and by account.
+- The lineage total when the conversation was resumed from an earlier
+  session, and whether any figure is partial or estimated
+  ([LLM-Request-Capture.md](LLM-Request-Capture.md#lrc-areq1)).
+- The agent's own total (Claude Code's `total_cost_usd`) as a cross-check,
+  when known.
+- The spending rate in both figures, with the session's rate over its life
+  as a sparkline of 1-minute buckets (SVSB-AREQ10).
+- **Show real cost** `[x]`: checked, the row's cost and spending rate show
+  the real figures; unchecked, the API-equivalent ones. It writes
+  `tui.status-bar.cost = "real" | "api-equivalent"` (default `"real"`,
+  [Configuration](#configuration)), and is also a command-palette entry.
+
+**As implemented (M5, 2026-11-10).**
+
+- The checkbox is the popup's first row (`[x] Show real cost`), so it stays
+  reachable on a short screen; `Space` or `Enter` toggles it, and so does a
+  click on it. Below it come the two figures, the shown one first, each with
+  its basis (the real figure: how many requests were served on an API key,
+  whose real cost is the API-equivalent, and how many on a plan without a
+  plan-cost estimate yet or by an unknown account, which make it `~`; the
+  API-equivalent figure: the price table's version), the lineage total and
+  the agent's own total when known, the spending rate in both figures over
+  the configured window, the sparkline, then the breakdowns by model, role,
+  token kind (API-equivalent) and account in the shown figure, and notes for
+  unpriced, partial or estimated figures.
+- The choice is written to the user configuration file through the
+  configuration writer, keeping the file's other keys and comments; a viewer
+  whose settings did not come from configuration keeps it for its life.
+- The command palette offers "Show the session cost" (opens the popup) and
+  "Show real cost" (toggles the checkbox). The popup's reach as a leader
+  follower ([Click targets and mouse](#click-targets-and-mouse)) is not
+  delivered yet: this section names no follower key for it, and the leader
+  itself is outside this campaign until LRK-AREQ2 is decided
+  (issues/2026-11-09-the-status-bar-spec-does-not-name-the-keys-that-follow-the-leader-to-open-its-popups.org).
+- The lineage total is shown in every view when the conversation continues
+  earlier sessions this machine recorded (LLM-Request-Capture.md LRC-AREQ2,
+  as implemented), with a note when some earlier session's cost could not be
+  read (a resumed recording viewed away from its daemon reads partial); Claude Code's own total, from its status line, is shown below it as
+  the cross-check, with a note that it is one. The plan-cost basis (`prior`,
+  `blended`, `measured`) arrives with the plan-cost estimate.
+
+### Context breakdown
+
+Serves: SVSB-AREQ3.
+
+Approved by the operator on 2026-11-11. Shows, for the last main-conversation
+request, what
+[LLM-Request-Capture.md § The context breakdown](LLM-Request-Capture.md#lrc-areq4)
+provides. The breakdown is **asked for, not pushed**: it is not carried on the
+event stream and the viewer never requests it per record. Two kinds of rows
+therefore appear:
+
+- **From the usage records the viewer already holds, at once:** occupancy
+  against the window (the record's `contextWindowTokens` when it has one), the
+  cached, written and uncached shares and the output, and the session's
+  compactions with occupancy before and after (the viewer derives them from
+  the records whose role is `compaction`).
+- **From the breakdown endpoint, when the operator opens the popup (a click on
+  `N% ctx`, the leader followed by its key) or the Agent Activity view's `F2`
+  sidebar:** the files still in the context with their line ranges and tokens
+  (the primary list: `src/foo.rs 1-200, 410-460  3.1K`), the parts (system
+  prompt, tool definitions per set, memory files, conversation messages), the
+  largest tool results and attachments (named by tool and turn, never by
+  content), the cache lifetime, the time left before it expires and the cost if
+  cold. The cost if cold also prices an account switch (see the [account popup](#account-popup)).
+
+The viewer asks `GET /api/v1/sessions/{id}/context-breakdown`
+([REST API § Context Breakdown](REST-Service/API.md#context-breakdown)) for the
+request whose figure it shows, naming it by `requestId`. The answer may take
+seconds (the holder counts tokens), so:
+
+- the endpoint's rows show a **loading state** (`counting…`) while the
+  usage rows are already drawn;
+- an answer is kept per `(session, requestId)`, so reopening the popup for the
+  same request asks nothing; a main request that completes while the popup is
+  open marks the endpoint's rows `stale` (one request old, two, …) and offers
+  `r` to ask again. It does not ask by itself;
+- the time left before the cache expires is a duration at the moment of the
+  answer: the viewer counts it down against its own clock, corrected by the
+  answer's age, and shows `expired` at zero;
+- a count marked `estimated` is shown with a `~` and a footnote. A Claude
+  model's per-part and per-file counts are always estimates (Anthropic
+  publishes no tokenizer for current models, so each is the share of the
+  provider's exact prompt total that an offline tokenizer gives it); the parts
+  still sum to the provider's prompt tokens;
+- an error is shown in place of the endpoint's rows, in words, and never blocks
+  the usage rows: `the session has ended, so its request is no longer held` (a
+  recording or the replay viewer shows this at once and asks nothing for a
+  recording), `the request is no longer held` (evicted), `a newer request
+finished; press r` (the `409`), `the proxy did not answer`, `too many
+requests, try again in Ns`, and for a missing session or a user who may not
+  see it, the same `not available`.
+
+A partial or estimated ledger (LLM-Request-Capture.md LRC-AREQ1) says so at the
+bottom. The Agent Activity view's `F2` context sidebar puts the same rows above
+its list of context files; the files list of the breakdown replaces the
+sidebar's guessed grouping where an answer exists and the grouping
+(`agents_md`, `referenced_guide`, `requested`) stays as the fallback while it
+loads or when it is unavailable.
+
+### Account popup
+
+Serves: SVSB-AREQ7.
+
+- The active account, its plan, and each window with utilization, reset time,
+  burn rate and runway
+  ([Account-Limits-Dashboard.md § Runway](Account-Limits-Dashboard.md#al-areq13)).
+- The alternates the proxy would pick next, with their headroom.
+- A **Switch Account** button
+  ([Remote-LLM-Proxy-Account-Selection.md § Operator-initiated switch](Remote-LLM-Proxy-Account-Selection.md#operator-initiated-switch)).
+  It opens the [account picker](Credentials-Management.md#account-picker) with
+  the confirm step of TPK-AREQ5, so nothing is sent until the operator
+  confirms. A session launched with a named account (`pinned`) shows the button
+  disabled with that reason instead.
+
+**The confirmation** is the picker's confirm text (TPK-AREQ5) and has three
+parts:
+
+- **The target.** For an account, `Switch to <account>`; for an **Auto** entry,
+  `Switch to the account <strategy title> picks`, because the proxy host chooses when
+  it receives the request, and the confirmation says so rather than naming an
+  account it cannot promise.
+- **The cost.** The next request after a switch reads no cache the old account
+  wrote (the whole cached prefix is written again), so the confirmation says
+  `The next request rewrites the cached prefix: about <cost> if the cache is
+warm`, taking the cost from the
+  [context breakdown's](#context-breakdown) cost if cold (LRC-AREQ4), the
+  API-equivalent figure marked `~`. While the breakdown is loading it says
+  `counting…` and the operator may confirm; when it is unavailable, `cost not
+known`; when the cache has already expired, `the cache has expired: no extra
+cost`.
+- **The two actions**, **Confirm** and **Back**.
+
+Choosing the confirmed item sends `POST /api/v1/sessions/{id}/account-switch`
+with `target_account` for an account, or `strategy` for an Auto entry
+([REST API § Switch Session Account](REST-Service/API.md#switch-session-account)).
+A refusal (`pinned`, `no_alternate`, `target_not_permitted`) is shown in words
+in the popup, and the session stays on its account.
+
+## Configuration
+
+Serves: SVSB-AREQ5, SVSB-AREQ8, SVSB-AREQ10.
+
+```toml
+[tui.status-bar]
+# One template for every view, or per view (the per-view key wins).
+template = "{halts} {cost} {cost-rate} {spacer} {context} {leader}"
+template-native-live = "..."
+template-post-record = "..."
+template-activity = "..."
+# Optional: the order widgets give up their space in (see "When the row is too narrow").
+drop-order = ["repo-stats.ci", "cost-rate", "runway", "shared", "changes", "halts", "cost", "context"]
+# Which figure `cost` and `cost-rate` show (the cost popup's checkbox writes it).
+cost = "real"   # or "api-equivalent"
+# The spending rate's trailing window, 1 to 5 minutes (LLM-Request-Capture.md LRC-AREQ2).
+cost-rate-window = "5m"
+# The native views' gutter (SVSB-AREQ5, § Gutters): "auto" (the default)
+# measures it from the agent's screen; <n> sets both ends, [<left>, <right>]
+# each, 0 to 4.
+gutter = "auto"
+```
+
+The keys live in the user configuration and follow the
+[layering of Configuration.md](Configuration.md); a repo or a session cannot
+set them. As implemented (M5): the viewer reads `cost` and
+`cost-rate-window` from the user file alone, and `ah config` validates them
+through the configuration schema (`[tui.status-bar]`, `cost` one of `real`,
+`api-equivalent`, `cost-rate-window` one of `1m` to `5m`). As implemented
+(M14): `gutter` is read from the user file alone too and validated the same
+way (`"auto"`, an integer 0 to 4, or an array of two such integers); a value of
+another shape is reported by `ah config` and leaves the default, `"auto"`. As
+implemented (M9): the four template keys and `drop-order` are read from the
+user file alone too. A template is parsed by one grammar
+(`crates/ah-config-types/src/status_bar_template.rs`) in the configuration
+loader and in the viewer; the loader reports a template that does not parse,
+and a `drop-order` entry that names no widget, as a fault of its layer, naming
+the key, the file and the widget, which `ah config` prints like every layer
+fault ([Configuration.md § A layer that does not load](Configuration.md#a-layer-that-does-not-load)).
+Whether a `<plugin-id>.<widget-id>` is contributed by an enabled Extension the
+viewer learns from the plugin host's `hello`
+([Contributed widgets](#contributed-widgets)), so the viewer rejects a
+template naming an undeclared one; `ah config` checks only the name's shape
+(issues/2026-11-13-ah-config-cannot-tell-whether-a-template-names-a-widget-an-enabled-extension-contributes.org). The viewer says a
+template was rejected for 10 seconds from the first frame it is rejected in,
+as `tui.status-bar.<key> rejected: <reason>`, and not again while the
+rejection is the same. A template is the widgets' names in braces, in order,
+separated by spaces:
+
+| Widget                    | Segment                                                      |
+| ------------------------- | ------------------------------------------------------------ |
+| `inbox`                   | inbox                                                        |
+| `halts`                   | halts                                                        |
+| `changes`                 | changes                                                      |
+| `cost`                    | cost                                                         |
+| `cost-rate`               | spending rate                                                |
+| `runway`                  | runway                                                       |
+| `shared`                  | shared badge                                                 |
+| `context`                 | context                                                      |
+| `switch`                  | switch affordance                                            |
+| `acp`                     | ACP label                                                    |
+| `leader`                  | leader caption                                               |
+| `spacer`                  | the point where the right-aligned group starts (at most one) |
+| `<plugin-id>.<widget-id>` | a [contributed widget](#contributed-widgets)                 |
+
+A widget in a view where it means nothing (`leader` outside the native live
+recorder, `switch` in it) is shown nowhere and is not an error. A name that is
+neither built in nor contributed by an enabled Extension, a second `{spacer}`,
+or text outside braces is a configuration error: `ah config` reports it with
+the key's origin, the viewer shows the default template's widgets for that
+view and says once, in the relay-notice place, that the template was
+rejected. A widget named twice is shown once, at its first place.
+
+## Contributed widgets
+
+Serves: SVSB-AREQ9.
+
+An Extension contributes a widget as a [Plugin Framework](Plugin-Framework.md)
+`slot` whose location is `session-viewer.status-bar`
+([Plugin-Framework.md § Extension Points](Plugin-Framework.md#extension-points)).
+The plugin supplies typed content, not a frame, so the row keeps fitting and
+degrading every widget the same way:
+
+- its **forms**, widest first: each a short text with an optional style from the
+  [theme roles](TUI-Color-Theme.md) (`text`, `muted`, `accent`, `success`,
+  `warning`, `error`); the row picks the widest that fits, as for built-in
+  widgets, and never shows text the plugin did not supply;
+- whether it is shown at the moment (a hidden widget takes no space);
+- its **action**: open one of the plugin's `panel` contributions as a popup
+  above the widget, run one of its [input commands](Input-Commands.md), or open
+  an `http` or `https` link; or none. On the wire it is `slot/upsert`'s
+  `action`: `{ "kind": "panel", "panel": "<panel-id>" }`,
+  `{ "kind": "command", "command": "<name>" }` or
+  `{ "kind": "link", "href": "<url>" }`. A link of another scheme is no action:
+  a plugin cannot make the viewer open a local file or a custom scheme.
+
+The plugin receives the viewed session's id and the view, and updates the
+widget by sending new content; the host redraws at most once per frame and
+drops a plugin's updates beyond 4 per second. A widget whose plugin has not
+answered, or whose plugin is unhealthy
+([Plugin-Framework.md § Restarts, circuits and health](Plugin-Framework.md#restarts-circuits-and-health)),
+takes no space. Contributed widgets appear in a template only when named; an
+Extension's enablement alone adds nothing to the row. Their text is
+sanitized as the host sanitizes all plugin text (no control sequences).
+
+As implemented (M9): the viewer reads the stream the dashboard reads
+(`GET /api/v1/plugin/tui-frames`, behind `experimental.plugins`, at the
+address `AH_PLUGIN_TUI_FRAMES_ADDR` names). The plugin host says `hello` with
+the manifests of the plugins it runs for the viewer's tenant, which declare
+their widgets as `contributes.slots[]` of location `session-viewer.status-bar`;
+an upsert for a widget no manifest declares is dropped. The cap is applied per
+plugin over any one-second window. A plugin is unhealthy while the host
+process that runs it is down (crashed, or restarting): its widgets take no
+space until it upserts them again. The panel popup is at most 60 by 12 cells,
+its bottom edge on the row above the widget; the host is told its box
+(`contribution/resize`) and the plugin renders the panel for it.
+
+## Not in the row
+
+- The vi-style `EDITING`/`SEARCH`/`NORMAL` mode indicator.
+- Inline shortcut chips; shortcuts live in the `?` help modal, and in the
+  native live recorder in the command palette.
+- The `Target: <branch>` label.
+- The scroll position (SVSB-AREQ2).
+
+## Open questions
+
+1. Where do the tool-execution followers of
+   [ah-agent-record.md](ah-agent-record.md) appear in the row, and with what
+   label?
+2. Should the WebUI task header's chips follow SVSB-AREQ1 too (hide the changes
+   chip without snapshots)?
+
+## Implementation
+
+- `crates/ah-tui/src/view/status_bar.rs`: the shared renderer (`StatusRow`,
+  `StatusRow::from_template`, `narrowing_steps`), the templates
+  (`StatusTemplate`, `StatusTemplateState`, `StatusBarLayout`) and the
+  gutter's resolution (`resolve_status_row_gutter`, the table
+  `STATUS_ROW_INSETS`); `crates/ah-config-types/src/status_bar_template.rs`:
+  the template grammar the configuration loader and the viewer share;
+  `crates/ah-tui/src/view_model/contributed_widgets.rs` and
+  `crates/ah-tui/src/status_widgets.rs`: the contributed widgets, their
+  plugins' health and their actions; `crates/ah-recorder/src/screen_gutter.rs`:
+  the gutter's measurement and hysteresis, which `TerminalState` runs on each
+  full redraw and resize, so every native view measures the same way.
+- `crates/ah-tui/src/view_model/context_breakdown.rs` and
+  `view/context_breakdown.rs`: the context breakdown's rows, the popup and the
+  sidebar's copy of them; `crates/ah-llm-cost/src/occupancy.rs`: the
+  occupancy and the windows.
+- `crates/ah-tui/src/view_model/cost_popup.rs` and `view/cost_popup.rs`: the
+  cost popup's rows and drawing; `crates/ah-llm-cost/src/session_cost.rs`: the
+  cost ledger, both figures and the spending rate; the cost and spending-rate
+  segments come from `SessionUsage::cost_segment`
+  (`view_model/context_breakdown.rs`).
+- `crates/ah-tui/src/view_model/session_indicators.rs`: indicator labels.
+- `crates/ah-tui/src/view/session_viewer.rs` (`live_status_dock`) and
+  `view/agent_session_view.rs`: hit-zone registration.

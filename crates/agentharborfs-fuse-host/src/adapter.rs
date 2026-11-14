@@ -4471,8 +4471,13 @@ impl fuser::Filesystem for AgentHarborFsFuse {
 
         let path_bytes = match self.inode_to_path(ino) {
             Some(p) => p,
+            // A virtual inode the kernel already resolved (e.g. `/branches`)
+            // exists but models no extended attributes, so a request for a
+            // named attribute is "no such attribute" (ENODATA), not "no such
+            // file" (ENOENT). This matches the CONTROL_FILE_INO arm above and
+            // the NotFound mapping below.
             None => {
-                reply.error(ENOENT);
+                reply.error(libc::ENODATA);
                 return;
             }
         };
@@ -4557,8 +4562,25 @@ impl fuser::Filesystem for AgentHarborFsFuse {
 
         let path_bytes = match self.inode_to_path(ino) {
             Some(p) => p,
+            // A virtual inode the kernel resolved but that has no path mapping
+            // (e.g. `/branches`, whose BRANCHES_INO is not in the path table):
+            // it exists and simply has no extended attributes. `listxattr(2)`
+            // must report an empty list, not ENOENT — the wrong errno makes
+            // GNU `ls` print a `?` after the directory's mode bits.
+            //
+            // The reply TYPE has to match the request phase. `listxattr`
+            // arrives twice: a size probe (`size == 0`, answered with
+            // `reply.size`) and a data fetch (`size > 0`, answered with
+            // `reply.data`). Answering a data fetch with `reply.size` is a
+            // FUSE protocol violation that the kernel turns into EIO — which
+            // is exactly what `ls -la <mount>` then `getfattr`/`cp -a`/`tar`
+            // hit against `/branches`. Mirror the size branch below.
             None => {
-                reply.error(ENOENT);
+                if size == 0 {
+                    reply.size(0);
+                } else {
+                    reply.data(&[]);
+                }
                 return;
             }
         };
@@ -4582,7 +4604,23 @@ impl fuser::Filesystem for AgentHarborFsFuse {
                     reply.error(libc::ERANGE);
                 }
             }
-            Err(FsError::NotFound) => reply.error(ENOENT),
+            // The kernel only issues listxattr against an inode it already
+            // resolved (via lookup/getattr), so the object exists. A core
+            // NotFound/Unsupported here means it has no extended attributes we
+            // model — e.g. a virtual node such as `/branches` or
+            // `/.agentharborfs`, or a lower-only object on a provider that
+            // models no xattrs. `listxattr(2)` on a file with no attributes
+            // must report an empty list, never ENOENT; the wrong errno makes
+            // GNU `ls` unable to classify the entry and print a `?` after its
+            // mode bits. (The core already maps lower-only files to an empty
+            // list; this is the boundary belt for everything else.)
+            Err(FsError::NotFound) | Err(FsError::Unsupported) => {
+                if size == 0 {
+                    reply.size(0);
+                } else {
+                    reply.data(&[]);
+                }
+            }
             Err(_) => reply.error(EIO),
         }
     }

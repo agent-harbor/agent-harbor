@@ -15,17 +15,23 @@ pub mod branch_workspaces;
 pub mod cache_gap_samples;
 pub mod chat_history;
 pub mod chat_history_keys;
+pub mod chat_history_lock;
 pub mod command_journal;
 pub mod commands;
 pub mod compaction_events;
 pub mod config_files;
 pub mod config_fragments;
 pub mod connection;
+pub mod connector_proposals;
 pub mod conversation_dispatches;
 pub mod crash_recovery;
 pub mod db_time;
 pub mod delegated_agents;
 pub mod dialect;
+pub mod direct_sessions;
+pub mod email_agent_messages;
+pub mod email_outbound;
+pub mod email_suppressions;
 pub mod enrollment;
 pub mod event_spool;
 pub mod execution_contracts;
@@ -47,6 +53,7 @@ pub mod inbound_login_mailbox_owners;
 pub mod inbound_login_mailboxes;
 pub mod instance_leases;
 pub mod llm_proxy;
+pub mod manager_item_evaluations;
 pub mod migrations;
 pub mod models;
 pub mod operations;
@@ -54,8 +61,11 @@ pub mod org_cell_directory;
 pub mod pending_drafts;
 pub mod placement;
 pub mod policy_decision_log;
+pub mod prompt_snapshots;
 pub mod quarantine;
 pub mod rate_limit_parking;
+pub mod recording_generations;
+pub mod recording_summaries;
 pub mod resource_intents;
 pub mod safety_action_store;
 pub mod scheduled_tasks;
@@ -65,21 +75,27 @@ pub mod session_delivery_operations;
 pub mod session_events;
 pub mod session_fence;
 pub mod session_git_state;
+pub mod session_handles;
 pub mod session_obligations;
 pub mod session_parentage;
 pub mod session_suggestions;
+pub mod session_workspace_cleanups;
 pub mod shard_coordinator;
 pub mod shards;
 pub mod share_grants;
+pub mod spend_ledger;
 pub mod sqlcipher;
 pub mod starting_point_selection;
 pub mod task_operations;
 pub mod task_wait_events;
 pub mod team_members;
 pub mod team_membership;
+pub mod telemetry_badges;
 pub mod tenant;
 pub mod vault_storage;
 pub mod vm_lifecycle;
+pub mod webui_sessions;
+pub mod workflow_runs;
 pub mod workspace_catalog;
 pub mod workspace_feed;
 pub mod workspace_references;
@@ -118,6 +134,19 @@ pub enum Error {
     /// set; `disjoint-data-source-policy`). Nothing was written.
     #[error("{0}")]
     DataSourcePolicy(ah_domain_types::DisjointDataSourcePolicy),
+
+    /// Session-Handles.md SH-AREQ5: the name is held by another live session
+    /// of the same scope, and the claim did not ask to take it over. Nothing
+    /// was written.
+    #[error(
+        "session name {name} is held by live session {holder_session_id}; pass --replace to take it over"
+    )]
+    SessionNameHeld {
+        /// The name asked for.
+        name: String,
+        /// The live session holding it.
+        holder_session_id: String,
+    },
 }
 
 impl Error {
@@ -136,8 +165,9 @@ impl Error {
 
 /// Database connection and management.
 pub use connection::{
-    Database, DatabaseBackend, HealthCheckResult, PoolConfig, PoolStats, PostgresConfig,
-    ReadConsistency, RoutedReads, SslMode, TenantTransactionContext, migrate_postgres_to_current,
+    Database, DatabaseBackend, HealthCheckResult, MigrationLockWait, PoolConfig, PoolStats,
+    PostgresConfig, ReadConsistency, RoutedReads, SslMode, TenantTransactionContext,
+    is_lock_timeout_message, migrate_postgres_to_current,
 };
 
 /// Re-export of the sqlx connection-pool type the [`LeaseStore`] (and
@@ -149,20 +179,26 @@ pub use sqlx::AnyPool;
 /// Delegated Agent persistence (Phase F.1 + F.4 + F.12).
 pub use delegated_agents::{
     AUDIT_LOG_DEFAULT_LIMIT, AUDIT_LOG_MAX_LIMIT, AuditLogFilter, AuditLogPage,
-    DelegatedAgentPatch, DelegatedAgentsStore, ListAgentsFilter, NewAuditLogEntry,
-    NewDelegatedAgent, NewDelegatedAgentSession, NewWorkspaceTemplate, WorkspaceTemplatePatch,
+    DELEGATED_AGENT_SPEND_ROLE, DelegatedAgentPatch, DelegatedAgentTurn, DelegatedAgentsStore,
+    ListAgentsFilter, NewAuditLogEntry, NewDelegatedAgent, NewDelegatedAgentSession,
+    NewWorkspaceTemplate, WorkspaceTemplatePatch, delegated_agent_spend_campaign,
 };
 
 /// Cloud-VM enrollment persistence (M13): bootstrap-token jti store
 /// and second-stage pickup staging. M14 adds [`IssuedSvidStore`] for the
 /// rotation eligibility / revocation table.
 pub use enrollment::{
-    BootstrapPickupRow, BootstrapPickupStore, ConsumeJtiOutcome, EnrollmentJtiStore, IssuedSvidRow,
-    IssuedSvidStore, PickupRedeemOutcome,
+    BootstrapPickupRow, BootstrapPickupStore, ConsumeJtiOutcome, EXECUTOR_CLASS_MANAGED,
+    EXECUTOR_CLASS_STANDARD, EnrollmentJtiStore, IssuedSvidRow, IssuedSvidStore,
+    ManagedExecutorClass, ManagedHostOs, PickupRedeemOutcome, SVID_SCOPE_EXECUTOR,
+    SVID_SCOPE_SESSION, SvidSessionScope, session_is_live_on,
 };
 
 /// Replay / retry state of the provider-neutral inbound message API.
 pub use inbound_email_nonces::{InboundEmailNonceStore, NonceClaim, NonceState};
+
+/// WebUI sessions that outlive a restart (WebUI-PRD WSIGN-AREQ3).
+pub use webui_sessions::{WebuiSessionRow, WebuiSessionStore};
 
 /// The owners of the login mailboxes (the production login-mailbox entry
 /// point, Inbound Email M3B): the tenant-scoped owner rows whose mailbox ids
@@ -188,24 +224,35 @@ pub use account_limit_changes::{AccountLimitChange, AccountLimitChanges, ChangeO
 /// credential facts and collector bookkeeping
 /// (specs/Account-Limits-Dashboard.md).
 pub use account_limits::{
-    AccountLimitStore, CollectorExerciseState, CollectorStateRow, DeviceClientBinding,
-    DeviceIngestProgress, HISTORY_DAILY_RETENTION_MS, HISTORY_FULL_RETENTION_MS,
-    HISTORY_HOURLY_RETENTION_MS, HISTORY_READ_LIMIT, HistoryPage, HistoryUntil, ImportReport,
-    LatestChange, LatestWindowRow, LimitObservationRow, PruneReport, PulledWindowRow,
-    REMERGE_CANDIDATES, RecordOutcome, SyncCursorRow, UnsyncedHold, WindowKey,
+    AccountLimitStore, BatchMembers, CollectorExerciseState, CollectorStateRow,
+    DeviceClientBinding, DeviceIngestProgress, DeviceRosterAccount, DeviceStatusRow,
+    HISTORY_DAILY_RETENTION_MS, HISTORY_FULL_RETENTION_MS, HISTORY_HOURLY_RETENTION_MS,
+    HISTORY_READ_LIMIT, HistoryPage, HistoryUntil, ImportReport, LatestChange, LatestWindowRow,
+    LimitObservationRow, PruneReport, PulledWindowRow, REFRESHING_RESTATE_MS, REMERGE_CANDIDATES,
+    RecordOutcome, SyncCursorRow, UnsyncedHold, WindowKey,
 };
 /// Learned prompt-cache lifetime samples: the idle gap before a session-tied
 /// request on a `learned` cache surface and whether it read the cache, from
 /// which the cache-warmth estimate fits a surface's lifetime
 /// (specs/Inbox-Prioritization.md).
 pub use cache_gap_samples::{CacheGapSampleRow, CacheGapSampleStore};
+/// The spend ledger: per-turn spend entries and the window rollups of every
+/// scope a turn falls under, written in one transaction
+/// (specs/Spend-Circuit-Breakers.md).
+pub use spend_ledger::{
+    SpendLedgerEntry, SpendLedgerStore, SpendRecordOutcome, SpendRollupKey, SpendTurn,
+    SpendTurnScopes, SpendWindowRollup,
+};
+
+/// Per-session prompt snapshots (specs/Enabled-Practices.md "Prompt assembly").
+pub use prompt_snapshots::{PromptSnapshotStore, StoredPromptSnapshot};
 
 /// The remote LLM proxy's tokens, device revocations and fingerprint report
 /// (specs/Remote-LLM-Proxy.md).
 pub use llm_proxy::{
-    ACCOUNT_LIMITS_WRITE_SCOPE, DeviceTokenRefusal, LlmProxyStore, NewProxyToken,
-    ProxyRegistrationRow, ProxyTokenFilter, ProxyTokenKind, ProxyTokenRow, RevokedDeviceRow,
-    SERVICE_TOKEN_SCOPES,
+    ACCOUNT_LIMITS_WRITE_SCOPE, DeviceTokenRefusal, LLM_USAGE_WRITE_SCOPE, LlmProxyStore,
+    NewProxyToken, ProxyRegistrationRow, ProxyTokenFilter, ProxyTokenKind, ProxyTokenRow,
+    RevokedDeviceRow, SERVICE_TOKEN_SCOPES,
 };
 
 /// Delegated Agent audit-log row (re-exported from the domain-types
@@ -235,8 +282,10 @@ pub use executor_features::{
 /// write-ahead lease layer (I1/I2/I3) plus the shared `lease_id` +
 /// `ah-owner=<deployment-id>` tag-stamping helpers.
 pub use instance_leases::{
-    AH_LEASE_TAG, AH_OWNER_TAG, DesiredState, InstanceLease, IntendParams, LeaseError, LeaseKind,
-    LeaseResult, LeaseState, LeaseStore, lease_tags, owner_tags,
+    AH_LEASE_TAG, AH_OWNER_TAG, DEFAULT_MAX_SESSION_LIFETIME_SECS, DesiredState, InstanceLease,
+    IntendParams, LeaseError, LeaseKind, LeaseResult, LeaseState, LeaseStore,
+    MAX_SESSION_LIFETIME_CEILING_SECS, lease_tags, owner_tags, session_instance_deadline,
+    unix_to_lease_timestamp,
 };
 
 pub use quarantine::{ObservedUnknown, QuarantineRecord, QuarantineStore};
@@ -277,8 +326,21 @@ pub use config_files::{ConfigFile, ConfigFilesStore, FileScope, NewConfigFile};
 pub use config_fragments::{
     ConfigFragment, ConfigFragmentsStore, FragmentScope, NewConfigFragment, assemble_documents,
 };
+pub use connector_proposals::{
+    ConnectorProposalEffect, ConnectorProposalFilter, ConnectorProposalRow, ConnectorProposalStore,
+    EffectOutcome, NewEffectClaim, ProposalOutcomeWrite,
+};
 pub use conversation_dispatches::{
     APPROVALS as DISPATCH_APPROVALS, ConversationDispatches, NewDispatch, StoredDispatch,
+};
+pub use direct_sessions::{DirectSessionRecord, DirectSessions};
+pub use email_agent_messages::{
+    EmailAgentMessages, EmailThreadOwner, EmailThreadOwnerKind, NewAgentMessage,
+    StoredAgentMessage, normalize_message_id,
+};
+pub use email_outbound::{EmailOutbound, NewOutbound, OutboundState, StoredOutbound};
+pub use email_suppressions::{
+    EmailSuppressions, MAX_ADDRESS_LEN, Suppression, SuppressionReason, normalize_address,
 };
 pub use execution_contracts::{
     CALLER_KINDS, ContractInsertOutcome, ExecutionContracts, NewContract, StoredContract,
@@ -294,6 +356,11 @@ pub use hook_consent::{HookConsentRecord, HookConsentStore, hash_command_text};
 pub use imported_sessions::{
     IMPORT_PARENT_RELATIONS, ImportKey, ImportProvenanceFields, ImportedSessionRecord,
     ImportedSessions, NativeFileState, NewImportedSession,
+};
+pub use manager_item_evaluations::{ManagerItemEvaluationRecord, ManagerItemEvaluations};
+pub use recording_generations::RecordingGenerations;
+pub use recording_summaries::{
+    RecordingSummaries, RecordingSummaryPosition, RecordingSummaryRecord,
 };
 pub use session_delivery_operations::{
     NewSessionDelivery, SessionDeliveryAuditEvent, SessionDeliveryClaim, SessionDeliveryCompletion,
@@ -326,6 +393,14 @@ pub use task_operations::{
 /// conditional writes the database decides.
 pub use task_wait_events::{
     DeliverOutcome, TaskWaitEventStore, WaitEventMatch, WaitEventRow, wait_event_timestamp,
+};
+/// Durable workflow-graph runs and their node instances (Graph-Workflows
+/// GW4): one row per (task, key), controller steps committed by
+/// compare-and-swap together with the instances they wrote.
+pub use workflow_runs::{
+    HOSTED_BACKGROUND_RUN_COLUMNS, HOSTED_RUN_PROGRESS_POLICY,
+    HOSTED_RUN_PROGRESS_POLICY_PREDICATE, NodeInstanceRow, RunInsertOutcome, UnsettledRun,
+    WorkflowRunRow, WorkflowRunStore, WorkflowRunSweepReader,
 };
 pub use workspace_catalog::{
     AcceptedSource, CatalogConflict, CatalogWorkspace, CreateOutcome, EnrollOutcome, Enrollment,
@@ -368,12 +443,28 @@ pub use session_obligations::{
     RecoveryAttempt, RecoveryClaim, RecoveryClaimAuthority, RecoveryStatusUpdate,
     RedactedLaunchCapsule, RuntimePayloadClassification, SessionObligation,
     SessionObligationLifecycleOperation, SessionObligationLifecycleProbe, SessionObligationStore,
-    StartEffects, StartPhase, StoredContinuationOperation,
+    StartEffects, StartPhase, StoredContinuationOperation, redact_launch_arguments,
 };
 /// Who spawned a session, in the one encoding the ledger stores it in — shared
 /// by `ah review`'s registrar and the REST server's durable session store so
 /// their rows cannot drift apart.
 pub use session_parentage::SpawnParentage;
+/// The local task manager's write-ahead record of the workspaces it must
+/// remove when their sessions end (Git-Based-Snapshots.md § Cleanup, "Task
+/// session worktrees").
+pub use session_workspace_cleanups::{
+    NewSessionWorkspaceCleanup, SessionWorkspaceCleanup, SessionWorkspaceCleanupStore,
+};
+/// Public telemetry badges (Public-Telemetry-Badges.md): a user's badge
+/// settings, the per-user deduplicated commit / request ledger, and the
+/// materialized per-user rollup.
+pub use telemetry_badges::{
+    BadgeLedgerStore, BadgeObserver, BadgeOrgSettingsStore, BadgeOwnedSession,
+    BadgeUserRollupStore, CommitLedgerOutcome, HOSTED_BADGE_RELATIONS, HOSTED_BADGE_SERVICE_POLICY,
+    HostedBadgeRelation, HostedBadgeScope, MaterializedBadgeRollup, PullRequestLedgerOutcome,
+    StoredTelemetryBadgeConfig, TelemetryBadgeConfigStore, connect_badge_service_pool,
+    hosted_badge_service_role,
+};
 
 /// Admission control + per-workload connection budgets (Durable-Execution-
 /// State-and-HA M8 §4): the connection-budget partition that keeps one queue
@@ -482,8 +573,12 @@ pub use executor_gateways::{
     HOSTED_COMMANDS_GATEWAY_POLICY, HOSTED_COMMANDS_GATEWAY_UPDATE_COLUMNS,
     HOSTED_EXECUTOR_GATEWAY_POLICY, HOSTED_EXECUTOR_GATEWAY_PRESENCE_FUNCTION,
     HOSTED_EXECUTOR_GATEWAY_PRESENCE_POLICY, HOSTED_EXECUTOR_GATEWAY_PRESENCE_RESULT,
-    HOSTED_EXECUTOR_GATEWAY_PRESENCE_SEARCH_PATH, HOSTED_ISSUED_SVIDS_GATEWAY_POLICY,
-    hosted_executor_gateway_presence_body, hosted_executor_gateway_role,
+    HOSTED_EXECUTOR_GATEWAY_PRESENCE_SEARCH_PATH, HOSTED_GATEWAY_SESSION_PLACEMENT_ARGUMENT_TYPES,
+    HOSTED_GATEWAY_SESSION_PLACEMENT_ARGUMENTS, HOSTED_GATEWAY_SESSION_PLACEMENT_BODY,
+    HOSTED_GATEWAY_SESSION_PLACEMENT_FUNCTION, HOSTED_GATEWAY_SESSION_PLACEMENT_POLICY,
+    HOSTED_GATEWAY_SESSION_PLACEMENT_RESULT, HOSTED_GATEWAY_SESSION_PLACEMENT_SEARCH_PATH,
+    HOSTED_ISSUED_SVIDS_GATEWAY_POLICY, hosted_executor_gateway_presence_body,
+    hosted_executor_gateway_role, hosted_gateway_session_placement_is_live,
     verify_executor_gateway_database,
 };
 pub use executor_team_authorizations::{ExecutorTeamAuthorization, ExecutorTeamAuthorizationStore};
@@ -500,7 +595,8 @@ pub use executor_credential_grants::{
     NewCredentialGrant, SealedCredentialGrant, reference_sha256, seal_credential_grant,
 };
 pub use hosted_executor_assignments::{
-    HostedExecutorAssignment, HostedExecutorAssignmentStore, NewHostedExecutorAssignment,
+    END_SESSION_COMMAND_TTL_SECS, HostedExecutorAssignment, HostedExecutorAssignmentStore,
+    NewHostedExecutorAssignment, end_session_command_id,
 };
 
 /// Durable startup image-GC reconciliation status, and the read side of the
@@ -612,10 +708,11 @@ pub use models::{
     ChannelMessageFilter,
     ChannelMessageRecord,
     ChannelMessageStore,
+    // Login request types (Interactive-Login-Requests M0, top-level durable resource)
+    CreateApprovalRequestParams,
     CreateAuditEventParams,
     // Feedback types (task-centric)
     CreateFeedbackRequestParams,
-    // Login request types (Interactive-Login-Requests M0, top-level durable resource)
     CreateLoginRequestParams,
     // Starting point types (M7 — Session Starting Points)
     CreateStartingPointArtifactParams,
@@ -663,6 +760,7 @@ pub use models::{
     RepositoryCatalogRecord,
     RepositoryCatalogStore,
     RepositoryMetadataRecord,
+    RequestKind,
     RuntimeRecord,
     RuntimeStore,
     SessionListFilter,
@@ -707,6 +805,14 @@ pub use vm_lifecycle::{
     open_in_memory_cv14_only,
 };
 
+/// The server's index of recorded sessions under tenancy
+/// (`specs/Fleet-Session-Archive.md` §4, FSA5).
+pub use chat_history::session_index::{
+    IndexedTurnKind, MatchTier, PreparedSessionIndex, SessionExcerptTurn, SessionExcerptWindow,
+    SessionIndexAppend, SessionIndexAppendOutcome, SessionIndexBacklogItem, SessionIndexDocument,
+    SessionIndexEntry, SessionIndexExcerpt, SessionIndexHit, SessionIndexMetadata,
+    SessionIndexQuery, SessionIndexSearch,
+};
 /// Encrypted and `zstd`-compressed chat & coding session history store, `.ahr`
 /// archive encryption at rest, HMAC-SHA-256 blind-index search, and background
 /// backfill cursor state machine ([`specs/Encrypted-Chat-History-Database.md`]).
@@ -2255,5 +2361,407 @@ mod integration_tests {
         store.set_tombstone("migration-test-1").await.unwrap();
         let tombstoned = store.get_including_tombstoned("migration-test-1").await.unwrap().unwrap();
         assert_eq!(tombstoned.status, "tombstone");
+    }
+}
+
+/// Spend ledger verification (`specs/Spend-Circuit-Breakers.md`
+/// § "Database Tables"; milestone M2 of
+/// `milestones/2026-10-22-Spend-Circuit-Breakers.milestones.org`).
+///
+/// No mocks: the ledger is exercised on a real on-disk SQLite database and on
+/// the ephemeral PostgreSQL that `just test-rust-package-focused` provides
+/// (`scripts/with-ephemeral-postgres.sh`), and each turn's tokens and cost
+/// come from the real `ah_llm_cost` usage normaliser and built-in price table.
+#[cfg(test)]
+mod spend_ledger_tests {
+    use super::*;
+    use ah_domain_types::TokenUsageSource;
+    use ah_domain_types::spend::{SpendScopeKind, SpendTurnUsage, SpendWindowKind};
+    use ah_llm_cost::{PriceTable, UsageBreakdown, UsageDialect, normalize_usage};
+
+    /// 2026-11-07T10:00:00Z and 11:30:00Z: the same UTC day, ISO week
+    /// (Monday 2026-11-02) and month.
+    const TURN_1_AT_MS: i64 = 1_794_045_600_000;
+    const TURN_2_AT_MS: i64 = 1_794_051_000_000;
+    /// 2026-11-07T00:00:00Z, 2026-11-02T00:00:00Z, 2026-11-01T00:00:00Z.
+    const DAY_START_MS: i64 = 1_794_009_600_000;
+    const WEEK_START_MS: i64 = 1_793_577_600_000;
+    const MONTH_START_MS: i64 = 1_793_491_200_000;
+
+    /// The microdollars and tokens one key must hold.
+    struct Expected {
+        microdollars: u64,
+        tokens: u64,
+    }
+
+    /// Turn 1: Anthropic Messages on claude-opus-5-5 with 5-minute and 1-hour
+    /// cache writes. Turn 2: OpenAI Responses on gpt-5.5 with reasoning
+    /// tokens. Both priced by the built-in table.
+    fn turns(org: &str, run: &str) -> (SpendTurn, SpendTurn) {
+        let prices = PriceTable::builtin().expect("built-in price table");
+
+        let anthropic = normalize_usage(
+            UsageDialect::AnthropicMessages,
+            &serde_json::json!({
+                "input_tokens": 10_000,
+                "cache_read_input_tokens": 200_000,
+                "cache_creation_input_tokens": 50_000,
+                "cache_creation": {
+                    "ephemeral_5m_input_tokens": 30_000,
+                    "ephemeral_1h_input_tokens": 20_000
+                },
+                "output_tokens": 6_000
+            }),
+            TokenUsageSource::ProviderReported,
+        );
+        let anthropic = UsageBreakdown::from_usage(&anthropic);
+        assert_eq!(
+            anthropic,
+            UsageBreakdown {
+                uncached_input: 10_000,
+                cache_read: 200_000,
+                cache_write_5m: 30_000,
+                cache_write_1h: 20_000,
+                cache_write_default: 0,
+                output: 6_000,
+            }
+        );
+
+        let openai_usage = normalize_usage(
+            UsageDialect::OpenAiResponses,
+            &serde_json::json!({
+                "input_tokens": 50_000,
+                "input_tokens_details": { "cached_tokens": 40_000 },
+                "output_tokens": 8_000,
+                "output_tokens_details": { "reasoning_tokens": 5_000 }
+            }),
+            TokenUsageSource::ProviderReported,
+        );
+        assert_eq!(openai_usage.output_reasoning_tokens, Some(5_000));
+        let openai = UsageBreakdown::from_usage(&openai_usage);
+        // The 5 000 reasoning tokens are part of the 8 000 output tokens.
+        assert_eq!(
+            openai,
+            UsageBreakdown {
+                uncached_input: 10_000,
+                cache_read: 40_000,
+                cache_write_5m: 0,
+                cache_write_1h: 0,
+                cache_write_default: 0,
+                output: 8_000,
+            }
+        );
+
+        // claude-opus-5-5: $4 input, $20 output, reads 0.05x ($0.20), 5m
+        // writes 1.25x ($5), 1h writes 2x ($8), per million tokens:
+        // 0.04 + 0.04 + 0.15 + 0.16 + 0.12 = $0.51.
+        let cost_1 = prices.cost_microdollars("claude-opus-5-5", &anthropic, None);
+        assert_eq!(cost_1, Some(510_000));
+        // gpt-5.5: $5 input, $30 output, reads 0.1x ($0.50):
+        // 0.05 + 0.02 + 0.24 = $0.31.
+        let cost_2 = prices.cost_microdollars("gpt-5.5", &openai, None);
+        assert_eq!(cost_2, Some(310_000));
+
+        let scopes = |session: &str| SpendTurnScopes {
+            org_id: org.to_string(),
+            team_id: Some(format!("platform-engineering-{run}")),
+            campaign_id: Some(format!("campaign-{run}")),
+            session_id: session.to_string(),
+            role: format!("implementer-{run}"),
+        };
+        let turn = |session: &str,
+                    request: &str,
+                    provider: &str,
+                    model: &str,
+                    usage: UsageBreakdown,
+                    cost: Option<u64>,
+                    at_ms: i64| SpendTurn {
+            scopes: scopes(session),
+            request_id: request.to_string(),
+            provider: provider.to_string(),
+            model: model.to_string(),
+            credential_account: None,
+            usage: SpendTurnUsage::from(usage),
+            cost_microdollars: cost,
+            recorded_at_ms: at_ms,
+        };
+        (
+            turn(
+                &format!("session-a-{run}"),
+                "req-1",
+                "anthropic",
+                "claude-opus-5-5",
+                anthropic,
+                cost_1,
+                TURN_1_AT_MS,
+            ),
+            turn(
+                &format!("session-b-{run}"),
+                "req-2",
+                "openai",
+                "gpt-5.5",
+                openai,
+                cost_2,
+                TURN_2_AT_MS,
+            ),
+        )
+    }
+
+    /// Every rollup row the two turns must have produced, with its exact
+    /// totals: turn 1 is 510 000 microdollars and 266 000 tokens, turn 2 is
+    /// 310 000 microdollars and 58 000 tokens.
+    fn expected_rows(turn_1: &SpendTurn, turn_2: &SpendTurn) -> Vec<(SpendRollupKey, Expected)> {
+        let one = || Expected {
+            microdollars: 510_000,
+            tokens: 266_000,
+        };
+        let two = || Expected {
+            microdollars: 310_000,
+            tokens: 58_000,
+        };
+        let both = || Expected {
+            microdollars: 820_000,
+            tokens: 324_000,
+        };
+        let a = &turn_1.scopes;
+        let b = &turn_2.scopes;
+        let campaign = a.campaign_id.clone().expect("campaign");
+        let key = |kind: SpendScopeKind, id: &str, window: SpendWindowKind, window_id: &str| {
+            SpendRollupKey {
+                scope_kind: kind,
+                scope_id: id.to_string(),
+                window_kind: window,
+                window_id: window_id.to_string(),
+                window_start_ms: match window {
+                    SpendWindowKind::Daily => DAY_START_MS,
+                    SpendWindowKind::Weekly => WEEK_START_MS,
+                    SpendWindowKind::Monthly => MONTH_START_MS,
+                    SpendWindowKind::PerBranch | SpendWindowKind::PerCampaign => 0,
+                },
+            }
+        };
+        let mut rows = Vec::new();
+        // Each branch holds only its own turn, on every window.
+        for (branch, totals) in [
+            (&a.session_id, one as fn() -> Expected),
+            (&b.session_id, two),
+        ] {
+            for window in [
+                SpendWindowKind::Daily,
+                SpendWindowKind::Weekly,
+                SpendWindowKind::Monthly,
+            ] {
+                rows.push((key(SpendScopeKind::Branch, branch, window, ""), totals()));
+            }
+            rows.push((
+                key(
+                    SpendScopeKind::Branch,
+                    branch,
+                    SpendWindowKind::PerBranch,
+                    branch,
+                ),
+                totals(),
+            ));
+            rows.push((
+                key(
+                    SpendScopeKind::Branch,
+                    branch,
+                    SpendWindowKind::PerCampaign,
+                    &campaign,
+                ),
+                totals(),
+            ));
+        }
+        // The shared scopes hold both turns on their calendar and campaign
+        // windows, and each turn on its own branch's window.
+        for (kind, id) in [
+            (SpendScopeKind::Campaign, campaign.as_str()),
+            (SpendScopeKind::Role, a.role.as_str()),
+            (
+                SpendScopeKind::Department,
+                a.team_id.as_deref().expect("team"),
+            ),
+            (SpendScopeKind::Org, a.org_id.as_str()),
+        ] {
+            for window in [
+                SpendWindowKind::Daily,
+                SpendWindowKind::Weekly,
+                SpendWindowKind::Monthly,
+            ] {
+                rows.push((key(kind, id, window, ""), both()));
+            }
+            rows.push((
+                key(kind, id, SpendWindowKind::PerCampaign, &campaign),
+                both(),
+            ));
+            rows.push((
+                key(kind, id, SpendWindowKind::PerBranch, &a.session_id),
+                one(),
+            ));
+            rows.push((
+                key(kind, id, SpendWindowKind::PerBranch, &b.session_id),
+                two(),
+            ));
+        }
+        rows
+    }
+
+    /// Assert the exact totals of every expected row, and that the
+    /// organization holds no other row.
+    async fn assert_rollups(db: &Database, turn_1: &SpendTurn, turn_2: &SpendTurn, stage: &str) {
+        let store = SpendLedgerStore::new(db.pool());
+        let org = &turn_1.scopes.org_id;
+        let expected = expected_rows(turn_1, turn_2);
+        for (key, totals) in &expected {
+            let row = store
+                .rollup(org, key)
+                .await
+                .expect("read rollup")
+                .unwrap_or_else(|| panic!("{stage}: no rollup row at {key:?}"));
+            assert_eq!(
+                (
+                    row.spent_microdollars,
+                    row.spent_tokens,
+                    row.unpriced_requests
+                ),
+                (totals.microdollars, totals.tokens, 0),
+                "{stage}: totals at {key:?}"
+            );
+        }
+        // Every scope kind is covered, each with all five windows.
+        for kind in SpendScopeKind::ALL {
+            for window in SpendWindowKind::ALL {
+                assert!(
+                    expected
+                        .iter()
+                        .any(|(key, _)| key.scope_kind == *kind && key.window_kind == *window),
+                    "{stage}: the expectation misses {kind}/{window}"
+                );
+            }
+        }
+        let count_sql = crate::dialect::portable(
+            db.pool(),
+            "SELECT COUNT(*) FROM spend_window_rollups WHERE org_id = ?",
+        )
+        .await
+        .expect("portable");
+        let count: i64 = sqlx::query_scalar(&count_sql)
+            .bind(org.as_str())
+            .fetch_one(db.pool())
+            .await
+            .expect("count rollups");
+        assert_eq!(
+            usize::try_from(count).expect("count"),
+            expected.len(),
+            "{stage}: rollup rows"
+        );
+
+        // The pre-turn read of a turn's hierarchy returns exactly its keys.
+        let read = store.turn_rollups(&turn_2.scopes, TURN_2_AT_MS).await.expect("turn rollups");
+        assert_eq!(
+            read.iter().map(|row| row.key.clone()).collect::<Vec<_>>(),
+            turn_2.scopes.rollup_keys(TURN_2_AT_MS),
+            "{stage}: turn_rollups"
+        );
+    }
+
+    async fn exercise(db: &Database, backend: &str) {
+        let run = uuid::Uuid::new_v4().simple().to_string();
+        let org = format!("org-{run}");
+        let (turn_1, turn_2) = turns(&org, &run);
+        let store = SpendLedgerStore::new(db.pool());
+
+        assert!(
+            matches!(
+                store.record_turn(&turn_1).await.expect("record turn 1"),
+                SpendRecordOutcome::Recorded { .. }
+            ),
+            "{backend}: turn 1 is new"
+        );
+        assert!(
+            matches!(
+                store.record_turn(&turn_2).await.expect("record turn 2"),
+                SpendRecordOutcome::Recorded { .. }
+            ),
+            "{backend}: turn 2 is new"
+        );
+        assert_rollups(db, &turn_1, &turn_2, &format!("{backend} after two turns")).await;
+
+        let entries_1 = store
+            .session_entries(&org, &turn_1.scopes.session_id)
+            .await
+            .expect("entries of session a");
+        assert_eq!(entries_1.len(), 1, "{backend}");
+        assert_eq!(entries_1[0].turn, turn_1, "{backend}: entry round-trips");
+
+        // Negative control: replaying turn 1, even with other values, is a
+        // no-op: no entry, no token and no microdollar is added anywhere.
+        let mut replay = turn_1.clone();
+        replay.cost_microdollars = Some(9_999_999);
+        replay.usage.output += 1_000_000;
+        replay.recorded_at_ms += 1;
+        assert_eq!(
+            store.record_turn(&replay).await.expect("replay turn 1"),
+            SpendRecordOutcome::AlreadyRecorded,
+            "{backend}: a replay is recognised"
+        );
+        assert_eq!(
+            store.record_turn(&turn_2).await.expect("replay turn 2"),
+            SpendRecordOutcome::AlreadyRecorded,
+            "{backend}: a verbatim replay is recognised"
+        );
+        assert_rollups(db, &turn_1, &turn_2, &format!("{backend} after replays")).await;
+        let entries_1 = store
+            .session_entries(&org, &turn_1.scopes.session_id)
+            .await
+            .expect("entries of session a");
+        assert_eq!(entries_1.len(), 1, "{backend}: the replay added no entry");
+        assert_eq!(
+            entries_1[0].turn, turn_1,
+            "{backend}: the stored turn is the first"
+        );
+    }
+
+    /// Recording two turns populates `spend_ledger_entries` and the daily,
+    /// weekly, monthly, per_campaign and per_branch rollups of the branch,
+    /// campaign, role, department and org scopes with exact sums, on SQLite
+    /// and on PostgreSQL; a replayed `(session_id, request_id)` changes
+    /// nothing.
+    ///
+    /// @tag spend-circuit-breakers
+    /// @spec specs/Spend-Circuit-Breakers.md#database-tables-crateslocal-db
+    #[tokio::test]
+    async fn test_spend_ledger_migrations_and_atomic_window_rollups() {
+        assert_eq!(
+            SpendWindowKind::Daily.window_start_ms(TURN_1_AT_MS),
+            DAY_START_MS
+        );
+        assert_eq!(
+            SpendWindowKind::Weekly.window_start_ms(TURN_1_AT_MS),
+            WEEK_START_MS
+        );
+        assert_eq!(
+            SpendWindowKind::Monthly.window_start_ms(TURN_2_AT_MS),
+            MONTH_START_MS
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sqlite =
+            Database::open_sqlite_path(&dir.path().join("spend.db"), &PoolConfig::default())
+                .await
+                .expect("open and migrate SQLite");
+        exercise(&sqlite, "sqlite").await;
+
+        let url = std::env::var("DATABASE_URL")
+            .expect("just test-rust-package must provide an ephemeral PostgreSQL DATABASE_URL");
+        assert!(
+            url.starts_with("postgres://") || url.starts_with("postgresql://"),
+            "package test DATABASE_URL must target PostgreSQL"
+        );
+        let postgres = Database::open_postgres(&url, &crate::connection::PostgresConfig::default())
+            .await
+            .unwrap_or_else(|error| panic!("open and migrate PostgreSQL: {error}"));
+        assert_eq!(postgres.backend(), DatabaseBackend::Postgres);
+        exercise(&postgres, "postgres").await;
     }
 }

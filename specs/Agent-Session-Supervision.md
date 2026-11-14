@@ -155,6 +155,39 @@ approved `branch.ensure-privileged-session-prerequisites` contract from
 missing approval, unavailable privileged bootstrap, failed privilege drop, or
 unready prerequisite blocks recovery without closing the session obligation.
 
+### SS-6: A lost or stopped execution does not close the obligation
+
+An execution ends dormant in one of two ways, and neither is a fact SS-2
+accepts as closing an obligation
+([§2.1](#21-the-persisted-status-taxonomy-and-why-the-terminal-end-has-two-axes)):
+
+- A **lost** execution is recorded `interrupted`. The causes are a crash of
+  the agent by a signal, a non-zero exit code that no stop explains, a
+  recorder that vanished or that no one restarted within the adoption grace
+  period, a daemon restart or host reboot that left the row `running`, a
+  launch that lost its terminal, and a `SIGTERM` that a recorder or launch
+  receives at a reboot or logout.
+- A **deliberate** stop is recorded `stopped`. The evidence that tells the two
+  apart is the stop record written before or without any signal, such as the
+  `stopping` row or the task-manager stop of
+  [Session-Activity-States.md § How an execution ends](Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12).
+  A non-zero exit that has such a stop record stays `stopped`; one that has
+  none is `interrupted`.
+
+Neither status, and no exit code, signal, or classification of a status string
+(including the conservative classification of a pre-ledger session row),
+commits terminal desired state, completes the obligation, or releases the
+session's activation payload pins or other resources. A pre-ledger row whose
+status is `stopped` or `interrupted` is labelled `legacy_unmanaged` and stays
+open, and every in-use guard that decides whether a starting point or an
+image artifact may be tombstoned counts a `stopped` or `interrupted` session as
+holding it. A lost execution leaves the obligation selectable and claimable by a
+supervisor. When a completion proof races a lost execution or a recovery
+claim, the obligation closes only through the §8 compare-and-swap, with a
+proof for the current execution epoch; an `interrupted` status is never that
+proof. How a `stopped` session is resumed is NI-OD5's and §5's to specify; this
+requirement forbids only closing it.
+
 ## 2. State model
 
 Desired progress and observed execution are independent dimensions.
@@ -190,9 +223,10 @@ a time.
 | **resources held**     | `running`               | `finished`                                           |
 | **resources released** | —                       | `reclaimed`, or `completed` / `failed` / `cancelled` |
 
-The outcome statuses (`completed`, `failed`, `cancelled`, plus `stopped`) say
-**how** the work ended, and carry the claim that nothing of that session's is
-still allocated. They were, for a long time, the whole terminal end of the
+The outcome statuses (`completed`, `failed`, `cancelled`) say **how** the
+work ended, and carry the claim that nothing of that session's is still
+allocated. (`stopped` was once counted among them; it is a dormant status,
+below.) They were, for a long time, the whole terminal end of the
 taxonomy, which left the top-right cell empty:
 
 - `finished` — **the work ended and this session's resources have not been
@@ -214,7 +248,7 @@ siblings, for the thirty minutes until its run ended, because `running` was
 false about the agent and `completed` was false about the clone. The only way
 to avoid saying something false was to say nothing until the end.
 
-Three consequences are normative.
+Three consequences of `finished` and `reclaimed` are normative.
 
 1. **Both new statuses are terminal.** No further events arrive for a session
    whose work has ended; the teardown that releases a `finished` session's
@@ -243,6 +277,28 @@ The status `finished` is not the event `session.finished`. The event
 notification about a whole unit of work reaching its outcome; the status is one
 session's statement that its own work has stopped. A fan-out publishes one
 event and settles N child statuses.
+
+Two dormant statuses sit outside the two-axis table above, because they
+end an execution and not the session (operator decision NI-OD5, 2026-11-10;
+[Session-Activity-States.md § A stop or a lost execution does not end a session](Session-Activity-States.md#a-stop-or-a-lost-execution-does-not-end-a-session)):
+
+- `stopped` — **someone decided the session stops**: an operator, a manager
+  or policy. It is resumed on request.
+- `interrupted` — **the execution was lost and nobody decided it**: a crash
+  of the agent process (by a signal, or with a non-zero exit code no stop
+  explains), a recorder that vanished, a daemon restart or host
+  reboot that left the row `running`, a launch that lost its terminal, a
+  recorder or launch that received the `SIGTERM` of a reboot or logout
+  (operator decisions, 2026-11-12,
+  [Session-Activity-States.md § How an execution ends](Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12)). It is
+  the evidence the recovery rules of §5 restore and resume from (SS-2: a
+  process exit, a lost recorder connection or a host reboot is not
+  completion proof). Before NI-OD5 every one of these causes wrote
+  `stopped`.
+
+Both are in `SessionStatus::is_terminal`'s set, because no further event of
+that execution arrives, and both are `Dormant` and resumable; neither
+releases the session's resources nor claims an outcome.
 
 ### 2.2 Children before parents, on both axes
 
@@ -300,10 +356,66 @@ events, API projections, and recovery messages never expose secret values.
 The runtime or installed-version payload named by an open obligation is a live
 resource reference. Activation cleanup cannot remove it until the obligation is
 terminal or a compatible migration has atomically replaced the reference.
+The recorded agent executable is a live reference in the same way wherever
+Agent Harbor can hold it (a Nix GC root for a store path; self-updating and
+`npm -g` installs cannot be held, and Live-Upgrades.md says what a restart
+does when such an executable is gone), and which executable and runner payload each restart uses is
+specified in [Live-Upgrades.md § Which Binaries a Restart Uses](Live-Upgrades.md#which-binaries-a-restart-uses),
+by restart cause and agent upgrade policy (`new-sessions` or `eager`). That
+section also states when an old version may be collected.
 
 All transition, claim, epoch, attempt, and terminal writes use database
 compare-and-swap or equivalent transaction isolation. A stale supervisor cannot
 overwrite a newer claim or a terminal proof.
+
+### 3.1 What a launch records, and when it becomes live
+
+A production launch adapter builds the capsule from the final launch values,
+never from a copy it keeps for the purpose, and the library owns the redaction
+so no adapter invents its own:
+
+1. **Arguments.** Every option that takes a credential (`--api-key`,
+   `--llm-api-key`, `--token`, a `bearer` scheme, an `Authorization` header,
+   `-u` credentials, and any option whose name ends in `apikey`, `token`,
+   `password`, `passwd` or `secret` and is followed by a value rather than by
+   another long option) is removed together with its value, unless the value is
+   a credential reference, a digest or an `env://` reference. A quantity such
+   as `--max-token 4096` and a boolean flag such as `--show-token` are not
+   credentials and are kept. An `--env NAME=value` keeps `NAME` and drops
+   `value`. Secrets stay out of the capsule by being absent: a masked
+   placeholder would fail the validator that guards the ledger. A launch
+   whose projection the validator still refuses is itself refused before
+   anything starts.
+2. **Prompt.** The task prompt is user content of unbounded size that may
+   itself contain secrets. The capsule records its SHA-256
+   (`prompt:sha256:<hex>`) in the prompt's place; recovery reads the recorded
+   prompt snapshot, not the launch argv.
+3. **Environment.** Variable names only, sorted and de-duplicated; values are
+   never read into the capsule. A credential with no registered reference (an
+   explicit one-off key, a key supplied in the environment) is recorded by name
+   alone, because §3 allows a secret to be stored only as a reference. Whether
+   and how AH retains such a credential so that recovery can reuse it is not
+   decided here: it is an open requirement of M1. Until it is decided nothing
+   is retained, and a recovery that needs the credential finds none, which is
+   the missing-credential case of SS-3.
+4. **Order.** The adapter commits the obligation and capsule and pins the
+   runtime payload; commits the allocation fence and the `allocated` phase;
+   re-prepares the command independently and requires it to equal the
+   committed capsule; then consumes the one-shot launch fence and spawns in the
+   same step. A failure before the fence is consumed starts nothing. A failure
+   at or after consumption (spawn error, or a spawn whose acknowledgement could
+   not be written) leaves the consumed, outstanding fence in `launching`; the
+   adapter never retries the spawn and never launches again under it, and
+   reconciliation (section 4) resolves it with evidence.
+5. **Live.** `launching` becomes `live` only with a verified process identity
+   read from the process the executor started: PID, kernel start time, host
+   boot id, and the containment identity the executor created (its process
+   group). Where a platform cannot yet produce that identity (macOS and
+   Windows until M4m and M4w), the obligation stays `launching`; an identity is
+   never invented.
+6. **Scope.** The start sequence covers a session's first launch. A relaunch
+   after a stop, interruption or resume is a recovery attempt under a recovery
+   claim (section 4), not a second start.
 
 ## 4. Reconciliation and exclusive recovery
 
@@ -370,6 +482,13 @@ The supervisor selects one action from durable and substrate evidence.
 | Planned maintenance checkpoint stopped the execution               | Resume from the checkpoint after maintenance.                                                          | Maintenance instruction only if needed                    |
 | Liveness or request outcome is ambiguous                           | Preserve state, reconcile, fence, and confirm exclusivity before replacement.                          | None while ambiguous                                      |
 
+Every "restore and resume" row above (crash, OOM, vanished process, host
+reboot, maintenance) resumes with the binaries
+[Live-Upgrades.md § Which Binaries a Restart Uses](Live-Upgrades.md#which-binaries-a-restart-uses)
+selects: the recorded agent executable under `new-sessions`, the current one
+under `eager`. A planned daemon upgrade with a surviving execution changes no
+binary in the runner.
+
 OOM-specific wording is forbidden without authoritative OOM evidence. A host
 boot change is durable evidence of restart, not of OOM. Planned-maintenance
 classification requires a committed maintenance intent or checkpoint event.
@@ -399,6 +518,18 @@ The default semantic templates are:
 Exact phrasing may be agent-specific, but these facts and trust attribution are
 stable product semantics.
 
+Before every restart, planned or not, AH captures what the session was
+running (background shells and their commands, monitors and watches,
+scheduled wakeups and crons, open menus, queued prompts, and what the agent's
+integration reports). When that capture is not empty, the generation's one
+recovery instruction is always sent (even where the table above needs none)
+and carries a short summary of it, so the agent can re-arm what it needs. The capture record,
+its sources, redaction, the summary's format and size cap, and the
+safe-checkpoint definition are specified once, for upgrades and recoveries
+alike, in
+[Live-Upgrades.md § Session Activity, Checkpoints and Restart Capture](Live-Upgrades.md#session-activity-checkpoints-and-restart-capture)
+(LU-AREQ8, LU-AREQ9).
+
 ## 6. Versioned recovery capability contract
 
 Resume support is a property of the exact agent integration and version, not a
@@ -413,6 +544,11 @@ timeless Boolean on an agent enum. A versioned `RecoveryCapability` defines:
   approval, credential, and environment preservation;
 - completion and active-execution proof;
 - idempotency/request-history support and known ambiguous boundaries;
+- the agent's Live-upgrade declaration for that version range (resume,
+  quit, idle prompt, turn-end and sub-agent reports, background store,
+  watcher classes, re-arm, quirks), whose fields are defined in
+  [Live-Upgrades.md § Per-agent declarations](Live-Upgrades.md#per-agent-declarations)
+  and kept in each agent's spec under `specs/3rd-Party-Agents/`;
 - supported platforms and minimum/maximum tested versions; and
 - a probe that must succeed before AH promises supervision.
 
@@ -420,6 +556,88 @@ AH stores the selected capability revision in the obligation. Recovery uses
 that revision unless a compatible migration is explicitly proven. If no
 capability matches, AH either refuses the supervised launch or presents an
 explicit best-effort mode whose weaker behavior is visible before consent.
+
+### SS-7: Select the capability from a probe of the actual binary
+
+Before AH promises supervision of a launch, and again before a recovery
+relaunches anything, it probes the binary or backend that launch will run and
+selects the registry entry from that probe. Rationale: a capability is a
+property of an exact integration and version (this section), so only the
+binary actually run can prove one. Satisfaction is observed in the
+obligation and by the registry's typed refusals.
+
+- The probe resolves the executable exactly as the launch does, from the
+  environment the launch hands the agent, and returns the exact version
+  output and the `sha256:<hex>` digest of the resolved file. An ACP adapter
+  is probed by the ACP `initialize` handshake; it must negotiate every
+  capability the entry requires, and its version output is the `agentInfo`
+  it declares.
+- Selection refuses, with a typed refusal and without falling back to any
+  other entry, when the probe failed, the digest is not `sha256:<64 hex>`,
+  no version can be read, the version is outside the tested range (SemVer
+  precedence: a pre-release of the minimum is outside), the entry declares
+  no tested range, or the entry declares no probe. An entry that declares no
+  probe or no tested range is refused before anything is run.
+- A selected launch records the entry's revision id as
+  `capability_revision`, `=<version>` as `agent_version_constraint`, and in
+  the capsule's policy settings `capabilitySelection = selected` and
+  `agentExecutableDigest = <digest>`. The capsule's `executable_identity`
+  remains the Agent Harbor runtime that starts the agent.
+- Supervision is promised only by an entry that is `Supported` and names its
+  evidence test. A generated capability report or matrix cell renders every
+  other entry (`Unproven`, `Blocked`, or `Supported` without a test) as not
+  supported, so it can never count as passing.
+
+### SS-8: Recovery re-resolves the recorded revision
+
+Recovery re-resolves the obligation's recorded `capability_revision` against
+the current registry before it relaunches. Rationale: any change to an entry
+changes its revision id, and a session recorded under one recipe must not be
+resumed by another unless someone stated that the two recover alike.
+Satisfaction is observed by recovery's refusal of an unlisted change.
+
+- Recovery proceeds only when the recorded revision is the current entry's
+  revision id, or an explicit compatible-migration table lists exactly the
+  pair (recorded, current) with a justification. Pairs are not chained.
+- The fresh recovery probe must then select the current entry, by the same
+  rules as SS-7.
+- A record that lacks the software, the integration kind or the revision,
+  or names an integration kind that is no backend, is refused.
+- A record whose capsule records `capabilitySelection = refused:<refusal>`
+  is refused, whatever a later probe selects: that launch was never
+  promised supervision.
+
+> **Decision Needed:** When SS-7 refuses the capability selection of a
+> first launch, what happens to the launch?
+>
+> - Option A: The launch is refused (fail closed). Today this refuses every
+>   launch of an agent whose installed version is outside its tested range,
+>   and every ACP-client launch, because no ACP entry declares a tested
+>   range.
+> - Option B: The launch proceeds with no supervision promised, records the
+>   refusal, and recovery refuses to relaunch it (current behavior).
+> - Option C: The launch proceeds only after an explicit best-effort
+>   consent that shows the weaker behavior first (this section's
+>   best-effort mode); no consent input exists yet.
+>
+> Current behavior is Option B: the launch records
+> `capabilitySelection = refused:<refusal>`, the classified entry's
+> revision id as `capability_revision` and the requested version as
+> `agent_version_constraint`. The paragraph above SS-7 names only Options A
+> and C; Option B keeps what the REST first launch did before SS-7, which
+> launched every entry without an admission check.
+
+**Implementation.** The registry, its selection and refusals are
+`crates/ah-recovery-capability` (`Registry::select_software`,
+`Registry::probe_plan`, `Registry::select_for_recovery`); the migration table
+is `COMPATIBLE_MIGRATIONS` in its `migration.rs`. The probe is
+`crates/ah-agents/src/recovery_probe.rs`. What a launch records and how
+recovery re-resolves an obligation are `admission_capability` and
+`recovery_capability` in
+`crates/ah-session-supervision/src/capability_selection.rs`. The REST first
+launch (`crates/ah-rest-server/src/executor/managed_launch.rs`) probes and
+records; no recovery relaunch exists yet (milestone M5), so
+`recovery_capability` has no production caller.
 
 ### Baseline agent families
 
@@ -546,14 +764,43 @@ approve any `structured_context` or `replay` result that omits, summarizes, or
 changes the semantics of recorded context. Unsupported targets fail preflight
 before the source execution is quiesced or a fork obligation is allocated.
 
-**Implementation (FSA7 of the Fleet Session Archive plan).** The import-mode
-enum is `AhrImportMode` in `crates/ah-domain-types/src/session_supervision.rs`.
-The capability is `AhrImportCapability`, returned per agent by
-`ahr_import_capability` in `crates/ah-agents/src/ahr_import.rs`. It names the
-mode, whether the result is installed in the agent's own store, and that tool
-names are kept. It converts nothing itself: the conversion is the production
-`AgentSessionWriter` the session forker registers
-(`session_writer_registry.rs`), fed by the AHR reader of `ah session export`.
+**Implementation.** The import-mode enum is `AhrImportMode` in
+`crates/ah-domain-types/src/session_supervision.rs`. The capability is
+`AhrImportCapability`, returned per agent by `ahr_import_capability` in
+`crates/ah-agents/src/ahr_import.rs`. It converts nothing itself: the
+conversion is the production `AgentSessionWriter` the session forker
+registers (`session_writer_registry.rs`), fed by the AHR reader of
+`ah session export`. Its data comes from the agent's native-CLI entry in the
+§6 recovery capability registry (`crates/ah-recovery-capability`), whose
+`ahr_import` declaration carries the mode, the target's context limit and its
+compaction behaviour, so the entry's revision digest covers them. An agent is
+an advertised target (`advertised_continuation_targets`) only when that entry
+declares an import and a production writer is registered for it; a writer
+alone does not make one (`agy` has a writer and no import). The capability
+reports:
+
+- the mode, and whether the result is installed in the agent's own store;
+- the registry revision it was read from (`<key>#r<n>+sha256:<hex>`) and the
+  entry's tested version range;
+- the tool-name mapping of the production writer: `identity` for Claude Code,
+  Codex and Grok Build; `target_tools` for Gemini CLI and Qwen Code
+  (`map_tool_name_to_gemini`), goose (`map_tool_name_to_goose`) and opencode
+  (`map_tool_name_to_opencode`), which rename known tools to the target's
+  own (`Bash` becomes `run_shell_command`, `developer__shell`, `bash`);
+- the target's context limit: undeclared for every agent, because the window
+  belongs to the model a profile selects and no source states it;
+- the target's own compaction, with its source: Claude Code, Codex, Gemini CLI
+  and Grok Build compact automatically; goose, opencode and Qwen Code are
+  undeclared. No writer compacts;
+- what the production writer loses of the history the target model receives
+  (`WriterLoss`, declared beside each writer): every writer drops observed
+  file modifications, sub-agent markers and captured LLM requests, and all
+  but Codex drop observed terminal commands (Codex writes them as `Bash`
+  calls). Claude Code, Codex, Gemini CLI, Qwen Code, goose and opencode drop
+  thinking (Codex keeps it only as a display event); Grok Build keeps it.
+  Gemini CLI and Qwen Code also merge a turn's assistant text into one model
+  message ahead of its tool calls, so text that followed a tool result is
+  seen before it.
 
 | Agent                                              | Mode                 | Result                                                                                                  |
 | -------------------------------------------------- | -------------------- | ------------------------------------------------------------------------------------------------------- |
@@ -576,17 +823,35 @@ AntiGravity is refused because `agy` resumes only from its own
 `conversations/<id>.db`. `replay` is offered by no agent.
 
 Each import reports its coverage (`AhrReadCoverage`, in
-`crates/ah-cli/src/session_file_cmd.rs`):
+`crates/ah-cli/src/session_file_cmd.rs`) and the digest of what it wrote:
 
 - the covered AHR sequence (the highest `event_idx` read);
 - the `SessionEvent` types that map to no timeline event, with their counts;
 - the raw native records an imported AHR carries;
 - the tool results paired with their call by `tool_execution_id`, and those
   whose call is not in the recording;
-- whether the import is lossless: only when nothing was left out.
+- the events of the history the target's writer loses, by loss, and the
+  tool names it renames;
+- whether the import is lossless: only when nothing was left out, by the
+  read or by the writer;
+- the artifact digest, `sha256:<hex>` of the session file as written.
 
-The context limit and compaction behavior are not modelled. No writer
-compacts, and no limit is checked.
+The preflight of a continuation import is
+`preflight_continuation_import` (`crates/ah-cli/src/session_resume_archived.rs`).
+It refuses an agent that is no target before the AHR is read, then reads the
+AHR and applies the default context policy. It writes nothing, so a refusal
+leaves no trace. The policy asks for an approval only where the paragraph
+above does, for `structured_context` and `replay` results:
+
+- a `native` import (Claude Code, Codex) is admitted. What it loses is
+  reported in its coverage, not refused, so the archived resume of those
+  sessions works with the preflight in front of it;
+- a `replay` result, and a lossy `structured_context` result, are refused,
+  because no request can carry an approval yet;
+- a lossless `structured_context` import is refused while the target's
+  context limit is undeclared, because the target may then compact the
+  history it is given. No limit is declared yet, so no `structured_context`
+  import is admitted today.
 
 The consumer is `ah session resume <id> --agent claude-code|codex` and its
 local form `ah session resume-ahr`
@@ -598,10 +863,10 @@ launch names the installed transcript to `ah agent record`, which follows it
 from its length at launch, so the resumed turns are recorded as conversation
 events and the imported history is not recorded again. They are not yet steps
 of the durable `SessionContinuationOperation`: there is no checkpoint, fencing
-or approval gate, and a resumed session is a new session linked by
-`continues_from`. A native session imported into the server is an ordinary
-recorded session with an AHR, so it resumes through this capability like any
-recorded one.
+or approval gate, they do not run the preflight above, and a resumed session
+is a new session linked by `continues_from`. A native session imported into
+the server is an ordinary recorded session with an AHR, so it resumes through
+this capability like any recorded one.
 
 ### 7.4 AHR continuation checkpoint
 
@@ -670,6 +935,13 @@ fails after that fence, the original session obligation remains open as
 `recovery_blocked(profile_transition_<reason>)`; the supervisor resumes the
 durable transition rather than silently reverting to the old agent or
 completing the session.
+
+A move to a newer executable of the same agent software, model and provider
+(an eager upgrade at a safe checkpoint, `ah upgrade <agent>`, or an `eager` crash
+recovery) is a `version_transition`, a lighter form of this operation that
+resumes the same native session (both upgrade policies authorize an automatic
+rollback from the same checkpoint, Live-Upgrades.md OD-11); see
+[Live-Upgrades.md § Version transitions are a light profile transition](Live-Upgrades.md#version-transitions-are-a-light-profile-transition).
 
 An in-place transition always uses the current durable head. Rewriting an
 existing session from an earlier moment would make its already-recorded future
@@ -1043,6 +1315,10 @@ of an already-running current-epoch agent. Startup reconciliation remains the
 fallback if the handoff, successor, predecessor, or entire host is lost. See
 [Daemon Hot Upgrades](Daemon-Hot-Upgrades.md) and
 [Privileged Session Prerequisites](Privileged-Session-Prerequisites.md#4-daemon-crash-and-smooth-upgrade-behavior).
+A hot upgrade replaces neither runner nor agent: sessions on older agent
+executables become upgrade-pending and move, by policy, at a safe
+checkpoint, and a runner on an older build is replaced only when its agent
+restarts anyway ([Live-Upgrades.md](Live-Upgrades.md#agent-upgrades)).
 
 ## 10. Backoff, observability, and operator control
 

@@ -197,6 +197,13 @@ OPTIONS
                            the environment and the configured policy say. Use
                            it from a supervising agent that wants the review's
                            verdict as this command's exit code.
+  --shared-context-fork   ☐ Warm a single base exploration session that reads the
+                           diff, governing specs, and key source files once, then
+                           fork each selected specialist reviewer (`goal-adherence`,
+                           `security`, `architecture`, `test-integrity`, …) from
+                           that warm session via `--seed-from` so every reviewer
+                           gets a 100% prompt-cache hit on the shared context
+                           (Variant Sweep, `FM-AREQ9`).
 
 THE LOOP IS AN AH-LIB WORKFLOW
   `ah review changes` and `ah review codebase` parse and validate their flags,
@@ -577,8 +584,9 @@ ah review milestone <ID> [FILE] [OPTIONS]
 DESCRIPTION
   Review a milestone's changes and, on pass, close it. Runs the integrity +
   completion gate — `ah lint` plus the same checks as `ah milestone check`
-  (structural integrity, all deliverables `[x]`, verification criteria
-  satisfied), i.e. the `ah milestone complete` check-then-close logic — and ONLY
+  (structural integrity, all deliverables `[x]`, verification criteria and
+  per-entry specification approval satisfied), i.e. the `ah milestone complete`
+  check-then-close logic — and ONLY
   if every gate passes flips the milestone's `:status:` to `completed`. On any
   failure it exits non-zero, prints the failing gate, and leaves `:status:`
   unchanged.
@@ -589,10 +597,34 @@ DESCRIPTION
   milestone` delegates to the same mechanism as `ah milestone complete` — so the
   loop never hand-edits `:status:`.
 
+  Uses the normal layered milestone approval policy, including the explicit
+  global `--config` file, and checks the target's per-entry approvals even when
+  it is already completed. The approval gate is independent of proposed
+  diff-based review-record tracing.
+
   Auto-discovers the milestone file if FILE is omitted.
 
 OPTIONS
   --run-tests           Also run referenced tests before closing.
+
+                        NOT IMPLEMENTED: `--diff-base <REV>` (also check the
+                        milestone's review record against the diff since REV, the
+                        way `ah milestone complete --diff-base` is specified). It
+                        is planned (☐): no milestone builds it, and `ah milestone
+                        complete` does not accept it either. The binary answers
+                        `unexpected argument '--diff-base'`.
+
+                        NOT IMPLEMENTED: `--shared-context-fork` (warm a single
+                        base review session that reads the diff, the milestone's
+                        Spec Changes / governing specs, and the Key Source Files
+                        once, then fork each selected specialist reviewer —
+                        `goal-adherence`, `security`, `architecture`,
+                        `test-integrity`, … — from that warm session so every
+                        reviewer gets a 100% prompt-cache hit on the shared
+                        context; Variant Sweep). It is planned (☐) and built by
+                        FM11 of `milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org`
+                        together with the same flag of COMMON REVIEW OPTIONS. The
+                        binary answers `unexpected argument '--shared-context-fork'`.
 
 EXIT CODES
   0   Review passed; milestone status set to `completed`

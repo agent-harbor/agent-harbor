@@ -45,13 +45,14 @@ pub struct ReportAccountLimitObservations {
     pub executor_id: String,
     /// An `AccountLimitObservationsBatch` (`ah-rest-api-contract`): at most
     /// 500 observations in strictly increasing `local_seq` order, the time
-    /// the executor sent it (`sent_at_ms`, on its own clock), and its
-    /// refreshed latest rows. It names no device.
+    /// the executor sent it (`sent_at_ms`, on its own clock), its refreshed
+    /// latest rows and (milestone AL39) the credential facts of the
+    /// credentials it holds. It names no device.
     pub batch: serde_json::Value,
 }
 
 /// Server → executor: the batch is committed (or was already).
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountLimitObservationsReported {
     /// The batch's last `local_seq` (0 for a batch of refreshed rows only).
@@ -60,6 +61,11 @@ pub struct AccountLimitObservationsReported {
     /// which the executor applies to its own observations
     /// (spec § Multi-device synchronization, "Clock skew").
     pub clock_skew_ms: i64,
+    /// The optional members of the batch the server stored (`facts`;
+    /// milestone AL39), as the REST acknowledgement's `accepted` names them. A
+    /// server older than AL39 names none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accepted: Vec<String>,
 }
 
 /// Server → executor: nothing of the batch was stored.

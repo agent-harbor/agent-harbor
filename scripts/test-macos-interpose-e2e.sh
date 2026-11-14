@@ -39,8 +39,27 @@ TESTS_FAILED=0
 # CLI binary
 AH_CLI="$TARGET_ROOT/debug/ah"
 
-# Daemon socket
-DAEMON_SOCKET="${AH_FS_SNAPSHOTS_DAEMON_SOCKET:-$HOME/Library/Caches/agent-harbor/run/ah-fs-snapshots-daemon.sock}"
+# Daemon socket: an explicit AH_FS_SNAPSHOTS_DAEMON_SOCKET, else the socket
+# DaemonPaths resolves for this checkout, which is what the daemon binds and
+# what `ah sandbox` pins for its child. daemonctl prints it; `just
+# restart-daemon-dev` builds the debug one, and start-ah-fs-snapshots-daemon.sh
+# asks the same command for the socket it starts the daemon on.
+DAEMON_SOCKET="${AH_FS_SNAPSHOTS_DAEMON_SOCKET:-}"
+if [[ -z "$DAEMON_SOCKET" ]]; then
+  DAEMONCTL=""
+  for candidate in "$TARGET_ROOT/debug/ah-fs-snapshots-daemonctl" "$TARGET_ROOT/release/ah-fs-snapshots-daemonctl"; do
+    if [[ -x "$candidate" ]]; then
+      DAEMONCTL="$candidate"
+      break
+    fi
+  done
+  if [[ -z "$DAEMONCTL" ]]; then
+    echo -e "${RED}ERROR: ah-fs-snapshots-daemonctl not found in $TARGET_ROOT/{debug,release}${NC}"
+    echo "Run: just restart-daemon-dev"
+    exit 1
+  fi
+  DAEMON_SOCKET="$("$DAEMONCTL" print-socket-path)"
+fi
 
 # Helper functions
 run_test_cmd() {
@@ -100,7 +119,7 @@ export AH_MACOS_SANDBOX_APPROACH=1
 # Test 1: Basic command execution
 echo ""
 echo -e "${BLUE}[Test 1] Basic command execution${NC}"
-OUTPUT=$($AH_CLI agent sandbox -- echo "Hello from sandbox" 2>&1)
+OUTPUT=$($AH_CLI sandbox -- echo "Hello from sandbox" 2>&1)
 if echo "$OUTPUT" | grep -q "Hello from sandbox"; then
   TESTS_RUN=$((TESTS_RUN + 1))
   TESTS_PASSED=$((TESTS_PASSED + 1))
@@ -116,7 +135,7 @@ fi
 # Test 2: Exit code propagation (success)
 echo ""
 echo -e "${BLUE}[Test 2] Exit code propagation (success)${NC}"
-if $AH_CLI agent sandbox -- true 2>/dev/null; then
+if $AH_CLI sandbox -- true 2>/dev/null; then
   TESTS_RUN=$((TESTS_RUN + 1))
   TESTS_PASSED=$((TESTS_PASSED + 1))
   echo -e "${GREEN}✓ PASS${NC}"
@@ -129,7 +148,7 @@ fi
 # Test 3: Exit code propagation (failure)
 echo ""
 echo -e "${BLUE}[Test 3] Exit code propagation (failure)${NC}"
-if ! $AH_CLI agent sandbox -- false 2>/dev/null; then
+if ! $AH_CLI sandbox -- false 2>/dev/null; then
   TESTS_RUN=$((TESTS_RUN + 1))
   TESTS_PASSED=$((TESTS_PASSED + 1))
   echo -e "${GREEN}✓ PASS${NC}"
@@ -142,7 +161,7 @@ fi
 # Test 4: Working directory accessible (Git worktree mode)
 echo ""
 echo -e "${BLUE}[Test 4] Working directory accessible${NC}"
-WD_OUTPUT=$($AH_CLI agent sandbox -- pwd 2>&1)
+WD_OUTPUT=$($AH_CLI sandbox -- pwd 2>&1)
 WD_PATH=$(echo "$WD_OUTPUT" | grep -E "^/" | head -1)
 if [[ -n "$WD_PATH" ]] && [[ -d "$WD_PATH" ]]; then
   TESTS_RUN=$((TESTS_RUN + 1))
@@ -158,7 +177,7 @@ fi
 # Test 5: Filesystem isolation (cannot write to system directories)
 echo ""
 echo -e "${BLUE}[Test 5] Filesystem isolation (system write blocked)${NC}"
-if ! $AH_CLI agent sandbox -- touch /System/test.txt 2>/dev/null; then
+if ! $AH_CLI sandbox -- touch /System/test.txt 2>/dev/null; then
   TESTS_RUN=$((TESTS_RUN + 1))
   TESTS_PASSED=$((TESTS_PASSED + 1))
   echo -e "${GREEN}✓ PASS${NC}"
@@ -171,7 +190,7 @@ fi
 # Test 6: Multi-line output
 echo ""
 echo -e "${BLUE}[Test 6] Multi-line output${NC}"
-OUTPUT=$($AH_CLI agent sandbox -- bash -c 'echo line1; echo line2; echo line3' 2>&1)
+OUTPUT=$($AH_CLI sandbox -- bash -c 'echo line1; echo line2; echo line3' 2>&1)
 LINE_COUNT=$(echo "$OUTPUT" | grep -c "^line" || true)
 if [ "$LINE_COUNT" -eq 3 ]; then
   TESTS_RUN=$((TESTS_RUN + 1))
@@ -204,7 +223,7 @@ else
   echo ""
   echo "To debug failures:"
   echo "  1. Check daemon logs: just logs-daemon-dev"
-  echo "  2. Run individual test manually: $AH_CLI agent sandbox --use-macos-approach-1 -- <command>"
+  echo "  2. Run individual test manually: $AH_CLI sandbox --use-macos-approach-1 -- <command>"
   echo "  3. Verify daemon is running: pgrep -f ah-fs-snapshots-daemon"
   exit 1
 fi

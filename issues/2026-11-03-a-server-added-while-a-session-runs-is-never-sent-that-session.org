@@ -1,0 +1,112 @@
+#+TITLE: A server added to the catalog while a session runs is never sent that session, and nothing says so
+
+* Issue
+  :PROPERTIES:
+  :status: fixed (live sessions); ended sessions need a product decision
+  :recorded: 2026-11-03
+  :observed_in: agent-harbor @ 2abe089055 (agents)
+  :area: crates/ah-server/src/direct_upstream.rs (=DirectUpstream::session_started=, =run_upload_worker=), crates/ah-server/src/server_pool.rs (=ServerConnectionPool::reconcile=), specs/Auto-Daemonization.md AD-AREQ1, AD-AREQ5
+  :END:
+
+* Observed
+
+  The daemon decides which servers a session is owed to once, when the
+  session's recorder connects: =DirectUpstream::session_started= writes an
+  outbox (=<recordings>/<session>/upstream/<server>.json=) for each server
+  the connection pool lists *at that moment*. A server's upload worker
+  sends only sessions that have an outbox for it; a session with none is
+  skipped with =continue=, and nothing is logged.
+
+  So a server that joins the pool after a session started — =ah servers
+  add=, re-enabling a disabled entry, or any catalog edit the pool's
+  periodic re-read picks up — is never sent the sessions already running,
+  for as long as they run and after they end. Only sessions that start
+  afterwards reach it.
+
+  The minimized reproduction, in =crates/ah-server/tests/direct_upstream_m20.rs=:
+
+  - =a_server_added_while_a_session_runs_is_sent_that_session= (ignored
+    until this is fixed): an empty pool, =session_started("s-early")=, then
+    =pool.reconcile= adds the server =late=. The stand-in server receives no
+    registration within 20 s. Run it with
+    =just test-rust-package-focused ah-server --run-ignored only a_server_added_while_a_session_runs=.
+  - =a_live_session_a_later_server_is_not_owed_is_reported_once= pins the
+    WARN =upstream_session_not_owed session_id=s-early server=late= that the
+    same change adds, so the skip is at least visible in the daemon log.
+
+  The catalog is read synchronously at daemon start
+  (=crates/ah-cli/src/daemon/server_pool.rs= =start=), before the recorder
+  aggregator exists, so a daemon restart does not trigger this; adding or
+  enabling a server while sessions run does.
+
+* Expected
+
+  specs/Auto-Daemonization.md AD-AREQ1: "The daemon makes the session known
+  to each upstream server this machine is connected to"; AD-AREQ5: each
+  server is served alike. Neither has an exception for a server added later,
+  and AD-AREQ2 says a session must not be "missing from the server forever
+  because it started at the wrong moment".
+
+  Proposed: a server's upload worker treats a live session it holds no
+  outbox for as owed to it (creates the outbox), as =session_started= would
+  have; whether an *ended* session is also sent to a server added after it
+  ended is a product decision (it is not live work, and the operator may not
+  want history replayed into a newly added server).
+
+* Evidence
+
+  - =direct_upstream.rs= =session_started=: iterates =self.inner.pool.status()=.
+  - =direct_upstream.rs= =run_upload_worker=: =let Some(outbox) = read_outbox(...) else { continue; }=.
+  - The two tests above.
+
+* Related
+
+  - =issues/2026-10-27-a-session-launched-directly-on-a-fleet-host-never-reaches-the-fleet-hub.org=
+    (the feature this path implements).
+  - =specs/Fleet-Observability.md= (the =upstream_session_owed= and
+    =upstream_session_not_owed= events).
+
+* Resolution
+
+  Fixed for live sessions by cb956baf6a (fix(direct-sessions): send a
+  running session to a server added while it runs).
+
+  - Each server's upload worker claims, at the top of every pass, every
+    live session it holds no outbox for, before it checks the server is
+    online and before it pays any session. It creates the outbox
+    =session_started= would have written, under the same =live= lock, and
+    never replaces one that exists, settled or not. It logs INFO
+    =upstream_session_owed_late= once per session and server. An outbox
+    that could not be written at the session's start is retried the same
+    way.
+  - A server that is down when it is added still claims the running
+    sessions, so it is sent them when it comes up, even if they have ended
+    by then. specs/Auto-Daemonization.md step 0 now says a server added
+    while the session runs is owed it from then on.
+  - =a_server_added_while_a_session_runs_is_sent_that_session= is no longer
+    ignored. The tests in =crates/ah-server/tests/direct_upstream_m20.rs=
+    also cover:
+    - the claim being logged once;
+    - a server that is down until the session ended;
+    - a claim while an earlier session's uploads keep failing;
+    - a server removed and added again keeping its settled outbox;
+    - an ended session not being sent.
+
+  Left open:
+  - *Product decision (not made here):* should a server added after a
+    session ended be sent that session? Today it is not. It is D16 in
+    specs/Fleet-Observability.md § 7, with its options. While the
+    session is still tracked (it still owes another server), the worker
+    logs WARN =upstream_session_not_owed= for it once. A session already
+    settled everywhere is skipped without a log.
+  - The "ended" call is made at the new server's worker's first pass,
+    about 1.5 s after it joins. A session that ends inside that window
+    counts as ended before the server joined.
+  - After a daemon restart, sessions that =scan_owed= recovers are not live
+    until their recorder reconnects. A server added across the restart
+    logs =upstream_session_not_owed= for them meanwhile, and then
+    =session_started= makes them owed and sends them. Nothing is lost, but
+    that WARN is wrong.
+  - Outbox creation is now blocking file I/O under the =live= lock, and
+    each pass reads one outbox per live session per server, including
+    while the server is down.

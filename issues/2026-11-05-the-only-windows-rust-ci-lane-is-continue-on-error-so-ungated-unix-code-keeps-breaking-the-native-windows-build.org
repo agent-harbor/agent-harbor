@@ -1,0 +1,134 @@
+#+TITLE: The only CI job that compiles the Windows test targets is continue-on-error, so ungated Unix code keeps breaking the native Windows build
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-05
+  :observed_in: agent-harbor @ c26d46d7a, bb605c407 and b0894a68c (agents), native Windows =cargo check --workspace --all-targets=
+  :area: =.github/workflows/ci.yml= (=test-rust-windows=, =build-electron-windows=); the =agents= branch policy (no CI on =agents=)
+  :owner: the team (a CI policy decision; this issue changes no workflow)
+  :END:
+
+* Observed
+
+  Code that uses Unix-only items with no =cfg= gate reaches =agents= again
+  and again, and the native Windows build stays broken until someone runs a
+  Windows build by hand. CI does not report it. Thirteen such breaks are
+  recorded since 2026-10-25. Each one is listed with the commit that brought
+  in the broken item:
+
+  | # | Target                     | Broken item                                                                                    | Introduced by | Fixed by  |
+  |---+----------------------------+------------------------------------------------------------------------------------------------+---------------+-----------|
+  | 1 | ah-cli lib                 | =launch_wait.rs= types its signals with =libc=, a Unix-only dependency                          | 7f6b51a82d9   | 9a1e79456 |
+  | 2 | ah-tui lib                 | =session_safety.rs= serves the headless gate on a Unix socket                                  | 9d9e27cca62   | 9a1e79456 |
+  | 3 | ah-cli lib                 | the GuiAssert desktop session calls a linux/macos-only artifacts-dir helper                    | 4abd4f75b16   | 9a1e79456 |
+  | 4 | ah-cli lib                 | =detach.rs= =write_runner_env_file= uses =OpenOptionsExt::mode=                                | 03e88e29f     | 65cdd2b43 |
+  | 5 | ah-cli lib tests           | =task.rs= =integration_test_agent_start_fs_snapshots= calls the =cfg(unix)= =OwnedZfsTestDataset= | 2307a385f     | 65cdd2b43 |
+  | 6 | ah-server lib tests        | =rpc/server.rs= =session_subscription_tests= uses =tokio::net::UnixStream::pair=               | ed118342f     | 65cdd2b43 |
+  | 7 | ah-command-trace-e2e-tests | =shim_injection_smoke= calls =cfg(unix)= helpers from a test compiled everywhere              | 6f9257bce     | 65cdd2b43 |
+  | 8 | ah-command-trace-client lib | =owned_fd= formats =SocketHandle= (a =*mut c_void= on Windows) with ={}=                      | 788872cd6     | 577d91d62 |
+  | 9 | ah-core test resident_autostart | the installer test's =LinuxSymlink= case calls =std::os::unix::fs::symlink=             | 0627f3c9f     | 577d91d62 |
+  | 10 | ah-cli test enabled_practices_ep3 | the launch helper (=Launcher=) calls the =cfg(unix)= =ah_test_process_tree::write_executable= | 930aaa220 | 67afc1d43 |
+  | 11 | ah-mux-ah lib | =pane.rs= calls =warn!= (imported only on Unix) and reads the =cfg(unix)= field =AhPane::child= | 79b91fe4b | 31c7a1700 |
+  | 12 | ah-cli lib | =session_priority.rs= =of_stop_signal= types its signal =libc::c_int=, a Unix-only dependency | 07f931b5d | 31c7a1700 |
+  | 13 | ah-cli lib tests | =test_run_binding.rs= test calls the Unix-only =process_start_secs= and runs =ps= | ec7132b9b | 31c7a1700 |
+
+  Rows 1 to 3 are the issues of 2026-10-25 (see Related). Rows 4 to 7 are
+  the W1 batch of 2026-11-05: on c26d46d7a, a native Windows
+  =cargo check --workspace --all-targets= failed with 13 errors in those
+  four targets. Because the ah-cli lib was one of them, none of the crates
+  that depend on it was checked. Rows 8 and 9 landed on =agents= between
+  2026-11-04 and the morning of 2026-11-05, while W1 was being reviewed.
+  They were found each time W1 was rebased onto a newer =agents=. Row 8
+  stopped every crate that depends on the trace client from being checked.
+  Rows 2 and 8 are in libraries that much of the workspace depends on.
+  Row 10 landed on =agents= on 2026-11-06 and was found when Batch K2c-1 was
+  integrated: =cargo check -p ah-cli --tests= on Windows stopped at
+  =crates/ah-cli/tests/enabled_practices_ep3.rs:401= with E0425 (cannot find
+  function =write_executable= in crate =ah_test_process_tree=, a
+  =#![cfg(unix)]= crate). The three launch cells were already =cfg(unix)=;
+  the helper they share was not.
+  Rows 11 to 13 landed between 2026-11-08 and 2026-11-10 and were found
+  when K2c-1 was rebased onto a newer =agents= on 2026-11-11. Row 11
+  stopped the native check in the =ah-mux-ah= library (E0609, no field
+  =child= on =&AhPane=, and =warn!= not in scope), so =ah-cli= and every
+  crate that depends on the multiplexer went unchecked; with it fixed, rows
+  12 (E0433, =libc= not found) and 13 (E0425) stopped the =ah-cli= library
+  and its unit tests.
+
+  The table lists only the breaks recorded in an issue or found by W1. In
+  the same window, six other commits each restored the Windows build or its
+  clippy run after more ungated items: 9a1e79456 (some twenty items besides
+  rows 1 to 3), db746d075, feee7cfa6, f44c5a034, d2edaf86e and 65120c5e4.
+
+  Nothing in CI fails on any of them:
+
+  - *=agents= has no CI.* =ci.yml= runs on pull requests into =dev=, on
+    the merge queue and on =workflow_dispatch= only ("`agents` Has No CI:
+    Local Gates Only", operator decision 2026-09-29). A break is first seen
+    by CI at promotion, often days after it landed.
+  - *The Windows test lane cannot fail a run.* =test-rust-windows= (line
+    1862) is the only job that compiles the workspace's test targets for
+    Windows, and it is =continue-on-error: true= (line 1867). Its shards
+    have also not reached their test-binary build in a month: the Playwright
+    install ahead of it never completed (issue of 2026-10-10; b5e90e0bf
+    bounds and caches that step). So even its non-blocking signal has not
+    been produced.
+  - *The Windows packaging job sees only part of it.* =build-electron-windows=
+    (line 1625) is not continue-on-error, but its =just build-cli-windows-x64=
+    is a =cargo build --release= of a few packages. It compiles no test
+    target, so it cannot see rows 5 to 7 or 9. It would see the library breaks
+    (rows 1 to 4 and 8) only at promotion, and only after yarn, the WebUI
+    build and the voice models are set up.
+  - *The local gates run on the committer's host.* The pre-commit clippy
+    hook compiles only the host's =cfg=. On a Linux or macOS host the
+    =cfg(unix)= items exist, so each of the nine passes it there.
+
+* Expected
+
+  A Windows build break fails CI. Proposed: a *required* Windows job (no
+  =continue-on-error=) that runs only
+  =cargo check --workspace --all-targets= (or the hook-exact
+  =cargo clippy --workspace --all-targets -- -D warnings=). It runs no tests
+  and needs no Playwright, yarn or voice-model setup, which are the steps
+  that have kept the Windows shards from reaching their build. A check of the
+  test targets needs no test run.
+
+  At minimum it runs where =ci.yml= already runs: promotion PRs into =dev=
+  and the merge queue. Because =agents= has no CI, the team may also want it
+  on a schedule against =agents=, so a break is reported within a day rather
+  than at promotion. Whether and where to add it is the team's decision. This
+  issue does not change =ci.yml=.
+
+* Evidence
+
+  - =grep -n 'test-rust-windows:\|build-electron-windows:\|continue-on-error: true' .github/workflows/ci.yml=
+    prints 1625, 1862 and 1867 (and 1538, the warning-only editor benchmarks).
+  - =ci.yml= =on:= (lines 22 to 40): =workflow_dispatch=, =pull_request=
+    into =dev=, =merge_group=; no =push=.
+  - =git log -S '.mode(0o600)' -- crates/ah-cli/src/detach.rs=,
+    =git log -S 'OwnedZfsTestDataset::create' -- crates/ah-cli/src/task.rs=,
+    =git log -S 'UnixStream::pair' -- crates/ah-server/src/rpc/server.rs= and
+    =git log -S 'fn run_helper_without_socket' -- crates/ah-command-trace-e2e-tests/tests/shim_injection_smoke.rs=
+    name 03e88e29f, 2307a385f, ed118342f and 6f9257bce. Rows 1 to 3 take
+    their commits from the issues of 2026-10-25.
+  - Row 8: on bb605c407 with the W1 fix applied, the native Windows check
+    stops at =crates/ah-command-trace-client/src/lib.rs:396= with E0277
+    (=*mut c_void= doesn't implement =Display=). =git log -S "descriptor {}
+    was closed" -- crates/ah-command-trace-client/src/lib.rs= names
+    788872cd6, which added the line, and 577d91d62, which removed it.
+  - Row 9: on b0894a68c with the W1 fix applied, the check stops at
+    =crates/ah-core/tests/resident_autostart.rs:1235= with E0433 (could not
+    find =unix= in =os=). =git log -S 'std::os::unix::fs::symlink(&store'
+    -- crates/ah-core/tests/resident_autostart.rs= names 0627f3c9f.
+  - =git log --grep='fix(windows)' --fixed-strings --since=2026-10-25=
+    lists the six restore-the-Windows-build commits named above, after the
+    two of this batch (65cdd2b43, 577d91d62).
+
+* Related
+
+  - issues/2026-10-10-windows-ci-test-shards-never-reach-their-test-step.org
+  - issues/2026-10-29-the-promotion-pr-is-the-first-ci-these-126-commits-have-seen.org
+  - issues/2026-10-25-ah-cli-launch-wait-uses-libc-types-on-windows-where-libc-is-not-a-dependency.org
+  - issues/2026-10-25-ah-tui-session-safety-uses-unix-sockets-ungated-and-breaks-the-windows-build.org
+  - issues/2026-10-25-the-guiassert-desktop-session-calls-an-artifacts-dir-helper-that-does-not-exist-on-windows.org

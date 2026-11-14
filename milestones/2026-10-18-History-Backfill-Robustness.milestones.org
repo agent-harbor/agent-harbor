@@ -823,7 +823,7 @@ Details: ah chat-history status --details
 
 - /Done or superseded (2026-10-25):/ phase 2 landed on =agents= (=9ab4047412=). The operator run of the repair procedure, the Gemini and Grok email-change issue and spec §10 questions 8 to 11 are superseded by HBR8 (accounts keyed by provider account id); see HBR8.
 - The =login-session= half of =e2e_replacing_a_session_clears_the_recorded_email= runs where the Linux login harness is available. The clearing stays under HBR8.
-- =backfill_names_stale_session_to_refresh= (HBR2) fails at =6e0365aaaf= too, since =52fe58a750= refuses its Google session cookies on push as device-bound; not caused by HBR7 (issues/2026-10-23-backfill-stale-session-test-pushes-google-cookies-the-sync-policy-refuses.org).
+- =backfill_names_stale_session_to_refresh= (HBR2) fails at =6e0365aaaf= too, since =52fe58a750= refuses its Google session cookies on push as device-bound; not caused by HBR7 (issues/2026-10-23-the-chat-history-stale-session-test-pushes-a-google-profile-the-m21-sync-policy-refuses.org).
 
 ** HBR8: Accounts keyed by provider id
 :PROPERTIES:

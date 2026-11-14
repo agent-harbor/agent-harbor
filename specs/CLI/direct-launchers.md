@@ -33,6 +33,7 @@ SUPPORTED AGENTS
   ah gemini      Google Gemini
   ah goose       Goose
   ah grok        Grok Build
+  ah muse        Muse Code
   ah amp         Sourcegraph Amp
   ah cursor      Cursor CLI (alias: ah cursor-agent, ah cursor-cli)
   ah opencode    OpenCode
@@ -116,6 +117,29 @@ COMMON OPTIONS
   --llm-api-key <KEY>     API key for custom LLM API
   --non-interactive       Single-turn execution mode
   --cwd <PATH>            Working directory
+  --server <NAME|URL>     Start the session on this server instead of on this
+                           machine: a `[servers.<name>]` catalog name or a URL,
+                           resolved and authenticated exactly as for
+                           `ah agent start --server` (stored `ah login`
+                           session, else the catalog entry's API key). With
+                           `--executor <ID>` or `--requires <FEATURE>` the
+                           server places it on an enrolled executor
+                           (Self-Hosted-Fleet.md §3.4). The launch is one REST
+                           call: nothing is recorded, detached or provisioned
+                           here, and arguments after `--` are refused.
+                           `--api-base-url` wins when both are given. `ah
+                           session new` takes the same flag.
+  --executor <ID>         Run on this executor (as `ah executor list` names it)
+  --requires <FEATURE[@REQ]>  Run on an executor advertising the feature;
+                           repeatable; needs a server
+  --description <TEXT>    One-line description of the session (at most 200
+                           characters, no control characters), shown by
+                           `ah session list` and `show` here and on the servers
+                           this machine's daemon registers the session with,
+                           where it identifies the session in place of the
+                           working directory they never learn
+                           ([session.md](session.md#ah-session-new)). None by
+                           default; nothing derives one.
   --mcp-config <PATH>     Path to MCP configuration file (JSON)
   --detach                Start the agent in a detached child, print its
                            coordinates and return immediately. The printed id is
@@ -137,6 +161,11 @@ COMMON OPTIONS
                            sub-session". The flag exists so a caller can force
                            the foreground over an `AH_DETACH_AGENTS` or
                            `agents.detach` that says otherwise.
+                           A recorded foreground launch assembles its session
+                           report and publishes `session.finished` exactly as a
+                           detached one does, so `ah session report <id>`
+                           answers for it from the moment it starts
+                           ([session.md](session.md#ah-session-report)).
 
   Sandbox (enabled by default):
   --no-sandbox            Disable sandbox (agent runs directly on host)
@@ -146,6 +175,43 @@ COMMON OPTIONS
   --allow-vms <BOOL>     Allow VM workloads in sandbox (default: true)
   --allow-kvm <BOOL>      Allow KVM access in sandbox
                           (default: true on Linux hosts where /dev/kvm exists)
+
+  Working copy, HOME and recording (see "Host-home launches" below):
+  --working-copy <MODE>   Where the agent works: `in-place` (default: the
+                          current checkout, no isolation), `auto` (also
+                          spelled `isolated`: a CoW overlay, else a worktree,
+                          never in place), `cow-overlay` or `worktree`.
+                          `--from-snapshot`, `--starting-point` and an
+                          isolated `--branch` provision an isolated copy.
+  --fs-snapshots <PROVIDER>
+                          Snapshot provider: `auto` (default: ZFS, Btrfs,
+                          AgentHarborFS, then Git, for preparing an isolated
+                          working copy), `zfs`, `btrfs`, `agentharborfs` (or
+                          its `-fuse`, `-interpose`, `-fskit` backends),
+                          `git`, or `disable`. Naming a provider also turns
+                          on continuous snapshots (one after every
+                          file-changing tool call), which are otherwise off;
+                          `auto` does not. `disable` takes no snapshots at
+                          all and, with `--working-copy in-place`, prepares
+                          nothing.
+  --home-isolation <MODE> Whose HOME the agent runs with: `isolated`
+                          (default: a HOME Agent Harbor manages under
+                          AH_HOME) or `host` (the caller's own HOME, with
+                          the agent's own login and settings; a stored
+                          account is projected without writing it — see
+                          `--account` — and needs `--no-sandbox`).
+  --no-record             Run the agent without the AHR recorder, so with no
+                          recording, no session viewer and no login-prompt
+                          or silence watch (§"One-shot launches fail fast").
+  --no-viewer             Record headless: the session is recorded, but the
+                          viewer is not drawn on the terminal. The viewer is
+                          also left out with `--non-interactive`, in a
+                          detached run, and when there is no terminal.
+  --no-monitoring         Turn off Agent Harbor's monitoring: live
+                          anti-halting supervision, request capture and the
+                          token usage derived from it, command-trace
+                          snapshots and the task-manager socket. Launch and
+                          recording are kept.
 
   Web & Research:
   --web                   Enable web search capabilities
@@ -175,6 +241,16 @@ COMMON OPTIONS
                           option value, layered over the resolved scope options
                           for this one task and validated against the manifest's
                           `[[options]]` schema.
+                          Naming a SaaS connector (`category = "saas-connector"`,
+                          e.g. `stripe-finance`) or a department preset
+                          (`category = "department-preset"`, e.g. `finance-suite`,
+                          `marketing-suite`, `legal-suite`) also enables its
+                          transitive `depends_on` Extensions, in a stable order
+                          and without duplicates; an unknown name or a missing
+                          dependency is refused before anything is materialized,
+                          listing the known Extensions
+                          (Department-SaaS-Connectors.md). Also accepted by
+                          `ah agent start` and `ah task create`.
   --without <EXTENSION>   Remove a named Extension for this launch (repeatable);
                           removals always win. Also accepted by `ah agent start`.
   --role-with <ROLE>:<EXTENSION>[:KEY=VALUE]
@@ -212,11 +288,23 @@ EXAMPLES
   # Pass extra flags to the underlying Codex CLI
   ah codex "Refactor the parser" -- --full-auto
 
+  # A host-home launch (the `ai --ah-lite` composition): the current
+  # checkout, the caller's own HOME and login, recorded, no sandbox
+  ah claude --no-sandbox --working-copy in-place --fs-snapshots disable \
+    --home-isolation host
+
+  # The same, one-shot, on a stored account
+  ah codex --no-sandbox --working-copy in-place --fs-snapshots disable \
+    --home-isolation host --account work -- exec "Summarize the diff"
+
   # Launch Claude with the figma-wireframing Extension for this task only
   ah claude --with figma-wireframing "Wireframe the pricing page"
 
   # Set a per-task option value on an Extension for this launch
   ah claude --with repo-stats:window=90d "Summarize this quarter's throughput"
+
+  # Enable a whole department stack (the preset and its connectors)
+  ah claude --with finance-suite "Reconcile October Stripe payouts"
 
   # Give the reviewer role its own Extension for this launch
   ah claude --role-with reviewer:spec-review "Implement and review the change"
@@ -241,13 +329,18 @@ non-interactively (`-p`, `exec`, `run`). The argument each agent receives:
 | `ah agy`      | `--dangerously-skip-permissions`             |
 | `ah codex`    | `--dangerously-bypass-approvals-and-sandbox` |
 | `ah grok`     | `--always-approve`                           |
+| `ah muse`     | `--approval-mode never --disable-sandbox`    |
 | `ah amp`      | `--dangerously-allow-all`                    |
 | `ah opencode` | none                                         |
 
 OpenCode gets no bypass argument from Agent Harbor: its default permission
 set already allows its tools, and an operator who wants its `--auto` passes it
 after `--`. Grok also gets `--always-approve` when launched non-interactively
-under a sandbox.
+under a sandbox. Muse also gets `--approval-judge off` (its LLM approval judge
+would otherwise settle approvals Agent Harbor never sees) and
+`--trust-workspace` (for this run only); its `--llm-api` becomes Muse's
+`--base-url`, its key travels only as `META_API_KEY`, and it always runs in a
+synthetic HOME ([Muse.md](../3rd-Party-Agents/Muse.md)).
 
 The bypass appears on the agent's argv exactly once. When the arguments after
 `--` already contain the same argument (`--flag` or `--flag=value`, before any
@@ -276,10 +369,10 @@ and `ah code` follow the same rule.
   environment convention belongs only to `ah agent start --agent-flags`, which
   is unchanged.
 - **Model.** When these arguments already choose the model, Agent Harbor adds no
-  model argument of its own: neither the policy default
-  ([Configuration.md](../Configuration.md) §"Quality-first model defaults")
-  nor an explicit `--model`, which would put two conflicting model arguments on
-  one argv (a warning is logged). An argument chooses the model when, before
+  model argument of its own, neither a default nor an explicit `--model`, which
+  would put two conflicting model arguments on one argv (a warning is logged).
+  With no model requested at all, Agent Harbor adds none and the agent chooses
+  ([Model-Selection.md](../Model-Selection.md)). An argument chooses the model when, before
   any inner `--`, it is the agent's model option — `--model <m>` or
   `--model=<m>`; also `-m <m>`, `-m=<m>` or `-m<m>` for Codex, Gemini CLI, Qwen
   Code, Grok and OpenCode, whose CLIs define `-m` — or, for Codex, a
@@ -296,6 +389,101 @@ and `ah code` follow the same rule.
   provisioned rather than run without them. The refusal states the count of
   arguments, not their text, since they may hold a credential.
 
+### Host-home launches
+
+A **host-home launch** runs an agent the way the operator would run it
+without Agent Harbor, in the same checkout and with the same login, while
+Agent Harbor still records and supervises it. The fleet's `ai --ah-lite`
+wrapper (in the operator's dotfiles, not part of Agent Harbor) is this
+composition:
+
+```text
+ah <agent> --no-sandbox --working-copy in-place --fs-snapshots disable \
+  --home-isolation host [--account <NAME>] -- <the agent's own arguments>
+```
+
+Each flag, and what the launch keeps:
+
+- **`--no-sandbox`** — the agent runs directly on the host. Its own
+  permission prompts are still bypassed (§"Permission posture").
+- **`--working-copy in-place`** (the default for direct launchers) and
+  **`--fs-snapshots disable`** — the agent works in the current checkout, and
+  Agent Harbor prepares no workspace and takes no snapshot of any kind, so
+  nothing is created next to the checkout and nothing is left to clean up.
+  No snapshot hook is installed (the turn-boundary hooks that only notify the
+  recorder stay), and the agent's environment carries
+  `AH_CONTINUOUS_SNAPSHOTS=off`, so even a snapshot hook an older build left
+  in the agent's settings takes nothing
+  ([FS-Snapshots-Overview.md § Continuous snapshots are opt-in](../FS-Snapshots/FS-Snapshots-Overview.md#continuous-snapshots-are-opt-in)).
+- **`--home-isolation host`** — the agent runs with the caller's own HOME:
+  its own configuration, history and login, exactly as when it is run
+  directly. Without `--account`, the launch chooses among the agent's active
+  stored accounts by the selection policy (`--accounts-strategy`, `balanced`,
+  which `auto` also names, unless configured otherwise) or, with none, keeps the agent's own login; it
+  never prompts for an account. A stored account (named with `--account`, or
+  chosen) is projected through the agent's own carrier without writing the
+  caller's HOME, and the projection is removed when the launch ends (a
+  sandboxed host-home launch with a stored account is refused: add
+  `--no-sandbox` or use `--home-isolation isolated`)
+  ([Credentials-Management.md § Stored accounts with the host HOME](../Credentials-Management.md#stored-accounts-with-the-host-home)).
+- **After `--`** — the agent's own arguments, verbatim
+  (§"Arguments after `--`"). `-p hi` (Claude Code, agy, Grok), `exec hi`
+  (Codex), `run hi` (OpenCode) and `-x hi` (Amp) make it a one-shot launch
+  (§"One-shot launches fail fast", §"One-shot launches end after the
+  answer").
+
+What stays on by default: AHR recording (`--no-record` turns it off), the
+session viewer when there is a terminal (`--no-viewer`, see below), request
+capture and anti-halting monitoring (`--no-monitoring`), and, when
+`[llm-proxy] url` is configured, the remote LLM proxy (§"Remote LLM proxy").
+The composition is verified for Claude Code, Codex, Grok, agy, OpenCode and
+Amp by `host_home_launch_composition_matrix`
+(`crates/ah-command-trace-e2e-tests/tests/host_home_credential_capture.rs`).
+
+### The session viewer
+
+A recorded launch with a terminal, and without `--non-interactive` or
+`--no-viewer`, shows the agent's own TUI inside the session viewer, with
+Agent Harbor's status bar at the bottom
+([Session-Viewer-Status-Bar.md](../Session-Viewer-Status-Bar.md)), which names
+the leader key that reaches Agent Harbor's commands
+(`Ctrl+6 to execute AH commands`). With
+`--no-viewer`, or with no terminal, the session is recorded headless and the
+agent's TUI draws on the terminal directly.
+
+The viewer is the agent's terminal first
+([ah-agent-record.md § Keys in the live recorder](../ah-agent-record.md)):
+
+- **Every key goes to the agent unless it follows the leader**
+  (`keys:ah-leader`, default `Ctrl+6`;
+  [ah-agent-record.md §6.0.5](../ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder)),
+  among them `Enter` (it confirms the agent's dialogs and submits its prompt),
+  the arrows, `Tab`, `Ctrl+C`, `?`, the function keys and pasted text. The
+  leader followed by `?` opens a command palette listing every Agent Harbor
+  command; the leader twice writes one leader (0x1E) to the agent.
+- **`Esc` is always the agent's** while the agent runs, every press, so the
+  agent's own `Esc` behaviour applies: interrupt a turn, close a dialog or a
+  startup review, and Claude Code's and Codex's own double-`Esc` gestures.
+  Agent Harbor shows no "press again" prompt. The viewer keeps `Esc` only to
+  dismiss its own instruction overlay or end a search while one is open, and
+  after the agent has exited, when `Esc` closes the viewer.
+- **Leader `F10`** (`keys:close-session-to-dashboard`) closes the session: it
+  stops the agent, ends the viewer and, inside the Agent Harbor tmux layout,
+  switches to the dashboard.
+- **Leader `F1`** (`keys:focus-dashboard`) switches to the dashboard inside the
+  Agent Harbor tmux layout without stopping the agent.
+- The viewer's scrolling (`PgUp`/`PgDn`), search, view switch (`F4`) and its
+  other bindings ([TUI-Keyboard-Shortcuts.md](../TUI-Keyboard-Shortcuts.md))
+  follow the leader too.
+- **The mouse** reaches the agent when the agent tracks it (the wheel then
+  scrolls Claude Code's own UI); otherwise it is the outer terminal's (tmux
+  copy mode, the emulator's scrollback and selection).
+
+When an agent leaves the alternate screen, the viewer redraws the main
+screen the agent returns to, so a screen the agent showed only on the
+alternate screen (agy's "You are currently not signed in" interstitial while
+it signs in) does not stay above its session.
+
 ### One-shot launches fail fast
 
 A **one-shot launch** takes one prompt, prints one answer and exits, with
@@ -309,6 +497,7 @@ one-shot mode (before any inner `--`):
 | `ah opencode` | `run`                       |
 | `ah claude`   | `-p`, `--print`             |
 | `ah grok`     | `-p`, `--single`            |
+| `ah muse`     | `exec`                      |
 | `ah agy`      | `-p`, `--print`, `--prompt` |
 | `ah amp`      | `-x`, `--execute`           |
 
@@ -440,6 +629,17 @@ caller's result:
   injection of queued events.
 - The notification hook stays: it adds context to a tool call of the running
   turn and starts nothing.
+- No terminal handling on a stdout that is not a terminal. What the headless
+  recorder does to its copy of the agent's output is for a terminal,
+  normally a tmux pane ([ah-agent-record.md § 7.2](../ah-agent-record.md),
+  "Alternate screen in the headless mirror"): the emulated alternate-screen
+  switches, and, once the agent has ended, the restore of the terminal's
+  modes (leave the alternate screen, mouse tracking off, full scrolling
+  region) and the re-dump of a full-screen agent's frames. On a pipe or a
+  file these would be bytes in and after the answer, so there the caller
+  gets the agent's bytes unchanged and nothing after them. Verified by
+  `one_shot_launch_on_a_pipe_writes_only_the_agents_bytes`
+  (`crates/ah-command-trace-e2e-tests/tests/host_home_credential_capture.rs`).
 
 The live Anti-Halting Monitor still supervises the commands the agent runs;
 its conclusions reach a one-shot launch only through the hook. This applies
@@ -522,6 +722,38 @@ opens the proxy's capture session before the recorder starts: the recording's
 (never the device token), and the launched agent's requests are logged under
 it on the proxy. A launch the proxy cannot serve fails before anything is
 recorded or started.
+
+What an operator sees of it, beyond the agent answering on the proxy's
+account:
+
+- **A server or proxy unreachable for a moment** does not fail the launch. A
+  call to the Agent Harbor server or the proxy that fails while connecting
+  (refused, reset, timed out, unreachable, or a failed name lookup) is
+  repeated after 250 ms, 500 ms, 1 s and 2 s, at most 3.75 s for the whole
+  launch. TLS failures and every answer of the server or the proxy are not
+  repeated. When the budget is spent the launch fails with the usual
+  diagnostic plus "(retried 4 times over 3.75 s as a transient connection
+  failure)"
+  ([Remote-LLM-Proxy-Launch.md § Transient connection failures](../Remote-LLM-Proxy-Launch.md#transient-connection-failures-decision-q103)).
+- **Claude Code** on a subscription account the proxy holds (a claude.ai
+  login or a setup token) runs as a subscription session: no "API Usage
+  Billing" label, no notice that claude.ai connectors are disabled, and no
+  "Do you want to use this API key?" question
+  ([3rd-Party-Agents/Claude-Code.md](../3rd-Party-Agents/Claude-Code.md),
+  decision Q99).
+- **Codex** on a login the proxy holds runs in a session-scoped `CODEX_HOME`;
+  the hooks the operator already trusted in their own Codex home stay
+  trusted there, so Codex does not open its "Hooks need review" screen for
+  them (an isolated launch's managed Codex home carries the same trust).
+  Nothing is written to the operator's `config.toml`
+  ([3rd-Party-Agents/Codex.md § Hook trust follows a relocated `CODEX_HOME`](../3rd-Party-Agents/Codex.md#hook-trust-follows-a-relocated-codex_home)).
+- **OpenCode** runs a model of the provider of the account the proxy
+  selected (`openai` for a held ChatGPT login, `xai` for SuperGrok), unless a
+  model is chosen explicitly (`--model`, or `--model`/`-m` after `--`) or
+  OpenCode's own choice is already on that provider. Nothing is written to
+  OpenCode's configuration
+  ([3rd-Party-Agents/OpenCode.md](../3rd-Party-Agents/OpenCode.md), decision
+  Q106).
 
 ## 20a) Provisional Implemented Command Inventory
 

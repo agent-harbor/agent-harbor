@@ -42,9 +42,7 @@ use ah_tui::terminal::TerminalConfig;
 use ah_tui::theme::Theme;
 use ah_tui::view_model::agent_session_model::AgentSessionViewModel;
 use ah_tui::view_model::autocomplete::AutocompleteDependencies;
-use ah_tui::view_model::session_viewer_model::{
-    GutterConfig, SessionViewerMode, SessionViewerViewModel,
-};
+use ah_tui::view_model::session_viewer_model::{SessionViewerMode, SessionViewerViewModel};
 use ah_tui_multiplexer::{ViewPlacement, view_placement_for_split_mode};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -100,7 +98,6 @@ fn make_native(width: u16, height: u16) -> SessionViewerViewModel {
     SessionViewerViewModel::new(
         task_entry,
         Rc::new(RefCell::new(terminal_state)),
-        GutterConfig::default(),
         width,
         height,
         autocomplete_deps,
@@ -660,4 +657,54 @@ fn test_view_switcher_footer_click_opens_submenu() {
     assert!(matches!(outcome, SwitchMouseOutcome::Composited));
     assert!(session.view_switcher_submenu_open());
     assert!(session.compositor().needs_layer());
+}
+
+/// The follower pane is seeded with a snapshot of the native view's recorded
+/// terminal, replayed into a parser as wide as the terminal is now. Lines of
+/// the frame scrollback captured wider than that are cut to it, as the viewer
+/// draws them, so the pane has one row per held line and the screen's line
+/// stays on the row after the frame. Before, a wider line wrapped into an
+/// extra row and pushed the pane's rows down
+/// (`issues/2026-11-09-the-terminal-snapshot-replays-wrap-a-frame-scrollback-line-wider-than-the-terminal-now.org`).
+#[test]
+fn the_follower_pane_cuts_a_frame_line_wider_than_the_terminal_now() {
+    let mut session = make_session(ActiveUi::Native);
+    {
+        let mut state = session.native().recording_terminal_state.borrow_mut();
+        // A 40-column frame, `中` across column 20 in the first line and
+        // ending at it in the second, kept 40 columns wide by a full reset.
+        state.resize(40, 3);
+        state.process_data(
+            format!(
+                "{}\u{4e2d}{}\r\n{}\u{4e2d}{}\r\nshort",
+                "a".repeat(19),
+                "b".repeat(19),
+                "c".repeat(18),
+                "d".repeat(20)
+            )
+            .as_bytes(),
+        );
+        state.process_data(b"\x1bc");
+        // Now 20 columns and one row: the frame's three lines and `after`.
+        state.resize(20, 1);
+        state.process_data(b"after");
+        assert_eq!(state.total_output_lines_in_memory(), 4);
+    }
+    // Before any render the pane is 20 columns and 4 rows, one per line.
+    assert!(session.toggle_follower_pane());
+    let pane = session
+        .compositor()
+        .hosted_pane("follower:exec-1")
+        .expect("follower pane hosted");
+    let rows: Vec<String> = pane.terminal_state().parser().screen().rows(0, 20).collect();
+    assert_eq!(
+        rows,
+        [
+            "a".repeat(19),
+            format!("{}\u{4e2d}", "c".repeat(18)),
+            "short".to_string(),
+            "after".to_string(),
+        ],
+        "one pane row per held line, cut to the terminal's width now"
+    );
 }

@@ -176,8 +176,15 @@ pub enum KeyboardOperation {
     ActivateCurrentItem,
     DeleteCurrentTask,
     FocusDashboard,
+    /// Close the live recorder: stop the agent and return to the dashboard
+    /// (`specs/ah-agent-record.md` § "Keys in the live recorder"). Esc is
+    /// the agent's, so this action has a key of its own.
+    CloseSessionToDashboard,
     /// Open the Share popup for the current session (Session-Sharing M12).
     ShareSession,
+    /// Open the account limits page of the dashboard (milestone AL43;
+    /// `specs/Account-Limits-Dashboard.md` § "TUI limits page").
+    OpenAccountLimits,
 
     // Global Navigation
     /// Open the global repository switcher modal (Ctrl+R)
@@ -187,8 +194,20 @@ pub enum KeyboardOperation {
     OpenBranchSwitcher,
 
     // Context Sidebar
-    /// Toggle the context files sidebar in the agent session view (F2)
+    /// Show the context breakdown (SVSB-AREQ3): the context sidebar in the
+    /// agent session view, the breakdown popup in the native view (F2)
     ToggleContextSidebar,
+
+    /// Show the session cost popup (`specs/Session-Viewer-Status-Bar.md`
+    /// § Cost popup, SVSB-AREQ6). No default binding: the cost and
+    /// spending-rate segments' clicks and the command palette open it.
+    ShowCostBreakdown,
+
+    /// Toggle the cost popup's **Show real cost** checkbox: which figure the
+    /// status row's cost and spending rate show, persisted as
+    /// `tui.status-bar.cost` (SVSB-AREQ6). No default binding: offered in
+    /// the command palette.
+    ToggleRealCost,
 
     /// Toggle between the native session viewer TUI and the Agent Activity UI
     /// at run time (Session-Viewer-UI-Extensions M2). Bound by default to F4 and
@@ -208,6 +227,35 @@ pub enum KeyboardOperation {
     /// sandbox terminal as an `ah-mux-ah` pane on the shared compositor. Default
     /// binding Ctrl+Shift+T.
     ShowExecutionFollower,
+
+    /// The leader key of the live recorder's native view
+    /// (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ2). There every key is the
+    /// agent's; Agent Harbor's commands are reached as this key followed by the
+    /// command's own key. Default `Ctrl+^` (the control character 0x1E, typed
+    /// as `Ctrl+6`, which crossterm reports as `Char('6')` + `CONTROL`).
+    AhLeader,
+
+    /// Show the next inbox item's session, in the server's inbox order
+    /// (`specs/Agent-Activity-TUI-PRD.md` → "Inbox and Progress in the Status
+    /// Line"). Default `Alt+]`. In the live recorder it needs no leader while
+    /// an inbox source is attached (§6.0.5 LRK-AREQ7).
+    InboxNext,
+
+    /// Show the previous inbox item's session (visit history). Default `Alt+[`.
+    InboxPrev,
+
+    /// Open the session viewer's recorded-changes management modal
+    /// (`specs/Agent-Activity-TUI-PRD.md`). Default `Ctrl+Shift+S`.
+    ShowRecordedChanges,
+
+    /// Scroll the session view up / down three lines. Default `Ctrl+Up` /
+    /// `Ctrl+Down`, which tmux's `WheelUpPane`/`WheelDownPane` bindings send
+    /// to alternate-screen panes. `Ctrl+Shift+Up/Down` stay snapshot
+    /// navigation (`MoveToPreviousSnapshot` / `MoveToNextSnapshot`), which
+    /// take precedence where both match (a cursor-key matcher also accepts
+    /// Shift).
+    ScrollUpThreeLines,
+    ScrollDownThreeLines,
 
     // AH Multiplexer - Pane Operations
     MuxSplitHorizontal,
@@ -327,13 +375,23 @@ impl KeyboardOperation {
             KeyboardOperation::ActivateCurrentItem => "shortcut-activate-current-item",
             KeyboardOperation::DeleteCurrentTask => "shortcut-delete-current-task",
             KeyboardOperation::ShareSession => "shortcut-share-session",
+            KeyboardOperation::OpenAccountLimits => "shortcut-open-account-limits",
             KeyboardOperation::FocusDashboard => "shortcut-focus-dashboard",
+            KeyboardOperation::CloseSessionToDashboard => "shortcut-close-session-to-dashboard",
             KeyboardOperation::OpenRepositorySwitcher => "shortcut-open-repository-switcher",
             KeyboardOperation::OpenBranchSwitcher => "shortcut-open-branch-switcher",
             KeyboardOperation::ToggleContextSidebar => "shortcut-toggle-context-sidebar",
+            KeyboardOperation::ShowCostBreakdown => "shortcut-show-cost-breakdown",
+            KeyboardOperation::ToggleRealCost => "shortcut-toggle-real-cost",
             KeyboardOperation::ToggleAgentActivityUi => "shortcut-toggle-agent-activity-ui",
             KeyboardOperation::OpenViewSwitcher => "shortcut-open-view-switcher",
             KeyboardOperation::ShowExecutionFollower => "shortcut-show-execution-follower",
+            KeyboardOperation::AhLeader => "shortcut-ah-leader",
+            KeyboardOperation::InboxNext => "shortcut-inbox-next",
+            KeyboardOperation::InboxPrev => "shortcut-inbox-prev",
+            KeyboardOperation::ShowRecordedChanges => "shortcut-show-recorded-changes",
+            KeyboardOperation::ScrollUpThreeLines => "shortcut-scroll-up-three-lines",
+            KeyboardOperation::ScrollDownThreeLines => "shortcut-scroll-down-three-lines",
             // AH Multiplexer - Pane Operations
             KeyboardOperation::MuxSplitHorizontal => "shortcut-mux-split-horizontal",
             KeyboardOperation::MuxSplitVertical => "shortcut-mux-split-vertical",
@@ -445,15 +503,25 @@ impl KeyboardOperation {
             KeyboardOperation::ActivateCurrentItem => "Launch task",
             KeyboardOperation::DeleteCurrentTask => "Delete current task",
             KeyboardOperation::ShareSession => "Share session",
+            KeyboardOperation::OpenAccountLimits => "Account limits",
             KeyboardOperation::FocusDashboard => "Dashboard",
+            KeyboardOperation::CloseSessionToDashboard => "Close session, return to dashboard",
             KeyboardOperation::OpenRepositorySwitcher => "Open repository switcher",
             KeyboardOperation::OpenBranchSwitcher => "Open branch switcher",
-            KeyboardOperation::ToggleContextSidebar => "Toggle context files sidebar",
+            KeyboardOperation::ToggleContextSidebar => "Show the context breakdown",
+            KeyboardOperation::ShowCostBreakdown => "Show the session cost",
+            KeyboardOperation::ToggleRealCost => "Show real cost",
             KeyboardOperation::ToggleAgentActivityUi => {
                 "Switch between native and Agent Activity UI"
             }
             KeyboardOperation::OpenViewSwitcher => "Open the view switcher sub-menu",
             KeyboardOperation::ShowExecutionFollower => "Show sandbox execution follower pane",
+            KeyboardOperation::AhLeader => "Leader for Agent Harbor commands in the live recorder",
+            KeyboardOperation::InboxNext => "Show the next inbox item's session",
+            KeyboardOperation::InboxPrev => "Show the previous inbox item's session",
+            KeyboardOperation::ShowRecordedChanges => "Open the recorded-changes management modal",
+            KeyboardOperation::ScrollUpThreeLines => "Scroll the session view up three lines",
+            KeyboardOperation::ScrollDownThreeLines => "Scroll the session view down three lines",
             // AH Multiplexer - Pane Operations
             KeyboardOperation::MuxSplitHorizontal => "Split pane horizontally",
             KeyboardOperation::MuxSplitVertical => "Split pane vertically",
@@ -480,6 +548,14 @@ impl KeyboardOperation {
         }
     }
 }
+
+/// The key code crossterm reports, with `CONTROL`, for the control character
+/// 0x1E (`Ctrl+^`, typed as `Ctrl+6` on most keyboards). crossterm decodes the
+/// C0 bytes 0x1C..=0x1F as `Ctrl+4`..`Ctrl+7`
+/// (<https://github.com/crossterm-rs/crossterm/blob/0.28.1/src/event/sys/unix/parse.rs>).
+/// A matcher for either spelling is stored with this code and displays as
+/// `Ctrl+^` (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ2).
+pub const CTRL_CARET_CODE: char = '6';
 
 /// Enhanced key matcher with support for required/optional modifiers
 #[derive(Debug, Clone, PartialEq)]
@@ -553,8 +629,21 @@ impl KeyMatcher {
         true
     }
 
+    /// Whether this matcher is `Ctrl+^` (0x1E), see [`CTRL_CARET_CODE`].
+    fn is_ctrl_caret(&self) -> bool {
+        self.code == ratatui::crossterm::event::KeyCode::Char(CTRL_CARET_CODE)
+            && self.required.contains(ratatui::crossterm::event::KeyModifiers::CONTROL)
+    }
+
     fn matches_code(&self, code: &ratatui::crossterm::event::KeyCode) -> bool {
         use crossterm::event::KeyCode;
+
+        // Legacy terminals send 0x1E for Ctrl+^, which crossterm reports as
+        // `Char('6')`; a terminal speaking the kitty keyboard protocol reports
+        // the key as `Char('^')` instead. Both are the same key.
+        if self.is_ctrl_caret() {
+            return matches!(code, KeyCode::Char(CTRL_CARET_CODE) | KeyCode::Char('^'));
+        }
 
         match (&self.code, code) {
             (KeyCode::Char(expected), KeyCode::Char(actual)) => {
@@ -727,6 +816,15 @@ impl KeyBinding {
         use ratatui::crossterm::event::{KeyCode, KeyModifiers};
 
         let (code, char_lower) = self.parse_key_token()?;
+        // `Ctrl+^` and `Ctrl+6` name the same key: the control character 0x1E,
+        // which crossterm reports as `Char('6')` + `CONTROL` (see
+        // `CTRL_CARET_CODE`). Normalize to that form so either spelling matches
+        // what the terminal sends.
+        let code = if self.ctrl && code == KeyCode::Char('^') {
+            KeyCode::Char(CTRL_CARET_CODE)
+        } else {
+            code
+        };
         let mut required = KeyModifiers::empty();
         let mut optional = KeyModifiers::empty();
 
@@ -920,7 +1018,9 @@ pub struct KeymapConfig {
     pub activate_current_item: Option<Vec<KeyMatcher>>,
     pub delete_current_task: Option<Vec<KeyMatcher>>,
     pub share_session: Option<Vec<KeyMatcher>>,
+    pub open_account_limits: Option<Vec<KeyMatcher>>,
     pub focus_dashboard: Option<Vec<KeyMatcher>>,
+    pub close_session_to_dashboard: Option<Vec<KeyMatcher>>,
     // Global Navigation
     /// Open the global repository switcher modal (Ctrl+R)
     pub open_repository_switcher: Option<Vec<KeyMatcher>>,
@@ -928,11 +1028,23 @@ pub struct KeymapConfig {
     pub open_branch_switcher: Option<Vec<KeyMatcher>>,
     // Context Sidebar
     pub toggle_context_sidebar: Option<Vec<KeyMatcher>>,
+    // The cost popup and its checkbox (SVSB-AREQ6)
+    pub show_cost_breakdown: Option<Vec<KeyMatcher>>,
+    pub toggle_real_cost: Option<Vec<KeyMatcher>>,
     // Runtime native <-> Agent Activity UI switch (Session-Viewer-UI-Extensions M2)
     pub toggle_agent_activity_ui: Option<Vec<KeyMatcher>>,
     // Status-bar view switcher sub-menu + tool-execution follower (M3)
     pub open_view_switcher: Option<Vec<KeyMatcher>>,
     pub show_execution_follower: Option<Vec<KeyMatcher>>,
+    /// The live recorder's leader key (`keys:ah-leader`, §6.0.5 LRK-AREQ2).
+    pub ah_leader: Option<Vec<KeyMatcher>>,
+    // Inbox navigation (`keys:inbox-next` / `keys:inbox-prev`)
+    pub inbox_next: Option<Vec<KeyMatcher>>,
+    pub inbox_prev: Option<Vec<KeyMatcher>>,
+    // Session viewer: recorded changes and three-line scrolling
+    pub show_recorded_changes: Option<Vec<KeyMatcher>>,
+    pub scroll_up_three_lines: Option<Vec<KeyMatcher>>,
+    pub scroll_down_three_lines: Option<Vec<KeyMatcher>>,
     // AH Multiplexer - Pane Operations
     pub mux_split_horizontal: Option<Vec<KeyMatcher>>,
     pub mux_split_vertical: Option<Vec<KeyMatcher>>,
@@ -1345,14 +1457,33 @@ impl KeymapConfig {
                 KeyboardOperation::ShareSession,
                 vec!["Ctrl+Alt+S".to_string()],
             ),
+            // F7: no draft text area consumes it (it types nothing), and no
+            // dashboard or session-viewer action is bound to it (F1, F2, F4,
+            // F5, F6 and F10 are), so it opens the page from any focus.
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::OpenAccountLimits,
+                vec!["F7".to_string()],
+            ),
             KeyboardOperationDefinition::new(
                 KeyboardOperation::FocusDashboard,
                 vec!["F1".to_string()],
+            ),
+            // F10: no agent Agent Harbor launches (Claude Code, Codex, agy,
+            // OpenCode, Grok, Amp) binds it, and it is the conventional
+            // "quit" key of terminal programs (htop, mc).
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::CloseSessionToDashboard,
+                vec!["F10".to_string()],
             ),
             KeyboardOperationDefinition::new(
                 KeyboardOperation::ToggleContextSidebar,
                 vec!["F2".to_string()],
             ),
+            // The cost popup and its checkbox have no default key
+            // (SVSB-AREQ6 names none): the segments' clicks and the command
+            // palette reach them.
+            KeyboardOperationDefinition::new(KeyboardOperation::ShowCostBreakdown, vec![]),
+            KeyboardOperationDefinition::new(KeyboardOperation::ToggleRealCost, vec![]),
             KeyboardOperationDefinition::new(
                 KeyboardOperation::ToggleAgentActivityUi,
                 vec!["F4".to_string()],
@@ -1364,6 +1495,33 @@ impl KeymapConfig {
             KeyboardOperationDefinition::new(
                 KeyboardOperation::ShowExecutionFollower,
                 vec!["Ctrl+Shift+T".to_string()],
+            ),
+            // Ctrl+^ (0x1E): bound by none of the agents or multiplexers Agent
+            // Harbor runs under, while every Ctrl+<letter> is taken somewhere
+            // (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ2 has the survey).
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::AhLeader,
+                vec!["Ctrl+^".to_string()],
+            ),
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::InboxNext,
+                vec!["Alt+]".to_string()],
+            ),
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::InboxPrev,
+                vec!["Alt+[".to_string()],
+            ),
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::ShowRecordedChanges,
+                vec!["Ctrl+Shift+S".to_string()],
+            ),
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::ScrollUpThreeLines,
+                vec!["Ctrl+Up".to_string()],
+            ),
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::ScrollDownThreeLines,
+                vec!["Ctrl+Down".to_string()],
             ),
             // Session Viewer Task Entry
             KeyboardOperationDefinition::new(
@@ -1498,7 +1656,9 @@ impl KeymapConfig {
             KeyboardOperation::ActivateCurrentItem => &self.activate_current_item,
             KeyboardOperation::DeleteCurrentTask => &self.delete_current_task,
             KeyboardOperation::ShareSession => &self.share_session,
+            KeyboardOperation::OpenAccountLimits => &self.open_account_limits,
             KeyboardOperation::FocusDashboard => &self.focus_dashboard,
+            KeyboardOperation::CloseSessionToDashboard => &self.close_session_to_dashboard,
             KeyboardOperation::MoveToPreviousLine => &self.move_to_previous_line,
             KeyboardOperation::MoveForwardOneWord => &self.move_forward_one_word,
             KeyboardOperation::MoveBackwardOneWord => &self.move_backward_one_word,
@@ -1563,9 +1723,17 @@ impl KeymapConfig {
             KeyboardOperation::OpenRepositorySwitcher => &self.open_repository_switcher,
             KeyboardOperation::OpenBranchSwitcher => &self.open_branch_switcher,
             KeyboardOperation::ToggleContextSidebar => &self.toggle_context_sidebar,
+            KeyboardOperation::ShowCostBreakdown => &self.show_cost_breakdown,
+            KeyboardOperation::ToggleRealCost => &self.toggle_real_cost,
             KeyboardOperation::ToggleAgentActivityUi => &self.toggle_agent_activity_ui,
             KeyboardOperation::OpenViewSwitcher => &self.open_view_switcher,
             KeyboardOperation::ShowExecutionFollower => &self.show_execution_follower,
+            KeyboardOperation::AhLeader => &self.ah_leader,
+            KeyboardOperation::InboxNext => &self.inbox_next,
+            KeyboardOperation::InboxPrev => &self.inbox_prev,
+            KeyboardOperation::ShowRecordedChanges => &self.show_recorded_changes,
+            KeyboardOperation::ScrollUpThreeLines => &self.scroll_up_three_lines,
+            KeyboardOperation::ScrollDownThreeLines => &self.scroll_down_three_lines,
             // AH Multiplexer - Pane Operations
             KeyboardOperation::MuxSplitHorizontal => &self.mux_split_horizontal,
             KeyboardOperation::MuxSplitVertical => &self.mux_split_vertical,
@@ -1654,7 +1822,13 @@ impl KeymapConfig {
                 self.delete_current_task.clone().unwrap_or_default()
             }
             KeyboardOperation::ShareSession => self.share_session.clone().unwrap_or_default(),
+            KeyboardOperation::OpenAccountLimits => {
+                self.open_account_limits.clone().unwrap_or_default()
+            }
             KeyboardOperation::FocusDashboard => self.focus_dashboard.clone().unwrap_or_default(),
+            KeyboardOperation::CloseSessionToDashboard => {
+                self.close_session_to_dashboard.clone().unwrap_or_default()
+            }
             KeyboardOperation::MoveToPreviousLine => {
                 self.move_to_previous_line.clone().unwrap_or_default()
             }
@@ -1785,6 +1959,10 @@ impl KeymapConfig {
             KeyboardOperation::ToggleContextSidebar => {
                 self.toggle_context_sidebar.clone().unwrap_or_default()
             }
+            KeyboardOperation::ShowCostBreakdown => {
+                self.show_cost_breakdown.clone().unwrap_or_default()
+            }
+            KeyboardOperation::ToggleRealCost => self.toggle_real_cost.clone().unwrap_or_default(),
             KeyboardOperation::ToggleAgentActivityUi => {
                 self.toggle_agent_activity_ui.clone().unwrap_or_default()
             }
@@ -1793,6 +1971,18 @@ impl KeymapConfig {
             }
             KeyboardOperation::ShowExecutionFollower => {
                 self.show_execution_follower.clone().unwrap_or_default()
+            }
+            KeyboardOperation::AhLeader => self.ah_leader.clone().unwrap_or_default(),
+            KeyboardOperation::InboxNext => self.inbox_next.clone().unwrap_or_default(),
+            KeyboardOperation::InboxPrev => self.inbox_prev.clone().unwrap_or_default(),
+            KeyboardOperation::ShowRecordedChanges => {
+                self.show_recorded_changes.clone().unwrap_or_default()
+            }
+            KeyboardOperation::ScrollUpThreeLines => {
+                self.scroll_up_three_lines.clone().unwrap_or_default()
+            }
+            KeyboardOperation::ScrollDownThreeLines => {
+                self.scroll_down_three_lines.clone().unwrap_or_default()
             }
             // AH Multiplexer - Pane Operations
             KeyboardOperation::MuxSplitHorizontal => {
@@ -1947,13 +2137,23 @@ impl Default for KeymapConfig {
             activate_current_item: None,
             delete_current_task: None,
             share_session: None,
+            open_account_limits: None,
             focus_dashboard: None,
+            close_session_to_dashboard: None,
             open_repository_switcher: None,
             open_branch_switcher: None,
             toggle_context_sidebar: None,
+            show_cost_breakdown: None,
+            toggle_real_cost: None,
             toggle_agent_activity_ui: None,
             open_view_switcher: None,
             show_execution_follower: None,
+            ah_leader: None,
+            inbox_next: None,
+            inbox_prev: None,
+            show_recorded_changes: None,
+            scroll_up_three_lines: None,
+            scroll_down_three_lines: None,
             // AH Multiplexer - Pane Operations
             mux_split_horizontal: None,
             mux_split_vertical: None,
@@ -2041,7 +2241,13 @@ impl Default for KeymapConfig {
                         config.delete_current_task = Some(matchers)
                     }
                     KeyboardOperation::ShareSession => config.share_session = Some(matchers),
+                    KeyboardOperation::OpenAccountLimits => {
+                        config.open_account_limits = Some(matchers)
+                    }
                     KeyboardOperation::FocusDashboard => config.focus_dashboard = Some(matchers),
+                    KeyboardOperation::CloseSessionToDashboard => {
+                        config.close_session_to_dashboard = Some(matchers)
+                    }
                     KeyboardOperation::MoveToPreviousLine => {
                         config.move_to_previous_line = Some(matchers)
                     }
@@ -2172,6 +2378,10 @@ impl Default for KeymapConfig {
                     KeyboardOperation::ToggleContextSidebar => {
                         config.toggle_context_sidebar = Some(matchers)
                     }
+                    KeyboardOperation::ShowCostBreakdown => {
+                        config.show_cost_breakdown = Some(matchers)
+                    }
+                    KeyboardOperation::ToggleRealCost => config.toggle_real_cost = Some(matchers),
                     KeyboardOperation::ToggleAgentActivityUi => {
                         config.toggle_agent_activity_ui = Some(matchers)
                     }
@@ -2180,6 +2390,18 @@ impl Default for KeymapConfig {
                     }
                     KeyboardOperation::ShowExecutionFollower => {
                         config.show_execution_follower = Some(matchers)
+                    }
+                    KeyboardOperation::AhLeader => config.ah_leader = Some(matchers),
+                    KeyboardOperation::InboxNext => config.inbox_next = Some(matchers),
+                    KeyboardOperation::InboxPrev => config.inbox_prev = Some(matchers),
+                    KeyboardOperation::ShowRecordedChanges => {
+                        config.show_recorded_changes = Some(matchers)
+                    }
+                    KeyboardOperation::ScrollUpThreeLines => {
+                        config.scroll_up_three_lines = Some(matchers)
+                    }
+                    KeyboardOperation::ScrollDownThreeLines => {
+                        config.scroll_down_three_lines = Some(matchers)
                     }
                     // AH Multiplexer - Pane Operations
                     KeyboardOperation::MuxSplitHorizontal => {
@@ -2368,6 +2590,148 @@ pub struct Settings {
 
     /// `editor` — the editor program name/path.
     pub editor: Option<String>,
+
+    // ── The session viewer's status row (`specs/Session-Viewer-Status-Bar.md`
+    // § Configuration) ──────────────────────────────────────────────────
+    /// `tui.status-bar.cost`: which figure the cost and spending-rate
+    /// segments show (default `"real"`; the cost popup's checkbox writes it).
+    pub status_bar_cost: Option<ah_llm_cost::session_cost::CostChoice>,
+
+    /// `tui.status-bar.cost-rate-window`: the spending rate's trailing window
+    /// in minutes, 1 to 5 (default 5; `specs/LLM-Request-Capture.md`
+    /// LRC-AREQ2 "Spending rate").
+    pub status_bar_cost_rate_window_minutes: Option<u64>,
+
+    /// `tui.status-bar.gutter`: the native views' status-row gutter, measured
+    /// from the agent's screen (`"auto"`, the default) or set
+    /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ5, § Configuration).
+    pub status_bar_gutter: Option<crate::view::status_bar::GutterSetting>,
+
+    /// `tui.status-bar.template`, the per-view templates and `drop-order`
+    /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ8, § Configuration).
+    pub status_bar_layout: crate::view::status_bar::StatusBarLayout,
+
+    /// The user configuration file the cost popup's checkbox writes
+    /// `tui.status-bar.cost` to: the resolved user file when the settings
+    /// were loaded from configuration ([`Settings::from_config`]), `None`
+    /// otherwise (the choice then lasts for the viewer's life only).
+    pub status_bar_config_path: Option<std::path::PathBuf>,
+}
+
+/// The `tui.status-bar` keys of the cost segments, read from the **user**
+/// configuration file alone (`specs/Session-Viewer-Status-Bar.md`
+/// § Configuration: "a repo or a session cannot set them"). A value of the
+/// wrong shape is ignored here; `ah config` reports it through the schema.
+pub fn status_bar_cost_settings(
+    user_config: &toml::Value,
+) -> (Option<ah_llm_cost::session_cost::CostChoice>, Option<u64>) {
+    let section = user_config.get("tui").and_then(|tui| tui.get("status-bar"));
+    let cost = section
+        .and_then(|section| section.get("cost"))
+        .and_then(toml::Value::as_str)
+        .and_then(ah_llm_cost::session_cost::CostChoice::parse);
+    let window = section
+        .and_then(|section| section.get("cost-rate-window"))
+        .and_then(toml::Value::as_str)
+        .and_then(parse_cost_rate_window);
+    (cost, window)
+}
+
+/// `tui.status-bar.gutter`, read from the **user** configuration file alone,
+/// like the other `tui.status-bar` keys ([`status_bar_cost_settings`]).
+/// `None` when the key is absent or of the wrong shape (`ah config` reports
+/// the latter through the schema), which leaves the default, `"auto"`.
+pub fn status_bar_gutter_setting(
+    user_config: &toml::Value,
+) -> Option<crate::view::status_bar::GutterSetting> {
+    user_config
+        .get("tui")
+        .and_then(|tui| tui.get("status-bar"))
+        .and_then(|section| section.get("gutter"))
+        .and_then(parse_status_bar_gutter)
+}
+
+/// The status row's templates and drop order, read from the **user**
+/// configuration file alone like the other `tui.status-bar` keys
+/// ([`status_bar_cost_settings`]). A value of the wrong type is left out
+/// (the schema reports it); a template that does not parse is kept, so the
+/// viewer can show the view's default and say the template was rejected
+/// (SVSB-AREQ8).
+pub fn status_bar_layout(user_config: &toml::Value) -> crate::view::status_bar::StatusBarLayout {
+    let section = user_config.get("tui").and_then(|tui| tui.get("status-bar"));
+    let text = |key: &str| {
+        section
+            .and_then(|section| section.get(key))
+            .and_then(toml::Value::as_str)
+            .map(str::to_string)
+    };
+    crate::view::status_bar::StatusBarLayout {
+        template: text("template"),
+        template_native_live: text("template-native-live"),
+        template_post_record: text("template-post-record"),
+        template_activity: text("template-activity"),
+        drop_order: section
+            .and_then(|section| section.get("drop-order"))
+            .and_then(toml::Value::as_array)
+            .map(|names| {
+                names.iter().filter_map(toml::Value::as_str).map(str::to_string).collect()
+            }),
+    }
+}
+
+/// A `tui.status-bar.gutter` value: `"auto"`, a column count `<n>` for both
+/// ends, or `[<left>, <right>]`, each count 0 to
+/// [`crate::view::status_bar::MAX_GUTTER`], as the configuration schema
+/// declares it ([`ah_config_types::status_bar_gutter::StatusBarGutter`]).
+/// `None` for anything else.
+pub fn parse_status_bar_gutter(
+    value: &toml::Value,
+) -> Option<crate::view::status_bar::GutterSetting> {
+    use crate::view::status_bar::{Gutter, GutterSetting};
+    use ah_config_types::status_bar_gutter::StatusBarGutter;
+    let columns =
+        |columns: ah_config_types::status_bar_gutter::GutterColumns| u16::from(columns.get());
+    Some(match StatusBarGutter::deserialize(value.clone()).ok()? {
+        StatusBarGutter::Auto(_) => GutterSetting::Auto,
+        StatusBarGutter::Both(both) => GutterSetting::Fixed(Gutter::both(columns(both))),
+        StatusBarGutter::Sides([left, right]) => GutterSetting::Fixed(Gutter {
+            left: columns(left),
+            right: columns(right),
+        }),
+    })
+}
+
+/// `"1m"` to `"5m"`: the spending-rate window's minutes.
+pub fn parse_cost_rate_window(value: &str) -> Option<u64> {
+    let minutes = value.trim().strip_suffix('m')?.parse::<u64>().ok()?;
+    (ah_llm_cost::session_cost::MIN_RATE_WINDOW_MINUTES
+        ..=ah_llm_cost::session_cost::MAX_RATE_WINDOW_MINUTES)
+        .contains(&minutes)
+        .then_some(minutes)
+}
+
+/// The dotted key the cost popup's **Show real cost** checkbox writes.
+pub const STATUS_BAR_COST_KEY: &str = "tui.status-bar.cost";
+
+/// Persist the cost popup's choice as `tui.status-bar.cost` in the user
+/// configuration file (`specs/Session-Viewer-Status-Bar.md` § Cost popup),
+/// through the one configuration writer, which keeps every other key and
+/// comment of the file.
+pub fn persist_status_bar_cost(
+    user_config_path: &std::path::Path,
+    choice: ah_llm_cost::session_cost::CostChoice,
+) -> anyhow::Result<()> {
+    config_core::writer::write_config_key(
+        user_config_path,
+        STATUS_BAR_COST_KEY,
+        toml::Value::String(choice.as_str().to_string()),
+    )
+}
+
+/// The user configuration file the status-row keys are read from and written
+/// to (the resolved user scope, as every other writer resolves it).
+pub fn user_config_path() -> std::path::PathBuf {
+    config_core::paths::resolve_user_config_path(&config_core::paths::system_config_path())
 }
 
 impl Default for Settings {
@@ -2407,6 +2771,11 @@ impl Default for Settings {
             editor_open_command: None,
             editor_placement: None,
             editor: None,
+            status_bar_cost: None,
+            status_bar_cost_rate_window_minutes: None,
+            status_bar_gutter: None,
+            status_bar_layout: Default::default(),
+            status_bar_config_path: None,
         }
     }
 }
@@ -2606,7 +2975,39 @@ impl Settings {
             settings.workspace_terms_menu = Some(v);
         }
 
+        // `[tui.status-bar]` keys: the user file only.
+        settings.status_bar_config_path = Some(paths.user.clone());
+        if let Some(user) = std::fs::read_to_string(&paths.user)
+            .ok()
+            .and_then(|text| toml::from_str::<toml::Value>(&text).ok())
+        {
+            let (cost, window) = status_bar_cost_settings(&user);
+            settings.status_bar_cost = cost;
+            settings.status_bar_cost_rate_window_minutes = window;
+            settings.status_bar_gutter = status_bar_gutter_setting(&user);
+            settings.status_bar_layout = status_bar_layout(&user);
+        }
+
         Ok(settings)
+    }
+
+    /// The figure the status row's cost segments show
+    /// (`tui.status-bar.cost`, default real).
+    pub fn status_bar_cost(&self) -> ah_llm_cost::session_cost::CostChoice {
+        self.status_bar_cost.unwrap_or_default()
+    }
+
+    /// The spending rate's window in minutes (`tui.status-bar.cost-rate-window`,
+    /// default 5).
+    pub fn status_bar_cost_rate_window_minutes(&self) -> u64 {
+        self.status_bar_cost_rate_window_minutes
+            .unwrap_or(ah_llm_cost::session_cost::MAX_RATE_WINDOW_MINUTES)
+    }
+
+    /// The native views' status-row gutter setting (`tui.status-bar.gutter`,
+    /// default `"auto"`).
+    pub fn status_bar_gutter(&self) -> crate::view::status_bar::GutterSetting {
+        self.status_bar_gutter.unwrap_or_default()
     }
 
     /// Get the number of activity rows, with default fallback
@@ -2825,6 +3226,8 @@ impl std::fmt::Display for KeyMatcher {
         }
 
         let key_str = match &self.code {
+            // 0x1E is written `Ctrl+^` whichever spelling bound it.
+            KeyCode::Char(_) if self.is_ctrl_caret() => "^".to_string(),
             KeyCode::Char(c) => c.to_string(),
             KeyCode::Enter => "Enter".to_string(),
             KeyCode::Tab => "Tab".to_string(),

@@ -9,6 +9,7 @@ mod loader;
 mod matching;
 mod model;
 mod playback;
+pub mod session_state;
 
 pub use error::{Result, ScenarioError};
 pub use loader::{ScenarioLoader, ScenarioRecord, ScenarioSource};

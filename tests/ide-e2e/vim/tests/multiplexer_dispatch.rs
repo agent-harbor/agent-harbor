@@ -7,6 +7,7 @@
 // gate once the daemon serve path is ported to Windows.
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -40,7 +41,7 @@ fn neovim_ready_timeout_leaves_nextest_editor_headroom() {
 async fn scenario_neovim_open_new_instance_zellij() -> Result<()> {
     let zellij_version = Command::new("zellij")
         .arg("--version")
-        .output()
+        .reliable_output()
         .context("zellij must be available in the dev shell for M18")?;
     if !zellij_version.status.success() {
         bail!(
@@ -585,8 +586,10 @@ impl Drop for ZellijSessionGuard {
 }
 
 fn cleanup_zellij_session(socket_dir: &Path, session: &str) {
-    let _ = zellij(socket_dir).args(["kill-session", session]).output();
-    let _ = zellij(socket_dir).args(["delete-session", session, "--force"]).output();
+    let _ = zellij(socket_dir).args(["kill-session", session]).reliable_output();
+    let _ = zellij(socket_dir)
+        .args(["delete-session", session, "--force"])
+        .reliable_output();
 }
 
 fn start_zellij_fixture(socket_dir: &Path, session: &str, cwd: &Path) -> Result<()> {
@@ -594,7 +597,7 @@ fn start_zellij_fixture(socket_dir: &Path, session: &str, cwd: &Path) -> Result<
 
     let output = zellij(socket_dir)
         .args(["attach", "--create-background", session])
-        .output()
+        .reliable_output()
         .context("creating zellij background session")?;
     if !output.status.success() {
         bail!(
@@ -646,7 +649,7 @@ fn zellij(socket_dir: &Path) -> Command {
 }
 
 fn zellij_output(socket_dir: &Path, args: &[&str]) -> Result<String> {
-    let output = zellij(socket_dir).args(args).output()?;
+    let output = zellij(socket_dir).args(args).reliable_output()?;
     if !output.status.success() {
         bail!(
             "zellij {} failed:\n{}",
@@ -714,7 +717,7 @@ fn zellij_state(socket_dir: &Path, session: &str) -> String {
 }
 
 fn zellij_command_report(socket_dir: &Path, args: &[&str]) -> String {
-    match zellij(socket_dir).args(args).output() {
+    match zellij(socket_dir).args(args).reliable_output() {
         Ok(output) => format!(
             "$ zellij {}\n{}",
             args.join(" "),

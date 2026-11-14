@@ -75,6 +75,12 @@ All implementation plans and testing strategies should identify parallel develop
 
 If the pre-commit hook blocks your commit, run `just lint-specs`, address the reported issues, and commit again.
 
+### Front-end independence (operator, 2026-11-03)
+
+Agent Harbor's specs and plans never reference the specs of a product built on Agent Harbor, nor mechanisms specific to one such front-end. Those products may reference Agent Harbor freely. Agent Harbor owns its contracts, such as its test-run event schema. A front-end's own pieces reach Agent Harbor through extensions: its test runners, recorders, replay hosts and its front-end descriptor.
+
+This repository is internal. Its detailed UI inventories, internal paths, UI strings and captured hub or session data do not go into public repositories, including the public libraries that front-ends build on.
+
 ## Mermaid Diagram Guidelines (authoring)
 
 - Use descriptive node IDs (e.g., `are_we_inside_repo`) instead of single letters.

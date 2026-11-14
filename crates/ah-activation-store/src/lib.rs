@@ -27,7 +27,10 @@ use ah_domain_types::{
 #[cfg(unix)]
 const CURRENT_POINTER: &str = "current";
 const CURRENT_JSON: &str = "current.json";
-const LIVE_REFERENCES: &str = "live-references";
+/// The directory of a store that holds its live references, one
+/// `<reference_id>.json` file each, for a reader that must not open the store
+/// (opening creates its directories and takes its mutation lock).
+pub const LIVE_REFERENCES: &str = "live-references";
 const STAGING: &str = ".staging";
 const VERSION_ROOTS: &str = "versions";
 const TERMINAL_RELEASES: &str = "terminal-releases";
@@ -301,6 +304,17 @@ impl ActivationStore {
     }
 
     pub fn activate_version(&self, version: &VersionId) -> Result<(), ActivationStoreError> {
+        self.activate_version_with_metadata(version, BTreeMap::new())
+    }
+
+    /// [`Self::activate_version`], recording `metadata` in the current
+    /// pointer, as [`Self::activate_immutable_package_root`] does: what the
+    /// activation was for (the daemon it handed over) and how to repeat it.
+    pub fn activate_version_with_metadata(
+        &self,
+        version: &VersionId,
+        metadata: BTreeMap<String, String>,
+    ) -> Result<(), ActivationStoreError> {
         let _guard = self.mutation_guard("activate")?;
         let version_root = self.version_root(version);
         self.validate_managed_path(VERSION_ROOTS, &version_root)?;
@@ -313,7 +327,7 @@ impl ActivationStore {
         self.write_current_runtime(&CurrentRuntime::activation_store_version(
             version.clone(),
             version_root,
-            BTreeMap::new(),
+            metadata,
         ))
     }
 
@@ -498,7 +512,7 @@ impl ActivationStore {
             }
         }
 
-        for reference in &references {
+        for reference in &mut references {
             let path = self.reference_path(&reference.reference_id);
             if let Some(gc_root) = reference.runtime_root.gc_root.as_deref() {
                 check_gc_root_publication(gc_root, &reference.runtime_root.root)?;
@@ -510,6 +524,12 @@ impl ActivationStore {
                         reference_id: reference.reference_id.clone(),
                     });
                 }
+                // An idempotent retry must report the reference that is
+                // actually persisted. The freshly built one carries a new
+                // `created_at_unix_seconds`, so returning it made a retry's
+                // receipt differ from the first call's whenever the clock
+                // crossed a second boundary.
+                *reference = existing;
             }
             // Publish authority-bound release ownership BEFORE creating a GC root.
             // Otherwise a failed JSON write leaves a root that terminal

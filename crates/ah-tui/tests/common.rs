@@ -28,7 +28,7 @@ use ah_core::{
 };
 use ah_rest_mock_client::MockRestClient;
 use ah_tui::settings::Settings;
-use ah_tui::view_model::ViewModel;
+use ah_tui::view_model::{Msg, ViewModel};
 use ah_workflows::{
     WorkflowCommand, WorkflowCommandSource, WorkflowError, WorkspaceWorkflowsEnumerator,
 };
@@ -153,6 +153,13 @@ pub fn format_log_hint(log_path: &std::path::Path, log: &mut std::fs::File) -> S
 
 /// Build a ViewModel with test enumerators for predictable test data
 pub fn build_view_model() -> ViewModel {
+    build_view_model_internal(false).0
+}
+
+/// [`build_view_model`], with the receiving end of its UI channel, for tests
+/// that deliver the messages its background work sends (`Msg::InboxLoaded`).
+#[allow(dead_code)]
+pub fn build_view_model_with_ui_channel() -> (ViewModel, crossbeam_channel::Receiver<Msg>) {
     build_view_model_internal(false)
 }
 
@@ -163,10 +170,12 @@ pub fn build_view_model() -> ViewModel {
 /// exercise the asynchronous loading lifecycle.
 #[allow(dead_code)]
 pub fn build_view_model_with_background_loading() -> ViewModel {
-    build_view_model_internal(true)
+    build_view_model_internal(true).0
 }
 
-fn build_view_model_internal(with_background_loading: bool) -> ViewModel {
+fn build_view_model_internal(
+    with_background_loading: bool,
+) -> (ViewModel, crossbeam_channel::Receiver<Msg>) {
     // Use test enumerators for predictable test data
     let workspace_files: Arc<dyn WorkspaceFilesEnumerator> =
         Arc::new(TestWorkspaceFilesEnumerator::new(vec![
@@ -199,7 +208,7 @@ fn build_view_model_internal(with_background_loading: bool) -> ViewModel {
         workspace_suggestions: Some(true),
         ..Default::default()
     };
-    let (ui_tx, _ui_rx) = crossbeam_channel::unbounded();
+    let (ui_tx, ui_rx) = crossbeam_channel::unbounded();
 
     // Proptests construct hundreds of ViewModels. Keep the default path
     // synchronous instead of provisioning repository, branch, agent, file,
@@ -240,7 +249,7 @@ fn build_view_model_internal(with_background_loading: bool) -> ViewModel {
     vm.available_models =
         catalog.agents.into_iter().map(|metadata| metadata.to_agent_choice()).collect();
 
-    vm
+    (vm, ui_rx)
 }
 
 #[allow(dead_code)] // Alternate builder for future term-focused tests.
@@ -357,8 +366,8 @@ pub fn build_view_model_with_repos() -> ViewModel {
         },
     ];
 
-    // Also populate raw_repositories for the specialized RepositorySelectorViewModel
-    // used when opening RepositorySearch modal
+    // Also populate raw_repositories: the items of the repository dialog's picker
+    // (TPK-AREQ1) when opening the RepositorySearch modal
     vm.raw_repositories = vec![
         ah_domain_types::Repository {
             id: "repo-1".to_string(),

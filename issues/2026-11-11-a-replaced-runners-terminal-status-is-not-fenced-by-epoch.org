@@ -1,0 +1,40 @@
+#+TITLE: A replaced runner's terminal status is not fenced by the session epoch
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-11
+  :observed_in: agent-harbor lu-m6c (LU-M6 slice 3a)
+  :area: crates/ah-server/src/recorder.rs, crates/ah-core/src/task_manager_wire.rs, specs/Live-Upgrades.md § Stop and resume
+  :END:
+
+* Observed
+
+  The daemon now advances the session execution epoch at a runner's fence
+  (=RunnerReplacing=) and appends =SessionExecutionProfileChanged= under the
+  fence's epoch, so a superseded successor cannot adopt itself. A runner's own
+  frames carry no epoch: =RegisterSession=, =RegisterRunner= and
+  =RegisterRecorderControl= name the session, not a runner generation. A
+  terminal status (or =ExitStatus=) from a replaced runner that is still alive
+  after its successor is running is therefore accepted, and would end the
+  session the successor serves.
+
+* Expected
+
+  Agent-Session-Supervision.md §7.5 / §8.2: no stale epoch publishes
+  authoritative output. The registration would carry the runner generation (or
+  the daemon would read it from the peer's manifest), the daemon would stamp
+  each connection with the epoch of its generation, and refuse a terminal
+  status from a connection below the current epoch once its successor is
+  adopted. Until the successor exists, the replaced runner's exit stays the
+  session's exit (a Stop after the fence ends the session).
+
+* Also found in review (LU-M6 slice 3a), not fixed
+
+  - A =session.upgrade.aborted= observation that reaches the daemon after the
+    =UpgradePrepared aborted= frame of a later fence is read against the later
+    fence; the two arrive on different connections, so their order is not
+    guaranteed.
+  - A daemon that restarts keeps no memory of a "stale" successor beyond the
+    recording: a =completed= for a fence the recording shows closed by a
+    rollback is ignored, but one for a session whose recording was replaced is
+    read as never fenced.

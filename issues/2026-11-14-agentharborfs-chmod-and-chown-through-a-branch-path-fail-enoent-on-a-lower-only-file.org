@@ -1,0 +1,100 @@
+#+TITLE: AgentHarborFS: chmod / chown through a branch-explicit path (/branches/<id>/, and every WinFSP op) fails ENOENT on a lower-only file — the branch-explicit metadata ops skip copy-up
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor =agents= tip =131cfcaaf42= (release host built from it), AgentHarborFS. Found with a direct =agentharborfs-fuse-host --config= overlay mount while dogfooding (Linux); the defect is in platform-independent core code and is the live chmod/chown path on Windows (WinFSP).
+  :area: =crates/agentharborfs-core/src/vfs.rs=, =set_mode_in_branch= and =set_owner_in_branch= (contrast =set_mode= / =set_owner=, which copy up).
+  :END:
+
+* Observed
+
+  In an overlay branch, changing the mode or owner of a file that exists only
+  in the lower layer (never copied up) through the branch-explicit path fails:
+
+  #+begin_example
+  $ cd <mount>/branches/<id>/
+  $ chmod 0600 src/main.rs            # src/main.rs is lower-only
+  chmod: changing permissions of 'src/main.rs': No such file or directory
+  #+end_example
+
+  The same name reached through the mount ROOT works, because the root path
+  routes through the non-branch =set_mode=, which copies up first:
+
+  #+begin_example
+  $ cd <mount>
+  $ chmod 0600 src/main.rs            # OK; file is copied up and chmod'd
+  #+end_example
+
+  And once the file has been copied up by any write, the branch-path chmod
+  succeeds too. So the failure is precisely: branch-explicit metadata change +
+  not-yet-copied-up lower file.
+
+* Impact
+
+  - *Windows (WinFSP): this is the live path.* The WinFSP adapter serves every
+    operation through the branch-explicit entry points (see the
+    =copy_up_from_lower_in_branch= doc comment). The Win32 shim translates a
+    "clear read-only attribute" into =chmod(0o644)= (see the directory-exec
+    guard in =set_mode=), so setting or clearing the read-only attribute on a
+    pristine (lower-only) workspace file fails "No such file or directory".
+    chown is affected identically.
+  - *Linux FUSE:* a normal managed session's agent works at the mount root
+    (routed to its branch via =branch_for_process=), so it takes the
+    copy-up path and is unaffected. The defect is reached through explicit
+    =/branches/<id>/= access (tooling, tests, the control plane).
+
+* Root cause
+
+  =set_mode= (non-branch) does =self.ensure_overlay_copy_up(pid, path)?=
+  before resolving the node. =set_mode_in_branch= does not — it resolves the
+  path (which succeeds for a lower-only file) and then does
+  =nodes.get_mut(branch, &node_id).ok_or(FsError::NotFound)=, and a
+  not-yet-copied-up lower file has no node in the branch's table, so it returns
+  NotFound -> ENOENT. =set_owner_in_branch= has the identical shape.
+
+  =ensure_overlay_copy_up= itself is pid/process-branch scoped
+  (=resolve_path(pid)=, =lower_visible(pid)=, =copy_up_from_lower(pid)=), so the
+  branch-explicit ops need a branch-explicit copy-up that targets the operated
+  branch, not =branch_for_process(pid)= — the same "operate in the handed
+  branch, not the process branch" rule as =bbc5d280c4a= (dirent) and
+  =26793e5d1f0= (copy_file_range). The branch-explicit copy-up helper
+  =copy_up_from_lower_in_branch(branch, pid, path)= already exists.
+
+* Related but milder
+
+  =set_times_in_branch= -> =update_node_times= does
+  =if let Some(node) = nodes.get_mut(...)= and silently no-ops when the node is
+  not materialized, so =utimensat= on a lower-only file through a branch path
+  returns success without changing anything (a silent lie rather than an
+  error). Routing it through the same copy-up would fix that too; filed here
+  for the record.
+
+* Expected
+
+  chmod / chown / utimes on a lower-only file through a branch-explicit path
+  copy the file up into the operated branch and apply the change, exactly as
+  the mount-root (process-branch) path does. The lower layer is never mutated.
+
+* Fix direction
+
+  Add a branch-explicit =ensure_overlay_copy_up_in_branch(branch, pid, path)=
+  mirroring =ensure_overlay_copy_up= (guarded on =is_overlay_enabled=, skip if
+  already materialized, copy up from lower via =copy_up_from_lower_in_branch=),
+  and call it at the top of =set_mode_in_branch= and =set_owner_in_branch=.
+
+* Test
+
+  =crates/agentharborfs-core/src/tests/branch_create_in_lower_dir.rs= —
+  =set_mode_in_branch_copies_up_a_lower_only_file= and
+  =set_owner_in_branch_copies_up_a_lower_only_file=: chmod/chown
+  =/src/lib.rs= (lower-only) in a branch the process is not bound to, assert
+  the change applies and the lower file is untouched. Red before the fix
+  (ENOENT), green after.
+
+* Cross-references
+  - =bbc5d280c4a= (dirent/check_dir_permissions), =26793e5d1f0= (copy_file_range),
+    =44a620a8b29= (readlink/xattr lower fallback), =44dfad35bf2= (listxattr EIO)
+    — same "a branch-explicit op mishandles a lower-only object" family.
+  - Surfaced by a direct overlay FS-stress battery during dogfooding.

@@ -32,6 +32,12 @@
 //!   milestone can show the projection path **applied** it, so the assertion is on the
 //!   **filesystem the agent's uid can see** and not on the floor's report.
 
+use ah_process_output::ReliableOutput;
+#[path = "common/env_snapshot.rs"]
+mod env_snapshot;
+#[path = "common/user_profile.rs"]
+mod user_profile;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -68,6 +74,10 @@ impl Workspace {
         let repo = root.path().join("repo");
         let ah_home = root.path().join("ah-home");
         std::fs::create_dir_all(repo.join("src").join("deep")).expect("mkdir nested");
+        // A repository is a version-control root: the launch walks up from the nested
+        // working directory to the nearest one (`specs/Configuration.md`
+        // §"Repository discovery") and reads its `.agents/config.toml`.
+        std::fs::create_dir_all(repo.join(".git")).expect("mkdir .git");
         std::fs::create_dir_all(repo.join(".agents")).expect("mkdir .agents");
         std::fs::create_dir_all(&ah_home).expect("mkdir ah-home");
         if let Some(contents) = repo_config {
@@ -109,13 +119,16 @@ impl Workspace {
         cmd.args(args)
             .env("AH_HOME", &self.ah_home)
             .env("HOME", &self.ah_home)
+            .envs(user_profile::user_profile_env(
+                &self._root.path().join("profile"),
+            ))
             .current_dir(self.nested());
         match grant {
             Some(value) => cmd.env(THIRD_PARTY_GRANT_ENV, value),
             None => cmd.env_remove(THIRD_PARTY_GRANT_ENV),
         };
         cmd.env_remove("AH_API_BASE_URL");
-        cmd.output().expect("the ah binary runs")
+        cmd.reliable_output().expect("the ah binary runs")
     }
 }
 
@@ -195,7 +208,9 @@ fn carveouts_contain(policy: &agentharborfs_core::config::PathPolicyConfig, need
 // ===========================================================================
 
 #[test]
+#[serial_test::serial(env)]
 fn t_sandbox_construction_uses_the_clamped_path_lists() {
+    let _env = env_snapshot::EnvSnapshot::take();
     // ---- THE RESIDUAL'S OWN FIXTURE, verbatim from the ledger ----
     //
     // "a NON-third-party session in a repository whose `.agents/config.toml` sets
@@ -366,7 +381,9 @@ fn t_sandbox_construction_uses_the_clamped_path_lists() {
 /// mutation monotone toward refusal cannot demonstrate a coverage gap — cuts both ways: a
 /// *fix* monotone toward refusal is still a bug if it discards a user's tightening.
 #[test]
+#[serial_test::serial(env)]
 fn a_repository_may_tighten_the_blacklist_but_not_loosen_it() {
+    let _env = env_snapshot::EnvSnapshot::take();
     // Tightening: the repo adds an entry the user scope does not have. Honoured.
     let tightening = Workspace::with_configs(
         Some("[sandbox]\nblacklist-paths = [\"/etc/shadow\", \"/root\"]\n"),
@@ -429,7 +446,9 @@ fn a_repository_may_tighten_the_blacklist_but_not_loosen_it() {
 /// agrees with one. Both are below, and the clamped repo-only case is asserted here too,
 /// with its reason, so the correction is recorded rather than deleted.
 #[test]
+#[serial_test::serial(env)]
 fn an_unconstrained_configuration_passes_through_the_substitution_unchanged() {
+    let _env = env_snapshot::EnvSnapshot::take();
     // ---- SHAPE 1: a trusted scope's own list. `user` is `Configured`, which
     // `may_relax_without_grant()`, so stage 1 honours it verbatim and the substitution has
     // nothing to say. This is the ordinary developer's own `~/.config/agent-harbor`.
@@ -601,7 +620,9 @@ fn sentinel_sweep(roots: &[PathBuf], sentinel: &str) -> (Vec<PathBuf>, SweepBudg
 }
 
 #[test]
+#[serial_test::serial(env)]
 fn t_a_granted_session_projects_no_native_credential_file() {
+    let _env = env_snapshot::EnvSnapshot::take();
     // THE SENTINEL IS GENERATED AT RUN TIME.
     //
     // Not a `&'static str`, and this is not a stylistic choice: a compiled-in constant is
@@ -844,7 +865,9 @@ fn t_a_granted_session_projects_no_native_credential_file() {
 /// ledger's "one fix covers both" is a claim about the code, and this is the probe that
 /// distinguishes it from two fixes that happen to agree.
 #[test]
+#[serial_test::serial(env)]
 fn one_substitution_in_the_resolution_path_serves_both_consumers() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let workspace = Workspace::with_configs(
         Some(&format!(
             "[sandbox]\nrw-paths = [\"{HOSTILE_PATH}\"]\n\n[credentials]\nnative-projection = true\n"

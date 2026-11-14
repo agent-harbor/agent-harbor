@@ -1,0 +1,439 @@
+#+title: Five red required checks on one head, and the four unrelated causes behind them
+#+filetags: :ci:build:nix:hooks:tests:
+
+* Issue
+  :PROPERTIES:
+  :status: THREE of the four gate causes FIXED here, plus three macOS defects
+           and one hook-wrapper defect the landing uncovered; one cause owned
+           upstream; one host/network
+  :gate: lint, Build package (both), Rust tests, Deploy WebUI (required on dev)
+  :END:
+
+  On =agents-to-dev-2026-10-29= head babd3eff2e the gate settled *green=5
+  red=5*. Nothing about that number is one problem:
+
+  | required check                 | verdict                                            |
+  |--------------------------------+----------------------------------------------------|
+  | =Build package | aarch64-darwin= | a stale fixed-output hash (below)                   |
+  | =Build package | x86_64-linux=   | *the same* stale hash, via =test-ah-migrate-reproducibility= |
+  | =Rust tests=                    | 14 =ah-cli= cases on one product timeout; 1 =ah-tui= case owned upstream |
+  | =lint=                          | four hooks, one of them only ever red in CI        |
+  | =Deploy WebUI=                  | cancelled at 60 minutes of substituter stalls      |
+
+  Four causes, and only one of them is a test being wrong about the code.
+
+* A correction I owe first
+
+  I reported that =lint='s "only remaining failure" was the empty
+  =scripts/app_icon/__init__.py=. It was one of *five* failing hooks, and the
+  only one I had looked at. The SPDX hook does now pass on babd3eff2e --
+  =SPDX headers (addlicense, fix then fail-on-change)......Passed= -- so the
+  fix was right; the claim about what was left was not. The four below were
+  already red in the previous run's log, which I had on disk and did not read
+  past the first failure.
+
+* The stale hash that passed on Linux because the cache hid it
+
+  =Build package | aarch64-darwin= reported:
+
+  #+begin_example
+  error: hash mismatch in fixed-output derivation '...-vt100-rust-b6f1208.drv':
+           specified: sha256-BjcSXGw2Xc1QTB1uU9a2IsWdpoQBSjGt2dJLkm4t2ZE=
+              got:    sha256-HicIU+TY4nhhDnLsRBO5zJ+1n6LSYIVcxCrOWd2nmMk=
+  #+end_example
+
+  =7255edc553= moved the vt100 fork in =Cargo.lock= from =2a2fc6a7= to
+  =b6f1208a= and did not touch =nix/packages.nix=, whose =outputHashes= entry
+  still carried the hash of the old revision. =8dfc372d3b= then moved it again,
+  to =449605dd=, and also did not.
+
+  The interesting part is not the mismatch, it is *where it did not happen*. A
+  fixed-output path is named by its hash, so on a host that already has the old
+  path -- in its store or from the Attic cache -- nix never fetches and never
+  compares. =Build package | x86_64-linux= built the *previous* vt100 and went
+  green on a change whose whole purpose was a vt100 fix. It failed only in
+  =test-ah-migrate-reproducibility=, which builds =ah-migrate= from a cold
+  vendor dir and therefore had to fetch:
+
+  #+begin_example
+  FAIL: ah-migrate reproducibility gate
+  error: hash mismatch in fixed-output derivation '...-vt100-rust-b6f1208.drv'
+  #+end_example
+
+  So both package legs are the same defect, and a stale pin of this kind is
+  worse than a red check: it is a green check over the wrong source.
+
+** The fix, and the guard
+
+  =nix/packages.nix= now records, for each git dependency, *the revision its
+  hash was computed for*, and checks every one against =Cargo.lock= at
+  evaluation time. A lock bump that leaves a hash behind now stops evaluation
+  on every host, named:
+
+  #+begin_example
+  error: nix/packages.nix: `gitDeps` is stale against Cargo.lock.
+    vt100-0.16.2: gitDeps says b6f1208a..., Cargo.lock says 449605dd...
+  #+end_example
+
+  Proven both ways before landing: the eight real entries evaluate, a reverted
+  revision throws the message above, and an entry Cargo.lock does not have
+  throws the key-set message.
+
+  The hash for =449605dd= was computed here rather than taken from a failed
+  build, and the method was checked against the one value CI had already
+  produced. =importCargoLock= fetches with plain =fetchgit=, so the hash is the
+  hash of the checkout with =.git= removed:
+
+  #+begin_example
+  git -C t checkout <rev> && git -C t submodule update --init --recursive
+  rm -rf t/.git && nix hash path --sri --type sha256 t
+  #+end_example
+
+  For =b6f1208a= that returns =sha256-HicIU+TY4nhhDnLsRBO5zJ+1n6LSYIVcxCrOWd2nmMk=,
+  which is exactly what CI reported as =got=. The same method gives
+  =449605dd= the hash this change records.
+
+  Another session reached the same value independently (=48a07b0ca3=, pushed to
+  =agents= while this was in flight) and fixed the one line. The rebase kept the
+  structure from here, since the hash agrees.
+
+** The guard's own commit would have taken =lint= down
+
+  =tests/cargo_registry_contract.py= keeps a copy of the eight hashes and reads
+  them back out of =nix/packages.nix= with a regex anchored on =gitDepHashes =
+  {=. Renaming that map to =gitDeps= left the regex matching nothing:
+
+  #+begin_example
+  ContractError: git dependency hash block is missing
+  #+end_example
+
+  =Verify Cargo registry policy= is a step of the =lint= job, so the change that
+  exists to stop a hash drifting from its revision would have turned the gate
+  red on its own, and the message says "missing" about a map that is right
+  there. The contract now parses the annotated form -- revision beside hash --
+  and refuses a return to a bare name-to-hash map, which is the shape that
+  cannot be checked against the lock at all; fed =48a07b0ca3='s own file it
+  reports exactly that. All ten hostile mutants are still rejected, with the
+  SQLx hash mutant retargeted at the =hash == line it now has to edit.
+
+  The lesson is the ordinary one about a test that mirrors a file's shape: it
+  passes until the shape improves, and then it is the improvement that looks
+  wrong. Found here by running the gate's own contract before pushing rather
+  than after.
+
+  =docs/working-with-forked-cargo-packages.md= was stale for the same reason and
+  is updated with it: its step 7 told the next contributor to add a bare hash to
+  =gitDepHashes=, which is now the derived set and not the one to edit. It also
+  gains the clone-and-=nix hash path= method, since =nix-prefetch-git= is not on
+  the dev shell's PATH and ran for nine minutes here without producing
+  anything, and the instruction to check the method against a hash you already
+  have before trusting its answer.
+
+** One flat map is left, and it is out of this change's reach
+
+  =nix/ai-coding-agents-musl.nix= pins seven =outputHashes= against
+  =${codexSrc}/Cargo.lock=, with no revisions beside them. The hazard is the
+  same in kind -- move the =codexSrc= pin, leave a hash, and a cached
+  fixed-output path builds the previous source -- but the lock lives inside a
+  fetched source rather than in this repository, so the comparison the guard
+  makes is not available from the same text, and nothing in this campaign's red
+  checks touches it. Recorded rather than fixed, deliberately: the guard here
+  covers the workspace lock, which is where the failure happened.
+
+* Fourteen failures, one product timeout
+
+  The x86_64-linux shard failed 14 =ah-cli= cases, every one of them between
+  5.3 s and 7.4 s, every one of them this:
+
+  #+begin_example
+  ah review: could not open the session database at
+  sqlite:/var/tmp/.aht-f230a905/run-3431179/.tmp5HcvKb/db.sqlite:
+    opening ... took longer than 5s (the database is busy, or its migration is
+    slow); gave up
+  thread '...' panicked at crates/ah-cli/src/run_sessions.rs:2062:14:
+  called `Option::unwrap()` on a `None` value
+  #+end_example
+
+  The path is the tell: =.tmp5HcvKb/db.sqlite=, a *fresh database in a fresh
+  temp directory per test*. Nothing is contending for it. The five seconds are
+  spent creating and migrating it while ~22k tests run in parallel, and the
+  bound -- =run_sessions::LAUNCH_DATABASE_LOCK_WAIT= -- is a decision about a
+  person at a terminal: a launch that cannot reach the database in five seconds
+  goes on without it rather than appear to hang.
+
+  I deliberately held this one back after the previous run, on the grounds that
+  the cluster was new on that head and might be load-dependent and not
+  reproduce. It reproduced identically. That settles the question the cheap way:
+  the bound is right for the product and wrong for the suite.
+
+  So the constant stays, and =launch_database_lock_wait()= reads
+  =AH_LAUNCH_DB_WAIT_SECS= over it;  =scripts/run-test-suite.sh= exports 120 for
+  the suite. A backstop, not a budget. The implementation was worth reading
+  before raising anything: =open_with_migration_lock_wait= puts one deadline
+  over the lock and the rest of the open and does not poll, so the five seconds
+  really are elapsed work, not a wasted wait.
+
+  =queue_forwarder::the_forwarding_deadline_is_the_launch_bound= still compares
+  the *constant* to =QUEUE_WRITE_DEADLINE=. That is the point: the policy is
+  pinned, the escape hatch is not part of it.
+
+* The one darwin failure belongs to the change that was already fixing it
+
+  21174 of 21175 passed on aarch64-darwin. The one failure:
+
+  #+begin_example
+  ah-tui record::passthrough_otel_tests::passthrough_recorder_exports_its_...
+  panicked at crates/ah-tui/src/record.rs:21419: the command-trace bridge runs
+  #+end_example
+
+  The agent reports an empty command-trace socket. =01a543d451 fix(command-trace):
+  every launcher reuses the shim it runs under= -- on =agents=, not yet on the
+  promotion branch when this run started -- rewrites exactly that path,
+  including =crates/ah-tui/src/record.rs=. This head is the merge of those nine
+  commits, so the next run is the test of it. Not re-diagnosed here, on purpose:
+  guessing at a fix beside the one already written for it is how two fixes
+  collide.
+
+* =verify-clippy-scope=: a hook suite inherited the outer run's skip list
+
+  Eleven of the =ClippyHookTests= failed, all identically:
+
+  #+begin_example
+  AssertionError: Regex didn't match: 'needless[-_]return' not found in
+  'warning: selector `clippy` did not match any hooks
+   error: No hooks found after filtering with the given selectors'
+  #+end_example
+
+  That sentence is about the fixture's config, and it is wrong about it: the
+  fixture writes the repository's real =clippy= and =clippy-workspace= hooks and
+  asserts both ids are there before writing them. =prek run clippy --dry-run= in
+  this checkout finds the hook. The difference is not in the config at all.
+
+  CI's hook pass is =SKIP=clippy prek run --all-files=
+  (.github/workflows/ci.yml:294) -- correctly, because CI lints the whole
+  workspace separately. =scrubbed_git_env()= strips every =GIT_*= variable and
+  nothing else, so the suite's *own* prek, started inside that run, inherited
+  =SKIP=clippy= and deleted the hook the test selects. Reproduced byte for byte
+  with a stand-in config and nothing else in the environment:
+
+  #+begin_example
+  $ prek run clippy --dry-run
+  clippy (stand-in).......................................................Dry Run
+  $ SKIP=clippy prek run clippy --dry-run
+  warning: selector `clippy` did not match any hooks
+  error: No hooks found after filtering with the given selectors
+  #+end_example
+
+  The suite therefore passed on every developer's machine and failed only in
+  CI, which is the signature of an inherited variable rather than of the thing
+  under test. =scrubbed_git_env()= now drops =SKIP= and =PREK_SKIP= as well,
+  for the same reason it drops =GIT_DIR=: a fixture's run is governed by the
+  fixture. Two suites start a nested prek (=test_clippy_scope.py=,
+  =test_clippy_push_gate.py=), so the fix belongs in the shared helper rather
+  than in either of them.
+
+** Red and green on the real suite, under CI's condition
+
+  Both runs are =SKIP=clippy python3 -m unittest scripts/test_clippy_scope.py=,
+  the second with the fix in place:
+
+  | run             | =did not match any hooks= | =cargo disk guard= |
+  |-----------------+---------------------------+--------------------|
+  | without the fix |                       *11* |                  1 |
+  | with the fix    |                         *0* |                 11 |
+
+  Eleven is exactly the count CI reported. With the fix the hook is selected
+  and *executes* -- the eleven get as far as =clippy-scope: linting 2
+  package(s)= and then stop on this host's free-disk floor (=27 GiB free, at
+  least 42 GiB required=, m3), a condition of the machine I ran on and not of
+  the code. The floor was left alone rather than switched off for a
+  greener-looking number: m3 is already under Nix's 32 GiB min-free, and eleven
+  cargo builds to improve a count is a poor trade on a host carrying CI jobs.
+
+* Three macOS-only defects the landing walked into
+
+  Committing the =SKIP= fix runs the hooks that cover the files it touches, and
+  three of them failed *here* while passing in CI. All three are real, none of
+  them is on the gate's critical path, and two are production code rather than
+  tests. They are in this change because a commit cannot land past them and
+  because leaving a known defect behind to be rediscovered is worse than the
+  diff.
+
+** =git grep -E= has no =\s=, so no =#[path]= include was ever found on a Mac
+
+  =clippy-scope.py= reads the cross-package include map with
+
+  #+begin_example
+  git grep -E '#\[\s*path\s*=|include!\('
+  #+end_example
+
+  =-E= is POSIX ERE, where =\s= is not an escape. glibc accepts it as an
+  extension; macOS reads it as a literal =s=, which turns the first alternative
+  into =#\[s*paths*== and matches nothing -- while =include!\(= keeps working,
+  so the scan half-succeeds and says nothing. Measured in a two-file fixture:
+
+  | pattern                               | result    |
+  |---------------------------------------+-----------|
+  | =#\[\s*path\s*=|include!\(=            | no match  |
+  | =#\[[[:space:]]*path[[:space:]]*=|...= | matches   |
+  | =-P= (PCRE) with the original         | matches   |
+
+  The consequence was not cosmetic: on every Mac in the fleet, a lint in a file
+  another crate =#[path]=-includes selected no package, so the pre-commit
+  clippy did not catch it. =[[:space:]]= is portable in both engines and needs
+  no PCRE build.
+
+** =/tmp= is a symlink, so a path comparison in the lint-gate suite could not hold
+
+  #+begin_example
+  AssertionError: PosixPath('/private/tmp/nix-shell.sqHGOV/ah-lint-gate-tvdqh0yk')
+               != PosixPath('/tmp/nix-shell.sqHGOV/ah-lint-gate-tvdqh0yk')
+  #+end_example
+
+  The guard walks up to an existing ancestor and asks df about a real path;
+  =TemporaryDirectory= hands back the unresolved one. A test bug, and the same
+  symlink that made a Nix GC root under TMPDIR unresolvable to the daemon
+  earlier in this campaign. Both sides are resolved now.
+
+** =ps -p= exits non-zero on macOS, so the installer stole a live lock
+
+  =install-git-hooks.sh= decides whether a lock holder is alive with
+
+  #+begin_example
+  kill -0 "$1" 2>/dev/null || ps -p "$1" >/dev/null 2>&1
+  #+end_example
+
+  =kill -0= fails with EPERM for another account's process, which is exactly
+  why ps(1) is the second half. But on macOS the default =ps= output format
+  includes =time=, which now requires an entitlement the shell does not have,
+  so =ps -p <pid>= prints the row and *still exits 1* -- for any pid, the
+  caller's own included:
+
+  #+begin_example
+  $ ps -p 1 ; echo $?
+  ps: time: requires entitlement
+    PID TTY      CMD
+      1 ??       (launchd)
+  1
+  $ ps -o pid= -p 1 >/dev/null ; echo $?
+  0
+  #+end_example
+
+  So the function read "EPERM, and ps says no" as "the holder is gone" and the
+  installer announced =taking over a stale install lock left by process 1= --
+  the one outcome ps(1) is there to prevent. Naming a field keeps ps off the
+  entitled columns, which is how the rest of that file already asks (=-o
+  args==, =-o lstart==). The test that covers this had been passing in CI and
+  failing here, which is what put it in view at all.
+
+* Three formatting hooks left red by other commits
+
+  - =eslint=: =no-control-regex= on =webui/shared/src/lib/terminal-local-echo.ts:53=,
+    a regex that matches an ESC sequence and so must contain =\x1b=. Five files
+    in this repository already carry =// eslint-disable-next-line no-control-regex=
+    for the same reason; this is the sixth.
+  - =prettier=: three =issues/*.mjs= repro scripts and
+    =webui/shared/src/lib/terminal-local-echo.test.ts=.
+  - =shfmt=: =webui/e2e-tests/webui-term/bench_terminal_nagle.sh=.
+
+  Ran with the same tool versions the lint job used (nixfmt 1.2.0, prettier
+  3.6.2, shfmt 3.13.1), confirmed from that job's own =PATH=.
+
+  /The eslint line above is one file short, and the next section is why./
+
+* The eslint hook answered for one batch and looked like it had answered for the repository
+
+  The commit carrying those formatting fixes was rejected by =eslint=, on a file
+  the CI job had not mentioned:
+
+  #+begin_example
+  webui/shared/src/lib/terminal-local-echo.test.ts
+    38:37  error  Unexpected control character(s) in regular expression: \x1b  no-control-regex
+    39:19  error  Unexpected control character(s) in regular expression: \x1b  no-control-regex
+  #+end_example
+
+  Two runs over the same tree, two single-file answers, two different files --
+  and =terminal-local-echo.ts= and =terminal-local-echo.test.ts= were written by
+  the same commit (=5230d91309=, 6 Nov) and sit in the same directory. A third
+  in-scope file was red as well and neither run named it:
+  =webui/e2e-tests/webui-term/bench_webui_terminal_latency.spec.ts:683=, an
+  unused =const raw= from =0ff1daaaac= (5 Nov), which the same file already
+  calls without binding sixty lines further down.
+
+  =scripts/hooks/run-eslint.py= batches the files prek hands it to stay under
+  Windows' CreateProcess command-line cap -- and returned the moment one batch's
+  eslint exited non-zero:
+
+  #+begin_example
+  for batch in chunk(argv):
+      result = subprocess.run([*base_cmd, "run", "-T", "eslint", "--fix", *batch])
+      if result.returncode != 0:
+          return result.returncode
+  #+end_example
+
+  A batch boundary is arithmetic over path lengths. Nothing about it bounds a
+  problem, so stopping there reports an arbitrary prefix of the repository and
+  leaves every file behind the failure *unchecked and un-=--fix=ed*, with no line
+  of output saying so. Over 2019 files that is one CI round trip per batch: fix
+  what the run named, push, wait, and the next run names the next one. This
+  campaign paid two of those round trips before the shape of it was visible.
+
+  =scripts/hooks/run-node-tool.py= (prettier, markdownlint-cli2) carried the
+  identical early return, and =scripts/hooks/run-rustfmt.py= the per-file
+  version, where one unparsable file leaves every file selected after it
+  unformatted. All three now run every batch and return the first failing code
+  at the end; a missing file or an unresolvable edition still aborts, because
+  those say the invocation is wrong rather than that a file needs work.
+
+  =scripts/test_hook_file_batching.py= pins it for the two node wrappers --
+  every batch is invoked, the first failing code is the hook's code, all-green
+  stays green -- and =scripts/test_run_rustfmt.py= gains the rustfmt case with
+  a genuinely unparsable file ahead of a badly formatted one. Four of the ten
+  fail against the old wrappers and all ten pass with them fixed.
+
+  With the fix in place the whole repository was linted in one pass, which is
+  the first time this campaign has had an answer it can trust from that hook:
+  eslint, prettier, cspell and shfmt over every tracked file, with the
+  submodule gitlink and the symlinks dropped the way prek drops them.
+
+* =Deploy WebUI=: sixty minutes of substituter stalls, then cancelled
+
+  Started 13:06:49Z, cancelled 14:07:16Z, still inside =Building Nix DevShell=.
+  The log is full of:
+
+  #+begin_example
+  warning: unable to download 'https://cache.nixos.org/...narinfo':
+    Timeout was reached (28) Operation timed out after 20174 milliseconds
+  warning: unable to download 'https://cache.metacraft-labs.com/...narinfo':
+    Timeout was reached (28) Connection timed out
+  #+end_example
+
+  An hour to the minute is a job timeout, not a verdict on the tree -- and the
+  workflow already carries a comment about eight busy NAR downloads failing,
+  so this is known ground. Its sibling =Deploy WebUI Storybook= passed on the
+  same head. Nothing to fix here; a re-run is the whole remedy, and the next
+  push gives one.
+
+* What this leaves
+
+  Three of the four tree causes are fixed in this change, each with its red
+  proven before the green: the stale hash (plus the guard that makes the class
+  impossible to repeat quietly), the suite's database bound, and the inherited
+  =SKIP=. The fourth is the =ah-tui= case, which the nine merged commits exist
+  to fix. =Deploy WebUI= needs a runner that can reach a substituter.
+
+  The three macOS defects above came with it, and =scripts/test_clippy_scope.py=
+  now runs 73 of 73 under =SKIP=clippy= on this host, which it did not before
+  any of them.
+
+  The eslint wrapper is the second gate this campaign found answering a
+  narrower question than it appeared to: =verify-clippy-scope= was reporting on
+  a hook that had been deleted out from under it, and =run-eslint.py= was
+  reporting on a prefix of the file list. Both printed something that read as a
+  verdict on the repository.
+
+  The =IncludeScanTests= were the useful accident of the whole landing: they
+  were failing on this machine and passing in CI, I nearly filed them as
+  environmental, and they were a production bug that had been quietly disarming
+  a commit gate on every Mac. "Passes in CI, fails here" is a thing to explain,
+  not a thing to excuse.

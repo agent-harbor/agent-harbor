@@ -1,0 +1,23 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-inbox"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "The inbox's next-item selector: orders waiting items by priority, cache warmth and recency and explains each position (specs/Inbox-Prioritization.md)"
+
+[dependencies]
+# `SessionPriority`, the user-set level the order starts from.
+ah-domain-types = { workspace = true }
+# `CacheWarmth`, `Stake` and `ReachMargin`: the shared warmth estimate the
+# selector ranks by. The selector never computes warmth itself.
+ah-llm-cost = { workspace = true }
+chrono = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+
+[dev-dependencies]
+serde_json = { workspace = true }

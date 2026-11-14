@@ -97,8 +97,7 @@ pub fn resume_launch_for(session: &Session) -> Result<Option<AgentLaunchConfig>,
             session.id
         )
     })?;
-    let agent_type =
-        crate::resume_machinery::agent_type_for_name(session.agent.agent.software.cli_arg());
+    let agent_type = ah_core::AgentType::for_software(session.agent.agent.software);
     if let AgentRestoreSupport::Stateless { reason } = agent_restore_support(&agent_type) {
         return Err(format!(
             "session {} cannot resume its branch's native session: {reason}",
@@ -203,6 +202,8 @@ mod tests {
                 mount_path: workspace.to_string_lossy().into_owned(),
                 host: None,
                 devcontainer_details: None,
+
+                bound_clone: None,
             },
             vcs: VcsInfo {
                 repo_url: None,
@@ -234,12 +235,16 @@ mod tests {
             starting_point_fallback_reason: None,
             head_snapshot: None,
             activity: Default::default(),
+            description: None,
+            handle: None,
+            withheld: Vec::new(),
             links: SessionLinks {
                 self_link: "/api/v1/sessions/child".to_string(),
                 events: "/api/v1/sessions/child/events".to_string(),
                 logs: "/api/v1/sessions/child/logs".to_string(),
             },
             priority: Default::default(),
+            allowed_tools: None,
         }
     }
 
@@ -275,7 +280,7 @@ mod tests {
             )
         );
         assert_eq!(
-            config.to_cli_args()[..2],
+            config.to_cli_args().unwrap()[..2],
             ["resume".to_string(), "thread".to_string()]
         );
     }

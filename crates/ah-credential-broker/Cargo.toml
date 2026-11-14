@@ -28,13 +28,22 @@ ah-config-types = { workspace = true }
 # table this crate's allowlist is cross-checked against, so the allowlist is not
 # validated only by itself.
 ah-domain-types = { workspace = true }
+ah-process-output = { workspace = true }
 # The isolation profile is enforced with real syscalls: `prctl(PR_SET_DUMPABLE)`,
 # `setrlimit(RLIMIT_CORE)`, `getuid`, `ptrace`. A mock in the isolation path lets
 # the walk pass while proving nothing about the isolation the profile exists to
 # establish.
 libc = { workspace = true }
+# Connector secrets (access/refresh tokens, API keys) live in zeroize-on-drop
+# buffers (`relay::OAuthTokenSet`, `relay::ConnectorRelay`).
+zeroize = "1.8"
 
 [dev-dependencies]
+# The department shield patterns the `escape` module's tokenization test drives
+# (Department SaaS Connectors M2). A dev-dependency only: the broker's own
+# dependency set stays small, because it is the process whose address space the
+# isolation claim is about.
+ah-active-proxy = { workspace = true }
 ci-skip-tracker = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }

@@ -56,7 +56,8 @@ use ah_domain_types::scheduled_task::{
 };
 use ah_local_db::{ScheduledTasksDbError, ScheduledTasksStore};
 use ah_scheduled_tasks_parser::{
-    ParseError, ScheduleError, next_fire, parse_natural as parse_natural_inner, preview_fires,
+    ParseError, ScheduleError, parse_natural as parse_natural_inner, preview_fires,
+    preview_fires_for_task, scheduled_next_fire_at,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -307,16 +308,7 @@ impl<'a> ScheduledTaskTools<'a> {
             return Err(ToolError::InvalidInput("name must be non-empty".into()));
         }
         let now = Utc::now();
-        // Best-effort compute next_fire_at so the Runner picks it up
-        // on its next poll without waiting for an explicit wake-up.
-        // A schedule that fails to compute a next fire at creation
-        // time is allowed; the row is persisted with
-        // `next_fire_at = None` and the operator can patch later.
-        let next_fire_at = match payload.status {
-            ScheduledTaskStatus::Enabled => next_fire(&payload.schedule, now).ok(),
-            _ => None,
-        };
-        let task = ScheduledTask {
+        let mut task = ScheduledTask {
             id: Uuid::now_v7().to_string(),
             org_id: self.org_id.clone(),
             name: payload.name,
@@ -328,7 +320,7 @@ impl<'a> ScheduledTaskTools<'a> {
             concurrency_policy: payload.concurrency_policy,
             misfire_policy: payload.misfire_policy,
             history_retention: payload.history_retention,
-            next_fire_at,
+            next_fire_at: None,
             last_fire_at: None,
             last_run_state: None,
             consecutive_failure_count: 0,
@@ -336,7 +328,18 @@ impl<'a> ScheduledTaskTools<'a> {
             notify_on_failure: false,
             created_at: now,
             updated_at: now,
+            workspace_uid: None,
+            repository_id: None,
+            owner: None,
+            retired_at: None,
         };
+        // Best-effort compute next_fire_at (through the helper the REST
+        // surface and the Runner share, so it is anchored and jittered the
+        // same way) so the Runner picks it up on its next poll. A schedule
+        // that fails to compute a next fire at creation time is allowed;
+        // the row is persisted with `next_fire_at = None` and the operator
+        // can patch later.
+        task.next_fire_at = scheduled_next_fire_at(&task, now).ok().flatten();
         self.store.create_task(&task).await?;
         self.wake_runner();
         Ok(task)
@@ -355,7 +358,7 @@ impl<'a> ScheduledTaskTools<'a> {
     /// `manager.scheduled_task.show` -- task + next 5 fires + last 10 runs.
     pub async fn show(&self, id: &str) -> Result<ShowOutput, ToolError> {
         let task = self.store.get_task(&self.org_id, id).await?.ok_or(ToolError::NotFound)?;
-        let next_fires = preview_fires(&task.schedule, Utc::now(), SHOW_NEXT_FIRES)?;
+        let next_fires = preview_fires_for_task(&task, Utc::now(), SHOW_NEXT_FIRES)?;
         let recent_runs = self.store.list_runs(&self.org_id, id, SHOW_RECENT_RUNS).await?;
         Ok(ShowOutput {
             task,
@@ -381,6 +384,9 @@ impl<'a> ScheduledTaskTools<'a> {
         } else if let Some(d) = payload.description {
             current.description = Some(d);
         }
+        let hold_changed = payload.status.is_some_and(|status| status != current.status)
+            || payload.clear_paused_until
+            || payload.paused_until.is_some();
         if let Some(status) = payload.status {
             current.status = status;
         }
@@ -406,12 +412,12 @@ impl<'a> ScheduledTaskTools<'a> {
             current.history_retention = r;
         }
         let now = Utc::now();
-        if schedule_changed && matches!(current.status, ScheduledTaskStatus::Enabled) {
-            current.next_fire_at = next_fire(&current.schedule, now).ok();
+        if schedule_changed || hold_changed {
+            current.next_fire_at = scheduled_next_fire_at(&current, now).ok().flatten();
         }
         current.updated_at = now;
         self.store.update_task(&current).await?;
-        if schedule_changed {
+        if schedule_changed || hold_changed {
             self.wake_runner();
         }
         Ok(current)
@@ -425,6 +431,7 @@ impl<'a> ScheduledTaskTools<'a> {
             return Ok(task);
         }
         task.status = ScheduledTaskStatus::Paused;
+        task.next_fire_at = None;
         task.updated_at = Utc::now();
         self.store.update_task(&task).await?;
         self.wake_runner();
@@ -442,7 +449,7 @@ impl<'a> ScheduledTaskTools<'a> {
         task.status = ScheduledTaskStatus::Enabled;
         task.paused_until = None;
         let now = Utc::now();
-        task.next_fire_at = next_fire(&task.schedule, now).ok();
+        task.next_fire_at = scheduled_next_fire_at(&task, now).ok().flatten();
         task.updated_at = now;
         self.store.update_task(&task).await?;
         self.wake_runner();
@@ -519,10 +526,18 @@ impl<'a> ScheduledTaskTools<'a> {
         } else {
             None
         };
-        let initial_metadata = serde_json::json!({
-            "trigger_origin": "manager_tool",
-        });
-        let new_run = ScheduledTaskRun {
+        // The run and its extras are inserted in one transaction: the Runner
+        // dispatches a Pending run as soon as it sees it, so it must never see
+        // one whose override is not there yet.
+        let metadata = match &extras_pointer {
+            Some(extras) => serde_json::json!({
+                "override_prompt_id": extras.id,
+                "labels": extras.labels,
+                "trigger_origin": "manager_tool",
+            }),
+            None => serde_json::json!({ "trigger_origin": "manager_tool" }),
+        };
+        let final_run = ScheduledTaskRun {
             id: run_id.clone(),
             scheduled_task_id: task.id.clone(),
             org_id: self.org_id.clone(),
@@ -535,27 +550,13 @@ impl<'a> ScheduledTaskTools<'a> {
             error: None,
             skipped_reason: None,
             failure_reason: None,
-            metadata_json: Some(initial_metadata),
+            metadata_json: Some(metadata),
             created_at: now,
         };
-        self.store.create_run(&new_run).await?;
-        let final_run = if let Some(extras) = extras_pointer {
-            let extras_id = extras.id.clone();
-            let labels_echo = extras.labels.clone();
-            self.store.create_run_extras(&extras).await?;
-            let meta = serde_json::json!({
-                "override_prompt_id": extras_id,
-                "labels": labels_echo,
-                "trigger_origin": "manager_tool",
-            });
-            self.store.set_run_metadata(&self.org_id, &run_id, &meta).await?;
-            ScheduledTaskRun {
-                metadata_json: Some(meta),
-                ..new_run
-            }
-        } else {
-            new_run
-        };
+        match &extras_pointer {
+            Some(extras) => self.store.create_run_with_extras(&final_run, extras).await?,
+            None => self.store.create_run(&final_run).await?,
+        }
 
         self.wake_runner();
         Ok(TriggerOutput {

@@ -26,11 +26,15 @@
 //! @tag integration
 //! @spec specs/Agent-Time-Travel.md
 
+use ah_process_output::ReliableOutput;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use tempfile::TempDir;
+
+#[path = "common/user_profile.rs"]
+mod user_profile;
 
 // =============================================================================
 // Test Helpers
@@ -49,7 +53,14 @@ fn run_agent_start(args: &[&str], cwd: Option<&PathBuf>) -> Output {
     // Set a short timeout environment to avoid hanging
     cmd.env("AH_AGENT_START_TIMEOUT", "5");
 
-    cmd.output().expect("Failed to execute command")
+    // The launch's state (the daemon database, `state.db`, its log, Git
+    // worktrees) lives under `AH_HOME` and the per-user profile: this call's
+    // own, never the developer's.
+    let home = TempDir::new().expect("Failed to create AH_HOME directory");
+    cmd.env("AH_HOME", home.path())
+        .envs(user_profile::user_profile_env(&home.path().join("profile")));
+
+    cmd.reliable_output().expect("Failed to execute command")
 }
 
 /// Helper to create a temporary git repository for testing.
@@ -60,7 +71,7 @@ fn create_temp_git_repo() -> TempDir {
     let init = Command::new("git")
         .args(["init"])
         .current_dir(temp_dir.path())
-        .output()
+        .reliable_output()
         .expect("Failed to run git init");
     assert!(init.status.success(), "git init failed");
 
@@ -68,20 +79,20 @@ fn create_temp_git_repo() -> TempDir {
     Command::new("git")
         .args(["config", "user.email", "test@example.com"])
         .current_dir(temp_dir.path())
-        .output()
+        .reliable_output()
         .expect("Failed to configure git email");
 
     Command::new("git")
         .args(["config", "user.name", "Test User"])
         .current_dir(temp_dir.path())
-        .output()
+        .reliable_output()
         .expect("Failed to configure git name");
 
     // Disable GPG signing to avoid failures when global config has commit.gpgsign=true
     Command::new("git")
         .args(["config", "commit.gpgsign", "false"])
         .current_dir(temp_dir.path())
-        .output()
+        .reliable_output()
         .expect("Failed to disable GPG signing");
 
     // Create initial commit so we have a branch to work with
@@ -91,13 +102,13 @@ fn create_temp_git_repo() -> TempDir {
     Command::new("git")
         .args(["add", "."])
         .current_dir(temp_dir.path())
-        .output()
+        .reliable_output()
         .expect("Failed to git add");
 
     let commit = Command::new("git")
         .args(["commit", "-m", "Initial commit"])
         .current_dir(temp_dir.path())
-        .output()
+        .reliable_output()
         .expect("Failed to git commit");
     assert!(commit.status.success(), "git commit failed");
 
@@ -110,14 +121,14 @@ fn create_git_snapshot(repo_path: &Path, label: &str) -> String {
     Command::new("git")
         .args(["add", "-A"])
         .current_dir(repo_path)
-        .output()
+        .reliable_output()
         .expect("Failed to stage changes");
 
     // Create commit
     let commit = Command::new("git")
         .args(["commit", "-m", label, "--allow-empty"])
         .current_dir(repo_path)
-        .output()
+        .reliable_output()
         .expect("Failed to create commit");
 
     if !commit.status.success() {
@@ -125,7 +136,7 @@ fn create_git_snapshot(repo_path: &Path, label: &str) -> String {
         let head = Command::new("git")
             .args(["rev-parse", "HEAD"])
             .current_dir(repo_path)
-            .output()
+            .reliable_output()
             .expect("Failed to get HEAD");
         return String::from_utf8_lossy(&head.stdout).trim().to_string();
     }
@@ -134,7 +145,7 @@ fn create_git_snapshot(repo_path: &Path, label: &str) -> String {
     let hash = Command::new("git")
         .args(["rev-parse", "HEAD"])
         .current_dir(repo_path)
-        .output()
+        .reliable_output()
         .expect("Failed to get commit hash");
 
     String::from_utf8_lossy(&hash.stdout).trim().to_string()
@@ -155,7 +166,7 @@ fn create_worktree_from_commit(
             commit,
         ])
         .current_dir(repo_path)
-        .output()
+        .reliable_output()
         .expect("Failed to create worktree");
 
     if output.status.success() {
@@ -175,7 +186,7 @@ fn remove_worktree(repo_path: &Path, worktree_path: &Path) {
             &worktree_path.to_string_lossy(),
         ])
         .current_dir(repo_path)
-        .output();
+        .reliable_output();
 }
 
 // =============================================================================
@@ -278,13 +289,13 @@ fn test_git_snapshot_restoration_preserves_file_state() {
     Command::new("git")
         .args(["add", "config.json"])
         .current_dir(&repo_path)
-        .output()
+        .reliable_output()
         .expect("Failed to stage config.json");
 
     let commit1 = Command::new("git")
         .args(["commit", "-m", "Add config v1"])
         .current_dir(&repo_path)
-        .output()
+        .reliable_output()
         .expect("Failed to commit");
     assert!(commit1.status.success(), "First commit should succeed");
 
@@ -297,13 +308,13 @@ fn test_git_snapshot_restoration_preserves_file_state() {
     Command::new("git")
         .args(["add", "config.json"])
         .current_dir(&repo_path)
-        .output()
+        .reliable_output()
         .expect("Failed to stage updated config.json");
 
     let commit2 = Command::new("git")
         .args(["commit", "-m", "Update config to v2"])
         .current_dir(&repo_path)
-        .output()
+        .reliable_output()
         .expect("Failed to commit update");
     assert!(commit2.status.success(), "Second commit should succeed");
 
@@ -314,13 +325,13 @@ fn test_git_snapshot_restoration_preserves_file_state() {
     Command::new("git")
         .args(["add", "new_file.txt"])
         .current_dir(&repo_path)
-        .output()
+        .reliable_output()
         .expect("Failed to stage new_file.txt");
 
     Command::new("git")
         .args(["commit", "-m", "Add new file"])
         .current_dir(&repo_path)
-        .output()
+        .reliable_output()
         .expect("Failed to commit new file");
 
     // Verify current state has the new content
@@ -384,13 +395,13 @@ fn test_git_snapshot_restoration_isolates_new_changes() {
     Command::new("git")
         .args(["add", "source.txt"])
         .current_dir(&repo_path)
-        .output()
+        .reliable_output()
         .expect("Failed to stage source.txt");
 
     Command::new("git")
         .args(["commit", "-m", "Add source file"])
         .current_dir(&repo_path)
-        .output()
+        .reliable_output()
         .expect("Failed to commit");
 
     // Create snapshot
@@ -459,12 +470,12 @@ fn test_git_snapshot_restoration_multiple_timepoints() {
     Command::new("git")
         .args(["add", "version.txt"])
         .current_dir(&repo_path)
-        .output()
+        .reliable_output()
         .expect("Failed to stage v1");
     Command::new("git")
         .args(["commit", "-m", "Version 1"])
         .current_dir(&repo_path)
-        .output()
+        .reliable_output()
         .expect("Failed to commit v1");
     let snapshot_v1 = create_git_snapshot(&repo_path, "Snapshot v1");
 
@@ -473,12 +484,12 @@ fn test_git_snapshot_restoration_multiple_timepoints() {
     Command::new("git")
         .args(["add", "version.txt"])
         .current_dir(&repo_path)
-        .output()
+        .reliable_output()
         .expect("Failed to stage v2");
     Command::new("git")
         .args(["commit", "-m", "Version 2"])
         .current_dir(&repo_path)
-        .output()
+        .reliable_output()
         .expect("Failed to commit v2");
     let snapshot_v2 = create_git_snapshot(&repo_path, "Snapshot v2");
 
@@ -487,12 +498,12 @@ fn test_git_snapshot_restoration_multiple_timepoints() {
     Command::new("git")
         .args(["add", "version.txt"])
         .current_dir(&repo_path)
-        .output()
+        .reliable_output()
         .expect("Failed to stage v3");
     Command::new("git")
         .args(["commit", "-m", "Version 3"])
         .current_dir(&repo_path)
-        .output()
+        .reliable_output()
         .expect("Failed to commit v3");
 
     // Verify current state is v3
@@ -558,13 +569,13 @@ fn test_git_snapshot_restoration_recovers_deleted_files() {
     Command::new("git")
         .args(["add", "."])
         .current_dir(&repo_path)
-        .output()
+        .reliable_output()
         .expect("Failed to stage files");
 
     Command::new("git")
         .args(["commit", "-m", "Add both files"])
         .current_dir(&repo_path)
-        .output()
+        .reliable_output()
         .expect("Failed to commit");
 
     // Create snapshot with both files
@@ -575,13 +586,13 @@ fn test_git_snapshot_restoration_recovers_deleted_files() {
     Command::new("git")
         .args(["add", "-A"])
         .current_dir(&repo_path)
-        .output()
+        .reliable_output()
         .expect("Failed to stage deletion");
 
     Command::new("git")
         .args(["commit", "-m", "Delete will_delete.txt"])
         .current_dir(&repo_path)
-        .output()
+        .reliable_output()
         .expect("Failed to commit deletion");
 
     // Verify current state: file is deleted

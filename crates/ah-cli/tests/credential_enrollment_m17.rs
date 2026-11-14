@@ -50,6 +50,11 @@
 //! Every fixture value is invented; the test log records commands and
 //! outcomes with the login address replaced by `<redacted>`.
 
+use ah_process_output::ReliableOutput;
+use ah_process_output::ReliableWaitWithOutput;
+#[path = "common/env_snapshot.rs"]
+mod env_snapshot;
+
 #[path = "../../ah-rest-server/tests/inbound_email_support/mod.rs"]
 mod inbound_email_support;
 #[path = "../../ah-rest-server/tests/login_mailboxes_support/mod.rs"]
@@ -90,6 +95,34 @@ const FIXTURE_EMAIL: &str = "alice@mail.example.test";
 const STEP_TIMEOUT: Duration = Duration::from_secs(30);
 /// Browser flags the token mint's own Chromium needs in the build sandbox.
 const MINT_BROWSER_ARGS: &str = "--no-sandbox --disable-gpu --disable-dev-shm-usage --no-zygote";
+
+/// The switches that keep every Chromium of this test off the OS keystore.
+///
+/// On macOS Chromium reads its Safe Storage key from the login Keychain
+/// (`--password-store` selects a Linux backend only). A test must not touch
+/// the developer's Keychain, and a locked one (an SSH or CI session) leaves a
+/// headless browser answering no CDP command. The mock keychain is a fixed
+/// key, so the sign-in browser below and the CLI's enrollment and mint
+/// browsers still read each other's cookies, which is the property under
+/// test. Elsewhere `--password-store=basic`, which the product passes, is the
+/// same choice.
+/// https://source.chromium.org/chromium/chromium/src/+/main:components/os_crypt/sync/keychain_password_mac.mm
+fn keychain_free_args() -> Vec<String> {
+    if cfg!(target_os = "macos") {
+        vec!["--use-mock-keychain".to_string()]
+    } else {
+        Vec::new()
+    }
+}
+
+/// `AH_MINT_BROWSER_ARGS` for the CLI: what its browsers need in the build
+/// sandbox, and [`keychain_free_args`].
+fn cli_browser_args() -> String {
+    std::iter::once(MINT_BROWSER_ARGS.to_string())
+        .chain(keychain_free_args())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
 /// The invented organization the mock consent page names for the account.
 const FIXTURE_ORG: &str = "org-fixture-0001";
 
@@ -149,9 +182,11 @@ impl ClientHome {
             .env_remove("AH_REST_BASE_URL")
             .env_remove("AH_MINT_CONSENT_URL")
             .env_remove("AH_MINT_PROBE_BASE_URL")
-            // The token mint starts its own browser; the build sandbox cannot
-            // run Chromium's own sandbox (the CDP mint suites set the same).
-            .env("AH_MINT_BROWSER_ARGS", MINT_BROWSER_ARGS)
+            // The token mint and the enrollment start their own browsers;
+            // the build sandbox cannot run Chromium's own sandbox (the CDP
+            // mint suites set the same), and on macOS they must stay off the
+            // developer's Keychain ([`keychain_free_args`]).
+            .env("AH_MINT_BROWSER_ARGS", cli_browser_args())
             .stdin(Stdio::null());
         cmd
     }
@@ -168,7 +203,7 @@ impl ClientHome {
 
     async fn run(&self, args: &[&str], log: &mut TestLog, secrets: &[String]) -> Output {
         let mut cmd = self.command(args);
-        let output = tokio::task::spawn_blocking(move || cmd.output())
+        let output = tokio::task::spawn_blocking(move || cmd.reliable_output())
             .await
             .expect("join")
             .expect("run ah");
@@ -299,11 +334,12 @@ fn chromium() -> PathBuf {
 /// in `profile`'s Chromium data, then close the browser (the login session
 /// is reaped on completion), leaving the session cookie in the profile.
 async fn sign_in_in_profile(profile: &Path, origin: &str) {
-    let launch = ChromiumLaunch::new(
+    let mut launch = ChromiumLaunch::new(
         chromium(),
         profile.join("browsers").join("chromium"),
         BrowserWindow::Headless,
     );
+    launch.extra_args.extend(keychain_free_args());
     let url = format!("{origin}/account/signin?next=/account/security/passkey");
     tokio::task::spawn_blocking(move || {
         let browser = CdpBrowser::launch(&launch)?;
@@ -433,7 +469,9 @@ async fn sign_in_with_sealed_totp(
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
 async fn test_enroll_command_seals_a_passkey_and_a_totp_seed() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let mut log = TestLog::new("enroll-command-passkey-and-totp");
     let home = ClientHome::new();
     let server = start_server(&home).await;
@@ -552,7 +590,9 @@ async fn test_enroll_command_seals_a_passkey_and_a_totp_seed() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
 async fn test_enroll_command_failed_ceremony_keeps_the_intent() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let mut log = TestLog::new("enroll-command-failed-ceremony");
     let home = ClientHome::new();
     let server = start_server(&home).await;
@@ -668,7 +708,9 @@ async fn test_enroll_command_failed_ceremony_keeps_the_intent() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
 async fn test_email_enrollment_mints_an_inbound_address() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let mut log = TestLog::new("email-enrollment-mints-an-inbound-address");
     let home = ClientHome::new();
     let server = start_server(&home).await;
@@ -704,7 +746,7 @@ async fn test_email_enrollment_mints_an_inbound_address() {
             "--json",
         ]);
         cmd.env_remove("AH_VAULT_PASSPHRASE");
-        tokio::task::spawn_blocking(move || cmd.output())
+        tokio::task::spawn_blocking(move || cmd.reliable_output())
             .await
             .expect("join")
             .expect("run ah")
@@ -768,7 +810,9 @@ async fn test_email_enrollment_mints_an_inbound_address() {
 /// mailbox: the server's `login-mailbox-exists` refusal fails the command,
 /// and the intent stays for the operator (who rotates instead).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
 async fn test_email_enrollment_of_an_account_with_a_mailbox_is_refused() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let mut log = TestLog::new("email-enrollment-existing-mailbox");
     let home = ClientHome::new();
     let server = start_server(&home).await;
@@ -819,7 +863,9 @@ async fn test_email_enrollment_of_an_account_with_a_mailbox_is_refused() {
 /// anything runs when the consent page to drive is not named: no real
 /// provider's page is built in, and nothing is half-done.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
 async fn test_enroll_command_refuses_an_intent_with_a_token_mint() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let mut log = TestLog::new("enroll-command-token-mint");
     let home = ClientHome::new();
     let server = start_server(&home).await;
@@ -960,12 +1006,20 @@ async fn launch_claude_agent(home: &ClientHome, account: &str, provider_base: &s
             vec!["config", "user.name", "Test"],
             vec!["config", "commit.gpgsign", "false"],
         ] {
-            let out = Command::new("git").args(&args).current_dir(&work).output().expect("git");
+            let out = Command::new("git")
+                .args(&args)
+                .current_dir(&work)
+                .reliable_output()
+                .expect("git");
             assert!(out.status.success(), "git {args:?}");
         }
         std::fs::write(work.join("README.md"), "scratch\n").unwrap();
         for args in [vec!["add", "."], vec!["commit", "-q", "-m", "init"]] {
-            let out = Command::new("git").args(&args).current_dir(&work).output().expect("git");
+            let out = Command::new("git")
+                .args(&args)
+                .current_dir(&work)
+                .reliable_output()
+                .expect("git");
             assert!(out.status.success(), "git {args:?}");
         }
     }
@@ -994,7 +1048,7 @@ async fn launch_claude_agent(home: &ClientHome, account: &str, provider_base: &s
         .env("AH_LOG_LEVEL", "error")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let output = tokio::task::spawn_blocking(move || cmd.output())
+    let output = tokio::task::spawn_blocking(move || cmd.reliable_output())
         .await
         .expect("join")
         .expect("run ah agent start");
@@ -1018,7 +1072,9 @@ async fn launch_claude_agent(home: &ClientHome, account: &str, provider_base: &s
 /// in the vault. The mock provider issued exactly that token (SHA-256), saw
 /// one approval for the signed-in account and one probe.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
 async fn test_enrollment_completion_mints_a_setup_token() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let mut log = TestLog::new("enrollment-completion-mints-a-setup-token");
     let home = ClientHome::new();
     home.init_vault();
@@ -1150,7 +1206,9 @@ async fn test_enrollment_completion_mints_a_setup_token() {
 /// runs it holds the lock itself (covered by the successful mint test, which
 /// asserts the lock file is gone afterwards).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
 async fn test_enroll_command_refuses_a_profile_another_process_holds() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let mut log = TestLog::new("enroll-command-profile-lock");
     let home = ClientHome::new();
     home.init_vault();
@@ -1230,7 +1288,9 @@ async fn test_enroll_command_refuses_a_profile_another_process_holds() {
 /// A mint the provider refuses seals nothing and keeps the token factor
 /// pending for a retry: the REST status says `failed`, the intent stays.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
 async fn test_enroll_command_refused_mint_keeps_the_token_factor() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let mut log = TestLog::new("enroll-command-refused-mint");
     let home = ClientHome::new();
     home.init_vault();
@@ -1320,7 +1380,9 @@ async fn test_enroll_command_refused_mint_keeps_the_token_factor() {
 /// password flow, so the test hands the captured session token to the
 /// production store with `ah credentials mint --from-stdin`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
 async fn test_scenario_two_enrolled_factors_sign_in_and_reach_the_agent_launch() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let mut log = TestLog::new("scenario-two-enroll-then-sign-in");
     let home = ClientHome::new();
     home.init_vault();
@@ -1485,7 +1547,7 @@ async fn test_scenario_two_enrolled_factors_sign_in_and_reach_the_agent_launch()
         use std::io::Write as _;
         let mut child = mint.spawn().expect("spawn ah credentials mint");
         child.stdin.take().expect("stdin").write_all(line.as_bytes()).expect("write");
-        child.wait_with_output().expect("wait")
+        child.reliable_wait_with_output().expect("wait")
     })
     .await
     .expect("join");

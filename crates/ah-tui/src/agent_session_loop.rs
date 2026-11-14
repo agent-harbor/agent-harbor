@@ -63,16 +63,265 @@ pub(crate) fn spawn_activity_scheduler(
 /// co-owned native SessionViewer across the `spawn_blocking` boundary (the
 /// `Rc<RefCell<TerminalState>>` itself is not `Send`).
 fn dump_terminal_state_bytes(state: &Rc<RefCell<TerminalState>>) -> Vec<u8> {
-    let ts = state.borrow();
-    let total = ts.total_output_lines_in_memory();
-    let mut out: Vec<u8> = Vec::new();
-    for i in 0..total {
-        if i > 0 {
-            out.extend_from_slice(b"\r\n");
-        }
-        out.extend_from_slice(&ts.line_content_formatted(ah_recorder::InMemoryLineIndex(i)));
+    state.borrow().snapshot_formatted()
+}
+
+/// The view `deps.ui_mode` starts on.
+fn initial_active_ui(ui_mode: AgentSessionUiMode) -> ActiveUi {
+    match ui_mode {
+        AgentSessionUiMode::SessionViewer => ActiveUi::Native,
+        AgentSessionUiMode::AgentActivity => ActiveUi::Activity,
     }
-    out
+}
+
+/// What the co-owned native SessionViewer's grid starts from; `None` when the
+/// session has no native view, which makes the loop suppress the switch
+/// affordance and the toggle (the ACP suppression), so a structured-only
+/// session — a joined shared view (`ah session join` S3) — can never land on a
+/// permanently-empty terminal.
+///
+/// Having a structured event stream says nothing about this: a live follower
+/// (`ah session view`) has both a terminal and the session's events.
+///
+/// * A live follower's grid starts **empty**: the follower's backlog replays
+///   the session's terminal from its start, and a dump of the (blank)
+///   placeholder state would put a screenful of empty rows above it.
+/// * Otherwise the grid is seeded from the recorded terminal, so it shows real
+///   content the moment the user switches to it.
+fn native_terminal_seed(deps: &AgentSessionDependencies) -> Option<Vec<u8>> {
+    if !deps.has_native_view {
+        None
+    } else if deps.live_pty_rx.is_some() {
+        Some(Vec::new())
+    } else {
+        Some(dump_terminal_state_bytes(&deps.recording_terminal_state))
+    }
+}
+
+/// The terminal modes of the two views: the Agent Activity view uses the
+/// caller's `terminal_config` (the playback keeps native scrollback/selection,
+/// no alternate screen), the native SessionViewer takes over the alternate
+/// screen with mouse capture.
+fn viewer_terminal_configs(
+    terminal_config: &crate::terminal::TerminalConfig,
+) -> (
+    crate::terminal::TerminalConfig,
+    crate::terminal::TerminalConfig,
+) {
+    let native_config = crate::terminal::TerminalConfig {
+        alternate_screen: true,
+        mouse_capture: true,
+        bracketed_paste: terminal_config.bracketed_paste,
+        ..crate::terminal::TerminalConfig::minimal()
+    };
+    (native_config, terminal_config.clone())
+}
+
+/// The parts of [`AgentSessionDependencies`] the switchable session itself is
+/// built from — shared by the viewer loop and
+/// [`build_session_viewer_switchable`].
+struct ViewerSessionParts {
+    viewer_config: ViewerConfig,
+    native_terminal_seed: Option<Vec<u8>>,
+    initial_active: ActiveUi,
+    terminal_config: crate::terminal::TerminalConfig,
+    settings: crate::settings::Settings,
+    autocomplete: Option<Arc<crate::view_model::autocomplete::AutocompleteDependencies>>,
+    theme: Theme,
+    show_task_entry: bool,
+    session_id: Option<String>,
+    agent_display_name: Option<String>,
+    status_row_facts: crate::session_viewer_deps::SessionStatusRowFacts,
+    keystroke_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
+    acp_agent_name: Option<String>,
+    shared_view_banner: Option<String>,
+}
+
+/// Session-Sharing M14: over a follower, back the native viewer's
+/// snapshot-moment scrubbing with the M13 moment-index RPC (reconciled with
+/// any live-observed markers on the passthrough grid `live`) instead of the
+/// empty local `all_snapshots()`. The leader (no moment index supplied) keeps
+/// the default local moment source — an explicit leader-vs-follower decision.
+fn install_rpc_moment_index(
+    session: &mut crate::switchable::SwitchableSession,
+    index: &ah_rest_api_contract::RecordingMomentIndexResponse,
+    live: Rc<RefCell<TerminalState>>,
+    earliest_buffered_byte: u64,
+) {
+    use crate::view_model::moment_source::RpcMomentSource;
+    let source = RpcMomentSource::from_response(index).with_live(live);
+    session.native_mut().set_moment_source(Box::new(source));
+    session.native_mut().set_earliest_buffered_byte(earliest_buffered_byte);
+    // Session-Sharing M16: carry each moment's AgentHarborFS-snapshot correlation
+    // so seeking a terminal moment resolves the filesystem state to
+    // browse/diff at that moment.
+    session.native_mut().set_moment_fs_correlation(index);
+    tracing::debug!(
+        moments = index.moments.len(),
+        earliest_buffered_byte,
+        "session-viewer(M14): follower scrubbing backed by RPC moment index"
+    );
+}
+
+/// Take every update `updates` holds now, queue its sizes in `sequencer`, and
+/// size the native grid to each one due before the next output chunk. The
+/// grid is the agent's: its output is drawn for the agent's width, and a grid
+/// of another width wraps every line. Returns the moment indexes drained on
+/// the way, for the caller to install.
+fn apply_agent_grid_resizes(
+    session: &mut crate::switchable::SwitchableSession,
+    sequencer: &mut crate::follower_updates::ResizeSequencer,
+    updates: &chan::Receiver<crate::follower_updates::FollowerUpdate>,
+) -> Vec<ah_rest_api_contract::RecordingMomentIndexResponse> {
+    use crate::follower_updates::FollowerUpdate;
+    let mut indexes = Vec::new();
+    while let Ok(update) = updates.try_recv() {
+        match update {
+            FollowerUpdate::AgentGridResize(resize) => sequencer.push(resize),
+            FollowerUpdate::MomentIndex(index) => indexes.push(*index),
+        }
+    }
+    for (cols, rows) in sequencer.due() {
+        tracing::debug!(
+            cols,
+            rows,
+            "session-viewer: sizing the native grid to the agent's"
+        );
+        session.resize_native_grid(cols, rows);
+    }
+    indexes
+}
+
+/// Build the switchable session the viewer loop drives: the native
+/// SessionViewer over a fresh vt100 grid (seeded as
+/// [`native_terminal_seed`] decided) and the Agent Activity model, with the
+/// session's identity and follower wiring applied. Returns the native grid
+/// too, for the follower's moment source.
+fn build_viewer_session(
+    parts: ViewerSessionParts,
+) -> (
+    crate::switchable::SwitchableSession,
+    Rc<RefCell<TerminalState>>,
+) {
+    let ViewerSessionParts {
+        viewer_config,
+        native_terminal_seed,
+        initial_active,
+        terminal_config,
+        settings,
+        autocomplete,
+        theme,
+        show_task_entry,
+        session_id,
+        agent_display_name,
+        status_row_facts,
+        keystroke_tx,
+        acp_agent_name,
+        shared_view_banner,
+    } = parts;
+    let (native_config, activity_config) = viewer_terminal_configs(&terminal_config);
+    let native_terminal_state = Rc::new(RefCell::new(TerminalState::new_with_scrollback(
+        viewer_config.terminal_rows,
+        viewer_config.terminal_cols,
+        viewer_config.scrollback.max(1000),
+    )));
+    // "Has a native view" ⇔ the caller supplied a seed (see
+    // `native_terminal_seed`); for those without one the switch affordance is
+    // suppressed and the toggle is inert (threaded into `SwitchableSession`).
+    let has_native_view = native_terminal_seed.is_some();
+    if let Some(seed) = native_terminal_seed {
+        native_terminal_state.borrow_mut().process_data(&seed);
+    }
+    let native_model = crate::viewer::build_session_viewer_view_model(
+        native_terminal_state.clone(),
+        &viewer_config,
+        autocomplete.clone(),
+        &theme,
+    );
+    let mut activity_model = build_agent_activity_view_model(
+        &viewer_config,
+        settings.clone(),
+        autocomplete,
+        theme.clone(),
+    );
+    // Configure task entry visibility based on show_task_entry flag
+    activity_model.set_show_task_entry(show_task_entry);
+    // Session-Sharing M12: bind the Share popup to this REST session id. Without
+    // it, `open_share` no-ops (the popup needs a session id to mint/list/revoke).
+    if let Some(session_id) = session_id.as_deref() {
+        activity_model.set_session_id(session_id);
+    }
+    // Follower-pane split mode from config (Session-Viewer-UI-Extensions M3).
+    let follower_split_mode = settings.default_split_mode();
+    let mut session = crate::switchable::SwitchableSession::new(
+        initial_active,
+        native_model,
+        activity_model,
+        native_config,
+        activity_config,
+        settings,
+        theme,
+        has_native_view,
+    );
+    session.set_follower_split_mode(follower_split_mode);
+    // Session-Sharing M12: when attached to a live in-process follower, wire the
+    // keystroke sink so keys typed on the native PTY-passthrough view are encoded
+    // and forwarded to the remote agent's PTY (interactive shared session).
+    if let Some(tx) = keystroke_tx {
+        session.set_keystroke_tx(tx);
+    }
+    // Name the session's agent in the Activity view's title and its footer
+    // switch affordance (e.g. " F4 Switch to Codex TUI "); falls back to
+    // "Native" when unknown.
+    session.set_agent_display_name(agent_display_name);
+    // The status row's gutter follows the session's agent and its changes
+    // segment the session's snapshot mode (`specs/Session-Viewer-Status-Bar.md`
+    // SVSB-AREQ1, SVSB-AREQ5).
+    session.set_status_row_agent(status_row_facts.agent_software);
+    session.set_fs_snapshot_mode(status_row_facts.fs_snapshot_mode);
+    // For structured-only ACP sessions (no native view), name the bridged ACP
+    // agent in the passive footer label (e.g. " Codex (ACP) "). A no-op for
+    // record/replay sessions (`None`), which draw the switch affordance instead.
+    session.set_acp_agent_name(acp_agent_name);
+    // `ah session join` S3: a joined shared session (no native view) shows a
+    // passive read-only banner in the same footer slot as the ACP label. Reusing
+    // `set_acp_info_label` keeps it non-interactive (no hit zone) and mutually
+    // exclusive with the switch affordance (which `has_native_view = false`
+    // already suppresses). Set after `set_acp_agent_name` so it wins if both are
+    // somehow present (they never are in practice).
+    if let Some(banner) = shared_view_banner {
+        session.activity_mut().set_acp_info_label(banner);
+    }
+    (session, native_terminal_state)
+}
+
+/// The switchable session [`run_session_viewer`] drives for `deps`, built the
+/// same way but without touching the terminal or consuming `deps`' channels —
+/// for asserting on the launch paths' view state (the native grid, the
+/// switch, the Activity title) without a real terminal. Feed it the way the
+/// loop does (`feed_pty_bytes`, `feed_session_event`) and render it into a
+/// `TestBackend`.
+pub fn build_session_viewer_switchable(
+    deps: &AgentSessionDependencies,
+) -> crate::switchable::SwitchableSession {
+    build_viewer_session(ViewerSessionParts {
+        viewer_config: deps.viewer_config.clone(),
+        native_terminal_seed: native_terminal_seed(deps),
+        initial_active: initial_active_ui(deps.ui_mode),
+        terminal_config: deps.terminal_config.clone(),
+        settings: deps.settings.clone(),
+        autocomplete: deps.autocomplete.clone(),
+        theme: deps.theme.clone(),
+        show_task_entry: deps.show_task_entry,
+        session_id: deps.session_id.clone(),
+        agent_display_name: deps.agent_display_name.clone(),
+        status_row_facts: deps.status_row_facts,
+        keystroke_tx: deps.keystroke_tx.clone(),
+        // `run_session_viewer` never shows the passive ACP label.
+        acp_agent_name: None,
+        shared_view_banner: deps.shared_view_banner.clone(),
+    })
+    .0
 }
 
 /// Run an agent session UI. Session-Viewer-UI-Extensions M2 de-branches this
@@ -81,24 +330,8 @@ fn dump_terminal_state_bytes(state: &Rc<RefCell<TerminalState>>) -> Vec<u8> {
 /// *initial* active view. Both the native SessionViewer and the Agent Activity
 /// UI remain reachable at runtime via the F4 toggle / footer switch.
 pub async fn run_session_viewer(deps: AgentSessionDependencies) -> anyhow::Result<()> {
-    let initial_active = match deps.ui_mode {
-        AgentSessionUiMode::SessionViewer => ActiveUi::Native,
-        AgentSessionUiMode::AgentActivity => ActiveUi::Activity,
-    };
-    // Seed the co-owned native SessionViewer from the recorded terminal so it
-    // shows real content the moment the user switches to it.
-    //
-    // A joined **shared session** view (`ah session join` S3) has NO native
-    // PTY-passthrough view — its sole data source is the structured
-    // `SessionEvent` stream (`live_session_event_rx`). Passing `None` for the
-    // seed makes the loop compute `has_native_view = false`, which suppresses the
-    // switch affordance and makes the toggle inert (exactly the ACP suppression),
-    // so the grantee can never land on a permanently-empty native view.
-    let native_seed = if deps.live_session_event_rx.is_some() {
-        None
-    } else {
-        Some(dump_terminal_state_bytes(&deps.recording_terminal_state))
-    };
+    let initial_active = initial_active_ui(deps.ui_mode);
+    let native_seed = native_terminal_seed(&deps);
     run_agent_activity_loop(
         deps.viewer_config.clone(),
         deps.task_manager,
@@ -117,6 +350,7 @@ pub async fn run_session_viewer(deps: AgentSessionDependencies) -> anyhow::Resul
         deps.session_share_api,
         deps.session_id,
         deps.agent_display_name,
+        deps.status_row_facts,
         deps.live_pty_rx,
         deps.keystroke_tx,
         // The record/replay path always has a native view and draws the switch
@@ -133,6 +367,7 @@ pub async fn run_session_viewer(deps: AgentSessionDependencies) -> anyhow::Resul
         deps.recording_seek_rpc,
         deps.earliest_buffered_byte,
         deps.backlog_floor_rx,
+        deps.follower_updates_rx,
     )
     .await
 }
@@ -148,10 +383,14 @@ pub async fn run_session_viewer(deps: AgentSessionDependencies) -> anyhow::Resul
 /// with `session_id` set, so Ctrl+Alt+S mints / lists / revokes LIVE.
 ///
 /// `ui_mode: SessionViewer` makes the native view the initial active UI; the
-/// loop then seeds `native_terminal_seed = Some(<empty dump>)` so
-/// `has_native_view = true` and the F4 toggle / footer switch to the Agent
-/// Activity view stays reachable. Because the deps are built here, the launch
-/// path's Share-seam wiring is directly testable without driving the terminal.
+/// loop then starts the native grid empty (the follower backlog replays the
+/// terminal from its start) with `has_native_view = true`, so the F4 toggle /
+/// footer switch to the Agent Activity view stays reachable. The CLI adds the
+/// session's agent name (`agent_display_name`) and its structured event stream
+/// (`live_session_event_rx`) for the Activity view; the native view stays.
+/// Because the deps are built here, the launch path's wiring is directly
+/// testable without driving the terminal
+/// (`build_session_viewer_switchable`).
 #[allow(clippy::too_many_arguments)]
 pub fn build_follower_session_view_deps(
     share_api: Arc<dyn crate::view_model::share_modal::SessionShareApi>,
@@ -173,8 +412,11 @@ pub fn build_follower_session_view_deps(
         terminal_cols: 120,
         terminal_rows: 40,
         scrollback: 1_000_000,
-        gutter: crate::view_model::session_viewer_model::GutterConfig::default(),
-        is_replay_mode: true,
+        // A followed session is live, not a review of a finished recording:
+        // `LiveRecording` shows no task composer and keeps the newest output
+        // on screen (a review starts with the composer up, which suspends
+        // auto-follow and pins the viewport to the first row).
+        is_replay_mode: false,
     };
     let recording_terminal_state = Rc::new(RefCell::new(TerminalState::new_with_scrollback(
         viewer_config.terminal_rows,
@@ -207,6 +449,7 @@ pub fn build_follower_session_view_deps(
         session_share_api: Some(share_api),
         session_id: Some(session_id.into()),
         agent_display_name: None,
+        status_row_facts: Default::default(),
         live_pty_rx: Some(live_pty_rx),
         keystroke_tx: Some(keystroke_tx),
         recording_moment_index,
@@ -216,10 +459,14 @@ pub fn build_follower_session_view_deps(
         // advertises it on attach.
         earliest_buffered_byte: 0,
         backlog_floor_rx: Some(backlog_floor_rx),
-        // The live-follower path renders the native PTY-passthrough view, not a
-        // structured shared-event stream.
+        follower_updates_rx: None,
+        // The caller attaches the session's structured event stream for the
+        // Agent Activity view (`ah session view` does, from its REST server).
         live_session_event_rx: None,
         shared_view_banner: None,
+        // The follower feeds the terminal; its events feed the Activity view
+        // alongside it.
+        has_native_view: true,
     }
 }
 
@@ -273,7 +520,6 @@ pub fn build_shared_view_session_deps(
         terminal_cols: 120,
         terminal_rows: 40,
         scrollback: 1_000_000,
-        gutter: crate::view_model::session_viewer_model::GutterConfig::default(),
         is_replay_mode: true,
     };
     // A shared view never feeds the native grid, but the loop still builds a
@@ -312,6 +558,7 @@ pub fn build_shared_view_session_deps(
         session_share_api: None,
         session_id: Some(descriptor.session_id.clone()),
         agent_display_name: None,
+        status_row_facts: Default::default(),
         // No native PTY passthrough and no keystroke forwarding (read-only).
         live_pty_rx: None,
         keystroke_tx: None,
@@ -319,11 +566,14 @@ pub fn build_shared_view_session_deps(
         recording_seek_rpc: None,
         earliest_buffered_byte: 0,
         backlog_floor_rx: None,
+        follower_updates_rx: None,
         // The joined shared-session event stream — the sole data source here.
         live_session_event_rx: Some(session_event_rx),
         // The footer banner: passive "viewing …" for a read-only view, or the
         // interactive "driving …" / "suggesting …" label for a composer join.
         shared_view_banner: Some(banner),
+        // A joined shared view is structured-only: no terminal, no switch.
+        has_native_view: false,
     }
 }
 
@@ -545,6 +795,9 @@ pub fn run_agent_activity_on_thread(params: AgentActivityParams) -> anyhow::Resu
         params.session_share_api,
         params.session_id,
         params.agent_display_name,
+        // Structured-only ACP sessions: no native view whose gutter could
+        // follow an agent, and no snapshot mode known.
+        Default::default(),
         params.live_pty_rx,
         params.keystroke_tx,
         params.acp_agent_name,
@@ -557,10 +810,14 @@ pub fn run_agent_activity_on_thread(params: AgentActivityParams) -> anyhow::Resu
         None,
         0,
         None,
+        None,
     )
 }
 
 /// Build a fresh Agent Activity view model using the DI-provided viewer settings.
+///
+/// The title starts empty: it names the session's agent once one is known
+/// (`SwitchableSession::set_agent_display_name`), never a placeholder.
 pub fn build_agent_activity_view_model(
     viewer_config: &ViewerConfig,
     settings: crate::settings::Settings,
@@ -568,7 +825,7 @@ pub fn build_agent_activity_view_model(
     theme: Theme,
 ) -> AgentSessionViewModel {
     AgentSessionViewModel::new(
-        "mock-agent session",
+        "",
         Vec::new(),
         viewer_config.terminal_rows.saturating_sub(4) as usize,
         settings,
@@ -616,6 +873,7 @@ fn run_agent_activity_loop_sync(
     // lists / revokes against the right session; `None` for local sessions.
     session_id: Option<String>,
     agent_display_name: Option<String>,
+    status_row_facts: crate::session_viewer_deps::SessionStatusRowFacts,
     // Session-Sharing M12: live in-process follower channels. `live_pty_rx`
     // streams the remote recorder's PTY bytes into the native viewer's grid;
     // `keystroke_tx` carries locally-typed keys back to the remote agent's PTY.
@@ -647,26 +905,18 @@ fn run_agent_activity_loop_sync(
     // the follower forwards its value here and the loop raises the native model's
     // `earliest_buffered_byte` so moments older than it seek instead of clamp.
     backlog_floor_rx: Option<chan::Receiver<u64>>,
+    follower_updates_rx: Option<chan::Receiver<crate::follower_updates::FollowerUpdate>>,
 ) -> anyhow::Result<()> {
     use crate::switchable::{
         ActiveUi, CrosstermModeSwitch, NativeKeyOutcome, SwitchKeyOutcome, SwitchMouseOutcome,
-        SwitchableSession,
     };
 
-    // The two UIs may want different terminal modes. The Agent Activity playback
-    // keeps native scrollback/selection (no alternate screen), while the native
-    // SessionViewer takes over the alternate screen with mouse capture. Set up
-    // the terminal for whichever view starts active.
-    let activity_config = terminal_config.clone();
-    let native_config = crate::terminal::TerminalConfig {
-        alternate_screen: true,
-        mouse_capture: true,
-        bracketed_paste: terminal_config.bracketed_paste,
-        ..crate::terminal::TerminalConfig::minimal()
-    };
+    // The two UIs may want different terminal modes (`viewer_terminal_configs`).
+    // Set up the terminal for whichever view starts active.
+    let (native_config, activity_config) = viewer_terminal_configs(&terminal_config);
     let initial_config = match initial_active {
-        ActiveUi::Native => native_config.clone(),
-        ActiveUi::Activity => activity_config.clone(),
+        ActiveUi::Native => native_config,
+        ActiveUi::Activity => activity_config,
     };
     crate::terminal::setup_terminal(initial_config)
         .map_err(|e| anyhow::anyhow!("failed to setup terminal: {e}"))?;
@@ -677,112 +927,49 @@ fn run_agent_activity_loop_sync(
     let mut terminal = ManuallyDrop::new(Terminal::new(backend)?);
     let mut switch = CrosstermModeSwitch;
 
-    // Build the native SessionViewer model over a fresh vt100 grid, seeded from
-    // the recorded terminal dump when available (M2 co-ownership). The Agent
-    // Activity model is built as before.
-    let native_terminal_state = Rc::new(RefCell::new(TerminalState::new_with_scrollback(
-        viewer_config.terminal_rows,
-        viewer_config.terminal_cols,
-        viewer_config.scrollback.max(1000),
-    )));
-    // "Has a native view" ⇔ the caller supplied a recorded terminal seed. The
-    // record/replay path always dumps the recorded terminal (`Some(..)`), so the
-    // native SessionViewer shows real content and the runtime switch is offered.
-    // The ACP interactive path passes `None` and never feeds the native view, so
-    // it would be permanently empty — for those sessions the switch affordance is
-    // suppressed and the toggle is inert (threaded into `SwitchableSession` below).
-    let has_native_view = native_terminal_seed.is_some();
-    if let Some(seed) = native_terminal_seed {
-        native_terminal_state.borrow_mut().process_data(&seed);
-    }
-    // Session-Sharing M14: keep a handle to the live passthrough grid so a
-    // follower's `RpcMomentSource` can reconcile live-observed markers with the
-    // RPC-sourced moment index below.
-    let native_terminal_state_for_moments = native_terminal_state.clone();
-    let native_model = crate::viewer::build_session_viewer_view_model(
-        native_terminal_state,
-        &viewer_config,
-        autocomplete.clone(),
-        &theme,
-    );
-
-    let mut activity_model = build_agent_activity_view_model(
-        &viewer_config,
-        settings.clone(),
-        autocomplete,
-        theme.clone(),
-    );
-
-    // Configure task entry visibility based on show_task_entry flag
-    activity_model.set_show_task_entry(show_task_entry);
-
-    // Session-Sharing M12: bind the Share popup to this REST session id. Without
-    // it, `open_share` no-ops (the popup needs a session id to mint/list/revoke).
-    if let Some(session_id) = session_id.as_deref() {
-        activity_model.set_session_id(session_id);
-    }
-
-    // Follower-pane split mode from config (Session-Viewer-UI-Extensions M3).
-    let follower_split_mode = settings.default_split_mode();
     // Snapshot the settings for the M5 click-to-open configuration below, before
     // `settings` is moved into the switchable session.
     let session_settings = settings.clone();
+    // Both views over the co-owned models (M2), the native grid seeded from the
+    // recorded terminal when there is one. Session-Sharing M14: keep a handle to
+    // the live passthrough grid so a follower's `RpcMomentSource` can reconcile
+    // live-observed markers with the RPC-sourced moment index below.
+    let (mut session, native_terminal_state_for_moments) =
+        build_viewer_session(ViewerSessionParts {
+            viewer_config,
+            native_terminal_seed,
+            initial_active,
+            terminal_config,
+            settings,
+            autocomplete,
+            theme,
+            show_task_entry,
+            session_id: session_id.clone(),
+            agent_display_name,
+            status_row_facts,
+            keystroke_tx,
+            acp_agent_name,
+            shared_view_banner,
+        });
 
-    let mut session = SwitchableSession::new(
-        initial_active,
-        native_model,
-        activity_model,
-        native_config,
-        activity_config,
-        settings,
-        theme.clone(),
-        has_native_view,
-    );
-    session.set_follower_split_mode(follower_split_mode);
-    // Session-Sharing M12: when attached to a live in-process follower, wire the
-    // keystroke sink so keys typed on the native PTY-passthrough view are encoded
-    // and forwarded to the remote agent's PTY (interactive shared session).
-    if let Some(tx) = keystroke_tx {
-        session.set_keystroke_tx(tx);
-    }
-    // Name the destination TUI in the Activity view's footer switch affordance
-    // (e.g. " F4 Switch to Codex TUI "); falls back to "Native" when unknown.
-    session.set_agent_display_name(agent_display_name);
-    // For structured-only ACP sessions (no native view), name the bridged ACP
-    // agent in the passive footer label (e.g. " Codex (ACP) "). A no-op for
-    // record/replay sessions (`None`), which draw the switch affordance instead.
-    session.set_acp_agent_name(acp_agent_name);
-    // `ah session join` S3: a joined shared session (no native view) shows a
-    // passive read-only banner in the same footer slot as the ACP label. Reusing
-    // `set_acp_info_label` keeps it non-interactive (no hit zone) and mutually
-    // exclusive with the switch affordance (which `has_native_view = false`
-    // already suppresses). Set after `set_acp_agent_name` so it wins if both are
-    // somehow present (they never are in practice).
-    if let Some(banner) = shared_view_banner {
-        session.activity_mut().set_acp_info_label(banner);
-    }
-
-    // Session-Sharing M14: over a follower, back the native viewer's
-    // snapshot-moment scrubbing with the M13 moment-index RPC (reconciled with
-    // any live-observed markers on the passthrough grid) instead of the empty
-    // local `all_snapshots()`. The leader (no moment index supplied) keeps the
-    // default local moment source — an explicit leader-vs-follower decision.
+    // Session-Sharing M14: a follower's scrubbing is backed by the RPC moment
+    // index (`install_rpc_moment_index`), installed with the seek floor in
+    // force: the initial one, raised by the follower's `BacklogFloor`s, so an
+    // index that arrives late (`FollowerUpdate::MomentIndex`) keeps the floor.
+    let mut current_buffered_floor = earliest_buffered_byte;
     if let Some(index) = recording_moment_index.as_ref() {
-        use crate::view_model::moment_source::RpcMomentSource;
-        let source =
-            RpcMomentSource::from_response(index).with_live(native_terminal_state_for_moments);
-        session.native_mut().set_moment_source(Box::new(source));
-        session.native_mut().set_earliest_buffered_byte(earliest_buffered_byte);
-        // Session-Sharing M16: carry each moment's AgentHarborFS-snapshot correlation
-        // so seeking a terminal moment resolves the filesystem state to
-        // browse/diff at that moment.
-        session.native_mut().set_moment_fs_correlation(index);
-        tracing::debug!(
-            moments = index.moments.len(),
-            earliest_buffered_byte,
-            "session-viewer(M14): follower scrubbing backed by RPC moment index"
+        install_rpc_moment_index(
+            &mut session,
+            index,
+            native_terminal_state_for_moments.clone(),
+            current_buffered_floor,
         );
     }
+    // `ah session view`: the agent's terminal size and the late moment index
+    // (`crate::follower_updates`). `never()` without a follower.
+    let mut rx_follower_updates: chan::Receiver<crate::follower_updates::FollowerUpdate> =
+        follower_updates_rx.unwrap_or_else(chan::never);
+    let mut agent_grid_resizes = crate::follower_updates::ResizeSequencer::new();
 
     // Outer/new-pane multiplexer backend selection (Session-Viewer-UI-Extensions
     // M3, ah-agent-record §6.0.4): prefer an already-active external multiplexer
@@ -1109,7 +1296,24 @@ fn run_agent_activity_loop_sync(
         // whenever it becomes visible again.
         if needs_redraw {
             needs_redraw = false;
+            // A switch between the alternate and the primary screen lands on a
+            // screen that still shows what it showed before, while ratatui's
+            // previous frame is the one drawn on the other screen; clearing makes
+            // the next frame draw every cell instead of only the ones that differ
+            // (otherwise shared glyphs are left out: `Switch to Na ive TUI`).
+            if session.take_screen_switched() {
+                terminal.clear()?;
+            }
             session.render(&mut *terminal)?;
+            // The cursor ratatui does not draw: a hidden one's cell and the
+            // shape (`specs/ah-agent-record.md` §6.0.6 CUR-AREQ5).
+            let suffix = session.cursor_frame_suffix();
+            if !suffix.is_empty() {
+                use std::io::Write as _;
+                let backend = terminal.backend_mut();
+                backend.write_all(&suffix)?;
+                backend.flush()?;
+            }
         }
 
         chan::select_biased! {
@@ -1203,7 +1407,9 @@ fn run_agent_activity_loop_sync(
                         }
                     }
                     Event::Resize(width, height) => {
-                        let _ = terminal.autoresize();
+                        // A full redraw even at an unchanged size: tmux may
+                        // have changed the pane anyway (`specs/ah-agent-record.md` §6).
+                        let _ = crate::terminal::redraw_in_full_after_resize(&mut *terminal);
                         // M5: keep any live editor pane's PTY in step with the new
                         // terminal geometry (SIGWINCH).
                         session.resize_interactive_panes(width, height);
@@ -1236,7 +1442,23 @@ fn run_agent_activity_loop_sync(
                         // scrollback (so history navigation works) and is rendered
                         // the moment the native view is active (M2 hidden-model
                         // catch-up keeps it current even from the Activity view).
+                        // The agent's size changes that precede this chunk take
+                        // effect first: the bytes were drawn for that grid.
+                        let late_indexes = apply_agent_grid_resizes(
+                            &mut session,
+                            &mut agent_grid_resizes,
+                            &rx_follower_updates,
+                        );
+                        for index in late_indexes {
+                            install_rpc_moment_index(
+                                &mut session,
+                                &index,
+                                native_terminal_state_for_moments.clone(),
+                                current_buffered_floor,
+                            );
+                        }
                         session.feed_pty_bytes(&bytes);
+                        agent_grid_resizes.chunk_fed();
                         needs_redraw = true;
                     }
                     Err(_) => {
@@ -1288,11 +1510,41 @@ fn run_agent_activity_loop_sync(
                             "session-viewer(M14): applying recorder-advertised backlog floor"
                         );
                         session.native_mut().set_earliest_buffered_byte(floor);
+                        current_buffered_floor = floor;
                         needs_redraw = true;
                     }
                     Err(_) => {
                         // Follower closed the floor channel; park the arm.
                         rx_backlog_floor = chan::never();
+                    }
+                }
+            }
+
+            recv(rx_follower_updates) -> msg => {
+                match msg {
+                    Ok(crate::follower_updates::FollowerUpdate::AgentGridResize(resize)) => {
+                        // Applied at its place in the output: now when no
+                        // output it follows is still queued, else just before
+                        // the next chunk (`apply_agent_grid_resizes`).
+                        agent_grid_resizes.push(resize);
+                        apply_agent_grid_resizes(
+                            &mut session,
+                            &mut agent_grid_resizes,
+                            &chan::never(),
+                        );
+                        needs_redraw = true;
+                    }
+                    Ok(crate::follower_updates::FollowerUpdate::MomentIndex(index)) => {
+                        install_rpc_moment_index(
+                            &mut session,
+                            &index,
+                            native_terminal_state_for_moments.clone(),
+                            current_buffered_floor,
+                        );
+                        needs_redraw = true;
+                    }
+                    Err(_) => {
+                        rx_follower_updates = chan::never();
                     }
                 }
             }
@@ -1508,6 +1760,7 @@ async fn run_agent_activity_loop(
     session_share_api: Option<Arc<dyn crate::view_model::share_modal::SessionShareApi>>,
     session_id: Option<String>,
     agent_display_name: Option<String>,
+    status_row_facts: crate::session_viewer_deps::SessionStatusRowFacts,
     live_pty_rx: Option<chan::Receiver<Vec<u8>>>,
     keystroke_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
     acp_agent_name: Option<String>,
@@ -1517,6 +1770,7 @@ async fn run_agent_activity_loop(
     recording_seek_rpc: Option<Arc<dyn crate::view_model::moment_source::RecordingRpc>>,
     earliest_buffered_byte: u64,
     backlog_floor_rx: Option<chan::Receiver<u64>>,
+    follower_updates_rx: Option<chan::Receiver<crate::follower_updates::FollowerUpdate>>,
 ) -> anyhow::Result<()> {
     // Convert tokio mpsc to crossbeam channel via a bridge thread if needed
     let crossbeam_rx = if let Some(rx_live) = live_activity_rx {
@@ -1563,6 +1817,7 @@ async fn run_agent_activity_loop(
             session_share_api,
             session_id,
             agent_display_name,
+            status_row_facts,
             live_pty_rx,
             keystroke_tx,
             acp_agent_name,
@@ -1572,6 +1827,7 @@ async fn run_agent_activity_loop(
             recording_seek_rpc,
             earliest_buffered_byte,
             backlog_floor_rx,
+            follower_updates_rx,
         )
     })
     .await?
@@ -1580,6 +1836,8 @@ async fn run_agent_activity_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use ah_process_output::ReliableOutput;
     // `decide` is provided by the `ApprovalDecider` trait; bring it into scope so
     // the tests can drive the real blocking decider on `PendingRegistry`.
     use ah_sudo_broker::ApprovalDecider as _;
@@ -1630,7 +1888,7 @@ mod tests {
             .arg("-c")
             .arg(&command_line)
             .current_dir(workspace.path())
-            .output()
+            .reliable_output()
             .expect("execute quoted external editor command");
         let marker = workspace.path().join("AH-EXTERNAL-EDITOR-INJECTION");
         let mut log_file = std::fs::File::create(&log).expect("create external editor test log");

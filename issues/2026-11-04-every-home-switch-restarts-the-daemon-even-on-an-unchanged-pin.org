@@ -1,0 +1,43 @@
+#+TITLE: Every home-switch restarts the per-user daemon, even when the pin did not change
+
+* Issue
+  :PROPERTIES:
+  :status: fixed
+  :recorded: 2026-11-04
+  :observed_in: agents 10426c5af (code reading, raised by the fleet manager's reviewer of the dotfiles activation change)
+  :area: crates/ah-cli/src/daemon/activate.rs (run_activate_installed_version), nix/home-manager-module.nix
+  :END:
+
+* Observed
+
+  The Home Manager module runs =ah server activate-installed-version= on
+  every switch. =run_activate_installed_version= hands over to a successor
+  whenever a live daemon holds the PID file; it never checks whether that
+  daemon already runs the installed version it is asked to activate. A
+  switch that did not move the agent-harbor pin therefore replaces a healthy
+  daemon of the same build with a copy of itself: every recorder reconnects
+  and a hand-over's risks are taken for nothing, on every switch.
+
+* Expected
+
+  A hand-over replaces a daemon with another build; one of the same build
+  gains nothing and costs every recorder a reconnect. The specs said nothing
+  about this case (specs/Packaging.md § activation step 5 described every
+  activation with a live daemon as a hand-over); both it and
+  specs/Daemon-Hot-Upgrades.md § Current implementation now state the rule
+  of the resolution below.
+
+* Resolution
+
+  Fixed in 3d836845f and tightened after its review:
+  =run_activate_installed_version= keeps a running daemon only when its
+  identity executable is the daemon binary the activation would start and,
+  on Linux, its =AH_RUNTIME_ROOT= and =AH_ACTIVATION_STORE= name the installed
+  version and the store; otherwise it hands over as before. A daemon of the
+  right build started without the activation's environment is handed over,
+  which gives it the live reference and GC root it lacked
+  (=daemon_runs_installed_version=, crates/ah-cli/src/daemon/activate.rs).
+  Tests (crates/ah-cli/tests/daemon_live_upgrade_m2.rs):
+  =activating_the_version_the_daemon_runs_keeps_the_daemon=,
+  =activating_another_version_still_hands_over=,
+  =a_daemon_without_the_activation_environment_is_handed_over=.

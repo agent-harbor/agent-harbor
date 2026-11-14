@@ -109,6 +109,15 @@ export interface ManagerConsentBoundary {
   allowAsyncFeedback: boolean;
   /** May the Manager answer a blocking question on the user's behalf? */
   allowAnswerBlocking: boolean;
+  /**
+   * May the Manager answer a permission gate (approve or deny a gated
+   * operation)? Only `permissions` (or `all`) sets it; `questions` alone never
+   * does (`specs/Agent-Question-Automation.md` § "Answering a permission
+   * gate"). The loop driver answers only feedback requests, which are
+   * questions, so it never reads this flag; it is kept for lock-step with
+   * the Rust boundary.
+   */
+  allowAnswerPermission: boolean;
   /** May the Manager make a product decision itself? */
   allowProductDecision: boolean;
 }
@@ -132,6 +141,7 @@ export function consentBoundaryFromCategories(
       allowContinue: true,
       allowAsyncFeedback: true,
       allowAnswerBlocking: true,
+      allowAnswerPermission: true,
       allowProductDecision: true,
     };
   }
@@ -139,13 +149,16 @@ export function consentBoundaryFromCategories(
     allowContinue: true,
     allowAsyncFeedback: false,
     allowAnswerBlocking: false,
+    allowAnswerPermission: false,
     allowProductDecision: false,
   };
   for (const category of categories) {
     switch (category) {
       case 'questions':
-      case 'permissions':
         boundary.allowAnswerBlocking = true;
+        break;
+      case 'permissions':
+        boundary.allowAnswerPermission = true;
         break;
       case 'feedback':
         boundary.allowAsyncFeedback = true;
@@ -156,6 +169,7 @@ export function consentBoundaryFromCategories(
       case 'all':
         boundary.allowAsyncFeedback = true;
         boundary.allowAnswerBlocking = true;
+        boundary.allowAnswerPermission = true;
         boundary.allowProductDecision = true;
         break;
       // Named rather than left to `default` so the reader sees it was
@@ -365,6 +379,7 @@ interface HeartbeatPromptVars {
   outstandingRequests: string;
   autonomyBias: string;
   specRoot: string;
+  managerJournalDir?: string;
   userPreferences: string;
   instructionsInbox: string;
   availableCliTools: string;
@@ -379,6 +394,7 @@ export function renderHeartbeatDecisionPrompt(template: string, vars: HeartbeatP
     .replace('{{OUTSTANDING_REQUESTS}}', vars.outstandingRequests)
     .replace('{{AUTONOMY_BIAS}}', vars.autonomyBias)
     .replace('{{SPEC_ROOT}}', vars.specRoot)
+    .replace('{{MANAGER_JOURNAL_DIR}}', vars.managerJournalDir ?? '.ah/manager-journal')
     .replace('{{USER_PREFERENCES}}', vars.userPreferences)
     .replace('{{INSTRUCTIONS_INBOX}}', vars.instructionsInbox)
     .replace('{{AVAILABLE_CLI_TOOLS}}', vars.availableCliTools);
@@ -390,9 +406,19 @@ interface AnswerPromptVars {
   askingAgentMessages: string;
   currentPlan: string;
   autonomyBias: number;
+  operatorResponseLatency?: string;
+  concurrentUserSessions?: number;
   elapsedSinceRequest: string;
+  /**
+   * The prompt-cache deadline that scheduled this evaluation
+   * (`--auto-answer-timing`), rendered as the Rust Manager renders it
+   * (`DeadlineEvaluation::render`). Omitted on the elapsed-time schedule, which
+   * is the only one this loop runs today.
+   */
+  cacheDeadline?: string;
   recommendation: string;
   specRoot: string;
+  managerJournalDir?: string;
   consentBoundary: string;
   userPreferences: string;
   instructionsInbox: string;
@@ -406,9 +432,16 @@ export function renderAnswerQuestionPrompt(template: string, vars: AnswerPromptV
     .replace('{{ASKING_AGENT_MESSAGES}}', vars.askingAgentMessages)
     .replace('{{CURRENT_PLAN}}', vars.currentPlan)
     .replace('{{AUTONOMY_BIAS}}', String(vars.autonomyBias))
+    .replace('{{OPERATOR_RESPONSE_LATENCY}}', vars.operatorResponseLatency ?? '(not measured)')
+    .replace('{{CONCURRENT_USER_SESSIONS}}', String(vars.concurrentUserSessions ?? 1))
     .replace('{{ELAPSED_SINCE_REQUEST}}', vars.elapsedSinceRequest)
+    .replace(
+      '{{CACHE_DEADLINE}}',
+      vars.cacheDeadline ?? '(none: this evaluation is on the elapsed-time schedule)',
+    )
     .replace('{{RECOMMENDATION}}', vars.recommendation || '(none)')
     .replace('{{SPEC_ROOT}}', vars.specRoot)
+    .replace('{{MANAGER_JOURNAL_DIR}}', vars.managerJournalDir ?? '.ah/manager-journal')
     .replace('{{CONSENT_BOUNDARY}}', vars.consentBoundary)
     .replace('{{USER_PREFERENCES}}', vars.userPreferences)
     .replace('{{INSTRUCTIONS_INBOX}}', vars.instructionsInbox);

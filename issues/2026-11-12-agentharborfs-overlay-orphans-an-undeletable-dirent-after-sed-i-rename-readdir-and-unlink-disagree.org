@@ -1,0 +1,117 @@
+#+TITLE: AgentHarborFS overlay orphans an undeletable directory entry after an atomic-save (sed -i) rename: readdir lists it and statx-by-path succeeds, but unlinkat returns ENOENT
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-11-12
+  :resolved: 2026-11-12
+  :observed_in: agent-harbor on =gpu-server-002= (NixOS), =ah= built at =agents= tip =e9cece4e058=. On-demand FUSE overlay branch (=overlay.lower_root = <workspace>=), host =agentharborfs-fuse-host --overlay-materialization lazy=.
+  :area: =crates/agentharborfs-core= / =crates/agentharborfs-fuse-host= — the overlay's rename / copy-up and the readdir-vs-lookup-vs-unlink coherence for upper-layer dirents.
+  :END:
+
+* Observed
+
+  Two independent managed =ah claude= sessions, editing =.org= issue files in
+  their own overlay branches, hit the same failure from =sed -i=:
+
+  #+begin_example
+  sed: cannot rename issues/sedVqRyKW: No such file or directory
+  #+end_example
+
+  =sed -i= writes a sibling temp file (=sedXXXXXX=) and =rename(2)=s it over the
+  target. The rename intermittently fails, and the temp file is left behind in a
+  **stuck, undeletable state**. Reproduced directly on the orphaned entry
+  =issues/sed2kq5qE= (9032 bytes):
+
+  - =ls -l= shows it, but with a =?= in the mode column (=-rw-r--r--?=): the
+    per-entry stat that =ls= issues after =readdir= fails.
+  - =getdents64= on the directory **does** return the name =sed2kq5qE=.
+  - =statx(absolute_path)= **succeeds**: =S_IFREG|0644=, =stx_size=9032=.
+  - =unlinkat(AT_FDCWD, ".../issues/sed2kq5qE", 0)= returns **=-1 ENOENT=**.
+    =rm -f= swallows the ENOENT and exits 0, so it reports success while the
+    entry remains. The entry cannot be removed by any means from inside the
+    overlay.
+  - =git status= lists it as untracked, so it also pollutes the branch's diff.
+
+  So the overlay is **internally incoherent for this entry**: readdir and
+  stat-by-path say it exists; unlink says it does not; the readdir-context stat
+  says it is unstattable (=?=). The entry is wedged permanently.
+
+  The intermittent trigger (the =rename= failure) did not reproduce in two
+  manual =sed -i= runs on fresh and on lower-layer files in the same branch —
+  both succeeded (=rename("./sedXXXX", target) = 0=) — so it is timing- or
+  state-dependent, not deterministic by layer. But the **resulting wedged
+  state** is 100% reproducible: the orphaned entry is still there and still
+  behaves as above.
+
+* Expected
+
+  An overlay filesystem must keep readdir, lookup/stat, and unlink coherent: an
+  entry =readdir= returns must be stattable via the same path a listing walks,
+  and =unlink= of an entry that =readdir= returns must remove it (or the entry
+  must not be listed). =sed -i= (and every editor/tool that saves atomically by
+  writing a temp file and =rename=-ing it over the original) must work on files
+  in the overlay, whether the target is upper- or lower-layer, and must not
+  orphan an unreachable temp file. An orphaned temp file, if one ever occurs,
+  must be removable.
+
+* Impact
+
+  Atomic-save is the default save path for =sed -i=, many editors, and language
+  formatters. An agent working in an agentharborfs overlay can intermittently
+  (a) lose the edit to a rename error and (b) be left with undeletable cruft it
+  cannot clean up, which then shows as spurious untracked files in the branch.
+  Two of five dogfood sessions hit it in a single batch, so it is not rare in
+  practice.
+
+* Suggested direction
+
+  Audit the overlay's =rename= / copy-up path in =agentharborfs-core= for the
+  write-temp-then-rename-over pattern (the temp is a fresh upper-layer entry;
+  the target may be upper or lower), and the coherence between the upper-layer
+  dirent table, =lookup=/=getattr=, and =unlink=. The =?= stat plus the
+  =unlink→ENOENT= while =readdir= still lists the name points at an upper-layer
+  dirent whose inode/lookup record was dropped or never created on the failed
+  rename, leaving a name with no resolvable entry behind it. Add overlay tests
+  that (1) rename a new file over an existing lower-layer file under
+  concurrency, and (2) assert readdir/stat/unlink coherence for every returned
+  dirent.
+
+* Resolution (2026-11-12, on =agents=)
+
+  Root-caused and fixed. The earlier "upper-layer dirent whose inode/lookup
+  record was dropped" hypothesis was wrong: nothing was dropped. The file's
+  node is created and linked correctly. The failure was a **branch mismatch in
+  the overlay's POSIX permission check**:
+
+  =FsCore::check_dir_permissions= (=crates/agentharborfs-core/src/vfs.rs=)
+  looked the directory node up in =self.branch_for_process(pid)= — the FUSE
+  client's branch — instead of the branch the operation was explicitly for. A
+  FUSE host serving =/branches/<id>/= registers its client processes against the
+  mount's **default** branch, so for a branch-explicit =rename=/=unlink=/
+  =rmdir=/=link= the permission check resolved the parent in the wrong branch.
+  A copied-up **subdirectory**'s node exists only in the operated branch, so the
+  lookup answered =NotFound=, and =rename_in_branch_with= failed =ENOENT= — while
+  the file stayed physically present (readdir/stat saw it; =sed='s orphaned temp
+  became unremovable).
+
+  This matched every observation: the **default branch** worked (client branch
+  == operated branch); the **branch root** worked (the root node id is shared
+  across branches); only a **created branch's subdirectory** failed; and
+  =enforce_posix_permissions= (true for real branch mounts, false in the old
+  unit-test config) gated whether the check ran at all.
+
+  Fix: =check_dir_permissions= now takes the operation's scope explicitly. The
+  branch-explicit callers pass the operated =branch=; the plain callers pass
+  =branch_for_process(pid)=. Covered by
+  =tests/branch_create_in_lower_dir.rs::rename_in_a_lower_only_subdir_under_posix_enforcement_from_another_branch=
+  (red before, green after), plus two sibling tests for the create+rename
+  sequence. Verified live on =gpu-server-002=: =sed -i= on a lower-layer
+  subdirectory file, plain subdir create+rename, and 20 concurrent =sed= runs
+  all succeed with no wedged temp; clippy clean and 393/393 agentharborfs-core
+  tests pass.
+
+* Cross-references
+  - =issues/2026-11-12-ah-claude-agentharborfs-on-linux-uses-one-global-mount-point-...org= (the other defect this dogfood batch surfaced).
+  - =issues/2026-11-06-ah-branch-create-agentharborfs-on-linux-requires-the-workspace-inside-an-agentharborfs-mount.org= (the on-demand overlay fix these branches run on).
+  - dotfiles =docs/agentharborfs-dogfood-notes.md= (the shared trial channel).

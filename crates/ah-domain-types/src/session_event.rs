@@ -305,6 +305,88 @@ pub struct SessionAgentQuestionOption {
     /// Optional recommendation hint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recommended: Option<bool>,
+    /// The ACP permission kind the option was offered as, set only on the
+    /// options of a permission gate (an ACP `session/request_permission`).
+    /// A question whose options carry it is a permission gate
+    /// (`specs/Agent-Question-Automation.md` § "Answering a permission gate").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission: Option<PermissionOptionKind>,
+}
+
+/// The kind of an option a permission gate offers, as ACP's
+/// [`PermissionOptionKind`](https://agentclientprotocol.com/protocol/tool-calls#permission-options)
+/// names it. Answering a gate maps the answer onto these
+/// (`specs/Agent-Question-Automation.md` § "Answering a permission gate").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionOptionKind {
+    /// Allow the operation this once.
+    AllowOnce,
+    /// Allow it, and operations like it from now on.
+    AllowAlways,
+    /// Reject the operation this once.
+    RejectOnce,
+    /// Reject it, and operations like it from now on.
+    RejectAlways,
+}
+
+impl PermissionOptionKind {
+    /// Whether choosing the option lets the operation run.
+    pub const fn allows(self) -> bool {
+        matches!(self, Self::AllowOnce | Self::AllowAlways)
+    }
+}
+
+impl SessionAgentQuestionOption {
+    /// Whether `options` are a permission gate's: any of them carries a
+    /// permission kind.
+    pub fn is_permission_gate(options: &[SessionAgentQuestionOption]) -> bool {
+        options.iter().any(|option| option.permission.is_some())
+    }
+}
+
+/// One LLM request's usage record (`specs/LLM-Request-Capture.md` LRC-AREQ1),
+/// the in-process form of the wire `SessionLlmUsageEvent`: what the session
+/// viewer's usage ledger counts (the `N% ctx` figure, LRC-AREQ3). Text fields
+/// are the wire's UTF-8 bytes, decoded.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct LlmUsageRecord {
+    /// The provider's request id, the de-duplication key; empty when unknown.
+    pub request_id: String,
+    /// `main`, `subagent`, `compaction` or `auxiliary`.
+    pub role: String,
+    /// The model the request named.
+    pub model: String,
+    /// The provider's usage; `None` when none was reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<TokenUsage>,
+    /// Whether the usage is partly estimated (a cut stream).
+    pub estimated: bool,
+    /// `local-proxy`, `remote-proxy`, `transcript` or `gap`.
+    pub source: String,
+    /// The credentials account that served it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// The response's usage-window headers, a JSON object.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_headers_json: Option<String>,
+    /// The Agent Harbor session that made the request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// The provider host that served it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_host: Option<String>,
+    /// When it was sent and when it completed, Unix milliseconds (0 when
+    /// unknown).
+    pub started_at_ms: u64,
+    /// See [`Self::started_at_ms`].
+    pub completed_at_ms: u64,
+    /// When the response's first usage event arrived, Unix milliseconds
+    /// (0 when unknown): where the spending rate starts spreading the
+    /// request's cost.
+    #[serde(default)]
+    pub first_usage_at_ms: u64,
 }
 
 /// Session event types corresponding to SSE events and in-process activity
@@ -657,4 +739,75 @@ pub enum SessionEvent {
         by: String,
         ts: DateTime<Utc>,
     },
+    /// One LLM request's usage record (`specs/LLM-Request-Capture.md`
+    /// LRC-AREQ1). Bridged 1:1 from the contract
+    /// `ah_rest_api_contract::SessionEvent::LlmUsage`, so every view that
+    /// reads a session's events (live, from the daemon or the hub, or from a
+    /// recording) feeds the same usage ledger. Not a timeline item.
+    LlmUsage {
+        record: Box<LlmUsageRecord>,
+        ts: DateTime<Utc>,
+    },
+    /// The agent's own report of its session (Claude Code's status line):
+    /// its native session id, which links the sessions of a resumed
+    /// conversation, and its running total, the cost popup's cross-check
+    /// (`specs/LLM-Request-Capture.md` LRC-AREQ2). The in-process form of
+    /// `ah_rest_api_contract::SessionEvent::AgentSessionReport`. Not a
+    /// timeline item.
+    AgentSessionReport {
+        report: AgentSessionReport,
+        ts: DateTime<Utc>,
+    },
+    /// The cost of the earlier sessions the viewed session's conversation
+    /// continues (LRC-AREQ2's lineage total), resolved by the viewer's
+    /// process from the sessions it can reach. In-process only.
+    CostLineage {
+        lineage: CostLineage,
+        ts: DateTime<Utc>,
+    },
+}
+
+/// See [`SessionEvent::AgentSessionReport`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct AgentSessionReport {
+    /// The agent (`claude`).
+    pub agent: String,
+    /// The agent's own session id.
+    pub native_session_id: String,
+    /// The agent's running total for its session, USD; `None` when it
+    /// reported none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_cost_usd: Option<f64>,
+    /// Whether the agent was launched to resume an earlier conversation.
+    #[serde(default)]
+    pub resumed: bool,
+    /// When the agent reported it, Unix milliseconds.
+    pub reported_at_ms: u64,
+    /// Where the native session id came from (`status-line`,
+    /// `session-file`, `launch-arguments`; the contract's
+    /// `SessionAgentSessionReportEvent::source`); empty when unknown.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source: String,
+}
+
+/// The cost of the earlier sessions a resumed conversation continues
+/// (`specs/LLM-Request-Capture.md` LRC-AREQ2, the lineage total), found by
+/// whoever can reach them (the local daemon's event store) and handed to the
+/// view in its event stream. In-process only: never on the wire.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct CostLineage {
+    /// How many earlier sessions it covers.
+    pub sessions: u32,
+    /// Their API-equivalent cost, USD.
+    pub api_equivalent_usd: f64,
+    /// Their real cost, USD (API-equivalent where a request had none).
+    pub real_usd: f64,
+    /// Their requests without a real cost.
+    pub without_real: u32,
+    /// Their requests.
+    pub requests: u32,
+    /// Whether some earlier session's records could not be read (another
+    /// machine's, a recording made before usage records existed) or none
+    /// was found although the agent was resumed.
+    pub partial: bool,
 }

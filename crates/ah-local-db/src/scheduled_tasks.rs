@@ -46,10 +46,11 @@
 //!
 //! [Scheduled Tasks §"Database schema"]: ../../../../specs/Scheduled-Tasks.md
 
+use ah_domain_types::practice_owner::{InstantiationScope, PracticeOwnerKey};
 use ah_domain_types::scheduled_task::{
-    ConcurrencyPolicy, HistoryRetention, MisfirePolicy, RunState, ScheduleSpec, ScheduledTask,
-    ScheduledTaskRun, ScheduledTaskRunExtras, ScheduledTaskRunId, ScheduledTaskSpec,
-    ScheduledTaskStatus,
+    ConcurrencyPolicy, HistoryRetention, MisfirePolicy, OnRetire, RunState, ScheduleSpec,
+    ScheduledTask, ScheduledTaskOwner, ScheduledTaskRun, ScheduledTaskRunExtras,
+    ScheduledTaskRunId, ScheduledTaskSpec, ScheduledTaskStatus,
 };
 use chrono::{DateTime, Utc};
 use sqlx::{Any, AnyPool, Row};
@@ -284,60 +285,158 @@ impl<'a> ScheduledTasksStore<'a> {
     /// UNIQUE constraint on `(org_id, name)` is violated.
     pub async fn create_task(&self, task: &ScheduledTask) -> Result<(), DbError> {
         let mut tx = self.begin_tenant_operation(&task.org_id).await?;
-        let schedule_json = serde_json::to_string(&task.schedule)?;
-        let target_json = serde_json::to_string(&task.target)?;
-        let misfire_json = serde_json::to_string(&task.misfire_policy)?;
-        let retention_json = serde_json::to_string(&task.history_retention)?;
+        insert_task_on(tx.as_mut(), task, false).await?;
+        tx.commit().await?;
+        Ok(())
+    }
 
-        let org_id_expression = if crate::db_time::conn_is_postgres(tx.as_mut()) {
-            "CAST(? AS UUID)"
-        } else {
-            "?"
-        };
-        let template = format!(
+    /// Insert `task` unless a row with its `(org_id, name)` (or id) already
+    /// exists; whether it was inserted. Reconciliation materializes an owned
+    /// task through this: its reserved name is derived from its owner key, so
+    /// of two servers materializing one key concurrently exactly one inserts
+    /// and the other updates the row the first created.
+    pub async fn insert_task_if_absent(&self, task: &ScheduledTask) -> Result<bool, DbError> {
+        let mut tx = self.begin_tenant_operation(&task.org_id).await?;
+        let inserted = insert_task_on(tx.as_mut(), task, true).await?;
+        tx.commit().await?;
+        Ok(inserted)
+    }
+
+    /// The task named `name` in the tenant, whatever its status.
+    pub async fn get_task_by_name(
+        &self,
+        org_id: &str,
+        name: &str,
+    ) -> Result<Option<ScheduledTask>, DbError> {
+        let mut tx = self.begin_tenant_operation(org_id).await?;
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!("SELECT {TASK_COLUMNS} FROM scheduled_tasks WHERE org_id = ? AND name = ?"),
+        );
+        let row = sqlx::query(&sql).bind(org_id).bind(name).fetch_optional(tx.as_mut()).await?;
+        let task = row.map(|row| map_task_row(&row)).transpose()?;
+        tx.commit().await?;
+        Ok(task)
+    }
+
+    /// Every task of the tenant owned by a part of kind `part_kind`, retired
+    /// or not: the owned rows reconciliation compares its desired set with.
+    pub async fn list_owned_tasks(
+        &self,
+        org_id: &str,
+        part_kind: &str,
+    ) -> Result<Vec<ScheduledTask>, DbError> {
+        let mut tx = self.begin_tenant_operation(org_id).await?;
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "SELECT {TASK_COLUMNS} FROM scheduled_tasks \
+                 WHERE org_id = ? AND owner_extension IS NOT NULL AND owner_part_kind = ? \
+                 ORDER BY created_at ASC, id ASC"
+            ),
+        );
+        let rows = sqlx::query(&sql).bind(org_id).bind(part_kind).fetch_all(tx.as_mut()).await?;
+        let tasks = rows.iter().map(map_task_row).collect::<Result<Vec<_>, _>>()?;
+        tx.commit().await?;
+        Ok(tasks)
+    }
+
+    /// Write what reconciliation manages on an owned task: its description,
+    /// schedule, target, concurrency policy, scope, owner facts and
+    /// `next_fire_at`, and clear `retired_at` (a revival keeps the id and the
+    /// run history). The run bookkeeping, `status` and `paused_until` (a
+    /// user's pause) are left alone. Only an owned row with the same owner
+    /// key is written; whether one was.
+    pub async fn update_owned_task(&self, task: &ScheduledTask) -> Result<bool, DbError> {
+        let owner = task
+            .owner
+            .as_ref()
+            .ok_or_else(|| DbError::generic("update_owned_task needs an owned task"))?;
+        let mut tx = self.begin_tenant_operation(&task.org_id).await?;
+        let (_, _, _, _, owner_json) = owner_columns(Some(owner))?;
+        let sql = portable_conn(
+            tx.as_mut(),
             r#"
-            INSERT INTO scheduled_tasks (
-                id, org_id, name, description, status, paused_until,
-                schedule_spec_json, target_spec_json,
-                concurrency_policy, misfire_policy_json, history_retention_json,
-                next_fire_at, last_fire_at, last_run_state,
-                consecutive_failure_count, timeout_secs, notify_on_failure,
-                created_at, updated_at
-            ) VALUES (
-                ?, {org_id_expression}, ?, ?, ?, ?,
-                ?, ?,
-                ?, ?, ?,
-                ?, ?, ?,
-                ?, ?, ?,
-                ?, ?
-            )
+            UPDATE scheduled_tasks
+            SET description = ?, schedule_spec_json = ?, target_spec_json = ?,
+                concurrency_policy = ?, workspace_uid = ?, repository_id = ?,
+                owner_json = ?, next_fire_at = ?, retired_at = NULL, updated_at = ?
+            WHERE id = ? AND org_id = ?
+              AND owner_extension = ? AND owner_part_kind = ? AND owner_part_id = ?
+              AND owner_scope = ?
             "#,
         );
-        let sql = portable_conn(tx.as_mut(), &template);
-        sqlx::query(&sql)
+        let result = sqlx::query(&sql)
+            .bind(task.description.as_deref())
+            .bind(serde_json::to_string(&task.schedule)?)
+            .bind(serde_json::to_string(&task.target)?)
+            .bind(task.concurrency_policy.as_db_str())
+            .bind(task.workspace_uid.as_deref())
+            .bind(task.repository_id)
+            .bind(owner_json)
+            .bind(task.next_fire_at.map(|t| t.to_rfc3339()))
+            .bind(task.updated_at.to_rfc3339())
             .bind(&task.id)
             .bind(&task.org_id)
-            .bind(&task.name)
-            .bind(task.description.as_deref())
-            .bind(task.status.as_db_str())
-            .bind(task.paused_until.map(|t| t.to_rfc3339()))
-            .bind(schedule_json)
-            .bind(target_json)
-            .bind(task.concurrency_policy.as_db_str())
-            .bind(misfire_json)
-            .bind(retention_json)
-            .bind(task.next_fire_at.map(|t| t.to_rfc3339()))
-            .bind(task.last_fire_at.map(|t| t.to_rfc3339()))
-            .bind(task.last_run_state.map(|s| s.as_db_str().to_string()))
-            .bind(task.consecutive_failure_count as i64)
-            .bind(task.timeout_secs.map(|v| v as i64))
-            .bind(if task.notify_on_failure { 1_i64 } else { 0_i64 })
-            .bind(task.created_at.to_rfc3339())
-            .bind(task.updated_at.to_rfc3339())
+            .bind(&owner.key.extension)
+            .bind(&owner.key.part_kind)
+            .bind(&owner.key.part_id)
+            .bind(owner.key.scope.canonical())
+            .execute(tx.as_mut())
+            .await?;
+        tx.commit().await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// Record `owner`'s facts (its latest reconciliation error among them) on
+    /// owned task `id` without touching anything else.
+    pub async fn set_owner_facts(
+        &self,
+        org_id: &str,
+        id: &str,
+        owner: &ScheduledTaskOwner,
+    ) -> Result<(), DbError> {
+        let mut tx = self.begin_tenant_operation(org_id).await?;
+        let (_, _, _, _, owner_json) = owner_columns(Some(owner))?;
+        let sql = portable_conn(
+            tx.as_mut(),
+            "UPDATE scheduled_tasks SET owner_json = ? \
+             WHERE id = ? AND org_id = ? AND owner_extension IS NOT NULL",
+        );
+        sqlx::query(&sql)
+            .bind(owner_json)
+            .bind(id)
+            .bind(org_id)
             .execute(tx.as_mut())
             .await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Retire owned task `id` at `at`: it stops firing (`next_fire_at`
+    /// cleared) and keeps its run history. A task already retired keeps its
+    /// first `retired_at`; whether this call retired it.
+    pub async fn retire_task(
+        &self,
+        org_id: &str,
+        id: &str,
+        at: DateTime<Utc>,
+    ) -> Result<bool, DbError> {
+        let mut tx = self.begin_tenant_operation(org_id).await?;
+        let sql = portable_conn(
+            tx.as_mut(),
+            "UPDATE scheduled_tasks SET retired_at = ?, next_fire_at = NULL, updated_at = ? \
+             WHERE id = ? AND org_id = ? AND owner_extension IS NOT NULL AND retired_at IS NULL",
+        );
+        let result = sqlx::query(&sql)
+            .bind(at.to_rfc3339())
+            .bind(at.to_rfc3339())
+            .bind(id)
+            .bind(org_id)
+            .execute(tx.as_mut())
+            .await?;
+        tx.commit().await?;
+        Ok(result.rows_affected() == 1)
     }
 
     /// Fetch a task by id within the given tenant.  Returns `None`
@@ -371,7 +470,9 @@ impl<'a> ScheduledTasksStore<'a> {
                    concurrency_policy, misfire_policy_json, history_retention_json,
                    next_fire_at, last_fire_at, last_run_state,
                    consecutive_failure_count, timeout_secs, notify_on_failure,
-                   created_at, updated_at
+                   created_at, updated_at,
+                   workspace_uid, repository_id, owner_extension, owner_part_kind, owner_part_id,
+                   owner_scope, owner_json, retired_at
             FROM scheduled_tasks
             WHERE org_id = ?
             ORDER BY created_at ASC, id ASC
@@ -383,7 +484,9 @@ impl<'a> ScheduledTasksStore<'a> {
                    concurrency_policy, misfire_policy_json, history_retention_json,
                    next_fire_at, last_fire_at, last_run_state,
                    consecutive_failure_count, timeout_secs, notify_on_failure,
-                   created_at, updated_at
+                   created_at, updated_at,
+                   workspace_uid, repository_id, owner_extension, owner_part_kind, owner_part_id,
+                   owner_scope, owner_json, retired_at
             FROM scheduled_tasks
             WHERE org_id = ? AND status != 'Disabled'
             ORDER BY created_at ASC, id ASC
@@ -400,6 +503,12 @@ impl<'a> ScheduledTasksStore<'a> {
     /// `updated_at` field is honored verbatim (the caller is
     /// responsible for refreshing it).  Uses the `(id, org_id)`
     /// pair as the WHERE clause so a cross-tenant write is a no-op.
+    ///
+    /// On a practice-owned row the fields reconciliation manages (its
+    /// reserved name, schedule, target, concurrency policy and scope) are kept as
+    /// stored whatever the shape carries, so an edit read before a
+    /// reconciliation never writes stale managed values back; the owner
+    /// columns and `retired_at` are written only by the owner operations.
     pub async fn update_task(&self, task: &ScheduledTask) -> Result<(), DbError> {
         let mut tx = self.begin_tenant_operation(&task.org_id).await?;
         let schedule_json = serde_json::to_string(&task.schedule)?;
@@ -411,12 +520,20 @@ impl<'a> ScheduledTasksStore<'a> {
             tx.as_mut(),
             r#"
             UPDATE scheduled_tasks
-            SET name = ?, description = ?, status = ?, paused_until = ?,
-                schedule_spec_json = ?, target_spec_json = ?,
-                concurrency_policy = ?, misfire_policy_json = ?, history_retention_json = ?,
+            SET name = CASE WHEN owner_extension IS NULL THEN ? ELSE name END,
+                description = ?, status = ?, paused_until = ?,
+                schedule_spec_json =
+                    CASE WHEN owner_extension IS NULL THEN ? ELSE schedule_spec_json END,
+                target_spec_json =
+                    CASE WHEN owner_extension IS NULL THEN ? ELSE target_spec_json END,
+                concurrency_policy =
+                    CASE WHEN owner_extension IS NULL THEN ? ELSE concurrency_policy END,
+                misfire_policy_json = ?, history_retention_json = ?,
                 next_fire_at = ?, last_fire_at = ?, last_run_state = ?,
                 consecutive_failure_count = ?, timeout_secs = ?, notify_on_failure = ?,
-                updated_at = ?
+                updated_at = ?,
+                workspace_uid = CASE WHEN owner_extension IS NULL THEN ? ELSE workspace_uid END,
+                repository_id = CASE WHEN owner_extension IS NULL THEN ? ELSE repository_id END
             WHERE id = ? AND org_id = ?
             "#,
         );
@@ -437,6 +554,8 @@ impl<'a> ScheduledTasksStore<'a> {
             .bind(task.timeout_secs.map(|v| v as i64))
             .bind(if task.notify_on_failure { 1_i64 } else { 0_i64 })
             .bind(task.updated_at.to_rfc3339())
+            .bind(task.workspace_uid.as_deref())
+            .bind(task.repository_id)
             .bind(&task.id)
             .bind(&task.org_id)
             .execute(tx.as_mut())
@@ -454,7 +573,9 @@ impl<'a> ScheduledTasksStore<'a> {
     /// Soft-delete: flip `status` to `Disabled` and refresh
     /// `updated_at`.  The row stays in the table so the run-history
     /// rows' FK target survives.  Returns an error when the row does
-    /// not exist or belongs to a different tenant.
+    /// not exist, belongs to a different tenant, or is owned by a
+    /// practice (reconciliation retires an owned task; it is never
+    /// deleted).
     pub async fn delete_task(&self, org_id: &str, id: &str) -> Result<(), DbError> {
         let mut tx = self.begin_tenant_operation(org_id).await?;
         let now = Utc::now();
@@ -463,7 +584,7 @@ impl<'a> ScheduledTasksStore<'a> {
             r#"
             UPDATE scheduled_tasks
             SET status = 'Disabled', updated_at = ?
-            WHERE id = ? AND org_id = ?
+            WHERE id = ? AND org_id = ? AND owner_extension IS NULL
             "#,
         );
         let result = sqlx::query(&sql)
@@ -474,7 +595,8 @@ impl<'a> ScheduledTasksStore<'a> {
             .await?;
         if result.rows_affected() == 0 {
             return Err(DbError::generic(format!(
-                "scheduled task {id} not found in tenant"
+                "scheduled task {id} not found in tenant, or owned by a practice (an owned \
+                 task is retired by reconciliation, never deleted)"
             )));
         }
         tx.commit().await?;
@@ -494,64 +616,28 @@ impl<'a> ScheduledTasksStore<'a> {
     /// claimed; skip" so the second host does not double-dispatch.
     pub async fn create_run(&self, run: &ScheduledTaskRun) -> Result<(), DbError> {
         let mut tx = self.begin_tenant_operation(&run.org_id).await?;
-        let metadata_json = match &run.metadata_json {
-            Some(v) => Some(serde_json::to_string(v)?),
-            None => None,
-        };
-        let org_id_expression = if crate::db_time::conn_is_postgres(tx.as_mut()) {
-            "CAST(? AS UUID)"
-        } else {
-            "?"
-        };
-        let template = format!(
-            r#"
-            INSERT INTO scheduled_task_runs (
-                id, scheduled_task_id, org_id, fire_at,
-                started_at, ended_at, state,
-                target_session_id, target_task_id,
-                error, skipped_reason, failure_reason, metadata_json, created_at
-            ) VALUES (
-                ?, ?, {org_id_expression}, ?,
-                ?, ?, ?,
-                ?, ?,
-                ?, ?, ?, ?, ?
-            )
-            "#,
-        );
-        let sql = portable_conn(tx.as_mut(), &template);
-        let result = sqlx::query(&sql)
-            .bind(&run.id)
-            .bind(&run.scheduled_task_id)
-            .bind(&run.org_id)
-            .bind(run.fire_at.to_rfc3339())
-            .bind(run.started_at.map(|t| t.to_rfc3339()))
-            .bind(run.ended_at.map(|t| t.to_rfc3339()))
-            .bind(run.state.as_db_str())
-            .bind(run.target_session_id.as_deref())
-            .bind(run.target_task_id.as_deref())
-            .bind(run.error.as_deref())
-            .bind(run.skipped_reason.as_deref())
-            .bind(run.failure_reason.as_deref())
-            .bind(metadata_json)
-            .bind(run.created_at.to_rfc3339())
-            .execute(tx.as_mut())
-            .await;
-        match result {
-            Ok(_) => {
-                tx.commit().await?;
-                Ok(())
-            }
-            Err(e) => {
-                if is_unique_violation(&e) {
-                    Err(DbError::DuplicateFire {
-                        scheduled_task_id: run.scheduled_task_id.clone(),
-                        fire_at: run.fire_at,
-                    })
-                } else {
-                    Err(DbError::Sqlx(e))
-                }
-            }
+        insert_run_on(tx.as_mut(), run).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Insert a `trigger`'s run together with its extras row (override
+    /// prompt, labels) in one transaction, so the runner never sees the run
+    /// without the extras it points at (`metadata_json.override_prompt_id`)
+    /// and dispatches the stored prompt instead.
+    pub async fn create_run_with_extras(
+        &self,
+        run: &ScheduledTaskRun,
+        extras: &ScheduledTaskRunExtras,
+    ) -> Result<(), DbError> {
+        if extras.run_id != run.id || extras.org_id != run.org_id {
+            return Err(DbError::generic("run extras name another run"));
         }
+        let mut tx = self.begin_tenant_operation(&run.org_id).await?;
+        insert_run_on(tx.as_mut(), run).await?;
+        insert_run_extras_on(tx.as_mut(), extras).await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     /// Fetch a run by id within the given tenant.  Returns `None`
@@ -759,9 +845,12 @@ impl<'a> ScheduledTasksStore<'a> {
                    concurrency_policy, misfire_policy_json, history_retention_json,
                    next_fire_at, last_fire_at, last_run_state,
                    consecutive_failure_count, timeout_secs, notify_on_failure,
-                   created_at, updated_at
+                   created_at, updated_at,
+                   workspace_uid, repository_id, owner_extension, owner_part_kind, owner_part_id,
+                   owner_scope, owner_json, retired_at
             FROM scheduled_tasks
             WHERE status = 'Enabled'
+              AND retired_at IS NULL
               AND next_fire_at IS NOT NULL
               AND next_fire_at <= ?
               AND (paused_until IS NULL OR paused_until <= ?)
@@ -861,9 +950,11 @@ impl<'a> ScheduledTasksStore<'a> {
                    concurrency_policy, misfire_policy_json, history_retention_json,
                    next_fire_at, last_fire_at, last_run_state,
                    consecutive_failure_count, timeout_secs, notify_on_failure,
-                   created_at, updated_at
+                   created_at, updated_at,
+                   workspace_uid, repository_id, owner_extension, owner_part_kind, owner_part_id,
+                   owner_scope, owner_json, retired_at
             FROM scheduled_tasks
-            WHERE org_id = ? AND status = 'Enabled'
+            WHERE org_id = ? AND status = 'Enabled' AND retired_at IS NULL
             ORDER BY created_at ASC, id ASC
             "#,
         );
@@ -886,9 +977,11 @@ impl<'a> ScheduledTasksStore<'a> {
                    concurrency_policy, misfire_policy_json, history_retention_json,
                    next_fire_at, last_fire_at, last_run_state,
                    consecutive_failure_count, timeout_secs, notify_on_failure,
-                   created_at, updated_at
+                   created_at, updated_at,
+                   workspace_uid, repository_id, owner_extension, owner_part_kind, owner_part_id,
+                   owner_scope, owner_json, retired_at
             FROM scheduled_tasks
-            WHERE status = 'Enabled'
+            WHERE status = 'Enabled' AND retired_at IS NULL
             ORDER BY org_id ASC, created_at ASC, id ASC
             "#,
         )
@@ -1041,6 +1134,402 @@ impl<'a> ScheduledTasksStore<'a> {
     }
 
     // -----------------------------------------------------------------
+    // Run lifecycle after the claim (dispatch, completion)
+    // -----------------------------------------------------------------
+
+    /// Move a `Pending` run to `Running`, recording `started_at`, in one
+    /// statement. Returns `false` when the run is no longer `Pending` (another
+    /// runner claimed it, or it was replaced or cancelled first), in which
+    /// case the caller must not dispatch it.
+    ///
+    /// This is the only way a run leaves `Pending`, so every dispatched run
+    /// carries the instant its dispatch began (spec § "Run history"; issue
+    /// `2026-10-11-a-scheduled-runs-started-at-is-never-saved`).
+    pub async fn claim_pending_run(
+        &self,
+        org_id: &str,
+        run_id: &str,
+        started_at: DateTime<Utc>,
+    ) -> Result<bool, DbError> {
+        let mut tx = self.begin_tenant_operation(org_id).await?;
+        let sql = portable_conn(
+            tx.as_mut(),
+            r#"
+            UPDATE scheduled_task_runs
+            SET state = 'Running', started_at = ?
+            WHERE id = ? AND org_id = ? AND state = 'Pending'
+            "#,
+        );
+        let result = sqlx::query(&sql)
+            .bind(started_at.to_rfc3339())
+            .bind(run_id)
+            .bind(org_id)
+            .execute(tx.as_mut())
+            .await?;
+        tx.commit().await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// Record what a dispatch produced on a `Running` run: the downstream
+    /// task or session and the dispatch metadata. With `finished = Some(at)`
+    /// the run also ends `Succeeded` at `at` (a target that is done once it is
+    /// accepted); with `None` it stays `Running` until its downstream task
+    /// ends ([`Self::finish_running_run`]).
+    ///
+    /// Only a `Running` run is written: a run that a `Replace` or the timeout
+    /// watcher ended while its dispatch was in progress keeps that state.
+    /// Returns whether the row was written.
+    pub async fn record_run_dispatch(
+        &self,
+        org_id: &str,
+        run_id: &str,
+        target_session_id: Option<&str>,
+        target_task_id: Option<&str>,
+        metadata: Option<&serde_json::Value>,
+        finished: Option<DateTime<Utc>>,
+    ) -> Result<bool, DbError> {
+        let mut tx = self.begin_tenant_operation(org_id).await?;
+        let metadata = metadata.map(serde_json::to_string).transpose()?;
+        let sql = portable_conn(
+            tx.as_mut(),
+            r#"
+            UPDATE scheduled_task_runs
+            SET state = ?, ended_at = ?,
+                target_session_id = ?, target_task_id = ?, metadata_json = ?
+            WHERE id = ? AND org_id = ? AND state = 'Running'
+            "#,
+        );
+        let state = if finished.is_some() {
+            RunState::Succeeded
+        } else {
+            RunState::Running
+        };
+        let result = sqlx::query(&sql)
+            .bind(state.as_db_str())
+            .bind(finished.map(|t| t.to_rfc3339()))
+            .bind(target_session_id)
+            .bind(target_task_id)
+            .bind(metadata)
+            .bind(run_id)
+            .bind(org_id)
+            .execute(tx.as_mut())
+            .await?;
+        tx.commit().await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// End a `Running` run in a terminal `state` at `ended_at`, with an
+    /// optional `error` and structured `failure_reason`. Returns `false` when
+    /// the run is not `Running` any more (a `Replace`, a cancel or the
+    /// timeout watcher ended it first), so the first terminal state wins.
+    pub async fn finish_running_run(
+        &self,
+        org_id: &str,
+        run_id: &str,
+        state: RunState,
+        ended_at: DateTime<Utc>,
+        error: Option<&str>,
+        failure_reason: Option<&str>,
+    ) -> Result<bool, DbError> {
+        if !state.is_terminal() {
+            return Err(DbError::generic(format!(
+                "finish_running_run needs a terminal state, got {}",
+                state.as_db_str()
+            )));
+        }
+        let mut tx = self.begin_tenant_operation(org_id).await?;
+        let sql = portable_conn(
+            tx.as_mut(),
+            r#"
+            UPDATE scheduled_task_runs
+            SET state = ?, ended_at = ?, error = ?, failure_reason = ?
+            WHERE id = ? AND org_id = ? AND state = 'Running'
+            "#,
+        );
+        let result = sqlx::query(&sql)
+            .bind(state.as_db_str())
+            .bind(ended_at.to_rfc3339())
+            .bind(error)
+            .bind(failure_reason)
+            .bind(run_id)
+            .bind(org_id)
+            .execute(tx.as_mut())
+            .await?;
+        tx.commit().await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// End a `Pending` run as `Skipped` with `skipped_reason` at `ended_at`
+    /// (a claimed fire the runner will not dispatch). Returns `false` when
+    /// the run is no longer `Pending`.
+    pub async fn skip_pending_run(
+        &self,
+        org_id: &str,
+        run_id: &str,
+        skipped_reason: &str,
+        ended_at: DateTime<Utc>,
+    ) -> Result<bool, DbError> {
+        let mut tx = self.begin_tenant_operation(org_id).await?;
+        let sql = portable_conn(
+            tx.as_mut(),
+            r#"
+            UPDATE scheduled_task_runs
+            SET state = 'Skipped', skipped_reason = ?, ended_at = ?
+            WHERE id = ? AND org_id = ? AND state = 'Pending'
+            "#,
+        );
+        let result = sqlx::query(&sql)
+            .bind(skipped_reason)
+            .bind(ended_at.to_rfc3339())
+            .bind(run_id)
+            .bind(org_id)
+            .execute(tx.as_mut())
+            .await?;
+        tx.commit().await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// Every `Pending` run, across tenants, whose `fire_at` is at or before
+    /// `now`, oldest first: the runs the runner still has to dispatch (a REST
+    /// `trigger` inserts one; a runner that stopped between its claim and its
+    /// dispatch leaves one).
+    pub async fn list_due_pending_runs(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<ScheduledTaskRun>, DbError> {
+        self.require_worker_scope("list_due_pending_runs")?;
+        let sql = portable(
+            self.pool,
+            r#"
+            SELECT id, scheduled_task_id, org_id, fire_at,
+                   started_at, ended_at, state,
+                   target_session_id, target_task_id,
+                   error, skipped_reason, failure_reason, metadata_json, created_at
+            FROM scheduled_task_runs
+            WHERE state = 'Pending' AND fire_at <= ?
+            ORDER BY fire_at ASC, id ASC
+            "#,
+        )
+        .await?;
+        let rows = sqlx::query(&sql).bind(now.to_rfc3339()).fetch_all(self.pool).await?;
+        rows.iter().map(map_run_row).collect()
+    }
+
+    /// Every `Running` run, across tenants, that started a downstream task:
+    /// the runs whose outcome is the outcome of that task.
+    pub async fn list_running_task_runs(&self) -> Result<Vec<ScheduledTaskRun>, DbError> {
+        self.require_worker_scope("list_running_task_runs")?;
+        let sql = portable(
+            self.pool,
+            r#"
+            SELECT id, scheduled_task_id, org_id, fire_at,
+                   started_at, ended_at, state,
+                   target_session_id, target_task_id,
+                   error, skipped_reason, failure_reason, metadata_json, created_at
+            FROM scheduled_task_runs
+            WHERE state = 'Running' AND target_task_id IS NOT NULL
+            ORDER BY fire_at ASC, id ASC
+            "#,
+        )
+        .await?;
+        let rows = sqlx::query(&sql).fetch_all(self.pool).await?;
+        rows.iter().map(map_run_row).collect()
+    }
+
+    /// Record a fire on its task: `last_fire_at`, `last_run_state` and, with
+    /// `next_fire_at = Some(next)`, the recomputed `next_fire_at` (`None`
+    /// leaves it, as a `trigger` fire must). Only these columns are written,
+    /// so an edit that lands while the fire is dispatched (a pause, a
+    /// `PATCH`) is not overwritten; `next_fire_at` is written only while the
+    /// stored schedule is still `task`'s and the task is `Enabled`, since a
+    /// schedule edit or a pause computes its own.
+    pub async fn record_fire(
+        &self,
+        task: &ScheduledTask,
+        last_fire_at: DateTime<Utc>,
+        last_run_state: RunState,
+        next_fire_at: Option<Option<DateTime<Utc>>>,
+        now: DateTime<Utc>,
+    ) -> Result<(), DbError> {
+        let (org_id, task_id) = (task.org_id.as_str(), task.id.as_str());
+        let mut tx = self.begin_tenant_operation(org_id).await?;
+        let schedule_json = serde_json::to_string(&task.schedule)?;
+        let (advance, next_fire_at) = match next_fire_at {
+            Some(next) => (1_i64, next),
+            None => (0_i64, None),
+        };
+        let sql = portable_conn(
+            tx.as_mut(),
+            r#"
+            UPDATE scheduled_tasks
+            SET last_fire_at = ?, last_run_state = ?,
+                next_fire_at = CASE
+                    WHEN ? = 1 AND schedule_spec_json = ? AND status = 'Enabled'
+                         AND retired_at IS NULL THEN ?
+                    ELSE next_fire_at
+                END,
+                updated_at = ?
+            WHERE id = ? AND org_id = ?
+            "#,
+        );
+        let result = sqlx::query(&sql)
+            .bind(last_fire_at.to_rfc3339())
+            .bind(last_run_state.as_db_str())
+            .bind(advance)
+            .bind(schedule_json)
+            .bind(next_fire_at.map(|t| t.to_rfc3339()))
+            .bind(now.to_rfc3339())
+            .bind(task_id)
+            .bind(org_id)
+            .execute(tx.as_mut())
+            .await?;
+        if result.rows_affected() == 0 {
+            return Err(DbError::generic(format!(
+                "scheduled task {task_id} not found in tenant"
+            )));
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Set a task's `last_run_state` to `state` when its last fire is
+    /// `fire_at` (a run that ends after a newer fire leaves the newer state).
+    pub async fn set_last_run_state(
+        &self,
+        org_id: &str,
+        task_id: &str,
+        fire_at: DateTime<Utc>,
+        state: RunState,
+    ) -> Result<(), DbError> {
+        let mut tx = self.begin_tenant_operation(org_id).await?;
+        let sql = portable_conn(
+            tx.as_mut(),
+            r#"
+            UPDATE scheduled_tasks
+            SET last_run_state = ?
+            WHERE id = ? AND org_id = ? AND last_fire_at = ?
+            "#,
+        );
+        sqlx::query(&sql)
+            .bind(state.as_db_str())
+            .bind(task_id)
+            .bind(org_id)
+            .bind(fire_at.to_rfc3339())
+            .execute(tx.as_mut())
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Every task, across tenants, held by a `paused_until` at or before
+    /// `now`: `Paused` ones the scheduler resumes at that instant, and
+    /// `Enabled` ones whose hold has ended (issue
+    /// `2026-10-11-a-paused-scheduled-task-never-resumes-at-paused-until`).
+    pub async fn list_tasks_due_to_resume(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<ScheduledTask>, DbError> {
+        self.require_worker_scope("list_tasks_due_to_resume")?;
+        let sql = portable(
+            self.pool,
+            r#"
+            SELECT id, org_id, name, description, status, paused_until,
+                   schedule_spec_json, target_spec_json,
+                   concurrency_policy, misfire_policy_json, history_retention_json,
+                   next_fire_at, last_fire_at, last_run_state,
+                   consecutive_failure_count, timeout_secs, notify_on_failure,
+                   created_at, updated_at,
+                   workspace_uid, repository_id, owner_extension, owner_part_kind, owner_part_id,
+                   owner_scope, owner_json, retired_at
+            FROM scheduled_tasks
+            WHERE status IN ('Paused', 'Enabled')
+              AND retired_at IS NULL
+              AND paused_until IS NOT NULL
+              AND paused_until <= ?
+            ORDER BY paused_until ASC, id ASC
+            "#,
+        )
+        .await?;
+        let rows = sqlx::query(&sql).bind(now.to_rfc3339()).fetch_all(self.pool).await?;
+        rows.iter().map(map_task_row).collect()
+    }
+
+    /// Resume a task whose hold has ended: `status = Enabled`, `paused_until`
+    /// cleared, `next_fire_at` set to `next_fire_at` — exactly what `resume`
+    /// writes. Only written while the row still carries `paused_until` (and
+    /// is not soft-deleted), so a concurrent edit or a second runner does not
+    /// resume it twice. Returns whether it was resumed.
+    pub async fn resume_held_task(
+        &self,
+        org_id: &str,
+        task_id: &str,
+        paused_until: DateTime<Utc>,
+        next_fire_at: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> Result<bool, DbError> {
+        let mut tx = self.begin_tenant_operation(org_id).await?;
+        let sql = portable_conn(
+            tx.as_mut(),
+            r#"
+            UPDATE scheduled_tasks
+            SET status = 'Enabled', paused_until = NULL, next_fire_at = ?, updated_at = ?
+            WHERE id = ? AND org_id = ? AND paused_until = ?
+              AND status IN ('Paused', 'Enabled')
+              AND retired_at IS NULL
+            "#,
+        );
+        let result = sqlx::query(&sql)
+            .bind(next_fire_at.map(|t| t.to_rfc3339()))
+            .bind(now.to_rfc3339())
+            .bind(task_id)
+            .bind(org_id)
+            .bind(paused_until.to_rfc3339())
+            .execute(tx.as_mut())
+            .await?;
+        tx.commit().await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// The earliest `paused_until` after `now` among held tasks (`Paused` or
+    /// `Enabled`), across tenants: the runner wakes for it.
+    pub async fn earliest_hold_end(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Option<DateTime<Utc>>, DbError> {
+        self.require_worker_scope("earliest_hold_end")?;
+        let sql = portable(
+            self.pool,
+            r#"
+            SELECT MIN(paused_until) AS earliest
+            FROM scheduled_tasks
+            WHERE status IN ('Paused', 'Enabled')
+              AND retired_at IS NULL
+              AND paused_until IS NOT NULL
+              AND paused_until > ?
+            "#,
+        )
+        .await?;
+        let row = sqlx::query(&sql).bind(now.to_rfc3339()).fetch_one(self.pool).await?;
+        let earliest: Option<String> = row.try_get("earliest")?;
+        opt_rfc3339(earliest.as_deref())
+    }
+
+    /// The organizations that own at least one scheduled task: the tenants
+    /// the history reaper walks.
+    pub async fn list_task_org_ids(&self) -> Result<Vec<String>, DbError> {
+        self.require_worker_scope("list_task_org_ids")?;
+        let sql = portable(
+            self.pool,
+            "SELECT DISTINCT CAST(org_id AS TEXT) AS org_id FROM scheduled_tasks ORDER BY 1",
+        )
+        .await?;
+        let rows = sqlx::query(&sql).fetch_all(self.pool).await?;
+        rows.iter()
+            .map(|row| row.try_get::<String, _>("org_id").map_err(DbError::from))
+            .collect()
+    }
+
+    // -----------------------------------------------------------------
     // scheduled_task_run_extras (Phase S.6)
     // -----------------------------------------------------------------
 
@@ -1053,31 +1542,7 @@ impl<'a> ScheduledTasksStore<'a> {
     /// pointer in its `metadata_json` so a reader can JOIN here.
     pub async fn create_run_extras(&self, extras: &ScheduledTaskRunExtras) -> Result<(), DbError> {
         let mut tx = self.begin_tenant_operation(&extras.org_id).await?;
-        let labels_json = serde_json::to_string(&extras.labels)?;
-        let org_id_expression = if crate::db_time::conn_is_postgres(tx.as_mut()) {
-            "CAST(? AS UUID)"
-        } else {
-            "?"
-        };
-        let template = format!(
-            r#"
-            INSERT INTO scheduled_task_run_extras (
-                id, run_id, org_id, override_prompt, labels_json, created_at
-            ) VALUES (
-                ?, ?, {org_id_expression}, ?, ?, ?
-            )
-            "#,
-        );
-        let sql = portable_conn(tx.as_mut(), &template);
-        sqlx::query(&sql)
-            .bind(&extras.id)
-            .bind(&extras.run_id)
-            .bind(&extras.org_id)
-            .bind(extras.override_prompt.as_deref())
-            .bind(labels_json)
-            .bind(extras.created_at.to_rfc3339())
-            .execute(tx.as_mut())
-            .await?;
+        insert_run_extras_on(tx.as_mut(), extras).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -1407,9 +1872,189 @@ impl<'a> ScheduledTasksStore<'a> {
     }
 }
 
+/// Insert `run` on `conn` (see [`ScheduledTasksStore::create_run`]).
+async fn insert_run_on(
+    conn: &mut sqlx::AnyConnection,
+    run: &ScheduledTaskRun,
+) -> Result<(), DbError> {
+    let metadata_json = match &run.metadata_json {
+        Some(v) => Some(serde_json::to_string(v)?),
+        None => None,
+    };
+    let org_id_expression = if crate::db_time::conn_is_postgres(conn) {
+        "CAST(? AS UUID)"
+    } else {
+        "?"
+    };
+    let template = format!(
+        r#"
+        INSERT INTO scheduled_task_runs (
+            id, scheduled_task_id, org_id, fire_at,
+            started_at, ended_at, state,
+            target_session_id, target_task_id,
+            error, skipped_reason, failure_reason, metadata_json, created_at
+        ) VALUES (
+            ?, ?, {org_id_expression}, ?,
+            ?, ?, ?,
+            ?, ?,
+            ?, ?, ?, ?, ?
+        )
+        "#,
+    );
+    let sql = portable_conn(conn, &template);
+    let result = sqlx::query(&sql)
+        .bind(&run.id)
+        .bind(&run.scheduled_task_id)
+        .bind(&run.org_id)
+        .bind(run.fire_at.to_rfc3339())
+        .bind(run.started_at.map(|t| t.to_rfc3339()))
+        .bind(run.ended_at.map(|t| t.to_rfc3339()))
+        .bind(run.state.as_db_str())
+        .bind(run.target_session_id.as_deref())
+        .bind(run.target_task_id.as_deref())
+        .bind(run.error.as_deref())
+        .bind(run.skipped_reason.as_deref())
+        .bind(run.failure_reason.as_deref())
+        .bind(metadata_json)
+        .bind(run.created_at.to_rfc3339())
+        .execute(conn)
+        .await;
+    match result {
+        Ok(_) => Ok(()),
+        Err(e) if is_unique_violation(&e) => Err(DbError::DuplicateFire {
+            scheduled_task_id: run.scheduled_task_id.clone(),
+            fire_at: run.fire_at,
+        }),
+        Err(e) => Err(DbError::Sqlx(e)),
+    }
+}
+
+/// Insert `extras` on `conn` (see [`ScheduledTasksStore::create_run_extras`]).
+async fn insert_run_extras_on(
+    conn: &mut sqlx::AnyConnection,
+    extras: &ScheduledTaskRunExtras,
+) -> Result<(), DbError> {
+    let labels_json = serde_json::to_string(&extras.labels)?;
+    let org_id_expression = if crate::db_time::conn_is_postgres(conn) {
+        "CAST(? AS UUID)"
+    } else {
+        "?"
+    };
+    let template = format!(
+        r#"
+        INSERT INTO scheduled_task_run_extras (
+            id, run_id, org_id, override_prompt, labels_json, created_at
+        ) VALUES (
+            ?, ?, {org_id_expression}, ?, ?, ?
+        )
+        "#,
+    );
+    let sql = portable_conn(conn, &template);
+    sqlx::query(&sql)
+        .bind(&extras.id)
+        .bind(&extras.run_id)
+        .bind(&extras.org_id)
+        .bind(extras.override_prompt.as_deref())
+        .bind(labels_json)
+        .bind(extras.created_at.to_rfc3339())
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------------
 // Row decoding
 // ---------------------------------------------------------------------
+
+/// Every `scheduled_tasks` column [`map_task_row`] reads.
+const TASK_COLUMNS: &str = "id, org_id, name, description, status, paused_until, \
+     schedule_spec_json, target_spec_json, concurrency_policy, misfire_policy_json, \
+     history_retention_json, next_fire_at, last_fire_at, last_run_state, \
+     consecutive_failure_count, timeout_secs, notify_on_failure, created_at, updated_at, \
+     workspace_uid, repository_id, owner_extension, owner_part_kind, owner_part_id, \
+     owner_scope, owner_json, retired_at";
+
+/// Insert `task` on `conn`. With `if_absent`, a row that already holds its id
+/// or its `(org_id, name)` is left as it is (`ON CONFLICT DO NOTHING`, which
+/// SQLite and PostgreSQL both accept without a conflict target); whether a row
+/// was inserted.
+async fn insert_task_on(
+    conn: &mut sqlx::AnyConnection,
+    task: &ScheduledTask,
+    if_absent: bool,
+) -> Result<bool, DbError> {
+    let schedule_json = serde_json::to_string(&task.schedule)?;
+    let target_json = serde_json::to_string(&task.target)?;
+    let misfire_json = serde_json::to_string(&task.misfire_policy)?;
+    let retention_json = serde_json::to_string(&task.history_retention)?;
+    let (owner_extension, owner_part_kind, owner_part_id, owner_scope, owner_json) =
+        owner_columns(task.owner.as_ref())?;
+    let org_id_expression = if crate::db_time::conn_is_postgres(conn) {
+        "CAST(? AS UUID)"
+    } else {
+        "?"
+    };
+    let on_conflict = if if_absent {
+        "ON CONFLICT DO NOTHING"
+    } else {
+        ""
+    };
+    let template = format!(
+        r#"
+        INSERT INTO scheduled_tasks (
+            id, org_id, name, description, status, paused_until,
+            schedule_spec_json, target_spec_json,
+            concurrency_policy, misfire_policy_json, history_retention_json,
+            next_fire_at, last_fire_at, last_run_state,
+            consecutive_failure_count, timeout_secs, notify_on_failure,
+            created_at, updated_at,
+            workspace_uid, repository_id, owner_extension, owner_part_kind, owner_part_id,
+            owner_scope, owner_json, retired_at
+        ) VALUES (
+            ?, {org_id_expression}, ?, ?, ?, ?,
+            ?, ?,
+            ?, ?, ?,
+            ?, ?, ?,
+            ?, ?, ?,
+            ?, ?,
+            ?, ?, ?, ?, ?,
+            ?, ?, ?
+        ) {on_conflict}
+        "#,
+    );
+    let sql = portable_conn(conn, &template);
+    let result = sqlx::query(&sql)
+        .bind(&task.id)
+        .bind(&task.org_id)
+        .bind(&task.name)
+        .bind(task.description.as_deref())
+        .bind(task.status.as_db_str())
+        .bind(task.paused_until.map(|t| t.to_rfc3339()))
+        .bind(schedule_json)
+        .bind(target_json)
+        .bind(task.concurrency_policy.as_db_str())
+        .bind(misfire_json)
+        .bind(retention_json)
+        .bind(task.next_fire_at.map(|t| t.to_rfc3339()))
+        .bind(task.last_fire_at.map(|t| t.to_rfc3339()))
+        .bind(task.last_run_state.map(|s| s.as_db_str().to_string()))
+        .bind(task.consecutive_failure_count as i64)
+        .bind(task.timeout_secs.map(|v| v as i64))
+        .bind(if task.notify_on_failure { 1_i64 } else { 0_i64 })
+        .bind(task.created_at.to_rfc3339())
+        .bind(task.updated_at.to_rfc3339())
+        .bind(task.workspace_uid.as_deref())
+        .bind(task.repository_id)
+        .bind(owner_extension)
+        .bind(owner_part_kind)
+        .bind(owner_part_id)
+        .bind(owner_scope)
+        .bind(owner_json)
+        .bind(task.retired_at.map(|t| t.to_rfc3339()))
+        .execute(conn)
+        .await?;
+    Ok(result.rows_affected() == 1)
+}
 
 const SELECT_TASK_SQL: &str = r#"
     SELECT id, org_id, name, description, status, paused_until,
@@ -1417,7 +2062,9 @@ const SELECT_TASK_SQL: &str = r#"
            concurrency_policy, misfire_policy_json, history_retention_json,
            next_fire_at, last_fire_at, last_run_state,
            consecutive_failure_count, timeout_secs, notify_on_failure,
-           created_at, updated_at
+           created_at, updated_at,
+           workspace_uid, repository_id, owner_extension, owner_part_kind, owner_part_id,
+           owner_scope, owner_json, retired_at
     FROM scheduled_tasks
     WHERE id = ? AND org_id = ?
 "#;
@@ -1451,6 +2098,10 @@ fn map_task_row(row: &sqlx::any::AnyRow) -> Result<ScheduledTask, DbError> {
     let notify_on_failure_int: i64 = row.try_get("notify_on_failure")?;
     let created_at: String = row.try_get("created_at")?;
     let updated_at: String = row.try_get("updated_at")?;
+    let workspace_uid: Option<String> = row.try_get("workspace_uid")?;
+    let repository_id: Option<i64> = row.try_get("repository_id")?;
+    let retired_at: Option<String> = row.try_get("retired_at")?;
+    let owner = map_owner(row)?;
 
     let status = ScheduledTaskStatus::from_db_str(&status_str)
         .ok_or_else(|| DbError::generic(format!("invalid status in DB: {status_str:?}")))?;
@@ -1498,7 +2149,91 @@ fn map_task_row(row: &sqlx::any::AnyRow) -> Result<ScheduledTask, DbError> {
         notify_on_failure: notify_on_failure_int != 0,
         created_at: parse_rfc3339(&created_at)?,
         updated_at: parse_rfc3339(&updated_at)?,
+        workspace_uid,
+        repository_id,
+        owner,
+        retired_at: opt_rfc3339(retired_at.as_deref())?,
     })
+}
+
+/// The owner a row's `owner_*` columns and `owner_json` record, or `None` for
+/// a manual task. The key columns are authoritative; `owner_json` carries the
+/// display and enforcement facts beside them.
+fn map_owner(row: &sqlx::any::AnyRow) -> Result<Option<ScheduledTaskOwner>, DbError> {
+    let extension: Option<String> = row.try_get("owner_extension")?;
+    let Some(extension) = extension else {
+        return Ok(None);
+    };
+    let part_kind: Option<String> = row.try_get("owner_part_kind")?;
+    let part_id: Option<String> = row.try_get("owner_part_id")?;
+    let scope_text: Option<String> = row.try_get("owner_scope")?;
+    let owner_json: Option<String> = row.try_get("owner_json")?;
+    let (Some(part_kind), Some(part_id), Some(scope_text)) = (part_kind, part_id, scope_text)
+    else {
+        return Err(DbError::generic(format!(
+            "scheduled task owned by Extension {extension:?} has an incomplete owner key"
+        )));
+    };
+    let scope = InstantiationScope::parse_canonical(&scope_text)
+        .ok_or_else(|| DbError::generic(format!("invalid owner_scope in DB: {scope_text:?}")))?;
+    let facts: OwnerFacts = match owner_json.as_deref() {
+        Some(json) => serde_json::from_str(json)?,
+        None => OwnerFacts::default(),
+    };
+    Ok(Some(ScheduledTaskOwner {
+        key: PracticeOwnerKey {
+            extension,
+            part_kind,
+            part_id,
+            scope,
+        },
+        extension_title: facts.extension_title,
+        on_retire: facts.on_retire,
+        controls: facts.controls,
+        error: facts.error,
+    }))
+}
+
+/// What `owner_json` stores: the owner facts other than its key.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct OwnerFacts {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    extension_title: Option<String>,
+    #[serde(default)]
+    on_retire: OnRetire,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    controls: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+/// The owner columns of `owner`: the key's four parts and `owner_json`, all
+/// `None` for a manual task.
+type OwnerColumns = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+fn owner_columns(owner: Option<&ScheduledTaskOwner>) -> Result<OwnerColumns, DbError> {
+    let Some(owner) = owner else {
+        return Ok((None, None, None, None, None));
+    };
+    let facts = OwnerFacts {
+        extension_title: owner.extension_title.clone(),
+        on_retire: owner.on_retire,
+        controls: owner.controls.clone(),
+        error: owner.error.clone(),
+    };
+    Ok((
+        Some(owner.key.extension.clone()),
+        Some(owner.key.part_kind.clone()),
+        Some(owner.key.part_id.clone()),
+        Some(owner.key.scope.canonical()),
+        Some(serde_json::to_string(&facts)?),
+    ))
 }
 
 fn map_run_row(row: &sqlx::any::AnyRow) -> Result<ScheduledTaskRun, DbError> {

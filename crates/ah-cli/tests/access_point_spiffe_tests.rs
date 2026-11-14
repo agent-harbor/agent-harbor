@@ -1679,7 +1679,7 @@ async fn access_point_handshake_accepts_bootstrap_jwt() -> Result<()> {
         ),
         db: Arc::clone(&state.db),
         trust_domain: trust_domain.clone(),
-        svid_ttl_secs: ah_rest_server::enrollment::DEFAULT_SVID_TTL_SECS,
+        svid_lifetime_secs: None,
     };
     state.enrollment_service = Some(enrollment.clone());
 
@@ -1719,6 +1719,8 @@ async fn access_point_handshake_accepts_bootstrap_jwt() -> Result<()> {
             project_id: None,
             feature_set_hint: vec![],
             expires_at: None,
+            session: None,
+            managed: None,
         })
         .context("mint bootstrap token")?;
     log_line(&log, &format!("minted bootstrap JWT jti={}", minted.jti));

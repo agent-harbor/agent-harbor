@@ -30,6 +30,7 @@
 
 #![allow(clippy::disallowed_methods)] // Tests print diagnostics.
 
+use ah_process_output::ReliableOutput;
 #[path = "common/mock_vault_relay.rs"]
 mod mock_vault_relay;
 #[path = "../../llm-api-proxy/tests/support/rotating_provider.rs"]
@@ -123,7 +124,7 @@ impl Host {
         for (name, value) in env {
             command.env(name, value);
         }
-        let output = command.output().expect("spawn ah");
+        let output = command.reliable_output().expect("spawn ah");
         let result = (
             output.status.success(),
             String::from_utf8_lossy(&output.stdout).to_string(),
@@ -434,12 +435,17 @@ async fn push_and_pull_never_carry_a_held_login() {
         "the retired copy is intact",
     );
 
-    // `ah credentials remove` confirms the retirement.
+    // `ah credentials remove` confirms the retirement. The account itself
+    // stays listed from the vault, held by the proxy (VAR-AREQ1: every
+    // device lists every account; a metadata entry, no secret here).
     let (ok, _, _) = device.ah(&mut log, &["credentials", "remove", "work"], &[]);
     log.check(ok, "remove succeeds");
     log.check(
-        device.entry("work", AgentSoftware::Codex).await.is_none(),
-        "the entry is gone",
+        device
+            .entry("work", AgentSoftware::Codex)
+            .await
+            .is_none_or(|entry| entry.is_metadata_entry()),
+        "the retired copy's entry is gone (the account stays listed from the vault)",
     );
     log.check(
         device.retired_key_files("work", "codex").is_empty(),
@@ -599,8 +605,12 @@ async fn a_device_login_moves_to_the_proxy_host_through_push_and_pull() {
         "and skips the handover",
     );
     log.check(
-        other.entry("work", AgentSoftware::Codex).await.is_none(),
-        "it gets nothing",
+        other
+            .entry("work", AgentSoftware::Codex)
+            .await
+            .is_none_or(|entry| entry.is_metadata_entry())
+            && !other.key_file("work", "codex").exists(),
+        "it gets no copy (it lists the account from the vault only)",
     );
 
     // The proxy host's pull takes custody; its verification refresh goes to
@@ -635,7 +645,27 @@ async fn a_device_login_moves_to_the_proxy_host_through_push_and_pull() {
             grants.iter().map(|g| g.outcome).collect::<Vec<_>>()
         ),
     );
+    let held_login: Value = serde_json::from_slice(
+        &std::fs::read(fleet.proxy.key_file("work", "codex")).expect("the held key file"),
+    )
+    .expect("the held login");
+    let held_refresh = held_login["tokens"]["refresh_token"].as_str().expect("refresh token");
     for (id, plaintext) in fleet.opened_objects() {
+        // Since decision Q92 the intake also records the credential entry
+        // and its status object (no secret in either); the account and
+        // handover objects are tombstones.
+        if id.starts_with("cred_") || id.starts_with("credstatus_") {
+            log.check(
+                plaintext.as_deref().is_some_and(|bytes| {
+                    serde_json::from_slice::<Value>(bytes)
+                        .is_ok_and(|object| object.get("secret").is_none_or(Value::is_null))
+                        && !contains(bytes, &login.refresh_token)
+                        && !contains(bytes, held_refresh)
+                }),
+                format!("{id} carries no token"),
+            );
+            continue;
+        }
         let payload = plaintext.as_deref().and_then(RegistryVaultPayload::parse);
         log.check(
             payload.is_some_and(|payload| payload.tombstone),
@@ -1119,6 +1149,7 @@ fn write_amp_secrets(host: &Host, secrets: &Value) -> PathBuf {
     let path = host.home.join(".local/share/amp/secrets.json");
     std::fs::create_dir_all(path.parent().expect("parent")).expect("amp dir");
     std::fs::write(&path, serde_json::to_vec_pretty(secrets).expect("json")).expect("secrets");
+    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
@@ -1496,6 +1527,23 @@ async fn import_claude_takes_custody_of_the_login_and_retires_its_entry() {
         &env,
     );
     log.check(!ok, "without a terminal the import fails");
+    if cfg!(target_os = "macos") {
+        // On macOS custody of a Claude Code claude.ai login is refused by
+        // design (Q40): Claude Code keeps it in the login Keychain, which
+        // Agent Harbor never modifies, so the file this test retires is not
+        // the live copy there. The flow below is the Linux proxy host's.
+        log.check(
+            stderr.contains("cannot be taken into custody on macOS"),
+            "macOS refuses custody of a Claude Code login, naming why",
+        );
+        log.check(
+            std::fs::read(&native).expect("read") == original
+                && proxy.entry("work-claude", AgentSoftware::Claude).await.is_none()
+                && sim.grants().is_empty(),
+            "nothing was stored, retired or refreshed",
+        );
+        return;
+    }
     log.check(
         stderr.contains("entries claudeAiOauth") && stderr.contains(&native.display().to_string()),
         "naming the file and its claude.ai entry",
@@ -1918,6 +1966,7 @@ async fn an_agy_login_pushed_from_a_device_is_served_by_the_proxy_host() {
 /// Write a Goose configured for its `chatgpt_codex` provider into `host`'s
 /// home (`config.yaml` and the provider's `tokens.json`, as Goose 1.50.1
 /// writes them); the `tokens.json` path.
+#[cfg(unix)]
 fn write_goose_chatgpt_login(host: &Host, refresh: &str) -> PathBuf {
     let config = host.home.join(".config/goose");
     std::fs::create_dir_all(config.join("chatgpt_codex")).expect("goose dir");
@@ -2126,17 +2175,40 @@ fn seal_for_every_device(host: &Host, account: &ah_credentials::Account, login: 
         .expect("seal a copy for every device")
 }
 
-/// The registry accounts of `host` as `name/agent` labels, sorted.
+/// The registry accounts of `host` that store a login on it, as `name/agent`
+/// labels, sorted. The metadata entries it lists from the vault (accounts
+/// whose secrets are on other devices, decision Q68 of
+/// `specs/Vault-Account-Registry.md`) hold no login and are left out.
 async fn account_labels(host: &Host) -> Vec<String> {
     let mut labels: Vec<String> = ah_credentials::storage::load_registry(&host.config())
         .await
         .expect("registry")
         .accounts
         .iter()
+        .filter(|account| !account.is_metadata_entry())
         .map(|account| format!("{}/{}", account.name, account.agent.cli_arg()))
         .collect();
     labels.sort();
     labels
+}
+
+/// The accounts of an `accounts.toml` without the tables of the vault's view
+/// (each account's `credentials` and `vault`, decision Q67 of
+/// `specs/Vault-Account-Registry.md`), which every sync recomputes: what the
+/// operator and custody wrote (a hand-written holder record read as the
+/// registry reads it, whatever its layout).
+fn without_vault_view(registry: &[u8]) -> Vec<ah_credentials::Account> {
+    let registry: ah_credentials::types::AccountRegistry =
+        toml::from_str(std::str::from_utf8(registry).expect("utf8")).expect("toml");
+    registry
+        .accounts
+        .into_iter()
+        .map(|mut account| {
+            account.credentials.clear();
+            account.vault = None;
+            account
+        })
+        .collect()
 }
 
 /// FC8, decisions Q59 and Q60, regression: the LLM proxy's own credential
@@ -2601,8 +2673,9 @@ async fn a_login_stored_before_the_store_was_marked_is_adopted_in_place() {
         "the relay is unchanged",
     );
     log.check(
-        std::fs::read(proxy.credentials().join("accounts.toml")).expect("registry")
-            == registry_before,
+        without_vault_view(
+            &std::fs::read(proxy.credentials().join("accounts.toml")).expect("registry"),
+        ) == without_vault_view(&registry_before),
         "the registry is unchanged",
     );
     log.check(sim.grants().is_empty(), "nothing was refreshed");
@@ -2740,13 +2813,22 @@ async fn a_login_stored_before_the_store_was_marked_is_adopted_in_place() {
             format!("{label} is already held: {}", report["adoption"]),
         );
     }
+    // The holder's status objects record the refresh token the verification
+    // refresh obtained (decision Q87); custody and every other object stand.
+    let custody_objects = |contents: std::collections::BTreeMap<String, String>| {
+        contents
+            .into_iter()
+            .filter(|(id, _)| !id.starts_with("credstatus_"))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
     log.check(
-        relay_contents(&fleet) == relay_before,
+        custody_objects(relay_contents(&fleet)) == custody_objects(relay_before),
         "the relay holds the same objects (a push re-puts each at a new version)",
     );
     log.check(
-        std::fs::read(proxy.credentials().join("accounts.toml")).expect("registry")
-            == registry_before,
+        without_vault_view(
+            &std::fs::read(proxy.credentials().join("accounts.toml")).expect("registry"),
+        ) == without_vault_view(&registry_before),
         "the registry is unchanged",
     );
     log.check(sim.grants().len() == grants_before, "no further refresh");
@@ -2932,8 +3014,9 @@ async fn adoption_refuses_when_another_copy_is_known_or_unconfirmed() {
         "the relay is unchanged",
     );
     log.check(
-        std::fs::read(proxy.credentials().join("accounts.toml")).expect("registry")
-            == registry_before,
+        without_vault_view(
+            &std::fs::read(proxy.credentials().join("accounts.toml")).expect("registry"),
+        ) == without_vault_view(&registry_before),
         "no holder record was written",
     );
     let keys_after: Vec<Vec<u8>> = ["claimed", "pending", "shared", "unconfirmed"]
@@ -3067,7 +3150,8 @@ async fn hand_written_holder_records_are_reported_already_held_and_never_destroy
         format!("broken/codex is reported with its problem: {broken_outcome:?}"),
     );
     log.check(
-        std::fs::read(&registry_path).expect("registry") == registry_written,
+        without_vault_view(&std::fs::read(&registry_path).expect("registry"))
+            == without_vault_view(&registry_written),
         "the hand-written records are unchanged",
     );
     log.check(
@@ -3122,7 +3206,8 @@ async fn hand_written_holder_records_are_reported_already_held_and_never_destroy
         "the relay holds the same objects (a push re-puts each at a new version)",
     );
     log.check(
-        std::fs::read(&registry_path).expect("registry") == registry_written,
+        without_vault_view(&std::fs::read(&registry_path).expect("registry"))
+            == without_vault_view(&registry_written),
         "the records are unchanged",
     );
 }

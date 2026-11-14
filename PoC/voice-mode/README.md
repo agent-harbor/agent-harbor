@@ -38,8 +38,31 @@ Start it with `brain/run.sh` before any of the conversational prototypes.
 
 ## Conventions
 
-- Python prototypes use [uv](https://docs.astral.sh/uv/) from Nix
-  (`nix shell nixpkgs#uv`); each has a `run.sh` that sets everything up.
+- Every prototype has a Nix dev shell: `flake.nix` here, and its own
+  `flake.nix` + `.envrc` (`source_up`, `use flake .`) in `livekit/`,
+  `rust-call-core/`, `screen-context/` and `wake-and-voice-id/`. Run
+  `direnv allow` here and in those directories once. Each entry script
+  (`run.sh`, and the wake-and-voice-id scripts) enters its shell through
+  `dev-shell.sh`: by `direnv exec`, which also layers the repository's shell
+  (ACP adapters, the pinned Rust toolchain and Apple SDK), or, when the
+  `.envrc` is not allowed, by `nix develop --profile` with only the
+  prototype's flake. Both keep the shell alive across Nix garbage
+  collection (nix-direnv's root in `.direnv/`, or the profile in
+  `~/.cache/agent-harbor/voice-poc/gcroots/`), so the venvs built on its
+  Python keep working.
+- Python prototypes use [uv](https://docs.astral.sh/uv/) from that shell,
+  with the shell's Python; each has a `run.sh` that sets everything up.
+- Hosts are named `<host>.home.arpa`, never `<host>.local` (about 1 s per
+  connection, `speech/README.md`). `check_fleet.py` checks that no `.local`
+  default or old proxy host is left and that every dev shell enters.
+- API keys are never kept in the repository. The Gemini key for the cloud
+  talker is read from
+  `~/.config/metacraft/dev-credentials/agent-harbor-voice/gemini-api-key`
+  (`$AGENT_HARBOR_VOICE_CREDENTIALS_DIR` replaces the directory) and handed
+  to a run by `keys/with-gemini-key`. The team's copy is sealed in infra's
+  dev-credentials and deployed there by home-switch; a third-party developer
+  writes their own (`keys/README.md`, which also covers
+  `just voice-gemini-key-setup`).
 - Models and virtual environments live under
   `~/.cache/agent-harbor/voice-poc/`, never in the repository.
 - Each prototype's README says what to listen for and reports what was

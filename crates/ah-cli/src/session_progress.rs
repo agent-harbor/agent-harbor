@@ -58,11 +58,12 @@ use std::time::{Duration, Instant};
 
 use ah_notification_routing::{
     AdmissionAllowlist, AgentEventQueue, AgentSessionProgress, AntiHaltingChannel, FinishedRun,
-    LandedMilestone, NotificationEvent, NotificationStore, ParkedSafetyPrompt,
-    ResolvedSlowThreshold, Retraction, SLOW_THRESHOLD_ENV, SLOW_THRESHOLD_KEY,
-    SLOW_THRESHOLD_PER_COMMAND_KEY, SlowThresholdInputs, VerifiedConfirmation, VerifiedWithdrawal,
-    register_anti_halting_producer, register_issue_confirmed_producer, register_m3_producers,
-    register_safety_prompt_producer, register_workflow_milestone_producer, resolve_slow_threshold,
+    LandedMilestone, NotificationEvent, NotificationStore, ParkedSafetyPrompt, QueueWrite,
+    QueueWriteForwarder, QueueWriteReply, ResolvedSlowThreshold, Retraction, SLOW_THRESHOLD_ENV,
+    SLOW_THRESHOLD_KEY, SLOW_THRESHOLD_PER_COMMAND_KEY, SlowThresholdInputs, VerifiedConfirmation,
+    VerifiedWithdrawal, register_anti_halting_producer, register_issue_confirmed_producer,
+    register_m3_producers, register_proxy_silence_producer, register_safety_prompt_producer,
+    register_workflow_milestone_producer, resolve_slow_threshold,
 };
 use tracing::{debug, warn};
 
@@ -76,9 +77,16 @@ use tracing::{debug, warn};
 /// and why it is this way round, is [`resolve_recipient_session`].
 pub const ENV_SESSION_ID: &str = "AH_SESSION_ID";
 
-/// Environment variable naming the **supervising session** whose
-/// [`ENV_SESSION_ID`] a launcher had to displace, and the first choice of
-/// recipient when it is set.
+/// Environment variable naming the **notification recipient**: the
+/// supervising session whose [`ENV_SESSION_ID`] a launcher had to displace, and
+/// the first choice of recipient when it is set.
+///
+/// It is inherited down the launch tree unchanged unless a launch explicitly
+/// re-targets it, and it is **not** the direct parent: that is
+/// [`ENV_PARENT_SESSION_ID`]. A reviewer's parent is its review-run node, while
+/// its notifications belong to the agent that ran `ah review`
+/// (`specs/Agent-Notification-Channel.md` § "The parent and the notification
+/// recipient are two variables").
 ///
 /// `AH_SESSION_ID` answers *which session am I*: a recorded sub-session needs
 /// its own recording id in it, and twelve launching commands plus
@@ -92,10 +100,26 @@ pub const ENV_SESSION_ID: &str = "AH_SESSION_ID";
 /// It is exported by the component that displaces the child's inheritance —
 /// `agent_launchers::recording_infrastructure_env_vars_for_session` — through
 /// [`supervisor_channel_env_for_children`], and **never** by a person.
+pub const ENV_NOTIFY_SESSION_ID: &str = "AH_NOTIFY_SESSION_ID";
+
+/// **Deprecated** alias of [`ENV_NOTIFY_SESSION_ID`].
+///
+/// It used to carry both the direct parent and the notification recipient.
+/// It now means only the recipient: every exporter writes it beside
+/// [`ENV_NOTIFY_SESSION_ID`] with the same value, for binaries that predate the
+/// split, and readers consult it only when [`ENV_NOTIFY_SESSION_ID`] is absent
+/// ([`notify_session_from_env`]). Nothing reads it as the parent.
 pub const ENV_SUPERVISOR_SESSION_ID: &str = "AH_SUPERVISOR_SESSION_ID";
 
+/// Environment variable naming a sub-session's **direct parent**: the session
+/// a blocker message is addressed to and the first of its recorded
+/// `parent_session_ids`. Exported per launch by `sub_session_reporting` through
+/// the agent's command environment, never inherited as a recipient, and never
+/// a source of [`resolve_recipient_session`].
+pub const ENV_PARENT_SESSION_ID: &str = "AH_PARENT_SESSION_ID";
+
 /// Environment variable naming the daemon database that holds
-/// [`ENV_SUPERVISOR_SESSION_ID`]'s queue.
+/// [`ENV_NOTIFY_SESSION_ID`]'s queue.
 ///
 /// Naming the right session is not enough. `ah review` points a reviewer's
 /// `AH_HOME` and `AH_DAEMON_DB_PATH` at the **run's own** `daemon.sqlite` so the
@@ -107,7 +131,7 @@ pub const ENV_SUPERVISOR_SESSION_ID: &str = "AH_SUPERVISOR_SESSION_ID";
 ///
 /// So the recipient and the database it lives in travel **as a pair**: both are
 /// exported together or neither is, and this one is honoured only when
-/// [`ENV_SUPERVISOR_SESSION_ID`] is the source that named the recipient.
+/// [`ENV_NOTIFY_SESSION_ID`] is the source that named the recipient.
 /// Honouring it on its own would redirect a run's own events into somebody
 /// else's ledger.
 pub const ENV_SUPERVISOR_DAEMON_DB_PATH: &str = "AH_SUPERVISOR_DAEMON_DB_PATH";
@@ -134,6 +158,13 @@ pub struct ProgressChannel {
     /// (EP17, `specs/Coordinator-Agent.md` § "What it is fed"). `None` when
     /// it could not be opened: the channel still works without the mirror.
     feed: Option<Arc<ah_local_db::Database>>,
+    /// The daemon-side writer the channel hands its queue writes and its feed
+    /// mirror to; `None` for a channel built over a queue directly
+    /// ([`Self::with_queue`]).
+    forwarder: Option<Arc<dyn QueueWriteForwarder>>,
+    /// Whether a publish failure caused by the database lock has been said on
+    /// the terminal already, so a run that keeps failing says it once.
+    said_lock_failure: std::sync::atomic::AtomicBool,
 }
 
 /// The [`ah_notification_routing::RateLimitWaitGate`] over the daemon
@@ -173,6 +204,46 @@ impl ah_notification_routing::RateLimitWaitGate for DurableRateLimitWaitGate {
     }
 }
 
+/// The producers every process that publishes to the channel arms, and that
+/// the daemon arms when it publishes for one.
+///
+/// Admission follows a detector (`specs/Agent-Notification-Channel.md` §
+/// "Delivery policy"), and each kind below has its detector in this binary.
+pub fn publisher_allowlist() -> AdmissionAllowlist {
+    let mut allowlist = AdmissionAllowlist::new();
+    register_m3_producers(&mut allowlist);
+    // M6's kind has its own registrar because it has its own detector
+    // (`verify_confirmation`). This process has that detector — the
+    // `ah agent issue` commands are in the same binary — so it arms the
+    // kind here. Omitting this line makes every `issue.confirmed` publish
+    // fail closed at admission, which is the default-deny posture working
+    // as intended and is why the end-to-end cell notices.
+    register_issue_confirmed_producer(&mut allowlist);
+    // M7: the milestone integrity gate (`ah review milestone`, `ah
+    // milestone complete`) runs in this binary, and the Anti-Halting
+    // Monitor (`ah-command-trace-server`), whose conclusions are class 1,
+    // is linked into it; M10 instantiates the monitor in live command
+    // execution and attaches `Self::anti_halting_channel` to it. Each kind
+    // is armed by its own registrar, because admission follows a detector.
+    register_workflow_milestone_producer(&mut allowlist);
+    register_anti_halting_producer(&mut allowlist);
+    // M-S3: the safety-prompt recognizer and the acceptance gate run in
+    // this binary too (`ah agent record`'s question pipe), and a prompt the
+    // gate refuses to answer is the third class-1 kind. Its own registrar
+    // for the same reason as the others, and load-bearing for the same
+    // reason: without this line every park fails closed at admission, so
+    // the halt the notification exists to make visible would be silent.
+    register_safety_prompt_producer(&mut allowlist);
+    // HD-AREQ2: the LLM proxy's session-silence detector raises the
+    // fourth class-1 kind, and the recorder in this binary delivers it
+    // (`specs/Halt-Discovery.md` § "Session silence detection"). Its own
+    // registrar, following its own detector, and load-bearing the same
+    // way: without this line every silence incident fails closed at
+    // admission and the halt stays invisible.
+    register_proxy_silence_producer(&mut allowlist);
+    allowlist
+}
+
 impl ProgressChannel {
     /// Publish into `queue` on behalf of `recipient_session` inside `org_id`.
     ///
@@ -190,6 +261,8 @@ impl ProgressChannel {
             org_id: org_id.into(),
             recipient_session: recipient_session.into(),
             feed: None,
+            forwarder: None,
+            said_lock_failure: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -217,6 +290,36 @@ impl ProgressChannel {
             return;
         };
         let ts = event.ts.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        if let Some(forwarder) = self.forwarder.as_ref() {
+            let write = QueueWrite::MirrorToFeed {
+                org_id: self.org_id.clone(),
+                recipient_session: self.recipient_session.clone(),
+                event_id: event.id,
+                kind: event.kind.as_str().to_string(),
+                summary: event.summary.clone(),
+                subject: event.correlation_id.clone(),
+                observed_at: ts.clone(),
+            };
+            match forwarder.forward(write).await {
+                Ok(QueueWriteReply::Mirrored) => return,
+                Ok(QueueWriteReply::Refused { kind, message })
+                    if !kind.falls_back_to_direct_write() =>
+                {
+                    warn!(
+                        component = "ah-cli",
+                        operation = "session_progress",
+                        event_id = event.id,
+                        "the daemon could not mirror {} into the workspace feed ({kind:?}): \
+                         {message}",
+                        event.kind.as_str()
+                    );
+                    return;
+                }
+                // Unavailable, or declined as version skew: mirror directly,
+                // as a process with no daemon always has.
+                Ok(_) | Err(_) => {}
+            }
+        }
         let notification = ah_local_db::SessionNotification {
             org_id: &self.org_id,
             recipient_session: &self.recipient_session,
@@ -331,50 +434,76 @@ impl ProgressChannel {
         // run may never have started one. `open_at_url` migrates idempotently,
         // and the alternative (refusing) would mean the channel only ever works
         // on a machine that happens to have run a server.
-        let store =
-            match NotificationStore::open_at_url(&format!("sqlite:{}", database.display())).await {
-                Ok(store) => store,
-                Err(error) => {
-                    warn!(
-                        component = "ah-cli",
-                        operation = "session_progress",
-                        database = %database.display(),
-                        "could not open the notification store; publishing no notifications: \
-                         {error:#}"
-                    );
-                    return None;
-                }
-            };
-        let mut allowlist = AdmissionAllowlist::new();
-        register_m3_producers(&mut allowlist);
-        // M6's kind has its own registrar because it has its own detector
-        // (`verify_confirmation`). This process has that detector — the
-        // `ah agent issue` commands are in the same binary — so it arms the
-        // kind here. Omitting this line makes every `issue.confirmed` publish
-        // fail closed at admission, which is the default-deny posture working
-        // as intended and is why the end-to-end cell notices.
-        register_issue_confirmed_producer(&mut allowlist);
-        // M7: the milestone integrity gate (`ah review milestone`, `ah
-        // milestone complete`) runs in this binary, and the Anti-Halting
-        // Monitor (`ah-command-trace-server`), whose conclusions are class 1,
-        // is linked into it; M10 instantiates the monitor in live command
-        // execution and attaches `Self::anti_halting_channel` to it. Each kind
-        // is armed by its own registrar, because admission follows a detector.
-        register_workflow_milestone_producer(&mut allowlist);
-        register_anti_halting_producer(&mut allowlist);
-        // M-S3: the safety-prompt recognizer and the acceptance gate run in
-        // this binary too (`ah agent record`'s question pipe), and a prompt the
-        // gate refuses to answer is the third class-1 kind. Its own registrar
-        // for the same reason as the others, and load-bearing for the same
-        // reason: without this line every park fails closed at admission, so
-        // the halt the notification exists to make visible would be silent.
-        register_safety_prompt_producer(&mut allowlist);
-        let queue = AgentEventQueue::new(store.pool().clone(), allowlist);
-        let channel = Self::with_queue(queue, org_id, recipient_session);
+        //
+        // The channel is optional for the run, so the open is bounded: a store
+        // that must wait on the daemon's write lock gives up after
+        // `LAUNCH_DATABASE_LOCK_WAIT` and the run starts without it, with the
+        // cause named (`specs/Agent-Notification-Channel.md` § "Opening the
+        // queue does not take the daemon's write lock").
+        let url = format!("sqlite:{}", database.display());
+        let store = match tokio::time::timeout(
+            crate::run_sessions::launch_database_lock_wait(),
+            NotificationStore::open_at_url(&url),
+        )
+        .await
+        {
+            Ok(Ok(store)) => store,
+            Ok(Err(error)) => {
+                warn!(
+                    component = "ah-cli",
+                    operation = "session_progress",
+                    database = %database.display(),
+                    "could not open the notification store; publishing no notifications: \
+                     {error:#}"
+                );
+                return None;
+            }
+            Err(_elapsed) => {
+                let message = format!(
+                    "the notification channel is unavailable for this run: opening the daemon \
+                     database at {} did not finish within {:?}, because another writer holds \
+                     its lock or it is still being migrated; the run publishes no notifications",
+                    database.display(),
+                    crate::run_sessions::launch_database_lock_wait()
+                );
+                warn!(
+                    component = "ah-cli",
+                    operation = "session_progress",
+                    database = %database.display(),
+                    "{message}"
+                );
+                let _ = std::io::Write::write_fmt(
+                    &mut std::io::stderr(),
+                    format_args!("ah: {message}\n"),
+                );
+                return None;
+            }
+        };
+        // Every publishing process arms the same producers, and the daemon arms
+        // them again when it performs the write on a viewer's behalf
+        // (`daemon::queue_writer`), so the list lives in one place.
+        let allowlist = publisher_allowlist();
+        // The daemon owns the file: this process asks it to perform the queue's
+        // writes, and writes them itself only when it cannot be reached
+        // (`specs/Agent-Notification-Channel.md` § "The daemon is the single
+        // writer").
+        let forwarder: Arc<dyn QueueWriteForwarder> = Arc::new(
+            crate::queue_forwarder::DaemonQueueForwarder::for_database(database),
+        );
+        let queue =
+            AgentEventQueue::new(store.pool().clone(), allowlist).with_forwarder(forwarder.clone());
+        let mut channel = Self::with_queue(queue, org_id, recipient_session);
+        channel.forwarder = Some(forwarder);
         // The workspace feed lives in the same file. Opening it is best-effort:
-        // a channel without the mirror still delivers to its recipient.
-        match ah_local_db::Database::open_sqlite_path(database, &ah_local_db::PoolConfig::default())
-            .await
+        // a channel without the mirror still delivers to its recipient, so it
+        // does not wait long on another process's migration of the file
+        // (`crate::run_sessions::LAUNCH_DATABASE_LOCK_WAIT`).
+        match ah_local_db::Database::open_sqlite_path_with_migration_lock_wait(
+            database,
+            &ah_local_db::PoolConfig::default(),
+            ah_local_db::MigrationLockWait::AtMost(crate::run_sessions::launch_database_lock_wait()),
+        )
+        .await
         {
             Ok(feed) => Some(channel.with_feed(Arc::new(feed))),
             Err(error) => {
@@ -387,6 +516,35 @@ impl ProgressChannel {
                 );
                 Some(channel)
             }
+        }
+    }
+
+    /// A publish that failed, logged at `warn` as it always was, and — once per
+    /// channel — said on the terminal when the cause is the daemon database's
+    /// lock or the daemon not answering in time. Those are the failures that
+    /// used to look like a hang: the run waited, then went on without the
+    /// notification and said nothing.
+    fn publish_failed(&self, what: &str, subject: &str, error: &dyn std::fmt::Display) {
+        let text = error.to_string();
+        warn!(
+            component = "ah-cli",
+            operation = "session_progress",
+            subject = %subject,
+            "could not publish {what}: {text}"
+        );
+        let waited_on_the_daemon = ah_local_db::is_lock_timeout_message(&text)
+            || text.contains("the daemon did not perform the write within");
+        if waited_on_the_daemon
+            && !self.said_lock_failure.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            let _ = std::io::Write::write_fmt(
+                &mut std::io::stderr(),
+                format_args!(
+                    "ah: the notification channel could not publish {what} for this run \
+                     because the daemon database (daemon.sqlite) stayed locked by another \
+                     process; the run goes on without it: {text}\n"
+                ),
+            );
         }
     }
 
@@ -404,11 +562,10 @@ impl ProgressChannel {
                 );
                 self.mirror(&event).await;
             }
-            Err(error) => warn!(
-                component = "ah-cli",
-                operation = "session_progress",
-                subject = %run.subject_id,
-                "could not publish session.finished: {error:#}"
+            Err(error) => self.publish_failed(
+                "session.finished",
+                &run.subject_id,
+                &format_args!("{error:#}"),
             ),
         }
     }
@@ -435,12 +592,9 @@ impl ProgressChannel {
         {
             Ok(Some(event)) => self.mirror(&event).await,
             Ok(None) => {}
-            Err(error) => warn!(
-                component = "ah-cli",
-                operation = "session_progress",
-                subject = %subject_id,
-                "could not publish session.slow: {error:#}"
-            ),
+            Err(error) => {
+                self.publish_failed("session.slow", subject_id, &format_args!("{error:#}"))
+            }
         }
     }
 
@@ -599,6 +753,27 @@ impl ProgressChannel {
         )
     }
 
+    /// The Class 1 publisher a silent session's incidents are delivered
+    /// through (HD-AREQ2, `specs/Halt-Discovery.md` § "Session silence
+    /// detection").
+    ///
+    /// The shape `anti_halting_channel` has, and for the same reason: this
+    /// layer knows the session's notification database and its tenant, and
+    /// the recorder — which is the party that decides whether a silence is a
+    /// halt — only needs something it can call.
+    #[must_use]
+    pub fn proxy_silence_notifier(
+        &self,
+        subject_session: &str,
+    ) -> ah_notification_routing::ProductionProxySilenceNotifier {
+        ah_notification_routing::ProductionProxySilenceNotifier::new(
+            self.progress.clone(),
+            self.org_id.clone(),
+            self.recipient_session.clone(),
+            subject_session,
+        )
+    }
+
     /// The session whose queue this channel publishes to.
     ///
     /// Exposed so a command whose *whole purpose* is to publish can name the
@@ -716,22 +891,46 @@ pub struct SupervisorChannel {
 /// [`ENV_SESSION_ID`] does: it would key a queue nothing can open.
 #[must_use]
 pub fn supervisor_channel_from_env() -> Option<SupervisorChannel> {
-    let session_id = non_empty(std::env::var(ENV_SUPERVISOR_SESSION_ID).ok())?;
+    let session_id = notify_session_from_env()?;
     Some(SupervisorChannel {
         session_id,
         database: non_empty(std::env::var(ENV_SUPERVISOR_DAEMON_DB_PATH).ok()).map(PathBuf::from),
     })
 }
 
+/// The notification recipient this process carries: [`ENV_NOTIFY_SESSION_ID`],
+/// else its deprecated alias [`ENV_SUPERVISOR_SESSION_ID`]. Blank counts as
+/// absent in both.
+#[must_use]
+pub fn notify_session_from_env() -> Option<String> {
+    non_empty(std::env::var(ENV_NOTIFY_SESSION_ID).ok())
+        .or_else(|| non_empty(std::env::var(ENV_SUPERVISOR_SESSION_ID).ok()))
+}
+
+/// The recipient variables for `session_id`: the name and its deprecated
+/// alias, always together and always equal.
+fn notify_session_env(session_id: &str) -> Vec<(String, String)> {
+    vec![
+        (ENV_NOTIFY_SESSION_ID.to_string(), session_id.to_string()),
+        (
+            ENV_SUPERVISOR_SESSION_ID.to_string(),
+            session_id.to_string(),
+        ),
+    ]
+}
+
 /// The supervisor-channel variables to export into a child whose own
 /// [`ENV_SESSION_ID`] or daemon database this process is about to replace.
 ///
-/// One production site calls this and nothing else should: the direct
-/// launcher's recorded re-exec
+/// Two production sites call this, each where a launch breaks the ordinary
+/// channel, and nothing else should: the direct launcher's recorded re-exec
 /// (`agent_launchers::recording_infrastructure_env_vars_for_session`, which
-/// overwrites `AH_SESSION_ID` with a recording id of its own). That break alone
-/// is enough to lose the supervisor, so it exports the pair. (`ah review`'s
-/// reviewers are daemon sessions, launched through the same launcher.)
+/// overwrites `AH_SESSION_ID` with a recording id of its own), and the
+/// detached run's spawn (`detach::launch_detached_run`, whose child starts
+/// from the daemon's sanitized environment, without `AH_SESSION_ID`). Either
+/// break alone is enough to lose the supervisor, so each exports the pair.
+/// (`ah review`'s reviewers are daemon sessions, launched through the same
+/// launcher.)
 ///
 /// ## An existing channel is forwarded, not re-derived — and why that way round
 ///
@@ -751,7 +950,7 @@ pub fn supervisor_channel_from_env() -> Option<SupervisorChannel> {
 #[must_use]
 pub fn supervisor_channel_env_for_children() -> Vec<(String, String)> {
     if let Some(channel) = supervisor_channel_from_env() {
-        let mut env = vec![(ENV_SUPERVISOR_SESSION_ID.to_string(), channel.session_id)];
+        let mut env = notify_session_env(&channel.session_id);
         if let Some(database) = channel.database {
             env.push((
                 ENV_SUPERVISOR_DAEMON_DB_PATH.to_string(),
@@ -766,7 +965,7 @@ pub fn supervisor_channel_env_for_children() -> Vec<(String, String)> {
         // way, which since M5 is its own registration.
         return Vec::new();
     };
-    let mut env = vec![(ENV_SUPERVISOR_SESSION_ID.to_string(), session_id)];
+    let mut env = notify_session_env(&session_id);
     match ah_local_db::Database::default_daemon_path() {
         Ok(database) => env.push((
             ENV_SUPERVISOR_DAEMON_DB_PATH.to_string(),
@@ -796,7 +995,7 @@ pub struct Recipient {
 /// `registered_session` is the session this run registered for itself (`None`
 /// for a command that registers none, or whose registration failed);
 /// `enclosing_session` is [`ENV_SESSION_ID`] as read from the environment; and
-/// `supervising_session` is [`ENV_SUPERVISOR_SESSION_ID`], the enclosing
+/// `supervising_session` is [`notify_session_from_env`], the enclosing
 /// session a launcher displaced. Blank or whitespace-only values in any source
 /// are treated as absent, so an exported-but-empty variable cannot become a
 /// recipient nothing resolves.
@@ -821,7 +1020,7 @@ pub struct Recipient {
 ///     that reader is concerned. Inverting the precedence would redirect every
 ///     detached child's `session.finished` away from the supervisor that
 ///     launched it, because a detached child *does* hold a registration of its
-///     own (`detach::DetachedChildSettlement`).
+///     own (`detach::LaunchSettlement`).
 ///
 ///     Which variable carries that agent's id depends on what the launch did to
 ///     the environment: [`ENV_SESSION_ID`] for every process a session
@@ -892,9 +1091,9 @@ fn recipient_or_log(
             component = "ah-cli",
             operation = "session_progress",
             environment_variable = ENV_SESSION_ID,
-            supervisor_variable = ENV_SUPERVISOR_SESSION_ID,
+            supervisor_variable = ENV_NOTIFY_SESSION_ID,
             "publishing no notifications: this command registered no session of its own, and \
-             neither AH_SUPERVISOR_SESSION_ID nor AH_SESSION_ID names an enclosing session, \
+             neither AH_NOTIFY_SESSION_ID (alias AH_SUPERVISOR_SESSION_ID) nor AH_SESSION_ID names an enclosing session, \
              so there is no queue to publish to"
         );
     }
@@ -1573,6 +1772,7 @@ mod tests {
             assert_eq!(
                 exported,
                 vec![
+                    (ENV_NOTIFY_SESSION_ID.to_string(), "ses_super".to_string()),
                     (
                         ENV_SUPERVISOR_SESSION_ID.to_string(),
                         "ses_super".to_string()
@@ -1602,6 +1802,29 @@ mod tests {
                     .map(|(_, value)| value.as_str()),
                 Some("ses_super"),
                 "a blank variable must not shadow a real supervisor: {exported:?}",
+            );
+        }
+
+        // The split (`AH_NOTIFY_SESSION_ID` / `AH_PARENT_SESSION_ID`): the new
+        // name outranks its deprecated alias, both are exported equal, and the
+        // direct parent is never mistaken for the recipient.
+        {
+            let _session = EnvGuard::set(ENV_SESSION_ID, "0f3b1f4e-recording-id");
+            let _notify = EnvGuard::set(ENV_NOTIFY_SESSION_ID, "ses_super");
+            let _supervisor = EnvGuard::set(ENV_SUPERVISOR_SESSION_ID, "m6-supervisor.security");
+            let _parent = EnvGuard::set(ENV_PARENT_SESSION_ID, "m6-supervisor.security");
+            let _supervisor_db = EnvGuard::unset(ENV_SUPERVISOR_DAEMON_DB_PATH);
+            let exported = supervisor_channel_env_for_children();
+            for key in [ENV_NOTIFY_SESSION_ID, ENV_SUPERVISOR_SESSION_ID] {
+                assert_eq!(
+                    exported.iter().find(|(name, _)| name == key).map(|(_, value)| value.as_str()),
+                    Some("ses_super"),
+                    "{key} carries the notification recipient: {exported:?}",
+                );
+            }
+            assert!(
+                !exported.iter().any(|(name, _)| name == ENV_PARENT_SESSION_ID),
+                "the direct parent is not part of the notification channel: {exported:?}",
             );
         }
     }

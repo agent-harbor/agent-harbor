@@ -24,9 +24,17 @@
 //!   CPU-vs-wait-seconds where `delayacct` is available.
 //! - [`wait_time`] — agent wait time decomposed into model-wait vs proxy-wait
 //!   from captured request start/latency + structured proxy wait durations.
+//! - [`badge`] — public-telemetry-badge derivations: session-attributed Git
+//!   throughput (commits, PRs, LOC, workspace inventory) and deep research. The
+//!   per-user badge rollup over the cross-session ledger lives in
+//!   [`user_rollup`].
 //! - [`feedback`] — human response time to feedback requests (per-request
 //!   latency + response rate, excluding Manager-resolved and non-responses).
 //!
+//! - `otel` (feature `otel`) — the OpenTelemetry bridge: the derivations above exported as
+//!   OTLP metrics (`ah.prevented_halts.count`, `gen_ai.client.token.usage`,
+//!   `ah.llm.cost.usd`, `ah.session.cpu.utilization`, `ah.session.io.bytes`)
+//!   and the session span's cumulative `ah.anti_halting.recoveries`.
 //! - [`pipeline`] — the recorder → store plumbing: it decodes the durable
 //!   `session_events` log rows back into typed events and replays them through
 //!   the processor and the activity model into the store.
@@ -43,9 +51,12 @@
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
 pub mod activity;
+pub mod badge;
 pub mod cost;
 pub mod cpu_io;
 pub mod feedback;
+#[cfg(feature = "otel")]
+pub mod otel;
 pub mod pipeline;
 pub mod prevented_halts;
 pub mod processor;
@@ -64,13 +75,20 @@ pub enum AnalyticsError {
 }
 
 pub use activity::{Interval, SessionActivity, reconstruct};
+pub use badge::{
+    BadgeObservations, DeepResearchDerivation, GitThroughputDerivation, ledger_observations,
+};
 pub use cost::{
     AccountCostReport, AvoidableMiss, RequestCostReport, SessionCostReport, session_cost_report,
 };
 pub use cpu_io::{CpuIoRatio, IoBasis, ratio_between, ratio_from_delta};
 pub use feedback::{FeedbackRecord, FeedbackStatus, HumanResponseSummary, summarize};
+#[cfg(feature = "otel")]
+pub use otel::{ResourceSample, SessionMetricLabels, SessionMetricsBridge};
 pub use pipeline::{RecordedEvent, decode_events, ingest_recorded, ingest_session};
 pub use prevented_halts::PreventedHaltsDerivation;
+#[cfg(feature = "otel")]
+pub use prevented_halts::PreventedHaltsExporter;
 pub use processor::{Derivation, MetricProcessor, SessionContext};
 pub use rollup::{
     ActivityAverages, ActivityRollup, ProjectMembership, average_activity, roll_up,
@@ -78,9 +96,12 @@ pub use rollup::{
 };
 pub use store::{AnalyticsStore, Counter, Metric, SamplePoint, Scope};
 pub use user_rollup::{
-    TokenTotals, UserActivityRollup, UserMembership, UserOrgMembership, UserResponseRollup,
-    UserTokenRollup, global_token_totals, roll_up_activity_by_user, roll_up_response_time_by_user,
-    roll_up_tokens_by_user, user_token_totals,
+    BADGE_ROLLUP_BUCKET_SECS, BadgeSessionInput, BadgeSessionRunState, BadgeTestTotal,
+    BadgeWindowTotals, CodebaseTotals, GitThroughputTotals, PublicBadgeRollup, PublicBadgeWindow,
+    PublicCodebaseTotals, TokenTotals, UserActivityRollup, UserBadgeRollup, UserMembership,
+    UserOrgMembership, UserResponseRollup, UserTokenRollup, badge_rollup_bucket_start,
+    compute_user_badge_rollup, global_token_totals, public_badge_rollup, roll_up_activity_by_user,
+    roll_up_response_time_by_user, roll_up_tokens_by_user, user_token_totals,
 };
 pub use views::{
     ActivitySection, AnalyticsView, CpuIoSection, DEFAULT_HEATMAP_BUCKET_SECS, HeatmapCell,

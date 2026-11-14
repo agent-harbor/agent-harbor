@@ -222,6 +222,55 @@ where
     }
 }
 
+/// The general **session-loop role config** in a merged configuration document:
+/// the top-level `[roles.<role>]` table mapping a session-loop sub-agent name
+/// (planning / implementation / reviewer / …) to its [`RoleExtras`] set. It
+/// lives outside `[extensions]` (the per-Extension enablement namespace),
+/// matching `specs/Configuration.md`. A malformed table yields an empty map
+/// rather than failing the launch.
+pub fn session_loop_roles_from_json(
+    json: &serde_json::Value,
+) -> std::collections::BTreeMap<String, RoleExtras> {
+    json.get("roles")
+        .cloned()
+        .and_then(|value| serde_json::from_value(value).ok())
+        .unwrap_or_default()
+}
+
+/// The `[[review_agents]]` entries (with their EX14 `extras`/`with`/`without`
+/// fields) in a merged configuration document. A malformed array yields an
+/// empty list rather than failing the launch.
+pub fn review_agents_from_json(json: &serde_json::Value) -> Vec<ReviewAgent> {
+    json.get("review_agents")
+        .cloned()
+        .and_then(|value| serde_json::from_value(value).ok())
+        .unwrap_or_default()
+}
+
+/// Every role's configured Extension set in a merged configuration document:
+/// `[roles.<role>]`, with each `[[review_agents]]` entry's set added under its
+/// name (a review role is just another role by name).
+///
+/// The CLI adds its launch-time `--role-with` / `--role-without` selections on
+/// top; the server and prompt assembly use the configuration alone. One
+/// definition, so a role's set cannot differ between the launch that
+/// materializes its Extensions and the assembly that writes its prompt.
+pub fn configured_role_extras(
+    json: &serde_json::Value,
+) -> std::collections::BTreeMap<String, RoleExtras> {
+    let mut roles = session_loop_roles_from_json(json);
+    for reviewer in review_agents_from_json(json) {
+        if reviewer.role_extras.is_empty() {
+            continue;
+        }
+        let entry = roles.entry(reviewer.name.clone()).or_default();
+        entry.extras.extend(reviewer.role_extras.extras.iter().cloned());
+        entry.with.extend(reviewer.role_extras.with.iter().cloned());
+        entry.without.extend(reviewer.role_extras.without.iter().cloned());
+    }
+    roles
+}
+
 /// Parse a `--role-with ROLE:EXTRA[:KEY=VALUE[,KEY=VALUE…]]` CLI selection into
 /// the role name and the reference (the inline per-task option overrides are
 /// parsed and discarded here — set resolution consumes references only; option

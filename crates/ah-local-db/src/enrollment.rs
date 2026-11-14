@@ -28,7 +28,7 @@
 
 use sqlx::{AnyPool, Row};
 
-use crate::db_time::backend_is_postgres;
+use crate::db_time::{backend_is_postgres, conn_is_postgres};
 use crate::dialect::{portable, portable_conn};
 use crate::{Error, Result};
 
@@ -57,7 +57,7 @@ pub struct IssuedSvidRow {
     /// executor. `None` ⇒ the executor is not owner-scoped — every operator and
     /// cloud-VM enrollment, and every row that predates this column.
     /// `Some(user)` ⇒ placement considers the executor only for sessions whose
-    /// requesting principal is `user`, until `ah enroll share --team <id>`
+    /// requesting principal is `user`, until `ah login share --team <id>`
     /// widens it. The value is carried on the server-minted bootstrap token and
     /// written at redemption, so an executor cannot nominate its own owner.
     pub owner_user_id: Option<String>,
@@ -67,15 +67,153 @@ pub struct IssuedSvidRow {
     pub issued_at: i64,
     pub expires_at: i64,
     pub revoked_at: Option<i64>,
+    /// Executor-Enrollment §3.1.1: the session a **session-scoped** identity
+    /// is bound to, a per-session VM's own. `None` (`scope = 'executor'`) ⇒ an
+    /// executor of its organization's fleet: every operator, cloud-VM, BYO and
+    /// self-enrolled executor, and every row that predates the column.
+    /// `Some(session)` (`scope = 'session'`) ⇒ never a placement candidate,
+    /// delivered nothing but that session's work, renewed only while the
+    /// session is live. Carried on the server-minted bootstrap token, like
+    /// the owner, so an executor cannot choose its own scope.
+    pub session: Option<SvidSessionScope>,
+    /// Executor-Enrollment §3.1.1, K2, decision D4: the managed class the
+    /// platform minted into a managed host's enrollment token. `None`
+    /// (`executor_class = 'standard'`) for every other executor: an operator,
+    /// cloud-VM, BYO, self-enrolled or per-session identity, and every row
+    /// that predates the column. Carried on the server-minted token like the
+    /// owner and the scope, and copied unchanged by renewal, so no executor
+    /// can make itself managed, and no renewal can make a standard identity
+    /// one.
+    pub managed: Option<ManagedExecutorClass>,
 }
+
+/// The managed class of a platform-provisioned host's identity
+/// ([`IssuedSvidRow::managed`]; Executor-Enrollment §3.1.1, K2, D4 and D6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ManagedExecutorClass {
+    /// The operating system the platform provisioned the host with
+    /// (`issued_svids.managed_os`). The platform's word, never the host's
+    /// `Hello`: the Windows rule (D6) keys on it.
+    pub os: ManagedHostOs,
+    /// Whether the platform bound the host to a single principal, its
+    /// `owner_user_id` (`issued_svids.single_principal`). A bound host takes
+    /// that principal's work only; an unbound one is multi-principal.
+    pub single_principal: bool,
+}
+
+/// The operating system of a managed host ([`ManagedExecutorClass::os`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ManagedHostOs {
+    Linux,
+    Windows,
+    Macos,
+}
+
+impl ManagedHostOs {
+    /// The stored and claimed spelling (`linux`, `windows`, `macos`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ManagedHostOs::Linux => "linux",
+            ManagedHostOs::Windows => "windows",
+            ManagedHostOs::Macos => "macos",
+        }
+    }
+
+    /// Parse a stored or claimed spelling; anything else is `None`.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "linux" => Some(ManagedHostOs::Linux),
+            "windows" => Some(ManagedHostOs::Windows),
+            "macos" => Some(ManagedHostOs::Macos),
+            _ => None,
+        }
+    }
+}
+
+/// `issued_svids.executor_class` of every identity the platform did not mint
+/// a managed-class claim for.
+pub const EXECUTOR_CLASS_STANDARD: &str = "standard";
+/// `issued_svids.executor_class` of a platform-provisioned managed host.
+pub const EXECUTOR_CLASS_MANAGED: &str = "managed";
+
+/// The session a session-scoped SVID is bound to
+/// ([`IssuedSvidRow::session`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SvidSessionScope {
+    /// The session the identity serves (`issued_svids.session_id`).
+    pub session_id: String,
+    /// The session's instance lease, when one records the VM
+    /// (`issued_svids.lease_id`; `instance_leases.lease_id`).
+    pub lease_id: Option<String>,
+    /// The session's hard deadline, Unix seconds
+    /// (`issued_svids.session_deadline`; Executor-Enrollment §3.1.1, K2,
+    /// decision D5): the SVID's `not_after` is never later, and no renewal is
+    /// issued at or past it. `None` only for a token minted before the
+    /// deadline existed.
+    pub deadline: Option<i64>,
+}
+
+/// `issued_svids.scope` of an executor of its organization's fleet.
+pub const SVID_SCOPE_EXECUTOR: &str = "executor";
+/// `issued_svids.scope` of a per-session VM's identity.
+pub const SVID_SCOPE_SESSION: &str = "session";
+
+/// Advisory-lock namespace of [`IssuedSvidStore::lock_identity_on`].
+const IDENTITY_LOCK_NAMESPACE: &str = "ah:issued-svids:identity:";
+/// Advisory-lock namespace of [`IssuedSvidStore::lock_session_on`].
+const SESSION_LOCK_NAMESPACE: &str = "ah:issued-svids:session:";
+
+/// The lock behind [`IssuedSvidStore::lock_identity_on`] and
+/// [`IssuedSvidStore::lock_session_on`], on `key`.
+async fn lock_issuance_on(conn: &mut sqlx::AnyConnection, key: String) -> Result<()> {
+    if conn_is_postgres(conn) {
+        sqlx::query("SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended($1, 0))")
+            .bind(key)
+            .execute(&mut *conn)
+            .await?;
+    } else {
+        sqlx::query("UPDATE issued_svids SET revoked_at = revoked_at WHERE 1 = 0")
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Every `issued_svids` column, in the order [`issued_svid_from_row`] reads
+/// them.
+const ISSUED_SVID_COLUMNS: &str = "serial_hex, tenant, team_id, owner_user_id, project, vm_id, \
+     spiffe_id, issued_at, expires_at, revoked_at, scope, session_id, lease_id, executor_class, \
+     managed_os, single_principal, session_deadline";
 
 /// CRUD for `issued_svids`.
 pub struct IssuedSvidStore<'a> {
     pool: &'a AnyPool,
 }
 
-/// Decode one `issued_svids` row selected with the full column list.
+/// Decode one `issued_svids` row selected with [`ISSUED_SVID_COLUMNS`].
+///
+/// An unknown scope, or a session scope without a session, is an error: a row
+/// this binary cannot place in a scope must not be read as a pool executor.
 fn issued_svid_from_row(r: &sqlx::any::AnyRow) -> Result<IssuedSvidRow> {
+    let scope: String = r.try_get("scope").map_err(Error::Database)?;
+    let session_id: Option<String> = r.try_get("session_id").map_err(Error::Database)?;
+    let lease_id: Option<String> = r.try_get("lease_id").map_err(Error::Database)?;
+    let deadline: Option<i64> = r.try_get("session_deadline").map_err(Error::Database)?;
+    let session = match (scope.as_str(), session_id) {
+        (SVID_SCOPE_EXECUTOR, _) => None,
+        (SVID_SCOPE_SESSION, Some(session_id)) if !session_id.is_empty() => {
+            Some(SvidSessionScope {
+                session_id,
+                lease_id,
+                deadline,
+            })
+        }
+        (other, _) => {
+            return Err(Error::generic(format!(
+                "issued_svids row has scope {other:?} without a usable session"
+            )));
+        }
+    };
     Ok(IssuedSvidRow {
         serial_hex: r.try_get("serial_hex").map_err(Error::Database)?,
         tenant: r.try_get("tenant").map_err(Error::Database)?,
@@ -87,7 +225,36 @@ fn issued_svid_from_row(r: &sqlx::any::AnyRow) -> Result<IssuedSvidRow> {
         issued_at: r.try_get("issued_at").map_err(Error::Database)?,
         expires_at: r.try_get("expires_at").map_err(Error::Database)?,
         revoked_at: r.try_get("revoked_at").map_err(Error::Database)?,
+        session,
+        managed: managed_class_from_row(r)?,
     })
+}
+
+/// Decode the managed class of an `issued_svids` row. An unknown class, or a
+/// managed row without a known operating system, is an error: a row this
+/// binary cannot classify must not be read as a standard executor, which the
+/// managed placement rules would then not reach.
+fn managed_class_from_row(r: &sqlx::any::AnyRow) -> Result<Option<ManagedExecutorClass>> {
+    let class: String = r.try_get("executor_class").map_err(Error::Database)?;
+    let os: Option<String> = r.try_get("managed_os").map_err(Error::Database)?;
+    let single_principal: i64 = r.try_get("single_principal").map_err(Error::Database)?;
+    match class.as_str() {
+        EXECUTOR_CLASS_STANDARD => Ok(None),
+        EXECUTOR_CLASS_MANAGED => {
+            let os = os.as_deref().and_then(ManagedHostOs::parse).ok_or_else(|| {
+                Error::generic(format!(
+                    "issued_svids row is managed with an unknown operating system {os:?}"
+                ))
+            })?;
+            Ok(Some(ManagedExecutorClass {
+                os,
+                single_principal: single_principal != 0,
+            }))
+        }
+        other => Err(Error::generic(format!(
+            "issued_svids row has an unknown executor class {other:?}"
+        ))),
+    }
 }
 
 impl<'a> IssuedSvidStore<'a> {
@@ -124,10 +291,29 @@ impl<'a> IssuedSvidStore<'a> {
             r#"
             INSERT INTO issued_svids (
                 serial_hex, tenant, team_id, owner_user_id, project, vm_id,
-                spiffe_id, issued_at, expires_at, revoked_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                spiffe_id, issued_at, expires_at, revoked_at, scope, session_id,
+                lease_id, executor_class, managed_os, single_principal,
+                session_deadline
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         );
+        let (scope, session_id, lease_id, deadline) = match row.session.as_ref() {
+            None => (SVID_SCOPE_EXECUTOR, None, None, None),
+            Some(session) => (
+                SVID_SCOPE_SESSION,
+                Some(session.session_id.as_str()),
+                session.lease_id.as_deref(),
+                session.deadline,
+            ),
+        };
+        let (class, managed_os, single_principal) = match row.managed {
+            None => (EXECUTOR_CLASS_STANDARD, None, 0_i64),
+            Some(managed) => (
+                EXECUTOR_CLASS_MANAGED,
+                Some(managed.os.as_str()),
+                i64::from(managed.single_principal),
+            ),
+        };
         sqlx::query(&sql)
             .bind(&row.serial_hex)
             .bind(&row.tenant)
@@ -139,6 +325,13 @@ impl<'a> IssuedSvidStore<'a> {
             .bind(row.issued_at)
             .bind(row.expires_at)
             .bind(row.revoked_at)
+            .bind(scope)
+            .bind(session_id)
+            .bind(lease_id)
+            .bind(class)
+            .bind(managed_os)
+            .bind(single_principal)
+            .bind(deadline)
             .execute(&mut *conn)
             .await?;
         Ok(())
@@ -150,12 +343,13 @@ impl<'a> IssuedSvidStore<'a> {
     pub async fn get_by_serial(&self, serial_hex: &str) -> Result<Option<IssuedSvidRow>> {
         let sql = portable(
             self.pool,
-            r#"
-            SELECT serial_hex, tenant, team_id, owner_user_id, project, vm_id,
-                   spiffe_id, issued_at, expires_at, revoked_at
+            &format!(
+                r#"
+            SELECT {ISSUED_SVID_COLUMNS}
             FROM issued_svids
             WHERE serial_hex = ?
-            "#,
+            "#
+            ),
         )
         .await?;
         let row_opt = sqlx::query(&sql).bind(serial_hex).fetch_optional(self.pool).await?;
@@ -176,12 +370,13 @@ impl<'a> IssuedSvidStore<'a> {
     ) -> Result<Option<IssuedSvidRow>> {
         let sql = portable_conn(
             conn,
-            r#"
-            SELECT serial_hex, tenant, team_id, owner_user_id, project, vm_id,
-                   spiffe_id, issued_at, expires_at, revoked_at
+            &format!(
+                r#"
+            SELECT {ISSUED_SVID_COLUMNS}
             FROM issued_svids
             WHERE tenant = ? AND serial_hex = ?
-            "#,
+            "#
+            ),
         );
         let row_opt = sqlx::query(&sql)
             .bind(tenant)
@@ -190,6 +385,57 @@ impl<'a> IssuedSvidStore<'a> {
             .await?;
 
         row_opt.as_ref().map(issued_svid_from_row).transpose()
+    }
+
+    /// Serialize, on the caller's transaction, every statement that issues or
+    /// revokes an SVID of `tenant`'s executor `vm_id` (Executor-Enrollment
+    /// §3.7, "Renewal"). Held until the transaction ends.
+    ///
+    /// Revocation marks the executor's *existing* rows; a renewal that read
+    /// the old row as live before a revocation committed would otherwise
+    /// insert its new serial after the revoking statement took its snapshot,
+    /// and that serial would escape the revocation (PostgreSQL READ COMMITTED
+    /// takes a snapshot per statement:
+    /// <https://www.postgresql.org/docs/current/transaction-iso.html#XACT-READ-COMMITTED>).
+    /// Every renewal, issuance and revocation of the identity takes this lock
+    /// first, and a renewal re-reads the row it renews once it holds it.
+    ///
+    /// * PostgreSQL: a transaction-scoped advisory lock on a key naming the
+    ///   organization and the executor, length-prefixed so no two identities
+    ///   share one (a collision of the hashed key would only serialize two
+    ///   identities that need not wait for each other).
+    /// * SQLite: a write that matches no row, which takes the database writer
+    ///   lock before anything is read, so a deferred transaction is never left
+    ///   to fail its later write with `SQLITE_BUSY_SNAPSHOT`.
+    pub async fn lock_identity_on(
+        conn: &mut sqlx::AnyConnection,
+        tenant: &str,
+        vm_id: &str,
+    ) -> Result<()> {
+        lock_issuance_on(
+            conn,
+            format!("{IDENTITY_LOCK_NAMESPACE}{}:{tenant}:{vm_id}", tenant.len()),
+        )
+        .await
+    }
+
+    /// [`Self::lock_identity_on`] for every SVID bound to `tenant`'s session
+    /// `session_id`: a session-scoped renewal and the teardown that revokes the
+    /// session's identities take it, so a renewal never lands after the
+    /// teardown's revocation (Executor-Enrollment §3.1.1).
+    pub async fn lock_session_on(
+        conn: &mut sqlx::AnyConnection,
+        tenant: &str,
+        session_id: &str,
+    ) -> Result<()> {
+        lock_issuance_on(
+            conn,
+            format!(
+                "{SESSION_LOCK_NAMESPACE}{}:{tenant}:{session_id}",
+                tenant.len()
+            ),
+        )
+        .await
     }
 
     /// Mark every non-revoked row belonging to `vm_id` as revoked at
@@ -222,8 +468,13 @@ impl<'a> IssuedSvidStore<'a> {
         vm_id: &str,
         revoked_at_unix: i64,
     ) -> Result<u64> {
-        let mut conn = self.pool.acquire().await?;
-        Self::revoke_by_tenant_and_vm_on(&mut conn, tenant, vm_id, revoked_at_unix).await
+        // A transaction of its own, so the issuance lock the revocation takes
+        // ([`Self::lock_identity_on`]) is held until its UPDATE commits.
+        let mut tx = self.pool.begin().await?;
+        let revoked =
+            Self::revoke_by_tenant_and_vm_on(&mut tx, tenant, vm_id, revoked_at_unix).await?;
+        tx.commit().await?;
+        Ok(revoked)
     }
 
     /// [`Self::revoke_by_tenant_and_vm`] on a caller-owned connection,
@@ -236,6 +487,9 @@ impl<'a> IssuedSvidStore<'a> {
         vm_id: &str,
         revoked_at_unix: i64,
     ) -> Result<u64> {
+        // A renewal of this identity in flight finishes first, so its new
+        // serial is among the rows revoked here ([`Self::lock_identity_on`]).
+        Self::lock_identity_on(conn, tenant, vm_id).await?;
         let sql = portable_conn(
             conn,
             r#"
@@ -307,14 +561,15 @@ impl<'a> IssuedSvidStore<'a> {
     ) -> Result<Option<IssuedSvidRow>> {
         let sql = portable_conn(
             conn,
-            r#"
-            SELECT serial_hex, tenant, team_id, owner_user_id, project, vm_id,
-                   spiffe_id, issued_at, expires_at, revoked_at
+            &format!(
+                r#"
+            SELECT {ISSUED_SVID_COLUMNS}
             FROM issued_svids
             WHERE tenant = ? AND vm_id = ? AND revoked_at IS NULL AND expires_at > ?
             ORDER BY issued_at DESC
             LIMIT 1
-            "#,
+            "#
+            ),
         );
         let row_opt = sqlx::query(&sql)
             .bind(tenant)
@@ -326,26 +581,279 @@ impl<'a> IssuedSvidStore<'a> {
         row_opt.as_ref().map(issued_svid_from_row).transpose()
     }
 
+    /// Whether `tenant`'s executor `vm_id` holds an unrevoked issuance issued
+    /// after `issued_at` (Unix seconds), expired or not: the issuance at
+    /// `issued_at` is then superseded, and an expired superseded SVID is not
+    /// renewed (`specs/Identity-Lifetimes.md` §2). Issuances are recorded to
+    /// the second, so two issued in the same second do not supersede each
+    /// other; a daemon renews two thirds into its SVID's lifetime, never in
+    /// the second it was issued. On a caller-owned connection, normally the
+    /// renewal's transaction signed for `tenant`; the tenant predicate is
+    /// explicit, so the answer does not depend on row security.
+    pub async fn has_newer_unrevoked_issuance_on(
+        conn: &mut sqlx::AnyConnection,
+        tenant: &str,
+        vm_id: &str,
+        issued_at: i64,
+    ) -> Result<bool> {
+        let sql = portable_conn(
+            conn,
+            r#"
+            SELECT serial_hex
+            FROM issued_svids
+            WHERE tenant = ? AND vm_id = ? AND revoked_at IS NULL AND issued_at > ?
+            LIMIT 1
+            "#,
+        );
+        let row = sqlx::query(&sql)
+            .bind(tenant)
+            .bind(vm_id)
+            .bind(issued_at)
+            .fetch_optional(&mut *conn)
+            .await?;
+        Ok(row.is_some())
+    }
+
     /// Find the most-recently-issued non-revoked row for `vm_id`. The
     /// reconnect-with-same-SVID path uses this when the presence layer
     /// wants to confirm a returning executor.
     pub async fn latest_active_for_vm(&self, vm_id: &str) -> Result<Option<IssuedSvidRow>> {
         let sql = portable(
             self.pool,
-            r#"
-            SELECT serial_hex, tenant, team_id, owner_user_id, project, vm_id,
-                   spiffe_id, issued_at, expires_at, revoked_at
+            &format!(
+                r#"
+            SELECT {ISSUED_SVID_COLUMNS}
             FROM issued_svids
             WHERE vm_id = ? AND revoked_at IS NULL
             ORDER BY issued_at DESC
             LIMIT 1
-            "#,
+            "#
+            ),
         )
         .await?;
         let row_opt = sqlx::query(&sql).bind(vm_id).fetch_optional(self.pool).await?;
 
         row_opt.as_ref().map(issued_svid_from_row).transpose()
     }
+    /// Revoke every unrevoked SVID of `tenant` bound to the session
+    /// `session_id` (Executor-Enrollment §3.1.1: a per-session VM's identity
+    /// lives no longer than its session). On a caller-owned connection,
+    /// normally a transaction signed for `tenant`; it writes only
+    /// `revoked_at`, the one column the hosted request role may update.
+    pub async fn revoke_by_session_on(
+        conn: &mut sqlx::AnyConnection,
+        tenant: &str,
+        session_id: &str,
+        revoked_at_unix: i64,
+    ) -> Result<u64> {
+        // As for an executor's revocation: a renewal of one of the session's
+        // identities in flight finishes first ([`Self::lock_session_on`]).
+        Self::lock_session_on(conn, tenant, session_id).await?;
+        let sql = portable_conn(
+            conn,
+            &format!(
+                r#"
+            UPDATE issued_svids
+            SET revoked_at = ?
+            WHERE tenant = ? AND scope = '{SVID_SCOPE_SESSION}' AND session_id = ?
+              AND revoked_at IS NULL
+            "#
+            ),
+        );
+        let res = sqlx::query(&sql)
+            .bind(revoked_at_unix)
+            .bind(tenant)
+            .bind(session_id)
+            .execute(&mut *conn)
+            .await?;
+        Ok(res.rows_affected())
+    }
+
+    /// Whether `vm_id` of `tenant` holds a live (unrevoked, unexpired at
+    /// `now_unix`) issuance of the **other** scope than `session_scoped`
+    /// names. An executor id is one kind of identity: a per-session VM may
+    /// not take the id of one of its organization's pool executors, nor the
+    /// other way round (Executor-Enrollment §3.1.1), so the enrollment
+    /// service refuses a redemption this answers `true` for. On a
+    /// caller-owned connection, normally the signed transaction that records
+    /// the new issuance.
+    pub async fn has_live_issuance_of_other_scope_on(
+        conn: &mut sqlx::AnyConnection,
+        tenant: &str,
+        vm_id: &str,
+        session_scoped: bool,
+        now_unix: i64,
+    ) -> Result<bool> {
+        let other = if session_scoped {
+            SVID_SCOPE_EXECUTOR
+        } else {
+            SVID_SCOPE_SESSION
+        };
+        let sql = portable_conn(
+            conn,
+            r#"
+            SELECT COUNT(*) AS live
+            FROM issued_svids
+            WHERE tenant = ? AND vm_id = ? AND scope = ?
+              AND revoked_at IS NULL AND expires_at > ?
+            "#,
+        );
+        let live: i64 = sqlx::query(&sql)
+            .bind(tenant)
+            .bind(vm_id)
+            .bind(other)
+            .bind(now_unix)
+            .fetch_one(&mut *conn)
+            .await?
+            .try_get("live")?;
+        Ok(live > 0)
+    }
+
+    /// Whether `vm_id` of `tenant` holds a live (unrevoked, unexpired at
+    /// `now_unix`) issuance of another **kind** than the one about to be
+    /// recorded: another scope ([`Self::has_live_issuance_of_other_scope_on`])
+    /// or another class. One executor id is one kind of identity, so a
+    /// managed host's id never also serves a standard (BYO, operator,
+    /// self-enrolled) identity, nor the other way round: the managed placement
+    /// rules (Executor-Enrollment §3.1.1, K2, D4 and D6) could otherwise be
+    /// sidestepped through a second issuance of the other class under the
+    /// same id. On a caller-owned connection, normally the signed transaction
+    /// that records the new issuance.
+    pub async fn has_live_issuance_of_other_kind_on(
+        conn: &mut sqlx::AnyConnection,
+        tenant: &str,
+        vm_id: &str,
+        session_scoped: bool,
+        managed: bool,
+        now_unix: i64,
+    ) -> Result<bool> {
+        let scope = if session_scoped {
+            SVID_SCOPE_SESSION
+        } else {
+            SVID_SCOPE_EXECUTOR
+        };
+        let class = if managed {
+            EXECUTOR_CLASS_MANAGED
+        } else {
+            EXECUTOR_CLASS_STANDARD
+        };
+        let sql = portable_conn(
+            conn,
+            r#"
+            SELECT COUNT(*) AS live
+            FROM issued_svids
+            WHERE tenant = ? AND vm_id = ?
+              AND (scope <> ? OR executor_class <> ?)
+              AND revoked_at IS NULL AND expires_at > ?
+            "#,
+        );
+        let live: i64 = sqlx::query(&sql)
+            .bind(tenant)
+            .bind(vm_id)
+            .bind(scope)
+            .bind(class)
+            .bind(now_unix)
+            .fetch_one(&mut *conn)
+            .await?
+            .try_get("live")?;
+        Ok(live > 0)
+    }
+
+    /// The managed class of `tenant`'s executor `vm_id`, with the owner a
+    /// single-principal host is bound to, when one of its unrevoked
+    /// executor-scoped issuances is managed-class (Executor-Enrollment
+    /// §3.1.1, K2, D4). `None` for every other executor. An expired but
+    /// unrevoked managed issuance still answers: the restrictive reading is
+    /// kept until the identity is revoked. On a caller-owned connection,
+    /// normally the organization's signed transaction.
+    pub async fn live_managed_class_on(
+        conn: &mut sqlx::AnyConnection,
+        tenant: &str,
+        vm_id: &str,
+    ) -> Result<Option<(ManagedExecutorClass, Option<String>)>> {
+        let sql = portable_conn(
+            conn,
+            &format!(
+                r#"
+            SELECT {ISSUED_SVID_COLUMNS}
+            FROM issued_svids
+            WHERE tenant = ? AND vm_id = ? AND revoked_at IS NULL
+              AND scope = '{SVID_SCOPE_EXECUTOR}' AND executor_class = '{EXECUTOR_CLASS_MANAGED}'
+            ORDER BY issued_at DESC
+            LIMIT 1
+            "#
+            ),
+        );
+        let row = sqlx::query(&sql).bind(tenant).bind(vm_id).fetch_optional(&mut *conn).await?;
+        let Some(row) = row.as_ref().map(issued_svid_from_row).transpose()? else {
+            return Ok(None);
+        };
+        Ok(row.managed.map(|class| (class, row.owner_user_id)))
+    }
+
+    /// Revoke every unrevoked SVID issued for the instance lease `lease_id`
+    /// (`issued_svids.lease_id`): the session-scoped identities of the
+    /// per-session VM the lease records, when the lease reaches its hard
+    /// deadline (Executor-Enrollment §3.1.1, K2, decision D5). On a
+    /// caller-owned connection; it writes only `revoked_at`.
+    ///
+    /// `tenant` qualifies the statement when the caller acts for one
+    /// organization. The local reaper passes `None`: it owns the daemon's own
+    /// database, and a lease id names one lease (`instance_leases.lease_id` is
+    /// the primary key), so its SVIDs are exactly the rows that name it.
+    ///
+    /// It takes no identity lock. The reaper runs it on the daemon's SQLite
+    /// database, where writers serialize: a renewal holds the write lock
+    /// ([`Self::lock_identity_on`]) from before it re-reads the row until it
+    /// commits, so it either commits first, and this statement then revokes
+    /// the renewed serial too, or it runs after and finds the row revoked. A
+    /// row that records its deadline is capped at it in any case. A caller on
+    /// PostgreSQL that must also exclude a renewal of a row recorded without
+    /// a deadline takes [`Self::lock_identity_on`] for each identity first.
+    pub async fn revoke_by_lease_on(
+        conn: &mut sqlx::AnyConnection,
+        tenant: Option<&str>,
+        lease_id: &str,
+        revoked_at_unix: i64,
+    ) -> Result<u64> {
+        let sql = portable_conn(
+            conn,
+            r#"
+            UPDATE issued_svids
+            SET revoked_at = ?
+            WHERE lease_id = ? AND (? IS NULL OR tenant = ?) AND revoked_at IS NULL
+            "#,
+        );
+        let res = sqlx::query(&sql)
+            .bind(revoked_at_unix)
+            .bind(lease_id)
+            .bind(tenant)
+            .bind(tenant)
+            .execute(&mut *conn)
+            .await?;
+        Ok(res.rows_affected())
+    }
+}
+
+/// Whether the session `session_id` exists and is not terminal (the stored
+/// spellings of `SessionStatus::is_terminal`). A session-scoped SVID is renewed
+/// only while this holds (Executor-Enrollment §3.1.1). On a caller-owned
+/// connection, normally a transaction signed for the session's organization,
+/// in which another organization's session reads as absent.
+pub async fn session_is_live_on(conn: &mut sqlx::AnyConnection, session_id: &str) -> Result<bool> {
+    let sql = portable_conn(
+        conn,
+        &format!(
+            "SELECT COUNT(*) AS live FROM sessions WHERE id = ? AND status NOT IN ({})",
+            crate::task_operations::TERMINAL_SESSION_STATUSES
+        ),
+    );
+    let live: i64 = sqlx::query(&sql)
+        .bind(session_id)
+        .fetch_one(&mut *conn)
+        .await?
+        .try_get("live")?;
+    Ok(live > 0)
 }
 
 // =============================================================================

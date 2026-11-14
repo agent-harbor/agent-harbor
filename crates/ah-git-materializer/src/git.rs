@@ -8,6 +8,7 @@
 //! would redirect it to another repository. Interactive credential prompts
 //! are disabled: a materializer runs unattended.
 
+use ah_process_output::ReliableOutput;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -32,7 +33,7 @@ pub fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     let output = command
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
-        .output()
+        .reliable_output()
         .map_err(|e| format!("cannot run git: {e}"))?;
     if !output.status.success() {
         return Err(format!(

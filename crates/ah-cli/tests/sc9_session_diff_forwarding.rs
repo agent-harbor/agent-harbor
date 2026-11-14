@@ -30,6 +30,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::net::TcpListener;
 use std::sync::Arc;
 use std::time::Duration;
@@ -159,7 +160,7 @@ fn git(cwd: &std::path::Path, args: &[&str]) {
         .arg("-C")
         .arg(cwd)
         .args(args)
-        .output()
+        .reliable_output()
         .expect("run git");
     assert!(
         out.status.success(),
@@ -176,7 +177,7 @@ fn git(cwd: &std::path::Path, args: &[&str]) {
 async fn sc9_session_diff_forwards_to_in_vm_services_and_returns_git_diff() {
     let git_version = std::process::Command::new("git")
         .arg("--version")
-        .output()
+        .reliable_output()
         .unwrap_or_else(|err| panic!("git --version must run in the Nix test environment: {err}"));
     assert!(
         git_version.status.success(),

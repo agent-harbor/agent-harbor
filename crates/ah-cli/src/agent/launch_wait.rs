@@ -20,8 +20,8 @@
 //! * **Before the agent runs.** The launch handles its stop signals from the
 //!   moment before it registers the row ([`PendingStopSignals`]): one that
 //!   arrives before the agent is spawned (while the agent's `--version` is
-//!   probed, say) settles the row `stopped` and ends the launch by that signal,
-//!   as it would have ended the launch under `exec`.
+//!   probed, say) settles the row as that signal reads (below) and ends the
+//!   launch by that signal, as it would have ended the launch under `exec`.
 //! * **Exit status.** The launch ends the way its agent ended: with the
 //!   agent's exit code, or by the signal that killed the agent, a
 //!   core-dumping one included, without a core dump of its own
@@ -29,28 +29,48 @@
 //! * **Lifetime.** On Linux the agent dies with the launch
 //!   (`PR_SET_PDEATHSIG`, [`die_with_launch`]), as it did when it *was* the
 //!   launch.
-//! * **The row.** A `SIGTERM` or `SIGHUP` ends the run as `stopped`, settled
+//! * **The row.** A `SIGTERM` or `SIGHUP` ends the run as `interrupted` (a
+//!   reboot, a logout or a lost terminal, which nobody decided; an operator's
+//!   stop the daemon wrote to the row before it signalled is kept), settled
 //!   within [`StopGrace::settle`] whether or not the agent has exited by then
 //!   (whoever sent it may follow up with `SIGKILL`); a `SIGINT` ends it as
 //!   `stopped` only if the agent then exits unsuccessfully, since an agent may
-//!   treat Ctrl-C as "cancel the turn" and carry on.
+//!   treat Ctrl-C as "cancel the turn" and carry on
+//!   (`specs/Session-Activity-States.md` § How an execution ends, decision 1).
 //!
 //! The contract is specified under `ah agent start` in
 //! `specs/CLI/server.md` ("Signals and exit status").
+//!
+//! Off Unix no stop signal is handled (every stop-signal path is Unix-only),
+//! so the module's signal-handling items are compiled but unused there.
+
+#![cfg_attr(not(unix), allow(dead_code))]
 
 use std::future::Future;
 use std::process::ExitStatus;
 use std::time::Duration;
 
+/// Off Unix, the `libc` names this module's portable parts are typed with
+/// (`libc` is a Unix-only dependency of this crate). No stop signal is
+/// received there ([`PendingStopSignals`] installs no handler), so only the
+/// types and `SIGINT`'s identity are needed.
+#[cfg(not(unix))]
+#[allow(non_camel_case_types)]
+mod libc {
+    pub(crate) use std::ffi::c_int;
+    pub(crate) type pid_t = i32;
+    pub(crate) const SIGINT: c_int = 2;
+}
+
 /// How long a launch that was told to stop waits for its agent before it
 /// settles the row, and before it kills the agent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct StopGrace {
-    /// Until the row is settled `stopped` even though the agent still runs:
-    /// short, because whoever signalled the launch may follow up with
-    /// `SIGKILL` soon — the recorder's PTY supervisor gives the tree it
-    /// retires two seconds — and a launch killed before it settles leaves the
-    /// row to the daemon's startup sweep.
+    /// Until the row is settled even though the agent still runs: short,
+    /// because whoever signalled the launch may follow up with `SIGKILL`
+    /// soon — the recorder's PTY supervisor gives the tree it retires two
+    /// seconds — and a launch killed before it settles leaves the row to the
+    /// daemon's startup sweep.
     pub(crate) settle: Duration,
     /// Until the agent, still running after the stop signal, is killed.
     pub(crate) exit: Duration,
@@ -150,6 +170,7 @@ impl LaunchPosition {
 /// former reaches the agent twice. Where the origin is not reported (macOS),
 /// `SIGINT` is read as the keyboard interrupt it almost always is (the
 /// terminal's rule), and `SIGTERM` / `SIGHUP` as sent to the launch alone.
+#[cfg(unix)]
 pub(crate) fn agent_already_received(
     received: ReceivedSignal,
     agent_pgid: libc::pid_t,
@@ -196,7 +217,7 @@ fn forwarded_signal_reached_the_command(
 /// Off Linux the kernel's own signals carry no origin (they read as
 /// [`SignalOrigin::Unknown`]), so a reported origin is either the supervisor's
 /// tree-wide stop, which reached the agent too, or a `kill(2)`, which did not.
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn forwarded_signal_reached_the_command(
     _signal: libc::c_int,
     origin: SignalOrigin,
@@ -215,6 +236,7 @@ fn forwarded_signal_reached_the_command(
 /// wakes up to handle the hangup; under `exec` that leader was the agent.
 /// Darwin sends the leader no `SIGCONT` with the hangup, and does not report
 /// a terminal signal's origin anyway.
+#[cfg(unix)]
 fn pairs_with_sigcont(received: ReceivedSignal, launch_leads_session: bool) -> bool {
     received.signal == libc::SIGHUP
         && received.origin == SignalOrigin::Kernel
@@ -225,9 +247,9 @@ fn pairs_with_sigcont(received: ReceivedSignal, launch_leads_session: bool) -> b
 #[derive(Debug)]
 pub(crate) struct WaitedAgent {
     pub(crate) status: ExitStatus,
-    /// The signal that ended the run as `stopped`: a `SIGTERM` or `SIGHUP`
-    /// the launch received, or a `SIGINT` its agent then exited
-    /// unsuccessfully on. `None` when the run ended on its own.
+    /// The signal that ended the run as `interrupted` (a `SIGTERM` or
+    /// `SIGHUP` the launch received) or `stopped` (a `SIGINT` its agent then
+    /// exited unsuccessfully on). `None` when the run ended on its own.
     pub(crate) stop_signal: Option<libc::c_int>,
     /// Whether the session row was already settled while the agent was being
     /// waited for.
@@ -242,12 +264,10 @@ impl WaitedAgent {
     /// How the run ended, for its session row.
     pub(crate) fn end(&self) -> crate::session_priority::AdoptedRunEnd {
         use crate::session_priority::AdoptedRunEnd;
-        if self.stop_signal.is_some() {
-            AdoptedRunEnd::Stopped
-        } else if self.status.success() {
-            AdoptedRunEnd::Succeeded
+        if let Some(signal) = self.stop_signal {
+            AdoptedRunEnd::of_stop_signal(signal)
         } else {
-            AdoptedRunEnd::Failed
+            unstopped_run_end(self.status)
         }
     }
 
@@ -278,6 +298,27 @@ impl WaitedAgent {
         if let (Some(location), false) = (location, self.settled) {
             crate::session_priority::settle_adopted_session_row(location, self.end()).await;
         }
+    }
+}
+
+/// How a run nobody told to stop ended, for its session row: `completed` for
+/// a successful status, and otherwise `interrupted`, a lost execution that
+/// stays resumable: a death by a signal this launch did not send (the OOM
+/// killer's `SIGKILL`, a `SIGSEGV`; `specs/Session-Activity-States.md` § A stop
+/// or a lost execution does not end a session, NI-OD5) and a non-zero exit
+/// code alike. Such a code is a crash, not the `failed` outcome: the code
+/// alone cannot tell a crash from a deliberate error exit, and an outcome
+/// would end the session's turn-end wait (§ How an execution ends,
+/// decision 2). The recorder reads the same ends the same way
+/// (`ah_tui::record`'s `terminal_status_for_exit`). A failure the launch
+/// observes itself (its run returns an error before or instead of an agent's
+/// exit) is settled `failed` elsewhere (`AdoptedSessionRow::settle`).
+fn unstopped_run_end(status: ExitStatus) -> crate::session_priority::AdoptedRunEnd {
+    use crate::session_priority::AdoptedRunEnd;
+    if status.success() {
+        AdoptedRunEnd::Succeeded
+    } else {
+        AdoptedRunEnd::Interrupted
     }
 }
 
@@ -429,18 +470,19 @@ pub(crate) struct RerunOutcome {
 }
 
 impl RerunOutcome {
-    /// How the run ended, for its session row: `stopped` when the launch was
-    /// told to stop — except after a `SIGINT` the run then succeeded anyway
-    /// (an agent may treat Ctrl-C as "cancel the turn" and carry on, as
-    /// [`WaitedAgent::end`] reads it too) — else `completed` for a successful
-    /// status and `failed` for any other, a death by a signal included.
+    /// How the run ended, for its session row: as the stop signal the launch
+    /// received reads ([`crate::session_priority::AdoptedRunEnd::of_stop_signal`]:
+    /// `interrupted` for a `SIGHUP` or `SIGTERM`, `stopped` for a `SIGINT` or
+    /// the sandbox's `SIGQUIT`) — except after a `SIGINT` the run then
+    /// succeeded anyway (an agent may treat Ctrl-C as "cancel the turn" and
+    /// carry on, as [`WaitedAgent::end`] reads it too) — else as
+    /// [`unstopped_run_end`] reads it.
     pub(crate) fn run_end(&self) -> crate::session_priority::AdoptedRunEnd {
         use crate::session_priority::AdoptedRunEnd;
         match self.stop_signal {
             Some(libc::SIGINT) if self.status.success() => AdoptedRunEnd::Succeeded,
-            Some(_) => AdoptedRunEnd::Stopped,
-            None if self.status.success() => AdoptedRunEnd::Succeeded,
-            None => AdoptedRunEnd::Failed,
+            Some(signal) => AdoptedRunEnd::of_stop_signal(signal),
+            None => unstopped_run_end(self.status),
         }
     }
 
@@ -570,7 +612,7 @@ impl<'a> LaunchWait<'a> {
 
     /// Spawn the agent `command`. With an adopted row, a stop signal the
     /// launch has already received ends it instead, with the row settled
-    /// `stopped` ([`stop_before_spawn`]), and the agent is made to die with
+    /// as that signal reads ([`stop_before_spawn`]), and the agent is made to die with
     /// the launch ([`die_with_launch`]).
     pub(crate) async fn spawn(
         &mut self,
@@ -601,12 +643,7 @@ impl<'a> LaunchWait<'a> {
                 &mut adopted.signals.signals,
                 StopGrace::DEFAULT,
                 adopted.position,
-                || {
-                    crate::session_priority::settle_adopted_session_row(
-                        location,
-                        crate::session_priority::AdoptedRunEnd::Stopped,
-                    )
-                },
+                |end| crate::session_priority::settle_adopted_session_row(location, end),
             )
             .await;
         }
@@ -621,8 +658,13 @@ impl<'a> LaunchWait<'a> {
 
 /// A stop signal reached a launch with an adopted row before its agent was
 /// spawned: there is no agent to forward it to, so the run is over. The row
-/// (when `location` names one) is settled `stopped`, and the launch ends by
-/// the signal, as the launch would have under `exec`, which it had not
+/// (when `location` names one) is settled as the signal reads (`stopped`
+/// for a `SIGINT`, `interrupted` for a hangup or a `SIGTERM`,
+/// [`crate::session_priority::AdoptedRunEnd::of_stop_signal`]), the
+/// Git worktree the
+/// launch prepared for itself is removed ([`LAUNCH_WORKTREE`]: the process
+/// ends here, so no guard of `AgentStartArgs::run` will), and the launch ends
+/// by the signal, as the launch would have under `exec`, which it had not
 /// reached yet.
 async fn stop_before_spawn(
     location: Option<&crate::session_priority::AdoptedRowLocation>,
@@ -637,10 +679,11 @@ async fn stop_before_spawn(
     if let Some(location) = location {
         crate::session_priority::settle_adopted_session_row(
             location,
-            crate::session_priority::AdoptedRunEnd::Stopped,
+            crate::session_priority::AdoptedRunEnd::of_stop_signal(received.signal),
         )
         .await;
     }
+    remove_launch_worktree_before_dying().await;
     #[cfg(unix)]
     {
         die_by(received.signal)
@@ -652,12 +695,169 @@ async fn stop_before_spawn(
     }
 }
 
+/// A Git worktree the launch prepared for itself and so must remove, however
+/// it ends (`specs/FS-Snapshots/Git-Based-Snapshots.md` § "Cleanup"): the
+/// provider's cleanup token, and where the worktree is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LaunchOwnedWorktree {
+    pub(crate) cleanup_token: String,
+    pub(crate) path: std::path::PathBuf,
+}
+
+/// Where the launch's Git worktree is known to every path that ends the
+/// process before `AgentStartArgs::run` returns.
+///
+/// `run` registers the worktree as soon as it is prepared, when it arms the
+/// guard of its return path (`GitWorktreeRemovedOnReturn`). A stop signal
+/// that arrives before the agent is spawned ends the process from the
+/// stop-signal watcher's task ([`stop_before_spawn`]), where no guard of
+/// `run`'s frame runs; it removes the registered worktree first. Whichever
+/// path removes it takes it out of the slot *under the lock*, so the other
+/// path — racing with it, or arriving later — waits for the removal to finish
+/// and then finds nothing to do: the worktree is never removed twice. A path
+/// that removed the worktree by other means forgets it here ([`Self::forget`]).
+pub(crate) struct LaunchWorktreeSlot {
+    worktree: std::sync::Mutex<Option<LaunchOwnedWorktree>>,
+}
+
+/// The launch's Git worktree, for the process that is the launch.
+pub(crate) static LAUNCH_WORKTREE: LaunchWorktreeSlot = LaunchWorktreeSlot::new();
+
+/// What [`LaunchWorktreeSlot::remove_registered`] found and did.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum WorktreeRemoval {
+    /// Nothing was registered: another path removed the worktree, or the
+    /// launch has none.
+    Nothing,
+    /// The registered worktree's directory was already gone, so there was
+    /// nothing to remove; the path that removed it prunes the registration.
+    AlreadyGone,
+    /// The worktree was removed.
+    Removed,
+    /// The removal failed; the worktree is no longer registered (a second
+    /// attempt would fail the same way), so it is left to be reclaimed.
+    Failed(String),
+}
+
+impl LaunchWorktreeSlot {
+    pub(crate) const fn new() -> Self {
+        Self {
+            worktree: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<LaunchOwnedWorktree>> {
+        // A panic while the lock was held cannot have left the slot
+        // inconsistent: it holds one value, written whole.
+        self.worktree.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Make `worktree` the launch's. One launch runs per process, so a slot
+    /// that is already taken is a bug worth a warning; the newer worktree
+    /// wins, as it is the one the running launch owns.
+    pub(crate) fn register(&self, worktree: LaunchOwnedWorktree) {
+        let mut slot = self.lock();
+        if let Some(previous) = slot.as_ref().filter(|previous| **previous != worktree) {
+            tracing::warn!(
+                previous = %previous.path.display(),
+                registered = %worktree.path.display(),
+                "the launch registered a second Git worktree; the first is no longer removed \
+                 by its stop path"
+            );
+        }
+        *slot = Some(worktree);
+    }
+
+    /// The worktree with `cleanup_token` was removed by a path that did not
+    /// go through this slot: there is nothing left for the stop path to do.
+    pub(crate) fn forget(&self, cleanup_token: &str) {
+        let mut slot = self.lock();
+        if slot.as_ref().is_some_and(|worktree| worktree.cleanup_token == cleanup_token) {
+            *slot = None;
+        }
+    }
+
+    /// Remove the registered worktree now, with the Git provider's cleanup
+    /// (`git worktree remove --force`, then `git worktree prune`: the same
+    /// removal `ah agent workspace cleanup` runs for a `git:` token). `why`
+    /// says, in the log, on which path the launch is ending. With `only`, a
+    /// registered worktree with another token is left alone (the guard of
+    /// `run`'s return path removes only the worktree it was armed for).
+    pub(crate) fn remove_registered(&self, only: Option<&str>, why: &str) -> WorktreeRemoval {
+        self.remove_registered_with(only, why, |worktree| {
+            ah_fs_snapshots::FsSnapshotProvider::cleanup(
+                &ah_fs_snapshots::GitProvider::new(),
+                &worktree.cleanup_token,
+            )
+            .map_err(|error| error.to_string())
+        })
+    }
+
+    /// [`Self::remove_registered`] with the removal itself as `remove`, which
+    /// runs while the slot is locked: a concurrent caller waits for it and
+    /// then sees the slot empty.
+    pub(crate) fn remove_registered_with(
+        &self,
+        only: Option<&str>,
+        why: &str,
+        remove: impl FnOnce(&LaunchOwnedWorktree) -> Result<(), String>,
+    ) -> WorktreeRemoval {
+        let mut slot = self.lock();
+        let Some(worktree) = slot.take_if(|worktree| {
+            only.is_none_or(|cleanup_token| worktree.cleanup_token == cleanup_token)
+        }) else {
+            return WorktreeRemoval::Nothing;
+        };
+        if !worktree.path.exists() {
+            return WorktreeRemoval::AlreadyGone;
+        }
+        match remove(&worktree) {
+            Ok(()) => {
+                tracing::info!(
+                    worktree = %worktree.path.display(),
+                    "removed the launch's Git worktree {why}"
+                );
+                WorktreeRemoval::Removed
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    worktree = %worktree.path.display(),
+                    "could not remove the launch's Git worktree {why}"
+                );
+                WorktreeRemoval::Failed(error)
+            }
+        }
+    }
+}
+
+/// Remove the launch's Git worktree before the process ends by a stop signal
+/// ([`stop_before_spawn`]). The removal runs `git` and blocks for as long as
+/// `git worktree remove --force` takes on the checkout, so it runs on the
+/// runtime's blocking pool rather than on the worker thread the watcher task
+/// (or the launch's main task, from `LaunchWait::spawn`) is polled on, and
+/// is awaited: the process must not die before it is done.
+async fn remove_launch_worktree_before_dying() {
+    let removal = tokio::task::spawn_blocking(|| {
+        LAUNCH_WORKTREE.remove_registered(None, "before its agent was spawned")
+    })
+    .await;
+    if let Err(error) = removal {
+        tracing::warn!(
+            %error,
+            "the removal of the launch's Git worktree did not finish before the launch ends"
+        );
+    }
+}
+
 /// Wait for an agent whose launch must settle its session row, handling the
 /// stop signals the launch receives (`signals`) as the module documentation
 /// describes, from where the launch sits (`position`). `settle_stopped` writes
-/// the row `stopped`; it runs at most once, [`StopGrace::settle`] after a
-/// `SIGTERM` / `SIGHUP` if the agent still runs then, else as soon as a
-/// stopped agent has exited.
+/// the row as the stop signal reads
+/// ([`crate::session_priority::AdoptedRunEnd::of_stop_signal`]: `stopped` for
+/// a `SIGINT`, `interrupted` for a hangup or a `SIGTERM`); it runs at most
+/// once, [`StopGrace::settle`] after a `SIGTERM` / `SIGHUP` if the agent
+/// still runs then, else as soon as a stopped agent has exited.
 ///
 /// Every signal is considered for forwarding as it arrives, a repeated one
 /// too: under `exec` the agent would have received each of them.
@@ -669,7 +869,7 @@ pub(crate) async fn wait_for_adopted_agent<F, Fut>(
     settle_stopped: F,
 ) -> std::io::Result<WaitedAgent>
 where
-    F: FnOnce() -> Fut,
+    F: FnOnce(crate::session_priority::AdoptedRunEnd) -> Fut,
     Fut: Future<Output = ()>,
 {
     let agent_pid = child.id();
@@ -702,8 +902,8 @@ where
             }
             () = sleep_until(settle_at) => {
                 settle_at = None;
-                if let Some(settle) = settle_stopped.take() {
-                    settle().await;
+                if let (Some(settle), Some(signal)) = (settle_stopped.take(), terminated) {
+                    settle(crate::session_priority::AdoptedRunEnd::of_stop_signal(signal)).await;
                 }
             }
             () = sleep_until(kill_at) => {
@@ -718,9 +918,12 @@ where
     };
     let stop_signal =
         terminated.or_else(|| (interrupted && !status.success()).then_some(libc::SIGINT));
-    if stop_signal.is_some() {
+    if let Some(signal) = stop_signal {
         if let Some(settle) = settle_stopped.take() {
-            settle().await;
+            settle(crate::session_priority::AdoptedRunEnd::of_stop_signal(
+                signal,
+            ))
+            .await;
         }
     }
     Ok(WaitedAgent {
@@ -822,7 +1025,7 @@ impl PendingStopSignals {
 
     /// Act on the stop signals from now on, until the launch takes them over
     /// to spawn its agent ([`AdoptedStopSignals::take`]): a stop signal before
-    /// then settles the row at `row` `stopped` ([`stop_before_spawn`]) and ends
+    /// then settles the row at `row` as it reads ([`stop_before_spawn`]) and ends
     /// the launch by that signal. With no row (its registration failed) the
     /// launch just ends by the signal, as it would have without this handling.
     /// Either way a launch that re-runs itself takes the handling over first
@@ -1050,7 +1253,10 @@ impl StopSignalListener {
         let (writer, mut reader) = record_channel()?;
         let writer = std::sync::Arc::new(writer);
         let launcher = std::process::id() as libc::pid_t;
-        let tree_sender = ah_proc_contain::walk::tree_signal_sender().unwrap_or(0);
+        // Read through the launch, which keeps it past the scrub of its
+        // environment (`AH_TREE_SIGNAL_SENDER` is gone by the time a launch
+        // with an adopted row prepares its wait).
+        let tree_sender = crate::agent::start::launch_tree_signal_sender().unwrap_or(0);
         let mut actions = Vec::with_capacity(STOP_SIGNALS.len());
         let unregister = |actions: Vec<signal_hook_registry::SigId>| {
             for id in actions {

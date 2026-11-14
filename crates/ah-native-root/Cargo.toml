@@ -11,6 +11,7 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+ah-process-output = { workspace = true }
 # M9's seam: `LocalDeviceSecretSource`, `ClientRoot`, `DeviceSecretRequest`.
 # M23 implements it; M9 must not implement any of the mechanism.
 ah-vault = { workspace = true }

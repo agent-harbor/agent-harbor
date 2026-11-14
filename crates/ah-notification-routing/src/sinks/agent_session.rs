@@ -297,7 +297,9 @@ pub fn event_kind_for(kind: NotificationKind) -> EventKind {
         NotificationKind::PrMerged => "pr.merged",
         NotificationKind::ExecutorUnhealthy => "executor.unhealthy",
         NotificationKind::QuotaExceeded => "quota.exceeded",
+        NotificationKind::ScheduledTaskFailed => "scheduled_task.failed",
         NotificationKind::ResourceCleanupSuggested => "resource.cleanup_suggested",
+        NotificationKind::SessionCacheExpiring => "session.cache_expiring",
     };
     EventKind::new(raw).expect("built-in channel kinds are valid; pinned by a unit test")
 }
@@ -712,7 +714,9 @@ mod tests {
             NotificationKind::PrMerged,
             NotificationKind::ExecutorUnhealthy,
             NotificationKind::QuotaExceeded,
+            NotificationKind::ScheduledTaskFailed,
             NotificationKind::ResourceCleanupSuggested,
+            NotificationKind::SessionCacheExpiring,
         ];
         let mapped: std::collections::BTreeSet<String> =
             kinds.iter().map(|kind| event_kind_for(*kind).as_str().to_string()).collect();

@@ -1,7 +1,7 @@
 ---
 title: Plugin Framework
 status: Draft (Experimental)
-last_updated: 2026-10-05
+last_updated: 2026-11-13
 ---
 
 # Plugin Framework
@@ -79,6 +79,55 @@ mechanism, one composition mechanism, and a short catalog of extension points.
   That is an unrelated build/provisioning subsystem that formerly held the
   "Extras" name; see [Naming](#naming-extensions-plugins-and-cloud-setup-mixins).
 
+## Authoritative requirements
+
+Operator decisions of 2026-11-11, approved 2026-11-11 in the operator's review
+of the promotion monitor's full-width table
+([2026-11-04-Promotion-Monitor.milestones.org](../milestones/2026-11-04-Promotion-Monitor.milestones.org),
+PMON-P1 "Operator review, round 2"). The contracts specified before that date
+carry no areq ids.
+
+<a id="pf-areq1"></a>
+
+### PF-AREQ1: A panel can ask for the whole row
+
+A `panel` contribution can declare that it needs the whole width of the
+container it is placed in, and the WebUI Analytics screen then gives it the
+whole row of its panel grid, while panels that do not ask keep one cell.
+Non-negotiable constraint (the operator chose the means): the request is an
+optional placement hint `span: "row"` beside `minSize` in the manifest's panel
+declaration. _Why_: a table of tens of repositories is unreadable in a third of
+the screen, and a per-panel opt-in changes no other plugin's panel.
+_Observed_: on the Analytics screen at 1280 px and wider, a panel declaring
+`span: "row"` is as wide as the grid, and a panel without it is one column
+wide. Design: [Panel placement hint](#panel-placement-hint-span).
+
+<a id="pf-areq2"></a>
+
+### PF-AREQ2: The host passes a plugin its settings
+
+A plugin's settings (for example how often it refreshes, or which sessions own
+which repositories) are configured per scope by an operator and reach the
+plugin through the host, so the plugin hard-codes none of them, and a changed
+value reaches the running plugin. _Why_: a plugin that hard-codes its settings
+needs a new build for every campaign. _Observed_: setting
+`extensions.promotion-monitor.options.refresh-interval` changes the interval at
+which the running promotion monitor refreshes, with no plugin change and no
+host restart. Design: [Plugin options](#plugin-options).
+
+<a id="pf-areq3"></a>
+
+### PF-AREQ3: A TUI plugin renders for its real box
+
+The host tells a plugin the real size of its TUI box (columns × rows) when the
+box is first laid out and whenever it changes, and the plugin renders for that
+size. _Why_: a plugin told no size renders for a guess, so its frame is clipped
+in a small terminal and leaves the band half empty in a large one.
+_Observed_: in a 120 × 40 terminal the promotion monitor receives the
+Analytics band's content size (118 × 6 today) once its panel is first laid out,
+never the terminal's size, and its next frame fills that box; after the
+terminal is resized to 80 columns it receives 78 × 6 and its next frame fits. Design: [Box size](#box-size).
+
 ## Status and Stability
 
 - **Feature-gated.** The framework is enabled by an experimental
@@ -110,8 +159,15 @@ back-compatibility promise.
 
 **What is frozen at v1.**
 
-- The **Plugin Protocol** at `1.0` (`PROTOCOL_MAJOR`/`PROTOCOL_MINOR`), including
-  the shared JSON Schema and the golden packet set.
+- The **Plugin Protocol** at `1.1` (`PROTOCOL_MAJOR`/`PROTOCOL_MINOR`), including
+  the shared JSON Schema and the golden packet set. Minor 1 is the `slot/upsert`
+  method and the manifest's slot `location` ([Extension Points](#extension-points));
+  the conformance kit checks it against the recorded `1.0` schema
+  (`fixtures/v1-baseline/plugin-protocol-1.0.schema.json`, pinned by the SHA-256
+  the `1.0` baseline carried) with its own compatibility checker, which finds it
+  additive. The schema requires no field of a slot contribution: `1.0` left
+  `contributes` free-form, so a `1.0` manifest's slots, which carried no
+  `location`, stay valid; a slot without one targets no location.
 - The four **extension-point contracts** — `panel`, `inbox-item`,
   `activity-feed`, `slot`.
 - The two promoted **service interfaces** — `forge.provider@1` and
@@ -353,13 +409,41 @@ queue-capacity = 64
 memory-max-bytes = 536870912
 ```
 
-The schema is `ah_plugin_host::PluginHostPolicyConfig`
-(`PluginHostPolicy::from_toml_document` reads the `[plugin-host]` table of a
-document). Loading it from the layered configuration — restricted to trusted
-scopes under the [policy floor](Configuration.md#security-critical-keys-and-the-monotonic-policy-floor)
-and listed in `specs/Configuration.md` / `config.schema.expected.json` — is
-part of the daemon migration (X10 slice 2); until then owners construct the
-policy programmatically.
+The schema is `PluginHostPolicyConfig`, declared once (with the `Knob` table
+above) in `ah_config_types::plugin_host` and re-exported by `ah_plugin_host`;
+it is the `plugin-host` table of the layered configuration's `SchemaRoot`, so
+`specs/config.schema.expected.json` states every key with its default and hard
+floor/ceiling (`minimum` / `maximum`), and it is documented in
+[Configuration.md → `[plugin-host]` Section](Configuration.md#plugin-host-section).
+`ah_plugin_host::config::effective_policy(&config_core::Resolved)` yields an
+owner's effective `PluginHostPolicy` from the configuration it loaded:
+
+- **Trusted scopes only**, by the policy floor's single scope-trust mapping
+  (`config_core::Scope::trust_tier`, see
+  [Configuration.md → Security-critical keys and the monotonic policy floor](Configuration.md#security-critical-keys-and-the-monotonic-policy-floor)):
+  the system and user files, the database layers, `--config` and flags are
+  accepted; a repository's `.agents/config.toml` / `.agents/config.user.toml`
+  setting any key is refused (`plugin_host_untrusted_scope`), even to a
+  stricter value — a manifest tightens through `tighten`, never through
+  configuration. A repository value that a trusted pin masked never reaches the
+  resolved configuration and is not refused. Nor can a repository _pin_ the
+  table away from the trusted scopes above it (`enforced = ["plugin-host"]`
+  with no key set): the configuration engine applies an untrusted layer's pin
+  only to keys that layer sets, and setting one is refused
+  ([Configuration.md → Non-overridable pins](Configuration.md#non-overridable-pins-generalized)).
+- **Invalid values are refused, never dropped silently.** A file layer whose
+  `[plugin-host]` content fails the schema (unknown key, non-integer, out of
+  bounds) is not loaded by the engine, and the policy is then refused
+  (`plugin_host_layer_rejected`) rather than computed from defaults; values
+  from layers the engine does not validate (database layers, flags) are
+  checked key by key and against the bounds and the cross-key rules
+  (`plugin_host_unknown_key`, `plugin_host_not_an_integer`,
+  `plugin_host_not_a_table`, `plugin_host_invalid_policy`).
+- No `[plugin-host]` anywhere yields `PluginHostPolicy::default()`.
+
+`PluginHostPolicy::from_toml_document` still reads the table of a single
+document. The daemon and the foreground proxy consume `effective_policy` in
+X10 slice 2b and Active Proxy M3.
 
 ### Wire contract
 
@@ -608,7 +692,10 @@ caught at the hello as another protocol version (persistent) and can never be
 misread as a transient malformed plan. The plan carries the whole child
 environment; its `Debug` redacts the values (keys only), as every public plan
 type does.
-Its memory is a few hundred KiB of its own whatever the owner's size, which
+Its memory is its own and independent of the owner's size — what loading its
+executable costs: a few hundred KiB for a small program such as the crate's
+test fixture, about 14.5 MiB private for a debug `ah` (almost all of it the
+pages the dynamic loader writes relocations into, measured below) — which
 also gives it the lowest `oom_score` of owner, reaper and plugin (an
 unprivileged process cannot lower its `oom_score_adj` below the inherited
 value, so that is the lever there is; the plugin's own score is left alone).
@@ -628,6 +715,30 @@ that cannot install the hook itself (a test harness, whose `main` is
 `libtest`'s) names another executable that has it with
 `ReaperExecutable::Path`; it is trusted like the owner itself. On Windows
 there is no reaper and the hook does nothing.
+
+**`ah` installs the hook.** The `ah` binary — the unified daemon and every
+foreground Active Proxy — calls `main_if_requested()` as the first statement
+of its `main` (`crates/ah-cli/src/main.rs`), before the entrypoint thread, the
+Tokio runtime, logging and its panic hook, so an `ah`-embedded `PluginHost`
+can keep the default `CurrentExe`. An ordinary invocation passes straight
+through (the hook only records itself); `ah` started with the reserved
+argument by anything but an owner (no control socket and event pipe at the
+reserved descriptors) does nothing and exits with status 125 instead of
+reaching argument parsing; on Windows the reserved argument is refused as an
+unknown argument. `crates/ah-cli/tests/plugin_host_reaper_hook.rs` proves all
+three against the built binary and, on Linux, runs a real `PluginHost` whose
+reaper is the built `ah` (the child becomes ready, its parent is an `ah`
+reaper with the reserved argument, and that reaper's own memory does not grow
+while the owner rewrites a 256 MiB heap). Measured on Linux with a debug `ah`
+(474 MiB executable, WSL2 kernel 6.18): the `ah` reaper's own (anonymous)
+memory is about 14.5 MiB (14 840 KiB; 13 928 KiB of it the executable's
+relocated read-only-after-relocation pages), with 53 MiB resident (mostly
+clean pages of the shared executable), unchanged after the owner rewrote its
+heap; the fixture reaper holds about 0.5 MiB. (Right after `ah` is linked its
+not-yet-written-back page-cache pages also count as the reaper's dirty pages,
+about 32 MiB more `Private_Dirty`; they are file pages, not reaper memory.) Each live plugin generation of
+an `ah` owner therefore costs one such reaper on Linux / macOS. The release
+footprint is not measured.
 
 **macOS runs the owner's executable by path.** It has no name for a running
 image (Linux uses `/proc/self/exe`), so an upgrade that replaces or removes
@@ -774,7 +885,25 @@ The host defines four kinds. They share the frame/compositing model and differ i
   [`activity_feed_sanitization`](../crates/ah-tui/tests/activity_feed_sanitization.rs)
   discipline to plugin content. A plugin _may_ supply a size-limited per-item
   frame, but never controls where the item sorts.
-- **`slot`** is a tiny box in a host-managed inline location.
+- **`slot`** is a tiny box in a host-managed inline location. The host
+  registers each location and the content it accepts; a manifest names the
+  location of each slot it contributes (`"slots": [{ "id": "ci", "location":
+"session-viewer.status-bar" }]`). The first location is
+  `session-viewer.status-bar`: a widget the user names in the status bar's
+  template as `<plugin-id>.<id>`. It takes typed content through `slot/upsert`
+  (its forms widest first, each a short text with an optional theme role, whether
+  it is visible, and an action that opens one of the plugin's panels, runs one
+  of its input commands or opens a link), not a frame, so the host fits and
+  degrades it like a built-in widget
+  ([Session-Viewer-Status-Bar.md § Contributed widgets](Session-Viewer-Status-Bar.md#contributed-widgets)).
+  The method and the manifest's `location` field are an additive minor of the
+  frozen v1 contract ([V1 Contract Freeze](#v1-contract-freeze)): protocol
+  `1.1`, with a deliberate re-freeze of the baseline. The deployed host
+  (`serve.ts`) says `hello` with the manifests of each tenant's enabled
+  plugins before any plugin runs, and relays a `slot/upsert` only for a slot
+  the plugin's own manifest declares, under its own plugin id; the server
+  relays both, and whether the host is up, on the TUI frame stream the session
+  viewer reads.
 
 **Targeting is explicit.** Because each extension point declares its tier, a
 plugin's **manifest makes plain what it targets** — and a plugin that contributes
@@ -782,6 +911,40 @@ to _any_ commercial-tier point is a commercial plugin: on an OSS deployment thos
 contributions are never loaded, fetched, or rendered (the same way the
 `commercialAnalytics` / `promptFeed` capabilities gate today). The marketplace
 surfaces each extension's targets and tier so install-time expectations are legible.
+
+### Panel placement hint (`span`)
+
+☐ Specified 2026-11-11 (operator decision; serves [PF-AREQ1](#pf-areq1)). A
+`panel` declaration, in `contributes.panels[]` and in `registerPanel(panel)`
+alike, takes an optional `span` beside `minSize`:
+
+| `span`          | WebUI Analytics screen                                                | TUI Analytics band |
+| --------------- | --------------------------------------------------------------------- | ------------------ |
+| absent          | One cell of the plugin-panel grid (today's placement)                 | No effect          |
+| `"row"`         | The whole row of the grid (`grid-column: 1 / -1`) at every grid width | No effect          |
+| any other value | Ignored: treated as absent, never rejected                            | No effect          |
+
+- **A hint, opt-in.** The container owns placement; `span` asks, as `minSize`
+  does. A panel that declares nothing is placed exactly as before. Unknown
+  values, including a non-string, are ignored rather than rejected, by the
+  unknown-field rule of [Status and Stability](#status-and-stability), so a
+  later minor can add values (for example a column count) without breaking
+  older hosts.
+- **WebUI.** The box of a `"row"` panel spans every column of the
+  plugin-panel grid on the Analytics screen; the other panels flow into the
+  cells before and after it in their usual order. The box's height stays the
+  content's, and the plugin lays its content out with CSS inside the box (see
+  [Box size](#box-size)).
+- **TUI.** No effect. The TUI container is stacked/tabbed and already gives
+  the focused panel the band's whole width, so `ah-tui` does not read `span`.
+- **How it travels.** The declaration reaches the core in `hello` /
+  `panels/register` (preserved there like any manifest field). The browser
+  never sees the manifest, so the host copies a panel's `span`, when it is
+  `"row"`, into every `panel/web/frame` of that contribution as an optional
+  `span` field; the server's SSE relay carries it in the web-frame payload
+  beside `contributionId`, `html` and `morph`; and the client runtime applies
+  it where it creates or updates the contribution's box. The latest frame
+  decides: a frame without `span` leaves the box in one cell.
 
 ## The Frame Protocol
 
@@ -816,14 +979,64 @@ first-party server-driven-UI story, the host provides a small client runtime.
   The plugin may therefore use any terminal-rendering library it likes. (A
   structured **cell buffer** is an equivalent wire alternative to a raw ANSI
   byte stream; see [Open Questions](#open-questions).)
+- **Cells.** The parser is the recorder's (the vt100 fork that follows xterm
+  and tmux, [ah-agent-record.md](ah-agent-record.md) § 7.2, "Where the parser
+  follows xterm"), and each cell of its screen is drawn in the box's cell at
+  the same row and column, with the cell's colours and attributes. A cell
+  draws its first character, and a wide cell draws it over both its columns,
+  except a wide cell that holds more than one character: a character with
+  VARIATION SELECTOR-16 or an emoji cluster (a ZWJ sequence, an emoji with a
+  skin-tone modifier, a flag). That cell draws all its characters, without
+  a ZWJ it ends with, when `unicode-width` measures them two columns wide,
+  which ratatui lays out as one grapheme over both columns; the session
+  viewer draws such a cell the same way. Its first character alone can be
+  one column wide (`❤` of `❤️‍🔥`, a regional indicator) and would drop the
+  rest of the cluster. An empty cell, or one starting with a control
+  character, draws a blank.
 - **Focus + input.** When a contribution is focused, `ah-tui` forwards key
   events to the plugin; resize sends new box dimensions so the plugin re-renders
-  to the new size.
+  to the new size ([Box size](#box-size)).
 
 A plugin that wants both surfaces implements two renderers (`renderWeb` →
 HTML, `renderTui` → cells) over shared internal state/data logic. This is the
 accepted cost of surface-native fidelity; the framework does **not** derive both
 from one representation.
+
+### Box size
+
+☐ Specified 2026-11-11 (operator decision; serves [PF-AREQ3](#pf-areq3)).
+
+- **What the size is.** A TUI contribution's box is the content `Rect` the
+  compositor draws its frame into: on the Analytics screen, the plugin band's
+  width and its height less the container's one-row tab strip (118 × 6 in a
+  120-column terminal today). `ah-tui` computes the size it reports from the
+  same layout it renders, never from the whole terminal.
+- **When it is sent.** `ah-tui` sends the box when it first lays a
+  contribution out (it opens contributions on their first frame, so right
+  after that frame) and whenever the box changes: a terminal resize, a change
+  of the band's height or of the tab strip. An unchanged box is not resent.
+  The wire message is `contribution/resize { contributionId, surface: "tui",
+box: { w, h } }` (columns, rows), which the dashboard posts to
+  `POST /api/v1/plugin/resize` and the server forwards to the host;
+  `contribution/open`'s `box` carries the same size where a surface relays it.
+- **What the plugin receives.** The host delivers each box to the plugin's
+  worker as a `contribution/event` of `type: "resize"` with `value: { w, h }`,
+  and the plugin answers with a `panel/tui/frame` laid out for that size. The
+  server keeps the last box per tenant and contribution and replays it to a new
+  host generation after its handshake, and the host replays it to a restarted
+  worker after `activate`, so a plugin knows its box before its first frame
+  after any restart. A plugin that has received no box renders for its
+  `minSize`, else a size of its choosing; the compositor clips or blank-fills
+  whatever does not match.
+- **Several viewers.** The protocol carries `viewer` for a per-viewer box, but
+  the deployed TUI frame stream is per tenant, not per viewer: until per-viewer
+  frames exist, the last box reported for a contribution wins, and every TUI
+  viewer of that tenant composites the frame for that box (a smaller viewer
+  clips it, a larger one blank-fills).
+- **Web.** No size is sent. A web panel lays itself out with CSS inside its
+  box (a grid cell, or the grid row under [`span`](#panel-placement-hint-span)),
+  using container queries when it needs a narrow layout; the WebUI sends no
+  `contribution/resize`, and a plugin must not depend on a box size for web.
 
 ## Services and Composition
 
@@ -872,6 +1085,91 @@ granted at install; "trusted-ish" still means _scoped_.
 The `timeseries` capability is the one that makes "time series for X" cheap for
 _every_ plugin: a plugin computes and stores a view, it does not reinvent
 collection, storage, retention, or rollup.
+
+## Plugin Options
+
+☐ Specified 2026-11-11 (operator decision; serves [PF-AREQ2](#pf-areq2)). A
+plugin's settings are **options** in the sense of
+[Extensions → Options & Schema-Driven Dialogs](Extensions.md#options--schema-driven-dialogs):
+declared with a schema, set per scope in configuration, validated, and passed
+to the plugin by the host. There is no second settings model.
+
+- **Declaration.** The manifest's optional `options` array declares each
+  option with the fields of an Extension's `[[options]]`: `key` (unique in the
+  manifest), `type`, `label`, `description`, `default`, `enum` (for `enum`),
+  `required`, and `schema` (for `json`). The types are Extensions': `string`,
+  `bool`, `int`, `enum`, `duration` and `json`, except `secret-ref`, which a
+  plugin manifest may not declare (see Secrets below).
+- **Where values come from.** The `extensions.<name>.options.<key>` keys of the
+  `extensions` config fragment, merged across scopes by the general engine
+  ([Extensions → Layering](Extensions.md#layering-defaults--per-task-overrides)),
+  for the tenant a worker runs for: the same resolution, store and write paths
+  (`ah extensions options <name> --set`, the settings dialog, REST) as the
+  plugin's enablement. `<name>` is the name the plugin's enablement key uses:
+  the plugin's id for a plugin installed on its own
+  (`extensions.<plugin>.enabled`, today's install path), or the Extension's
+  `name` when an Extension lists the plugin under `[[ui_plugins]]`.
+- **Validation.** Install-time validation rejects a manifest whose option has
+  an unknown type, a `default` that is not valid for its type, or a key an
+  enclosing Extension declares with another type, `enum` or `schema`, naming
+  the option. A write is validated against the declared type (the `duration`
+  syntax, `int`, `enum` membership, `json` against its `schema`) and writes
+  nothing when malformed. A value the host still finds invalid when it resolves
+  the options (written before the schema changed, or by a layer the engine does
+  not validate) is replaced by the option's default, and the host reports
+  `plugin_option_invalid` naming the plugin, key and scope, never the value.
+  An option with no value and no default is absent; a `required` one is also
+  reported (`plugin_option_missing`), and the plugin still activates and
+  renders its own "not configured" state.
+- **How the plugin receives them.** The activation context carries
+  `ctx.options`: a frozen object holding, for every declared key, the
+  configured value or else the default (keys with neither are absent;
+  undeclared keys are never passed; a `duration` stays the string as written).
+  `ctx.onOptionsChanged(handler)` registers a handler the host calls with the
+  new object, after replacing `ctx.options`, when a configuration change alters
+  the resolved values for that worker. The worker is not restarted, so a
+  plugin keeps its state and applies the change (a new poll interval, a new
+  campaign map) on its own. A **shared-tier** worker has no tenant, so it
+  receives only the declared defaults
+  ([Shared and Tenant Tiers](#shared-and-tenant-tiers-experimental)).
+- **Wire.** The resolved values travel with enablement: the enablement
+  projection the host reads at every (re)spawn gains an optional
+  `options: { <tenant>: { <plugin>: { <key>: <value> } } }` beside `tenants`,
+  so the values reach `activate`; and the core sends the host a `plugin/options
+{ plugin, tenant, options }` notification when a configuration reload changes
+  them, instead of reloading the host (a reload restarts every worker and loses
+  every plugin's state). Inside the JavaScript host, the worker's `activate`
+  message gains `options` and an `optionsChanged` message carries an update.
+- **Secrets stay in the `secrets` capability.** An option never carries
+  secret material, and an Extension `secret-ref` option is not passed to a
+  plugin. A plugin reads a credential only through the
+  [`secrets` capability](#host-capabilities) (`ctx.secret(name)`), granted at
+  install.
+
+Example, the promotion monitor (the motivating case): its refresh interval and
+its campaign map (which session works on which repositories, until sessions
+carry an owner and labels, [Fleet-Monitoring](Fleet-Monitoring.md)) are
+options, not constants in its code:
+
+```jsonc
+"options": [
+  { "key": "refresh-interval", "type": "duration", "default": "5m",
+    "label": "Refresh interval" },
+  { "key": "campaigns", "type": "json", "label": "Campaign map",
+    "description": "Session description -> the repositories it promotes.",
+    "schema": { "type": "object",
+                "additionalProperties": { "type": "array", "items": { "type": "string",
+                  "pattern": "^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$" } } } }
+]
+```
+
+```toml
+[extensions.promotion-monitor.options]
+refresh-interval = "10m"
+
+[extensions.promotion-monitor.options.campaigns]
+"promote-gui-assert@promotions" = ["metacraft-labs/GuiAssert", "metacraft-labs/TermAssert"]
+```
 
 ## Shared and Tenant Tiers (EXPERIMENTAL)
 
@@ -1024,6 +1322,27 @@ commercial plugin; the host loads it only on the platform:
 }
 ```
 
+A panel that needs the whole row of the Analytics grid and takes its settings
+from configuration declares `span` and `options` (☐, 2026-11-11; see
+[Panel placement hint](#panel-placement-hint-span) and
+[Plugin Options](#plugin-options)):
+
+```jsonc
+{
+  "id": "promotion-monitor",
+  "version": "0.2.0",
+  "experimental": true,
+  "surfaces": ["web", "tui"],
+  "contributes": {
+    "panels": [
+      { "id": "promotions", "title": "Promotions", "minSize": { "w": 40, "h": 3 }, "span": "row" },
+    ],
+  },
+  "options": [{ "key": "refresh-interval", "type": "duration", "default": "5m" }],
+  "capabilities": { "network": ["api.github.com"], "secrets": ["github_token"] },
+}
+```
+
 ## Plugin Protocol
 
 JSON-RPC-style, host ↔ core, over stdio or WS. Versioned and negotiated at
@@ -1032,11 +1351,13 @@ JSON-RPC-style, host ↔ core, over stdio or WS. Versioned and negotiated at
 ```
 Host → Core
   hello                 { protocol: "1", plugins: [{ id, version, contributes, consumes, provides, capabilities }] }
-  panel/web/frame       { contributionId, viewer, html, morph: "outer" | "inner" }
+  panel/web/frame       { contributionId, viewer, html, morph: "outer" | "inner", span?: "row" }
   panel/tui/frame       { contributionId, viewer, ansi | cells, cursor? }
   activity/item         { contributionId, item: { kind, sortKey, ts, title, body, links, frame? } }  // → activity feed (commercial)
   inbox/upsert          { contributionId, item: { kind, title, body, urgency, actions, state, links, ts } }  // → dashboard inbox
   inbox/retract         { contributionId, itemId }
+  slot/upsert           { contributionId, viewer?, visible, forms: [{ text, style? }], action? }  // → a host slot, e.g. the session viewer status bar (1.1)
+                        // action: { kind: "panel", panel } | { kind: "command", command } | { kind: "link", href }
   data/subscribe        { scope: "session" | "project" | "global", id?, metrics: [...] }
   data/query            { ... }                          // one-shot rollup read
   timeseries/append     { series, points: [{ labels, value, unit?, ts }] }
@@ -1047,10 +1368,23 @@ Core → Host
   contribution/event    { contributionId, surface, event: { type: "action" | "input" | "key", name, value } }
   contribution/resize   { contributionId, box }
   contribution/close    { contributionId }
+  plugin/options        { plugin, tenant, options: { <key>: <value> } }   // resolved option values changed
   data/sample           { ... }                          // streamed metric samples
   service/invoke        { requestId, interface, method, args }   // broker → provider
   service/result        { requestId, value | error }
 ```
+
+☐ The 2026-11-11 additions ([PF-AREQ1](#pf-areq1) to [PF-AREQ3](#pf-areq3)) are
+one **additive minor** of the frozen v1 contract
+([V1 Contract Freeze](#v1-contract-freeze)): the optional `span` on
+`panels[]` and `panel/web/frame`, the optional `options` in the manifest and in
+the enablement projection, and the new `plugin/options` notification. No
+existing field is removed, retyped or made required, and `contribution/resize`
+and `contribution/open` are unchanged (only now sent with the real TUI box).
+It is protocol `1.2`, the minor after the slot method's `1.1`, with a
+deliberate re-freeze of the baseline. A host or core of an older minor ignores `span` (one
+grid cell), passes no options (the plugin finds no `ctx.options` and shows
+its unconfigured state) and drops `plugin/options` as an unknown method.
 
 ## CI Custom Metrics Scheme
 
@@ -1250,12 +1584,11 @@ item is called out at the end.
    structured **cell buffer** is an equivalent wire alternative. Agent Harbor owns
    all layout — `Rect` allocation, tabs, the scope strip, focus — the plugin owns
    only its box's content.
-3. **Extension packaging / manifest location.** _Resolved (superseded):_ the extension
+3. **Extension packaging / manifest location.** _Resolved:_ the extension
    manifest is the unified `extension.toml` superset defined in [Extensions](Extensions.md),
    which lists the extension's parts — `[[skills]]` / `[[mcp_servers]]` /
    `[[credentials]]` / `[[plugins]]` and `[[ui_plugins]]` (each referencing a
-   per-plugin `ah-plugin.json` directory). The earlier standalone `ah-extra.json`
-   envelope is folded into that superset, so a plugin and its agent pieces share
+   per-plugin `ah-plugin.json` directory), so a plugin and its agent pieces share
    ONE install/enable path; enablement is the `extensions` config fragment model in
    [Extensions](Extensions.md) (`extensions.<name>.enabled` keys across scopes), not a bare
    npm package and not a second manifest format.

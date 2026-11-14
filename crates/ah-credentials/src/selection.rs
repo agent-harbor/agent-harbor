@@ -217,6 +217,15 @@ pub fn score_account(
         }
     }
 
+    // -------- AL48-SEL (account-limits AL52) --------
+    // Everything below reads the candidate's 5-hour state, and only here,
+    // after the hard exclusions above: an `absent` state never re-admits an
+    // account they exclude (`specs/Credentials-Management.md` § AL48-SEL,
+    // clauses 2 and 3). For an `absent` account the superseded `rolling_5h`
+    // row is not read (`five_hour_risk` is 0) and the weekly terms bind
+    // alone; `present` and `unknown` read exactly as before AL48 (clause 5).
+    // The held-limit rule is `AccountLimits::limited_until`, applied by
+    // `select_assignments_biased` to the candidates scored here.
     let mut score = 0.0;
 
     // -------- weekly_pressure --------
@@ -274,11 +283,17 @@ fn weekly_pressure_score(
     let remaining_time_secs = (reset_at - now).num_seconds().max(0) as f64;
     let remaining_time_fraction = (remaining_time_secs / total_window_secs).max(EPS);
     let pressure = remaining_quota_fraction / remaining_time_fraction;
-    if pressure <= 0.0 {
-        return 0.0;
-    }
-    let log_pressure = pressure.log2().clamp(-2.0, 5.0);
-    log_pressure * weights.w_pressure
+    // A spent quota (pressure 0) is the least pressure there is: `log2(0)` is
+    // negative infinity, clamped to the floor like any nearly spent window.
+    // It used to return the neutral 0.0 of "no telemetry", so an exhausted
+    // account outranked a 90 %-used one and tied with an account nobody had
+    // observed (fleet bug FC10).
+    let log_pressure = if pressure > 0.0 {
+        pressure.log2()
+    } else {
+        f64::NEG_INFINITY
+    };
+    log_pressure.clamp(-2.0, 5.0) * weights.w_pressure
 }
 
 /// `new_window_bonus` of the account-wide weekly window `weekly`.
@@ -310,8 +325,17 @@ fn new_window_bonus_score(
 }
 
 /// `five_hour_risk` of the account-wide rolling 5-hour window.
+///
+/// 0 when the account's 5-hour limit is `absent` (AL48-SEL, clause 4): an
+/// absent limit is not a 0 % window and not a 100 % one, and it has no
+/// 5-hour term at all, not even the load term of "no telemetry", so the
+/// superseded `rolling_5h` row (a reading taken before verification) is not
+/// read.
 fn five_hour_risk_score(candidate: &AccountCandidate, weights: &PolicyWeights) -> f64 {
-    let rl = match candidate.limits.rolling_5h.as_ref() {
+    if candidate.limits.five_hour_superseded() {
+        return 0.0;
+    }
+    let rl = match candidate.limits.five_hour_window() {
         Some(rl) => rl,
         None => {
             // No telemetry → the only risk signal we have is concurrent
@@ -475,6 +499,23 @@ fn select_assignments_biased(
         .collect();
     if scored.is_empty() {
         return Vec::new();
+    }
+    // Accounts known to be at a limit (FC10): while any eligible candidate is
+    // not, they are no candidates at all, whatever their score, tier or
+    // rotation hint. When every eligible candidate is held, the one whose
+    // limit lifts first ranks highest, so a caller that must launch anyway
+    // waits the least.
+    let limited_until =
+        |idx: usize| -> Option<DateTime<Utc>> { candidates[idx].limits.limited_until(now) };
+    if scored.iter().any(|(idx, _)| limited_until(*idx).is_none()) {
+        scored.retain(|(idx, _)| limited_until(*idx).is_none());
+    } else {
+        for (idx, score) in &mut scored {
+            let wait_secs = limited_until(*idx)
+                .map(|until| (until - now).num_seconds().max(0) as f64)
+                .unwrap_or_default();
+            *score = -wait_secs;
+        }
     }
     // Sort descending by score; on tie keep insertion order so the
     // rotation-jitter bonus is the only tie-break that matters.
@@ -703,7 +744,7 @@ pub fn select_assignments_with_tiers(
 // M11 — Horizon-aware capacity planning (usage-limit resets)
 // ============================================================================
 //
-// Layered on top of `SelectionStrategy::Auto`. Two joint decisions fall out of
+// Layered on top of `SelectionStrategy::Balanced`. Two joint decisions fall out of
 // one objective ("maximize usable capacity over the horizon"):
 //
 //   1. WHICH account to spend a reset on — [`plan_reset_spend`].
@@ -1991,6 +2032,448 @@ mod tests {
             observed_at: now(),
             usage_percent: Some(used as u8),
             ..Default::default()
+        }
+    }
+
+    // ----- FC10: an account known to be at a limit -----
+
+    /// The weekly reading of an account at its limit, as the Claude unified
+    /// headers of a refused request leave it: 100 % used, a reset days ahead,
+    /// observed `observed_ago` before [`now`].
+    fn weekly_at_limit(reset_in: Duration, observed_ago: Duration) -> RateLimitInfo {
+        RateLimitInfo {
+            observed_at: now() - observed_ago,
+            ..percent_only(100, 604_800, now() + reset_in)
+        }
+    }
+
+    /// The pick of `select_assignments` for one slot, with the rotation hint
+    /// on `preferred` (the candidate the rotation-jitter bonus goes to).
+    fn pick_one(candidates: &[AccountCandidate], preferred: usize) -> Option<String> {
+        let mut rotation = RotationState::new();
+        rotation.set_index(&AgentSoftware::Claude, preferred);
+        select_assignments(
+            candidates,
+            1,
+            &PolicyWeights::default(),
+            &rotation,
+            &AgentSoftware::Claude,
+            now(),
+        )
+        .into_iter()
+        .next()
+        .map(|assignment| assignment.account_name)
+    }
+
+    /// FC10 (`specs/Credentials-Management.md` § Multi-Account Selection
+    /// Policy, "Accounts known to be at a limit"): an account whose weekly
+    /// window is at its limit with the reset still ahead is never chosen
+    /// while an account with no data is a candidate, wherever it sits in the
+    /// candidate order and whoever holds the rotation hint. The fleet report:
+    /// a reading 12 minutes old, the reset 2 days 22 hours ahead, and every
+    /// other account "no data yet". Before the fix the exhausted account
+    /// scored exactly like an account with no data (a spent quota gave
+    /// `weekly_pressure` 0) and won the tie on the rotation hint, which
+    /// `Auto` never advances.
+    #[test]
+    fn test_an_account_at_its_weekly_limit_yields_to_accounts_with_no_data() {
+        let exhausted = candidate_with_window(
+            "exhausted",
+            WindowKind::Weekly,
+            weekly_at_limit(
+                Duration::days(2) + Duration::hours(22),
+                Duration::minutes(12),
+            ),
+        );
+        let unknown: Vec<AccountCandidate> =
+            (1..=3).map(|n| cand(&format!("no-data-{n}"), 0)).collect();
+        for position in 0..=unknown.len() {
+            let mut candidates = unknown.clone();
+            candidates.insert(position, exhausted.clone());
+            for preferred in 0..candidates.len() {
+                let picked = pick_one(&candidates, preferred);
+                assert!(
+                    picked.as_deref().is_some_and(|name| name.starts_with("no-data-")),
+                    "exhausted at {position}, rotation hint on {preferred}: picked {picked:?}"
+                );
+            }
+        }
+
+        // A spent weekly quota is the least weekly pressure there is, never
+        // the neutral "no telemetry" value: it scores below a 90 % used week.
+        let weights = PolicyWeights::default();
+        let spent = weekly_pressure_score(exhausted.limits.weekly.as_ref(), &weights, now());
+        let ninety = weekly_pressure_score(
+            Some(&percent_only(
+                90,
+                604_800,
+                now() + Duration::days(2) + Duration::hours(22),
+            )),
+            &weights,
+            now(),
+        );
+        assert!(
+            spent < 0.0 && spent <= ninety,
+            "spent {spent}, 90 % {ninety}"
+        );
+    }
+
+    /// FC10: when every candidate is at a limit, selection still answers (a
+    /// launch is not refused for it), and it answers with the account whose
+    /// limit lifts first. A limit whose reset has passed holds nothing.
+    #[test]
+    fn test_when_every_account_is_at_a_limit_the_one_that_resets_first_is_chosen() {
+        let late = candidate_with_window(
+            "resets-late",
+            WindowKind::Weekly,
+            weekly_at_limit(Duration::days(5), Duration::minutes(1)),
+        );
+        let soon = candidate_with_window(
+            "resets-soon",
+            WindowKind::Weekly,
+            weekly_at_limit(Duration::hours(3), Duration::minutes(1)),
+        );
+        for preferred in 0..2 {
+            assert_eq!(
+                pick_one(&[late.clone(), soon.clone()], preferred).as_deref(),
+                Some("resets-soon")
+            );
+            assert_eq!(
+                pick_one(&[soon.clone(), late.clone()], preferred).as_deref(),
+                Some("resets-soon")
+            );
+        }
+
+        // Reset an hour ago, observed before it: rolled over, a candidate.
+        let rolled_over = candidate_with_window(
+            "rolled-over",
+            WindowKind::Weekly,
+            RateLimitInfo {
+                observed_at: now() - Duration::days(2),
+                ..percent_only(100, 604_800, now() - Duration::hours(1))
+            },
+        );
+        assert_eq!(
+            pick_one(&[late, rolled_over], 0).as_deref(),
+            Some("rolled-over")
+        );
+    }
+
+    // ----- AL52: AL48-SEL, an absent 5-hour limit -----
+
+    /// The weekly window every AL52 fixture shares: 30 % used, a week long,
+    /// resetting in four days.
+    fn al52_weekly() -> RateLimitInfo {
+        percent_only(30, 604_800, now() + Duration::days(4))
+    }
+
+    /// A candidate of `name` whose windows are `five_hour` (the account-wide
+    /// `rolling_5h` row, when given) and `weekly`, with the 5-hour state
+    /// `state` (`None` leaves it unseeded: `unknown`), through the in-memory
+    /// [`LimitSnapshotSource`].
+    fn al52_candidate(
+        name: &str,
+        five_hour: Option<RateLimitInfo>,
+        weekly: Option<RateLimitInfo>,
+        state: Option<ah_account_limits::FiveHourLimitState>,
+        concurrent: u32,
+    ) -> AccountCandidate {
+        let account = active_account(name);
+        let mut source = InMemoryLimitSnapshots::new();
+        if let Some(reading) = five_hour {
+            source = source.with_window(account.agent, name, WindowKind::Rolling5h, reading);
+        }
+        if let Some(reading) = weekly {
+            source = source.with_window(account.agent, name, WindowKind::Weekly, reading);
+        }
+        if let Some(state) = state {
+            source = source.with_five_hour_limit(account.agent, name, state);
+        }
+        AccountCandidate {
+            limits: source.account_limits(&account),
+            account,
+            concurrent_sessions: concurrent,
+        }
+    }
+
+    /// AL48-SEL clause 4 (`specs/Credentials-Management.md` § AL48-SEL): an
+    /// absent account's superseded 95 % `rolling_5h` row is not read. Its
+    /// `five_hour_risk` is 0, even under load; its score equals the score of
+    /// the same account with no 5-hour window and no load; and it ranks above
+    /// a present account at 95 % with the same weekly window. Falsified by
+    /// `five_hour_risk_score` reading the superseded row.
+    #[test]
+    fn test_al52_an_absent_five_hour_limit_has_no_five_hour_risk() {
+        use ah_account_limits::FiveHourLimitState::{Absent, Present};
+        let weights = PolicyWeights::default();
+        let stale = percent_only(95, 18_000, now() + Duration::hours(2));
+        let absent = al52_candidate(
+            "al52-absent",
+            Some(stale.clone()),
+            Some(al52_weekly()),
+            Some(Absent),
+            1,
+        );
+        let present = al52_candidate(
+            "al52-present",
+            Some(stale),
+            Some(al52_weekly()),
+            Some(Present),
+            1,
+        );
+        let bare = al52_candidate("al52-absent", None, Some(al52_weekly()), None, 0);
+
+        assert_eq!(five_hour_risk_score(&absent, &weights), 0.0);
+        assert!(five_hour_risk_score(&present, &weights) > 0.0);
+        let score = |candidate: &AccountCandidate| {
+            score_account(candidate, &weights, now(), None, 0).expect("a candidate")
+        };
+        assert_eq!(score(&absent), score(&bare));
+        assert!(
+            score(&absent) > score(&present),
+            "absent {} present {}",
+            score(&absent),
+            score(&present)
+        );
+        // Wherever it sits and whoever holds the rotation hint.
+        for preferred in 0..2 {
+            assert_eq!(
+                pick_one(&[present.clone(), absent.clone()], preferred).as_deref(),
+                Some("al52-absent")
+            );
+            assert_eq!(
+                pick_one(&[absent.clone(), present.clone()], preferred).as_deref(),
+                Some("al52-absent")
+            );
+        }
+    }
+
+    /// AL48-SEL clause 4: the superseded row is no held limit. An absent
+    /// account whose `rolling_5h` row is `limited` (100 %, reset two hours
+    /// ahead) is a candidate and is chosen over a free present account; the
+    /// same account with its weekly window held is excluded until that
+    /// reset, and a candidate again after it. Falsified by `limited_until`
+    /// keeping the superseded row.
+    #[test]
+    fn test_al52_a_superseded_held_five_hour_row_excludes_nothing() {
+        use ah_account_limits::FiveHourLimitState::{Absent, Present};
+        let held_five_hour = percent_only(100, 18_000, now() + Duration::hours(2));
+        let absent = al52_candidate(
+            "al52-absent",
+            Some(held_five_hour.clone()),
+            Some(al52_weekly()),
+            Some(Absent),
+            0,
+        );
+        assert_eq!(absent.limits.limited_until(now()), None);
+        let other = al52_candidate(
+            "al52-other",
+            Some(percent_only(50, 18_000, now() + Duration::hours(4))),
+            Some(al52_weekly()),
+            Some(Present),
+            0,
+        );
+        for preferred in 0..2 {
+            assert_eq!(
+                pick_one(&[other.clone(), absent.clone()], preferred).as_deref(),
+                Some("al52-absent")
+            );
+        }
+
+        // The same row held on a present account still holds it.
+        let present_held = al52_candidate(
+            "al52-present-held",
+            Some(held_five_hour.clone()),
+            Some(al52_weekly()),
+            Some(Present),
+            0,
+        );
+        assert_eq!(
+            present_held.limits.limited_until(now()),
+            Some(now() + Duration::hours(2))
+        );
+
+        // A held weekly window holds the absent account until its reset.
+        let weekly_reset = now() + Duration::days(2);
+        let weekly_held = al52_candidate(
+            "al52-absent",
+            Some(held_five_hour),
+            Some(percent_only(100, 604_800, weekly_reset)),
+            Some(Absent),
+            0,
+        );
+        assert_eq!(weekly_held.limits.limited_until(now()), Some(weekly_reset));
+        for preferred in 0..2 {
+            assert_eq!(
+                pick_one(&[weekly_held.clone(), other.clone()], preferred).as_deref(),
+                Some("al52-other")
+            );
+        }
+        assert_eq!(
+            weekly_held.limits.limited_until(weekly_reset + Duration::minutes(1)),
+            None
+        );
+    }
+
+    /// AL48-SEL clauses 2 and 3: an `absent` state never re-admits an
+    /// account that stage 1 or a held limit excludes. Each leg is an absent
+    /// account with a superseded `rolling_5h` row and a light weekly window,
+    /// the best-looking candidate there is, and is excluded all the same:
+    /// registry status `error`, in back-off, an expired credential, the
+    /// per-account cap reached (hard exclusions of `score_account`), a held
+    /// weekly window, and a reset-backed depleted account before its claim
+    /// completed (weekly window still held, banked resets on it: banked
+    /// supply is no candidate until a fresh reading shows the restored
+    /// window). A free present account at 95 % of its 5-hour window is
+    /// chosen in its place.
+    ///
+    /// Pending leg: rule 0 (`MAS-AREQ6`, the entitlement exclusion,
+    /// `not_entitled`) has no code in `ah-credentials` yet, so there is no
+    /// entitled-or-not input to set; when it lands, an absent account it
+    /// excludes is a leg here (milestone AL52 records the leg as pending).
+    ///
+    /// Falsified by the AL48-SEL branch placed before the hard exclusions
+    /// (an absent account scored whatever its status).
+    #[test]
+    fn test_al52_an_absent_state_never_readmits_an_excluded_account() {
+        use ah_account_limits::FiveHourLimitState::{Absent, Present};
+        let weights = PolicyWeights::default();
+        let attractive = || {
+            al52_candidate(
+                "al52-absent",
+                Some(percent_only(0, 18_000, now() + Duration::hours(4))),
+                Some(percent_only(5, 604_800, now() + Duration::days(1))),
+                Some(Absent),
+                0,
+            )
+        };
+        assert!(score_account(&attractive(), &weights, now(), None, 0).is_some());
+
+        let mut status_error = attractive();
+        status_error.account.status = AccountStatus::Error;
+        let mut backoff = attractive();
+        backoff.account.telemetry.next_verify_after = Some(now() + Duration::minutes(10));
+        let mut expired = attractive();
+        expired.account.telemetry.expires_at = Some(now() - Duration::seconds(1));
+        let mut at_cap = attractive();
+        at_cap.concurrent_sessions = weights.max_concurrent_per_account;
+        for (leg, candidate) in [
+            ("status error", &status_error),
+            ("back-off", &backoff),
+            ("expired", &expired),
+            ("per-account cap", &at_cap),
+        ] {
+            assert_eq!(
+                score_account(candidate, &weights, now(), None, 0),
+                None,
+                "{leg}: an absent state re-admitted a hard-excluded account"
+            );
+        }
+
+        let weekly_held = al52_candidate(
+            "al52-absent",
+            Some(percent_only(0, 18_000, now() + Duration::hours(4))),
+            Some(percent_only(100, 604_800, now() + Duration::days(1))),
+            Some(Absent),
+            0,
+        );
+        let mut reset_backed = weekly_held.clone();
+        if let Some(weekly) = reset_backed.limits.weekly.as_mut() {
+            weekly.available_resets = 2;
+        }
+        let free_present = al52_candidate(
+            "al52-free-present",
+            Some(percent_only(95, 18_000, now() + Duration::hours(4))),
+            Some(al52_weekly()),
+            Some(Present),
+            0,
+        );
+        for (leg, candidate) in [
+            ("status error", status_error),
+            ("back-off", backoff),
+            ("expired", expired),
+            ("per-account cap", at_cap),
+            ("held weekly window", weekly_held),
+            ("reset-backed depleted, claim not completed", reset_backed),
+        ] {
+            for preferred in 0..2 {
+                assert_eq!(
+                    pick_one(&[candidate.clone(), free_present.clone()], preferred).as_deref(),
+                    Some("al52-free-present"),
+                    "{leg}, rotation hint on {preferred}"
+                );
+            }
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
+
+        /// AL48-SEL row 1 and clause 5: `unknown` (no evidence, or signals
+        /// that disagree, which both read as the one `unknown` state here)
+        /// and `present` give exactly the scores and assignments of the
+        /// 5-hour state left at its default, whatever the windows, loads and
+        /// rotation hint. Falsified by `unknown` read as `absent`.
+        #[test]
+        fn test_al52_unknown_reads_exactly_as_before_al48(
+            accounts in proptest::collection::vec(
+                (
+                    proptest::option::of((0u8..=100, -3i64..6)),
+                    proptest::option::of((0u8..=100, -2i64..8)),
+                    0u32..3,
+                    proptest::bool::ANY,
+                ),
+                1..4,
+            ),
+            slots in 1usize..4,
+            preferred in 0usize..4,
+        ) {
+            use ah_account_limits::FiveHourLimitState::{Present, Unknown};
+            let weights = PolicyWeights::default();
+            let build = |state_of: &dyn Fn(bool) -> Option<ah_account_limits::FiveHourLimitState>| {
+                accounts
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (five_hour, weekly, load, present))| {
+                        al52_candidate(
+                            &format!("al52-prop-{index}"),
+                            five_hour.map(|(used, hours)| {
+                                percent_only(used, 18_000, now() + Duration::hours(hours))
+                            }),
+                            weekly.map(|(used, days)| {
+                                percent_only(used, 604_800, now() + Duration::days(days))
+                            }),
+                            state_of(*present),
+                            *load,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let before = build(&|_| None);
+            let stated = build(&|present| Some(if present { Present } else { Unknown }));
+            for (index, (old, new)) in before.iter().zip(&stated).enumerate() {
+                proptest::prop_assert_eq!(
+                    score_account(old, &weights, now(), Some(preferred), index),
+                    score_account(new, &weights, now(), Some(preferred), index)
+                );
+                proptest::prop_assert_eq!(
+                    old.limits.limited_until(now()),
+                    new.limits.limited_until(now())
+                );
+            }
+            let mut rotation = RotationState::new();
+            rotation.set_index(&AgentSoftware::Claude, preferred);
+            let assign = |candidates: &[AccountCandidate]| {
+                select_assignments(
+                    candidates,
+                    slots,
+                    &weights,
+                    &rotation,
+                    &AgentSoftware::Claude,
+                    now(),
+                )
+            };
+            proptest::prop_assert_eq!(assign(&before), assign(&stated));
         }
     }
 }

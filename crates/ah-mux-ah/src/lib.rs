@@ -36,6 +36,7 @@
 //!         └── Pane E [PTY + TerminalState]
 //! ```
 
+pub mod cursor;
 pub mod layout;
 pub mod overlay;
 pub mod pane;
@@ -395,6 +396,24 @@ impl AhMultiplexer {
         Ok(())
     }
 
+    /// Replace the process of the pane `pane_id`, in whichever tab holds it,
+    /// in place ([`AhPane::respawn`]): the native multiplexer's respawn,
+    /// which the `Multiplexer` trait cannot offer through `&self`.
+    pub fn respawn_pane(
+        &mut self,
+        pane_id: &str,
+        command: Option<&str>,
+        cwd: Option<&Path>,
+        env: Option<&[(&str, &str)]>,
+    ) -> Result<(), AhMuxError> {
+        for tab in self.tabs.values_mut() {
+            if tab.respawn_pane(pane_id, command, cwd, env)? {
+                return Ok(());
+            }
+        }
+        Err(AhMuxError::PaneNotFound(pane_id.to_string()))
+    }
+
     /// Send a key event to the focused pane
     pub fn send_key(&mut self, key: &crossterm::event::KeyEvent) -> Result<(), AhMuxError> {
         let tab = self.active_tab_mut().ok_or(AhMuxError::NoActiveTab)?;
@@ -538,6 +557,20 @@ impl Multiplexer for AhMultiplexer {
         // Can't mutate self here
         Err(MuxError::NotAvailable(
             "Use AhMultiplexer::write_to_focused() directly for mutable operations",
+        ))
+    }
+
+    fn respawn_pane(
+        &self,
+        _pane: &ah_mux_core::PaneId,
+        _cmd: &str,
+        _opts: &CommandOptions,
+    ) -> Result<(), MuxError> {
+        // Can't mutate self here. The native multiplexer can respawn in place;
+        // a caller holding it as `dyn Multiplexer` must not take this for
+        // "no respawn, reopen in a new window".
+        Err(MuxError::NotAvailable(
+            "Use AhMultiplexer::respawn_pane() directly for mutable operations",
         ))
     }
 

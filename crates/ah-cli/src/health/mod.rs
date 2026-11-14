@@ -8,12 +8,25 @@ pub(crate) mod agents;
 mod browser_profiles;
 mod caches;
 pub(crate) use agent_browser_profiles_utils::cookie_check;
+pub(crate) mod checks;
 mod credentials;
+mod daemon_check;
+mod daemon_fix;
+pub(crate) mod desktop_check;
 mod environment;
 mod formatters;
 mod fs_snapshot;
+pub(crate) mod grant_fix;
+pub(crate) mod grants;
+mod key_custody;
+#[cfg(unix)]
+mod leaks;
 mod local_state;
+mod proxy_check;
 pub mod proxy_trust;
+mod screen_capture;
+#[cfg(debug_assertions)]
+pub(crate) mod scripted_grants;
 mod self_test;
 pub mod starting_points;
 pub(crate) mod terminal;
@@ -23,12 +36,19 @@ pub use self_test::{SelfTestReport, run_self_test};
 
 use crate::SubcommandOverrides;
 use crate::tui::FsSnapshotsType;
+use ah_core::desktop_input::Grant;
 use ah_local_db::Database;
 use anyhow::Context;
 use clap::Args;
 use formatters::{JsonFormatter, StyledFormatter};
 use std::path::PathBuf;
 use tracing::{info, warn};
+
+/// `--checks` value validator: an id list or `all` (clap reports the error with
+/// exit status 2).
+fn parse_checks_arg(value: &str) -> Result<String, String> {
+    checks::parse_selection(value).map(|_| value.to_string())
+}
 
 /// Agent credential checking level
 #[derive(Clone, Debug, clap::ValueEnum)]
@@ -136,6 +156,27 @@ pub struct HealthArgs {
     )]
     pub(crate) proxy_state_dir: Option<PathBuf>,
 
+    /// Skip the desktop automation check (the `desktop_automation` section).
+    ///
+    /// The check reads the desktop grants from the Agent Harbor daemon (macOS)
+    /// or reports the platform's capabilities (Linux). It is on by default
+    /// (`specs/CLI/repo.md` § "Check registry and issues", decision D3).
+    #[arg(long = "skip-desktop", help = "Skip the desktop automation checks")]
+    pub(crate) skip_desktop: bool,
+
+    /// Run only the named registry checks and print their issues.
+    ///
+    /// Each id is `desktop`, `daemon` or `proxy-trust`; `all` runs every check.
+    /// With `--json` the output is `{schemaVersion, checks, issues}` and nothing
+    /// else, so a caller that needs only the issues receives no account data.
+    #[arg(
+        long = "checks",
+        value_name = "ID,...|all",
+        value_parser = parse_checks_arg,
+        help = "Run only the named checks (desktop, daemon, proxy-trust, or all) and print their issues"
+    )]
+    pub(crate) checks: Option<String>,
+
     /// A health subcommand.
     #[command(subcommand)]
     pub(crate) command: Option<HealthCommand>,
@@ -148,9 +189,48 @@ pub enum HealthCommand {
     /// custody of their private keys, explaining each change and asking
     /// before making it (`specs/CLI/repo.md` § ah health fix-proxy-trust).
     FixProxyTrust(proxy_trust::FixProxyTrustArgs),
+    /// macOS: ask the Agent Harbor daemon to raise the Accessibility prompt, so
+    /// the grant is given to Agent Harbor (`specs/CLI/repo.md` § ah health
+    /// fix-accessibility). Not applicable elsewhere.
+    FixAccessibility(grant_fix::FixGrantArgs),
+    /// macOS: ask the Agent Harbor daemon to raise the Screen Recording request
+    /// (`specs/CLI/repo.md` § ah health fix-screen-recording). Not applicable
+    /// elsewhere.
+    FixScreenRecording(grant_fix::FixGrantArgs),
+    /// Restart the Agent Harbor daemon from this build, replacing a daemon of
+    /// another build or one that is not eligible for the desktop grants
+    /// (`specs/CLI/repo.md` § ah health fix-daemon, decision D4).
+    FixDaemon(daemon_fix::FixDaemonArgs),
+}
+
+/// Run one `ah health` subcommand and exit with its status when it is not `0`.
+async fn run_health_command(command: HealthCommand) -> anyhow::Result<()> {
+    let code = match command {
+        HealthCommand::FixProxyTrust(args) => proxy_trust::run_fix_proxy_trust(args).await?,
+        HealthCommand::FixAccessibility(args) => {
+            grant_fix::run_command(Grant::Accessibility, &args).await?
+        }
+        HealthCommand::FixScreenRecording(args) => {
+            grant_fix::run_command(Grant::ScreenRecording, &args).await?
+        }
+        HealthCommand::FixDaemon(args) => daemon_fix::run_command(&args).await?,
+    };
+    if code != 0 {
+        std::process::exit(code);
+    }
+    Ok(())
 }
 
 impl HealthArgs {
+    /// The registry context for this run: the grant service and the daemon's
+    /// PID file, which the desktop and daemon checks read.
+    fn health_context(&self) -> checks::HealthContext {
+        let pid_file = crate::daemon::resolve_active_pid_file_path();
+        let control_sock = crate::daemon::resolve_control_socket_path(None);
+        let grants = grants::grant_service_for_process(&pid_file, &control_sock);
+        checks::HealthContext::new(grants, pid_file, self.proxy_state_dir.clone())
+    }
+
     /// Run the health check command.
     ///
     /// The `fs_snapshots` parameter is the global `--fs-snapshots` CLI flag. When set to a
@@ -158,11 +238,28 @@ impl HealthArgs {
     /// of running the auto-detection scoring algorithm. When `None` or `Auto`, auto-detection
     /// is used (the default).
     pub async fn run(self, fs_snapshots: Option<FsSnapshotsType>) -> anyhow::Result<()> {
-        // `ah health fix-proxy-trust` (RLP-AREQ4).
-        if let Some(HealthCommand::FixProxyTrust(args)) = self.command {
-            let code = proxy_trust::run_fix_proxy_trust(args).await?;
-            if code != 0 {
-                std::process::exit(code);
+        // `ah health fix-*` subcommands: proxy trust (RLP-AREQ4), the desktop
+        // grants (GA8) and the daemon (GA8, D4).
+        if let Some(command) = self.command {
+            return run_health_command(command).await;
+        }
+
+        // `ah health --checks <ids>`: only the named registry checks, and their
+        // issues. Read-only, and the exit status is unaffected by the issues.
+        if let Some(selection) = &self.checks {
+            let ids = checks::parse_selection(selection).map_err(anyhow::Error::msg)?;
+            let ctx = self.health_context();
+            let reports = checks::run_checks(&ids, &ctx).await;
+            if self.json {
+                #[allow(clippy::disallowed_methods)] // JSON output on stdout by design
+                {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&checks::checks_json(&reports))?
+                    );
+                }
+            } else {
+                print!("{}", checks::format_checks_human(&reports));
             }
             return Ok(());
         }
@@ -246,11 +343,55 @@ impl HealthArgs {
         // every migration root. Constants of this binary; opens no store.
         let local_state = local_state::collect();
 
+        // Key custody (SDS21): the active Tier-1/Tier-2 protection level and
+        // the read budget it tightens to. Reads only presence markers; never
+        // touches a key.
+        let key_custody = key_custody::collect();
+
+        // Screen capture (SDS27): which OS gate applies to silent screen
+        // capture on this host (TCC, a Wayland portal, or none). Reads only the
+        // session environment and installed portal service files; never the
+        // display or the session bus.
+        let screen_capture = screen_capture::collect();
+
+        // Leaked resources: ZFS objects that outlived their owner and
+        // sandboxes whose launcher is gone — the leak GC's own selection,
+        // read-only (`specs/Task-Resource-Management.md` § "Owner death and
+        // the leak GC").
+        #[cfg(unix)]
+        let leaks_report = leaks::collect().await;
+
+        // Executor-Enrollment §3.1.1: whether the account agent sessions run
+        // as here can become root, and so read an executor identity key on this
+        // host. Informational, never fatal to the exit status.
+        let session_root =
+            tokio::task::spawn_blocking(crate::server::session_root_probe::probe_session_root)
+                .await
+                .unwrap_or_else(|error| {
+                    ah_domain_types::executor_features::session_root::SessionRootReport::unknown(
+                        None,
+                        format!("the probe did not complete: {error}"),
+                    )
+                });
+
         // Proxy trust (RLP-AREQ4): reported, never fatal to the exit status.
-        let proxy_trust_checks = proxy_trust::collect_for_health(self.proxy_state_dir.clone());
-        if let Err(error) = &proxy_trust_checks {
+        // The registry shares this one collection (`HealthContext::proxy_trust`).
+        let ctx = self.health_context();
+        let proxy_trust_checks = ctx.proxy_trust();
+        if let Err(error) = proxy_trust_checks {
             warn!(error = %error, "the proxy trust checks could not run");
         }
+
+        // The registry (HLTH-AREQ1): the desktop check (unless --skip-desktop,
+        // D3), the daemon check and the proxy trust check. Their issues are
+        // additive; the exit status is unchanged.
+        let registry_reports =
+            checks::run_checks(&checks::default_selection(self.skip_desktop), &ctx).await;
+        let issues = checks::issues(&registry_reports);
+        let desktop_section = registry_reports
+            .iter()
+            .find(|report| report.id == "desktop")
+            .and_then(|report| report.section.clone());
 
         // Determine credential display and exit behavior based on check level
         let (show_credentials, exit_on_auth_failures) = match self.check_agent_credentials {
@@ -307,11 +448,35 @@ impl HealthArgs {
                     serde_json::to_value(&local_state).unwrap_or_default(),
                 );
                 map.insert(
+                    "key_custody".to_string(),
+                    serde_json::to_value(&key_custody).unwrap_or_default(),
+                );
+                map.insert(
+                    "screen_capture".to_string(),
+                    serde_json::to_value(&screen_capture).unwrap_or_default(),
+                );
+                map.insert(
+                    "session_root".to_string(),
+                    serde_json::to_value(&session_root).unwrap_or_default(),
+                );
+                #[cfg(unix)]
+                map.insert(
+                    "leaks".to_string(),
+                    serde_json::to_value(&leaks_report).unwrap_or_default(),
+                );
+                map.insert(
                     "proxy_trust".to_string(),
-                    match &proxy_trust_checks {
+                    match proxy_trust_checks {
                         Ok(checks) => serde_json::to_value(checks).unwrap_or_default(),
-                        Err(error) => serde_json::json!({ "error": error.to_string() }),
+                        Err(error) => serde_json::json!({ "error": error }),
                     },
+                );
+                if let Some(section) = &desktop_section {
+                    map.insert("desktop_automation".to_string(), section.clone());
+                }
+                map.insert(
+                    "issues".to_string(),
+                    serde_json::to_value(&issues).unwrap_or_default(),
                 );
             }
             println!("{}", serde_json::to_string_pretty(&report)?);
@@ -350,10 +515,25 @@ impl HealthArgs {
             }
             print!("{}", environment::format_human(&environment_caps));
             print!("{}", local_state::format_human(&local_state));
-            match &proxy_trust_checks {
+            print!("{}", key_custody::format_human(&key_custody));
+            print!("{}", screen_capture::format_human(&screen_capture));
+            print!(
+                "{}",
+                crate::server::session_root_probe::format_human(&session_root)
+            );
+            #[cfg(unix)]
+            print!("{}", leaks::format_human(&leaks_report));
+            match proxy_trust_checks {
                 Ok(checks) => print!("{}", proxy_trust::format_human(checks)),
                 Err(error) => println!("\nProxy trust: could not be checked: {error}"),
             }
+            if let Some(section) = &desktop_section {
+                print!(
+                    "{}",
+                    crate::use_cmd::desktop::doctor::format_capability_section(section)
+                );
+            }
+            print!("{}", checks::format_issues_human(&issues));
             if let Some(doctor_health) = &browser_doctor_health {
                 print!(
                     "{}",

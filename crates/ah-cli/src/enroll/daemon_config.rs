@@ -3,7 +3,7 @@
 
 //! `$STATE/agent-harbor/enrollment-daemon/config.toml` — the persistent
 //! daemon-side configuration knobs set via
-//! `ah enroll daemon set --idle-shutdown <Ns|never>` (LR1).
+//! `ah login service set --idle-shutdown <Ns|never>` (LR1).
 //!
 //! This is a tiny TOML file the enrollment-daemon reads at startup to
 //! decide whether the LR1 idle-shutdown ticker is armed. The file is

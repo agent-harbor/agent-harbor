@@ -1,0 +1,139 @@
+#+TITLE: Activity View Fidelity Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: AF-M1 harness with failing checklist tests for the two existing Claude/Codex captures, then AF-M2 sub-agents
+  :last_updated: 2026-11-05
+  :current_milestone: AF-M0
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: No information the native TUI shows is lost by the activity views, and the golden tests prove it
+  :related_specs: [[file:../specs/Activity-View-Fidelity.md][Activity-View-Fidelity]], [[file:../specs/Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD]], [[file:../specs/WebUI-PRD.md][WebUI-PRD]], [[file:../specs/Scenario-Format.md][Scenario-Format]]
+  :END:
+
+  Operator request R19 (2026-11-05). Areqs: AFID-AREQ1..7 in
+  [[file:../specs/Activity-View-Fidelity.md][Activity-View-Fidelity.md]] (all =[status:proposed]= until a human confirms
+  the wording). Evidence: [[file:../docs/audits/Activity-View-Fidelity-Audit-2026-11-05.md][the audit]].
+
+  Rules for every milestone: the failing tests land first and are shown failing
+  before the fix; a separate adversarial reviewer reviews each milestone; work
+  lands on =agents=. A fix is proven by reverting it and watching its test
+  fail. Scenarios live in =tests/scenarios/activity-fidelity/<agent>/<state>.yaml=
+  with =<state>.checklist.yaml= beside them; real-agent captures are frozen
+  =.ahr= files under =crates/ah-tui/tests/fixtures/activity_fidelity/=.
+  Order follows what the operator sees most: sub-agents, long output, questions.
+
+* Milestones
+
+** AF-M0: Spec and audit
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on:
+   :complexity: low
+   :END:
+*** Deliverables
+    - Audit document, AFID areqs, per-state design, this plan.
+*** Verification
+    - Human confirmation of the areq wording (cannot be done by an agent).
+
+** AF-M1: Checklist harness and honest goldens
+   :PROPERTIES:
+   :status: planned
+   :depends_on: AF-M0
+   :complexity: medium
+   :END:
+*** Deliverables
+    - =PreservationChecklist= loader and matcher (new module in =crates/ah-tui/tests/support/=), usable from =DualScenarioRunner= (=scenario_runner.rs:960=) without writing goldens.
+    - Missing goldens fail when =CI= is set; =UPDATE_GOLDENS= refuses when a checklist fails.
+    - Checklists for the existing =claude.ahr= and =codex.ahr= moments 1-3.
+*** Verification
+    Named tests, in =crates/ah-tui/tests/scenarios/activity_fidelity.rs=:
+    - =checklist_rejects_dropped_item= : removing an item from the activity render fails the checklist (harness self-test).
+    - =checklist_rejects_stale_native_pattern= : a pattern absent from the native screen fails.
+    - =missing_golden_fails_in_ci=.
+    - =claude_moment1_preserves=, =claude_moment2_preserves=, =claude_moment3_preserves=, =codex_moment1_preserves=, =codex_moment2_preserves=, =codex_moment3_preserves= : expected to FAIL at first (header, prompt, status line, permission mode, effort, final-reply attribution, RUNNING after finish).
+
+** AF-M2: Claude Code sub-agents
+   :PROPERTIES:
+   :status: planned
+   :depends_on: AF-M1
+   :complexity: high
+   :END:
+*** Deliverables
+    - Capture: Claude Code run with a Task sub-agent via the mock llm-api-proxy (nested tool calls, a result).
+    - TUI and WebUI cards for sub-agents: type, description, nested events attributed to the sub-agent, result, working drill-down, survive reload.
+    - Coordination: =needs-input= session owns the classifier; this milestone consumes its events.
+*** Verification
+    - =claude_sub_agent_preserves= (TUI), =claude-sub-agent-preserves.test.ts= (WebUI scenario), =sub_agent_events_survive_reload=, =sub_agent_drilldown_opens_nested_events=.
+
+** AF-M3: Tool calls and long tool output
+   :PROPERTIES:
+   :status: planned
+   :depends_on: AF-M1
+   :complexity: high
+   :END:
+*** Deliverables
+    - Tool call and result joined; arguments for every tool kind; complete output behind expand; stderr distinguished; no first-line cut; viewport overflow markers (AFID-AREQ3).
+*** Verification
+    - =tool_output_200_lines_fully_reachable=, =non_shell_tool_args_preserved=, =tool_result_joins_call=, =viewport_overflow_marks_hidden_cards=, =long_line_wraps_or_marks_truncation= (TUI); WebUI equivalents =tool-call-join.test.ts=, =tool-output-expand.test.ts=; checklist =claude_long_output_preserves=, =codex_long_output_preserves=.
+    - Update/remove tests that encode lossy behaviour (3-row cap tests, "returns null" tests) in the same change, with the reason in the commit.
+
+** AF-M4: Questions and permission prompts
+   :PROPERTIES:
+   :status: planned
+   :depends_on: AF-M1
+   :complexity: high
+   :END:
+*** Deliverables
+    - Question card shows option descriptions, previews, recommended flag, multi-select, free text; permission prompt card with action detail, choices and recorded decision, in TUI and WebUI.
+*** Verification
+    - =claude_ask_user_question_preserves=, =claude_permission_prompt_preserves=, =codex_request_user_input_preserves=, =question_option_detail_rendered=, =permission_decision_recorded= and WebUI =question-card-fidelity.test.ts=.
+
+** AF-M5: Header, status line and truthful indicators
+   :PROPERTIES:
+   :status: planned
+   :depends_on: AF-M1
+   :complexity: medium
+   :END:
+*** Deliverables
+    - Session header (model, plan, cwd, version), status line (elapsed, tokens, interrupt hint), permission mode, effort; event-time timestamps instead of the literal =14:22=/=14:30=; unknown context/cost shown as unknown; user prompt and final reply attributed correctly.
+*** Verification
+    - =timestamps_come_from_events= (controlled clock), =unknown_context_not_zero_percent=, =finished_command_not_running=, =user_prompt_stays_in_timeline=, =final_reply_not_thought=, plus the AF-M1 moment tests turning green.
+
+** AF-M6: Edits and diffs, plan mode, todos, errors, compaction, idle, resume
+   :PROPERTIES:
+   :status: planned
+   :depends_on: AF-M2, AF-M3, AF-M4, AF-M5
+   :complexity: high
+   :END:
+*** Deliverables
+    - Diff hunks in EDITED cards (TUI and WebUI); plan, todo, error and status events produce cards; compaction boundary card with summary and counts; idle completion marker; resumed-session transcript parity.
+*** Verification
+    - Per state and agent, =<agent>_<state>_preserves= for edit_diff, plan_mode, todos, error, compaction, idle, resumed; WebUI cards-not-null tests replacing the "returns null" assertions.
+
+** AF-M7: Agent matrix (Codex, Gemini, OpenCode, Antigravity)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: AF-M1
+   :complexity: high
+   :END:
+*** Deliverables
+    - Frozen captures and checklists for every cell of the coverage table; dated waivers for states an agent lacks. Generation uses =NativeTuiHarnessBuilder= with the real agent binary (about 100 s per agent, output frozen once).
+*** Verification
+    - =activity_fidelity_coverage_table_complete= fails on any gap without a waiver; one =<agent>_<state>_preserves= per covered cell.
+
+** AF-M8: WebUI wire vocabulary and Electron
+   :PROPERTIES:
+   :status: planned
+   :depends_on: AF-M1
+   :complexity: medium
+   :END:
+*** Deliverables
+    - Live finding (=webui-qa=, 2026-11-05): 50 hub sessions emitted no thought or tool content events at all. First find why session-file content is not forwarded to or ingested by the hub for direct =ah-lite= sessions (owner and fix location to be determined; fix it where it lives), and cover every launcher.
+    - Then resolve the vocabulary question (wire =thought=/=tool_use=/=tool_result= vs the timeline's =thinking=/=tool_execution=) with a contract test feeding real server-serialized events to the timeline.
+    - Electron integration check of the same scenarios.
+*** Verification
+    - =hub_stream_carries_thought_and_tool_content= (a real session through the daemon; asserts content event types appear on =GET /sessions/{id}/events=).
+    - =timeline_renders_server_serialized_events= (fixtures produced by the Rust serializer, not hand-written), Playwright =activity-fidelity.spec.ts=.

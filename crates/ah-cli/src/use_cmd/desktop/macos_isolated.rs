@@ -650,9 +650,10 @@ impl CodesignRun {
 /// that says the wrong one of those sends whoever reads it to rebuild a guest
 /// that was fine.
 fn run_codesign(args: &[String]) -> Result<CodesignRun, String> {
+    use ah_process_output::ReliableOutput;
     let output = std::process::Command::new(CODESIGN)
         .args(args)
-        .output()
+        .reliable_output()
         .map_err(|e| format!("{CODESIGN} could not be run ({e}) — this host cannot verify it"))?;
     Ok(CodesignRun {
         ok: output.status.success(),
@@ -1083,34 +1084,18 @@ impl IsolatedSession {
 
 /// `last exit code = 0`, or `last exit code = 78: EX_CONFIG`.
 ///
-/// Split out so the parse is unit-testable: launchd's spelling of this line is
-/// the single point where a status can be silently misread as success.
+/// The parse is shared with `ah server autostart status`, which reads the same
+/// line for its startup service: one reading of launchd's spelling, so the two
+/// cannot disagree about a status.
 pub(crate) fn parse_last_exit_code(printed: &str) -> Option<i32> {
-    for line in printed.lines() {
-        // Must scan every line: `launchctl print` emits a hundred of them and
-        // this one is in the middle. Bailing out at the first non-matching line
-        // makes the function answer "not finished yet" forever, which is a poll
-        // that never terminates rather than a visible failure.
-        let Some(rest) = line.trim().strip_prefix("last exit code = ") else {
-            continue;
-        };
-        // `(never exited)` is what launchd prints for a job that has not run
-        // yet — explicitly not a status.
-        if rest.starts_with("(never") {
-            return None;
-        }
-        return rest
-            .split(|c: char| !c.is_ascii_digit() && c != '-')
-            .find(|s| !s.is_empty())
-            .and_then(|s| s.parse::<i32>().ok());
-    }
-    None
+    ah_core::resident::autostart::parse_launchctl_last_exit_code(printed)
 }
 
 fn launchctl(args: &[&str]) -> Result<std::process::Output> {
+    use ah_process_output::ReliableOutput;
     std::process::Command::new("/bin/launchctl")
         .args(args)
-        .output()
+        .reliable_output()
         .with_context(|| format!("run launchctl {}", args.join(" ")))
 }
 
@@ -2138,6 +2123,7 @@ mod tests {
     #[test]
     #[serial_test::parallel(env)]
     fn the_real_host_refuses_a_plain_ad_hoc_signature() {
+        use ah_process_output::ReliableOutput;
         let dir = tempfile::tempdir().unwrap();
         let bundle = stage_unsigned_bundle(dir.path());
         ad_hoc_sign(&bundle, None);
@@ -2148,7 +2134,7 @@ mod tests {
             .args(["--verify", "--strict"])
             .arg(format!("-R=identifier \"{BUNDLE_IDENTIFIER}\""))
             .arg(&bundle)
-            .output()
+            .reliable_output()
             .expect("run codesign");
         assert!(
             verified.status.success(),
@@ -2175,6 +2161,7 @@ mod tests {
     #[test]
     #[serial_test::parallel(env)]
     fn the_real_host_refuses_an_ad_hoc_signature_that_claims_a_certificate_leaf() {
+        use ah_process_output::ReliableOutput;
         let dir = tempfile::tempdir().unwrap();
         let bundle = stage_unsigned_bundle(dir.path());
         let claimed = format!("{DESIGNATED_REQUIREMENT_PREFIX}{PROVISIONED_CDHASH}\"");
@@ -2185,7 +2172,7 @@ mod tests {
         let shown = std::process::Command::new(CODESIGN)
             .args(["-d", "-r-", "--verbose=4"])
             .arg(&bundle)
-            .output()
+            .reliable_output()
             .expect("run codesign");
         let printed = String::from_utf8_lossy(&shown.stdout).into_owned();
         assert!(
@@ -2246,13 +2233,14 @@ mod tests {
     /// which is the whole reason the three tests above exist.
     #[cfg(target_os = "macos")]
     fn ad_hoc_sign(bundle: &Path, requirement: Option<&str>) {
+        use ah_process_output::ReliableOutput;
         let mut cmd = std::process::Command::new(CODESIGN);
         cmd.args(["--force", "--sign", "-", "--identifier", BUNDLE_IDENTIFIER])
             .arg("--timestamp=none");
         if let Some(requirement) = requirement {
             cmd.arg(format!("-r={requirement}"));
         }
-        let signed = cmd.arg(bundle).output().expect("run codesign");
+        let signed = cmd.arg(bundle).reliable_output().expect("run codesign");
         assert!(
             signed.status.success(),
             "ad-hoc signing failed: {}",

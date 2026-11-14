@@ -307,6 +307,7 @@ impl ProxiedSession {
             event_tx: Some(event_tx),
             request_shield_runtime: None,
             response_rehydrator: None,
+            telemetry: None,
             shield_event_tx: None,
             pattern_event_tx: None,
             allowlist: None,
@@ -316,6 +317,7 @@ impl ProxiedSession {
             capture_attribution: Default::default(),
             account_cache: Default::default(),
             monitor_bootstrap: bootstrap,
+            spend_gate: None,
             notification_injector: None,
             task_tracker: None,
             collection_mode: None,
@@ -327,6 +329,9 @@ impl ProxiedSession {
         let root = reqwest::Certificate::from_pem(ca.cert_pem.as_bytes()).expect("CA cert");
         let builder = || {
             reqwest::Client::builder()
+                // Connect straight to the local listener: an ambient HTTPS_PROXY must
+                // not intercept the client.
+                .no_proxy()
                 .use_rustls_tls()
                 .tls_built_in_root_certs(false)
                 .add_root_certificate(root.clone())
@@ -1053,8 +1058,8 @@ async fn test_unverified_or_non_streaming_agent_skips_bootstrap_cleanly() {
         "claude-code 2.1.139 is below the verified range"
     );
     assert!(
-        launcher_spec(dir.path(), AgentType::ClaudeCode, "2.1.301", None).is_none(),
-        "claude-code 2.1.301 is above the verified range"
+        launcher_spec(dir.path(), AgentType::ClaudeCode, "2.1.313", None).is_none(),
+        "claude-code 2.1.313 is above the verified range"
     );
     assert!(
         launcher_spec(dir.path(), AgentType::Codex, "0.162.1", None).is_none(),
@@ -1075,7 +1080,7 @@ async fn test_unverified_or_non_streaming_agent_skips_bootstrap_cleanly() {
             "the requesting agent reports a version outside the range",
             Some(verified()),
             first_turn(true, main_loop_tools(Some(monitor_tool(true)))),
-            claude_user_agent("2.1.301"),
+            claude_user_agent("2.1.313"),
         ),
         (
             "the request does not declare the stream-watching tool",
@@ -1449,6 +1454,7 @@ async fn test_managed_proxy_session_is_bootstrapped() {
                     base_url: format!("http://{}", upstream.addr),
                     headers: HashMap::from([("x-api-key".into(), "sk-ant-upstream".into())]),
                     auth_mode: Default::default(),
+                    cloaking: false,
                     browser_backend: None,
                 },
                 alternate_credentials: vec![],
@@ -1782,6 +1788,7 @@ async fn test_managed_proxy_consults_each_sessions_own_organization() {
                         base_url: format!("http://{}", upstream.addr),
                         headers: HashMap::from([("x-api-key".into(), "sk-ant-upstream".into())]),
                         auth_mode: Default::default(),
+                        cloaking: false,
                         browser_backend: None,
                     },
                     alternate_credentials: vec![],

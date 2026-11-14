@@ -866,6 +866,7 @@ fn workflow_task_request(
         )),
         sub_session_launch,
         priority: None,
+        allowed_tools: None,
     }
 }
 
@@ -1074,8 +1075,10 @@ impl ExecArgs {
             script_path = direct.to_path_buf();
         }
 
+        // On the blocking pool: the lookup probes each runtime it finds.
         let node_cmd =
-            ah_core::nodejs_interpreter::find_nodejs_interpreter(&NodejsInterpreter::Auto)
+            ah_core::nodejs_interpreter::find_nodejs_interpreter_async(&NodejsInterpreter::Auto)
+                .await
                 .context("Failed to resolve NodeJS interpreter")?;
 
         // Stand up a daemon unless the workflow will not reach the SDK. Both

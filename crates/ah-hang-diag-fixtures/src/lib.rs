@@ -22,6 +22,7 @@
 //! | `hang_futex_wait` | Futex wait that never wakes (Linux only) |
 //! | `progress_compile` | Simulated compile: writes to file periodically |
 //! | `progress_download` | Simulated download: network activity simulation |
+//! | `progress_tmpfs_write` | Steady writes into one open file (`/dev/shm`), or with `--pipe` into a pipe |
 //!
 //! # Ready Signaling Protocol
 //!
@@ -83,6 +84,7 @@ pub const FIXTURE_NAMES: &[&str] = &[
     "hang_futex_wait",
     "progress_compile",
     "progress_download",
+    "progress_tmpfs_write",
 ];
 
 /// Returns the path to a fixture binary.
@@ -320,7 +322,8 @@ mod tests {
     #[test]
     fn test_fixture_names_count() {
         // Verify we have exactly 10 fixtures
-        assert_eq!(FIXTURE_NAMES.len(), 10);
+        assert!(FIXTURE_NAMES.contains(&"progress_tmpfs_write"));
+        assert_eq!(FIXTURE_NAMES.len(), 11);
     }
 
     #[test]

@@ -42,8 +42,17 @@
 //! Both deliberately request [`ProcessRefreshKind::new()`], which still yields
 //! PID, parent PID, start time and status while skipping the CPU, memory, disk
 //! and executable-path lookups a `System::new_all()` would perform per process.
+//!
+//! Even so a full scan reads every process on the host (one `sysctl` per
+//! process), so it grows with the machine, and a watchdog that repeated it
+//! every tick for every tree it guards held an agent wrapper at a core on a
+//! busy host. Only the paths that go on to *signal* need the table. Observing
+//! a tree — [`walk_descendants`] — asks the kernel for the children of the
+//! processes it already knows (`proc_listchildpids`) and identifies each with
+//! `proc_pidinfo`, which costs the size of the tree, not of the machine.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use nix::sys::signal::Signal;
 use nix::unistd::Pid;
@@ -68,6 +77,17 @@ pub struct ProcessIdentity {
     pub depth: usize,
 }
 
+/// How many full process-table scans [`ProcessTable::capture`] has made in this
+/// process. A diagnostic: it lets a test, or a status line, prove that a
+/// periodic observer is not rescanning the machine.
+static TABLE_SCANS: AtomicU64 = AtomicU64::new(0);
+
+/// The number of full process-table scans this process has made so far.
+#[must_use]
+pub fn process_table_scans() -> u64 {
+    TABLE_SCANS.load(Ordering::Relaxed)
+}
+
 /// A point-in-time view of the process table.
 ///
 /// Held explicitly rather than re-captured per lookup so that a tree walk sees
@@ -90,6 +110,7 @@ impl ProcessTable {
     /// Capture the full process table.
     #[must_use]
     pub fn capture() -> Self {
+        TABLE_SCANS.fetch_add(1, Ordering::Relaxed);
         let mut system = System::new();
         system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::new());
 
@@ -224,6 +245,124 @@ impl ProcessTable {
         sort_deepest_first(&mut identities);
         identities
     }
+}
+
+/// The start time of `pid` (`proc_pidinfo`, `pbi_start_tvsec`: the value
+/// `sysinfo` reports) if it names a live, non-zombie process. One syscall for
+/// one process; see the module docs.
+fn live_start_time(pid: u32) -> Option<u64> {
+    live_start_and_parent(pid).map(|(start_time, _)| start_time)
+}
+
+/// [`live_start_time`] with the parent PID the kernel reports for `pid`.
+fn live_start_and_parent(pid: u32) -> Option<(u64, u32)> {
+    let raw = libc::pid_t::try_from(pid).ok()?;
+    // SAFETY: proc_bsdinfo is plain data, and zeroed is a valid value of it.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: the buffer is a proc_bsdinfo of exactly `size` bytes.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            raw,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            std::ptr::addr_of_mut!(info).cast(),
+            size,
+        )
+    };
+    (written == size && info.pbi_status != libc::SZOMB)
+        .then_some((info.pbi_start_tvsec, info.pbi_ppid))
+}
+
+/// The direct children of `pid` (`proc_listchildpids`, libproc.h), which
+/// answers the number of PIDs it wrote. The buffer grows while it comes back
+/// full, so a wide parent is listed whole.
+fn child_pids(pid: u32) -> Vec<u32> {
+    let Ok(raw) = libc::pid_t::try_from(pid) else {
+        return Vec::new();
+    };
+    let mut capacity = 16usize;
+    loop {
+        let mut pids: Vec<libc::pid_t> = vec![0; capacity];
+        let bytes = (capacity * std::mem::size_of::<libc::pid_t>()) as libc::c_int;
+        // SAFETY: the buffer holds `capacity` PIDs, `bytes` bytes.
+        let count = unsafe { libc::proc_listchildpids(raw, pids.as_mut_ptr().cast(), bytes) };
+        let Ok(count) = usize::try_from(count) else {
+            return Vec::new();
+        };
+        if count < capacity || capacity >= 1 << 16 {
+            pids.truncate(count.min(capacity));
+            return pids.into_iter().filter_map(|pid| u32::try_from(pid).ok()).collect();
+        }
+        capacity *= 2;
+    }
+}
+
+/// Whether `identity` still names the exact process it was captured from,
+/// asked of the kernel about that one process rather than of a table.
+#[must_use]
+pub fn is_current_now(identity: &ProcessIdentity) -> bool {
+    is_signallable_pid(identity.pid) && live_start_time(identity.pid) == Some(identity.start_time)
+}
+
+/// [`ProcessTable::descendants_of_all`] without the table: every root in
+/// `roots` that is still the process it was captured as, plus everything
+/// reachable from them by PPID links, deepest-first and without duplicates.
+///
+/// Asks the kernel for the children of each process found, so the cost is the
+/// size of the tree (a few syscalls per member), not of the machine. The
+/// result is a walk of live links as they are read, not one snapshot, which
+/// is the right trade for an observer that only ever adds to what it knows;
+/// anything about to be *signalled* is re-checked against its identity first
+/// ([`signal_identity`]).
+#[must_use]
+pub fn walk_descendants(roots: &[ProcessIdentity]) -> Vec<ProcessIdentity> {
+    let mut identities: Vec<ProcessIdentity> = Vec::new();
+    let mut seen: HashMap<u32, usize> = HashMap::new();
+    let mut frontier: Vec<(u32, u64, usize)> = Vec::new();
+
+    for root in roots {
+        if !is_current_now(root) || seen.contains_key(&root.pid) {
+            continue;
+        }
+        seen.insert(root.pid, root.depth);
+        frontier.push((root.pid, root.start_time, root.depth));
+        identities.push(root.clone());
+    }
+
+    while let Some((pid, start_time, depth)) = frontier.pop() {
+        let children = child_pids(pid);
+        // A parent that died and whose PID was reused while it was listed
+        // would hand us a stranger's children.
+        if live_start_time(pid) != Some(start_time) {
+            continue;
+        }
+        for child in children {
+            // The same guards as the table walk: PID 0 and 1 are never
+            // members, and a revisited PID would loop a racing kernel's view.
+            if !is_signallable_pid(child) || seen.contains_key(&child) {
+                continue;
+            }
+            // A child whose PID was reused since it was listed is no longer
+            // this parent's.
+            let Some((start_time, parent)) = live_start_and_parent(child) else {
+                continue;
+            };
+            if parent != pid {
+                continue;
+            }
+            seen.insert(child, depth + 1);
+            frontier.push((child, start_time, depth + 1));
+            identities.push(ProcessIdentity {
+                pid: child,
+                start_time,
+                depth: depth + 1,
+            });
+        }
+    }
+
+    sort_deepest_first(&mut identities);
+    identities
 }
 
 /// Order identities so that leaves are signalled before their parents.

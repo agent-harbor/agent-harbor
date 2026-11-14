@@ -35,6 +35,7 @@
 #![cfg(unix)]
 #![allow(clippy::disallowed_methods)] // tests write diagnostics to their logs
 
+use ah_process_output::ReliableOutput;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -51,6 +52,8 @@ use tempfile::TempDir;
 
 #[path = "common/failure_log.rs"]
 mod failure_log;
+#[path = "common/isolated_keychain.rs"]
+mod isolated_keychain;
 use failure_log::FailureLog;
 
 #[path = "common/sync_host.rs"]
@@ -142,6 +145,9 @@ impl Device {
         ] {
             std::fs::create_dir_all(dir).expect("mkdir");
         }
+        // macOS keeps the history key in the login Keychain only; give this
+        // home one of its own (see the module).
+        isolated_keychain::provision(&device.home());
         std::fs::write(device.key_file(), KEY).expect("write chat history key");
         device
     }
@@ -187,7 +193,7 @@ impl Device {
     }
 
     fn run_json(&self, log: &mut FailureLog, label: &str, args: &[&str]) -> Value {
-        let output = self.command(args).output().expect("spawn ah");
+        let output = self.command(args).reliable_output().expect("spawn ah");
         log.output(label, &output);
         assert!(output.status.success(), "{label} failed (see the test log)");
         serde_json::from_slice(&output.stdout).expect("JSON output")
@@ -245,7 +251,7 @@ impl Device {
         command
             .env("AH_ELECTRON_PATH", &host.path)
             .env("WAYLAND_DISPLAY", "ah-test-wayland");
-        let output = command.output().expect("spawn ah backfill");
+        let output = command.reliable_output().expect("spawn ah backfill");
         log.output(&format!("backfill {profile}"), &output);
         let report: Value = serde_json::from_slice(&output.stdout).expect("JSON report");
         report["sweeps"][0].clone()
@@ -348,7 +354,7 @@ fn migrate(log: &mut FailureLog, dir: &Path, label: &str, args: &[&str]) -> Outp
         .arg(dir.join("migrate.sh"))
         .args(args)
         .current_dir(dir)
-        .output()
+        .reliable_output()
         .expect("run the migration script");
     log.output(label, &output);
     output
@@ -411,6 +417,19 @@ fn e2e_account_key_migration_schema_matches_a_new_store() {
         ],
     );
     assert!(applied.status.success(), "apply failed (see the test log)");
+    // The migrated store is opened by the current library once, as `ah` opens
+    // the operator's store after the procedure: the store's open adds what
+    // later milestones gave the session index (FSA5's `org_id` and
+    // `index_source_seq` and their indexes, Fleet-Session-Archive.md §4), in
+    // the order a new store has them.
+    block_on(async {
+        sqlx::any::install_default_drivers();
+        let pool = sqlx::AnyPool::connect(&format!("sqlite://{}", path_str(&migrated)))
+            .await
+            .expect("open the migrated store");
+        EncryptedChatHistoryStore::ensure_schema(&pool).await.expect("the store's open");
+        pool.close().await;
+    });
 
     // A new store, created by the real `ah`; the numbered migrations' own
     // objects (from a database the library opened without the chat history
@@ -428,7 +447,27 @@ fn e2e_account_key_migration_schema_matches_a_new_store() {
             .expect("open a database with the numbered migrations only");
         db.pool().close().await;
     });
-    let numbered = object_names(&numbered_only);
+    // The session index's tables are numbered migrations' objects since FSA5
+    // (`20261028000100_chat_history_session_index`) as well as the store's;
+    // they stay in the comparison.
+    let session_index_objects: BTreeSet<String> = [
+        "chat_history_meta",
+        "sqlite_autoindex_chat_history_meta_1",
+        "chat_sessions",
+        "sqlite_autoindex_chat_sessions_1",
+        "chat_blind_index",
+        "sqlite_autoindex_chat_blind_index_1",
+        "idx_chat_blind_index_session",
+        "idx_chat_sessions_org_updated",
+        "idx_chat_blind_index_org_token",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    let numbered: BTreeSet<String> = object_names(&numbered_only)
+        .difference(&session_index_objects)
+        .cloned()
+        .collect();
     // SDS8's conversation-model sync cursors are created by the store on
     // every open (`ah_local_db::history::HISTORY_SCHEMA_STATEMENTS`, `CREATE
     // TABLE IF NOT EXISTS`) and are no part of the account-key migration: an
@@ -461,7 +500,8 @@ fn e2e_account_key_migration_schema_matches_a_new_store() {
         created_on_open.is_subset(&object_names(&device.db_path())),
         "a new store has the tables it creates on open"
     );
-    let migrated_names = object_names(&migrated);
+    let migrated_names: BTreeSet<String> =
+        object_names(&migrated).difference(&created_on_open).cloned().collect();
     log.note(&format!(
         "new store objects: {new_names:?}\nmigrated: {migrated_names:?}"
     ));
@@ -684,7 +724,8 @@ fn write_hbr7_store(path: &Path, donor: &Path) {
     db.execute_batch(&format!(
         "INSERT INTO chat_history_meta SELECT * FROM donor.chat_history_meta;
          INSERT INTO chat_sessions ({columns}) SELECT {columns} FROM donor.chat_sessions;
-         INSERT INTO chat_blind_index SELECT * FROM donor.chat_blind_index;"
+         INSERT INTO chat_blind_index (token_hmac, token_kind, session_id) \
+             SELECT token_hmac, token_kind, session_id FROM donor.chat_blind_index;"
     ))
     .expect("copy the donor's sessions");
     db.execute("DETACH DATABASE donor", []).expect("detach");
@@ -1135,7 +1176,7 @@ fn e2e_account_key_migration_procedure_migrates_a_store_written_by_ah() {
         )
         .env("P", "chatgpt")
         .env("M", device.metadata_path("p-wrong"))
-        .output()
+        .reliable_output()
         .expect("run jq");
     assert!(jq.status.success(), "the metadata step failed");
 

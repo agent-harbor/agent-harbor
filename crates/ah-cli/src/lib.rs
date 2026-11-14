@@ -15,12 +15,18 @@ mod version;
 mod workspace_artifacts;
 pub use version::{BuildInfo, build_info, version_string};
 
+pub mod account_limits;
+pub mod accounts;
+pub mod accounts_rotate;
 pub mod acp;
 pub mod agent;
 pub mod agent_launchers;
 pub mod ask;
 pub mod ask_engine;
+pub mod attach_chrome;
+pub mod attach_screen;
 pub mod auto_answer;
+pub mod auto_answer_timing;
 pub mod autocomplete;
 pub mod branch;
 pub mod branch_context;
@@ -28,6 +34,9 @@ pub mod breakage_reports_cmd;
 pub mod browser;
 pub(crate) mod browser_engine;
 pub mod browser_guest;
+pub mod browser_handoff;
+pub mod browser_handoff_daemon;
+pub(crate) mod browser_host;
 pub(crate) mod browser_profile_lock;
 pub mod browser_profiles;
 pub mod bundle;
@@ -42,6 +51,9 @@ pub mod common_agent_flags;
 pub mod completions;
 pub mod config;
 pub mod config_commands;
+pub mod connect_retry;
+/// Whether a launch takes continuous (per-tool-call) filesystem snapshots.
+pub mod continuous_snapshots;
 pub mod credentials;
 pub mod daemon;
 pub mod data_access_cmd;
@@ -65,6 +77,10 @@ pub(crate) mod headless_sway;
 pub mod health;
 pub mod history_cmd;
 pub mod implement;
+pub mod inbox_cmd;
+pub mod layered_setting;
+/// The leak GC: periodic daemon pass and the read-only view `ah health` shows.
+pub mod leak_sweeper;
 /// The serving half shared by the capability endpoints handed into sandboxes.
 pub mod line_endpoint;
 pub mod lint;
@@ -75,6 +91,7 @@ pub mod login;
 pub mod login_acquisition;
 pub mod logout;
 pub mod manager;
+pub mod manager_session_agent;
 pub mod messages;
 pub mod milestone;
 pub(crate) mod mount_info;
@@ -84,19 +101,22 @@ pub mod onboard;
 pub mod open;
 pub(crate) mod parallel_query;
 pub mod plan;
+pub mod policy;
 pub mod predictive_echo;
 #[cfg(windows)]
 pub mod private_workload;
+pub mod proposals_cmd;
 pub(crate) mod provider_discovery;
+pub mod queue_forwarder;
 pub mod record_snapshot_cmd;
 pub mod remote;
 pub mod repo;
 pub mod research_cmd;
 pub mod rest_branch_cmd;
 pub mod rest_cli;
+pub mod resume_launch;
 pub mod review;
 pub mod role_extras;
-pub mod role_prompt;
 pub mod run_sessions;
 pub mod sandbox;
 pub mod sandbox_jobs;
@@ -114,6 +134,7 @@ pub mod session_attach;
 pub mod session_attach_placement;
 pub mod session_attach_resolve;
 pub mod session_attach_terminal;
+pub mod session_broker;
 pub mod session_cmd;
 pub mod session_cost;
 pub mod session_feature;
@@ -122,13 +143,16 @@ pub mod session_file_cmd;
 pub mod session_fork;
 pub mod session_id_resolve;
 pub mod session_import;
+pub mod session_import_upload;
 pub mod session_join;
 pub mod session_migrate_cmd;
 pub mod session_priority;
 pub mod session_progress;
 pub mod session_report;
 pub mod session_resume_archived;
+pub mod session_search_cmd;
 pub mod session_settle;
+pub mod session_traffic;
 pub mod session_watch;
 pub mod show_execution;
 pub mod snapshot_cmd;
@@ -144,6 +168,7 @@ pub mod system;
 pub mod table_utils;
 pub mod task;
 pub mod team_cmd;
+pub mod telemetry;
 pub mod test_config;
 #[cfg(test)]
 pub(crate) mod test_env;
@@ -152,16 +177,26 @@ pub(crate) mod tmux_binary;
 pub(crate) mod tool_probe;
 pub mod transport;
 pub mod tui;
+#[cfg(test)]
+pub(crate) mod unit_test_log;
+pub mod upgrade_cmd;
+pub(crate) mod upgrade_eager;
 pub mod use_cmd;
+pub mod viewer_respawn;
+pub mod viewer_upgrade;
+pub mod viewing_heartbeat;
 pub mod vm;
 pub mod voice;
 pub mod webui;
+pub mod webui_sign_in;
 pub mod workspace_cmd;
 pub mod workspace_db_layer;
 pub(crate) mod workspace_db_layer_cache;
 pub mod workspace_enrollment;
 pub mod workspace_materialize;
 pub mod workspace_migrate;
+pub mod workspace_org_chart;
+pub mod workspace_template;
 
 /// Run `f` on the stack `ah`'s own `main` parses its command line on
 /// (`ah_core::async_entrypoint::run_on_entrypoint_stack`, 16 MiB), for a
@@ -184,6 +219,22 @@ pub mod workspace_migrate;
 pub fn on_ah_main_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     ah_core::async_entrypoint::run_on_entrypoint_stack("ah-cli-test", f)
         .expect("spawn the thread a test runs the ah command tree on")
+}
+
+/// [`Cli::try_parse_from`] on [`on_ah_main_stack`]: the one-call form for a
+/// test that only needs the parsed [`Cli`] (or Clap's error) back.
+///
+/// The arguments are copied into owned `OsString`s first, so a test can pass
+/// borrowed argv (paths of its temporary directories, `format!`ed values)
+/// across to the parse thread.
+pub fn try_parse_on_ah_main_stack<I, T>(args: I) -> Result<Cli, clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString>,
+{
+    use clap::Parser as _;
+    let argv: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
+    on_ah_main_stack(move || Cli::try_parse_from(argv))
 }
 
 pub trait SubcommandOverrides {
@@ -414,12 +465,25 @@ pub enum Commands {
     Onboard(onboard::OnboardArgs),
     /// Open Agent Harbor URLs in editor integrations
     Open(open::OpenArgs),
-    /// Authenticate to the Agent Harbor platform (device flow by default)
+    /// Sign in to the Agent Harbor platform (device flow by default), or enroll
+    /// this host in a fleet unattended (`ah login --bootstrap-token-file`);
+    /// `ah login list|status|service` manage the enrollments
     Login(login::LoginArgs),
     /// Revoke the local platform session and lock the vault
     Logout(logout::LogoutArgs),
     /// Credential management commands
     Credentials(credentials::CredentialsArgs),
+    /// Add, list, show and remove provider accounts: the one front door over
+    /// `ah credentials` (`specs/Account-Onboarding.md`).
+    Accounts(accounts::AccountsArgs),
+    /// Every account's usage limits from the hub: the fleet's limit windows,
+    /// reset times, bankable resets and the age of the newest reading, in the
+    /// WebUI dashboard's columns and order (`specs/CLI/account-limits.md`).
+    #[command(override_usage = "ah account-limits [ACCOUNT] [OPTIONS]")]
+    AccountLimits(account_limits::AccountLimitsArgs),
+    /// Account-centric repository policy: which repositories an account may
+    /// see (`specs/Fleet-Account-Repo-Policy.md`); `--scope` is required.
+    Policy(policy::PolicyArgs),
     /// Manage Extensions — named bundles of skills + MCP servers + plugins and
     /// the credentials they require
     /// (`ah extensions list|info|add|remove|options|install|publish`).
@@ -440,6 +504,9 @@ pub enum Commands {
     Browser(browser::BrowserArgs),
     /// Unified daemon lifecycle commands (`autostart`, `remote-tasks`, `status`).
     Daemon(daemon::DaemonArgs),
+    /// Which Agent Harbor build the daemon and each session's runner run,
+    /// against the installed version (`ah upgrade status`).
+    Upgrade(upgrade_cmd::UpgradeArgs),
     /// Start the Agent Harbor WebUI server
     Webui(webui::WebuiArgs),
     /// Inspect the daemon's audit logs (`ah audit data-sources`)
@@ -487,8 +554,6 @@ pub enum Commands {
     /// Executor management commands
     #[command(alias = "executors")]
     Executor(executor::ExecutorArgs),
-    /// Manage the per-host enrollment-daemon's enrollment registry (M9).
-    Enroll(enroll::EnrollArgs),
     /// Editor integration helpers
     #[command(name = "editor")]
     Editor(editor::EditorArgs),
@@ -497,6 +562,8 @@ pub enum Commands {
     EditorMux(editor_mux::EditorMuxArgs),
     /// Garbage collection commands
     Gc(gc::GcArgs),
+    /// OpenTelemetry export: exporter status and an end-to-end self-test
+    Telemetry(telemetry::TelemetryArgs),
     /// Lint AH-specific files (.milestones.org, .status.org, .plan.org, issues/*.org)
     Lint(lint::LintArgs),
     /// Manager Agent communication channel commands
@@ -505,7 +572,10 @@ pub enum Commands {
     Messages(messages::MessagesArgs),
     /// Milestone file management commands
     Milestone(milestone::MilestoneArgs),
-    /// Session management commands (export, import, resume, migrate)
+    /// Start, list, inspect, drive and control agent sessions
+    ///
+    /// `specs/CLI/session.md` ("Sessions and Interactive Control") is the
+    /// reference for every subcommand.
     ///
     /// To move a session to another agent (for example an AntiGravity `agy`
     /// conversation to Claude Code), use `ah session migrate`; the guide
@@ -513,6 +583,24 @@ pub enum Commands {
     Session {
         #[command(subcommand)]
         subcommand: session_cmd::SessionCommands,
+    },
+    /// The items waiting for you, in the server's inbox order
+    ///
+    /// `specs/CLI/inbox.md` is the reference; the order is the server's
+    /// next-item selector (`specs/Inbox-Prioritization.md`).
+    Inbox {
+        #[command(subcommand)]
+        subcommand: inbox_cmd::InboxCommands,
+    },
+    /// Inspect and act on write-gated SaaS tool calls held for approval
+    ///
+    /// A department connector's write tools (refunds, journal entries, posts,
+    /// contracts) are never run by the agent: the Connector Tool Gateway holds
+    /// each call as a proposal. `specs/CLI/proposals.md` is the reference;
+    /// `ah proposals approve` runs the held call once.
+    Proposals {
+        #[command(subcommand)]
+        subcommand: proposals_cmd::ProposalsCommands,
     },
     /// Inspect and convert native third-party agent session files
     #[command(name = "session-file")]
@@ -564,6 +652,9 @@ pub enum Commands {
     /// Launch Grok Build agent
     #[command(name = "grok")]
     GrokAgent(agent_launchers::GrokArgs),
+    /// Launch Muse Code agent
+    #[command(name = "muse")]
+    MuseAgent(agent_launchers::MuseArgs),
     /// Launch Sourcegraph Amp agent
     #[command(name = "amp")]
     AmpAgent(agent_launchers::AmpArgs),
@@ -678,6 +769,13 @@ pub enum AgentCommands {
     /// `specs/Agent-Notification-Channel.md` § "TUI injection".
     #[command(hide = true)]
     TurnBoundary(agent::turn_boundary::AgentTurnBoundaryArgs),
+    /// The status-line command Agent Harbor launches Claude Code with: it
+    /// forwards the `prompt_cache` report in Claude Code's status-line input
+    /// to the session recorder, then prints the user's own status line. Always
+    /// exits 0. See `specs/Inbox-Prioritization.md` § "Sources, in order of
+    /// precedence".
+    #[command(hide = true)]
+    StatusLine(agent::status_line::AgentStatusLineArgs),
     /// Report, withdraw or read a confirmed defect.
     ///
     /// The push side of the agent notification channel's `issue.confirmed`
@@ -736,6 +834,12 @@ pub enum AgentCommands {
         #[command(subcommand)]
         subcommand: agent::evidence::EvidenceCommands,
     },
+    /// Record this investigation's verdict on a silent session.
+    ///
+    /// Run by the investigating agent session a silence incident starts
+    /// under `[anti_halting.proxy_silence] on_silence = "investigate"`
+    /// (`specs/Halt-Discovery.md` § "Investigation of silent sessions").
+    SilenceVerdict(agent::silence_verdict::SilenceVerdictArgs),
     Record(ah_tui::record::RecordArgs),
     Replay(ah_tui::replay::ReplayArgs),
     BranchPoints(ah_tui::record::BranchPointsArgs),
@@ -786,6 +890,13 @@ CONFIGURATION:
     /// approves or denies. On approval, run `sudo <cmd>` normally afterward.
     /// See `specs/Sandboxing/Sudo-Broker.md`.
     RequestSudo(agent::request_sudo::RequestSudoArgs),
+    /// Send a first email from the organization's agent mailbox to a new address.
+    ///
+    /// Waits on an approval request (or a capability grant of the session that
+    /// covers it) and sends the approved text once. Exit 0: sent; 2: nothing
+    /// was sent (rejected, expired, withdrawn or suppressed; the reason is
+    /// printed). A reply to the message reaches this session.
+    SendEmail(agent::send_email::SendEmailArgs),
     /// Request runtime access to a network domain via the egress broker.
     ///
     /// Grants (does not perform) egress to a domain: blocks until a human
@@ -905,10 +1016,14 @@ impl Cli {
             Some(Commands::Login(_)) => {}
             Some(Commands::Logout(_)) => {}
             Some(Commands::Credentials(_)) => {}
+            Some(Commands::Accounts(_)) => {}
+            Some(Commands::AccountLimits(_)) => {}
+            Some(Commands::Policy(_)) => {}
             Some(Commands::Extras(_)) => {}
             Some(Commands::BrowserProfiles(_)) => {}
             Some(Commands::Browser(_)) => {}
             Some(Commands::Daemon(_)) => {}
+            Some(Commands::Upgrade(_)) => {}
             Some(Commands::Webui(_)) => {}
             Some(Commands::Audit(_)) => {}
             Some(Commands::BreakageReports(_)) => {}
@@ -922,16 +1037,18 @@ impl Cli {
             Some(Commands::Server(_)) => {}
             Some(Commands::Servers(_)) => {}
             Some(Commands::Executor(_)) => {}
-            Some(Commands::Enroll(_)) => {}
             Some(Commands::Editor(_)) => {}
             Some(Commands::EditorMux(_)) => {}
             Some(Commands::Gc(_)) => {}
+            Some(Commands::Telemetry(_)) => {}
             Some(Commands::Lint(_)) => {}
             Some(Commands::Manager(_)) => {}
             Some(Commands::Messages(_)) => {}
             Some(Commands::Milestone(_)) => {}
             Some(Commands::StartingPoints(_)) => {}
             Some(Commands::Session { .. }) => {}
+            Some(Commands::Inbox { .. }) => {}
+            Some(Commands::Proposals { .. }) => {}
             Some(Commands::SessionFile(_)) => {}
             Some(Commands::System { .. }) => {}
             Some(Commands::Team(_)) => {}
@@ -947,6 +1064,7 @@ impl Cli {
             Some(Commands::GeminiAgent(_)) => {}
             Some(Commands::GooseAgent(_)) => {}
             Some(Commands::GrokAgent(_)) => {}
+            Some(Commands::MuseAgent(_)) => {}
             Some(Commands::AmpAgent(_)) => {}
             Some(Commands::Cursor(_)) => {}
             Some(Commands::CursorAgent(_)) => {}
@@ -989,4 +1107,87 @@ impl Cli {
     }
 }
 
+/// For a command that runs a daemon (`ah server [start|executor-gateway]`,
+/// the `ah server` access point, `ah daemon serve`), the PID file its command
+/// line names, if any; `None` for every other command.
+pub fn daemon_run_pid_file(command: &Option<Commands>) -> Option<Option<&std::path::Path>> {
+    use crate::daemon::DaemonSubcommands;
+    use crate::server::ServerCommands;
+    match command {
+        Some(Commands::Server(args)) => match &args.command {
+            None => Some(args.access_point.pid_file.as_deref()),
+            Some(ServerCommands::Start(start) | ServerCommands::ExecutorGateway(start)) => {
+                Some(start.pid_file.as_deref())
+            }
+            Some(_) => None,
+        },
+        Some(Commands::Daemon(args)) => match &args.command {
+            DaemonSubcommands::Serve(serve) => Some(serve.pid_file.as_deref()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether `command` runs the daemon (its REST executor launches sessions of
+/// every repository on the host): `ah server start` / `executor-gateway`, the
+/// `ah server` access point, `ah daemon serve`, the legacy
+/// `ah acp server --daemon-child` and `ah agent access-point`. Such a process
+/// takes its `[telemetry.otel]` from the host's own layers, never from the
+/// launcher or the directory it was started in
+/// ([`telemetry::export_daemon_launch_env`]); `ah`'s `main` routes on it.
+pub fn runs_the_daemon(command: &Option<Commands>) -> bool {
+    daemon_run_pid_file(command).is_some()
+        || matches!(
+            command,
+            Some(Commands::Acp(args))
+                if matches!(&args.command, acp::AcpSubcommands::Server(server) if server.daemon_child)
+        )
+        || matches!(
+            command,
+            Some(Commands::Agent { subcommand })
+                if matches!(subcommand.as_ref(), AgentCommands::AccessPoint(_))
+        )
+}
+
 pub use clap::Parser;
+
+#[cfg(test)]
+mod daemon_entry_point_tests {
+    /// Every command line that starts the daemon is recognised as one, so it
+    /// drops the telemetry table it inherited and exports the host's own
+    /// (`runs_the_daemon` → `telemetry::export_daemon_launch_env`); an
+    /// ordinary command keeps the launcher's table. The argv goes through the
+    /// real `Cli` grammar, so these are the command lines a user, a service
+    /// unit or an auto-spawning CLI types. No mock: the decision reads the
+    /// parsed command line.
+    #[test]
+    fn the_daemon_entry_points_take_the_hosts_telemetry_table() {
+        let runs_the_daemon = |argv: &[&str]| {
+            let cli = crate::try_parse_on_ah_main_stack(argv)
+                .unwrap_or_else(|error| panic!("{argv:?} did not parse: {error}"));
+            super::runs_the_daemon(&cli.command)
+        };
+        let daemons: [&[&str]; 6] = [
+            &["ah", "server"],
+            &["ah", "server", "start"],
+            &["ah", "server", "executor-gateway"],
+            &["ah", "daemon", "serve"],
+            &["ah", "acp", "server", "--daemon-child"],
+            &["ah", "agent", "access-point"],
+        ];
+        for argv in daemons {
+            assert!(runs_the_daemon(argv), "{argv:?} runs the daemon");
+        }
+        let ordinary: [&[&str]; 5] = [
+            &["ah", "tui"],
+            &["ah", "agent", "start"],
+            &["ah", "acp", "server"],
+            &["ah", "daemon", "status"],
+            &["ah", "server", "enrollment-agent"],
+        ];
+        for argv in ordinary {
+            assert!(!runs_the_daemon(argv), "{argv:?} does not run the daemon");
+        }
+    }
+}

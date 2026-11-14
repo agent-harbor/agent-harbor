@@ -21,13 +21,21 @@ use ah_local_db::RuntimePayloadClassification;
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 
+/// Environment variables only an installed runtime sets.
+///
+/// `AH_DAEMON_PAYLOAD_VERSION` is deliberately absent. It is the daemon's
+/// PID-file identity (a fingerprint of the executable a client compares
+/// against, `specs/Live-Upgrades.md` § "Daemon identity"), and every CLI spawn
+/// of a daemon passes it, a source build's included. Counting it as a marker
+/// made every daemon a source-built `ah` started refuse every session it
+/// launched ("may not downgrade to development mode"). The activation store's
+/// version id is carried by `AH_RUNTIME_VERSION` and `AH_RUNNER_VERSION`.
 const INSTALLED_RUNTIME_MARKERS: &[&str] = &[
     "AH_ACTIVATION_STORE",
     "AH_RUNTIME_ROOT",
     "AH_RUNTIME_ROOT_CHANNEL",
     "AH_RUNTIME_GC_ROOT",
     "AH_RUNTIME_VERSION",
-    "AH_DAEMON_PAYLOAD_VERSION",
     "AH_RUNNER_VERSION",
 ];
 
@@ -71,6 +79,20 @@ pub fn resolve_current_managed_runtime(
     session_id: &str,
     component: &str,
 ) -> Result<ResolvedManagedRuntime> {
+    let executable_path = std::env::current_exe().context("resolve current AH executable")?;
+    resolve_managed_runtime_for_executable(session_id, component, executable_path)
+}
+
+/// [`resolve_current_managed_runtime`] for a launcher executable other than the
+/// current process: an adapter that starts `ah` from a path it resolved
+/// records and hashes *that* executable. The installed-runtime classification
+/// still comes from the process environment and activation store, because the
+/// payload a launch is pinned to is the installation, not a file.
+pub fn resolve_managed_runtime_for_executable(
+    session_id: &str,
+    component: &str,
+    executable_path: PathBuf,
+) -> Result<ResolvedManagedRuntime> {
     ensure!(
         !session_id.trim().is_empty(),
         "managed runtime session ID is empty"
@@ -79,10 +101,9 @@ pub fn resolve_current_managed_runtime(
         !component.trim().is_empty(),
         "managed runtime component is empty"
     );
-    let executable_path = std::env::current_exe().context("resolve current AH executable")?;
     ensure!(
         executable_path.is_absolute(),
-        "current AH executable path is not absolute"
+        "AH executable path is not absolute"
     );
     let executable_identity = sha256_file(&executable_path)?;
     let present_markers: Vec<_> = INSTALLED_RUNTIME_MARKERS

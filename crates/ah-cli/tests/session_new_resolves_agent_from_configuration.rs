@@ -25,6 +25,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableWaitWithOutput;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -78,7 +79,7 @@ fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Output {
             None => std::thread::sleep(Duration::from_millis(100)),
         }
     }
-    child.wait_with_output().expect("collect output")
+    child.reliable_wait_with_output().expect("collect output")
 }
 
 /// An initialized git checkout, because `ah session new` prepares a workspace.
@@ -238,6 +239,13 @@ fn a_configured_default_agent_is_the_agent_session_new_runs() {
     .env("AH_HOME", &home)
     .env("AH_CLAUDE_BINARY", &fake)
     .env("IN_AGENT_SHELL", "test")
+    // The stand-in needs no credential, but `ah`'s non-interactive Claude
+    // preflight refuses a launch it cannot authenticate. Without this the
+    // test passed only where the preflight found the developer's own login
+    // (on macOS, Claude Code's `Claude Code-credentials` Keychain item) and
+    // failed on a host whose login Keychain is locked or empty. A fixed,
+    // invalid key makes the launch independent of whoever runs it.
+    .env("ANTHROPIC_API_KEY", "sk-ant-not-a-real-key")
     .env_remove("AH_RECORDINGS_DIR")
     .env_remove("AH_RECORD_OUT_FILE")
     .env_remove("AH_TASK_MANAGER_SOCKET");

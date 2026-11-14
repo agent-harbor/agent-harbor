@@ -5,15 +5,27 @@
 //! `acp_terminal` scenario. We read the scenario file with `ah-scenario-format`
 //! and assert that the described events surface in both the recorded `.ahr`
 //! and the json-normalized SessionEvent stream.
+//!
+//! Every `ah` runs in a `ScratchWorld` of its test's own (scratch home
+//! directories and a private daemon namespace): `ah tui acp-client` is a
+//! terminal UI, which logs to the per-user log directory unless told
+//! otherwise, and nothing a test runs may write the developer's home.
 
 use ah_core::task_manager::SessionEvent;
+use ah_process_output::ReliableOutput;
 use ah_recorder::replay::{InterleavedItem, create_branch_points};
 use ah_scenario_format::{ContentBlock, InputContent, Scenario, TimelineEvent};
 use serde_json::Value;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
-use tempfile::tempdir;
+
+#[path = "common/private_daemon.rs"]
+mod private_daemon;
+#[path = "common/scratch_home.rs"]
+mod scratch_home;
+
+use scratch_home::ScratchWorld;
 
 fn load_expectations(
     scenario_path: &PathBuf,
@@ -120,10 +132,10 @@ fn acp_recording_captures_terminal_output() {
     let (_expected_inputs, expected_tools, expected_assistant, expected_term) =
         load_expectations(&scenario);
 
-    let tmp = tempdir().expect("tmpdir");
-    let ahr_path = tmp.path().join("acp_record.ahr");
+    let world = ScratchWorld::new("ah-ars-").expect("scratch world");
+    let ahr_path = world.path().join("acp_record.ahr");
 
-    let mut cmd = Command::new(&ah_bin);
+    let mut cmd = world.command(&ah_bin);
     suppress_shim_diagnostics(&mut cmd);
     cmd.arg("agent")
         .arg("record")
@@ -146,7 +158,7 @@ fn acp_recording_captures_terminal_output() {
         .arg("Run a terminal command")
         .env("AH_ACP_CLIENT_TEST_WATCHDOG_MS", "15000");
 
-    let output = cmd.output().expect("failed to run recorder");
+    let output = cmd.reliable_output().expect("failed to run recorder");
     if !output.status.success() {
         panic!(
             "acp recording command failed\nstatus: {:?}\nstdout:\n{}\nstderr:\n{}",
@@ -233,7 +245,8 @@ fn acp_json_normalized_emits_events() {
 
     let (expected_inputs, expected_tools, expected_assistant, _) = load_expectations(&scenario);
 
-    let mut cmd = Command::new(&ah_bin);
+    let world = ScratchWorld::new("ah-ars-").expect("scratch world");
+    let mut cmd = world.command(&ah_bin);
     suppress_shim_diagnostics(&mut cmd);
     let output = cmd
         .arg("tui")
@@ -247,7 +260,7 @@ fn acp_json_normalized_emits_events() {
         .arg("--prompt")
         .arg("Run a terminal command")
         .env("AH_ACP_CLIENT_TEST_WATCHDOG_MS", "15000")
-        .output()
+        .reliable_output()
         .expect("failed to run ah agent start");
 
     assert!(

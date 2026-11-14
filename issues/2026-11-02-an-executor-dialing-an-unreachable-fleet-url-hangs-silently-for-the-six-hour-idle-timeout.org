@@ -1,0 +1,90 @@
+#+TITLE: An executor dialing an unreachable fleet URL hangs silently: the QUIC handshake is bounded only by the six-hour idle timeout, so nothing is logged, retried or reported
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-02
+  :observed_in: released ah 0.6.16 (agent-harbor 7521d7f3) on nixos-ci-bare-003, enrolled to the macbook-2012 OSS hub
+  :area: crates/ah-cli/src/server/enrollment_pool.rs (production connector, =endpoint.connect(...).await=), crates/ah-executor-control-proto/src/lib.rs (=executor_control_transport_config=)
+  :END:
+
+* Observed
+
+  The hub hands executors =fleet_url = https://100.83.29.229:4433= (its
+  NetBird address). From this host that address does not answer (=ping= and
+  =ssh= time out). The REST URL the host logged in with,
+  =http://macbook-2012.home.arpa:39030=, does answer. After the bootstrap
+  redeem, the connector loads its TLS materials, dials, and then goes quiet:
+
+  #+begin_example
+  15:15:52.683Z INFO enrollment_pool: attempting QUIC connect … enrollment=macbook-2012.home.arpa remote_server=http://macbook-2012.home.arpa:39030 attempt=14
+  15:15:52.775Z INFO enrollment_pool::production_connector: LR4: redeemed bootstrap JWT and persisted SVID …
+  15:15:52.779Z INFO ah_identity_provider: TLS materials loaded successfully provider="files" cert_count=1 ca_count=1
+  (nothing further from the pool or the connector)
+  #+end_example
+
+  Minutes later the host is still absent from the fleet, and the host's
+  own view does not say why:
+
+  #+begin_example
+  $ ah executor list --server macbook-2012
+  no executors: this fleet has none enrolled. …
+  $ ah enroll list
+  macbook-2012.home.arpa    state=Active  source=auto  default=false  http://macbook-2012.home.arpa:39030  (daemon offline)
+  #+end_example
+
+  Neither line names the address being dialed. The attempt log names
+  =remote_server= (the REST URL that works), not the =fleet_url= that is
+  actually dialed.
+
+* Expected
+
+  - Executor-Enrollment.md §2.4.2: "A self-enrollment failure — offline,
+    expired login, server unreachable, permission denied — is recorded on
+    the enrollment row and surfaced by =ah enroll status=". An unreachable
+    gateway is "server unreachable". It should surface within seconds,
+    with the dialed address, and be retried on the pool's normal back-off.
+  - The attempt log should name the address it dials (=fleet_url= when
+    set).
+
+* Evidence
+
+  nixos-ci-bare-003, =~/.local/share/agent-harbor/daemon.log= from
+  2026-11-02T15:15:52Z. The hub's unit sets
+  =AH_EXECUTOR_GATEWAY_URL=https://100.83.29.229:4433=
+  (metacraft-labs/infra =machines/server/macbook-2012/configuration.nix=,
+  =infra.links.netbird.addressOf "macbook-2012"=). The quoted commands were
+  run 3 minutes after the dial.
+
+* Suggested direction
+
+  Wrap the handshake in a bounded timeout (tens of seconds) separate from
+  the idle timeout. Treat expiry as a connect failure, which enters the
+  existing back-off and records =last_error=. Log =fleet_url= in "attempting
+  QUIC connect".
+
+* Related
+
+  issues/2026-11-02-ah-enroll-status-reports-every-automatic-enrollment-as-daemon-offline.org
+  (why =ah enroll list= shows only "(daemon offline)" here)
+  issues/2026-11-02-an-auto-enrollment-whose-svid-expired-never-reconnects.org
+  (the step before this one on the same host)
+
+* Cause
+
+  The production connector awaits =endpoint.connect(target.addr,
+  &server_name)?= with no timeout. Quinn bounds a handshake only by the
+  transport's =max_idle_timeout=, and =executor_control_transport_config=
+  sets it to =EXECUTOR_CONTROL_QUIC_IDLE_TIMEOUT=, six hours. That value is
+  right for an established control connection. It means an unanswered
+  Initial packet is not given up on for six hours, and until then the
+  pool's back-off and retry loop never runs again.
+
+* Note (2026-11-08): =ah enroll= was removed
+
+  Login-First-Onboarding M6 folded =ah enroll= into =ah login=, and every
+  form of =ah enroll= is now an unknown command. Read the commands above,
+  which record what was observed at the time, as their =ah login= forms
+  (CLI/login.md § Planned Changes maps each one):
+  =ah enroll list= and =ah enroll status= are =ah login list= and
+  =ah login status=.

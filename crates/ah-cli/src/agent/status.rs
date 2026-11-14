@@ -447,6 +447,16 @@ impl AgentStatusArgs {
                     timestamp, account, e.trigger_status
                 );
             }
+            SessionEvent::SpendWarning(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] SPEND_WARNING ({} {} at {}%)",
+                    timestamp,
+                    String::from_utf8_lossy(&e.scope),
+                    String::from_utf8_lossy(&e.window),
+                    e.soft_warn_percent
+                );
+            }
             SessionEvent::ProxyRateLimitAbsorbed(e) => {
                 let timestamp = format_timestamp(e.timestamp);
                 println!(
@@ -513,6 +523,16 @@ impl AgentStatusArgs {
                     timestamp, provider, request
                 );
             }
+            SessionEvent::ApprovalRequired(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                let category = String::from_utf8_lossy(&e.category);
+                let summary = String::from_utf8_lossy(&e.summary);
+                let request = String::from_utf8_lossy(&e.request);
+                println!(
+                    "[{}] APPROVAL_REQUIRED ({}) {} [request {}]",
+                    timestamp, category, summary, request
+                );
+            }
             SessionEvent::LinkSpans(e) => {
                 let timestamp = format_timestamp(e.timestamp);
                 println!("[{}] LINK_SPANS ({} span(s))", timestamp, e.spans.len());
@@ -557,6 +577,159 @@ impl AgentStatusArgs {
                     String::from_utf8_lossy(&e.by)
                 );
             }
+            SessionEvent::LlmTraffic(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] LLM_TRAFFIC: {} {} chunk {}/{}",
+                    timestamp,
+                    String::from_utf8_lossy(&e.exchange_id),
+                    String::from_utf8_lossy(&e.part),
+                    e.chunk_index + 1,
+                    e.chunk_count
+                );
+            }
+            SessionEvent::LlmTrafficCapReached(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] LLM_TRAFFIC_CAP_REACHED: {} of {} bytes captured",
+                    timestamp, e.captured_bytes, e.max_bytes
+                );
+            }
+            SessionEvent::ProxySilence(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] PROXY_SILENCE {}: {} after {} ms ({})",
+                    timestamp,
+                    String::from_utf8_lossy(&e.state),
+                    String::from_utf8_lossy(&e.class),
+                    e.silent_ms,
+                    String::from_utf8_lossy(&e.detail)
+                );
+            }
+            SessionEvent::SessionAwaitingInputKind(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!("[{}] AWAITING INPUT KIND: {:?}", timestamp, e.kind);
+            }
+            SessionEvent::SessionActivityObservation(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] {}: {}",
+                    timestamp,
+                    String::from_utf8_lossy(&e.name),
+                    String::from_utf8_lossy(&e.payload)
+                );
+            }
+            SessionEvent::SessionGitCommitAttributed(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] COMMIT ATTRIBUTED: {} +{} -{}",
+                    timestamp,
+                    String::from_utf8_lossy(&e.commit_sha),
+                    e.lines_added,
+                    e.lines_removed
+                );
+            }
+            SessionEvent::SessionGitCommitPatchId(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] COMMIT PATCH ID: {}",
+                    timestamp,
+                    String::from_utf8_lossy(&e.commit_sha)
+                );
+            }
+            SessionEvent::SessionGitCommitMessageDigest(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] COMMIT MESSAGE DIGEST: {}",
+                    timestamp,
+                    String::from_utf8_lossy(&e.commit_sha)
+                );
+            }
+            SessionEvent::AgentCacheReport(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] AGENT CACHE REPORT: warm={} expires_at={:?}",
+                    timestamp, e.warm, e.expires_at
+                );
+            }
+            SessionEvent::SessionPullRequestAttributed(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] PULL REQUEST ATTRIBUTED: {} #{} {}",
+                    timestamp,
+                    e.forge_kind.as_str(),
+                    e.pr_number,
+                    e.state.as_str()
+                );
+            }
+            SessionEvent::SessionRepoInventorySample(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] REPOSITORY INVENTORY: {} code / {} doc lines, {}",
+                    timestamp,
+                    e.tracked_code_loc,
+                    e.tracked_doc_loc,
+                    e.test_count_label()
+                );
+            }
+            // A hop carrier, folded into its usage record before storage.
+            SessionEvent::LlmUsageTiming(_) => {}
+            SessionEvent::AgentSessionReport(e) => {
+                let timestamp = format_timestamp(e.timestamp / 1000);
+                println!(
+                    "[{}] AGENT SESSION: {} {}",
+                    timestamp,
+                    String::from_utf8_lossy(&e.agent),
+                    String::from_utf8_lossy(&e.native_session_id)
+                );
+            }
+            SessionEvent::LlmUsage(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] LLM USAGE: {} {} {}{}",
+                    timestamp,
+                    String::from_utf8_lossy(&e.model),
+                    String::from_utf8_lossy(&e.role),
+                    e.request_id_str(),
+                    if e.estimated { " (estimated)" } else { "" }
+                );
+            }
+            SessionEvent::SessionDeepResearchCompleted(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] DEEP RESEARCH COMPLETED: {}",
+                    timestamp,
+                    e.provider.as_str()
+                );
+            }
+            SessionEvent::InvestigationVerdict(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                let verdict = String::from_utf8_lossy(&e.verdict);
+                let mechanism = String::from_utf8_lossy(&e.mechanism);
+                let detector = String::from_utf8_lossy(&e.detector);
+                let missing = String::from_utf8_lossy(&e.missing_evidence);
+                let issue = String::from_utf8_lossy(&e.issue);
+                // Only the fields that carry something are printed: a
+                // `novel` verdict has no mechanism, and a verdict that filed
+                // nothing has no issue. Every one of them is from a closed
+                // vocabulary or a validated file name, so none needs
+                // `inert_text` framing.
+                let mut line = format!("[{timestamp}] INVESTIGATION_VERDICT {verdict}");
+                if !mechanism.is_empty() {
+                    line.push_str(&format!(":{mechanism}"));
+                }
+                if !detector.is_empty() {
+                    line.push_str(&format!(" (detector: {detector})"));
+                }
+                if !missing.is_empty() {
+                    line.push_str(&format!(" (missing: {missing})"));
+                }
+                if !issue.is_empty() {
+                    line.push_str(&format!(" (issue: {issue})"));
+                }
+                line.push_str(&format!(" after {} ms", e.duration_ms));
+                println!("{line}");
+            }
         }
     }
 }
@@ -579,6 +752,7 @@ fn format_status(status: &SessionStatus) -> String {
         // state: "Finished" alone reads as an outcome, and this one is not.
         SessionStatus::Finished => "Finished (resources held)".to_string(),
         SessionStatus::Reclaimed => "Reclaimed (resources released)".to_string(),
+        SessionStatus::Interrupted => "Interrupted".to_string(),
     }
 }
 

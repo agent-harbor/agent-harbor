@@ -43,8 +43,8 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 use ah_domain_types::AgentSoftware;
 use ah_llm_cost::{
     ActivityAnchor, AuthMode, CacheObservation, CacheWarmth, GapSample, ObservedRequest, PlanState,
-    PriceTable, ReachMargin, SessionContext, SessionObservations, SurfaceCatalog, TimerClass,
-    UsageBreakdown, WarmthConfidence, WarmthSource, WarmthState,
+    PriceTable, ReachMargin, SessionChange, SessionChangeKind, SessionContext, SessionObservations,
+    SurfaceCatalog, TimerClass, UsageBreakdown, WarmthConfidence, WarmthSource, WarmthState,
 };
 use ah_rest_api_contract::{
     CacheWarmthConfidence, CacheWarmthSource, CacheWarmthState, Session, SessionCacheWarmth,
@@ -64,6 +64,10 @@ const UPDATE_CAPACITY: usize = 256;
 /// The most requests kept per session. The anchor is the last session-tied
 /// request; older ones only serve as delta-encoding bases and gap samples.
 const MAX_REQUESTS_PER_SESSION: usize = 1_000;
+
+/// The model selections kept per session (the newest; older ones only told
+/// what an anchor long past ran).
+const MAX_MODEL_SELECTIONS_PER_SESSION: usize = 64;
 
 /// The most learned-lifetime samples kept (and loaded) per organization.
 /// The fit needs 20 of one surface and model; the newest are the relevant
@@ -292,8 +296,15 @@ impl<S: ah_credentials::LimitSnapshotSource + 'static> PlanStates for SnapshotPl
 /// key (`specs/Inbox-Prioritization.md` § "Surface identification").
 #[async_trait]
 pub trait AccountAuthModes: Send + Sync + fmt::Debug {
-    /// The mode of the account named `name` of `agent`, `None` when unknown.
-    async fn auth_mode(&self, agent: AgentSoftware, name: &str) -> Option<AuthMode>;
+    /// The mode of the account `account_id` (`<agent>:<name>`, the account
+    /// named `name` of `agent`) in `org_id`, `None` when unknown.
+    async fn auth_mode(
+        &self,
+        org_id: &str,
+        account_id: &str,
+        agent: AgentSoftware,
+        name: &str,
+    ) -> Option<AuthMode>;
 }
 
 /// [`AccountAuthModes`] from the credential registry: the account's limit
@@ -327,7 +338,19 @@ fn auth_mode_of_limit_provider(provider: ah_account_limits::LimitProvider) -> Op
 
 #[async_trait]
 impl AccountAuthModes for RegistryAuthModes {
-    async fn auth_mode(&self, agent: AgentSoftware, name: &str) -> Option<AuthMode> {
+    async fn auth_mode(
+        &self,
+        org_id: &str,
+        _account_id: &str,
+        agent: AgentSoftware,
+        name: &str,
+    ) -> Option<AuthMode> {
+        // The server's own registry is the default organization's (as the
+        // account limits handler reads it); another tenant's accounts are
+        // never answered from it.
+        if org_id != ah_local_db::DEFAULT_TENANT_ID {
+            return None;
+        }
         // Never log the registry's own diagnostic: it can quote a secret.
         let registry = ah_credentials::storage::load_registry(&self.registry).await.ok()?;
         let account = registry
@@ -348,8 +371,77 @@ pub struct FixedAuthModes(pub HashMap<String, AuthMode>);
 
 #[async_trait]
 impl AccountAuthModes for FixedAuthModes {
-    async fn auth_mode(&self, agent: AgentSoftware, name: &str) -> Option<AuthMode> {
-        self.0.get(&ah_account_limits::account_id(agent, name)).copied()
+    async fn auth_mode(
+        &self,
+        _org_id: &str,
+        account_id: &str,
+        _agent: AgentSoftware,
+        _name: &str,
+    ) -> Option<AuthMode> {
+        self.0.get(account_id).copied()
+    }
+}
+
+/// [`AccountAuthModes`] from the account limits this server's database holds:
+/// the limit provider its windows name. On a hub that includes the accounts
+/// collection points pushed to it (`specs/Account-Limits-Dashboard.md`,
+/// AL17), so a remote-mode session's serving account, which only the remote
+/// proxy host's registry holds, still has a mode here
+/// (`specs/Inbox-Prioritization.md` § "How the REST server does it").
+#[derive(Debug, Clone)]
+pub struct DatabaseAuthModes {
+    db: Arc<ah_local_db::Database>,
+}
+
+impl DatabaseAuthModes {
+    pub fn new(db: Arc<ah_local_db::Database>) -> Self {
+        Self { db }
+    }
+}
+
+#[async_trait]
+impl AccountAuthModes for DatabaseAuthModes {
+    async fn auth_mode(
+        &self,
+        org_id: &str,
+        account_id: &str,
+        _agent: AgentSoftware,
+        _name: &str,
+    ) -> Option<AuthMode> {
+        let store = ah_local_db::AccountLimitStore::new(self.db.pool());
+        match store.latest_windows(org_id, Some(account_id)).await {
+            // Every window of one account names the same provider.
+            Ok(rows) => rows
+                .iter()
+                .find_map(|row| auth_mode_of_limit_provider(row.values.limit_provider)),
+            Err(error) => {
+                warn!(%error, "cache warmth: could not read the account's limit windows");
+                None
+            }
+        }
+    }
+}
+
+/// [`AccountAuthModes`] that asks each source in turn and takes the first
+/// answer: the server's own credential registry, then the account limits.
+#[derive(Debug, Clone, Default)]
+pub struct ChainedAuthModes(pub Vec<Arc<dyn AccountAuthModes>>);
+
+#[async_trait]
+impl AccountAuthModes for ChainedAuthModes {
+    async fn auth_mode(
+        &self,
+        org_id: &str,
+        account_id: &str,
+        agent: AgentSoftware,
+        name: &str,
+    ) -> Option<AuthMode> {
+        for source in &self.0 {
+            if let Some(mode) = source.auth_mode(org_id, account_id, agent, name).await {
+                return Some(mode);
+            }
+        }
+        None
     }
 }
 
@@ -506,7 +598,9 @@ impl SessionProfile {
             // A placeholder such as "test" is no version at all.
             agent_version: ah_llm_cost::surfaces::AgentVersion::parse(version)
                 .map(|_| version.to_string()),
-            model: Some(session.agent.model.trim().to_string()).filter(|model| !model.is_empty()),
+            // A stand-in such as `default` names no model.
+            model: ah_rest_api_contract::reported_agent_detail(&session.agent.model)
+                .map(str::to_string),
             configured_host,
             explicit_api_endpoint: session.llm_provider.is_some(),
         }
@@ -537,6 +631,8 @@ struct TrackedSession {
     plan_state: PlanState,
     /// The last agent activity event (the activity-only anchor).
     activity_at: Option<DateTime<Utc>>,
+    /// The models the session selected (`model_selected`), oldest first.
+    model_selections: Vec<(DateTime<Utc>, String)>,
     /// What was last broadcast for the session.
     published: Option<SessionCacheWarmth>,
     /// The session's one pending wake-up.
@@ -551,10 +647,62 @@ struct TrackedSession {
 }
 
 impl TrackedSession {
+    /// The model the session ran at `at`: the last it selected at or before
+    /// then, else its configured model, else the first it selected after. A
+    /// native agent's selection is the model its transcript shows on a turn's
+    /// first answer (Claude Code's, read by the recorder), so a session that
+    /// named no model at launch reports the model of its first turn only once
+    /// that turn is under way.
+    fn model_at(&self, at: DateTime<Utc>) -> Option<String> {
+        self.model_selections
+            .iter()
+            .rev()
+            .find(|(selected_at, _)| *selected_at <= at)
+            .map(|(_, model)| model.clone())
+            .or_else(|| self.profile.model.clone())
+            .or_else(|| self.model_selections.first().map(|(_, model)| model.clone()))
+    }
+
+    /// Record a selection of `model` at `at`, kept in time order (a history
+    /// replay can deliver them out of order, and twice).
+    fn select_model(&mut self, at: DateTime<Utc>, model: String) {
+        let selection = (at, model);
+        if self.model_selections.contains(&selection) {
+            return;
+        }
+        let at = selection.0;
+        let index = self.model_selections.partition_point(|(selected_at, _)| *selected_at <= at);
+        let model = selection.1;
+        self.model_selections.insert(index, (at, model));
+        if self.model_selections.len() > MAX_MODEL_SELECTIONS_PER_SESSION {
+            let excess = self.model_selections.len() - MAX_MODEL_SELECTIONS_PER_SESSION;
+            self.model_selections.drain(..excess);
+        }
+    }
+
     /// Whether anything was observed to estimate from.
     fn has_material(&self) -> bool {
-        !self.observations.requests.is_empty() || self.activity_at.is_some()
+        !self.observations.requests.is_empty()
+            || self.activity_at.is_some()
+            || self.observations.agent_report.is_some()
     }
+}
+
+/// The estimate's input from an agent's cache report; `None` when its time
+/// cannot be read.
+fn agent_cache_report(
+    event: &ah_rest_api_contract::SessionAgentCacheReportEvent,
+) -> Option<ah_llm_cost::AgentCacheReport> {
+    Some(ah_llm_cost::AgentCacheReport {
+        reported_at: crate::handlers::sessions::event_timestamp_to_datetime(event.timestamp)?,
+        warm: event.warm,
+        ttl_secs: event.ttl_secs,
+        expires_at: event
+            .expires_at
+            .and_then(|secs| i64::try_from(secs).ok())
+            .and_then(|secs| DateTime::from_timestamp(secs, 0)),
+        recache_tokens_if_cold: event.recache_tokens_if_cold,
+    })
 }
 
 /// The timestamp of an event as a time (seconds or milliseconds on the wire).
@@ -586,10 +734,29 @@ fn is_agent_activity(event: &SessionEvent) -> bool {
     )
 }
 
+/// The model a `model_selected` event names: the model an ACP agent
+/// acknowledged, or the one a native agent's transcript reports
+/// (`specs/Auto-Daemonization.md` § AHR streaming upstream, step 0). `None`
+/// for any other event and for a stand-in such as `default`.
+fn selected_model(event: &SessionEvent) -> Option<String> {
+    let SessionEvent::Orchestration(orchestration) = event else {
+        return None;
+    };
+    if orchestration.kind.as_slice() != b"model_selected" {
+        return None;
+    }
+    let payload: serde_json::Value =
+        serde_json::from_slice(orchestration.payload.as_deref()?).ok()?;
+    ah_rest_api_contract::reported_agent_detail(payload["model"].as_str()?).map(str::to_string)
+}
+
 /// Whether the tracker acts on `event` at all.
 fn is_relevant(event: &SessionEvent) -> bool {
-    matches!(event, SessionEvent::LlmRequest(_) | SessionEvent::Status(_))
-        || is_agent_activity(event)
+    matches!(
+        event,
+        SessionEvent::LlmRequest(_) | SessionEvent::Status(_) | SessionEvent::AgentCacheReport(_)
+    ) || is_agent_activity(event)
+        || selected_model(event).is_some()
 }
 
 /// Whether `host` is the bare loopback name a capture reports for Agent
@@ -1061,8 +1228,19 @@ impl Inner {
         };
         tracked.observations.activity = tracked
             .activity_at
-            .zip(tracked.profile.model.clone())
-            .map(|(at, model)| ActivityAnchor { at, model });
+            .and_then(|at| tracked.model_at(at).map(|model| ActivityAnchor { at, model }));
+        // Each selection is a change of the model the next turn uses, which
+        // makes a cache stored on another model cold
+        // (`specs/Inbox-Prioritization.md` § Invalidation); one of the model
+        // already in use changes nothing.
+        tracked.observations.changes = tracked
+            .model_selections
+            .iter()
+            .map(|(at, model)| SessionChange {
+                at: *at,
+                kind: SessionChangeKind::Model(model.clone()),
+            })
+            .collect();
         tracked.observations.gap_samples = self.org_samples(&tracked.profile.org_id);
         tracked.observations.reach_margin = self.reach_margin;
         Some(ah_llm_cost::warmth(
@@ -1113,6 +1291,27 @@ impl Inner {
         if is_agent_activity(event) {
             if let Some(at) = event_time(event) {
                 tracked.activity_at = Some(tracked.activity_at.map_or(at, |last| last.max(at)));
+            }
+            return None;
+        }
+        if let Some(model) = selected_model(event) {
+            if let Some(at) = event_time(event) {
+                tracked.select_model(at, model);
+            }
+            return None;
+        }
+        if let SessionEvent::AgentCacheReport(report) = event {
+            if let Some(report) = agent_cache_report(report) {
+                // The latest report stands; one replayed out of order does not
+                // replace a newer one.
+                let newer = tracked
+                    .observations
+                    .agent_report
+                    .as_ref()
+                    .is_none_or(|last| report.reported_at >= last.reported_at);
+                if newer {
+                    tracked.observations.agent_report = Some(report);
+                }
             }
             return None;
         }
@@ -1531,7 +1730,7 @@ impl Worker {
         };
         let auth = match (new_account, &inner.auth_modes, agent, name.as_deref()) {
             (true, Some(modes), Some(agent), Some(name)) => {
-                Some(modes.auth_mode(agent, name).await)
+                Some(modes.auth_mode(&org_id, &account, agent, name).await)
             }
             (true, ..) => Some(None),
             (false, ..) => None,
@@ -1552,15 +1751,19 @@ impl Worker {
         }
     }
 
-    /// Re-read the plan state of the sessions on the changed account(s).
+    /// Re-read the plan state of the sessions on the changed account(s), and
+    /// their auth mode while it is still unknown: an account's limits can
+    /// reach the server after its first request (a remote proxy host pushes
+    /// them on their own schedule), and they are what names its mode.
     async fn plan_changed(&self, org_id: Option<String>, account_id: Option<String>) {
         let Some(inner) = self.inner.upgrade() else {
             return;
         };
-        let Some(plan_states) = inner.plan_states.clone() else {
+        if inner.plan_states.is_none() && inner.auth_modes.is_none() {
             return;
-        };
-        let affected: Vec<(String, String, String)> = {
+        }
+        type Affected = (String, String, String, Option<(AgentSoftware, String)>);
+        let affected: Vec<Affected> = {
             let sessions = inner.sessions.lock().unwrap_or_else(|p| p.into_inner());
             sessions
                 .iter()
@@ -1569,17 +1772,51 @@ impl Worker {
                     let org_matches =
                         org_id.as_ref().is_none_or(|org| org == &tracked.profile.org_id);
                     let account_matches = account_id.as_ref().is_none_or(|a| a == &account);
-                    (tracked.hydrated && org_matches && account_matches)
-                        .then(|| (id.clone(), tracked.profile.org_id.clone(), account))
+                    let unknown_auth = match (tracked.account_auth, tracked.profile.agent) {
+                        (None, Some(agent)) => {
+                            tracked.account_name.clone().map(|name| (agent, name))
+                        }
+                        _ => None,
+                    };
+                    (tracked.hydrated && org_matches && account_matches).then(|| {
+                        (
+                            id.clone(),
+                            tracked.profile.org_id.clone(),
+                            account,
+                            unknown_auth,
+                        )
+                    })
                 })
                 .collect()
         };
-        for (session_id, org, account) in affected {
-            let plan_state = plan_states.plan_state(&org, &account, inner.now()).await;
+        for (session_id, org, account, unknown_auth) in affected {
+            let plan_state = match &inner.plan_states {
+                Some(plan_states) => {
+                    Some(plan_states.plan_state(&org, &account, inner.now()).await)
+                }
+                None => None,
+            };
+            let auth = match (&inner.auth_modes, unknown_auth) {
+                (Some(modes), Some((agent, name))) => {
+                    modes.auth_mode(&org, &account, agent, &name).await
+                }
+                _ => None,
+            };
             let mut sessions = inner.sessions.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(tracked) = sessions.get_mut(&session_id) {
-                if tracked.plan_state != plan_state {
+                if tracked.account.as_ref() != Some(&account) {
+                    continue;
+                }
+                let mut changed = false;
+                if let Some(plan_state) = plan_state {
+                    changed |= tracked.plan_state != plan_state;
                     tracked.plan_state = plan_state;
+                }
+                if auth.is_some() && tracked.account_auth.is_none() {
+                    tracked.account_auth = auth;
+                    changed = true;
+                }
+                if changed {
                     inner.recompute_and_publish(&session_id, tracked);
                 }
             }

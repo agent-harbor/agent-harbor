@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { app, BrowserWindow, ipcMain, shell } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, ipcMain, shell } from 'electron';
 import { join, dirname, resolve } from 'path';
 import { appendFileSync, lstatSync, mkdirSync, rmSync } from 'fs';
 import { fileURLToPath } from 'url';
@@ -21,7 +21,7 @@ import {
   getAhBinaryPath,
 } from './ah-webui-subprocess';
 import { createTrayFeedbackFeed } from './tray-feedback-feed';
-import { ensureBackgroundProcessRunning } from './background-process';
+import { startBackgroundProcess } from './background-process';
 import { appFeedbackEntries, feedbackNotification, LAUNCHER_CHANNEL } from './tray-activity';
 import {
   getWebuiConfig,
@@ -37,6 +37,7 @@ import { registerGlobalShortcuts, unregisterGlobalShortcuts } from './shortcuts'
 import {
   parseAgentHarborUrl,
   getWebuiRoute,
+  isPortalLink,
   ACCOUNT_LIMITS_ROUTE,
   PROTOCOL_SCHEME,
   type TaskUrlAction,
@@ -55,7 +56,24 @@ import {
 // import { buildInfo, longVersionString } from './build-info';
 // NOTE: wizard-window is imported dynamically after userData is set (see below)
 import { createApplicationMenu } from './menu';
+import { openHealthWindow, setupHealthIpcHandlers } from './health/health-window';
 import { routeWindowOpensToBrowser } from './external-links';
+import { showWhenFirstReady } from './window-show';
+import { InboxNotifier, inboxItemRoute, inboxNotification } from './inbox-notifications';
+import {
+  EDITORS,
+  EditorLinkDispatcher,
+  openSessionInEditor,
+  type EditorId,
+  type EditorLaunchDeps,
+} from './open-in-editor';
+import {
+  escapeHtml,
+  htmlDataUrl,
+  LOADING_PAGE_BACKGROUND,
+  loadingPageUrl,
+  loadingStatusScript,
+} from './loading-page';
 import {
   guiTokenWithWebuiUrlEnabled,
   installDaemonAuthorization,
@@ -63,6 +81,7 @@ import {
   type GuiCredential,
 } from './daemon-ui-token';
 import { AccountLimitsEventFeed, AccountLimitsNotifier } from './account-limits-notifications';
+import { DeepLinkNavigator, findDeepLinkInArgv } from './deep-link-navigation';
 
 // Expose automation shell for Playwright-driven automation (used by JS driver)
 (globalThis as any).automationShell = automationShell;
@@ -119,41 +138,43 @@ if (!isAutomationMode && !isTestMode) {
 // the 'second-instance' event and can handle the deep link in the existing instance.
 // This is required for proper protocol handling on Windows and Linux.
 
+// The listener is registered in test mode too, where no lock is taken (two
+// test apps must not collide) and the event therefore never fires on its own:
+// the Electron tests emit it to deliver a link the way a second instance does
+// (`tests/account-limits.spec.ts`, AL46).
+
 if (!isAutomationMode && !isTestMode) {
   const gotLock = app.requestSingleInstanceLock();
 
   if (!gotLock) {
-    // Another instance is already running; it will handle the deep link.
-    // Exit this instance gracefully.
+    // Another instance is running; it handles the deep link.
     console.log('[main] Another instance is running, quitting...');
     app.quit();
-  } else {
-    // We got the lock, so set up the second-instance handler for Windows/Linux deep links.
-    // On these platforms, when a second instance is launched with a protocol URL,
-    // the existing instance receives this event with the command line arguments.
-    app.on('second-instance', (_event, argv) => {
-      console.log('[main] Second instance detected, argv:', argv);
-
-      // Find the agent-harbor:// URL in the command line arguments
-      const urlArg = argv.find(arg => arg.startsWith(`${PROTOCOL_SCHEME}://`));
-
-      if (urlArg) {
-        // Note: handleDeepLink is defined later in the file but will be available
-        // at runtime since this callback is only invoked after the app is ready
-        handleDeepLink(urlArg);
-      }
-
-      // Restore and focus the main window if it exists
-      if (mainWindow) {
-        if (mainWindow.isMinimized()) {
-          mainWindow.restore();
-        }
-        mainWindow.focus();
-      }
-    });
   }
 } else if (isTestMode) {
   console.log('[main] Skipping single-instance lock in test mode');
+}
+
+if (!isAutomationMode) {
+  // On Windows and Linux, a link opened while the app runs starts a second
+  // instance, which quits above; this instance receives its command line.
+  app.on('second-instance', (_event, argv) => {
+    console.log('[main] Second instance detected, argv:', argv);
+
+    const urlArg = findDeepLinkInArgv(argv);
+    if (urlArg) {
+      handleDeepLink(urlArg);
+    }
+
+    // The app comes forward whatever the link said (a refused link leaves
+    // the window on its view).
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) {
+        mainWindow.restore();
+      }
+      mainWindow.focus();
+    }
+  });
 }
 
 // ============================================================================
@@ -161,18 +182,13 @@ if (!isAutomationMode && !isTestMode) {
 // ============================================================================
 // On macOS, protocol URLs are delivered via the 'open-url' event.
 // This must be registered before app.whenReady() to catch URLs that launch the app.
-// Note: handleDeepLink is defined later but will be available at runtime.
 
 if (!isAutomationMode) {
   app.on('open-url', (event, url) => {
-    // Prevent default handling
     event.preventDefault();
-
     console.log(`[main] Received open-url event: ${url}`);
-
-    // Handle the deep link
-    // Note: If the app was just launched, the window may not exist yet.
-    // handleDeepLink will queue the navigation in that case.
+    // Before `ready` (a launch by the link) the route waits for the window
+    // (`deep-link-navigation.ts`).
     handleDeepLink(url);
   });
 }
@@ -315,6 +331,18 @@ const launcherFeedbackFeed = !isAutomationMode
     )
   : null;
 
+// DAPP-AREQ3: one OS notification per inbox item that waits for the
+// operator (a question, a permission gate, a login request), local or relayed
+// from a connected hub; clicking it opens the item's session in this window.
+const inboxNotifier = !isAutomationMode
+  ? new InboxNotifier(item =>
+      showNotification({
+        ...inboxNotification(item),
+        onClick: () => navigateToRoute(inboxItemRoute(item)),
+      }),
+    )
+  : null;
+
 // Application constants
 const APP_NAME = 'Agent Harbor';
 const WINDOW_WIDTH = 1200;
@@ -364,20 +392,24 @@ let daemonCredential: GuiCredential | null = null;
  */
 const accountLimitsNotifier = new AccountLimitsNotifier();
 const accountLimitsFeed = !isAutomationMode
-  ? new AccountLimitsEventFeed(event => {
-      const gui = getGuiConfig();
-      const settings = {
-        enabled: gui.accountLimitsNotifications,
-        pinnedAccounts: gui.pinnedAccounts,
-      };
-      for (const notification of accountLimitsNotifier.handle(event, settings)) {
-        showNotification({
-          title: notification.title,
-          body: notification.body,
-          onClick: () => openAccountLimits(notification.accountId),
-        });
-      }
-    })
+  ? new AccountLimitsEventFeed(
+      event => {
+        const gui = getGuiConfig();
+        const settings = {
+          enabled: gui.accountLimitsNotifications,
+          pinnedAccounts: gui.pinnedAccounts,
+        };
+        for (const notification of accountLimitsNotifier.handle(event, settings)) {
+          showNotification({
+            title: notification.title,
+            body: notification.body,
+            onClick: () => openAccountLimits(notification.accountId),
+          });
+        }
+      },
+      // A reconnected stream's first snapshot is a baseline (AL21, AL41).
+      { onOpen: () => accountLimitsNotifier.rebaseline() },
+    )
   : null;
 
 /** Start or stop the account limits stream to match the settings and the credential. */
@@ -451,13 +483,27 @@ function createMainWindow(): void {
     y: windowState?.y,
     title: APP_NAME,
     titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
+    // The WebUI's page colour, so no frame is ever painted in another
+    // colour between the loading page and the WebUI (DAPP-AREQ2).
+    backgroundColor: LOADING_PAGE_BACKGROUND,
     webPreferences: {
       nodeIntegration: false,
       contextIsolation: true,
       preload: join(__dirname, 'renderer/preload.mjs'),
     },
-    show: false, // Don't show until ready-to-show
+    show: false, // Shown on the loading page's first paint (showWhenFirstReady below)
   });
+
+  // SDS27 (Display is disclosure): the main window shows history transcripts,
+  // which can contain revealed secrets once a step-up lifts masking, so mark it
+  // as protected from screen capture. In Electron this maps to
+  // SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) on Windows and
+  // NSWindowSharingNone on macOS, so one call-site covers both platforms named
+  // in the milestone. It is cheap friction against casual screen scrapers, not
+  // protection against a camera or a process reading the window's memory
+  // (`specs/Sensitive-Data-Sources.md` § "Display is disclosure"). It is a
+  // no-op on Linux/X11, where no such gate exists.
+  mainWindow.setContentProtection(true);
 
   // Links the WebUI opens in a new window (transcript citations, "Open in
   // provider") go to the system browser. This replaces the deny-all handler
@@ -468,6 +514,23 @@ function createMainWindow(): void {
   if (windowState?.isMaximized) {
     mainWindow.maximize();
   }
+
+  // DAPP-AREQ2: the branded loading page goes in at once, so the window is
+  // shown on its first paint instead of after `ah webui` is ready. Electron
+  // keeps it on screen until the WebUI's first page replaces it.
+  const shownWindow = mainWindow;
+  // Every later load waits for this one: a load started before it commits
+  // cancels it, and the window would then show empty until the WebUI paints
+  // (the `WEBUI_URL` path loads the WebUI without awaiting anything first).
+  const loadingPageShown = shownWindow.loadURL(loadingPageUrl(APP_NAME)).catch(() => {
+    // A window closed while loading: nothing to wait for.
+  });
+  /** Set the loading page's status line; on any other page it does nothing. */
+  const setLoadingStatus = (status: string) => {
+    if (!shownWindow.isDestroyed()) {
+      shownWindow.webContents.executeJavaScript(loadingStatusScript(status)).catch(() => undefined);
+    }
+  };
 
   // Load the WebUI
   // Priority: WEBUI_URL env var > ah webui subprocess (if autoStart enabled) > waiting page
@@ -488,20 +551,23 @@ function createMainWindow(): void {
       if (!autoStart) {
         // AutoStart disabled - show waiting page with manual start option
         console.log('[main] WebUI autoStart is disabled, showing waiting page');
+        await loadingPageShown;
         if (mainWindow) {
-          mainWindow.loadURL(`data:text/html,
+          mainWindow.loadURL(
+            htmlDataUrl(`
             <html>
               <head><title>${APP_NAME}</title></head>
-              <body style="font-family: system-ui; padding: 40px; text-align: center;">
+              <body style="font-family: system-ui; padding: 40px; text-align: center; background: ${LOADING_PAGE_BACKGROUND}; color: #e5e7eb;">
                 <h1>${APP_NAME}</h1>
                 <p>WebUI auto-start is disabled.</p>
                 <p>Use the menu or IPC to start the WebUI manually.</p>
-                <p style="margin-top: 20px; color: #666;">
+                <p style="margin-top: 20px; color: #9aa4b8;">
                   <em>To enable auto-start, set <code>webui.autoStart: true</code> in config.</em>
                 </p>
               </body>
             </html>
-          `);
+          `),
+          );
         }
         return;
       }
@@ -511,21 +577,24 @@ function createMainWindow(): void {
         console.log('[main] Starting ah webui subprocess...');
         webuiUrl = await startAhWebui();
         console.log(`[main] WebUI ready at: ${webuiUrl}`);
+        setLoadingStatus('Connecting…');
         // SDS5: the window gets its daemon credential before the first
         // page load, so the history sidebar is signed in from the start.
         await authorizeMainWindowForDaemon();
       } catch (error) {
         console.error('[main] Failed to start ah webui:', error);
         // Show error page
+        await loadingPageShown;
         if (mainWindow) {
-          mainWindow.loadURL(`data:text/html,
+          mainWindow.loadURL(
+            htmlDataUrl(`
             <html>
               <head><title>${APP_NAME} - Error</title></head>
-              <body style="font-family: system-ui; padding: 40px; text-align: center;">
+              <body style="font-family: system-ui; padding: 40px; text-align: center; background: ${LOADING_PAGE_BACKGROUND}; color: #e5e7eb;">
                 <h1>${APP_NAME}</h1>
-                <p style="color: red;">Failed to start the WebUI server</p>
+                <p style="color: #ff716c;">Failed to start the WebUI server</p>
                 <p><em>The bundled 'ah' binary could not be started.</em></p>
-                <pre style="text-align: left; background: #f5f5f5; padding: 10px; max-width: 600px; margin: 20px auto; overflow-x: auto;">${error}</pre>
+                <pre style="text-align: left; background: #111a2e; color: #e5e7eb; padding: 10px; max-width: 600px; margin: 20px auto; overflow-x: auto;">${escapeHtml(String(error))}</pre>
                 <p style="margin-top: 20px;">
                   <strong>Troubleshooting:</strong><br>
                   - Ensure the app is properly installed<br>
@@ -534,35 +603,43 @@ function createMainWindow(): void {
                 </p>
               </body>
             </html>
-          `);
+          `),
+          );
         }
         return;
       }
     }
 
     // Load the WebUI URL
+    await loadingPageShown;
     if (webuiUrl) {
+      setLoadingStatus('Loading…');
       launcherFeedbackFeed?.start(webuiUrl);
+      inboxNotifier?.start(webuiUrl);
+      editorLinks.webuiReady(webuiUrl);
       mainWindow
         ?.loadURL(webuiUrl)
         .then(() => {
-          // WebUI loaded successfully, process any pending deep links
-          processPendingDeepLink();
+          // The WebUI's first page loaded: a deep link that waited for it
+          // loads now, on this origin.
+          if (webuiUrl) deepLinks.webuiLoaded(webuiUrl);
         })
         .catch(err => {
           console.error('Failed to load WebUI:', err);
           if (mainWindow) {
-            mainWindow.loadURL(`data:text/html,
+            mainWindow.loadURL(
+              htmlDataUrl(`
             <html>
               <head><title>${APP_NAME} - Error</title></head>
-              <body style="font-family: system-ui; padding: 40px; text-align: center;">
+              <body style="font-family: system-ui; padding: 40px; text-align: center; background: ${LOADING_PAGE_BACKGROUND}; color: #e5e7eb;">
                 <h1>${APP_NAME}</h1>
-                <p style="color: red;">Failed to load WebUI from ${webuiUrl}</p>
+                <p style="color: #ff716c;">Failed to load WebUI from ${escapeHtml(webuiUrl)}</p>
                 <p><em>The server started but the page could not be loaded.</em></p>
-                <pre style="text-align: left; background: #f5f5f5; padding: 10px;">${err}</pre>
+                <pre style="text-align: left; background: #111a2e; color: #e5e7eb; padding: 10px;">${escapeHtml(String(err))}</pre>
               </body>
             </html>
-          `);
+          `),
+            );
           }
         });
     }
@@ -570,12 +647,9 @@ function createMainWindow(): void {
 
   loadWebUI();
 
-  // Show window when ready to prevent visual flash
-  mainWindow.once('ready-to-show', () => {
-    if (mainWindow) {
-      mainWindow.show();
-    }
-  });
+  // Show the window when it is ready (no visual flash) or, where the hidden
+  // window never paints (Wayland), when its first load ends.
+  showWhenFirstReady(mainWindow);
 
   // Handle window state changes
   mainWindow.on('resize', () => {
@@ -605,6 +679,7 @@ function createMainWindow(): void {
   // Handle window closed
   mainWindow.on('closed', () => {
     mainWindow = null;
+    deepLinks.windowClosed();
   });
 
   // Forward renderer console messages to both stdout and a log file so that
@@ -635,56 +710,37 @@ function createMainWindow(): void {
 // ============================================================================
 
 /**
- * Pending deep link URL that was received before the window was ready.
- * This can happen when the app is launched via a protocol URL.
+ * Delivers deep links and the app's own "open this page" requests to the main
+ * window (`deep-link-navigation.ts`): a route that arrives before the app is
+ * ready, before the window exists or before its first WebUI page has loaded
+ * waits for that page instead of being overwritten by it (AL46).
  */
-let pendingDeepLinkUrl: string | null = null;
+const deepLinks = new DeepLinkNavigator({
+  isAppReady: () => app.isReady(),
+  hasWindow: () => mainWindow !== null,
+  createWindow: () => createMainWindow(),
+  revealWindow: () => {
+    if (!mainWindow) return;
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+  },
+  loadUrl: url => {
+    console.log(`[main] Navigating to: ${url}`);
+    mainWindow?.loadURL(url).catch(err => {
+      console.error('[main] Failed to navigate to route:', err);
+    });
+  },
+});
 
-/**
- * Navigate the main window to a specific WebUI route.
- *
- * This function constructs the full URL by combining the current WebUI base URL
- * with the route path. If the window is not ready yet, the navigation is deferred.
- *
- * @param route - The route path to navigate to (e.g., '/tasks/abc123')
- */
+/** Show the main window on a WebUI route (e.g. '/tasks/abc123'), see {@link deepLinks}. */
 function navigateToRoute(route: string): void {
-  if (!mainWindow) {
-    console.log(`[main] Window not ready, cannot navigate to route: ${route}`);
-    return;
+  const outcome = deepLinks.openRoute(route);
+  if (outcome.kind === 'queued') {
+    console.log(`[main] WebUI not loaded yet, route waits for it: ${outcome.route}`);
+  } else if (outcome.kind === 'refused') {
+    console.error(`[main] Not navigating: ${outcome.error}`);
   }
-
-  // Get the current URL of the window to determine the WebUI base URL
-  const currentUrl = mainWindow.webContents.getURL();
-
-  let baseUrl: string;
-
-  if (process.env.WEBUI_URL) {
-    // Development override
-    baseUrl = process.env.WEBUI_URL.replace(/\/$/, '');
-  } else if (currentUrl && currentUrl.startsWith('http')) {
-    // Extract base URL from current page (e.g., http://127.0.0.1:8080/some/page -> http://127.0.0.1:8080)
-    try {
-      const url = new URL(currentUrl);
-      baseUrl = `${url.protocol}//${url.host}`;
-    } catch {
-      console.error('[main] Failed to parse current URL:', currentUrl);
-      return;
-    }
-  } else {
-    // Fallback: WebUI might not be loaded yet, use default
-    console.log('[main] WebUI not loaded yet, deferring navigation');
-    // Store as pending and navigate when window is ready
-    pendingDeepLinkUrl = route;
-    return;
-  }
-
-  const fullUrl = `${baseUrl}${route}`;
-  console.log(`[main] Navigating to: ${fullUrl}`);
-
-  mainWindow.loadURL(fullUrl).catch(err => {
-    console.error('[main] Failed to navigate to route:', err);
-  });
 }
 
 /**
@@ -694,12 +750,6 @@ function navigateToRoute(route: string): void {
  * account: `#<account_id>`, percent-encoded, as the Credentials page links it).
  */
 function openAccountLimits(accountId?: string): void {
-  if (!mainWindow) createMainWindow();
-  if (mainWindow) {
-    if (mainWindow.isMinimized()) mainWindow.restore();
-    mainWindow.show();
-    mainWindow.focus();
-  }
   const fragment = accountId ? `#${encodeURIComponent(accountId)}` : '';
   navigateToRoute(`${ACCOUNT_LIMITS_ROUTE}${fragment}`);
 }
@@ -721,12 +771,6 @@ function openFeedbackInApp(link: string): void {
     console.error('[main] Ignoring malformed feedback link:', link);
     return;
   }
-  if (!mainWindow) createMainWindow();
-  if (mainWindow) {
-    if (mainWindow.isMinimized()) mainWindow.restore();
-    mainWindow.show();
-    mainWindow.focus();
-  }
   navigateToRoute(route);
 }
 
@@ -742,52 +786,113 @@ function handleDeepLink(url: string): void {
   console.log(`[main] Handling deep link: ${url}`);
 
   const result = parseAgentHarborUrl(url);
-
   if (!result.success) {
-    console.error(`[main] Invalid deep link URL: ${result.error}`);
-    // TODO: Consider showing a notification to the user about the invalid URL
+    // Unknown and malformed links open nothing (Handling-AH-URL-Scheme.md
+    // "Reject unknown hosts/components"); the window keeps its view. A refused
+    // portal link tells the user why (AUL-AREQ1); the notice text is fixed, so
+    // it never echoes the link's own text.
+    console.error(`[main] Invalid deep link URL (${result.code}): ${result.error}`);
+    if (isPortalLink(url)) {
+      showLinkNotice(
+        'Agent Harbor did not open that link. Portal links name one page, for example portal/account-limits.',
+      );
+    }
     return;
   }
 
-  const route = getWebuiRoute(result.action);
-  console.log(`[main] Parsed deep link -> route: ${route}`);
+  // "Open IDE": the session's workspace in an editor, not the task page
+  // (AUL-AREQ3). The window keeps its view.
+  if (result.action.type === 'task' && result.action.editor) {
+    const outcome = editorLinks.open(result.action.editor);
+    console.log(`[main] Editor link for ${result.action.editor.sessionId}: ${outcome}`);
+    return;
+  }
 
   // Log TUI flag for future implementation
   if (result.action.type === 'task' && (result.action as TaskUrlAction).launchTui) {
     console.log('[main] TUI launch requested (not yet implemented)');
   }
 
-  // Ensure window exists and is visible
-  if (!mainWindow) {
-    // Store the route and let it be handled when the window is created
-    pendingDeepLinkUrl = route;
-    console.log('[main] Window not created yet, storing pending deep link');
-    return;
+  // A link that asked for the TUI opens in the app with a notice (AUL-AREQ2,
+  // fail-soft). The notice is shown, never dropped.
+  if (result.notice) {
+    console.log(`[main] Deep link opened in ${result.surface} instead: ${result.notice.message}`);
+    showLinkNotice(result.notice.message);
   }
 
-  // Restore and focus the window
-  if (mainWindow.isMinimized()) {
-    mainWindow.restore();
-  }
-  mainWindow.show();
-  mainWindow.focus();
-
-  // Navigate to the route
+  const route = getWebuiRoute(result.action);
+  console.log(`[main] Parsed deep link -> route: ${route}`);
   navigateToRoute(route);
 }
 
-/**
- * Process any pending deep link that was received before the window was ready.
- * This should be called after the window has loaded its initial content.
- */
-function processPendingDeepLink(): void {
-  if (pendingDeepLinkUrl) {
-    console.log(`[main] Processing pending deep link: ${pendingDeepLinkUrl}`);
-    const route = pendingDeepLinkUrl;
-    pendingDeepLinkUrl = null;
+/** The OS, the user and the app's daemon, for "Open IDE" links on `webuiBase`. */
+function editorLaunchDeps(webuiBase: string): EditorLaunchDeps {
+  const request = async (path: string, init?: RequestInit): Promise<Response> => {
+    const response = await fetch(`${webuiBase}${path}`, {
+      ...init,
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status} from ${path}`);
+    return response;
+  };
+  const messageBox = (options: Electron.MessageBoxOptions) =>
+    mainWindow ? dialog.showMessageBox(mainWindow, options) : dialog.showMessageBox(options);
+  return {
+    getJson: async path => (await request(path)).json(),
+    putJson: async (path, body) => {
+      await request(path, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+    },
+    openExternal: url => shell.openExternal(url),
+    installedEditors: () =>
+      EDITORS.filter(editor => app.getApplicationNameForProtocol(`${editor.scheme}://`) !== '').map(
+        editor => editor.id,
+      ),
+    askEditor: async (installed: EditorId[]) => {
+      const choices = EDITORS.filter(editor => installed.includes(editor.id));
+      const { response } = await messageBox({
+        type: 'question',
+        message: 'Which editor should Agent Harbor open sessions in?',
+        detail:
+          'Agent Harbor remembers your choice. You can change it in the Open IDE menu of a task page.',
+        buttons: [...choices.map(editor => editor.label), 'Cancel'],
+        defaultId: 0,
+        cancelId: choices.length,
+      });
+      return choices[response]?.id ?? null;
+    },
+    showMessage: async (message, buttons) => {
+      const { response } = await messageBox({
+        type: 'info',
+        message,
+        buttons,
+        defaultId: 0,
+        cancelId: buttons.length - 1,
+      });
+      return response;
+    },
+    copyText: text => clipboard.writeText(text),
+    openTaskPage: sessionId => navigateToRoute(`/tasks/${encodeURIComponent(sessionId)}`),
+  };
+}
 
-    // Navigate to the pending route
-    navigateToRoute(route);
+/** "Open IDE" links, run once the app knows its WebUI (AUL-AREQ3). */
+const editorLinks = new EditorLinkDispatcher(
+  (request, webuiBase) => openSessionInEditor(request, editorLaunchDeps(webuiBase)),
+  () =>
+    showLinkNotice(
+      'Agent Harbor could not open the editor: its WebUI did not start. Open the app and try again.',
+    ),
+);
+
+/** Tell the user about a link event (a fallback or a refusal). */
+function showLinkNotice(body: string): void {
+  const outcome = showNotification({ title: 'Agent Harbor', body });
+  if (!outcome.success) {
+    console.warn(`[main] Could not show link notice: ${outcome.error}`);
   }
 }
 
@@ -998,9 +1103,12 @@ if (!isAutomationMode) {
       }
       if (webuiUrl) {
         launcherFeedbackFeed?.start(webuiUrl);
+        inboxNotifier?.start(webuiUrl);
+        editorLinks.webuiReady(webuiUrl);
       }
     } else {
       launcherFeedbackFeed?.stop();
+      inboxNotifier?.stop();
     }
 
     // Show OS notifications for significant status changes (M6)
@@ -1054,22 +1162,30 @@ app.whenReady().then(async () => {
     // Normal mode: create the main window
     createMainWindow();
 
-    // Create application menu
-    createApplicationMenu({ openAccountLimits: () => openAccountLimits() });
-    // Turning account limits notifications on or off, or pinning an account,
-    // through the app takes effect at once.
-    onGuiConfigChange(syncAccountLimitsNotifications);
-    console.log('[main] Application menu initialized');
-
     // The tray icon and launcher hotkeys live in the resident Tier-1
-    // launcher; make sure it is registered for login and running.
-    ensureBackgroundProcessRunning({
+    // launcher; make sure it is registered for login and running. A packaged
+    // app also reports a missing, failed or stopped one, and its Help menu
+    // gets "Background Process Status…" (specs/Agent-Harbor-GUI.md §
+    // "Background Process Problems"). This returns without waiting for it.
+    const backgroundProcessStatus = startBackgroundProcess({
       ahBinary: getAhBinaryPath(),
-      registerAutostart: app.isPackaged,
       // An AppImage runs from a temporary mount; relaunch it through the
       // image itself. A development build has no executable of its own.
       appBinary: app.isPackaged ? (process.env['APPIMAGE'] ?? process.execPath) : undefined,
     });
+
+    // Create application menu
+    createApplicationMenu({
+      openAccountLimits: () => openAccountLimits(),
+      openHealth: () => openHealthWindow(),
+      showBackgroundProcessStatus: backgroundProcessStatus
+        ? () => void backgroundProcessStatus.showDialog()
+        : undefined,
+    });
+    // Turning account limits notifications on or off, or pinning an account,
+    // through the app takes effect at once.
+    onGuiConfigChange(syncAccountLimitsNotifications);
+    console.log('[main] Application menu initialized');
 
     // Initialize global keyboard shortcuts (M7)
     // These work even when the app is not focused
@@ -1110,6 +1226,9 @@ app.whenReady().then(async () => {
     const wizardModule = await import('./onboarding-wizard/wizard-window');
     wizardModule.setupWizardIpcHandlers();
     console.log('[main] Onboarding wizard IPC handlers initialized');
+
+    // Health page IPC (M9): the window itself opens from the menu.
+    setupHealthIpcHandlers();
 
     // Check if onboarding wizard should be shown on first launch (M30)
     // This replaces the individual prompts for CLI symlink, FSKit, and daemon
@@ -1152,7 +1271,7 @@ app.whenReady().then(async () => {
     // When the app is launched fresh via a protocol URL, the URL is passed as an argument.
     // On macOS, protocol URLs are handled via the 'open-url' event instead.
     if (process.platform !== 'darwin') {
-      const urlArg = process.argv.find(arg => arg.startsWith(`${PROTOCOL_SCHEME}://`));
+      const urlArg = findDeepLinkInArgv(process.argv);
       if (urlArg) {
         console.log(`[main] Found deep link URL in command line: ${urlArg}`);
         handleDeepLink(urlArg);
@@ -1181,6 +1300,7 @@ app.on('window-all-closed', () => {
 app.on('before-quit', () => {
   console.log('[main] App quitting, cleaning up resources...');
   launcherFeedbackFeed?.stop();
+  inboxNotifier?.stop();
   accountLimitsFeed?.stop();
   // Stop ah webui subprocess
   stopAhWebui();

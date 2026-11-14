@@ -21,6 +21,7 @@
 //!   quarantine threshold, and reaping resumes only after reconciliation
 //!   completes AND the operator approves.
 
+use ah_process_output::ReliableOutput;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -162,7 +163,7 @@ fn ci_rejects_completed_with_failing_tests() {
     let failing_out = std::process::Command::new(ah)
         .args(["lint", "--status-gate"])
         .arg(&failing)
-        .output()
+        .reliable_output()
         .expect("run ah lint --status-gate on failing fixture");
     assert!(
         !failing_out.status.success(),
@@ -175,7 +176,7 @@ fn ci_rejects_completed_with_failing_tests() {
     let clean_out = std::process::Command::new(ah)
         .args(["lint", "--status-gate"])
         .arg(&clean)
-        .output()
+        .reliable_output()
         .expect("run ah lint --status-gate on clean fixture");
     assert!(
         clean_out.status.success(),
@@ -233,6 +234,7 @@ async fn read_routing_strong_reads_go_to_primary() {
                 shard_id: None,
                 region: None,
                 attributes: None,
+                expires_at: None,
             })
             .await
             .expect("seed replica-only lease");

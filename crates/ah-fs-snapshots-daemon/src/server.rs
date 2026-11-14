@@ -43,6 +43,24 @@ use ah_sandbox_macos::{SbplBuilder, apply_builder};
 #[cfg(target_os = "macos")]
 use std::os::unix::io::{AsRawFd, FromRawFd};
 
+/// The status a launched child's `ExitStatus` frame reports on the session
+/// socket: the child's own exit code, or `128 + N` for a child killed by
+/// signal `N` — the shell's convention, and the one the CLI applies to a
+/// command it runs itself (`stand_in_exit_code` in `ah-cli`), so a
+/// daemon-run command killed by a signal reports the same status as a
+/// locally run one. `wait(2)` reports a child as either exited or signalled
+/// (<https://pubs.opengroup.org/onlinepubs/9799919799/functions/wait.html>),
+/// so the final `1` is unreachable in practice; it keeps the status a
+/// failure rather than inventing one.
+#[cfg(unix)]
+fn session_exit_code(status: std::process::ExitStatus) -> i32 {
+    use std::os::unix::process::ExitStatusExt as _;
+    status
+        .code()
+        .or_else(|| status.signal().map(|signal| 128 + signal))
+        .unwrap_or(1)
+}
+
 #[cfg(unix)]
 fn lchown_socket_path(path: &Path, uid: u32, gid: u32) -> std::io::Result<()> {
     use std::ffi::CString;
@@ -204,6 +222,15 @@ pub(crate) struct DecisionTokenTable {
 }
 
 impl DecisionTokenTable {
+    /// Whether any registered token is still unconsumed. Tokens live only in
+    /// memory, so a daemon that exits while one is outstanding would make the
+    /// approved elevation impossible to run; the idle-exit predicate waits for
+    /// it. A poisoned lock answers `true`, so the daemon errs toward staying
+    /// up.
+    pub(crate) fn has_unconsumed(&self) -> bool {
+        self.entries.lock().map(|map| !map.is_empty()).unwrap_or(true)
+    }
+
     /// Register (or overwrite) a token binding.
     pub(crate) fn register(&self, token: Vec<u8>, cap: ElevationCapability) {
         if let Ok(mut map) = self.entries.lock() {
@@ -687,6 +714,10 @@ pub struct DaemonServer {
     /// When true, the socket is managed externally (e.g., systemd) and should
     /// not be removed on shutdown.
     externally_managed_socket: bool,
+    /// Exit after this long without live work (see [`Self::with_idle_exit_after`]).
+    idle_exit_after: Option<Duration>,
+    /// Set when [`Self::run`] returned because the daemon went idle.
+    exited_idle: bool,
 }
 
 impl DaemonServer {
@@ -706,6 +737,8 @@ impl DaemonServer {
             client_tasks: JoinSet::new(),
             shutdown: CancellationToken::new(),
             externally_managed_socket: true,
+            idle_exit_after: None,
+            exited_idle: false,
         }
     }
 
@@ -802,7 +835,48 @@ impl DaemonServer {
             client_tasks: JoinSet::new(),
             shutdown: CancellationToken::new(),
             externally_managed_socket: false,
+            idle_exit_after: None,
+            exited_idle: false,
         })
+    }
+
+    /// Exit [`Self::run`] once the daemon has had no live work for `period`.
+    ///
+    /// This is how an upgraded package replaces the daemon without stopping
+    /// it (specs/Daemon-Hot-Upgrades.md, "Privileged Snapshot Daemon
+    /// Replacement"): under socket activation the service manager keeps the
+    /// socket and starts the unit's current binary on the next connection.
+    /// A daemon that bound its own socket has no one to hand connections to,
+    /// so it ignores the setting and says so.
+    pub fn with_idle_exit_after(mut self, period: Option<Duration>) -> Self {
+        match period {
+            Some(period) if !self.externally_managed_socket => {
+                warn!(
+                    operation = "idle_exit_disabled",
+                    ?period,
+                    "Ignoring --idle-exit-after: the daemon bound its own socket, so exiting would leave clients nothing to connect to"
+                );
+                self.idle_exit_after = None;
+            }
+            period => self.idle_exit_after = period,
+        }
+        self
+    }
+
+    /// Whether the last [`Self::run`] ended because the daemon went idle.
+    pub fn exited_idle(&self) -> bool {
+        self.exited_idle
+    }
+
+    /// The idle-exit predicate: no open client connection, no spawned child
+    /// still registered, and no live work in [`DaemonState`].
+    async fn is_idle(&self) -> bool {
+        // Client handlers are the only source of new state, so check them
+        // last: once there are none, nothing above can change until the
+        // accept loop runs again.
+        self.active_sessions.count().await == 0
+            && !self.state.has_live_work().await
+            && self.client_tasks.is_empty()
     }
 
     pub async fn run(&mut self) -> Result<()> {
@@ -819,13 +893,57 @@ impl DaemonServer {
             "AH filesystem snapshots daemon started. Press Ctrl+C to stop."
         );
 
+        // Idle-exit clock. Check a few times per period, so the daemon exits
+        // within about a quarter period of becoming eligible.
+        let idle_exit_after = self.idle_exit_after;
+        let idle_check_every = idle_exit_after
+            .map(|period| (period / 4).clamp(Duration::from_millis(20), Duration::from_secs(30)))
+            .unwrap_or(Duration::from_secs(3600));
+        let mut idle_tick = tokio::time::interval(idle_check_every);
+        idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut idle_since: Option<Instant> = None;
+        let started = Instant::now();
+        self.exited_idle = false;
+
         let mut connection_count = 0;
         loop {
             tokio::select! {
+                _ = idle_tick.tick(), if idle_exit_after.is_some() => {
+                    let period = idle_exit_after.unwrap_or_default();
+                    if !self.is_idle().await {
+                        idle_since = None;
+                        continue;
+                    }
+                    let since = *idle_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() < period {
+                        continue;
+                    }
+                    // The listener is not polled again on this path, so no new
+                    // client reaches this process: connections that arrive now
+                    // wait in the kernel backlog of the socket the service
+                    // manager owns, and the next instance accepts them.
+                    // Re-check after stopping, as the spec requires.
+                    if !self.is_idle().await {
+                        idle_since = None;
+                        continue;
+                    }
+                    info!(
+                        operation = "idle_exit",
+                        version = env!("CARGO_PKG_VERSION"),
+                        idle_for_secs = since.elapsed().as_secs(),
+                        idle_exit_after_secs = period.as_secs(),
+                        ran_for_secs = started.elapsed().as_secs(),
+                        total_connections = connection_count,
+                        "No live work for the idle period; exiting so socket activation starts the current binary"
+                    );
+                    self.exited_idle = true;
+                    break;
+                }
                 next_stream = stream.next() => {
                     let Some(next_stream) = next_stream else {
                         break;
                     };
+                    idle_since = None;
                     connection_count += 1;
                     match next_stream {
                         Ok(socket) => {
@@ -1350,6 +1468,22 @@ impl DaemonState {
         self.shutting_down.store(true, Ordering::Release);
     }
 
+    /// Whether the daemon holds work that would be lost if it exited now: a
+    /// live AgentHarborFS FUSE mount host or interpose supervisor, an
+    /// unconsumed elevation decision token, or a shutdown already in progress.
+    ///
+    /// Client connections and spawned sandbox/elevated children are tracked
+    /// by [`DaemonServer`], which combines them with this answer into the
+    /// idle-exit predicate (specs/Daemon-Hot-Upgrades.md, "Privileged
+    /// Snapshot Daemon Replacement"). ZFS leases are deliberately absent: they
+    /// live in ZFS user properties and survive a restart.
+    pub async fn has_live_work(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
+            || self.decision_tokens.has_unconsumed()
+            || self.fuse_manager.has_live_mount().await
+            || self.interpose_manager.has_live_session().await
+    }
+
     /// Stop both AgentHarborFS transports, attempting each cleanup independently.
     ///
     /// FUSE and interpose supervisors own different children and runtime
@@ -1357,7 +1491,7 @@ impl DaemonState {
     /// one failure never prevents the other transport from being cleaned up.
     pub async fn shutdown_agentharborfs_transports(&self) -> Result<()> {
         let (fuse_result, interpose_result) = tokio::join!(
-            self.fuse_manager.unmount(),
+            self.fuse_manager.unmount(b""),
             self.interpose_manager.unmount()
         );
         let mut errors = Vec::new();
@@ -1819,8 +1953,12 @@ impl DaemonState {
             Request::MountAgentHarborFsFuse(req) => {
                 self.handle_mount_agentharborfs_fuse(req, &session_id).await
             }
-            Request::UnmountAgentHarborFsFuse(_) => self.handle_unmount_agentharborfs_fuse().await,
-            Request::StatusAgentHarborFsFuse(_) => self.handle_status_agentharborfs_fuse().await,
+            Request::UnmountAgentHarborFsFuse(mount_point) => {
+                self.handle_unmount_agentharborfs_fuse(&mount_point).await
+            }
+            Request::StatusAgentHarborFsFuse(mount_point) => {
+                self.handle_status_agentharborfs_fuse(&mount_point).await
+            }
             Request::MountAgentHarborFsInterpose(req) => {
                 self.do_mount_agentharborfs_interpose(
                     req,
@@ -2017,12 +2155,12 @@ impl DaemonState {
         handle_mount_agentharborfs_fuse(self.fuse_manager(), request, session_id).await
     }
 
-    async fn handle_unmount_agentharborfs_fuse(&self) -> Response {
-        handle_unmount_agentharborfs_fuse(self.fuse_manager()).await
+    async fn handle_unmount_agentharborfs_fuse(&self, mount_point: &[u8]) -> Response {
+        handle_unmount_agentharborfs_fuse(self.fuse_manager(), mount_point).await
     }
 
-    async fn handle_status_agentharborfs_fuse(&self) -> Response {
-        handle_status_agentharborfs_fuse(self.fuse_manager()).await
+    async fn handle_status_agentharborfs_fuse(&self, mount_point: &[u8]) -> Response {
+        handle_status_agentharborfs_fuse(self.fuse_manager(), mount_point).await
     }
 
     async fn do_mount_agentharborfs_interpose(
@@ -2921,7 +3059,7 @@ impl DaemonState {
 
                             match wait_result {
                                 Ok(status) => {
-                                    let code = status.code().unwrap_or(-1);
+                                    let code = session_exit_code(status);
                                     let session_duration = session_start_for_wait.elapsed();
 
                                     // Telemetry: Log exit status and total session duration
@@ -3099,7 +3237,13 @@ impl DaemonState {
                                             | TaskManagerMessage::TerminalStatusPublished(_)
                                             | TaskManagerMessage::ProducerDrained(_)
                                             | TaskManagerMessage::RegisterRecorderControl(_)
-                                            | TaskManagerMessage::RecorderControlVerdict(_),
+                                            | TaskManagerMessage::RecorderControlVerdict(_)
+                                            | TaskManagerMessage::ScreenBacklogRequest(..)
+                                            | TaskManagerMessage::PrepareUpgrade(..)
+                                            | TaskManagerMessage::RunnerReplacing(..)
+                                            | TaskManagerMessage::UpgradePrepared(..)
+                                            | TaskManagerMessage::RunnerReplacingAborted(..)
+                                            | TaskManagerMessage::PtyExitSignal(..),
                                         ) => {
                                             // These recorder-originated or ACP-only messages are
                                             // not controls for this child process. BacklogFloor is
@@ -3133,7 +3277,7 @@ impl DaemonState {
 
                         match wait_result {
                             Ok(status) => {
-                                let code = status.code().unwrap_or(-1);
+                                let code = session_exit_code(status);
                                 let session_duration = session_start_no_socket.elapsed();
 
                                 // Telemetry: Log exit status and total session duration
@@ -3556,7 +3700,7 @@ impl DaemonState {
                             }
                             active_sessions_relay.unregister(child_pid).await;
                             if let Ok(status) = wait_result {
-                                let code = status.code().unwrap_or(-1);
+                                let code = session_exit_code(status);
                                 info!(
                                     operation = "run_elevated_exit",
                                     pid = %child_pid,
@@ -3647,9 +3791,22 @@ impl DaemonState {
 /// Only dev mode (`AH_DEV_MODE=1`, where the daemon runs as the developer
 /// behind a 0700 per-user runtime dir) gets default-open. In production the
 /// answer is `false`, so `validate_*` fails closed until an allowlist (or
-/// explicit `--unrestricted`) is supplied.
+/// explicit `--unrestricted`) is supplied. It reads the raw `AH_DEV_MODE` in
+/// both build channels; only path resolution ignores it in a `release` build.
 fn is_dev_mode_default_open() -> bool {
     ah_domain_types::workspace::is_dev_mode()
+}
+
+/// Whether `AH_DEV_MODE` (`dev_mode`) opens the validators by default for a
+/// daemon serving `socket_path`: only behind a per-user socket.
+///
+/// Default-open in dev mode is acceptable because the daemon then serves one
+/// user. A `release` build ignores `AH_DEV_MODE` when it resolves its socket
+/// (`ah_domain_types::workspace::dev_mode_applies`), so in dev mode it can
+/// serve the system-wide socket every user reaches (and a root daemon binds
+/// it). There `AH_DEV_MODE` opens nothing; `--unrestricted` still does.
+pub fn dev_mode_default_open_for(dev_mode: bool, socket_path: &Path) -> bool {
+    dev_mode && !ah_domain_types::workspace::is_system_wide_snapshots_socket(socket_path)
 }
 
 /// Validate a ZFS dataset name's structure independently of any allowlist.
@@ -3922,6 +4079,8 @@ mod server_lifecycle_tests {
             client_tasks: JoinSet::new(),
             shutdown: CancellationToken::new(),
             externally_managed_socket: true,
+            idle_exit_after: None,
+            exited_idle: false,
         }
     }
 
@@ -4252,10 +4411,39 @@ mod tests {
         let msg = accept_fut.await.expect("join");
         match msg {
             ah_core::task_manager_wire::TaskManagerMessage::ExitStatus(code) => {
-                assert_ne!(code, 0);
+                // Killed by SIGTERM: the shell's `128 + 15`, not `-1`.
+                assert_eq!(code, 128 + 15);
             }
             other => panic!("unexpected second msg {:?}", other),
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod session_exit_code_tests {
+    use super::session_exit_code;
+    use std::os::unix::process::ExitStatusExt as _;
+
+    /// A child's own exit code is reported as is, and a child killed by a
+    /// signal as `128 + N`, not as an invented `-1` (which the `u32` wire
+    /// field carried as `4294967295`).
+    #[test]
+    fn a_signalled_child_reports_128_plus_its_signal() {
+        // `from_raw` takes a raw `wait(2)` status: exit code in bits 8-15,
+        // terminating signal in the low 7 bits.
+        assert_eq!(session_exit_code(std::process::ExitStatus::from_raw(0)), 0);
+        assert_eq!(
+            session_exit_code(std::process::ExitStatus::from_raw(7 << 8)),
+            7
+        );
+        assert_eq!(
+            session_exit_code(std::process::ExitStatus::from_raw(libc::SIGTERM)),
+            128 + libc::SIGTERM
+        );
+        assert_eq!(
+            session_exit_code(std::process::ExitStatus::from_raw(libc::SIGKILL)),
+            128 + libc::SIGKILL
+        );
     }
 }
 
@@ -5179,6 +5367,37 @@ exit 99
         assert!(state.validate_zfs_dataset("pool/anything").is_err());
     }
 
+    /// `AH_DEV_MODE` opens a daemon by default only behind a per-user socket.
+    /// A `release` build in dev mode resolves the system-wide socket (or a
+    /// root daemon binds it), and serving every user default-open there would
+    /// lift the dataset restrictions machine-wide
+    /// (`issues/2026-11-04-a-release-daemon-started-from-a-dev-shell-uses-the-per-user-fs-snapshots-socket-for-its-whole-life.org`).
+    #[test]
+    fn dev_mode_default_open_never_applies_to_a_system_wide_socket() {
+        let per_user = Path::new("/run/user/1000/agentharborfsd/ah-fs-snapshots-daemon");
+        let per_worktree =
+            Path::new("/run/user/1000/agentharborfsd/checkout-0123abcd/ah-fs-snapshots-daemon");
+        let macos_per_user =
+            Path::new("/Users/dev/Library/Caches/agent-harbor/run/ah-fs-snapshots-daemon");
+        for socket in [per_user, per_worktree, macos_per_user] {
+            assert!(dev_mode_default_open_for(true, socket), "{socket:?}");
+            assert!(!dev_mode_default_open_for(false, socket), "{socket:?}");
+        }
+
+        let linux_system =
+            Path::new(ah_domain_types::LINUX_SYSTEM_SOCKET_DIR).join("ah-fs-snapshots-daemon");
+        let macos_system = Path::new(ah_domain_types::workspace::MACOS_SYSTEM_SOCKET_DIR)
+            .join("ah-fs-snapshots-daemon");
+        // On macOS `/var` is a symlink to `/private/var`: a daemon given the
+        // resolved spelling serves the same system-wide socket.
+        let macos_system_private =
+            Path::new("/private/var/run/agent-harbor").join("ah-fs-snapshots-daemon");
+        for socket in [linux_system, macos_system, macos_system_private] {
+            assert!(!dev_mode_default_open_for(true, &socket), "{socket:?}");
+            assert!(!dev_mode_default_open_for(false, &socket), "{socket:?}");
+        }
+    }
+
     /// The explicit `--unrestricted` opt-in restores default-open.
     #[test]
     fn unrestricted_opt_in_allows_without_allowlist() {
@@ -5346,5 +5565,185 @@ mod allowlist_guidance_tests {
                 "{dev}"
             );
         }
+    }
+}
+
+/// Idle exit (specs/Daemon-Hot-Upgrades.md, "Privileged Snapshot Daemon
+/// Replacement").
+///
+/// No mocks: each test binds a real Unix socket and runs the real accept
+/// loop, with a duplicate of the listening descriptor standing in for the one
+/// systemd keeps. Live work is created through the same registries the
+/// request handlers use (`ActiveSessions`, the decision-token table), because
+/// starting a real sandbox child or FUSE host needs root and a kernel module.
+#[cfg(all(test, unix))]
+mod idle_exit_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::os::fd::{AsFd, OwnedFd};
+
+    const IDLE: Duration = Duration::from_millis(200);
+    /// Comfortably longer than the idle period plus one check interval.
+    const PATIENCE: Duration = Duration::from_secs(3);
+
+    fn test_state(log_directory: &Path) -> Arc<DaemonState> {
+        Arc::new(DaemonState::new_with_options(
+            "info".to_string(),
+            false,
+            log_directory.to_path_buf(),
+            vec![],
+            vec![],
+            true,
+        ))
+    }
+
+    /// Bind a socket the way systemd does and return a socket-activated
+    /// server on it, plus a duplicate of the listening descriptor that keeps
+    /// the socket (and its backlog) alive after the server drops its own.
+    fn socket_activated(dir: &Path, state: Arc<DaemonState>) -> (DaemonServer, PathBuf, OwnedFd) {
+        let socket_path = dir.join("daemon.sock");
+        let std_listener =
+            std::os::unix::net::UnixListener::bind(&socket_path).expect("bind test socket");
+        let kept = std_listener.as_fd().try_clone_to_owned().expect("duplicate listener fd");
+        std_listener.set_nonblocking(true).expect("nonblocking listener");
+        let listener = UnixListener::from_std(std_listener).expect("tokio listener");
+        let server = DaemonServer::from_listener(listener, socket_path.clone(), state)
+            .with_idle_exit_after(Some(IDLE));
+        (server, socket_path, kept)
+    }
+
+    /// One request over the daemon's wire format: a big-endian u32 length,
+    /// then the SSZ-encoded request; the response is framed the same way.
+    fn ping_blocking(socket: &Path, io_timeout: Duration) -> Result<Response> {
+        let mut stream = std::os::unix::net::UnixStream::connect(socket)?;
+        stream.set_read_timeout(Some(io_timeout))?;
+        stream.set_write_timeout(Some(io_timeout))?;
+        let request = encode_ssz(&Request::ping());
+        stream.write_all(&(request.len() as u32).to_be_bytes())?;
+        stream.write_all(&request)?;
+        let mut len = [0_u8; 4];
+        stream.read_exact(&mut len)?;
+        let mut response = vec![0_u8; u32::from_be_bytes(len) as usize];
+        stream.read_exact(&mut response)?;
+        decode_ssz(&response)
+    }
+
+    fn reopen(kept: &OwnedFd) -> UnixListener {
+        let fd = kept.try_clone().expect("duplicate kept fd");
+        let std_listener = std::os::unix::net::UnixListener::from(fd);
+        std_listener.set_nonblocking(true).expect("nonblocking listener");
+        UnixListener::from_std(std_listener).expect("tokio listener")
+    }
+
+    #[tokio::test]
+    async fn exits_cleanly_after_the_idle_period() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (mut server, _socket, _kept) = socket_activated(temp.path(), test_state(temp.path()));
+
+        let result = timeout(PATIENCE, server.run()).await;
+        assert!(
+            matches!(result, Ok(Ok(()))),
+            "an idle socket-activated daemon did not exit: {result:?}"
+        );
+        assert!(
+            server.exited_idle(),
+            "run returned without recording an idle exit"
+        );
+        server.shutdown().await.expect("shutdown after idle exit");
+    }
+
+    #[tokio::test]
+    async fn stays_up_while_a_client_connection_is_open() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (mut server, socket, _kept) = socket_activated(temp.path(), test_state(temp.path()));
+        // Connected but silent: its handler stays alive until EOF.
+        let _client = std::os::unix::net::UnixStream::connect(&socket).expect("connect");
+
+        let result = timeout(PATIENCE, server.run()).await;
+        assert!(
+            result.is_err(),
+            "the daemon exited with a client connected: {result:?}"
+        );
+        assert!(!server.exited_idle());
+    }
+
+    #[tokio::test]
+    async fn stays_up_while_a_spawned_child_is_registered() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (mut server, _socket, _kept) = socket_activated(temp.path(), test_state(temp.path()));
+        server.active_sessions.register(std::process::id(), None).await;
+
+        let result = timeout(PATIENCE, server.run()).await;
+        assert!(
+            result.is_err(),
+            "the daemon exited with a live child: {result:?}"
+        );
+        assert!(!server.exited_idle());
+    }
+
+    #[tokio::test]
+    async fn stays_up_while_a_decision_token_is_unconsumed() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let state = test_state(temp.path());
+        state.decision_tokens.register(
+            b"token".to_vec(),
+            ElevationCapability {
+                canonical_command: b"true".to_vec(),
+                run_as_uid: 0,
+                run_as_gid: 0,
+            },
+        );
+        let (mut server, _socket, _kept) = socket_activated(temp.path(), state);
+
+        let result = timeout(PATIENCE, server.run()).await;
+        assert!(
+            result.is_err(),
+            "the daemon exited with an unconsumed token: {result:?}"
+        );
+        assert!(!server.exited_idle());
+    }
+
+    #[tokio::test]
+    async fn a_connection_queued_during_exit_is_served_by_the_next_instance() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (mut first, socket, kept) = socket_activated(temp.path(), test_state(temp.path()));
+        timeout(PATIENCE, first.run())
+            .await
+            .expect("first instance exits")
+            .expect("first run");
+        assert!(first.exited_idle());
+        first.shutdown().await.expect("first shutdown");
+
+        // Nothing is accepting now. The connection must still succeed and
+        // wait in the backlog of the socket the service manager holds.
+        let client_socket = socket.clone();
+        let ping = tokio::task::spawn_blocking(move || ping_blocking(&client_socket, PATIENCE));
+        tokio::time::sleep(IDLE).await;
+
+        // The service manager starts the next instance on the same socket.
+        let mut second =
+            DaemonServer::from_listener(reopen(&kept), socket.clone(), test_state(temp.path()));
+        let serving = tokio::spawn(async move {
+            let _ = timeout(PATIENCE, second.run()).await;
+        });
+        let response = timeout(PATIENCE, ping)
+            .await
+            .expect("queued ping answered in time")
+            .expect("ping task")
+            .expect("ping response");
+        assert!(
+            matches!(response, Response::Success(_)),
+            "queued ping got {response:?}"
+        );
+        serving.abort();
+    }
+
+    #[tokio::test]
+    async fn a_self_bound_daemon_ignores_the_idle_period() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let server = DaemonServer::new(temp.path().join("self.sock"), test_state(temp.path()))
+            .expect("self-bound server")
+            .with_idle_exit_after(Some(IDLE));
+        assert_eq!(server.idle_exit_after, None);
     }
 }

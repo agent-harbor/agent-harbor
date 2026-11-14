@@ -39,6 +39,12 @@
 //!   sub-session finishing while the task's own session still runs leaves the
 //!   task running. Recovery after a restart resumes task-bound and task-less
 //!   sessions alike ([`recover_jobs`]).
+//! - **A placement carries its assembled prompt.** The prompt of an agent
+//!   session (Enabled-Practices EP2) is assembled when it is placed, from the
+//!   request that creates it, and recorded in `session_prompt_snapshots` in
+//!   that same transaction ([`place_session`]); every dispatch of it — the
+//!   first, or one recovered after a restart — sends the recorded snapshot and
+//!   assembles nothing ([`placed_prompt_snapshot`]).
 //!
 //! A `script` or `workflow` operation's EXECUTION session is placed the same
 //! way, but only on an executor that advertises `operations.program`
@@ -57,17 +63,19 @@ use crate::state::AppState;
 use ah_domain_types::executor_features::{FeatureName, RequiredFeature};
 use ah_executor_control_proto::{
     AdvertisedWorkflowCommand, AgentCredentialEnv, OPERATION_PROGRAM_FEATURE,
-    OperationExecutionRequest, PullRpcRequest, PullRpcResponse, WORKFLOW_COMMANDS_ATTRIBUTE,
-    WORKFLOW_PINS_ATTRIBUTE,
+    OperationExecutionRequest, PullRpcRequest, PullRpcResponse, ResumeAgentRequest, ResumeSource,
+    WORKFLOW_COMMANDS_ATTRIBUTE, WORKFLOW_PINS_ATTRIBUTE,
 };
-use ah_local_db::placement::{PlacementError, PlacementScope, UnmetFeatureReason};
+use ah_local_db::placement::{
+    ManagedHostAdmission, ManagedHostRefusal, PlacementError, PlacementScope, UnmetFeatureReason,
+};
 use ah_local_db::{
     CommandStore, DEFAULT_CELL_ID, ExecutorGatewayStore, ExecutorPlacementMatcher,
     HostedExecutorAssignmentStore, NewHostedExecutorAssignment, SessionRecord, TaskId,
     TaskLaunchParamsRecord, TaskLaunchParamsStore, TaskStore, TeamId, TenantContext, TenantId,
     UpdateTaskParams,
 };
-use ah_rest_api_contract::{SessionEvent, SessionLogLevel, SessionStatus};
+use ah_rest_api_contract::{ExtrasRequest, SessionEvent, SessionLogLevel, SessionStatus};
 
 /// How a deployment runs a session that any path creates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,6 +195,12 @@ pub enum PlacementRefusal {
     NoConnectedExecutor { requested: Option<String> },
     /// Executors are connected, but none satisfies these requirements.
     Unmet(Vec<UnmetFeatureReason>),
+    /// The only executors that could take the work are managed hosts that take
+    /// no hosted work as they stand (Executor-Enrollment §3.1.1, K2, decisions
+    /// D4 and D6): an unbound Windows managed host, or a multi-principal one
+    /// whose sessions are not isolated from the host. Always a `409` with the
+    /// refusal's own code.
+    ManagedHostIsolation(ManagedHostRefusal),
 }
 
 impl PlacementRefusal {
@@ -199,6 +213,7 @@ impl PlacementRefusal {
     pub fn into_no_matching_executor(self) -> ServerError {
         match self {
             PlacementRefusal::Unmet(unmet) => ServerError::NoMatchingExecutor { unmet },
+            PlacementRefusal::ManagedHostIsolation(refusal) => refusal.into(),
             PlacementRefusal::NoConnectedExecutor { .. } => ServerError::NoMatchingExecutor {
                 unmet: vec![UnmetFeatureReason {
                     name: connected_executor_feature(),
@@ -214,6 +229,7 @@ impl PlacementRefusal {
     pub fn into_unavailable(self) -> ServerError {
         match self {
             PlacementRefusal::Unmet(unmet) => ServerError::NoMatchingExecutor { unmet },
+            PlacementRefusal::ManagedHostIsolation(refusal) => refusal.into(),
             PlacementRefusal::NoConnectedExecutor { requested } => {
                 ServerError::ServiceUnavailable(match requested {
                     Some(executor_id) => {
@@ -251,11 +267,18 @@ fn placement_unavailable(tenant: &TenantContext, detail: String) -> ServerError 
 /// machine, a candidate only for its owner or for a member of a team it was
 /// widened to — the same predicate the capability matcher applies, here for
 /// connected executors that may advertise no inventory at all.
+///
+/// Executor-Enrollment §3.1.1, K2 (D4, D6): a managed-class executor must also
+/// pass the managed-host rules
+/// ([`ah_local_db::placement::managed_host_admission_on`]). One it refuses is
+/// returned with its refusal instead, so a placement left with no candidate
+/// can say why (`409`); a managed host bound to another principal is simply
+/// not a candidate. Every other executor is placed exactly as before.
 async fn connected_admitted_executors_on(
     tx: &mut sqlx::AnyConnection,
     tenant: &TenantContext,
     query: &PlacementQuery<'_>,
-) -> ServerResult<Vec<String>> {
+) -> ServerResult<ConnectedCandidates> {
     let org_id = tenant.org_id().as_ref();
     let active = ExecutorGatewayStore::list_active_for_team_on(
         &mut *tx,
@@ -266,7 +289,7 @@ async fn connected_admitted_executors_on(
     )
     .await
     .map_err(|err| placement_unavailable(tenant, err.to_string()))?;
-    let mut admitted_ids = Vec::with_capacity(active.len());
+    let mut candidates = ConnectedCandidates::default();
     for gateway in active {
         let admitted = ah_local_db::placement::owner_admits_executor_on(
             &mut *tx,
@@ -276,11 +299,61 @@ async fn connected_admitted_executors_on(
         )
         .await
         .map_err(|err| placement_unavailable(tenant, err.to_string()))?;
-        if admitted {
-            admitted_ids.push(gateway.executor_id);
+        if !admitted {
+            continue;
+        }
+        match managed_admission_on(tx, tenant, &gateway.executor_id, query.owner_user).await? {
+            ManagedHostAdmission::NotManaged | ManagedHostAdmission::Admitted => {
+                candidates.admitted.push(gateway.executor_id);
+            }
+            ManagedHostAdmission::OtherPrincipal => {}
+            ManagedHostAdmission::Refused(refusal) => {
+                candidates.refused.push((gateway.executor_id, refusal));
+            }
         }
     }
-    Ok(admitted_ids)
+    Ok(candidates)
+}
+
+/// The connected executors a placement may consider
+/// ([`connected_admitted_executors_on`]).
+#[derive(Debug, Default)]
+struct ConnectedCandidates {
+    /// Executors the work may be placed on, in the gateway store's order.
+    admitted: Vec<String>,
+    /// Managed hosts that passed the owner predicate but take no hosted work
+    /// as they stand, with why.
+    refused: Vec<(String, ManagedHostRefusal)>,
+}
+
+impl ConnectedCandidates {
+    /// The refusal a placement left with no candidate answers with: the first
+    /// refused managed host's, preferring `required` when the work names one.
+    fn refusal_for(&self, required: Option<&str>) -> Option<ManagedHostRefusal> {
+        self.refused
+            .iter()
+            .find(|(executor_id, _)| required.is_none_or(|required| required == executor_id))
+            .map(|(_, refusal)| *refusal)
+    }
+}
+
+/// [`ah_local_db::placement::managed_host_admission_on`] in the placement's
+/// signed transaction, with a store failure reported as the placement
+/// authority being unavailable.
+async fn managed_admission_on(
+    tx: &mut sqlx::AnyConnection,
+    tenant: &TenantContext,
+    executor_id: &str,
+    owner_user: Option<&str>,
+) -> ServerResult<ManagedHostAdmission> {
+    ah_local_db::placement::managed_host_admission_on(
+        &mut *tx,
+        tenant.org_id().as_ref(),
+        executor_id,
+        owner_user,
+    )
+    .await
+    .map_err(|err| placement_unavailable(tenant, err.to_string()))
 }
 
 /// Whether a single-user deployment places this task's session on one of its
@@ -336,7 +409,7 @@ pub async fn single_user_refusal(
     };
     let listing = match connected.as_deref() {
         Some([]) => "No executor is connected to this server; enroll one (`ah login` on the \
-                     machine, or `ah enroll install` with a token from `ah executors mint-token`)."
+                     machine, or `ah login --bootstrap-token-file` with a token from `ah executors mint-token`)."
             .to_string(),
         Some(connected) => format!(
             "Connected executors (with what each advertises in `connectedExecutors`): {}.",
@@ -357,6 +430,10 @@ pub async fn single_user_refusal(
         ),
         PlacementRefusal::NoConnectedExecutor { requested: None } => (
             "no enrolled executor is connected to take this session".to_string(),
+            Vec::new(),
+        ),
+        PlacementRefusal::ManagedHostIsolation(refusal) => (
+            format!("{} ({})", refusal.detail(), refusal.code()),
             Vec::new(),
         ),
         PlacementRefusal::Unmet(unmet) => {
@@ -399,7 +476,7 @@ async fn connected_executor_summaries(
         .begin_tenant_tx(org_id)
         .await
         .map_err(|err| placement_unavailable(tenant, err.to_string()))?;
-    let mut connected = connected_admitted_executors_on(&mut tx, tenant, query).await?;
+    let mut connected = connected_admitted_executors_on(&mut tx, tenant, query).await?.admitted;
     connected.sort();
     connected.dedup();
     let mut summaries = Vec::with_capacity(connected.len());
@@ -448,7 +525,9 @@ pub async fn choose_executor(
         .begin_tenant_tx(org_id)
         .await
         .map_err(|err| placement_unavailable(tenant, err.to_string()))?;
-    let mut active = connected_admitted_executors_on(&mut tx, tenant, query).await?;
+    let connected = connected_admitted_executors_on(&mut tx, tenant, query).await?;
+    let managed_refusal = connected.refusal_for(query.required_executor);
+    let mut active = connected.admitted;
     if let Some(required) = query.required_executor {
         active.retain(|executor_id| executor_id == required);
     }
@@ -518,24 +597,45 @@ pub async fn choose_executor(
         .filter(|preferred| candidates.iter().any(|candidate| candidate == preferred))
         .map(str::to_string)
         .or_else(|| candidates.into_iter().next());
-    Ok(chosen.ok_or_else(|| PlacementRefusal::NoConnectedExecutor {
-        requested: query.required_executor.map(str::to_string),
+    Ok(chosen.ok_or_else(|| match managed_refusal {
+        // The only executors that could have taken the work are managed hosts
+        // the managed-host rules refuse: say so, rather than that nothing is
+        // connected (Executor-Enrollment §3.1.1, K2, D4 and D6).
+        Some(refusal) => PlacementRefusal::ManagedHostIsolation(refusal),
+        None => PlacementRefusal::NoConnectedExecutor {
+            requested: query.required_executor.map(str::to_string),
+        },
     }))
 }
 
 /// The placement requirement of an operation's execution session: an
 /// executor that runs operation programs (`operations.program`, major
 /// version one) and, for a `workflow` operation, registers exactly the
-/// pinned program (`workflow_pin` is `<name>@<digest>`).
-pub fn operation_program_requirement(workflow_pin: Option<&str>) -> RequiredFeature {
+/// pinned program (`workflow_pin` is `<name>@<digest>`), and for a `script`,
+/// runs its pinned interpreter (`interpreter` among its advertised
+/// `interpreters`).
+pub fn operation_program_requirement(
+    workflow_pin: Option<&str>,
+    interpreter: Option<&str>,
+) -> RequiredFeature {
     let mut requirement = serde_json::json!({
         "feature": OPERATION_PROGRAM_FEATURE,
         "versionReq": "^1",
     });
+    let mut constraints = Vec::new();
     if let Some(pin) = workflow_pin {
-        requirement["attributeConstraints"] = serde_json::json!([
+        constraints.push(serde_json::json!(
             {"contains": {"key": WORKFLOW_PINS_ATTRIBUTE, "value": pin}}
-        ]);
+        ));
+    }
+    if let Some(interpreter) = interpreter {
+        constraints.push(serde_json::json!({"contains": {
+            "key": ah_executor_control_proto::INTERPRETERS_ATTRIBUTE,
+            "value": interpreter,
+        }}));
+    }
+    if !constraints.is_empty() {
+        requirement["attributeConstraints"] = serde_json::Value::Array(constraints);
     }
     serde_json::from_value(requirement)
         .expect("the operations.program requirement is a well-formed RequiredFeature")
@@ -604,6 +704,14 @@ pub async fn advertised_operation_programs(
         if !admitted {
             continue;
         }
+        // K2 (D4, D6): a managed host the managed-host rules do not admit
+        // runs no operation program for this principal either.
+        if !matches!(
+            managed_admission_on(&mut tx, tenant, &gateway.executor_id, query.owner_user).await?,
+            ManagedHostAdmission::NotManaged | ManagedHostAdmission::Admitted
+        ) {
+            continue;
+        }
         let inventory =
             ah_local_db::ExecutorFeaturesStore::list_for_executor_on(&mut tx, &gateway.executor_id)
                 .await
@@ -656,6 +764,36 @@ async fn executor_connected(
     .await?;
     tx.commit().await?;
     Ok(live.is_some())
+}
+
+/// The placement requirement of a session whose prompt the server assembles
+/// (Enabled-Practices EP2, `specs/Enabled-Practices.md` § "Prompt
+/// assembly"): an executor that delivers an `ExecuteAgent`'s
+/// `prompt_snapshot` (`sessions.prompt_snapshot`, major version one). An
+/// executor built before the field would ignore it and run the agent without
+/// its instructions, so it is refused before anything is placed.
+pub fn prompt_snapshot_requirement() -> RequiredFeature {
+    serde_json::from_value(serde_json::json!({
+        "feature": ah_executor_control_proto::PROMPT_SNAPSHOT_FEATURE,
+        "versionReq": "^1",
+    }))
+    .expect("the sessions.prompt_snapshot requirement is a well-formed RequiredFeature")
+}
+
+/// The requirements a session with `labels`, running `agent`, adds to its
+/// placement because the server will assemble its prompt
+/// ([`prompt_snapshot_requirement`]; none when its role is not a built-in
+/// one: a deployment's own roles are checked when the session is dispatched,
+/// [`require_prompt_snapshot_delivery`]).
+pub fn prompt_snapshot_requirements(
+    labels: &std::collections::HashMap<String, String>,
+    agent: &str,
+) -> Vec<RequiredFeature> {
+    if crate::session_prompt::certainly_assembles(labels, agent) {
+        vec![prompt_snapshot_requirement()]
+    } else {
+        Vec::new()
+    }
 }
 
 /// The executor a session was placed on, read in its organization's signed
@@ -728,6 +866,9 @@ pub fn execute_agent_request(
         credential_reference: None,
         credential_projection: None,
         output_files: Vec::new(),
+        // Filled in at dispatch (`placed_prompt_snapshot`), from the
+        // snapshot `place_session` recorded.
+        prompt_snapshot: None,
     }
 }
 
@@ -747,6 +888,15 @@ pub struct PlacedSession {
     pub executor_id: String,
     /// What that executor is asked to run.
     pub request: PullRpcRequest,
+    /// The task request's Extension selection (`extras`: its `with`,
+    /// `without`, per-task options and per-role selections), which shapes the
+    /// session's assembled prompt. Only `POST /api/v1/tasks` has one; it is
+    /// consumed here, at placement, and kept nowhere in memory.
+    pub extras_request: Option<ExtrasRequest>,
+    /// The catalog workspace (WA1) the session runs for, when its creator
+    /// knows it before the session's row exists (`POST /api/v1/tasks` records
+    /// it after placing its sessions); otherwise its task's, read here.
+    pub workspace_uid: Option<String>,
 }
 
 /// One placed session's execution on its executor.
@@ -785,6 +935,8 @@ pub async fn place_session(
         team,
         executor_id,
         request,
+        extras_request,
+        workspace_uid,
     } = placed;
     // Whatever built the request, the persisted request and the job carry no
     // dispatch-minted bearer: `dispatch_request` mints it at every dispatch.
@@ -792,6 +944,31 @@ pub async fn place_session(
     let session_id = record.id.clone();
     let org_id = tenant.org_id().as_ref().to_string();
     record.task_id = task_id.clone();
+    // The session's prompt, assembled now, from the request that creates it,
+    // and recorded below in the transaction that places it.
+    let prompt = placement_prompt(
+        state,
+        tenant,
+        &PromptPlacement {
+            session_id: &session_id,
+            session: &internal.session,
+            request: &request,
+            team: team.as_ref(),
+            task_id: task_id.as_deref(),
+            repo_id: record.repo_id,
+            workspace_uid,
+            extras_request: extras_request.as_ref(),
+        },
+    )
+    .await?;
+    if prompt.is_some() {
+        require_prompt_snapshot_delivery(state, tenant, &executor_id)
+            .await
+            .map_err(|error| match error {
+                PromptDeliveryError::Unsupported(message) => ServerError::Conflict(message),
+                PromptDeliveryError::Database(error) => ServerError::Database(error),
+            })?;
+    }
     let request_payload = serde_json::to_string(&request).map_err(|err| {
         ServerError::Internal(format!("Failed to encode hosted executor command: {err}"))
     })?;
@@ -835,6 +1012,11 @@ pub async fn place_session(
         )
         .await
         .map_err(|err| persist_failed("hosted executor assignment", err.to_string()))?;
+    if let Some(prompt) = prompt.as_ref() {
+        ah_local_db::PromptSnapshotStore::record_on(tx.as_mut(), prompt)
+            .await
+            .map_err(|err| persist_failed("hosted session prompt snapshot", err.to_string()))?;
+    }
     tx.commit()
         .await
         .map_err(|err| persist_failed("hosted session placement", err.to_string()))?;
@@ -1022,7 +1204,7 @@ async fn finish_assignment(state: &AppState, tenant: &TenantContext, session_id:
     {
         Ok(Some(session)) => match session.status.as_str() {
             "completed" => "succeeded",
-            "cancelled" | "stopped" => "cancelled",
+            "cancelled" | "stopped" | "interrupted" => "cancelled",
             _ => "failed",
         },
         Ok(None) => "failed",
@@ -1089,21 +1271,35 @@ fn without_dispatch_minted_credentials(mut request: PullRpcRequest) -> PullRpcRe
 /// only the grant's single-use reference, which the executor redeems over its
 /// SVID-authenticated connection when the run starts
 /// ([`crate::executor_routing::seal_execute_agent_credentials`]).
+///
+/// Any other agent session, and the continuation of an archived session, is
+/// given the prompt [`place_session`] assembled and recorded for it
+/// ([`placed_prompt_snapshot`]) the same way: read back from its
+/// `session_prompt_snapshots` row at every dispatch and carried in the command
+/// rather than the stored request, which keeps one record of the prompt and
+/// lets a dispatch recovered after a restart carry exactly what the first one
+/// did.
 async fn dispatch_request(
     state: &AppState,
     tenant: &TenantContext,
     job: &HostedByoExecutionJob,
 ) -> anyhow::Result<PullRpcRequest> {
     let mut request = without_dispatch_minted_credentials(job.request.clone());
+    if let PullRpcRequest::ResumeAgent(resume) = &mut request {
+        resume.prompt_snapshot = placed_prompt_snapshot(state, tenant, &job.session_id).await?;
+        return Ok(request);
+    }
     let PullRpcRequest::ExecuteAgent {
         agent,
         credential_env,
+        prompt_snapshot,
         ..
     } = &mut request
     else {
         return Ok(request);
     };
     if agent.as_str() != ah_executor_control_proto::MANAGER_HARNESS_AGENT {
+        *prompt_snapshot = placed_prompt_snapshot(state, tenant, &job.session_id).await?;
         return Ok(request);
     }
     let session = ah_local_db::SessionStore::new(state.background_db.pool(), tenant)
@@ -1113,10 +1309,14 @@ async fn dispatch_request(
     let task_id = session
         .task_id
         .ok_or_else(|| anyhow::anyhow!("the manager-harness session belongs to no task"))?;
+    // Minted for this session's launch, so it carries the session claim
+    // (`specs/Task-Orchestration-SDK.md` § "Authentication and scope", "The
+    // session claim") and a deep-research ask the harness makes is
+    // attributed to the session.
     let token = state
         .sdk_tokens
         .expiring_in(crate::executor_routing::EXECUTE_AGENT_TIMEOUT)
-        .mint_manager_token_for_tenant(&task_id, Some(tenant.org_id().as_ref()))
+        .mint_session_launch_token(&task_id, Some(tenant.org_id().as_ref()), &job.session_id)
         .map_err(|err| anyhow::anyhow!("mint the manager harness SDK token: {err}"))?;
     credential_env.insert(
         0,
@@ -1126,6 +1326,254 @@ async fn dispatch_request(
         },
     );
     Ok(request)
+}
+
+/// What [`placement_prompt`] reads of a session about to be placed.
+struct PromptPlacement<'a> {
+    session_id: &'a str,
+    session: &'a ah_rest_api_contract::Session,
+    request: &'a PullRpcRequest,
+    team: Option<&'a TeamId>,
+    task_id: Option<&'a str>,
+    repo_id: Option<i64>,
+    workspace_uid: Option<String>,
+    extras_request: Option<&'a ExtrasRequest>,
+}
+
+/// The prompt snapshot a session about to be placed is recorded with
+/// (`specs/Enabled-Practices.md` § "Prompt assembly": assembly happens once
+/// per session, at creation), or `None` when it gets none:
+///
+/// * an agent session (`ExecuteAgent`, not the `manager-harness`): the one
+///   server-side assembly the local task executor uses
+///   ([`crate::session_prompt::placement_prompt_snapshot`]: a fork's parent's
+///   snapshot, a sub-session's from its parent's, otherwise assembled from
+///   the session's organization, team, workspace and repository
+///   configuration and the task request's Extension selection);
+/// * the continuation of an archived session (`ResumeAgent` of a
+///   [`ResumeSource::Archived`] source): its source's snapshot, byte for byte,
+///   as a fork's — the resumed agent continues the conversation its source
+///   began under those instructions;
+/// * anything else (an operation, a native session the hub never recorded):
+///   none.
+///
+/// # Errors
+///
+/// An assembly failure (a missing or empty base prompt, a missing fragment or
+/// virtual file, a failing prompt program, an unresolved option) is
+/// `422 Unprocessable Entity` naming the reason, and a database failure is a
+/// database error: nothing is placed, since a launch with its instructions
+/// silently dropped is what assembly exists to prevent.
+async fn placement_prompt(
+    state: &AppState,
+    tenant: &TenantContext,
+    placement: &PromptPlacement<'_>,
+) -> ServerResult<Option<ah_local_db::StoredPromptSnapshot>> {
+    let org_id = tenant.org_id().as_ref().to_string();
+    let session_id = placement.session_id;
+    let failed = |error: anyhow::Error| match error.downcast::<ah_local_db::Error>() {
+        Ok(error) => ServerError::Database(error),
+        Err(error) => ServerError::UnprocessableEntity(format!(
+            "the prompt of session {session_id} could not be assembled: {error:#}"
+        )),
+    };
+    let snapshot = match placement.request {
+        PullRpcRequest::ExecuteAgent { agent, .. }
+            if agent.as_str() != ah_executor_control_proto::MANAGER_HARNESS_AGENT =>
+        {
+            let workspace_uid = match (&placement.workspace_uid, placement.task_id) {
+                (Some(uid), _) => Some(uid.clone()),
+                (None, Some(task_id)) => {
+                    let mut tx = state.db.begin_tenant_tx(&org_id).await?;
+                    let uid =
+                        ah_local_db::WorkspaceReferences::task_workspace_uid(tx.as_mut(), task_id)
+                            .await?;
+                    tx.commit().await.map_err(|error| ServerError::Database(error.into()))?;
+                    uid
+                }
+                (None, None) => None,
+            };
+            let scope = ah_local_db::SessionConfigScope {
+                org_id: org_id.clone(),
+                team_id: placement.team.map(|team| team.as_str().to_string()),
+                workspace_uid,
+                repo_key: placement.repo_id.map(|id| id.to_string()),
+            };
+            let entitlement = crate::extras_entitlement::platform_entitlement_source(&state.config);
+            crate::session_prompt::placement_prompt_snapshot(
+                state.db.as_ref(),
+                &org_id,
+                session_id,
+                placement.session,
+                scope,
+                placement.extras_request,
+                &entitlement,
+            )
+            .await
+            .map_err(failed)?
+        }
+        PullRpcRequest::ResumeAgent(ResumeAgentRequest {
+            source: ResumeSource::Archived { session_id: source },
+            ..
+        }) => {
+            // The source's recorded document itself, verified, so the
+            // continuation's row is its source's byte for byte.
+            let Some(recorded) = ah_local_db::PromptSnapshotStore::for_database(state.db.as_ref())
+                .get(&org_id, source)
+                .await?
+            else {
+                return Ok(None);
+            };
+            ah_prompt_assembly::PromptSnapshot::from_json(&recorded.snapshot).map_err(|error| {
+                failed(error.context(format!(
+                    "the recorded prompt snapshot of session {source}, which session \
+                     {session_id} continues"
+                )))
+            })?;
+            return Ok(Some(ah_local_db::StoredPromptSnapshot {
+                session_id: session_id.to_string(),
+                org_id: org_id.clone(),
+                created_at: chrono::Utc::now().timestamp_millis(),
+                ..recorded
+            }));
+        }
+        _ => None,
+    };
+    snapshot
+        .map(|snapshot| crate::session_prompt::stored_snapshot(&org_id, session_id, &snapshot))
+        .transpose()
+        .map_err(|error| ServerError::Internal(format!("{error:#}")))
+}
+
+/// The prompt a placed session's executor delivers: the JSON snapshot
+/// [`place_session`] recorded for it, read in the organization's signed
+/// transaction. `None` for a session recorded with none (no role, an unknown
+/// one, an execution session, a native resume). Nothing is assembled here:
+/// the first dispatch and one recovered after a restart send the same row.
+///
+/// # Errors
+///
+/// A recorded snapshot that does not verify, an executor that does not (any
+/// longer) advertise `sessions.prompt_snapshot`, and a database failure. The
+/// caller fails the session on any of them: a launch with its instructions
+/// silently dropped is what assembly exists to prevent.
+async fn placed_prompt_snapshot(
+    state: &AppState,
+    tenant: &TenantContext,
+    session_id: &str,
+) -> anyhow::Result<Option<String>> {
+    use anyhow::Context as _;
+    let Some(recorded) = ah_local_db::PromptSnapshotStore::for_database(state.db.as_ref())
+        .get(tenant.org_id().as_ref(), session_id)
+        .await?
+    else {
+        return Ok(None);
+    };
+    // Verified before it is sent, and sent as recorded, byte for byte.
+    ah_prompt_assembly::PromptSnapshot::from_json(&recorded.snapshot)
+        .with_context(|| format!("the recorded prompt snapshot of session {session_id}"))?;
+    let executor_id = placed_executor(state, tenant, session_id)
+        .await
+        .map_err(|err| anyhow::anyhow!("reading the session's placement: {err}"))?
+        .ok_or_else(|| anyhow::anyhow!("the session {session_id} has no placement"))?;
+    require_prompt_snapshot_delivery(state, tenant, &executor_id).await.map_err(
+        |error| match error {
+            PromptDeliveryError::Unsupported(message) => anyhow::anyhow!(message),
+            PromptDeliveryError::Database(error) => anyhow::Error::from(error),
+        },
+    )?;
+    Ok(Some(recorded.snapshot))
+}
+
+/// Why [`require_prompt_snapshot_delivery`] refused.
+enum PromptDeliveryError {
+    /// The executor does not advertise the capability (the message names it).
+    Unsupported(String),
+    /// Its advertised inventory could not be read.
+    Database(ah_local_db::Error),
+}
+
+impl From<ah_local_db::Error> for PromptDeliveryError {
+    fn from(error: ah_local_db::Error) -> Self {
+        Self::Database(error)
+    }
+}
+
+/// Refuse to send a prompt snapshot to `executor_id` unless it advertises
+/// `sessions.prompt_snapshot`, `Available`. Placement already requires it of
+/// a session whose role is built in ([`prompt_snapshot_requirements`]) and of
+/// a continuation whose source has a snapshot; a role the deployment
+/// configured itself is known only once the session's prompt is assembled, so
+/// its executor is checked against the inventory it advertised when the
+/// session is placed, and again at every dispatch, before anything reaches
+/// it.
+async fn require_prompt_snapshot_delivery(
+    state: &AppState,
+    tenant: &TenantContext,
+    executor_id: &str,
+) -> Result<(), PromptDeliveryError> {
+    let mut tx = state.db.begin_tenant_tx(tenant.org_id().as_ref()).await?;
+    let advertised =
+        ah_local_db::ExecutorFeaturesStore::list_for_executor_on(tx.as_mut(), executor_id).await?;
+    tx.commit().await.map_err(|error| PromptDeliveryError::Database(error.into()))?;
+    let requirement = prompt_snapshot_requirement();
+    let delivers = advertised.iter().any(|feature| {
+        requirement.matches(feature)
+            && matches!(
+                feature.health,
+                ah_domain_types::executor_features::FeatureHealth::Available
+            )
+    });
+    if delivers {
+        Ok(())
+    } else {
+        Err(PromptDeliveryError::Unsupported(format!(
+            "executor {executor_id} does not advertise {} (major version 1, available), so it \
+             would run the agent without the session's assembled prompt; upgrade the executor",
+            ah_executor_control_proto::PROMPT_SNAPSHOT_FEATURE
+        )))
+    }
+}
+
+/// The credential environment an operation's execution is dispatched with:
+/// for a registered workflow command, the SDK token bound to its operation
+/// and the SDK base URL executors reach this deployment at
+/// ([`crate::operation_execution::execution_sdk_environment`]); for a
+/// script, nothing.
+async fn dispatched_credentials(
+    state: &AppState,
+    tenant: &TenantContext,
+    execution: &ah_executor_control_proto::OperationExecutionRequest,
+) -> anyhow::Result<Vec<AgentCredentialEnv>> {
+    if !matches!(
+        execution.program,
+        ah_executor_control_proto::OperationProgram::Workflow { .. }
+    ) {
+        return Ok(Vec::new());
+    }
+    let row = ah_local_db::TaskOperationStore::new(state.db.as_ref(), tenant)
+        .get(&execution.task_id, &execution.operation_id)
+        .await?
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "operation {} of task {} does not exist",
+                execution.operation_id,
+                execution.task_id
+            )
+        })?;
+    let stored =
+        crate::task_operations::StoredOperation::from_row(row).map_err(anyhow::Error::msg)?;
+    let environment = crate::operation_execution::execution_sdk_environment(
+        &state.sdk_tokens.expiring_in(crate::executor_routing::EXECUTE_AGENT_TIMEOUT),
+        &executor_api_base_url(&state.config),
+        &stored,
+        Some(tenant.org_id().as_ref()),
+    )
+    .map_err(anyhow::Error::msg)?;
+    Ok(environment
+        .into_iter()
+        .map(|(name, value)| AgentCredentialEnv { name, value })
+        .collect())
 }
 
 /// Dispatch a placed session to its executor through the durable command
@@ -1590,8 +2038,28 @@ async fn execute_operation_job(
     let mut ticker = tokio::time::interval(period);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ticker.tick().await;
+    // A registered command's execution is given an SDK token bound to its
+    // own operation (Graph-Workflows GW4), minted now by the dispatching
+    // replica and sealed by the router into a grant only this command's
+    // executor redeems — never stored with the placed request.
+    let mut dispatched = execution.clone();
+    match dispatched_credentials(state, tenant, &execution).await {
+        Ok(credentials) => dispatched.credential_env = credentials,
+        Err(err) => {
+            tracing::error!(session_id, error = %err, "failed to mint the execution's SDK credential");
+            append_log(
+                state,
+                session_id,
+                SessionLogLevel::Error,
+                format!("Hosted execution failed: {err}"),
+            )
+            .await;
+            let _ = assignment_store.set_status(session_id, "failed").await;
+            return;
+        }
+    }
     let call_client = std::sync::Arc::clone(&client);
-    let call = call_client.call(PullRpcRequest::ExecuteOperation(execution.clone()));
+    let call = call_client.call(PullRpcRequest::ExecuteOperation(dispatched));
     tokio::pin!(call);
     let mut started_at: Option<String> = None;
     let mut recorded_start = false;
@@ -1848,7 +2316,12 @@ pub async fn recover_jobs(state: AppState) {
             );
             continue;
         }
-        if task_cancelled || matches!(session.status.as_str(), "cancelled" | "stopped") {
+        if task_cancelled
+            || matches!(
+                session.status.as_str(),
+                "cancelled" | "stopped" | "interrupted"
+            )
+        {
             let _ = CommandStore::new(pool).cancel(&assignment.command_id).await;
             // A cancelled session's agent may have written task state on
             // another executor: that is merged back before its placement
@@ -2016,6 +2489,40 @@ mod tests {
             PlacementRefusal::NoConnectedExecutor { requested: None }.into_unavailable(),
             ServerError::ServiceUnavailable(_)
         ));
+    }
+
+    /// GW4 asset placement: a script's execution requires an executor whose
+    /// `operations.program` capability lists the script's pinned interpreter;
+    /// an executor that lists another one — or none, as one that predates the
+    /// attribute — is never chosen for it.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_script_is_placed_only_where_its_interpreter_is() {
+        use ah_domain_types::executor_features::{
+            FeatureDescriptor, FeatureHealth, FeatureName, FeatureScope,
+        };
+        let capability = |interpreters: Option<serde_json::Value>| FeatureDescriptor {
+            name: FeatureName::new(OPERATION_PROGRAM_FEATURE).expect("feature"),
+            version: "1.0.0".to_string(),
+            attributes: interpreters
+                .map(|list| {
+                    std::collections::BTreeMap::from([(
+                        ah_executor_control_proto::INTERPRETERS_ATTRIBUTE.to_string(),
+                        list,
+                    )])
+                })
+                .unwrap_or_default(),
+            scope: FeatureScope::SystemWide,
+            health: FeatureHealth::Available,
+        };
+        let python = operation_program_requirement(None, Some("python"));
+        assert!(python.matches(&capability(Some(serde_json::json!(["bash", "python"])))));
+        assert!(!python.matches(&capability(Some(serde_json::json!(["node"])))));
+        assert!(!python.matches(&capability(None)));
+        // A registered command's requirement still names only its pin, and an
+        // execution with neither matches any capable executor.
+        let any = operation_program_requirement(None, None);
+        assert!(any.matches(&capability(None)));
     }
 
     #[test]

@@ -536,6 +536,7 @@ async fn acp_connect(
     State(state): State<Arc<AcpTransportState>>,
     Query(_query): Query<AcpQuery>,
     ws: WebSocketUpgrade,
+    upgrade_activity: Option<axum::Extension<crate::request_activity::UpgradeActivity>>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
     // Connection limit
@@ -566,7 +567,13 @@ async fn acp_connect(
     };
 
     let header_clone = headers.clone();
-    ws.on_upgrade(move |socket| handle_socket(socket, state, permit, claims, header_clone))
+    // The upgraded connection is activity of the daemon hosting this server
+    // for as long as it is open (`crate::request_activity`).
+    let held = crate::request_activity::hold_upgraded(upgrade_activity);
+    ws.on_upgrade(move |socket| async move {
+        let _held = held;
+        handle_socket(socket, state, permit, claims, header_clone).await
+    })
 }
 
 fn authenticate(
@@ -2897,7 +2904,13 @@ fn should_fanout_terminal_message(msg: &TaskManagerMessage) -> bool {
         | TaskManagerMessage::TerminalStatusPublished(_)
         | TaskManagerMessage::ProducerDrained(_)
         | TaskManagerMessage::RegisterRecorderControl(_)
-        | TaskManagerMessage::RecorderControlVerdict(_) => false,
+        | TaskManagerMessage::RecorderControlVerdict(_)
+        | TaskManagerMessage::ScreenBacklogRequest(_)
+        | TaskManagerMessage::PrepareUpgrade(_)
+        | TaskManagerMessage::RunnerReplacing(_)
+        | TaskManagerMessage::UpgradePrepared(_)
+        | TaskManagerMessage::RunnerReplacingAborted(_)
+        | TaskManagerMessage::PtyExitSignal(_) => false,
     }
 }
 
@@ -2956,7 +2969,13 @@ fn terminal_to_params(session_id: &str, msg: &TaskManagerMessage) -> Value {
         | TaskManagerMessage::TerminalStatusPublished(_)
         | TaskManagerMessage::ProducerDrained(_)
         | TaskManagerMessage::RegisterRecorderControl(_)
-        | TaskManagerMessage::RecorderControlVerdict(_) => json!({}),
+        | TaskManagerMessage::RecorderControlVerdict(_)
+        | TaskManagerMessage::ScreenBacklogRequest(_)
+        | TaskManagerMessage::PrepareUpgrade(_)
+        | TaskManagerMessage::RunnerReplacing(_)
+        | TaskManagerMessage::UpgradePrepared(_)
+        | TaskManagerMessage::RunnerReplacingAborted(_)
+        | TaskManagerMessage::PtyExitSignal(_) => json!({}),
     }
 }
 
@@ -3154,7 +3173,7 @@ fn translate_create_request(params: Value) -> ServerResult<CreateTaskRequest> {
         .or_else(|| meta.get("agent"))
         .and_then(|v| v.as_str())
         .map(str::to_string)
-        .unwrap_or_else(|| ah_domain_types::model_defaults::provider_model("claude"));
+        .unwrap_or_else(|| "default".to_string());
 
     // Harbor-specific session options live under _meta; keep root fallback for
     // backwards compatibility during the migration.
@@ -3243,6 +3262,7 @@ fn translate_create_request(params: Value) -> ServerResult<CreateTaskRequest> {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        allowed_tools: None,
     })
 }
 

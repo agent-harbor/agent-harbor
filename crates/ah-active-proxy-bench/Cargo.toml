@@ -24,3 +24,6 @@ path = "src/bin/active_proxy_cost_bench.rs"
 [[bin]]
 name = "active-proxy-bench-fixture"
 path = "src/bin/active_proxy_bench_fixture.rs"
+
+[dev-dependencies]
+ah-process-output = { workspace = true }

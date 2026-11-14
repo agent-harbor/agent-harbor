@@ -1,0 +1,55 @@
+#+TITLE: The GuiAssert desktop session calls an artifacts-dir helper that does not exist on Windows
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-10-25
+  :resolved: 2026-11-05
+  :observed_in: agent-harbor @ 19397038a5b (origin/agents); introduced by 4abd4f75b16
+  :area: crates/ah-cli/src/use_cmd/desktop/substrate_session.rs; crates/ah-cli/src/use_cmd/desktop/session.rs (=desktop_session_artifacts_dir=)
+  :END:
+
+* Observed
+
+  =desktop_session_artifacts_dir= in =crates/ah-cli/src/use_cmd/desktop/session.rs=
+  (line 1641) is declared =#[cfg(any(target_os = "linux", target_os = "macos"))]=.
+  Its callers in =session.rs= are gated the same way, but
+  =crates/ah-cli/src/use_cmd/desktop/substrate_session.rs= calls it from
+  ungated code: the GuiAssert session host (line 284) and
+  =AgentOwnedDesktop::start= (line 717). On Windows the function does not
+  exist and =ah-cli= does not compile. Found during the FSA4 review
+  residuals (Fleet Session Archive): a Linux cross check,
+  =cargo clippy -p ah-rest-server --tests --target x86_64-pc-windows-gnu=
+  (rustc 1.94.1 with the Windows std), stopped on these calls. Confirmed
+  again on 19397038a5b by reading the code; the cross build was not
+  repeated.
+
+* Expected
+
+  The workspace builds on Windows: =.github/workflows/ci.yml= job
+  =test-rust-windows=. =specs/Computer-Use/GuiAssert-Substrate.md= plans a
+  Windows GuiAssert default after GS14 (GS15), and =substrate_session= is
+  compiled on every platform, so it must compile on Windows. Proposed:
+  drop the =cfg= on =desktop_session_artifacts_dir= (its body,
+  =std::env::temp_dir().join("ah-desktop-artifacts").join(session_id)=, is
+  portable) or give it a Windows definition.
+
+* Evidence
+
+  - =git show origin/agents:crates/ah-cli/src/use_cmd/desktop/session.rs | sed -n 1640,1643p=.
+  - =git log -S desktop_session_artifacts_dir -- crates/ah-cli/src/use_cmd/desktop/substrate_session.rs=
+    names 4abd4f75b16 (=feat(desktop): route sessions, recordings, capture
+    passes, scripts and pacing through GuiAssert=).
+
+* Resolution
+
+  Fixed by 9a1e79456 (=fix(windows): restore the hook-exact clippy on Windows
+  again=), as proposed: the =cfg= on =desktop_session_artifacts_dir= is gone,
+  so the portable helper exists on every target its callers do. Verified on
+  2026-11-05: =cargo check --workspace --all-targets= on native Windows
+  reports no error in =use_cmd/desktop/=.
+
+* Related
+
+  - issues/2026-10-25-ah-tui-session-safety-uses-unix-sockets-ungated-and-breaks-the-windows-build.org
+  - issues/2026-10-25-ah-cli-launch-wait-uses-libc-types-on-windows-where-libc-is-not-a-dependency.org

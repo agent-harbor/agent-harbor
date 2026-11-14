@@ -49,8 +49,22 @@ windows-sys = { version = "0.60", features = [
 ] }
 
 [[bin]]
+name = "escape_probe"
+path = "src/bin/escape_probe.rs"
+
+[[bin]]
+name = "elf_recording_stub"
+path = "src/bin/elf_recording_stub.rs"
+
+[[bin]]
 name = "connect_probe"
 path = "src/bin/connect_probe.rs"
+
+# The command-trace shim files loaded into a launched child
+# (`tests/launcher_reuses_loaded_shim.rs`).
+[[bin]]
+name = "loaded_shims"
+path = "src/bin/loaded_shims.rs"
 
 [[bin]]
 name = "passthrough_controlled"
@@ -59,6 +73,10 @@ path = "src/bin/passthrough_controlled.rs"
 [[bin]]
 name = "https_origin_client"
 path = "src/bin/https_origin_client.rs"
+
+[[bin]]
+name = "http_canned_backend"
+path = "src/bin/http_canned_backend.rs"
 
 [dependencies]
 ah-command-trace-proto = { workspace = true }
@@ -96,8 +114,12 @@ ah-core = { workspace = true }
 ah-credentials = { workspace = true }
 ah-llm-cost = { workspace = true }
 ah-local-db = { workspace = true }
+ah-process-output = { workspace = true }
 ah-recorder = { workspace = true }
 ah-rest-api-contract = { workspace = true }
+# Agent-Safety-Prompts H1: `shim_propagation_cannot_be_escaped` runs every
+# destructive-shaped case inside the safety harness (layers 5, 2 and 4).
+ah-safety-harness = { workspace = true }
 ah-test-paths = { workspace = true }
 # The traced shells `shim_process_identity` runs, and everything they start,
 # are torn down however the test ends.

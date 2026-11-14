@@ -152,7 +152,10 @@ pub struct AgentSessionViewModel {
     settings: Settings,
     task_entry: TaskEntryViewModel,
     theme: crate::theme::Theme,
-    context_percent: u8,
+    /// A pinned `N% ctx` figure, set by [`Self::set_context_percent`] for
+    /// renders that have no usage feed (the color-threshold goldens); it
+    /// wins over the ledger's figure.
+    context_percent_override: Option<u8>,
     search_query: Option<String>,
     search_matches: Vec<usize>,
     search_cursor: Option<usize>,
@@ -204,11 +207,12 @@ pub struct AgentSessionViewModel {
     context_sidebar_visible: bool,
     /// List of files currently in context
     context_files: Vec<ContextFileInfo>,
-    /// Live LLM token-usage accumulator (fed from real `SessionEvent::TurnComplete`
-    /// events). The footer `Context: N%` metric and the context-sidebar token line
-    /// are both derived from this, so the percentage reflects actual consumption
-    /// rather than a hardcoded default.
-    token_usage: crate::view_model::token_usage::TokenUsageVM,
+    /// The session's usage source (`specs/Session-Viewer-Status-Bar.md`
+    /// SVSB-AREQ3): its usage ledger (LRC-AREQ1) and the context occupancy
+    /// and breakdown built from it (LRC-AREQ3), what the status row's
+    /// `N% ctx`, the native views' breakdown popup and the `F2` context
+    /// sidebar all show.
+    usage: crate::view_model::context_breakdown::SessionUsage,
     /// Prevented-halts count for this session (Session-Analytics M1), surfaced
     /// by the footer "N halts prevented" indicator.
     halts_prevented: usize,
@@ -238,19 +242,37 @@ pub struct AgentSessionViewModel {
     /// leave it off so the footer is unchanged.
     show_switch_affordance: bool,
 
-    /// The footer runtime UI-switch affordance label (e.g. ` F4 Switch to Codex TUI `).
+    /// The footer runtime UI-switch affordance label (e.g. `F4 Switch to Codex TUI`).
     /// Computed with the dynamically-resolved key hint and recorded agent name by
     /// the switchable session loop; empty until that loop sets it. Only rendered
     /// when `show_switch_affordance` is enabled.
     switch_affordance_label: String,
 
+    /// The switch affordance's short form (`Claude TUI`), drawn when the
+    /// status row is too narrow for the full label
+    /// (`specs/Session-Viewer-Status-Bar.md` § "When the row is too narrow").
+    switch_affordance_short: String,
+
+    /// Whether the session takes filesystem snapshots: the footer shows the
+    /// changes segment only when it does (SVSB-AREQ1).
+    fs_snapshot_mode: crate::view_model::session_indicators::FsSnapshotMode,
+
     /// Passive, non-interactive footer label naming the bridged ACP agent in
-    /// structured-only sessions (no native view), formatted ` <Agent> (ACP) `.
+    /// structured-only sessions (no native view), formatted `<Agent> (ACP)`.
     /// Computed by the switchable session loop; empty when this is not an ACP
     /// session. Rendered in the footer's right slot **only** when
     /// `show_switch_affordance` is off (the two are mutually exclusive), and it
     /// registers no hit zone — clicking it does nothing.
     acp_info_label: String,
+
+    /// The live recorder's relay notice, shown at the left of the footer while
+    /// the relay is degraded (`specs/ah-agent-record.md` § "Relay guarantees").
+    /// The status row's configured template and drop order
+    /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ8).
+    status_template: crate::view::status_bar::StatusTemplateState,
+    /// The widgets Extensions contribute to the status row (SVSB-AREQ9).
+    contributed_widgets: crate::view_model::contributed_widgets::ContributedWidgets,
+    relay_notice: Option<String>,
 
     /// Whether the `?` keyboard-shortcut help modal is open. The footer no longer
     /// carries inline shortcut chips (F1/F2/Alt/Ctrl); pressing `?` opens this
@@ -273,6 +295,20 @@ pub enum AgentSessionMouseAction {
     /// Footer switch affordance click — flip to the native SessionViewer TUI
     /// (Session-Viewer-UI-Extensions M2).
     SwitchUi,
+    /// Click on `N% ctx`: open the context breakdown
+    /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ3). The switchable
+    /// session opens its popup; a standalone Activity view shows the same
+    /// content in its context sidebar.
+    OpenContextBreakdown,
+    /// Click on the cost or the spending-rate segment: open the cost popup
+    /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ6, SVSB-AREQ10), which
+    /// the switchable session draws over either view.
+    OpenCostPopup,
+    /// Click on a contributed status row widget with an action (SVSB-AREQ9):
+    /// the index of its name among the template's contributed widgets
+    /// ([`crate::view::status_bar::StatusTemplate::contributed_names`]). The
+    /// switchable session runs the action the widget's plugin declared.
+    ContributedWidget(usize),
 }
 
 /// Minor-mode table for the Agent Activity timeline. Public so the runtime
@@ -335,7 +371,7 @@ impl AgentSessionViewModel {
             settings,
             task_entry,
             theme,
-            context_percent: 0,
+            context_percent_override: None,
             search_query: None,
             search_matches: Vec::new(),
             search_cursor: None,
@@ -352,7 +388,7 @@ impl AgentSessionViewModel {
             is_hero_docked: false, // Hero card starts undocked
             context_sidebar_visible: false,
             context_files: Vec::new(),
-            token_usage: crate::view_model::token_usage::TokenUsageVM::default(),
+            usage: Default::default(),
             halts_prevented: 0,
             snapshot_footprint: ah_rest_api_contract::types::SessionSnapshotFootprint::default(),
             render_now: None,
@@ -360,7 +396,12 @@ impl AgentSessionViewModel {
             activity_retain_max: AGENT_ACTIVITY_RETAIN_MAX,
             show_switch_affordance: false,
             switch_affordance_label: String::new(),
+            switch_affordance_short: String::new(),
+            fs_snapshot_mode: Default::default(),
             acp_info_label: String::new(),
+            relay_notice: None,
+            status_template: Default::default(),
+            contributed_widgets: Default::default(),
             show_shortcut_help: false,
         }
     }
@@ -388,7 +429,25 @@ impl AgentSessionViewModel {
         &self.switch_affordance_label
     }
 
-    /// Set the passive ACP-agent footer label (` <Agent> (ACP) `) for
+    /// Set the switch affordance's short form (`<agent> TUI`).
+    pub fn set_switch_affordance_short(&mut self, label: impl Into<String>) {
+        self.switch_affordance_short = label.into();
+    }
+
+    /// The switch affordance's short form.
+    pub fn switch_affordance_short(&self) -> &str {
+        &self.switch_affordance_short
+    }
+
+    /// Set whether the session takes filesystem snapshots (SVSB-AREQ1).
+    pub fn set_fs_snapshot_mode(
+        &mut self,
+        mode: crate::view_model::session_indicators::FsSnapshotMode,
+    ) {
+        self.fs_snapshot_mode = mode;
+    }
+
+    /// Set the passive ACP-agent footer label (`<Agent> (ACP)`) for
     /// structured-only sessions. Set by the switchable session loop; empty for
     /// non-ACP sessions.
     pub fn set_acp_info_label(&mut self, label: impl Into<String>) {
@@ -399,6 +458,46 @@ impl AgentSessionViewModel {
     /// structured-only ACP session.
     pub fn acp_info_label(&self) -> &str {
         &self.acp_info_label
+    }
+
+    /// Set the live recorder's relay notice (`None` clears it).
+    pub fn set_relay_notice(&mut self, notice: Option<String>) {
+        self.relay_notice = notice;
+    }
+
+    /// Apply the status row's configured layout (`tui.status-bar.template`,
+    /// `template-activity`, `drop-order`; SVSB-AREQ8).
+    /// The announcement of a rejected template survives setting the same
+    /// layout again.
+    pub fn set_status_bar_layout(&mut self, layout: crate::view::status_bar::StatusBarLayout) {
+        if self.status_template.layout() != &layout {
+            self.status_template = crate::view::status_bar::StatusTemplateState::new(layout);
+        }
+    }
+
+    /// The status row's template state.
+    pub fn status_template(&self) -> &crate::view::status_bar::StatusTemplateState {
+        &self.status_template
+    }
+
+    /// Set the contributed widgets the status row may show (SVSB-AREQ9).
+    pub fn set_contributed_widgets(
+        &mut self,
+        widgets: crate::view_model::contributed_widgets::ContributedWidgets,
+    ) {
+        self.contributed_widgets = widgets;
+    }
+
+    /// The contributed widgets the status row may show.
+    pub fn contributed_widgets(
+        &self,
+    ) -> &crate::view_model::contributed_widgets::ContributedWidgets {
+        &self.contributed_widgets
+    }
+
+    /// The live recorder's relay notice, if the relay is degraded.
+    pub fn relay_notice(&self) -> Option<&str> {
+        self.relay_notice.as_deref()
     }
 
     /// Override the retained-timeline bound (Session-Viewer-UI-Extensions M1).
@@ -428,21 +527,17 @@ impl AgentSessionViewModel {
     }
 
     /// Derive the render-ready footer session-health indicators from model
-    /// state, mirroring the SessionViewer status bar. The scroll indicator is
-    /// present only when the activity list is scrollable and is docked to the
-    /// edge opposite the health group.
+    /// state, mirroring the native views' status row: the changes segment
+    /// follows the snapshot mode (SVSB-AREQ1) and the row shows no scroll
+    /// position (SVSB-AREQ2).
     pub fn footer_indicators(
         &self,
     ) -> crate::view_model::session_indicators::SessionIndicatorsViewModel {
-        let total = self.activity.len();
-        let last_visible = (self.scroll + self.viewport_rows).min(total).max(1);
         crate::view_model::session_indicators::SessionIndicatorsViewModel::derive(
             self.halts_prevented,
             self.snapshot_footprint.snapshot_count as usize,
             self.snapshot_footprint.total_nominal_bytes,
-            last_visible,
-            total,
-            self.viewport_rows,
+            self.fs_snapshot_mode,
         )
     }
 
@@ -531,19 +626,14 @@ impl AgentSessionViewModel {
         {
             self.apply_context_files_event(kind, files_json, *total_count);
         }
-        // Accumulate real LLM token usage so the footer `Context: N%` reflects
-        // actual consumption. `TurnComplete` carries the per-turn input/output
-        // token counts sourced from the LLM API response.
-        let mut token_changed = false;
-        if let SessionEvent::TurnComplete {
-            input_tokens,
-            output_tokens,
-            ..
-        } = event
-        {
-            self.token_usage.handle_turn_complete(*input_tokens, *output_tokens);
-            self.refresh_context_percent();
-            token_changed = true;
+        // A usage record feeds the usage ledger, whichever source the events
+        // come from (the live recorder, the daemon or the hub's stream, a
+        // recording); it is not a timeline item. A `TurnComplete`'s token
+        // counts do not move `N% ctx`: the occupancy is the last main
+        // request's usage record, not a sum over turns
+        // (`specs/LLM-Request-Capture.md` LRC-AREQ3).
+        if let Some(changed) = self.usage.ingest_event(event) {
+            return changed;
         }
         if process_activity_event_with_clock(
             &mut self.activity,
@@ -566,9 +656,46 @@ impl AgentSessionViewModel {
             }
             return true;
         }
-        // A token-only update (TurnComplete with no new activity row) still needs
-        // a redraw so the footer `Context: N%` refreshes.
-        token_changed
+        false
+    }
+
+    /// Declare that a usage feed serves this session (the live recorder's),
+    /// so the status row shows `N% ctx` from the start, 0% until the first
+    /// main request completes (SVSB-AREQ3).
+    pub fn attach_usage_source(&mut self) {
+        self.usage.attach();
+    }
+
+    /// The session's usage records as this view received them, each provider
+    /// request once (LRC-AREQ1).
+    pub fn usage_ledger(&self) -> &ah_llm_usage::UsageLedger {
+        self.usage.ledger()
+    }
+
+    /// The context occupancy and breakdown: what the status row's `N% ctx`,
+    /// the native breakdown popup and the `F2` context sidebar show.
+    pub fn context_breakdown(
+        &self,
+    ) -> &crate::view_model::context_breakdown::ContextBreakdownViewModel {
+        self.usage.breakdown()
+    }
+
+    /// The view's usage source: the ledger, the breakdown and the session
+    /// cost (SVSB-AREQ3, SVSB-AREQ6).
+    pub fn session_usage(&self) -> &crate::view_model::context_breakdown::SessionUsage {
+        &self.usage
+    }
+
+    /// See [`Self::session_usage`]: for the cost view's settings (the shown
+    /// figure, the rate window, a pinned clock in tests).
+    pub fn session_usage_mut(&mut self) -> &mut crate::view_model::context_breakdown::SessionUsage {
+        &mut self.usage
+    }
+
+    /// The cost and spending-rate segments while a usage source is attached
+    /// (SVSB-AREQ6, SVSB-AREQ10); `None` hides both.
+    pub fn cost_segment(&self) -> Option<crate::view_model::context_breakdown::CostSegment> {
+        self.usage.cost_segment()
     }
 
     pub fn scroll_up(&mut self, delta: usize) {
@@ -683,34 +810,34 @@ impl AgentSessionViewModel {
         &self.title
     }
 
+    /// Replace the header title (e.g. once the session's agent is known).
+    pub fn set_title(&mut self, title: impl Into<String>) {
+        self.title = title.into();
+    }
+
     pub fn activity(&self) -> &[AgentActivityRow] {
         &self.activity
     }
 
-    /// Current context-window usage percentage (0-100). Derived from the live
-    /// [`TokenUsageVM`] when real `TurnComplete` events have been ingested;
-    /// otherwise reflects any explicit override set via [`set_context_percent`]
-    /// (used by color-threshold tests).
+    /// The `N` of `N% ctx` (0-100): a pinned figure
+    /// ([`Self::set_context_percent`]), else the last main request's
+    /// occupancy of its model's window (LRC-AREQ3), 0 before one.
     pub fn context_percent(&self) -> u8 {
-        self.context_percent
+        self.context_percent_override.unwrap_or_else(|| self.usage.percent())
     }
 
-    /// Context percentage for the footer, or `None` when it should be hidden.
-    ///
-    /// The context-window total is always known (the model's context limit,
-    /// defaulting to [`crate::view_model::token_usage::DEFAULT_MODEL_CONTEXT_LIMIT`]),
-    /// so the metric is always available and honest (0% before any turn
-    /// completes). Kept as an `Option` so the shared footer renderer can uniformly
-    /// support views with no token source (which pass `None`).
+    /// `N% ctx` for the status row, or `None` when it is not shown: it is
+    /// shown whenever a usage source is attached (SVSB-AREQ3), or a figure
+    /// was pinned.
     pub fn context_percent_opt(&self) -> Option<u8> {
-        Some(self.context_percent)
+        (self.usage.attached() || self.context_percent_override.is_some())
+            .then(|| self.context_percent())
     }
 
-    /// Explicit override for the context percentage. Real sessions drive this from
-    /// [`TokenUsageVM`] via `TurnComplete` events; tests use it to pin a specific
-    /// value for color-threshold assertions.
+    /// Pin the `N% ctx` figure, for renders without a usage feed (the
+    /// color-threshold goldens). It wins over the ledger's figure.
     pub fn set_context_percent(&mut self, pct: u8) {
-        self.context_percent = pct;
+        self.context_percent_override = Some(pct);
     }
 
     /// Whether the `?` shortcut-help modal is open.
@@ -728,11 +855,6 @@ impl AgentSessionViewModel {
         self.show_shortcut_help = false;
     }
 
-    /// Recompute the stored context percentage from the live token accumulator.
-    fn refresh_context_percent(&mut self) {
-        self.context_percent = self.token_usage.usage_percentage_u8();
-    }
-
     pub fn toggle_context_sidebar(&mut self) {
         self.context_sidebar_visible = !self.context_sidebar_visible;
     }
@@ -747,21 +869,6 @@ impl AgentSessionViewModel {
 
     pub fn context_file_count(&self) -> usize {
         self.context_files.len()
-    }
-
-    pub fn context_tokens_used(&self) -> u64 {
-        self.token_usage.total_tokens()
-    }
-
-    pub fn context_tokens_total(&self) -> u64 {
-        self.token_usage.model_context_limit
-    }
-
-    /// Set the model context-window limit used to compute `Context: N%`
-    /// (e.g. from the resolved agent model). Refreshes the derived percentage.
-    pub fn set_context_window_limit(&mut self, limit: u64) {
-        self.token_usage.set_model_context_limit(limit);
-        self.refresh_context_percent();
     }
 
     /// Update context files from a ContextFiles SSE event.
@@ -1413,6 +1520,14 @@ impl AgentSessionViewModel {
                 Some(AgentSessionMsg::ForkAt(idx))
             }
             SwitchUi => Some(AgentSessionMsg::ToggleAgentActivityUi),
+            OpenContextBreakdown => {
+                self.context_sidebar_visible = true;
+                None
+            }
+            // The cost popup and the contributed widgets' actions belong to
+            // the switchable session, which takes the click before the model
+            // sees it.
+            OpenCostPopup | ContributedWidget(_) => None,
         }
     }
 

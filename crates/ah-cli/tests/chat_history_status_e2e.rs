@@ -31,6 +31,7 @@
 #![cfg(unix)]
 #![allow(clippy::disallowed_methods)] // tests write diagnostics to their logs
 
+use ah_process_output::ReliableOutput;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -47,6 +48,8 @@ use tempfile::TempDir;
 
 #[path = "common/failure_log.rs"]
 mod failure_log;
+#[path = "common/isolated_keychain.rs"]
+mod isolated_keychain;
 use failure_log::FailureLog;
 
 #[path = "common/sync_host.rs"]
@@ -71,6 +74,9 @@ impl Device {
             root: TempDir::new().expect("device tempdir"),
         };
         std::fs::create_dir_all(device.home()).expect("mkdir home");
+        // macOS keeps the history key in the login Keychain only; give this
+        // home one of its own (see the module).
+        isolated_keychain::provision(&device.home());
         std::fs::create_dir_all(device.profiles_dir()).expect("mkdir profiles");
         std::fs::create_dir_all(device.root.path().join("run")).expect("mkdir run");
         std::fs::write(device.key_file(), KEY).expect("write chat history key");
@@ -118,7 +124,7 @@ impl Device {
     }
 
     fn run(&self, log: &mut FailureLog, label: &str, args: &[&str]) -> Output {
-        let output = self.command(args).output().expect("spawn ah");
+        let output = self.command(args).reliable_output().expect("spawn ah");
         log.output(label, &output);
         output
     }
@@ -191,7 +197,7 @@ impl Device {
         command
             .env("AH_ELECTRON_PATH", &host.path)
             .env("WAYLAND_DISPLAY", "ah-test-wayland");
-        let output = command.output().expect("spawn ah backfill");
+        let output = command.reliable_output().expect("spawn ah backfill");
         log.output(&format!("backfill {service} {profile}"), &output);
         output
     }
@@ -1000,7 +1006,7 @@ fn e2e_status_lists_archive_accounts_and_no_email_key_kinds() {
     command
         .env("AH_ELECTRON_PATH", &host.path)
         .env("WAYLAND_DISPLAY", "ah-test-wayland");
-    let output = command.output().expect("spawn ah backfill");
+    let output = command.reliable_output().expect("spawn ah backfill");
     log.output("backfill chatgpt changed", &output);
     let report: Value = serde_json::from_slice(&output.stdout).expect("JSON report");
     assert_eq!(report["sweeps"][0]["reason"], "account-changed", "{report}");

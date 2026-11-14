@@ -13,8 +13,14 @@ repository.workspace = true
 [dependencies]
 agent-client-protocol = { workspace = true }
 agent-client-protocol-schema = { workspace = true }
+# The limits page (milestone AL43): the dense table's rules and the window
+# model they read (`ah_account_limits_hub::dense`, `ah_account_limits`), and the
+# hub-view reader the page reads the fleet view through.
+ah-account-limits = { workspace = true }
+ah-account-limits-hub = { workspace = true }
 ah-acp-bridge = { workspace = true }
 ah-activation-store = { workspace = true }
+ah-agent-activity = { workspace = true }
 ah-agents = { workspace = true }
 # Session-Analytics rollups (M5 Analytics screen): the metric-view derivation
 # the Analytics screen view-model renders from rolled-up data.
@@ -27,11 +33,27 @@ ah-command-trace-proto = { workspace = true }
 # it to the command-trace bridge the shim asks before a destructive exec
 # (`src/session_safety.rs`).
 ah-command-trace-server = { workspace = true }
+# HD-AREQ5: the recorder refuses captured LLM traffic in a third-party-grant
+# session and redacts it again before writing it to the AHR file
+# (`src/record.rs`, `RecorderLlmTrafficPolicy`).
+ah-config-types = { workspace = true }
 ah-core = { workspace = true }
+ah-credentials = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-egress-broker = { workspace = true }
 ah-fs-snapshots-traits = { workspace = true }
+# The halt mechanism catalogue a `known:<mechanism-id>` verdict is validated
+# against (`specs/Halt-Mechanisms.md`), and the closed detector vocabularies
+# it is generated from.
+ah-hang-diag = { workspace = true }
+# The recorder's request-capture notification sink listens on it.
+ah-ipc = { workspace = true }
 ah-llm-cost = { workspace = true }
+# `ah session traffic`: the LLM traffic visualizer's model, which the terminal
+# view renders (`specs/LLM-Traffic-Visualizer.md`).
+ah-llm-traffic = { workspace = true }
+# The live usage records (LRC-AREQ1): built, read and de-duplicated.
+ah-llm-usage = { workspace = true }
 # Agent Notification Channel M6 (TUI injection): the recorder claims its
 # session's queued events (`ah-notification-routing`) in the daemon database
 # its environment names (`ah-local-db`).
@@ -45,6 +67,7 @@ ah-notification-routing = { workspace = true }
 # host-allocated Rect (behind experimental.plugins). See specs/Plugin-Framework.md.
 ah-plugin-protocol = { workspace = true }
 ah-proc-contain = { workspace = true }
+ah-process-output = { workspace = true }
 ah-recorder = { workspace = true }
 ah-repo = { workspace = true }
 ah-rest-api-contract = { workspace = true }
@@ -75,13 +98,22 @@ nucleo-matcher = "0.3"
 once_cell = "1.0"
 ratatui = "0.29"
 ratatui-image = { version = "8", features = ["crossterm"] }
+# The Scheduled Tasks view's REST-backed API (`scheduled_tasks::RestScheduledTasksApi`)
+# reads a refusal's body, which the typed client folds into its own error.
+reqwest = { workspace = true }
 # The one authority on which tool caches a sandbox grants a session, so the
 # removal policy's writable set cannot drift from the sandbox's own table.
 sandbox-fs = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 shell-words = "1.1"
+# H4: `[anti_halting.proxy_silence.investigator] issue_repository` is a path
+# a person writes, so the `~` spelling `specs/Configuration.md` prints is
+# expanded before it becomes a sandbox carve-out.
+shellexpand = "3"
 similar = "2.5"
+# Session and exchange ids in the traffic routes' paths.
+urlencoding = "2.1"
 
 # Aliases for SSZ crates (matching recorder pattern)
 ssz = { package = "ethereum_ssz", version = "0.8" }
@@ -110,12 +142,20 @@ default = []
 acp-raw-log = []
 
 [dev-dependencies]
-ah-ipc = { workspace = true }
+# The in-process OTLP collector the passthrough recorder's span export test
+# exports to.
+ah-otel = { workspace = true, features = ["test-support"] }
 ah-rest-mock-client = { workspace = true }
 ah-rest-server = { workspace = true }
 ah-server = { workspace = true, features = ["test-support"] }
+# `tests/account_limits_page_hub.rs` runs the `ah` binary the nextest setup
+# script `build-workspace-bin-ah` names (`ah_test_paths::require_workspace_binary`).
+ah-test-paths = { workspace = true }
 ah-test-scenarios = { workspace = true }
 axum = "0.7"
+# `tests/account_limits_page_hub.rs` includes `ah-cli`'s account limits fleet
+# harness, whose SSE reader names `bytes::Bytes`.
+bytes = "1"
 ci-skip-tracker = { workspace = true }
 # Every test process gets an `AH_HOME` of its own before `main`
 # (`tests/support/user_config_home.rs`), so no test saves to the real user
@@ -127,7 +167,7 @@ nix = { workspace = true, features = ["fs", "ioctl", "term", "process"] }
 portable-pty = "0.8"
 proptest = "1.6"
 regex = "1.0"
-reqwest = { workspace = true }
+serde_yaml = { workspace = true }
 # `session_safety`'s cwd test moves the process into a directory of its own;
 # nextest already isolates it, and this keeps a plain `cargo test` honest.
 serial_test = { workspace = true }
@@ -142,3 +182,9 @@ tokio-test = "0.4"
 tui-testing = { workspace = true }
 url = { workspace = true }
 which = { workspace = true }
+
+# `tests/dashboard_switch_reaping.rs` asks which spawned pids are still
+# children of the test process (`ah_test_process_tree::children`), and writes
+# its tmux stand-in without the `ETXTBSY` race.
+[target.'cfg(unix)'.dev-dependencies]
+ah-test-process-tree = { workspace = true }

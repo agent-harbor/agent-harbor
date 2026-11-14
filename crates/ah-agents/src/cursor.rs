@@ -8,6 +8,7 @@ use crate::session::{export_directory, import_directory};
 use crate::traits::*;
 use crate::{binary_resolver, binary_resolver::ResolvedBinarySource};
 use ah_domain_types::OutputFormat;
+use ah_process_output::ReliableOutput;
 use async_trait::async_trait;
 use regex::Regex;
 use std::path::{Path, PathBuf};
@@ -26,7 +27,7 @@ impl CursorAgent {
         // claude/codex/opencode/goose/grok/gemini/qwen/copilot/amp). Only when
         // nothing is resolved do we fall back to a plain `cursor-agent` PATH lookup.
         let resolved =
-            binary_resolver::resolve_preferred_binary("cursor-agent", "AH_CURSOR_BINARY");
+            binary_resolver::resolve_agent_binary(ah_domain_types::AgentSoftware::CursorCli);
         let binary_path = match resolved.source {
             ResolvedBinarySource::Fallback => which::which("cursor-agent")
                 .ok()
@@ -233,6 +234,7 @@ childProcess.execFileSync = function patchedExecFileSync(file, args, options) {
 
     #[cfg(target_os = "macos")]
     fn read_macos_keychain_secret(service: &str) -> Option<String> {
+        use ah_process_output::ReliableOutput;
         let mut command = std::process::Command::new("/usr/bin/security");
         command.args([
             "find-generic-password",
@@ -258,7 +260,7 @@ childProcess.execFileSync = function patchedExecFileSync(file, args, options) {
             command.env_remove(name);
         }
 
-        let output = command.output().ok()?;
+        let output = command.reliable_output().ok()?;
         if !output.status.success() {
             return None;
         }
@@ -1482,7 +1484,7 @@ fn cursor_gui_version_from_info_plist(plist_path: &Path) -> AgentVersion {
         .arg("read")
         .arg(plist_path)
         .arg("CFBundleShortVersionString")
-        .output()
+        .reliable_output()
     else {
         return cursor_gui_fallback_version();
     };
@@ -2910,7 +2912,7 @@ mod tests {
         let output = std::process::Command::new("plutil")
             .args(["-extract", "CFBundleShortVersionString", "raw", "-o", "-"])
             .arg(plist)
-            .output()
+            .reliable_output()
             .unwrap_or_else(|e| panic!("cannot run plutil on {}: {e}", plist.display()));
         let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
         (output.status.success() && !value.is_empty()).then_some(value)

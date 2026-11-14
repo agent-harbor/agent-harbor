@@ -7,49 +7,236 @@
 //! [`SessionForker`] on REST/time-travel launch paths so all supported agents
 //! can generate forked session files.
 
-use ah_core::{AgentType, SessionForker};
+use ah_core::{
+    AgentSessionWriter, AgentType, ObservedEventKind, ObservedEventTimeline, SessionForker,
+};
 use ah_fs_snapshots_traits::FsSnapshotProvider;
+use serde::Serialize;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::agy_session::AntiGravitySessionWriter;
 use crate::claude_code::ClaudeCodeSessionWriter;
 use crate::codex_session::CodexSessionWriter;
-use crate::gemini_session::GeminiSessionWriter;
-use crate::goose::GooseSessionWriter;
-use crate::opencode_session::OpenCodeSessionWriter;
+use crate::gemini_session::{GeminiSessionWriter, map_tool_name_to_gemini};
+use crate::goose::{GooseSessionWriter, map_tool_name_to_goose};
+use crate::opencode_session::{OpenCodeSessionWriter, map_tool_name_to_opencode};
 use crate::qwen_session::QwenSessionWriter;
 
 #[cfg(feature = "grok-build")]
 use crate::grok_session::GrokSessionWriter;
 
+/// What a session writer loses of the history it is given, as the target
+/// model will receive it (`specs/Agent-Session-Supervision.md` §7.3: a result
+/// that omits or changes the semantics of recorded context is lossy). Each
+/// production writer declares its losses beside the code that causes them
+/// (`HISTORY_LOSSES`); [`production_writer_losses`] reads them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WriterLoss {
+    /// Assistant thinking (`AgentMessage { is_thinking: true }`) is left out.
+    Thinking,
+    /// A file modification observed outside a tool call is left out.
+    FileModification,
+    /// A terminal command observed outside a tool call is left out.
+    TerminalCommand,
+    /// A sub-agent's start or end marker is left out.
+    SubAgentBoundary,
+    /// A captured LLM request is left out.
+    LlmRequest,
+    /// Assistant text that follows a tool result in the same turn is merged
+    /// into the turn's one model message, ahead of its tool calls, so the
+    /// target sees it before the tool output it answered.
+    TextAfterToolResult,
+}
+
+impl WriterLoss {
+    /// The stable snake-case name, as serialized.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Thinking => "thinking",
+            Self::FileModification => "file_modification",
+            Self::TerminalCommand => "terminal_command",
+            Self::SubAgentBoundary => "sub_agent_boundary",
+            Self::LlmRequest => "llm_request",
+            Self::TextAfterToolResult => "text_after_tool_result",
+        }
+    }
+
+    /// Each event of `timeline` that a writer with `losses` loses, by loss.
+    /// A turn starts at a user message; within it, assistant text after a
+    /// tool call (whose result the call carries) is
+    /// [`Self::TextAfterToolResult`].
+    pub fn count_in(
+        losses: &[WriterLoss],
+        timeline: &ObservedEventTimeline,
+    ) -> BTreeMap<WriterLoss, usize> {
+        let mut counted = BTreeMap::new();
+        let mut after_tool_result = false;
+        for event in &timeline.events {
+            let loss = match &event.kind {
+                ObservedEventKind::AgentMessage {
+                    is_thinking: true, ..
+                } => Some(Self::Thinking),
+                ObservedEventKind::AgentMessage { .. } => {
+                    after_tool_result.then_some(Self::TextAfterToolResult)
+                }
+                ObservedEventKind::UserMessage { .. } => {
+                    after_tool_result = false;
+                    None
+                }
+                ObservedEventKind::ToolExecution { .. } => {
+                    after_tool_result = true;
+                    None
+                }
+                ObservedEventKind::FileModification { .. } => Some(Self::FileModification),
+                ObservedEventKind::TerminalCommand { .. } => Some(Self::TerminalCommand),
+                ObservedEventKind::SubAgentStart { .. } | ObservedEventKind::SubAgentEnd { .. } => {
+                    Some(Self::SubAgentBoundary)
+                }
+                ObservedEventKind::LlmRequest { .. } => Some(Self::LlmRequest),
+                ObservedEventKind::SessionInfo { .. } => None,
+            };
+            if let Some(loss) = loss.filter(|loss| losses.contains(loss)) {
+                *counted.entry(loss).or_default() += 1;
+            }
+        }
+        counted
+    }
+}
+
+/// How a production writer names the tool calls it writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolNameMapping {
+    /// Every tool call keeps the source agent's tool name.
+    Identity,
+    /// Known tool names are renamed to the target agent's own tools (Gemini
+    /// CLI and Qwen Code: `map_tool_name_to_gemini`; goose:
+    /// `map_tool_name_to_goose`; opencode: `map_tool_name_to_opencode`);
+    /// others are kept.
+    TargetTools,
+}
+
+/// The fidelity of one production writer: what it loses and how it names
+/// tools.
+#[derive(Debug, Clone, Copy)]
+pub struct WriterFidelity {
+    /// The losses the writer declares.
+    pub losses: &'static [WriterLoss],
+    /// How it names tools.
+    pub tool_names: ToolNameMapping,
+    /// The tool name it writes for a source tool name.
+    pub tool_name: fn(&str) -> String,
+}
+
+impl WriterFidelity {
+    /// The source tool names of `timeline` that this writer renames, with
+    /// the name it writes for each.
+    pub fn renamed_tools(&self, timeline: &ObservedEventTimeline) -> BTreeMap<String, String> {
+        timeline
+            .events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                ObservedEventKind::ToolExecution { tool_name, .. } => Some(tool_name),
+                _ => None,
+            })
+            .filter_map(|source| {
+                let written = (self.tool_name)(source);
+                (written != *source).then(|| (source.clone(), written))
+            })
+            .collect()
+    }
+}
+
+fn same_tool_name(name: &str) -> String {
+    name.to_string()
+}
+
+/// The fidelity of the production writer of `agent`, or `None` when it has
+/// no production writer in this build.
+pub fn production_writer_fidelity(agent_type: &AgentType) -> Option<WriterFidelity> {
+    let kept = |losses: &'static [WriterLoss]| WriterFidelity {
+        losses,
+        tool_names: ToolNameMapping::Identity,
+        tool_name: same_tool_name,
+    };
+    let renamed = |losses: &'static [WriterLoss], tool_name: fn(&str) -> String| WriterFidelity {
+        losses,
+        tool_names: ToolNameMapping::TargetTools,
+        tool_name,
+    };
+    Some(match agent_type {
+        AgentType::ClaudeCode => kept(ClaudeCodeSessionWriter::HISTORY_LOSSES),
+        AgentType::Codex => kept(CodexSessionWriter::HISTORY_LOSSES),
+        AgentType::AntiGravity => kept(AntiGravitySessionWriter::HISTORY_LOSSES),
+        #[cfg(feature = "grok-build")]
+        AgentType::Grok => kept(GrokSessionWriter::HISTORY_LOSSES),
+        AgentType::Goose => renamed(GooseSessionWriter::HISTORY_LOSSES, map_tool_name_to_goose),
+        AgentType::OpenCode => renamed(
+            OpenCodeSessionWriter::HISTORY_LOSSES,
+            map_tool_name_to_opencode,
+        ),
+        AgentType::Gemini => renamed(GeminiSessionWriter::HISTORY_LOSSES, map_tool_name_to_gemini),
+        AgentType::Qwen => renamed(QwenSessionWriter::HISTORY_LOSSES, map_tool_name_to_gemini),
+        _ => return None,
+    })
+}
+
+/// The losses the production writer of `agent` declares, or `None` when it
+/// has no production writer in this build.
+pub fn production_writer_losses(agent_type: &AgentType) -> Option<&'static [WriterLoss]> {
+    production_writer_fidelity(agent_type).map(|fidelity| fidelity.losses)
+}
+
+/// The production session writers, one per [`AgentType`]: the single list
+/// [`register_production_session_writers`] registers and
+/// [`has_production_session_writer`] answers from.
+fn production_session_writers() -> Vec<(AgentType, Arc<dyn AgentSessionWriter>)> {
+    // A fork is stamped with the forked session's Claude Code version (Codex
+    // `cli_version`), else the installed one; never a placeholder.
+    #[cfg_attr(not(feature = "grok-build"), allow(unused_mut))]
+    let mut writers: Vec<(AgentType, Arc<dyn AgentSessionWriter>)> = vec![
+        (
+            AgentType::ClaudeCode,
+            Arc::new(ClaudeCodeSessionWriter::for_forks()),
+        ),
+        (AgentType::Codex, Arc::new(CodexSessionWriter::for_forks())),
+        (AgentType::Goose, Arc::new(GooseSessionWriter::new())),
+        (AgentType::OpenCode, Arc::new(OpenCodeSessionWriter::new())),
+        (AgentType::Gemini, Arc::new(GeminiSessionWriter::new())),
+        (AgentType::Qwen, Arc::new(QwenSessionWriter::new())),
+        // `agy` cannot resume a fork, so the forker restores it by prompt
+        // replay (`ah_core::agent_restore_support`); the transcript it writes
+        // keeps the history readable by Agent Harbor.
+        (
+            AgentType::AntiGravity,
+            Arc::new(AntiGravitySessionWriter::new()),
+        ),
+    ];
+    #[cfg(feature = "grok-build")]
+    writers.push((AgentType::Grok, Arc::new(GrokSessionWriter::new())));
+    writers
+}
+
 /// Register all production session writers on the given [`SessionForker`].
 ///
 /// This is the canonical registration site for REST/time-travel session
-/// branching. Each supported [`AgentType`] gets an [`ah_core::AgentSessionWriter`]
-/// implementation used to synthesize trimmed `chat_history.jsonl` (or equivalent)
-/// files at snapshot boundaries.
+/// branching and dormant-session resume. Each supported [`AgentType`] gets an
+/// [`ah_core::AgentSessionWriter`] implementation used to synthesize trimmed
+/// `chat_history.jsonl` (or equivalent) files at snapshot boundaries.
 pub fn register_production_session_writers(forker: &mut SessionForker) {
-    // A fork is stamped with the forked session's Claude Code version (Codex
-    // `cli_version`), else the installed one; never a placeholder.
-    forker.register_writer(
-        AgentType::ClaudeCode,
-        Arc::new(ClaudeCodeSessionWriter::for_forks()),
-    );
-    forker.register_writer(AgentType::Codex, Arc::new(CodexSessionWriter::for_forks()));
-    forker.register_writer(AgentType::Goose, Arc::new(GooseSessionWriter::new()));
-    forker.register_writer(AgentType::OpenCode, Arc::new(OpenCodeSessionWriter::new()));
-    forker.register_writer(AgentType::Gemini, Arc::new(GeminiSessionWriter::new()));
-    forker.register_writer(AgentType::Qwen, Arc::new(QwenSessionWriter::new()));
-    // `agy` cannot resume a fork, so the forker restores it by prompt replay
-    // (`ah_core::agent_restore_support`); the transcript it writes keeps the
-    // history readable by Agent Harbor.
-    forker.register_writer(
-        AgentType::AntiGravity,
-        Arc::new(AntiGravitySessionWriter::new()),
-    );
+    for (agent_type, writer) in production_session_writers() {
+        forker.register_writer(agent_type, writer);
+    }
+}
 
-    #[cfg(feature = "grok-build")]
-    forker.register_writer(AgentType::Grok, Arc::new(GrokSessionWriter::new()));
+/// Whether [`register_production_session_writers`] registers a writer for
+/// `agent_type` in this build (Grok's only with the `grok-build` feature).
+pub fn has_production_session_writer(agent_type: &AgentType) -> bool {
+    production_session_writers()
+        .iter()
+        .any(|(registered, _)| registered == agent_type)
 }
 
 /// Construct a production [`SessionForker`] with every supported writer registered.
@@ -149,6 +336,79 @@ mod tests {
 
         fn cleanup(&self, _token: &str) -> ah_fs_snapshots_traits::Result<()> {
             Ok(())
+        }
+    }
+
+    /// Text after a tool result in the same turn is counted as reordered
+    /// only for a writer that declares it; a user message starts a new turn.
+    /// A renaming writer reports the names it changes and an identity writer
+    /// none.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn losses_and_tool_renames_are_counted_from_the_timeline() {
+        use ah_core::{ObservedEvent, SessionMetadata, ToolResult};
+        let mut timeline = ObservedEventTimeline::new(
+            AgentType::Gemini,
+            SessionMetadata::new("s".to_string(), PathBuf::from("/w")),
+        );
+        let tool = || ObservedEventKind::ToolExecution {
+            tool_name: "Bash".to_string(),
+            args: serde_json::json!({"command": "ls"}),
+            result: ToolResult {
+                content: "a.txt".to_string(),
+                is_error: false,
+            },
+            duration_ms: 1,
+        };
+        let text = |content: &str| ObservedEventKind::AgentMessage {
+            content: content.to_string(),
+            is_thinking: false,
+        };
+        for (index, kind) in [
+            ObservedEventKind::UserMessage {
+                content: "go".to_string(),
+            },
+            text("looking"),
+            tool(),
+            text("done"),
+            ObservedEventKind::UserMessage {
+                content: "again".to_string(),
+            },
+            text("fresh turn"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            timeline.push_event(ObservedEvent::new(format!("e{index}"), kind, index as u64));
+        }
+        let gemini = production_writer_fidelity(&AgentType::Gemini).expect("gemini");
+        assert_eq!(
+            WriterLoss::count_in(gemini.losses, &timeline),
+            BTreeMap::from([(WriterLoss::TextAfterToolResult, 1)])
+        );
+        assert_eq!(
+            gemini.renamed_tools(&timeline),
+            BTreeMap::from([("Bash".to_string(), "run_shell_command".to_string())])
+        );
+        let claude = production_writer_fidelity(&AgentType::ClaudeCode).expect("claude");
+        assert!(WriterLoss::count_in(claude.losses, &timeline).is_empty());
+        assert!(claude.renamed_tools(&timeline).is_empty());
+        assert_eq!(claude.tool_names, ToolNameMapping::Identity);
+        assert_eq!(gemini.tool_names, ToolNameMapping::TargetTools);
+    }
+
+    /// Every production writer declares what it omits, and only those do.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn every_production_writer_declares_its_omissions() {
+        for (agent_type, _) in production_session_writers() {
+            assert!(
+                production_writer_losses(&agent_type).is_some(),
+                "{agent_type:?}"
+            );
+        }
+        for agent_type in [AgentType::Copilot, AgentType::Cursor, AgentType::Muse] {
+            assert_eq!(production_writer_losses(&agent_type), None);
         }
     }
 
@@ -412,7 +672,7 @@ mod tests {
             Some("queued turn")
         );
 
-        let args = forked.launch_config.to_cli_args();
+        let args = forked.launch_config.to_cli_args().unwrap();
         assert_eq!(args[..2], ["resume".to_string(), thread_id.clone()]);
         // The launcher carries the rollout into the CODEX_HOME Codex runs with
         // (`crate::resumed_session`); the launch names no home of its own.

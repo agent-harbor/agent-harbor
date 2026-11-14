@@ -1,6 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use ah_process_output::ReliableOutput;
 use std::{
     collections::HashMap,
     fs::{self, File, metadata},
@@ -156,6 +157,7 @@ fn sample_task_request(workspace: &Path, prompt: &str) -> CreateTaskRequest {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        allowed_tools: None,
     }
 }
 
@@ -184,7 +186,7 @@ fn file_stat<'a>(files: &'a [SnapshotDiffFileStat], path: &str) -> &'a SnapshotD
 }
 
 fn run_git(workspace: &Path, args: &[&str]) -> anyhow::Result<()> {
-    let output = Command::new("git").current_dir(workspace).args(args).output()?;
+    let output = Command::new("git").current_dir(workspace).args(args).reliable_output()?;
     assert!(
         output.status.success(),
         "git {} failed: {}",

@@ -60,6 +60,7 @@ use ah_core::{
     prepare_gemini_session_path,
 };
 use ah_domain_types::{AgentSoftware, AgentSoftwareBuild};
+use ah_process_output::ReliableOutput;
 use ah_rest_api_contract::{
     AcpLaunchCommand, AgentChoice, CreateTaskRequest, OutputConfig, RepoConfig, RepoMode,
     RuntimeConfig, RuntimeType, SessionEvent as ApiSessionEvent, SessionLogLevel, SessionStatus,
@@ -435,7 +436,7 @@ fn init_git_repo(dir: &Path) -> Result<()> {
     std::process::Command::new("git")
         .args(["init", "--initial-branch=main"])
         .current_dir(dir)
-        .output()
+        .reliable_output()
         .context("git init failed")?;
     std::process::Command::new("git")
         .args([
@@ -449,7 +450,7 @@ fn init_git_repo(dir: &Path) -> Result<()> {
             "init",
         ])
         .current_dir(dir)
-        .output()
+        .reliable_output()
         .context("git commit failed")?;
     Ok(())
 }
@@ -707,6 +708,7 @@ async fn record_ahr_session(
         origin: None,
         sub_session_launch: None,
         priority: None,
+        allowed_tools: None,
     };
 
     let response = client.create_task(&request).await?;

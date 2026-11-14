@@ -197,16 +197,50 @@ pub enum Probe {
 }
 
 impl Probe {
-    /// Whether the process identified by `start` is known to have exited: it
-    /// is gone, a zombie, or its PID names a younger process now. Unknown
-    /// state is never taken for an exit.
-    fn exited(self, start: u64) -> bool {
+    /// Whether the process identified by `pid` and `start` is known to have
+    /// exited: it is gone, a zombie, or its PID names a younger process now.
+    /// No information is still never taken for an exit.
+    pub fn exited(self, pid: i32, start: u64) -> bool {
         match self {
             Self::Live(stat) => stat.zombie || stat.start != start,
             Self::Gone => true,
-            Self::Hidden | Self::Unknown => false,
+            // A state we may not read is NOT the same as a PID that does not
+            // exist, and until this asked, the two were one answer. `kill(pid,
+            // 0)` is the existence check a `hidepid` `/proc` does not hide, and
+            // `ESRCH` from it is unambiguous: the kernel has no such PID, so
+            // there is no younger process to mistake this for either, which is
+            // the only thing `start` was guarding. `EPERM` and success both say
+            // it is still there, so the conservative answer survives wherever
+            // the kernel still has something to point at.
+            //
+            // Without it, a host whose `/proc` hides processes can never
+            // conclude a teardown: every member stays "possibly alive", so
+            // `Guard::members_have_exited` never holds, `Retirement` runs to
+            // `abandon_at` and reports as survivors processes that exited at
+            // once. Measured as 25.001242198s against a 15 s + 10 s budget on
+            // agent-harbor-001 (`/proc` restricted: true), where every other
+            // assertion in the test passed.
+            Self::Hidden | Self::Unknown => pid_is_absent(pid),
         }
     }
+}
+
+/// Whether the kernel has no process with this PID.
+///
+/// `kill(pid, 0)` performs the permission check and delivers nothing. `ESRCH`
+/// is the one answer that proves absence; `EPERM` proves the opposite (a
+/// process exists, owned by somebody else), and any other errno says only that
+/// the question could not be put, which is not absence.
+fn pid_is_absent(pid: i32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    // SAFETY: signal 0 checks for existence and permission, and delivers no
+    // signal.
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return false;
+    }
+    errno() == libc::ESRCH
 }
 
 /// One listed process.
@@ -413,7 +447,7 @@ impl Guard {
     /// Whether every remembered member is known to have exited (gone, a
     /// zombie, or its PID reused). Unknown state counts as alive.
     pub fn members_have_exited(&self) -> bool {
-        self.members.iter().all(|(pid, start)| probe(*pid).exited(*start))
+        self.members.iter().all(|(pid, start)| probe(*pid).exited(*pid, *start))
     }
 
     /// The checks every PID-addressed signal must pass (see the module docs);
@@ -654,7 +688,7 @@ impl Guard {
     pub fn survivors(&self) -> Vec<i32> {
         self.members
             .iter()
-            .filter_map(|&(pid, start)| (!probe(pid).exited(start)).then_some(pid))
+            .filter_map(|&(pid, start)| (!probe(pid).exited(pid, start)).then_some(pid))
             .collect()
     }
 
@@ -868,6 +902,40 @@ pub fn command_received_forwarded_signal(
         libc::SI_QUEUE => si_value == TREE_SIGNAL,
         _ => false,
     }
+}
+
+/// [`command_received_forwarded_signal`] on Darwin, which reports no origin
+/// for any of these signals: a `kill(2)`, the terminal's Ctrl-C and its
+/// hangup all arrive with `si_code` 0 and `si_pid` set (to the sender, or to
+/// the process that wrote the `^C` or closed the terminal; measured on
+/// Darwin 25.5,
+/// `issues/2026-10-24-macos-reports-si-code-0-for-kill-so-every-stop-signal-reads-as-unknown.org`).
+/// So the rule reads what it can:
+///
+/// - a signal from `tree_sender` (the command supervisor the launcher runs
+///   under, [`tree_signal_sender`]; 0 for none) is one of a stop sent to
+///   every process of the tree, the command included;
+/// - a `SIGINT` is read as the terminal's Ctrl-C, which reached the command
+///   when it shares the launcher's process group (the terminal sends it to
+///   the whole foreground group), as it almost always is;
+/// - a `SIGTERM` or `SIGHUP` is read as sent to the launcher alone: a stop
+///   addressed to its PID, or a hangup, which Darwin sends to the session
+///   leader.
+///
+/// Pure and async-signal-safe.
+#[cfg(unix)]
+#[must_use]
+pub fn darwin_command_received_forwarded_signal(
+    signal: libc::c_int,
+    sender: libc::pid_t,
+    tree_sender: libc::pid_t,
+    command_group: libc::pid_t,
+    own_group: libc::pid_t,
+) -> bool {
+    if tree_sender > 0 && sender == tree_sender {
+        return true;
+    }
+    signal == libc::SIGINT && command_group == own_group
 }
 
 /// A `siginfo_t` as a queued signal's sender fills it in
@@ -1125,7 +1193,9 @@ impl Walker {
     /// known to have exited (gone, a zombie, or its PID names another process
     /// now). Unknown state counts as alive.
     pub fn signalled_have_exited(&self) -> bool {
-        self.signalled.iter().all(|entry| probe(entry.pid).exited(entry.start))
+        self.signalled
+            .iter()
+            .all(|entry| probe(entry.pid).exited(entry.pid, entry.start))
     }
 
     /// Whether the guard's tree is proven dead right now: the guard is armed

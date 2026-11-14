@@ -7,7 +7,8 @@
 // to keep the Windows workspace build green.
 #![cfg(unix)]
 
-//! M9 verification tests for the `ah enroll` CLI surface.
+//! M9 verification tests for the enrollment forms of `ah login` and
+//! `ah logout --enrollment` (formerly `ah enroll`).
 //!
 //! Tests:
 //! - `ah_enroll_install_writes_toml_entry`
@@ -17,6 +18,7 @@
 
 #![allow(clippy::disallowed_methods)] // Tests print diagnostics.
 
+use ah_process_output::ReliableOutput;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -39,17 +41,20 @@ fn ah_enroll_install_writes_toml_entry() {
     // Initial install.
     let output = Command::new(ah_bin())
         .args([
-            "enroll",
-            "install",
-            "--remote-server",
+            "login",
+            "--server",
             "https://x.example",
-            "--name",
+            "--enrollment",
             "x",
+            // No token: `--identity-provider spiffe` (the default) is what
+            // selects the unattended form, which writes the row regardless.
+            "--identity-provider",
+            "spiffe",
         ])
         .env("XDG_STATE_HOME", xdg_state.path())
         .env("XDG_RUNTIME_DIR", xdg_runtime.path())
-        .output()
-        .expect("ah enroll install must run");
+        .reliable_output()
+        .expect("the unattended ah login must run");
     assert!(
         output.status.success(),
         "install failed: stdout={} stderr={}",
@@ -88,17 +93,20 @@ fn ah_enroll_install_writes_toml_entry() {
     // (still exactly one entry).
     let output = Command::new(ah_bin())
         .args([
-            "enroll",
-            "install",
-            "--remote-server",
+            "login",
+            "--server",
             "https://y.example",
-            "--name",
+            "--enrollment",
             "x",
+            // No token: `--identity-provider spiffe` (the default) is what
+            // selects the unattended form, which writes the row regardless.
+            "--identity-provider",
+            "spiffe",
         ])
         .env("XDG_STATE_HOME", xdg_state.path())
         .env("XDG_RUNTIME_DIR", xdg_runtime.path())
-        .output()
-        .expect("ah enroll install (update) must run");
+        .reliable_output()
+        .expect("the unattended ah login (update) must run");
     assert!(output.status.success(), "second install failed");
 
     let body = fs::read_to_string(&toml_path).expect("read toml");
@@ -123,11 +131,19 @@ fn ah_enroll_uninstall_wipes_identity_materials() {
     // is wiped.
     for (name, url) in [("x", "https://x.example"), ("y", "https://y.example")] {
         let output = Command::new(ah_bin())
-            .args(["enroll", "install", "--remote-server", url, "--name", name])
+            .args([
+                "login",
+                "--server",
+                url,
+                "--enrollment",
+                name,
+                "--identity-provider",
+                "spiffe",
+            ])
             .env("XDG_STATE_HOME", xdg_state.path())
             .env("XDG_RUNTIME_DIR", xdg_runtime.path())
-            .output()
-            .expect("ah enroll install must run");
+            .reliable_output()
+            .expect("the unattended ah login must run");
         assert!(
             output.status.success(),
             "install '{}' failed: {}",
@@ -148,11 +164,11 @@ fn ah_enroll_uninstall_wipes_identity_materials() {
 
     // Uninstall x.
     let output = Command::new(ah_bin())
-        .args(["enroll", "uninstall", "x"])
+        .args(["logout", "--enrollment", "x"])
         .env("XDG_STATE_HOME", xdg_state.path())
         .env("XDG_RUNTIME_DIR", xdg_runtime.path())
-        .output()
-        .expect("ah enroll uninstall must run");
+        .reliable_output()
+        .expect("ah logout --enrollment must run");
     assert!(
         output.status.success(),
         "uninstall failed: {}",
@@ -196,12 +212,12 @@ fn ah_enroll_uninstall_wipes_identity_materials() {
 /// test that proves the unit's fix shows up at the user-facing boundary"), the
 /// three things only this layer can check are:
 ///
-/// 1. `ah enroll install` really stamps `source = "operator"` into
+/// 1. The unattended `ah login` really stamps `source = "operator"` into
 ///    `enrollments.toml` (Executor-Enrollment.md §2.4.4), rather than that
 ///    merely being true of an in-memory `EnrollmentEntry`.
 /// 2. The real registry loader accepts a `source = "auto"` row — the shape the
 ///    M1/M2 daemon will write — and does not reject the unknown-until-now key.
-/// 3. `ah enroll list` with no daemon listening reaches the on-disk fallback
+/// 3. `ah login list` with no daemon listening reaches the on-disk fallback
 ///    branch and tags both rows there.
 ///
 /// No daemon is started, so the control-socket probe in `run_list` fails and
@@ -217,17 +233,20 @@ fn ah_enroll_list_tags_row_provenance_at_the_cli_boundary() {
 
     let output = Command::new(ah_bin())
         .args([
-            "enroll",
-            "install",
-            "--remote-server",
+            "login",
+            "--server",
             "https://ops.example",
-            "--name",
+            "--enrollment",
             "ops",
+            // No token: `--identity-provider spiffe` (the default) is what
+            // selects the unattended form, which writes the row regardless.
+            "--identity-provider",
+            "spiffe",
         ])
         .env("XDG_STATE_HOME", xdg_state.path())
         .env("XDG_RUNTIME_DIR", xdg_runtime.path())
-        .output()
-        .expect("ah enroll install must run");
+        .reliable_output()
+        .expect("the unattended ah login must run");
     assert!(
         output.status.success(),
         "install failed: {}",
@@ -239,11 +258,11 @@ fn ah_enroll_list_tags_row_provenance_at_the_cli_boundary() {
     let body = fs::read_to_string(&toml_path).expect("read toml");
     assert!(
         body.contains("source = \"operator\""),
-        "`ah enroll install` must stamp operator provenance on disk: {body}"
+        "the unattended `ah login` must stamp operator provenance on disk: {body}"
     );
     assert!(
         !body.contains("source = \"auto\""),
-        "`ah enroll install` must never write a daemon-owned row: {body}"
+        "the unattended `ah login` must never write a daemon-owned row: {body}"
     );
 
     // (2) Append the row shape the daemon will write in M1/M2 and confirm the
@@ -259,11 +278,11 @@ fn ah_enroll_list_tags_row_provenance_at_the_cli_boundary() {
 
     // (3) The user-facing listing distinguishes the two.
     let output = Command::new(ah_bin())
-        .args(["enroll", "list"])
+        .args(["login", "list"])
         .env("XDG_STATE_HOME", xdg_state.path())
         .env("XDG_RUNTIME_DIR", xdg_runtime.path())
-        .output()
-        .expect("ah enroll list must run");
+        .reliable_output()
+        .expect("ah login list must run");
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     assert!(
         output.status.success(),
@@ -274,11 +293,11 @@ fn ah_enroll_list_tags_row_provenance_at_the_cli_boundary() {
     let ops_line = stdout
         .lines()
         .find(|line| line.starts_with("ops "))
-        .unwrap_or_else(|| panic!("no `ops` row in `ah enroll list` output:\n{stdout}"));
+        .unwrap_or_else(|| panic!("no `ops` row in `ah login list` output:\n{stdout}"));
     let fleet_line = stdout
         .lines()
         .find(|line| line.starts_with("fleet "))
-        .unwrap_or_else(|| panic!("no `fleet` row in `ah enroll list` output:\n{stdout}"));
+        .unwrap_or_else(|| panic!("no `fleet` row in `ah login list` output:\n{stdout}"));
     assert!(
         ops_line.contains("source=operator"),
         "the operator row must be tagged at the CLI boundary: {ops_line}"
@@ -298,10 +317,10 @@ fn ah_enroll_list_tags_row_provenance_at_the_cli_boundary() {
 }
 
 // =============================================================================
-// Fleet Connect M1: `ah enroll share --team <id>`
+// Fleet Connect M1: `ah login share --team <id>`
 // =============================================================================
 
-/// Fleet Connect M1's `ah enroll share --team <id>` at the CLI boundary.
+/// Fleet Connect M1's `ah login share --team <id>` at the CLI boundary.
 ///
 /// A self-enrolled executor is owner-scoped: placement considers it only for
 /// its enrolling user's own sessions until this command widens it to a team
@@ -365,15 +384,14 @@ async fn test_enroll_share_widens_owner_scoped_executor_to_team() {
         ah_home: ah_home.path().to_path_buf(),
     };
 
-    // `ah enroll install` stages the bootstrap payload the share command later
+    // `ah login --bootstrap-token` stages the bootstrap payload the share command later
     // reads the executor id out of. Note what is NOT passed: the executor id.
     let installed = env.run_ah(
         &[
-            "enroll",
-            "install",
-            "--remote-server",
+            "login",
+            "--server",
             &server.url,
-            "--name",
+            "--enrollment",
             "fleet",
             "--default",
             "--bootstrap-token",
@@ -383,7 +401,7 @@ async fn test_enroll_share_widens_owner_scoped_executor_to_team() {
     );
     assert!(
         installed.status.success(),
-        "ah enroll install failed; {}",
+        "the unattended ah login failed; {}",
         log.context()
     );
 
@@ -402,7 +420,7 @@ async fn test_enroll_share_widens_owner_scoped_executor_to_team() {
     );
 
     // (a) A team Alice does not belong to: refused, and nothing is widened.
-    let refused = env.run_ah(&["enroll", "share", "--team", TEAM_STRANGERS], &log);
+    let refused = env.run_ah(&["login", "share", "--team", TEAM_STRANGERS], &log);
     assert!(
         !refused.status.success(),
         "sharing into a team the caller does not belong to must fail; {}",
@@ -450,14 +468,7 @@ async fn test_enroll_share_widens_owner_scoped_executor_to_team() {
     // time, so both enrollment-resolution branches (the registry default above
     // and `--name` here) are exercised.
     let shared = env.run_ah(
-        &[
-            "enroll",
-            "share",
-            "--team",
-            TEAM_PLATFORM,
-            "--name",
-            "fleet",
-        ],
+        &["login", "share", "--team", TEAM_PLATFORM, "--name", "fleet"],
         &log,
     );
     assert!(
@@ -477,7 +488,7 @@ async fn test_enroll_share_widens_owner_scoped_executor_to_team() {
             .is_authorized(&executor_id, SHARE_ORG, TEAM_PLATFORM)
             .await
             .expect("read authorizations"),
-        "a successful `ah enroll share` must persist the widening; {}",
+        "a successful `ah login share` must persist the widening; {}",
         log.context()
     );
 
@@ -489,7 +500,7 @@ async fn test_enroll_share_widens_owner_scoped_executor_to_team() {
         .execute(pool)
         .await
         .expect("remove alice from the team");
-    let after_removal = env.run_ah(&["enroll", "share", "--team", TEAM_PLATFORM], &log);
+    let after_removal = env.run_ah(&["login", "share", "--team", TEAM_PLATFORM], &log);
     assert!(
         !after_removal.status.success(),
         "membership must be re-verified on every call, not cached from the \
@@ -506,7 +517,7 @@ async fn test_enroll_share_widens_owner_scoped_executor_to_team() {
     // reaches the handler at all, which is what makes (a)-(c) statements about
     // authorization rather than about a server that trusts its callers.
     env.clobber_platform_sessions(&server.url);
-    let unauthenticated = env.run_ah(&["enroll", "share", "--team", TEAM_PLATFORM], &log);
+    let unauthenticated = env.run_ah(&["login", "share", "--team", TEAM_PLATFORM], &log);
     assert!(
         !unauthenticated.status.success(),
         "a share with an unrecognized session must fail; {}",
@@ -527,6 +538,7 @@ async fn test_enroll_share_widens_owner_scoped_executor_to_team() {
 /// route, and a stand-in for the tenant middleware — does not leak into the
 /// other tests in this file.
 mod share_fixture {
+    use ah_process_output::ReliableOutput;
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
 
@@ -646,7 +658,7 @@ mod share_fixture {
                 .env("XDG_STATE_HOME", &self.xdg_state)
                 .env("XDG_RUNTIME_DIR", &self.xdg_runtime)
                 .env("AH_HOME", &self.ah_home)
-                .output()
+                .reliable_output()
                 .expect("run ah");
             log.record(args, &output);
             output
@@ -758,7 +770,7 @@ mod share_fixture {
 
     /// Mint and redeem a self-enrollment for Alice's laptop through the real
     /// handlers, returning `(executor_id, bootstrap_token)`. The token is
-    /// returned so `ah enroll install` can stage it exactly as the daemon
+    /// returned so `ah login --bootstrap-token` can stage it exactly as the daemon
     /// would; redemption is what writes the owner binding the share path
     /// authorizes against.
     pub async fn self_enroll_alices_laptop(state: &AppState) -> (String, String) {

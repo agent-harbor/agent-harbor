@@ -78,8 +78,41 @@ pub const INPUT_ENV: &str = "AH_OPERATION_INPUT";
 pub const OUTPUT_ENV: &str = "AH_OPERATION_OUTPUT";
 /// How many times [`record_report`] re-reads after losing a compare-and-swap.
 const MAX_REPORT_ROUNDS: usize = 16;
-/// The `PATH` an execution gets when the executor itself has none.
-const DEFAULT_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
+/// Whether `interpreter`'s program ([`ScriptInterpreter::program`]) is an
+/// executable file on the `PATH` `operations`' executions run with
+/// ([`OperationsConfig::execution_path`]) — the interpreter a script pinned to
+/// it would actually run under here.
+pub fn interpreter_available(
+    operations: &OperationsConfig,
+    interpreter: ScriptInterpreter,
+) -> bool {
+    std::env::split_paths(&operations.execution_path())
+        .any(|dir| is_executable(&dir.join(interpreter.program())))
+}
+
+#[cfg(unix)]
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable(path: &Path) -> bool {
+    path.is_file() || path.with_extension("exe").is_file()
+}
+
+/// Every interpreter an executor with registry `operations` can run a script
+/// under, in contract order — what it advertises in its `operations.program`
+/// capability (`interpreters`) so placement can put a pinned script only
+/// where its interpreter is (`specs/Graph-Workflows.md` §"Graph validation",
+/// asset availability).
+pub fn available_interpreters(operations: &OperationsConfig) -> Vec<ScriptInterpreter> {
+    ScriptInterpreter::ALL
+        .into_iter()
+        .filter(|interpreter| interpreter_available(operations, *interpreter))
+        .collect()
+}
 
 /// What an executor needs to run executions.
 #[derive(Debug, Clone)]
@@ -90,7 +123,70 @@ pub struct ExecutionSettings {
     pub lease: Duration,
     /// This executor instance's identity in the leases it renews.
     pub owner: String,
+    /// How a registered command's execution reaches the SDK
+    /// ([`ExecutionSdk`]); `None` gives no execution an SDK credential.
+    pub sdk: Option<ExecutionSdk>,
 }
+
+/// How the execution of a registered workflow command (or router, or
+/// command gate) reaches the task's SDK — Graph-Workflows GW4: a command
+/// that starts a graph does so through the SDK, and the runtime bounds the
+/// nested-workflow path of graphs started through commands and routers.
+///
+/// The execution is given `AH_SDK_TOKEN` minted for its OWN operation
+/// ([`crate::sdk_auth::SdkTokenIssuer::mint_operation_token`]): scoped to the
+/// task, carrying the role the operation was created under, and naming the
+/// operation as its origin, so a run it starts is nested under the run whose
+/// node it executes. A `script` execution is given nothing: a script asset is
+/// a definition's content, written by whoever wrote the graph, while a
+/// registered command is a program the executor's own operator registered.
+#[derive(Clone)]
+pub struct ExecutionSdk {
+    pub issuer: Arc<crate::sdk_auth::SdkTokenIssuer>,
+    /// The SDK base URL (`AH_SDK_BASE_URL`) the execution reaches the server
+    /// at.
+    pub base_url: String,
+}
+
+impl std::fmt::Debug for ExecutionSdk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExecutionSdk")
+            .field("issuer", &self.issuer)
+            .field("base_url", &self.base_url)
+            .finish()
+    }
+}
+
+/// The SDK environment of `stored`'s execution: `AH_SDK_TOKEN` (bound to the
+/// operation) and `AH_SDK_BASE_URL` for a `workflow` operation, nothing for
+/// any other kind ([`ExecutionSdk`]).
+pub fn execution_sdk_environment(
+    issuer: &crate::sdk_auth::SdkTokenIssuer,
+    base_url: &str,
+    stored: &StoredOperation,
+    org_id: Option<&str>,
+) -> Result<Vec<(String, String)>, String> {
+    if stored.record.kind != ah_rest_api_contract::workflow::OperationKind::Workflow {
+        return Ok(Vec::new());
+    }
+    let token = issuer
+        .mint_operation_token(
+            &stored.record.task_id,
+            &stored.record.created_by.role,
+            org_id,
+            &stored.record.id,
+        )
+        .map_err(|err| format!("mint the execution's SDK token: {err}"))?;
+    Ok(vec![
+        (SDK_TOKEN_ENV.to_string(), token),
+        (SDK_BASE_URL_ENV.to_string(), base_url.to_string()),
+    ])
+}
+
+/// The environment variable carrying an execution's SDK token.
+pub const SDK_TOKEN_ENV: &str = "AH_SDK_TOKEN";
+/// The environment variable carrying the SDK base URL.
+pub const SDK_BASE_URL_ENV: &str = "AH_SDK_BASE_URL";
 
 impl ExecutionSettings {
     /// Settings for an executor instance with a fresh identity.
@@ -99,6 +195,7 @@ impl ExecutionSettings {
             operations,
             lease,
             owner: format!("executor:{}:{}", std::process::id(), uuid::Uuid::new_v4()),
+            sdk: None,
         }
     }
 }
@@ -206,6 +303,8 @@ pub struct ScriptFile {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExecutionPlan {
     pub operation_key: String,
+    /// The `PATH` the run gets ([`OperationsConfig::execution_path`]).
+    pub path: String,
     /// The program to start (an interpreter, or a registered program).
     pub program: String,
     /// Its arguments. `{script}` is replaced by the script file's path.
@@ -251,6 +350,7 @@ fn script_file_name(asset_path: &str) -> String {
 /// digest the asset itself names.
 #[allow(clippy::too_many_arguments)]
 fn plan_script(
+    operations: &OperationsConfig,
     operation_key: &str,
     path: &str,
     interpreter: ScriptInterpreter,
@@ -271,6 +371,7 @@ fn plan_script(
     }
     Planned::Run(ExecutionPlan {
         operation_key: operation_key.to_string(),
+        path: operations.execution_path(),
         program: interpreter.program().to_string(),
         args: vec![SCRIPT_PLACEHOLDER.to_string()],
         script: Some(ScriptFile {
@@ -330,6 +431,7 @@ fn plan_workflow(
     args.extend(request_args.iter().cloned());
     Planned::Run(ExecutionPlan {
         operation_key: operation_key.to_string(),
+        path: operations.execution_path(),
         program,
         args,
         script: None,
@@ -345,6 +447,7 @@ pub fn plan(stored: &StoredOperation, operations: &OperationsConfig) -> Result<P
     let key = stored.record.key.as_str();
     Ok(match request {
         CreateOperationRequest::Script(script) => plan_script(
+            operations,
             key,
             &script.asset.path,
             script.asset.interpreter,
@@ -434,6 +537,10 @@ pub fn remote_request(
         cwd,
         timeout_seconds,
         sandbox,
+        // Minted at dispatch, never stored with the request
+        // (`crate::hosted_placement`).
+        credential_env: Vec::new(),
+        credential_reference: None,
     })
 }
 
@@ -467,6 +574,7 @@ pub fn plan_remote(request: &OperationExecutionRequest, operations: &OperationsC
                 });
             }
             plan_script(
+                operations,
                 &request.operation_key,
                 path,
                 interpreter,
@@ -624,12 +732,17 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
 /// script path substituted), in `cwd`, with an environment built from nothing
 /// but what the run needs — and wrapped in `ah sandbox` when the task's
 /// sessions are sandboxed.
+///
+/// `credentials` is the SDK environment of a registered command's execution
+/// ([`execution_sdk_environment`]; empty for a script), appended last so
+/// nothing else can stand in for it.
 pub fn build_command(
     plan: &ExecutionPlan,
     files: &RunFiles,
     target: &RunIdentity,
     cwd: Option<&Path>,
     sandbox: Option<&SandboxWrap>,
+    credentials: &[(String, String)],
 ) -> ContainedCommand {
     let script = files.script.as_ref().map(|path| path.to_string_lossy().into_owned());
     let args: Vec<String> = plan
@@ -641,10 +754,7 @@ pub fn build_command(
         })
         .collect();
     let mut env = vec![
-        (
-            "PATH".to_string(),
-            std::env::var("PATH").unwrap_or_else(|_| DEFAULT_PATH.to_string()),
-        ),
+        ("PATH".to_string(), plan.path.clone()),
         (
             "HOME".to_string(),
             files.dir.join("home").to_string_lossy().into_owned(),
@@ -670,6 +780,7 @@ pub fn build_command(
         ),
         ("AH_TASK_ID".to_string(), target.task_id.clone()),
     ];
+    env.extend(credentials.iter().cloned());
     // What Windows itself needs to start a process at all.
     #[cfg(windows)]
     for name in ["SYSTEMROOT", "PATHEXT", "COMSPEC", "WINDIR"] {
@@ -797,12 +908,13 @@ pub fn start_run(
     identity: &RunIdentity,
     cwd: &Path,
     sandbox: Option<&SandboxWrap>,
+    credentials: &[(String, String)],
 ) -> std::io::Result<(
     ah_core::agent_executor::AgentProcessHandle,
     tokio::sync::oneshot::Receiver<FinishedRun>,
 )> {
     let files = prepare_run_files(run_root, plan)?;
-    let command = build_command(plan, &files, identity, Some(cwd), sandbox);
+    let command = build_command(plan, &files, identity, Some(cwd), sandbox, credentials);
     let timeout = plan.timeout;
     let (sender, receiver) = tokio::sync::oneshot::channel();
     let handle = ah_core::agent_executor::AgentProcessHandle::spawn_contained(
@@ -1113,6 +1225,7 @@ mod tests {
     fn plan() -> ExecutionPlan {
         ExecutionPlan {
             operation_key: "verify/1".into(),
+            path: "/opt/interpreters/bin".into(),
             program: "node".into(),
             args: vec![SCRIPT_PLACEHOLDER.into(), "--flag".into()],
             script: Some(ScriptFile {
@@ -1122,6 +1235,70 @@ mod tests {
             input: serde_json::json!({"a": 1}),
             timeout: Some(Duration::from_secs(5)),
         }
+    }
+
+    /// GW4: an interpreter counts as available only when its program is an
+    /// executable file on the PATH executions run with
+    /// (`operations.execution-path`), which is what the executor advertises
+    /// and what a local dispatch checks; a run gets exactly that PATH.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn interpreters_are_found_only_as_executables_on_the_execution_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let python = dir.path().join("python3");
+        std::fs::write(&python, "#!/bin/sh\n").expect("write stub");
+        let node = dir.path().join("node");
+        std::fs::write(&node, "not executable").expect("write stub");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod");
+            std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        }
+        let operations = OperationsConfig::executor_registry_from_toml_str(&format!(
+            "[operations]\nexecution-path = \"{}\"\n",
+            dir.path().display()
+        ))
+        .expect("an executor registry may set its execution path");
+        assert!(
+            interpreter_available(&operations, ScriptInterpreter::Python),
+            "an executable python3 on the PATH is available"
+        );
+        assert!(
+            !interpreter_available(&operations, ScriptInterpreter::Node),
+            "a file that is not executable is not an interpreter"
+        );
+        assert_eq!(
+            available_interpreters(&operations),
+            vec![ScriptInterpreter::Python]
+        );
+        let feature = operations.operation_program_feature();
+        assert_eq!(
+            feature.attributes[ah_executor_control_proto::INTERPRETERS_ATTRIBUTE],
+            serde_json::json!(["python"]),
+            "the executor advertises exactly what its executions can run"
+        );
+        // A script planned on it runs with that PATH, and nothing else.
+        let content = "print(1)\n";
+        let Planned::Run(plan) = plan_script(
+            &operations,
+            "k",
+            "check.py",
+            ScriptInterpreter::Python,
+            content,
+            &bytes_digest(content.as_bytes()),
+            Some(&bytes_digest(content.as_bytes())),
+            Value::Null,
+            None,
+        ) else {
+            panic!("the script is planned");
+        };
+        assert_eq!(plan.path, dir.path().display().to_string());
+        let empty = OperationsConfig::executor_registry_from_toml_str(
+            "[operations]\nexecution-path = \"  \"\n",
+        );
+        assert!(empty.is_err(), "an empty execution path is refused");
     }
 
     #[test]
@@ -1143,6 +1320,7 @@ mod tests {
             &target().identity(),
             Some(dir.path()),
             None,
+            &[],
         );
         assert_eq!(command.program, "node");
         assert_eq!(
@@ -1200,6 +1378,7 @@ mod tests {
             &target().identity(),
             Some(dir.path()),
             Some(&wrap),
+            &[],
         );
         assert_eq!(command.program, "/opt/ah/bin/ah");
         let separator = command.args.iter().position(|arg| arg == "--").unwrap();

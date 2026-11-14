@@ -7,6 +7,71 @@ SPDX-License-Identifier: AGPL-3.0-only
 
 [status:proposed]
 
+<!-- cspell:ignore ANC MACSB -->
+
+## Authoritative Requirements
+
+Namespace `ANC`.
+
+### ANC-AREQ1: The macOS default sandbox binds the supervisor endpoint `[status:approved]`
+
+✓ Implemented. Operator decision of 2026-11-12 ("Port M6 + fix fixtures"),
+recorded in
+`issues/2026-10-22-on-macos-a-default-sandboxed-ah-claude-fails-with-eperm-and-the-event-monitor-cannot-read-its-session.org`.
+
+A sub-session launched under the macOS default sandbox reaches its supervisor
+the way one launched under the Linux local sandbox does (§ "A sandboxed
+sub-session cannot be handed a path, so it is handed a capability"): the
+launching `ah`, outside the profile, binds the append-only endpoint for the
+launch and names it to the agent as `AH_SUPERVISOR_NOTIFY_SOCKET`, and the
+agent receives none of the supervisor's ledger coordinates
+(`AH_SUPERVISOR_DAEMON_DB_PATH`, `AH_HOME`, `AH_DAEMON_DB_PATH`).
+
+Rationale: the macOS arm handed the agent the launcher's whole environment
+and bound no endpoint, so a sandboxed agent there held a read-write handle to
+the supervisor's ledger and, since the profile grants no writes to the
+ledger's directory, still no working route to its supervisor.
+
+Observed when it holds: in a default sandboxed sub-session on macOS the agent
+sees `AH_SUPERVISOR_NOTIFY_SOCKET` and none of the three coordinates, and
+`ah agent issue confirmed` and `withdrawn` publish to the supervisor "through
+the append-only notification endpoint"
+(`tests/launched_sub_session_notifications.rs`, its three sandboxed cells,
+which run on macOS and Linux).
+
+How it is implemented: the macOS arm of `ah agent start` calls the same
+`bind_supervisor_notify_endpoint` as the Linux arm, before it removes the
+coordinates from the environment the agent inherits; the profile allows
+connecting to exactly the endpoint's socket (as given and canonical,
+`allow_unix_socket`) and denies every write in the socket's directory
+(`LauncherConfig::deny_write`, added 2026-11-14), so the agent cannot replace
+the socket with a listener of its own; `ah`, which waits for the agent as its stand-in
+(Local-Sandboxing-on-macOS.md, MACSB-AREQ1), holds the endpoint until the
+agent ends.
+
+### ANC-AREQ2: Sandboxed test fixtures write only where the sandbox already grants `[status:approved]`
+
+✓ Implemented. Operator decision of 2026-11-12 ("Port M6 + fix fixtures").
+
+A test that launches a stand-in agent under a local sandbox has the stand-in
+(and any wrapper front it installs) write what it records into the launch's
+workspace, the launch's own temporary directory, or a directory the launch
+explicitly grants, never beside them in the test's temporary root. The
+sandbox profile is not widened to let a fixture write.
+
+Rationale: the Linux sandbox's default mode keeps the host view writable, so
+fixtures writing into the test's root passed there and failed under the
+macOS profile, which grants the workspace, the launch's temporary directory
+and Agent Harbor's own paths only. Widening the profile for a test would make
+the tests assert a weaker sandbox than users get.
+
+Observed when it holds: `launched_sub_session_notifications` (its sandboxed
+cells), `monitor_bootstrap_harness`'s
+`test_one_shot_claude_launch_gets_no_follow_up_turn` and
+`agent_launch_developer_caches` record into `<workspace>/.fixture-records`
+(or the workspace itself) and pass under the macOS default profile, with
+their assertions unchanged.
+
 ## Summary
 
 `ah agent monitor` is a long-running command that streams Agent Harbor
@@ -382,11 +447,12 @@ can decide, across arbitrary sessions, that a resource is "at risk". A category
 that cannot be implemented leaves each publisher to interpret it, which is exactly
 how this channel would fill up.
 
-| Kind                        | Detected by                                                                                                                                                          | Why it beats silence                                                                          |
-| --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
-| `session.finished`          | the session reaching a terminal state (succeeded/failed/cancelled)                                                                                                   | The parent is otherwise polling, or worse acting on the assumption that work is still running |
-| `session.slow`              | elapsed wall time passing a per-command soft threshold                                                                                                               | A nudge to go and check; the parent cannot tell slow from stuck from outside                  |
-| `workflow.milestone_landed` | a multi-session workflow declaring a milestone boundary (`ah implement`) — the milestone integrity gate (`ah review milestone` / `ah milestone complete`) closing it | The parent's next decision depends on it, and the workflow already knows the boundary         |
+| Kind                        | Detected by                                                                                                                                                          | Why it beats silence                                                                                                 |
+| --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `session.finished`          | the session reaching a terminal state (succeeded/failed/cancelled)                                                                                                   | The parent is otherwise polling, or worse acting on the assumption that work is still running                        |
+| `session.slow`              | elapsed wall time passing a per-command soft threshold                                                                                                               | A nudge to go and check; the parent cannot tell slow from stuck from outside                                         |
+| `session.awaiting_input` ☐  | an item of a session this agent launched (directly or transitively) entering the inbox: a blocked question, an ended turn awaiting input, a permission gate          | The session waits for someone and makes no progress meanwhile; a manager that is not told answers late or not at all |
+| `workflow.milestone_landed` | a multi-session workflow declaring a milestone boundary (`ah implement`) — the milestone integrity gate (`ah review milestone` / `ah milestone complete`) closing it | The parent's next decision depends on it, and the workflow already knows the boundary                                |
 
 `workflow.milestone_landed` is published by the gate every `ah implement` loop mode
 closes a milestone through — the fixed loops run `ah review milestone`, the agentic
@@ -397,6 +463,17 @@ publishes to"); it names the milestone id, the plan file's name and the workflow
 session when there is one, never the milestone's title or deliverable text (plan prose),
 and its `follow_up` is `ah milestone status <plan>`. `correlation_id` is the milestone in
 its plan, so a re-run gate refreshes the one line.
+
+☐ `session.awaiting_input` (proposed 2026-10-23) is published once per inbox item, with
+`correlation_id` the item, and retracted when the item is resolved, so a reader is
+told once and told again only that it is over. It names the session, the item kind
+and the inbox item id, never the question's text (agent prose), and its
+`follow_up` is `ah session status <id>`. It goes to the session's launcher and,
+transitively, to the sessions that launched that one (the launcher chain of
+[Fleet-Monitoring.md](Fleet-Monitoring.md) § Membership: the campaign manager is the
+launcher, not a second recipient with a relation of its own), which is what lets a manager answer or
+draft without watching screens
+([Manager-Agent.md → Triggers](Manager-Agent.md#triggers)).
 
 `session.slow` is a **soft timeout**, not a diagnosis: it says "this has run longer
 than expected, look at it", and deliberately does not try to decide why. That
@@ -674,6 +751,18 @@ labelled as the agent's claim; and Agent Harbor's own annotation labels. It must
 quotes the repository under review, so it is attacker-influenceable whenever the
 reviewed content is; inlining it would put external text behind a substrate label.
 
+The summary may also end with the report's **shape clause**
+([CLI/session.md § "The shape line"](CLI/session.md#the-shape-line)): the sizes
+and counts Agent Harbor measured at settle that tell a reader how deep to pull —
+files changed, insertions and deletions when recorded, turns, retries, and
+whether a stall warning fired. Every number in it is a measurement Agent Harbor
+made; none is parsed from or quoted out of agent text, and a count that could not
+be observed reads `n/a` rather than `0`. It travels as text inside `summary`, not
+as a field of the event, on purpose: a hook-side notice refuses unknown keys
+(§ "Event shape"), so a new field is a protocol-version change that an older
+`ah` build under a running session would reject, while a clause is not. A
+structured `shape` field is admissible only with that version bump.
+
 It follows that `ah session report` output is **not** substrate-authored. It contains
 agent-written sections that quote reviewed material, and it says so, for the same
 reason class 3 hands over a pointer rather than a stranger's words.
@@ -720,7 +809,10 @@ orphaning a resource nothing else names.
   single one, and the parent can read the branch when it cares. This is the
   nearest miss on the list, and the judgement is that it is still spam.
 - Per-tool-call or per-command activity, phase transitions, percent-complete,
-  heartbeats, "still working" of any kind.
+  heartbeats, "still working" of any kind. The turn and tool-call **counts** on
+  the shape clause of `session.finished` are not this: they are a settle-time
+  aggregate on one event that was already due, not an event per call, and the
+  session's silence while it runs is unchanged by them.
 
 A session that is progressing normally produces **no** events. Silence means
 healthy, and class 1 plus `session.slow` are what make that silence trustworthy —
@@ -823,6 +915,17 @@ allowlist is a spec change, which is the intended friction — the failure mode 
 a channel like this is not a single bad event but a slow accumulation of
 individually defensible ones.
 
+☐ Kinds requested by [Fleet-Monitoring.md](Fleet-Monitoring.md) (draft, awaiting
+operator approval; each needs the detector that spec names before it is
+registered): `session.provider_blocked`, `session.idle`, `session.lost`,
+`session.children_lost`, `session.marked_complete`, `session.continued`,
+`executor.problem`, `executor.unreachable` and `executor.recovered` (class 1 and 2), and
+`session.finished` gaining `outcome` and `abnormal`. `session.resumed` (the lifecycle
+event `SessionResumed`, already mirrored in the workspace feed) is relayed to the feed
+unchanged. `session.hidden` is not a registered kind: it is a line the reader's delivering
+side synthesizes per reader when a session leaves that reader's view, and it is never
+written to a queue, a journal or the feed.
+
 ## The command
 
 ```text
@@ -889,6 +992,21 @@ ah agent monitor [--session <id>] [--database <path>] [--since <event-id>] [--fo
   at its path: not a regular file (the Linux sandbox binds `/dev/null` over
   it), or a path whose metadata it may not read (a Seatbelt deny).
 
+☐ **Many sessions (draft, awaiting operator approval).**
+[Fleet-Monitoring.md](Fleet-Monitoring.md) extends this command from one
+session's queue to a selected set of sessions across executors (`--launched-by`,
+`--executor`, `--status`), with no stored reader state (monitors are independent and
+resume with `--since <cursor>` or by the actionable set printed on attach), an
+`attention` state per session and a one-line `--format line` that becomes the
+default format (`--format json` stays available). With no flag inside a session the
+command streams this session's own queue, merged with the sessions it launched,
+transitively. Event ids stay per queue; the global key of an event is its queue, epoch
+and id, assigned once by the origin when the event is written (a reader who may not see the queue's owning session gets the event's random `eid` and no queue, epoch or id). Each line carries its
+cursor, any number of monitors may run over one scope (the presence record above
+and the `monitor-delivered` record become per monitor instance, a pending change:
+presence means at least one live monitor, and the Active Proxy note skips at the
+minimum of the live instances' delivery positions), and a missing fleet route is reported in-band (`scope.narrowed`).
+
 ### Event shape
 
 ```json
@@ -932,6 +1050,29 @@ Four more fields carry the queue's own semantics (§ "The sink"):
 A line carrying `supersedes` without `supersession` (written by a binary that
 predates replacements, when a retraction was the only such line) reads as a
 retraction.
+
+Two more fields are present only on `session.finished` (operator decision,
+2026-11-12, [Session-Activity-States.md § How an execution ends](Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12),
+decision 3):
+
+- `status` — the session's `SessionStatus` word as it ended: `completed`,
+  `failed`, `cancelled`, `stopped` or `interrupted`.
+- `resumable` — `true` when the session can be resumed (`stopped` or
+  `interrupted`), else `false`. A deleted session's notice is never resumable.
+
+The summary says both in words, so a reader that does not know the fields
+loses nothing. The queue derives both from the stored line, as it derives
+`supersession`, rather than storing them: the line's summary names the
+session's outcome word right after its subject id (`<unit> <id> <outcome> …`),
+and a deletion notice's source marks it never resumable. They are read only
+from a `session.finished` with `trust: substrate`; any other line carries
+neither. _Why derived:_ every build that opens the queue's table validates its
+columns exactly, so an added column would make a build one pin older refuse
+the whole store, while a derived field costs an older build nothing. So a line
+written before decision 3 reads as what it said then: `cancelled` and not
+resumable for a session that was stopped or interrupted. Like
+`supersession`, a drain-endpoint notice carries neither field, for the hooks
+that refuse unknown keys.
 
 The drain endpoint's notices (§ "The drain endpoint") lean on that rule: a notice
 carries `supersession` only for a replacement, and a retraction keeps the shape it
@@ -985,7 +1126,7 @@ and a one-shot launch must end after its answer
 **Which agents.** The capability record
 (`crates/ah-agents/src/notification_capability/capability.rs`,
 `VERIFIED_STREAM_WATCH_TOOLS`) names one qualifying facility: Claude Code's
-`Monitor` tool, verified for claude-code 2.1.140 through 2.1.300. Each stdout line
+`Monitor` tool, verified for claude-code 2.1.140 through 2.1.312. Each stdout line
 of its command becomes a `<task-notification>` in the conversation while the
 agent keeps working. The synthesized call fills `command` (the bound monitor
 command), `description`, `persistent: true` when the tool declares it, and
@@ -1051,6 +1192,23 @@ names. A fresh heartbeat from the session's own monitor —
 after a proxy restart, say — means no bootstrap. A database the proxy cannot
 read cannot prove a monitor, so the proxy assumes none: the bootstrap is at most
 once, and a session with no monitor is the failure this exists to prevent.
+
+**The session resolves.** The bound monitor reads the session's record in the
+bound database inside the session's organization, as every in-session reader
+does (§ "Tenancy" in `crates/ah-cli/src/agent/monitor.rs`), and refuses a
+session it does not find there. So `ah agent start` arms the bootstrap only
+for a session that resolves the same way when the launch is prepared: a
+database that does not exist, or one that holds no such session in that
+organization, declines it (logged), and the session gets the tiers that
+remain. A database the launcher cannot read as a file (an enclosing sandbox
+hides it) proves nothing, and leaves the bootstrap armed. Without this, a
+launch that registered no session row was bootstrapped with a monitor that
+failed at once with "no session … in this organization", which the agent
+reported and re-armed (issue
+`2026-10-22-on-macos-a-default-sandboxed-ah-claude-fails-with-eperm-and-the-event-monitor-cannot-read-its-session`,
+observed before a recorded foreground launch registered its row; a launch that
+registers none, such as a standalone `ah agent start`, is the case that
+remains).
 
 **The bound command.** The synthesized call runs
 `AH_SESSION_ID=<id> <ah> agent monitor --session=<id> --database=<path>`, every
@@ -1157,9 +1315,11 @@ own, or no capture wrapper can be built
 A session outside any proxy is not bootstrapped. That is the boundary of
 this mechanism, not unfinished work: next-turn TUI injection (M6, § "TUI
 injection") is the delivery path for sessions without a proxy. Inside a proxied session the
-bootstrap still needs the agent to offer the tool. The provider gates Claude
-Code's `Monitor` server-side (`tengu_amber_sentinel`, default off). With the gate
-off the tool is neither declared nor announced. Tool search deferring it is no
+bootstrap still needs the agent to offer the tool. Through claude-code 2.1.309
+the provider gates Claude Code's `Monitor` server-side (`tengu_amber_sentinel`,
+default off). With the gate off the tool is neither declared nor announced. From
+2.1.310 there is no gate: the tool is enabled wherever Claude Code has a shell.
+Tool search deferring it is no
 obstacle (§ "Background stream-watching tools (M9)"). An agent with no
 qualifying tool has nothing to call.
 
@@ -1179,6 +1339,228 @@ finishes").
 A session whose monitor dies is not an error: the sink becomes unavailable, the
 router fails over, and a replacement monitor may attach later with `--since`.
 
+#### ☐ Keeping the monitor armed: proxy re-arm after expiry
+
+Proposed (2026-10-23). The bootstrap arms the monitor once, but a watch can end
+while the session goes on. Claude Code's bounded `Monitor` variant
+(`tengu_breezy_crescent`, on by default) strips `persistent` and ends the watch at
+its timeout — 30 minutes at most, 10 in the `--print` runs observed — and a
+monitor can also die with its process. Today the fold's note asks the model to
+re-arm with `--since`, which is the reliance on the model's memory that the
+bootstrap exists to remove. A long-lived session — a
+[manager](Manager-Agent.md#visible-attachable-sessions) above all — would then be
+deaf after its first half hour. So the proxy **re-arms** the same way it armed:
+
+1. **Detect.** On a request of the session's own main loop (the candidate rules
+   above), the proxy looks for one of:
+   - the harness's end-of-watch notice for a monitor tool use whose id carries the
+     reserved prefix `toolu_agentharbor_monitor_` (Claude Code reports the task's
+     stop as a `<task-notification>` naming the task), or
+   - a stale presence record (§ "The command": no heartbeat for 30 seconds) for a
+     session whose latch already fired, with no monitor tool use of its own still
+     running.
+2. **Qualify** as for the bootstrap — verified version, the tool offered,
+   `tool_choice` allowing it, no structured-output constraint — plus one more
+   rule: the request starts a turn rather than continuing a tool loop. Its last
+   user turn carries no `tool_result` other than the end-of-watch notice, so the
+   re-arm never wedges a tool call into the middle of the agent's own work.
+   A request that does not qualify defers the re-arm to the next one that does.
+3. **Answer** with a synthetic re-arm turn: the same call as the bootstrap, with
+   `--since <the last event id the monitor delivered>`
+   (`monitor-delivered`), so nothing in the gap is lost or repeated. Its tool-use
+   id is `toolu_agentharbor_monitor_rearm_<n>`, so the fold, the ledger and
+   the `x-agent-harbor-synthesized: monitor-rearm` header treat it exactly as the
+   bootstrap's turn.
+4. **Bound it.** At most one re-arm per ended watch, never two within
+   `[notifications] monitor-rearm-min-interval` (default 5 minutes), and at most
+   `monitor-rearm-max` per session (default 200, enough for four days of 30-minute
+   watches). A re-arm whose monitor fails to record presence within 30 seconds is
+   counted, logged and not retried until the next ended-watch notice.
+
+Where the harness declares `persistent`, the bootstrap already asks for a
+session-length watch and re-arm fires only when the monitor dies.
+
+**Open question — a blocking wait instead of a watch.** An alternative to
+re-arming a watch is to make each wait finite on purpose:
+`ah agent monitor --until-event` started as a **background shell command**
+(Claude Code's `Bash` with `run_in_background`, and the equivalent in any agent
+whose background commands notify on exit) blocks until the next admitted event or
+batch, prints it, and exits. A background command has no expiry, and its exit is
+what wakes the agent, which then starts the next wait. In field use this replaced
+expiring watches for long-lived manager sessions. It reaches more agents than
+`Monitor` does, because "background command that notifies on exit" is a far more
+common facility than a stream watcher. Its cost is that the next wait is started
+by the model after every event rather than once per expiry. The proxy can re-arm
+it by the same rules, keyed on the command's completion notice. **Recommendation:**
+keep `Monitor` with proxy re-arm as the primary path where the capability record
+verifies it, and add `--until-event` with the same proxy re-arm as the fallback
+for agents whose record names a notifying background-command facility but no
+stream watcher.
+
+<a id="manager-context-file-group-deltas-and-scoped-manager-journal-routing"></a>
+
+#### ☐ Manager Context File-Group Deltas and Scoped Manager Journal Routing (`FM-AREQ23`)
+
+_Superseded for the Manager (operator decision, 2026-11-13): there is no long-lived
+Manager session to deliver these deltas to. Each event spawns a Manager session whose
+seed already holds the new entries and edits
+([Manager-Agent.md → The seed](Manager-Agent.md#the-seed-fixed-order-append-only)). The text below is kept as
+the record of the proposal._
+
+Proposed (2026-10-27). For a canonical [Manager session](Manager-Agent.md#the-managers-three-part-context-live-monitor-deltas-and-zero-compaction-rollover)
+(`@fleet-manager` or `@<plan-slug>`), `ah agent monitor` also delivers live **context
+file-group deltas** so the Manager's cached prefix stays synchronized with the three
+file groups on disk without restarting or compacting:
+
+1. **Manager Journal entries (`manager_journal.entry`)**:
+   - Whenever a Manager fork or substrate producer creates a timestamped Org-mode entry
+     file under the configured `manager-journal-dir` (default `.ah/manager-journal` in
+     the workspace root repository, which follows the `-pm` / `spec` `latest` branch
+     model) at `<manager-journal-dir>/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-<slug>.org` (or
+     updates `<manager-journal-dir>/standing-state.org`), `ah lint` validates its
+     `:PROPERTIES:` drawer (`:SCOPE:`, `:CAMPAIGN:`, `:REPOS:`, `:REFS:`) and 2–6 line
+     body bound, and the monitor delivers the new entry's content framed as
+     `[MANAGER-JOURNAL-ENTRY path="<relative-path>" scope="<scope>"]`.
+2. **Workspace Index deltas (`workspace_index.delta`)**:
+   - Whenever the background index maintainer updates the configured
+     `workspace-index-path` (default `.ah/workspace-index.md` in the workspace root
+     repository), the monitor delivers the compact unified diff hunk framed as
+     `[WORKSPACE-INDEX-DELTA rev="<n>"]`.
+3. **Manager Behavior File deltas (`manager_behavior.delta`)**:
+   - Whenever any file in `manager-behavior-paths` or `autonomy-doc-path` (`AGENTS.md`,
+     `.ah/manager/*.md`, `.ah/autonomy.md` in the workspace root repository) changes
+     (whether edited directly by the operator or updated by a post-message
+     `Fork-to-Distill` turn, `FM-AREQ28`), the monitor delivers the unified diff hunk
+     framed as `[MANAGER-BEHAVIOR-DELTA path="<relative-path>"]`, generalizing the
+     `manager-guide-watch` pattern.
+4. **Scoped routing for focused managers (`--scope <FILTER>`)**:
+   - `ah agent monitor --scope <list>` filters `manager_journal.entry` events by the
+     entry's Org `:PROPERTIES:` drawer (`:SCOPE: fleet | campaign | repo`,
+     `:CAMPAIGN: <plan-slug>`, `:REPOS: <repo-list>`):
+     - `@fleet-manager` runs with `--scope all` and receives every Manager Journal entry
+       across the workspace.
+     - A campaign manager `@<plan-slug>` runs with
+       `--scope campaign:<plan-slug>,repo:<governed-repos>,fleet` and receives only
+       Manager Journal entries matching its campaign or repositories plus workspace-wide
+       `fleet` entries, preventing a firehose of unrelated campaign updates.
+
+### Opening the queue does not take the daemon's write lock
+
+A producer opens the queue on the same SQLite file the daemon writes to
+constantly, so every open competes for the file's one write lock. Four rules
+keep an open from costing a launch its start:
+
+- **An open of a database already at the current schema takes no write lock.**
+  The schema is inspected read-only and the open proceeds. Only a database that
+  must be migrated is written, and it is written under the migration lock
+  (`ah_notification_migration_lock`). Opening a current store while another
+  connection holds the write lock succeeds at once.
+- **An open never re-issues `journal_mode = WAL` on a database already in WAL.**
+  Assigning it can ask SQLite for an exclusive transition lock that the busy
+  handler cannot wait on (see `ah-local-db`'s `ensure_sqlite_file_uses_wal`).
+  The mode is checked first and assigned only when it differs.
+- **A launch's optional opens are bounded.** The notification store and the
+  workspace feed are not needed to start the agent. Each is given at most
+  `LAUNCH_DATABASE_LOCK_WAIT` (5 s) for the database's write lock. When that
+  bound passes, the launch goes on without the channel and says why, once, on
+  the terminal and in the log, naming the cause: the daemon database is locked
+  by another writer.
+- **Every write a launch makes is bounded, and a bound that passes is named.**
+  The bound on an open covers the pool the open returns: a database opened with
+  `MigrationLockWait::AtMost(bound)` gives its connections a `busy_timeout` of
+  `bound`, so a later write (the session row, its status, the run's origin) fails
+  after `bound`, not after the runtime default of 60 s. The failure is reported on
+  the terminal and in the log with its cause (the daemon database stayed
+  write-locked by another process for the launch's bound), and the launch goes
+  on without that write.
+- **The daemon is the single writer** (next section).
+
+### The daemon is the single writer
+
+SQLite admits one writer at a time. With a daemon and several long-running
+viewers (`ah` launchers, recorders, reviewers) each holding its own write
+transaction, every writer queues behind every other, and a launch that only
+wanted to say "I finished" waited minutes on `database is locked`. The daemon is
+the one process that must write the file, so a viewer asks it to.
+
+**Decision.** The route below (forward over the daemon's existing control
+socket, a direct-write fallback for an old or absent daemon, and tolerance of
+old viewers' direct writes) was chosen by the manager agent `agent-upgrades`
+over bounded direct writes alone and a separate write socket. It is not yet
+approved by a named person.
+
+**Route.** A viewer sends the daemon a `QueueWrite` request on the daemon's
+control socket (`ControlRequest::QueueWrite`, `ah-core`'s `control_plane_wire`).
+The payload is a `QueueWriteRequest` (`ah-notification-routing`'s
+`queue_forward`): a protocol version, the database file the write is for, and one
+operation: `append`, `supersede`, `retract` (the three mutations of
+`AgentEventQueue`), or `mirror_to_feed` (the workspace-feed entry that mirrors a
+`session.*` event); the readers' cursor operations (`drain`, `claim`,
+`advance_cursor`); and the monitor's presence operations (`heartbeat`,
+`record_delivery`, `withdraw`). The answer is a `QueueWriteReply` or a refusal with a kind.
+The control socket is the route because it already attests its peer: the daemon
+refuses the request to any peer the kernel does not attest unsandboxed, since the
+write names a session and an organization and appends to that session's queue,
+which its agent reads as instructions from Agent Harbor. A sandboxed process
+keeps its append-only endpoints (§ _A launched sub-session and its supervisor_,
+the drain endpoints).
+
+The trust boundary is therefore _an unsandboxed process of the daemon's own
+user_. That process is trusted with every field of the request (organization,
+session, reader, trust, positions): it could already write `daemon.sqlite`
+directly, so the route widens nothing for it, and the daemon checks only what it
+can check without a peer identity (database, version, admission, reserved
+source). On Windows the sandbox attestation is not available and the gate
+admits the peer (`authorize_session_steering`); the named pipe's access control
+is the only boundary there.
+
+**What the daemon checks.** It performs the write only on the database it owns
+(`wrong_database` otherwise), only at the protocol version it speaks, and it
+re-applies default-deny admission and the reserved retraction source on its own
+allowlist, because a viewer's claim that an event is admitted is not evidence.
+
+**What the viewer does with the answer.**
+
+- _Performed_: done. The viewer never opened a write transaction.
+- _Unavailable_ (no running daemon, a daemon that predates the request and closes
+  the connection on it, a sandboxed caller, an unreadable answer) or _declined as
+  version skew_ (`wrong_database`, `unsupported_version`, `unsupported`,
+  `not_admitted`): the viewer writes the file itself, exactly as before. A write
+  is never lost to a version mismatch in either direction. A viewer older than
+  this rule never forwards and writes directly; the daemon tolerates it, because
+  its own writes are ordinary writers of one WAL file under SQLite's busy handler.
+- _Failed_ (the daemon tried and its database was locked) or _no answer within
+  `LAUNCH_DATABASE_LOCK_WAIT`_: the viewer does **not** write the file itself,
+  because it would wait on the same lock. The run goes on without the
+  notification and says why, once, on the terminal and in the log.
+- _Unavailable_ (the daemon could not open its own store for the write, for
+  instance for lack of descriptors): nothing was attempted, so the viewer writes
+  directly, as for an absent daemon.
+
+**The daemon gives up before its viewer does.** The daemon works on one write
+for at most `DAEMON_WRITE_BUDGET` (4 s) and then rolls its transaction back and
+answers _Failed_; the viewer waits `LAUNCH_DATABASE_LOCK_WAIT` (5 s). Otherwise a
+drain or a claim the daemon finished after its viewer stopped waiting would have
+moved the reader's cursor and lost the events it handed over. In the last
+instants before the deadline the two can still cross; a reader that must not
+lose an event there has no protocol answer yet (see the issue).
+
+**Which writers moved** (the notification channel): `AgentEventQueue::append`,
+`supersede` and `retract` for every producer built on `ProgressChannel`
+(`session.finished`, `session.slow`, `workflow.milestone_landed`,
+`safety.prompt.parked`, `issue.confirmed`, the anti-halting `stall.*` events and
+the proxy-silence incidents), and the workspace-feed mirror of the `session.*`
+kinds. These are the events in `agent_session_events`. Also moved: the readers'
+cursor writes (`drain_for_reader_above`, `claim_unless_delivered_elsewhere`,
+`advance_reader_cursor`) of the drain endpoints, and the monitor's presence
+(`heartbeat`, `record_delivery_above`, `withdraw`), whose heartbeat is the
+steadiest viewer write.
+
+**Which writers did not move** are listed, with the reason, in the issue that
+records the gap (`issues/2026-11-07-a-launch-waits-on-daemon-sqlite-for-the-notification-store.org`).
+They are not covered by this rule and remain direct writers until each has a
+route of its own.
+
 ### Whose queue a producer publishes to
 
 The queue is session-scoped, so a producer has to name a recipient session, and
@@ -1192,11 +1574,13 @@ to open and reaches it through an append-only endpoint instead, which decides
 neither the recipient nor the database. See §_A launched sub-session and its
 supervisor_.
 
-1. `AH_SUPERVISOR_SESSION_ID`, the enclosing session a **launcher displaced**.
-   Set only by the component that takes the next source away from a child — see
-   §_A launched sub-session and its supervisor_ — and otherwise absent, so for
-   every process a session bootstrap starts directly this source does not exist
-   and source 2 is the first.
+1. `AH_NOTIFY_SESSION_ID`, the **notification recipient** a launcher carried
+   past the `AH_SESSION_ID` it displaced (read under the deprecated alias
+   `AH_SUPERVISOR_SESSION_ID` when the new name is absent — §_The parent and the
+   notification recipient are two variables_). Set only by the component that
+   takes the next source away from a child — see §_A launched sub-session and its
+   supervisor_ — and otherwise absent, so for every process a session bootstrap
+   starts directly this source does not exist and source 2 is the first.
 2. `AH_SESSION_ID`, exported by the session bootstrap into every process it
    launches. A child publishes to the agent that is waiting on it: that reader
    cannot poll, it has a turn to finish, and its monitor is attached to **its
@@ -1215,6 +1599,16 @@ for its children" and "a run is its own session". Putting them the other way
 round would redirect every detached child's `session.finished` away from the
 supervisor that launched it, because a detached child holds a registration of
 its own.
+
+☐ **A launcher on another executor is reached by the feed, not by its queue (draft).**
+A queue lives in one executor's database, so a producer on another executor cannot
+write into the queue of a launcher that does not run there. The recipient rules above decide whose queue an
+event is published to on the producer's executor; delivery to a launcher elsewhere is by
+the feed of [Fleet-Monitoring.md](Fleet-Monitoring.md) § Architecture and data
+flow. Such an event is written to the subject's attention journal and relayed under
+that one key; there is no second copy in the launcher's queue and so no second key,
+and when the launcher is on the producer's executor the event keeps the key of the
+launcher's queue on both the own-queue and the fleet path.
 
 A blank value in any source counts as unset, in every direction. An id that
 names no session row is still used — the producer does not resolve it the way
@@ -1261,7 +1655,7 @@ child resolving a file no supervisor monitor has ever opened, and an event
 nobody can read is the same silence as no event.
 
 So the recipient and its database travel **as a pair** —
-`AH_SUPERVISOR_SESSION_ID` and `AH_SUPERVISOR_DAEMON_DB_PATH` — exported
+`AH_NOTIFY_SESSION_ID` and `AH_SUPERVISOR_DAEMON_DB_PATH` — exported
 together by whichever component displaces the child's inheritance, with the
 database resolved in that component, whose view of it is still the
 supervisor's. A child cannot resolve it: by the time it runs, the answer has
@@ -1280,6 +1674,39 @@ be reached instead of the one that can.
 Neither variable is ever set by a person, and a caller's claim about which
 session supervises it is not something the channel accepts from a command line —
 for the same reason `AH_TENANT_ID` has no flag.
+
+##### The parent and the notification recipient are two variables
+
+`AH_SUPERVISOR_SESSION_ID` used to answer two questions, and for a reviewer
+they have different answers:
+
+- _who launched me?_ — the **direct parent**: the session a blocker message is
+  addressed to and the first entry of the sub-session's `parent_session_ids`.
+  For a reviewer that is its review run's node (for example the
+  `m6-supervisor.security` run), not the agent that ran `ah review`.
+- _whose monitor is waiting for my events?_ — the **notification recipient**:
+  the outermost session with an `ah agent monitor` attached. For a reviewer
+  that is the agent that ran `ah review`, carried in the launch envelope.
+
+When sub-session reporting exported the direct parent under the shared name, a
+reviewer's `issue.confirmed` was keyed by the review-run node — a queue no
+monitor reads — and the two `launched_sub_session_notifications` reviewer cells
+failed. Exporting the notification recipient under the shared name instead
+would have broken the other meaning, so the variable is split:
+
+| Variable                   | Meaning                                                                 | Set by                                                                                                                                                  | Inherited by a further launch                                                     |
+| -------------------------- | ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| `AH_PARENT_SESSION_ID`     | the direct parent: blocker messages, the endpoint's message recipient   | sub-session reporting, per launch, from the resolved `parent_session_ids[0]`, through the agent's command environment so the sandbox allowlist keeps it | no — every sub-session launch sets its own                                        |
+| `AH_NOTIFY_SESSION_ID`     | the notification recipient (paired with `AH_SUPERVISOR_DAEMON_DB_PATH`) | the component that displaces `AH_SESSION_ID` (`supervisor_channel_env_for_children`) or declares it (`ah review`'s envelope)                            | yes, unchanged — the first exporter wins unless a launch explicitly re-targets it |
+| `AH_SUPERVISOR_SESSION_ID` | **deprecated alias of `AH_NOTIFY_SESSION_ID`**                          | exported beside it with the same value, for binaries that predate the split                                                                             | as `AH_NOTIFY_SESSION_ID`                                                         |
+
+Readers resolve the recipient from `AH_NOTIFY_SESSION_ID`, then the alias, then
+`AH_SESSION_ID`, then the run's own registration. Nothing reads the alias as the
+direct parent, and `AH_PARENT_SESSION_ID` is never a notification recipient:
+sub-session reporting never writes either recipient variable, so a reviewer's
+parent cannot re-target its notifications. A component that has to re-target
+the recipient on purpose sets `AH_NOTIFY_SESSION_ID` (and the alias) explicitly;
+nothing else does.
 
 ##### A sandboxed sub-session cannot be handed a path, so it is handed a capability
 
@@ -1305,9 +1732,10 @@ the organization, the session a confirmation is attributed to, and the workspace
 the artifact is looked for in. A request may narrow the workspace to a
 descendant of the launch's own and no further. The holder of such an endpoint
 can append one `issue.confirmed`, retract one, or send a message to its fixed
-supervisor. The message operation forwards through the host's existing cross-agent
+parent. The message operation forwards through the host's existing cross-agent
 messaging handler, retaining its authorization and delivery policy. Its sender,
-recipient and upstream URL are fixed at bind time; a request may repeat the sender
+recipient (the launch's `AH_PARENT_SESSION_ID`, falling back to the notification
+recipient when the launch has none) and upstream URL are fixed at bind time; a request may repeat the sender
 and recipient but cannot change them. It does not grant access to arbitrary HTTP
 URLs or to host loopback. It cannot read an event, address another session, reach
 another database, or attribute a finding to a sibling. Parent messages use this
@@ -1326,16 +1754,19 @@ the endpoint is built out of it, so it remains the carrier _inside the
 substrate's own launch chain_ — launcher, recorder, the process that builds the
 sandbox — and the allowlist keeps it from the agent.
 
-The boundary is the **Linux local sandbox's**, and it is worth stating that
-precisely rather than by configuration flag. An agent launched through that
-sandbox never receives the path. An agent launched any other way on Linux
-inherits it and is also unsandboxed, so it could open the supervisor's database
-by name regardless and the inheritance widens nothing. An agent launched
-through the macOS or Windows sandbox inherits it **while sandboxed**, because
-neither of those arms filters the child's environment and neither binds an
-endpoint; that is a gap rather than a design, it is recorded as one, and a
-sandboxed agent on those platforms consequently holds a handle this section says
-it should not.
+The boundary is the **local sandbox's**, on Linux and macOS, and it is worth
+stating that precisely rather than by configuration flag. An agent launched
+through the Linux local sandbox or the macOS default (Seatbelt) sandbox never
+receives the path: the Linux arm builds the agent's environment from its
+allowlist, and the macOS arm removes the ledger coordinates from the
+environment the agent inherits and binds the endpoint itself (ANC-AREQ1). An
+agent launched any other way inherits it and is also unsandboxed, so it could
+open the supervisor's database by name regardless and the inheritance widens
+nothing. An agent launched through the Windows sandbox inherits it **while
+sandboxed**, because that arm neither filters the child's environment nor
+binds an endpoint; that is a gap rather than a design, it is recorded as one,
+and a sandboxed agent there consequently holds a handle this section says it
+should not.
 
 **An endpoint belongs to the launch that bound it.** An inherited one names a
 socket scoped to a different sub-session, and since `ah agent issue` prefers an
@@ -1489,7 +1920,7 @@ the shipped bundle at the version the dev shell pins:
 
 | Agent       | Version | Facility                                                         | Output reaches the model                                                                                                                                 | Qualifies                 |
 | ----------- | ------- | ---------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------- |
-| Claude Code | 2.1.272 | `Monitor` (`command`, `description`, `timeout_ms`, `persistent`) | Each stdout line, batched over 200 ms, as a `<task-notification>` folded in after the running tool batch, at turn start, or by starting a turn when idle | **yes** (2.1.140–2.1.300) |
+| Claude Code | 2.1.272 | `Monitor` (`command`, `description`, `timeout_ms`, `persistent`) | Each stdout line, batched over 200 ms, as a `<task-notification>` folded in after the running tool batch, at turn start, or by starting a turn when idle | **yes** (2.1.140–2.1.312) |
 | Claude Code | 2.1.272 | `Bash` `run_in_background`                                       | Only on exit; interim output by reading the output file                                                                                                  | no                        |
 | Codex       | 0.154.0 | unified exec, `write_stdin` polling                              | Streamed to the UI only; the model polls                                                                                                                 | no                        |
 | Gemini CLI  | 0.59.0  | `run_shell_command` `is_background`                              | Polling `read_background_output`; completion only under an opt-in setting                                                                                | no                        |
@@ -1497,8 +1928,10 @@ the shipped bundle at the version the dev shell pins:
 | opencode    | 1.18.x  | none                                                             | —                                                                                                                                                        | no                        |
 | Copilot CLI | 1.0.78  | `bash` `mode: "async"`                                           | Only on completion; polling `read_bash`                                                                                                                  | no                        |
 
-Claude Code's `Monitor` is gated server-side (`tengu_amber_sentinel`, default
-off). A verified version is therefore necessary but not sufficient: the proxy
+Through 2.1.309 Claude Code's `Monitor` is gated server-side
+(`tengu_amber_sentinel`, default off); 2.1.310 removed the gate, leaving the
+tool enabled wherever Claude Code has a shell. A verified version is necessary
+but not sufficient: the proxy
 bootstraps only a request that offers the tool. When tool search is on, Claude
 Code defers `Monitor` (`shouldDefer`). The tool is then left out of `tools` until
 the model loads it, and only its name is listed in the deferred-tool
@@ -1508,7 +1941,7 @@ Deferral only adds a hint when that validation fails. Its two schema variants
 both accept the contract's input: the session-length variant is a strict object
 with `persistent`, and the bounded one (`tengu_breezy_crescent`) is a plain
 object that strips `persistent`. That was observed with the real 2.1.140,
-2.1.200, 2.1.240, 2.1.272 and 2.1.300 binaries against a fake provider, so the
+2.1.200, 2.1.240, 2.1.272, 2.1.300 and 2.1.312 binaries against a fake provider, so the
 proxy bootstraps an announced deferred `Monitor` too. None of these agents acts
 on background output while a foreground command is in flight. Claude Code holds monitor events until the running
 tool batch returns, and that is the record's answer to the question
@@ -1598,8 +2031,9 @@ event is produced.
   can open any database the hook can drain. Unsandboxed, in the dynamic Linux
   posture, and in the macOS and Windows arms, that file is open to the agent
   anyway, and keeping its name from the agent is not access control. The
-  database is the hook's **fallback** route. Where the launch builds a Linux
-  local sandbox, the hook drains through a session-scoped endpoint instead
+  database is the hook's **fallback** route. Where the launch builds a local
+  sandbox (Linux's, or the macOS default Seatbelt profile, which hides the
+  database), the hook drains through a session-scoped endpoint instead
   (§ "The drain endpoint"), so it never writes the ledger from inside the
   sandbox.
 
@@ -1692,6 +2126,20 @@ start --agent codex|gemini`, with the agent's home under `$AH_HOME/agents`
 - **`ah agent start`'s Linux local-sandbox arm** binds its own endpoint before
   installing the hook, when no enclosing launcher handed it one, and a monitor
   endpoint for every session it sandboxes (§ "Active Proxy delivery").
+- **`ah sandbox`'s macOS arm**, under its Seatbelt approach (approach 2, the
+  default), hosts the same four endpoints for a declared session and hands
+  them down under the same names. It waits for the workload as its stand-in
+  (Local-Sandboxing-on-macOS.md, MACSB-AREQ1), so the endpoints live as long
+  as the workload. The profile admits a connect to exactly each socket and
+  carries each endpoint's directory in read-only: Seatbelt denies every write
+  under it and pins its ancestors against renaming
+  (`ah_sandbox_macos::SbplBuilder::deny_write_subpath`), so the workload can
+  connect but cannot unlink the socket and bind a listener in its place,
+  although the sockets sit under the `TMPDIR` the profile otherwise lets it
+  write. `ah agent start`'s macOS arm carries its endpoints' directories the
+  same way. The chroot approach (approach 1) binds none: its daemon `chroot`s
+  the workload away from every host socket and its profile does not hide the
+  database, so its readers keep the database route.
 
 The endpoint is dropped, closing the socket and removing its directory, when
 its host's launch returns.
@@ -1769,12 +2217,17 @@ status 0.
 **In both postures.** `ah agent start`'s own sandbox uses the dynamic posture,
 where the agent could write the database. The endpoint is used there too: one
 route keeps delivery independent of the posture, and the hook never needs a
-write to the ledger from inside any sandbox. A launch that builds no Linux
-sandbox and is handed no endpoint binds none: unsandboxed, a container or VM
-sandbox, or the macOS and Windows arms. Its arm `exec`s the agent or does not
-outlive it. Its hook keeps the database route, which those configurations
-grant the agent, except `ah sandbox`'s macOS arm, which hides the database and
-hosts nothing (§ "Implementation gap").
+write to the ledger from inside any sandbox. `ah agent start`'s macOS
+(Seatbelt) arm does the same: it runs the agent as its child under the profile
+(Local-Sandboxing-on-macOS.md, MACSB-AREQ1), so it binds the hook's, the
+Active Proxy note's and the session's own monitor's endpoints outside the
+profile, admits a connect to exactly each socket, carries each socket's
+directory in read-only (§ "Who hosts it"), and closes them when the agent
+ends; the profile hides the daemon database
+(Local-Sandboxing-on-macOS.md §5.2). A launch that builds no local sandbox and
+is handed no endpoint binds none: unsandboxed, a container or VM sandbox, or
+the Windows arm. Its arm `exec`s the agent or does not outlive it. Its hook
+keeps the database route, which those configurations grant the agent.
 
 **Logging** follows [Logging-Guidelines.md](Logging-Guidelines.md), with
 `component = "ah-cli"`. The host logs under `operation = "notification_drain"`.
@@ -1841,14 +2294,6 @@ the same agent, so they share positions in `agent_session_reader_cursors`:
   the one that commits second sees the other: a claim that won is skipped by the
   monitor, and a record that won makes the claim lose. This holds however long
   either side stalls; it does not depend on the heartbeat being fresh;
-- a record the monitor cannot confirm (the endpoint failed or refused, the
-  write lock stayed held past the busy timeout) writes **nothing**: the monitor
-  keeps its position and records again at its next poll, and gives up on those
-  events, with an error, only once the session has ended and 30 seconds of
-  retries failed; until a record succeeds the note may still deliver them.
-  Only a monitor no route can ever record for — no endpoint, and a database
-  that refuses its every write — streams on the note's position read on its
-  own, and such a session gets no note (below);
 - the session's own monitor, started without `--since`, starts after the note's
   position, read the same way.
 
@@ -2128,11 +2573,7 @@ resolved tier, the note's and the monitor's endpoints (`info`), a failed bind
 nothing (`warn`) under `component = "ah-cli"`, `operation = "proxy_note"`. The
 monitor logs that it records through its endpoint (`info`), an unreachable one
 (`debug`, then the database) and a failed exchange (`warn` once) under
-`operation = "agent_monitor"`. A delivery record it cannot confirm withholds
-every event the session queues meanwhile, so a run of them is `warn` at its
-first record and at most once a minute while it lasts, with the events withheld,
-how long, and the attempts since the previous warning; every other retry is
-`debug`, and a record confirmed again after such a warning is `info`; the endpoint logs each recorded delivery
+`operation = "agent_monitor"`; the endpoint logs each recorded delivery
 (`debug`) under `operation = "notification_drain"`. Event text is never logged.
 
 ### TUI injection (`inject-next-turn`, `inject-mid-turn`)
@@ -2160,7 +2601,7 @@ without a proxy (`NotificationCapability::delivery_tier(false)`):
 
 | Agent       | Verified versions                              | Tier               | Boundary the recorder observes                                                                                                                                  |
 | ----------- | ---------------------------------------------- | ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Claude Code | 2.1.140..=2.1.300                              | `inject-next-turn` | the turn end and start Claude Code's `Stop` and `UserPromptSubmit` hooks report; Agent Harbor's launcher installs them as `ah agent fs snapshot --activity`     |
+| Claude Code | 2.1.140..=2.1.312                              | `inject-next-turn` | the turn end and start Claude Code's `Stop` and `UserPromptSubmit` hooks report; Agent Harbor's launcher installs them as `ah agent fs snapshot --activity`     |
 | Codex       | 0.154.0..=0.162.1                              | `inject-mid-turn`  | none needed: the composer's submit key steers a running turn (`turn/steer`) or starts one                                                                       |
 | Gemini CLI  | 0.40.1..<0.64.0 (row: ..=0.66.0-nightly)       | `inject-next-turn` | `BeforeAgent` / `AfterAgent` in `~/.gemini/settings.json`. From 0.64.0 the verified `AfterTool` hook outranks it (`native-hook`)                                |
 | Qwen Code   | 0.14.5..=0.23.4                                | `inject-next-turn` | `UserPromptSubmit` / `Stop`, `StopFailure` in `~/.qwen/settings.json`                                                                                           |
@@ -2413,18 +2854,12 @@ organization was read from the request instead of the authenticated context.
 
 ## Implementation gap
 
-- The macOS sandbox arms host no drain endpoint. `ah sandbox`'s Seatbelt arm
-  and `ah agent start`'s both `exec` the workload in place
-  (`ah_macos_launcher::launch_in_sandbox`), so no process outside the sandbox
-  outlives the launch to serve one. `ah sandbox`'s arm hides the daemon
-  database (SDS1), so the hook, the Active Proxy note and the own monitor of a
-  session it sandboxes on macOS have no route to their queue; the monitor
-  refuses with the reason (§ "The command"). `ah agent start`'s Seatbelt arm
-  does not hide Agent Harbor's state, so its agent keeps the database route,
-  and that arm does not yet meet
-  [Sensitive-Data-Sources.md](Sensitive-Data-Sources.md)'s rule that every
-  sandbox profile hides it. Both close when the macOS arms host the workload as
-  a child, as the Linux arms do.
+- The macOS daemon-launched sandbox (approach 1, `ah sandbox`'s chroot
+  approach) hosts no drain endpoint: the root daemon `chroot`s the workload,
+  so no host socket is reachable from it. It does not hide the daemon database
+  either, so its readers keep the database route; the Seatbelt approach (the
+  default) and `ah agent start`'s macOS arm host the endpoints
+  (§ "Who hosts it").
 - Class 1 where there is no queue or no trace: a REST server whose database is PostgreSQL keeps no agent notification queue (the queue is a SQLite store), so its sessions' live conclusions are persisted and recorded with the session but published nowhere (the recorder says so once); and GitHub Copilot CLI and Cursor CLI do not run with the command-trace shim loaded, so their commands are not monitored (the recorder warns).
 
 `SinkKind::AgentSession`, `ah agent monitor` (with own-reader presence), the proxy's first-response monitor bootstrap and its synthesized-turn ledger (`native-stream`, M9), the `native-hook` reader (`ah agent notification-hook`), the Active Proxy's `proxy-inject` response note and its fold and audit record (M5), TUI injection for sessions whose traffic passes no proxy (`inject-next-turn` for Claude Code, and through installed turn-boundary hooks for Gemini CLI, Qwen Code, Goose, Grok, Copilot CLI, Cursor CLI, AntiGravity and opencode; `inject-mid-turn` through Codex's steer path; M6, § "TUI injection"), per-session monotonic event ids with `--since` replay, `session.finished`, `session.slow`, `issue.confirmed` (`ah agent issue confirmed|withdrawn|show`), `workflow.milestone_landed` (the milestone integrity gate), `stall.concluded` (the monitor's conclusion; `ah agent evidence show`), `process.timeout` (its backoff reminders, each replacing the last, naming `ah agent pty-snapshot|send-keys|kill|list-background` for a command the `auto_background` takeover owns), `loop.detected` and `thinking.stall` (the two behavioural detectors' conclusions, published once and retracted when the pattern stops; § "The two behavioural detectors"), `safety.prompt.parked` (a destructive-removal confirmation the acceptance gate would not answer, published the moment the recognizer sees it, with no command in its `follow_up` because a person answers it on the session's own terminal), the `auto_background` delivery itself (the in-band takeover that detaches a hung foreground command and returns `[AH-ANTI-HALT]` with synthetic exit code 130 in its tool result, with the crash-recovery leases that reap what a killed Agent Harbor left running), and the class-3 pointers `feedback.responded`, `manager.corrected` and `notification.responded` (`ah feedback show [--with-request]`, `ah session delivery`, `ah agent command reply [--with-request]`) are shipped and registered — each by its own registrar, because admission follows a detector.

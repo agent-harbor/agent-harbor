@@ -1,12 +1,12 @@
 ---
 title: Pre-Built Department SaaS Connectors and Extension Presets
 status: Draft
-last_updated: 2026-10-22
+last_updated: 2026-11-05
 ---
 
 # Pre-Built Department SaaS Connectors and Extension Presets
 
-<!-- cspell:words docusign pandadoc quickbooks xero hubspot brex intuit soql webflow bluesky ga4 redline redlines battlecards unreviewed exfiltrated iban msas payables BANKTRANSACTION -->
+<!-- cspell:words docusign pandadoc quickbooks xero hubspot brex intuit soql webflow bluesky ga4 redline redlines battlecards unreviewed exfiltrated iban msas payables BANKTRANSACTION itin firstname lastname -->
 
 > **Status:** ☐ Proposed. Composes [Extensions](Extensions.md),
 > [Workspace Templates](Workspace-Templates.md),
@@ -68,9 +68,13 @@ connector bundles:
   read/ingest tools execute immediately to populate workspace artifacts, whereas
   any mutating or outward-facing tool call is intercepted and converted into a
   durable **Approval Proposal** gated by `OrgContext::escalation_chain`.
-- Protect financial ledgers, customer CRM PII, and legal clauses with built-in
-  [Outbound Secret Shielding](Outbound-Secret-Shielding.md) patterns and
-  destination-locked TLS egress rules.
+- Protect financial identifiers (IBANs, routing numbers, taxpayer ids, live
+  Stripe keys), customer CRM contact PII and counterparty signatories with the
+  built-in [Outbound Secret Shielding](Outbound-Secret-Shielding.md) patterns,
+  and every connector credential with destination-locked TLS egress rules. The
+  patterns' coverage boundaries (for example non-IBAN account numbers and
+  contract dollar figures are not covered) are stated in
+  [Outbound Secret Shielding for Department Data](#outbound-secret-shielding-for-department-data).
 - Provide pre-built HMAC-verified webhook and cursor-polled trigger adapters
   ([Trigger Bindings](Trigger-Bindings.md)) for Stripe, QuickBooks, Xero,
   HubSpot, Salesforce, Google Search Console, and DocuSign/PandaDoc.
@@ -173,7 +177,7 @@ label = "Workspace directory for ingested Stripe statements and dispute artifact
 [connector_policy]
 department = "finance"
 allowed_egress_hosts = ["api.stripe.com", "files.stripe.com"]
-shield_patterns = ["stripe_live_key", "iban", "routing_number", "customer_email", "card_last4_context"]
+shield_patterns = ["stripe_live_key", "iban", "routing_number", "crm_contact_pii"]
 read_only_tools = [
   "stripe.balance.get",
   "stripe.balance_transactions.list",
@@ -214,7 +218,107 @@ skills = true
 credentials = true
 ```
 
+### Manifest Validation Rules
+
+✓ `ExtraManifest::validate` (`crates/ah-extensions/src/schema.rs`) enforces the
+following when a connector or preset is parsed, installed or loaded. Every
+table uses `deny_unknown_fields`, so a misspelled key is a parse error, not a
+silently ignored one.
+
+**Categories travel with their tables.**
+
+- `saas-connector` requires `[connector_policy]`, and only a `saas-connector`
+  may declare `[connector_policy]` or `[[trigger_adapters]]`: the three tool
+  tiers are the consent boundary, so a connector without one has none, and a
+  policy on any other Extension would never be enforced.
+- `department-preset` requires a non-empty `depends_on` (it only bundles) and
+  is mutually exclusive with `saas-connector`.
+
+**`[connector_policy]`.**
+
+| Field                  | Rule                                                                                                                                                     |
+| ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `department`           | Required. A lowercase slug (`finance`, `marketing`, `legal`, `ops`): letters, digits, `-`, `_`.                                                          |
+| `allowed_egress_hosts` | Required, non-empty, no duplicates; each entry an exact DNS host name (below).                                                                           |
+| `shield_patterns`      | Optional. Unique lowercase pattern names. Membership in the Outbound Secret Shielding registry is checked where the patterns are applied (M2), not here. |
+| `read_only_tools`      | Optional. Tool names.                                                                                                                                    |
+| `write_gated_tools`    | Optional. Rules `{ tool, approval_category, amount_field?, artifact_dir }`; `tool`, `approval_category` and `artifact_dir` are required.                 |
+| `forbidden_tools`      | Optional. Tool names, or the single catch-all `"*"`.                                                                                                     |
+
+- A **tool name** is one or more dot-separated segments of ASCII letters,
+  digits, `_` and `-` (`stripe.refunds.create`, `cms.publish_post`). No
+  wildcards other than the `forbidden_tools` catch-all.
+- The three tiers are **pairwise disjoint** and each is free of duplicates: a
+  tool in two tiers would have no unambiguous consent rule. The exact tool
+  name is the key; nothing is matched by prefix or glob.
+- `forbidden_tools = ["*"]` forbids every tool the connector does **not** list
+  in `read_only_tools` (this is how `mercury-brex-treasury` is read-only at the
+  protocol floor while still exposing its read tools). Because nothing outside
+  the read tier can run, such a connector must declare no `write_gated_tools`.
+  `"*"` is valid only in `forbidden_tools`.
+- `approval_category` must be a member of the closed request-category
+  vocabulary of [Organizational Context](Organizational-Context.md) **and** one
+  of the three approval routes a connector tool may use: `spend.approve`,
+  `publication.approve`, `legal.approve`. A misspelling, a category that does not
+  exist (`requirements.approve`, `release.approve`) and a real category that is
+  not an approval route (`task.create`) are each refused.
+- `amount_field` is optional and is a field path of the restricted form
+  `$.<key>[.<key>…]` with keys of letters, digits and `_` (`$.amount_usd`,
+  `$.invoice.total_usd`): no array index, wildcard, filter or recursive
+  descent, so the extracted amount is a single unambiguous value. The spend
+  envelope check applies to whichever approval category the rule routes to.
+- `artifact_dir` is a workspace-relative directory: not absolute, no `..`, no
+  empty or non-portable path component.
+
+**`allowed_egress_hosts` entries** are compared by string equality with the TLS
+SNI and HTTP `Host` of an outbound request, so they are deliberately stricter
+than DNS: lowercase ASCII letters, digits and `-` in dot-separated labels of 1
+to 63 bytes that neither start nor end with `-`; the whole name at most 253
+bytes; at least two labels; a last label that is not all digits (no IPv4
+literal; an IP has no SNI). Refused: a URL scheme, a path, query or fragment,
+userinfo, a port or IPv6 literal, an empty label (leading, trailing or doubled
+`.`), an uppercase or non-ASCII character (write an internationalized name in
+its `xn--` form) and **any wildcard**. A wildcard such as `*.stripe.com` would
+release a credential to every subdomain, including one an attacker can
+register. A system whose host varies per tenant (a Salesforce My Domain host,
+`<tenant>.my.salesforce.com`) is not expressed with a wildcard. **Decision
+(agent-proposed, pending human approval):** the connector declares the tenant
+host as an option and lists it as the whole-entry template `${options.<key>}`
+in `allowed_egress_hosts`, next to its fixed hosts (`login.salesforce.com`).
+M1 does not accept such an entry: it is refused like any other non-host
+string, so M1 accepts only exact, fully written host names. The Salesforce
+connector milestone (M5) adds the template, with these rules: the key names a
+declared `string` option; the value comes from the user or organization scope,
+never a workspace file (a workspace file cannot widen where a credential is
+sent); the _resolved_ value must pass the exact-host rule above and end in a
+suffix the manifest declares for that option (`.my.salesforce.com`), so a
+tenant name can never become an unrelated host; and the broker compares the
+resolved host exactly.
+
+**`[[trigger_adapters]]`.**
+
+| Field              | Rule                                                                                                                                                                                |
+| ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `id`               | Required. A lowercase slug, unique within the Extension.                                                                                                                            |
+| `source`           | Required, non-empty. A [Trigger Bindings](Trigger-Bindings.md) source adapter, such as `http-webhook`.                                                                              |
+| `signature_header` | HTTP header name (RFC 9110 token). Declared together with `signature_scheme`, and **required when `source = "http-webhook"`**: an unauthenticated webhook delivery is not accepted. |
+| `signature_scheme` | A scheme token (`stripe-v1-hmac-sha256`).                                                                                                                                           |
+| `events`           | Optional. Provider event types: non-empty, without whitespace, no duplicates.                                                                                                       |
+| `default_workflow` | Optional. A lowercase slug naming the workflow accepted events run.                                                                                                                 |
+
+Polling adapters, their schedules and cursors are specified with the milestone
+that implements them (Finance connectors, M4); this schema carries no polling
+field yet.
+
 ## Credential Vault Acquisition and Egress Brokering
+
+> **Status (M2):** ✓ the sealed OAuth bundle and the PKCE and device flows;
+> ✓ the broker's destination lock, substitution and refresh (as a library);
+> ✓ the shield registry and tokenizer; ☐ launching a session with the
+> placeholder in the sandbox's environment; ☐ the broker process that terminates
+> TLS for a SaaS host and hosts the relay; ☐ activating a connector's
+> `shield_patterns` in the live LLM proxy path. See
+> [Delivered by M2, and what is not](#delivered-by-m2-and-what-is-not).
 
 ### Vault Sealing & OAuth2 Flows (`ah credentials`)
 
@@ -225,47 +329,241 @@ two CLI flows and the WebUI **Credentials → Service Connectors** panel:
 
 1. **API Key / Restricted Bearer Token Sealing:**
    ```text
-   ah credentials add --service stripe --credential stripe-restricted-key --kind api_key
-   ah credentials add --service mercury --credential mercury-read-token --kind bearer_token
+   ah credentials add --service stripe --credential stripe-restricted-key --kind api_key --egress-host api.stripe.com
+   ah credentials add --service mercury --credential mercury-read-token --kind bearer_token --egress-host api.mercury.com
    ```
    Seals the secret under a fresh per-secret DEK wrapped by the user/org UMK,
-   recording the declared `scopes` and `allowed_egress_hosts`.
+   recording the `allowed_egress_hosts` given with `--egress-host` (repeatable;
+   each an exact host under the manifest rule above, never a wildcard) as the
+   payload's top-level `allowed_egress_hosts`. The broker releases the secret
+   only to the hosts in **both** that list and the connector manifest's
+   `[connector_policy] allowed_egress_hosts`; neither can widen the other, and a
+   static credential with no sealed list and no manifest list is never bound.
 2. **Interactive OAuth2 PKCE / Device-Code Acquisition (`oauth_subscription`):**
+
    ```text
-   ah credentials add --service quickbooks --credential qbo-oauth --kind oauth_subscription
-   ah credentials add --service hubspot --credential hubspot-oauth --kind oauth_subscription
-   ah credentials add --service docusign --credential docusign-oauth --kind oauth_subscription
+   ah credentials add --service quickbooks --credential qbo-oauth --kind oauth_subscription --client-id <ID>
+   ah credentials add --service hubspot --credential hubspot-oauth --kind oauth_subscription --client-id <ID>
+   ah credentials add --service salesforce --credential sf-oauth --kind oauth_subscription --client-id <ID> --egress-host acme.my.salesforce.com
    ```
-   Opens the provider's OAuth2 authorization screen (or prints the device-code
-   URL in a `tmux` credential split per operator policy), exchanges the authorization
-   code for an `{ access_token, refresh_token, expires_at, realm_id }` bundle, and
-   seals the bundle into the vault.
+
+   Opens the provider's OAuth2 authorization screen or prints a device code
+   (see [The operator prompt](#the-operator-prompt)), exchanges the grant for a
+   token set, and seals the **bundle** into the vault. The services are
+   `quickbooks`, `xero`, `hubspot`, `salesforce`, `google-workspace`,
+   `google-analytics` and `docusign`. There is no baked-in OAuth client: the
+   operator (or organization) registers an application with the provider and
+   passes its `--client-id` (and, for a confidential client,
+   `AH_OAUTH_CLIENT_SECRET`). `--oauth-flow pkce|device-code` chooses the flow
+   (default: PKCE when a browser is available, else device code; Xero,
+   HubSpot, QuickBooks and DocuSign offer no device grant), `--scope` replaces
+   the provider's read-only default scopes, `--redirect-port` fixes the loopback port for
+   providers that require the redirect URI to be registered exactly, and `--egress-host` adds the exact
+   API host of a per-tenant provider (required for Salesforce and DocuSign,
+   whose API host is the tenant's, never a wildcard). A bundle obtained
+   elsewhere can be imported as JSON with `ah credentials import --service …
+--secret-file`; a bare token for one of these services is refused, because
+   it could be neither refreshed nor brokered.
+
+   **The sealed bundle.** The payload keeps the EX1 shape: `secret` is the
+   **access token** (what a reader that knows only service credentials sees: the
+   least powerful token), and the sibling `oauth` object holds everything else:
+
+   | `oauth` field                               | Meaning                                                                                             |
+   | ------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+   | `schema`                                    | `ah.service_credential.oauth.v1`.                                                                   |
+   | `refresh_token`                             | The refresh token, when the provider granted offline access. Never leaves the vault and the broker. |
+   | `expires_at`                                | Access-token expiry, Unix seconds.                                                                  |
+   | `allowed_egress_hosts`                      | Exact hosts the access token may be sent to: the provider's API hosts plus any `--egress-host`.     |
+   | `token_url`                                 | The issuer's token endpoint (`https`); used to refresh, and only to the provider's token host.      |
+   | `client_id`, `client_secret`, `client_auth` | The OAuth application and how it authenticates (`body` or `basic`).                                 |
+   | `scopes`, `realm_id`                        | Granted scopes; QuickBooks' company id from the redirect.                                           |
+
+   The provider endpoints, default scopes and default API hosts are configuration
+   (`service_oauth::PROFILES`) taken from each provider's public documentation.
+   They have **not** been exercised against the live providers: that needs a
+   registered OAuth application per provider, which is a human step. One known
+   limit to check first: Google's device grant accepts only a short list of
+   scopes for limited-input devices, which does not include the read-only Drive,
+   Docs or Analytics defaults, so `--oauth-flow device-code` for the Google
+   services is expected to be refused by the issuer until a permitted scope set
+   is chosen; use PKCE.
+
 3. **Out-of-Process Refresh & Destination-Locked Injection:**
    At session launch, when the session trust class is `third_party_no_store` (or
    when `broker_only = true` is set on the connector), the agent sandbox receives
    a synthetic broker placeholder token (`ah_broker_ref:<svc>:<cred>`), never the
-   real secret. `crates/ah-credential-broker/src/destination.rs` substitutes the
-   real bearer/API token (refreshing expired OAuth2 access tokens automatically)
+   real secret. The broker's relay (`crates/ah-credential-broker/src/relay.rs`,
+   with the destination rules in `destination.rs`) substitutes the real
+   bearer/API token (refreshing expired OAuth2 access tokens automatically)
    **only** on outbound TLS requests whose SNI and HTTP `Host` header match the
    connector's `allowed_egress_hosts`.
+
+#### Destination lock
+
+A request is released a credential only when **all** of these hold, checked in
+this order (an earlier failure is the one reported), before the secret is read
+and before any token refresh:
+
+1. **SNI and `Host` agree and name an allowlisted host.** Both must be present,
+   there must be exactly one `Host` (or `:authority`), and after normalization
+   they must be equal and a member of the policy's exact-host list. A request
+   that dials one host and names another in either field is refused in both
+   directions. An absolute-form request target must name the same host.
+2. **Normalization is narrow and fail-closed.** Comparison is over ASCII only:
+   a non-ASCII host (including every IDN U-label look-alike) is refused, not
+   converted; an `xn--` label is an opaque ASCII label and equals nothing but
+   itself. DNS case-insensitivity (RFC 4343) is honoured (`API.Stripe.COM` is
+   `api.stripe.com`), surrounding whitespace around the `Host` value is not part
+   of it, and `:443` may be written. A **trailing dot is refused** (RFC 6066 §3
+   forbids it in SNI, and `host.` is a different DNS name some servers route to
+   a default virtual host). Any other port, userinfo (`a@b`), IP literal,
+   backslash, whitespace, control byte, `%`, wildcard or empty label is refused.
+3. **Placeholders are substituted in header values only.** A placeholder in the
+   request target, in a header name or in the body is refused
+   (`broker_ref_outside_header_values`): substituting into a URL puts the secret
+   in every access log, and into a body in whatever the API echoes back.
+   Detection is case-insensitive and conservative: `AH_BROKER_REF:` is refused
+   rather than ignored. A placeholder naming no binding, a malformed one, more
+   than 16 per request, and a secret containing CR/LF/NUL are all refused. When
+   a request names several placeholders, **every** one must be releasable.
+4. **Redirects do not carry the credential off the host.** A `Location` is
+   followed only when it is relative or names exactly the host the credential
+   was released to (same normalization, same port rule, `https` only), for at
+   most two hops, each compared with the origin and not with its predecessor.
+   `https:evil.example`, `//evil.example`, `https://a@b`, backslash and tab
+   tricks are refused. A redirect to a sibling host, even an allowlisted one, is
+   refused: the credential was released for one host.
+5. **The refresh is destination-locked too.** The refresh token is sent only to
+   the issuer's token endpoint (`https`, default port, a host the connector's
+   token-host list names), never to an API host; a debug build additionally
+   accepts a loopback `http` issuer so tests can run a local mock, a release
+   build never does.
+
+Refresh: when the access token is within 60 seconds of `expires_at` (or absent),
+the relay calls the token service once, replaces the access token, adopts a
+rotated refresh token if one is issued, assumes a one-hour lifetime if the
+answer states none, and asks the token service to store the new set (the CLI
+re-seals it into the vault). A failed refresh refuses the request (the stale
+token is **not** released), and is not retried for 5 seconds. A failure to store
+is reported to the caller but the new tokens stay in memory, because a rotated
+refresh token is the only live one. No issuer error body is ever carried into an
+error or log: it can echo the request.
+
+#### The operator prompt
+
+An OAuth sign-in needs a human, and an agent can start the command. The
+discipline is the operator's tmux credential rule: a command that needs the
+operator's interactive credentials is never run from the agent's own
+non-interactive shell and never answered through chat; it is handed to the
+operator in a `tmux` split of the agent's own window, and outside `tmux` the
+operator is asked to run it themselves (in Claude Code by typing
+`! <command>`). The operator keeps that rule in their dotfiles
+(`docs/operator-credentials-in-tmux.md`, with `fleet-campaign ask-creds` as the
+split helper); this repository carries no copy, so the product behaviour is
+stated here. The rules (`service_oauth::plan_operator_prompt`), decided before
+any network call:
+
+1. **A terminal is attached to stdin:** the flow runs inline, also inside tmux.
+   The prompt (authorization URL, device user code) is written to **stderr**,
+   never stdout, which is the result channel an agent's tool captures and
+   `--json` consumers parse.
+2. **No terminal, `$TMUX` set** (the command was started by an agent or script
+   inside the operator's tmux session): the command **does not start and does
+   not wait**. It exits non-zero with `operator_prompt_required_tmux`, naming
+   the one command the operator runs in a new split of their own window
+   (`tmux split-window -h -t $TMUX_PANE '…'`). The credential prompt, the
+   browser and the vault passphrase prompt then happen in the operator's pane,
+   not the agent's, and the agent's tool call is never left blocked on a prompt
+   nobody can see.
+3. **No terminal and no tmux:** `operator_prompt_required`, with the command.
+
+The refusal text carries the flags but never a secret (a confidential
+client's secret is named as `AH_OAUTH_CLIENT_SECRET`, to be exported in the new
+pane, not repeated). The flag values were chosen by whoever started the
+command, so every word of the command the operator is told to run is
+shell-quoted, and the whole command is quoted again as the one argument
+`tmux split-window` takes.
+
+#### Delivered by M2, and what is not
+
+Delivered: the bundle and its sealing; the PKCE and device flows; the operator
+prompt rules; the broker's destination lock, placeholder substitution, refresh
+and re-sealing (as the library `ah-credential-broker` exposes); the shield
+registry below (as the library `ah-active-proxy` exposes).
+
+**Not delivered, and not claimed.** Each item is outside the M2 deliverables as
+written (they name `destination.rs`, `relay.rs`, `escape.rs` and the registry in
+`crates/ah-active-proxy/`), and none has an owning milestone yet:
+
+1. _Launch materialization._ Putting `ah_broker_ref:<svc>:<cred>` into the
+   sandbox's environment and honouring `broker_only` is the EX4 launch path
+   (`extras_launch.rs`) and is unchanged. Today EX4 resolves an
+   `ah-extra-credential:<name>` placeholder to the sealed payload's `secret`
+   field, which for an OAuth bundle is the **access token**: a launched session
+   receives the real access token (it never receives the refresh token, which
+   stays in the vault), and nothing refreshes it. Until the brokered path
+   exists the destination lock protects no running session.
+2. _The broker process._ No process terminates TLS for a SaaS host and calls
+   `ConnectorRelay::substitute` with the `ObservedEgress` it extracts. The
+   existing out-of-uid broker (`llm-api-proxy`'s `credential_broker.rs`) serves
+   the four LLM provider hosts through the closed `validate_destination`
+   allowlist only. Items 1 and 2 are one piece of work: a placeholder in the
+   sandbox is useful only once a process substitutes it.
+3. _Live shielding._ `ah-active-proxy` is not yet linked by `llm-api-proxy`
+   (Active Proxy M3 and later), whose own detectors (`pattern_backstop.rs`)
+   run in the live request path. Applying a connector's `shield_patterns` there
+   needs a configuration surface (connector policy to proxy session) that no
+   spec defines. The registry and tokenizer are what the Tool Gateway (M3) and
+   that integration apply.
+4. _The per-tenant host template_ `${options.<key>}` (M5); until then
+   `--egress-host` records the exact tenant host.
+5. _Live provider verification_ needs a registered OAuth application per provider.
+
+These are recorded in the milestone file.
 
 ### Outbound Secret Shielding for Department Data
 
 When department agents ingest financial statements, CRM contacts, or legal
-contracts, `crates/ah-active-proxy/` applies the connector's `shield_patterns`
-([Outbound Secret Shielding](Outbound-Secret-Shielding.md)):
+contracts, `crates/ah-active-proxy/src/shield` applies the connector's
+`shield_patterns` ([Outbound Secret Shielding](Outbound-Secret-Shielding.md)).
+The registry is closed and **fails closed**: a manifest naming a pattern
+outside it is refused when the patterns are applied, never ignored.
 
-- **Finance Shielding:** Bank account and routing numbers, IBAN/SWIFT codes,
-  taxpayer IDs (EIN/SSN/VAT), and vendor wire instructions are replaced with
-  deterministic format-preserving placeholders (`<AH_BANK_ACCT_01>`,
-  `<AH_TAX_ID_01>`) before prompts reach the LLM provider.
-- **Marketing & CRM Shielding:** Customer email addresses, phone numbers, and
-  non-public deal contact PII are tokenized (`<AH_CRM_CONTACT_042>`) while
-  preserving company names, lifecycle stages, and aggregate funnel metrics so the
-  model can reason about pipeline velocity without exposing raw PII.
-- **Legal Shielding:** Counterparty signatory PII and redlined liability cap
-  numbers (when configured with `shield_pricing_terms = true`) are tokenized on
-  untrusted model routes.
+| Pattern                  | Detects                                                                                                                                                                                                                                                                                         | Precision / recall trade-off                                                                                                                                                                                                                                                                 |
+| ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `iban`                   | IBANs, electronic or grouped by four.                                                                                                                                                                                                                                                           | ISO 13616 registry country and length **and** the MOD 97-10 check (check digits 02-98): a random identifier matches with probability about 1/97 after the structural filters. A country added to the registry later is a false negative until the table is extended.                         |
+| `routing_number`         | US ABA routing numbers (nine digits).                                                                                                                                                                                                                                                           | Federal Reserve routing-symbol range **and** the 3-7-1 checksum, no context required; about 4% of unlabelled nine-digit numbers pass, and are tokenized. Accepted: a routing number next to an account number is what payment fraud needs.                                                   |
+| `tax_id_ein_ssn`         | EIN (`dd-ddddddd`, valid campus prefix), SSN/ITIN (`ddd-dd-dddd`, SSA/IRS structure rules), and a bare nine-digit number **only** after a label (`EIN`, `SSN`, `TIN`, `tax id`, `social security`, …).                                                                                          | No checksum exists for EIN/SSN, so format alone is accepted for the formatted shapes (a part number shaped `12-3456789` is tokenized); an unlabelled bare SSN is missed. VAT and non-US tax ids are not covered.                                                                             |
+| `stripe_live_key`        | `sk_live_…`, `rk_live_…` (restricted) and `whsec_…` webhook secrets.                                                                                                                                                                                                                            | Live-mode secrets only, body of at least 20 (24) alphanumerics, so the documentation literal `sk_live_` and short strings are not matched. Test-mode and publishable keys are public or harmless and are not matched.                                                                        |
+| `crm_contact_pii`        | Email addresses, phone numbers, and structured contact fields (`firstname`, `lastname`, `email`, `phone`, `address`, …) in JSON tool output (a value under such a key is shielded whatever its JSON type: string, number, or each element of an array; object keys themselves are not scanned). | Emails: ASCII addr-spec with a valid domain (internationalized addresses are missed). Phones: only `+` followed by 8-15 digits, or North American `(ddd) ddd-dddd` / `ddd-ddd-dddd`; a bare digit run is never a phone. Company names, lifecycle stages and aggregate metrics are untouched. |
+| `contract_signatory_pii` | Signatory names in signature blocks (`By:`, `/s/`, `Signed by:`, `Authorized Signatory:`, and `Name:` near a block cue), and structured signer fields (`signerName`, …).                                                                                                                        | A name has no checksum: heuristic. Two to five name tokens, capitalised or all-caps, no corporate suffix; titles are not tokenized. Structured fields are exact; free text is best effort.                                                                                                   |
+
+Coverage boundaries, stated so they are not assumed: bank **account** numbers
+that are not IBANs, SWIFT/BIC codes, VAT numbers, wire instructions and
+contract dollar figures (`shield_pricing_terms`) have no pattern in the
+registry and are not shielded by M2. A connector that handles them must not
+claim shielding for them.
+
+- **Tokens are the engine's, not typed.** A value becomes the neutral
+  `[AH_TKN_<12 hex>]` token of the Outbound Secret Shielding engine: unique per
+  value, stable for the session, not derived from the value, and carrying no
+  sensitive-type word (a typed placeholder such as `<AH_BANK_ACCT_01>` names the
+  data class to the provider and can provoke a refusal, which is why the
+  engine's design excludes it). The model still reasons about _which_ contact
+  or account by token identity.
+- **Reversible only where the trust class allows.** In a trusted-local session
+  the response path restores the original bytes. In a `third_party_no_store`
+  session rehydration is absent by type: the restoring method requires the
+  `TrustedLocalWitness` that class cannot obtain, and the runtime-dispatch
+  helper returns a typed refusal. Values then resolve only inside the egress
+  broker at the moment of use.
+- **Bounded and fail-closed.** A body above 8 MiB, or JSON nested deeper than
+  128 levels, is refused with a typed error rather than forwarded unscanned.
+  Real values are held only in zeroize-on-drop buffers; the value-to-token index
+  is keyed by a keyed hash, and `Debug` shows counts only.
+- **Reporting carries no value.** Counts are per pattern, and the audit id is the
+  static `pattern:<name>` (Outbound Secret Shielding § Security and audit).
 
 ## Read-Only Default vs. Write-Gated Tool Policies
 
@@ -280,14 +578,21 @@ classification in `[connector_policy]`:
    `departments/legal/msas/`) so `@coordinator` and `@spec-index` can index them.
 2. **`write_gated_tools` (Intercepted → Approval Proposal):**
    Tools that mutate external state or send outward communications are
-   **structurally blocked from direct execution**. When an agent invokes a tool
-   listed in `write_gated_tools`:
-   - The Connector Tool Gateway (`crates/ah-cli/src/extras/` and
-     `crates/ah-rest-server/`) validates the tool arguments against the schema.
+   **structurally blocked from direct execution** through the connector's MCP
+   server (see [The interceptor](#the-interceptor) for what that does not yet
+   cover). When an agent invokes a tool listed in `write_gated_tools`:
+   - The Connector Tool Gateway (`crates/ah-cli/src/extras/gateway.rs` and
+     `crates/ah-rest-server/src/handlers/proposals.rs`) checks the tool call: it
+     must be a write-gated tool of the connector (re-evaluated by the server from
+     its own Extension store, never from the request), its arguments a JSON
+     object of at most 256 KiB, and, when the rule has an `amount_field`, the
+     field a JSON number (see [Approval Proposals](#approval-proposals)). The
+     tool's own input schema is not applied here: it is the connector's, and the
+     connector validates the call when an approval executes it.
    - It writes a deterministic Markdown proposal artifact into the configured
      `artifact_dir` (e.g., `departments/finance/outbox/refunds/prop_01J...md`)
-     containing the exact API payload, a human-readable summary/diff, the
-     requesting session ID, and the cited supporting documents.
+     containing the exact API payload, a human-readable summary, the requesting
+     session ID, and the cited supporting documents.
    - It evaluates `OrgContext::escalation_chain(approval_category)`
      (`spend.approve`, `publication.approve`, or `legal.approve`) and
      `OrgContext::spend_envelope` (when `amount_field` is present).
@@ -303,6 +608,331 @@ classification in `[connector_policy]`:
    High-risk irreversible operations (initiating bank wires, deleting production
    accounts, bulk-purging CRM contacts) are rejected at the Tool Gateway regardless
    of role grants.
+
+**A tool no tier lists fails closed.** The tiers are the consent boundary, so a
+tool the policy does not classify has no consent rule and is refused exactly like
+a forbidden one (a connector updated to expose a new write tool is blocked, not
+open, until its policy classifies it). Tool names are compared whole: a prefix, a
+different case or a trailing space matches nothing. With `forbidden_tools =
+["*"]` every tool not in `read_only_tools` is refused. The decision is the pure
+`ah_extensions::capability::evaluate_connector_tool`; where an unvalidated policy
+lists a tool in two tiers, forbidden wins.
+
+### The interceptor
+
+✓ The gateway is a stdio MCP proxy, `ah extensions connector-gateway --extension
+<NAME> -- <connector MCP server command>`
+([CLI](CLI/proposals.md#ah-extensions-connector-gateway)). The launch path wraps
+every connector's declared stdio MCP server in it (`ah` launches, and the
+server's task materialization), so the agent's MCP route to the connector always
+passes the policy:
+
+- a read-only `tools/call` is forwarded to the real server and runs;
+- a write-gated one is **not forwarded**: the gateway asks the server to hold it
+  (`POST /api/v1/proposals`) and answers the agent with the `proposal_queued`
+  result (an MCP tool result, `isError: false`);
+- a forbidden or unclassified one is refused with an MCP tool error
+  (`isError: true`); the real server never sees it.
+
+The proxy forwards its own canonical re-serialization of each message it parsed,
+never the original bytes, so a message that two JSON parsers would read
+differently (a duplicate `"method"` key) cannot pass as something else; a line
+that is not JSON is refused, a batch containing a `tools/call` is refused, and a
+`tools/call` without an id is dropped. A connector that declares an `http` or
+`sse` MCP server cannot be proxied, so launching it is **refused** rather than
+left direct. `tools/list` is not rewritten: a forbidden tool stays listed and is
+refused when called. When a launch cannot name an `ah` executable to run the
+gateway (a server binary shipped without `ah`), it is refused too
+(`AH_CONNECTOR_GATEWAY_EXE` names one explicitly).
+
+The line limit (16 MiB) is enforced **while a line is read**: a longer line is
+consumed to its end without being buffered, answered with a JSON-RPC error and
+not forwarded. A line that is not UTF-8 is answered with a parse error for that
+line; the proxy goes on with the next one. Both launch paths pass the launch's
+session id, when it has one, as `--session`; the gateway passes no workspace, so
+every proposal it holds is bound to that session ("Which workspace" below). A
+launch that would start a connector with write-gated tools without a session id
+is refused, and a gateway started without `--session` refuses every write-gated
+call with a tool error (nothing is held or run).
+
+**What the gateway binds today, and what it does not.** The gateway is the only
+**MCP** route from the agent to a connector: the agent's MCP client reaches the
+connector's tools through the proxy and nothing else. It is not yet a boundary
+around the connector's **credential**. Until the broker placeholders and the
+broker process exist (["Delivered by M2, and what is
+not"](#delivered-by-m2-and-what-is-not), items 1 and 2; owned by M7), a launch
+resolves every credential an Extension declares to its cleartext secret in the
+sandbox (an environment variable, a file or a keychain entry), and the
+connector's MCP server keeps that environment. A process in the sandbox that
+reads the secret could therefore call the SaaS API directly (the connector's
+egress lock is not active in a running session either), and the write gate
+would not see that call.
+
+**Write-gated connectors with credentials are refused until M7.** So that the
+write gate is never decorative, both launch paths (`ah` launches and the
+server's task materialization) refuse, before anything is translated, written
+or injected, a launch that includes a connector whose `[connector_policy]` has
+`write_gated_tools` and whose manifest declares any `[[credentials]]` entry. The
+error names the connector and the credential and says why (the secret would
+reach the sandbox in cleartext; refused until credential brokering, M7). A
+connector with only read-only and forbidden tools, or with write-gated tools and
+no declared credential, launches as before; for a read-only connector the
+cleartext credential reaches only tools that cannot change external state
+through the gateway, and the residual risk of a process using it directly is
+M7's. M7 lifts the refusal once the credential no longer enters the sandbox.
+_(Amended in M3; approved 2026-11-08 by operator, relayed by fm-mgr: decision
+C.)_
+
+### Approval Proposals
+
+A held call is a **proposal**, `prop_<ULID>` (a 48-bit time and 80 random bits,
+so ids sort by creation and cannot be guessed).
+
+**The artifact** `<artifact_dir>/prop_<ULID>.md` is the human-readable view: a
+first-line marker (`<!-- ah-proposal v1 id=... -->`), a field table (proposal,
+connector and department, tool, approval category, amount and the field it came
+from, requesting session, creation time, idempotency key), the summary (one
+deterministic sentence: the tool, the connector, the argument count and the
+amount), the **exact payload** as a JSON block, the approval routing, and the
+cited supporting documents. Every value is a code span or sits inside a fence
+longer than any backtick run it contains, so an argument cannot inject Markdown
+structure into the page an approver reads. It holds the call's own arguments (the
+spec's "exact API payload") and nothing else the agent did not put there: the
+gateway never holds a credential. The write is confined to the requesting
+session's workspace ("Which workspace" below) through a held directory handle (a
+manifest's `artifact_dir`, or a symlink an agent plants in the outbox, that leads
+outside it is refused, not followed).
+The write is atomic (a temporary file published with a hard link, so a reader
+sees no artifact or a whole one and a name is never overwritten), and a proposal
+the server cannot record in its proposal store removes it. `## Decision`, `## Escalation` and `## Execution receipt`
+sections are **appended** (a single write and an `fsync`) through **one** handle:
+opened without following a symlink and without blocking (a FIFO at the name is
+refused, never waited on), checked to be a regular file with a single link whose
+first line is this proposal's marker, and appended to on that same handle, so
+replacing the name between the check and the write changes nothing. An approval
+appends the decision and the receipt **after** the effect has run and its
+outcome is in the proposal store, and an append that fails or takes longer than five
+seconds is logged: nothing done to the artifact can delay, fail or wrongly record an
+approved effect.
+
+**Which workspace.** A proposal belongs to the session that made it, and the
+**server**, not the caller, decides which workspace that is.
+`POST /api/v1/proposals` requires a `session_id` naming a session the server
+knows in the caller's tenant that has not ended; the proposal's workspace is the
+one the server recorded for that session (for a daemon task, the workspace its
+executor provisioned; for a direct launch, the directory `ah <agent>` registered
+with the local daemon before the agent started), and that workspace's merged
+`[org]` configuration routes it. The request carries no workspace, and a
+workspace field a caller sends anyway is ignored. A blank `session_id` is `400`;
+an unknown or ended session is `403`; a session that recorded no workspace, or
+one that no longer exists as a directory, is `422`. None of these answers names
+a path, so the endpoint is no probe of the server's filesystem, and none writes
+anything. A launch with no session id cannot hold a write-gated call at all, so
+both launch paths refuse to start a connector with write-gated tools without one
+(the gateway itself, run by hand without `--session`, refuses each write-gated
+call). The session is still the caller's claim: any process that reaches the
+daemon and knows a live session's id can hold a proposal in that session's
+workspace, routed by that workspace's org, which is the session's own and which
+it cannot redirect elsewhere. _(Amended in M3; approved 2026-11-08 by operator,
+relayed by fm-mgr: decision B.)_
+
+**The proposal store is what runs.** The workspace is writable by the
+requesting agent, so the artifact cannot be authoritative: an agent that edited
+its pending proposal's payload after the approver was notified would change what
+is approved. The server therefore records every proposal in its own database
+(`ah-local-db`, both backends; operator decision A of 2026-11-08), and an
+approval executes the call recorded there:
+
+- `connector_proposals` holds one row per proposal, keyed by its id (also the
+  effect's idempotency key) and scoped by `org_id` (the caller's organization;
+  the default tenant on a single-operator server): the whole proposal as a
+  versioned JSON document (the exact call, its routing, the decision, the
+  escalations and the execution state with its receipt), and beside it the
+  decision state, the effect state and the live claim's token as columns, with
+  a `revision` every write advances. The database refuses a claim token without
+  an `executing` effect and an `executing` effect without one.
+- `connector_proposal_effects` is the proposal's **effect log**: one row per
+  execution claim (its token, when it was taken, its lease) completed with the
+  claim's outcome (`executed`, `failed` or `ambiguous`, and the receipt or the
+  reason as JSON) when its executor records one.
+- Every change is a **compare-and-swap** on `revision`: a transition (a
+  decision, an escalation, a claim) is applied to the proposal as read and
+  written only if no other writer changed it since; otherwise it is applied
+  again to what that writer left. A transition that takes an execution claim
+  writes its effect-log row in the same transaction. An outcome is written
+  only while the row's live claim is still the executor's own
+  (`claim_token = ?` in the database as well as in the record); the outcome of
+  an executor whose claim was taken over changes nothing but its own
+  effect-log row, where it is kept marked `superseded`.
+- A proposal that cannot be recorded is not held: the artifact the hold wrote
+  is removed and the call is refused. The proposal is recorded before any
+  notification is published or the agent is answered.
+- A restarted server reads every proposal, claim and outcome back; nothing is
+  kept only in memory. A claim whose executor stopped stays `executing` until
+  its lease lapses, and approving again then recovers the effect by the rules
+  in "Execution" below.
+
+The database replaces the per-proposal JSON ledger files M3's first batch kept
+in `connector-proposals/`; that directory remains, holding only the approver
+credential ("Who may decide" below). It is in the set every sandbox hides
+(`ah_domain_types::agent_harbor_state`), and a sandbox can hide only what
+exists when it starts, so **only the directory's owner creates it**,
+owner-only and with the approver credential inside, before any session can
+launch: the daemon when it starts (any server whose configuration names the
+directory does the same when it is built), and **every launcher before it builds
+any sandbox, whether or not the launch has a connector** (`ah agent start`,
+which the daemon's tasks also run, and `ah sandbox run`, which sandbox jobs and
+execution sessions run); the launch is refused if it cannot. A sandbox that
+started before the directory existed could otherwise create it and an approver
+credential of its own, and its owner cannot tell a credential it wrote from one
+another process of the same user wrote, so it would adopt it. As a backstop for
+sandboxes built elsewhere, the Linux sandbox itself creates the daemon's empty
+`connector-proposals/` (owner-only) before it forks, so the directory it hides
+always exists; the owner then writes the credential inside, where no running
+sandbox can see it. Request handling never creates the directory or the
+credential, so a requesting agent can never be the one that creates them; a
+request against a missing directory fails closed (holding a proposal is
+refused, as is a decision). Opening the directory refuses one that is a
+symbolic link, is owned by another user than the server's, or is accessible to
+other users. _(Amended in M3; approved 2026-11-08 by operator, relayed by
+fm-mgr. The proposal store replaced the ledger files in M3's second batch:
+approved 2026-11-08 by operator, relayed by fm-mgr, decision A.)_
+
+**Hosted row-level security.** Proposals are a single-operator feature (below,
+"Scope"), so no hosted serving path reads or writes either table. Both are
+class U in [Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#classes),
+the class of every other single-operator table: `ah-migrate` converges each to
+the forced tenant floor on `org_id` (row-level security enabled and forced, the
+signed-organization `ah_tenant_isolation` policy and the gated
+`ah_maintenance_read` policy) with no request, worker or delivery-worker
+authority at all, and the real-hosted boot posture check refuses a server whose
+catalog has drifted from that. A hosted accessor would get "permission
+denied", not another organization's rows, until it is designed, signed and
+granted; and beneath the missing grant the floor itself keeps organizations
+apart (`hosted_connector_proposals_are_unserved_and_tenant_floored`). The
+single-operator store does not run in a signed tenant transaction: it scopes
+every statement to its organization with `org_id = ?`.
+_(Specified in M3; approved 2026-11-08 by operator, relayed by fm-mgr:
+decision A.)_
+
+**Amounts.** With an `amount_field` (`$.amount_usd`) the field must be a JSON
+**number** between 0 and 10^12 in the arguments: a missing field, `null`, a
+string (`"150"`), a boolean, a negative or non-finite number refuses the call
+(nothing is written, nothing recorded). The amount is in USD, as the field's name
+says.
+
+**Routing.** `OrgContext::escalation_levels(category)` gives the chain as an
+ordered list of levels, each a role and the people holding it. With an amount, a
+person _covers_ it when their spend envelope does (`MonthlyUsd::covers`, the
+per-request ceiling: [Organizational Context](Organizational-Context.md#escalation-and-spend-envelope-consumption)
+defers cumulative tracking, and no second spend engine is built here), and a role
+nobody holds yet covers it when its own `[spend]` envelope does. The proposal is
+routed to the **first level with an approver who covers it**: an amount over the
+first role's envelope goes straight to the next level instead of waiting on
+someone who could not approve it. A category with no chain routes to the people
+holding its grant. The route is recorded (`routing.outcome`: `unrestricted` for a
+solo workspace, `routed`, `envelope_exhausted` when people exist but no envelope
+covers the amount, `no_approver`); in the last two the proposal is still held and
+the people the chain names are told, and nobody can approve it until the org
+changes (rejecting still works).
+
+**The notification.** One `DraftApproval` notice per covering person with an
+account (`ah_user_ids`); a person with no account, and a role nobody holds, is
+notified by role; a solo workspace by the fixed `session_approver` role. The
+notice carries the proposal id, tool, category, amount, department, artifact
+path and the whole chain, is correlated by the proposal id, and has a stable
+idempotency key per proposal, level and recipient. Its trust is `external`: the
+payload is the agent's. It is published through the server's notification router
+(the same seam the moderated-driving queue uses); with no notification store (the
+OSS default) the proposal is still listed and decidable, and nothing is pushed.
+
+**Who may decide.** Authorization is checked against the org context **as it is
+at decision time**. A person in the category's chain, or holding its grant, may
+approve or reject; approving a proposal with an amount also needs the person's
+own envelope to cover it; rejecting needs no envelope (declining a spend is not a
+spend). A principal bound to nobody decides nothing in a restricted org. A solo
+workspace (no `[org]` sections) is unrestricted, and so is the **local owner**: an
+unauthenticated caller on the single-user default tenant **that presents the
+local approver credential**. Unauthenticated alone is not the owner, because the
+requesting agent reaches the same API unauthenticated and the write gate exists
+to stop it performing the effect itself. The credential is `approver.token` in
+the connector proposal directory (owner-only, 244 random bits, never
+overwritten), created with the directory by its owner before any session can
+launch (see "The proposal store is what runs"), never by a request: the check only reads it, and with no
+credential on disk nothing an unauthenticated caller sends matches. It is sent
+as the `X-AH-Proposal-Approver` header and compared in constant time.
+`ah proposals approve|reject` reads it (never creates it) from the connector
+proposal directory beside the database of this machine's running daemon, as the daemon's
+PID file advertises it, and sends it **only to that daemon**, never to another
+server; aimed at this daemon with no credential readable, the command fails and
+says so. The directory is hidden from every sandbox, so a sandboxed agent
+can neither read the credential nor, through `ah`, present it. A decision from
+an unauthenticated caller without it is `403` and changes nothing; a signed-in
+principal is checked against the org chain as above and needs no credential. A
+malformed org configuration refuses the decision, and holding a proposal (`422`),
+fail closed; the configuration's error is logged by the server and not returned
+to the caller, who on `POST /api/v1/proposals` is the requesting agent.
+_(Amended in M3; approved 2026-11-08 by operator, relayed by fm-mgr.)_
+
+**Escalation, not approval.** An approval over the caller's envelope is refused
+(`403`), recorded on the proposal (`escalations[]` and an `## Escalation`
+section) and a `DraftApproval` notice goes to the next chain level whose envelope
+covers the amount. Repeated attempts by one person record once.
+
+**Execution.** Approval is one compare-and-swap transition in the proposal store
+that both records the decision and **claims the effect**, so of two concurrent
+approvals exactly one wins and the other finds the proposal decided. The held call is then performed by
+the server's shared operation executor's integration-effect path
+(`crates/ah-rest-server/src/operation_effects.rs`, `Graph-Workflows.md` GW2): the
+operator registers an integration action under the **tool's name**
+(`[operations.integration-actions."stripe.refunds.create"]`; the action's URL is
+the connector's streamable-HTTP MCP endpoint), and the request is the MCP
+`tools/call` JSON-RPC with the proposal id as the idempotency key (the same on
+every attempt) in the action's idempotency header. A payload cannot choose its
+target or credential; redirects are never followed; an approval whose tool has no
+registered action is refused (`422`) before anything is claimed. A 2xx answer
+whose body reports a tool failure (a JSON-RPC `error`, or `isError: true`) is a
+failed effect, not a performed one. Outcomes:
+
+| Outcome             | Receipt `outcome`  | State                                      |
+| ------------------- | ------------------ | ------------------------------------------ |
+| 2xx, tool ok        | `effect_performed` | `executed`: the effect happened once       |
+| answered otherwise  | `execution_failed` | `failed`, not retryable, never re-sent     |
+| never connected     | `dispatch_failed`  | `failed`, retryable: approving again sends |
+| no answer           | -                  | recovered below, else `ambiguous`          |
+| `502`, `503`, `504` | -                  | recovered below, else `ambiguous`          |
+
+A lost answer is recovered only as the registration allows: re-sent under the same
+key to an `idempotent` receiver (at most three sends), or looked up through its
+`reconcile-url` and, if it did not happen, sent again; otherwise the effect is
+`ambiguous` and **is not re-sent**, because that could do it twice. Approving an
+approved proposal again resumes only an unfinished effect (a send that never left,
+an ambiguous or a lapsed claim, which goes through the same recovery rules first);
+an **executed** proposal refuses the replay (`409`) and nothing is sent.
+
+A `502`, `503` or `504` answer is a gateway's or proxy's, and does not show
+whether the connector behind it acted (the request may have been forwarded
+before it gave up), so it is treated as a lost answer, never as a definite
+failure.
+
+**The claim.** Each claim of an effect carries a random claim token and a
+**lease**: how long it is held before another approval may take it over. The
+lease is at least the executor's worst-case time to finish (the action's
+timeout for each of up to three sends, a reconciliation lookup after each and
+one before the first, plus a minute) and never under two minutes. Only the
+executor holding the current claim token can record the outcome: an executor
+that outlived its lease, whose claim a later approval took over, cannot
+overwrite what the newer claim records (its approval answers `409`, and its
+outcome is logged and kept, superseded, in its own effect-log row). _(Amended in M3; approved 2026-11-08 by operator, relayed by fm-mgr.)_
+
+**Scope.** Proposals are a single-operator feature (a multi-tenant server answers
+`404`): the integration action is the operator's own, with the operator's
+credentials. The executor path is the integration-effect function, not a task
+`integration` operation: a direct launch (`ah claude --with stripe-finance`) has
+no task to hold an operation. A proposal's durable record, and its effect's, is
+therefore the proposal store (`connector_proposals` and its effect log
+`connector_proposal_effects`), not `task_operations` (the GW2 operation log of
+task operations). _(Amended in M3: decision A.)_
 
 ## Catalog of Built-In Department SaaS Connectors
 
@@ -365,6 +995,57 @@ ah proposals approve <PROPOSAL_ID> [--note <TEXT>]
 ah proposals reject <PROPOSAL_ID> --note <REASON>
 ```
 
+### `--with` Selection
+
+✓ `--with <CONNECTOR>` is the existing per-launch `--with <EXTENSION>` of
+[Extensions](Extensions.md) (repeatable; `name[@version][:key=value,…]`), on
+every surface that takes it: `ah claude|codex|… --with`, `ah agent start
+--with`, `ah task create --with`, the REST `extras.with` of a task, and
+`ah workspace init --template … --with` (also `ah repo init --template`). All
+of them resolve a name through the same layered store (installed Extensions over
+the built-ins) and the same expansion
+(`ah_extensions::with_selection::expand_connector_selection`):
+
+1. **Expansion.** A requested `saas-connector` or `department-preset` Extension
+   brings its **transitive `depends_on` closure**: `--with finance-suite`
+   selects `finance-suite`, `stripe-finance`, `quickbooks-accounting`,
+   `mercury-brex-treasury` and the `accounting-operations` practice, and
+   whatever those depend on in turn. The result is deterministic (the requested
+   references in the order given, then dependencies depth first, each manifest's
+   `depends_on` in declaration order), deduplicated by Extension name (an
+   explicitly requested reference such as `stripe-finance@1.2.0` wins over the
+   bare dependency name) and cycle-safe (a name already visited is not expanded
+   again). `--with` of any other Extension is not expanded: its unmet
+   `depends_on` is still refused by the final enablement-resolution step.
+2. **Fail closed.** A name no store resolves, or a `depends_on` Extension of a
+   requested connector or preset that no store resolves, is refused **before
+   anything is materialized or any credential is injected**, with an error that
+   lists the known Extensions. There is no "ignore unknown connector" mode. At
+   most 64 `--with` entries are accepted per launch or task request (a larger
+   request is refused before any lookup), so an untrusted REST body cannot make
+   the expansion do unbounded work.
+   (`ah workspace init --with` keeps its one pre-existing allowance: a
+   connector the chosen template recommends but that is not installed yet is
+   recorded in `workspace_template.connectors` and not enabled.)
+3. **Then the ordinary pipeline.** The expanded set goes through the unchanged
+   enablement resolution: `--without` still removes a name and wins, the
+   disabled-state and paid-SKU clamps and the monotonic policy floor still
+   apply (a connector holds credentials and an MCP server, so a workspace file
+   cannot self-grant it), and the final step still refuses a preset whose
+   member was removed with `--without`.
+4. **Materialization.** The effective connector's skills, MCP servers and
+   credential declarations are materialized exactly as for any Extension.
+   ✓ The **tool gateway and proposals are enforced at launch** (M3): a connector's
+   stdio MCP server is launched behind `ah extensions connector-gateway`, and a
+   connector server that cannot be proxied (`http`/`sse`) refuses the launch. The
+   egress lock and secret shielding of the connector's policy are delivered by M2
+   as libraries and are not yet active in a running session (see "Delivered by M2,
+   and what is not").
+
+The connector and preset Extensions themselves are packaged by M4-M6; before
+that, `--with <connector>` works for any installed Extension of those
+categories.
+
 ### WebUI Surface
 
 1. **Marketplace & Settings → Department Connectors Tab:**
@@ -390,4 +1071,35 @@ ah proposals reject <PROPOSAL_ID> --note <REASON>
 - [Credentials Management](Credentials-Management.md) — `ah credentials add --service` vault storage and encryption
 - [Outbound Secret Shielding](Outbound-Secret-Shielding.md) — reversible PII/secret tokenization in the MITM proxy
 - [Trigger Bindings](Trigger-Bindings.md) — inbound webhook verification and polling cursors
+- [CLI: Proposals](CLI/proposals.md) and [REST: Proposals](REST-Service/API.md#proposals-write-gated-connector-tool-calls) — listing, showing, approving and rejecting held calls; the connector gateway
+- [Graph Workflows](Graph-Workflows.md) — the shared operation executor's integration-effect path an approval runs the held call through
 - [Accounting-Operations](../ah-lib/skills/Accounting-Operations.md) & [Marketing-Operations](../ah-lib/skills/Marketing-Operations.md) — department operating loops
+
+## Implementation
+
+Delivered so far (M0 to M3; the triggers and the
+packaged connectors are later milestones):
+
+- Manifest schema, validation and `--with` selection: [`crates/ah-extensions/src/schema.rs`](../crates/ah-extensions/src/schema.rs), [`crates/ah-extensions/src/with_selection.rs`](../crates/ah-extensions/src/with_selection.rs)
+- The exact-host rule shared by the manifest and the broker: [`crates/ah-domain-types/src/egress_host.rs`](../crates/ah-domain-types/src/egress_host.rs)
+- OAuth sign-in, the sealed bundle and the broker hand-off: [`crates/ah-cli/src/credentials/service_oauth.rs`](../crates/ah-cli/src/credentials/service_oauth.rs), [`crates/ah-cli/src/credentials/service_credentials.rs`](../crates/ah-cli/src/credentials/service_credentials.rs)
+- Destination lock: [`crates/ah-credential-broker/src/destination.rs`](../crates/ah-credential-broker/src/destination.rs); placeholder substitution and refresh: [`crates/ah-credential-broker/src/relay.rs`](../crates/ah-credential-broker/src/relay.rs)
+- Shield registry and tokenizer: [`crates/ah-active-proxy/src/shield/`](../crates/ah-active-proxy/src/shield/)
+- Tool-tier decision: [`crates/ah-extensions/src/capability.rs`](../crates/ah-extensions/src/capability.rs) (`evaluate_connector_tool`)
+- Proposals (artifact, approver credential directory, routing, authority, state machine): [`crates/ah-extensions/src/proposal/`](../crates/ah-extensions/src/proposal/); escalation levels: [`crates/ah-org-context/src/lib.rs`](../crates/ah-org-context/src/lib.rs) (`OrgContext::escalation_levels`)
+- The proposal store (both database backends): the tables and their compare-and-swap writes in [`crates/ah-local-db/src/connector_proposals.rs`](../crates/ah-local-db/src/connector_proposals.rs) and migration `20261113000900_connector_proposals`, the state machine over them in [`crates/ah-rest-server/src/proposal_store.rs`](../crates/ah-rest-server/src/proposal_store.rs); the hosted floor in `UNSERVED_TENANT_TABLES` ([`crates/ah-migrate/src/lib.rs`](../crates/ah-migrate/src/lib.rs)) and its boot check ([`crates/ah-rest-server/src/dependencies.rs`](../crates/ah-rest-server/src/dependencies.rs))
+- Gateway endpoint, proposal reads and approve/reject with execution: [`crates/ah-rest-server/src/handlers/proposals.rs`](../crates/ah-rest-server/src/handlers/proposals.rs); the shared effect executor: [`crates/ah-rest-server/src/operation_effects.rs`](../crates/ah-rest-server/src/operation_effects.rs)
+- The stdio interceptor and `ah proposals`: [`crates/ah-cli/src/extras/gateway.rs`](../crates/ah-cli/src/extras/gateway.rs), [`crates/ah-cli/src/proposals_cmd.rs`](../crates/ah-cli/src/proposals_cmd.rs); launch wiring: [`crates/ah-extensions/src/gateway_launch.rs`](../crates/ah-extensions/src/gateway_launch.rs)
+
+## Key Integration Tests
+
+- [`service_credentials.rs`](../crates/ah-cli/src/credentials/service_credentials.rs) `test_service_credential_oauth_bundle_seals_and_refreshes_in_broker`: PKCE sign-in against a loopback mock issuer, sealing, out-of-process refresh of an expired token with rotation re-sealed, and no refresh token in anything the sandbox is given
+- [`destination.rs`](../crates/ah-credential-broker/src/destination.rs) `test_egress_broker_refuses_credential_substitution_on_non_allowlisted_host`, and the SNI/Host, case, trailing-dot, punycode, userinfo and redirect tables beside it
+- [`escape.rs`](../crates/ah-credential-broker/src/escape.rs) `test_department_shield_patterns_tokenize_iban_ein_and_crm_pii`: department data is tokenized before the outbound LLM request and cannot be rehydrated in a `third_party_no_store` session
+- [`gateway.rs`](../crates/ah-cli/src/extras/gateway.rs) `test_connector_gateway_allows_read_only_and_rejects_forbidden_tools`: drives the production stdio proxy (`run_proxy`, which decides on `evaluate_connector_tool`) in front of a recording stdio connector. Read-only tools reach the connector and its answers (an error included) reach the agent unchanged; forbidden tools (Stripe payouts, transfers, account deletion, a treasury connector's catch-all) and unclassified names are refused and never reach it; a write-gated tool is held, not forwarded
+- [`lib.rs`](../crates/ah-org-context/src/lib.rs) `test_write_gated_tool_creates_proposal_artifact_and_routes_to_escalation_chain`: a held refund and a CMS post write their artifacts under `departments/<dept>/outbox/`, check the role spend envelope, escalate past an envelope to the next chain level and notify the chain, with the connector never called
+- [`workspace_cmd.rs`](../crates/ah-cli/src/workspace_cmd.rs) `test_approving_proposal_executes_effect_once_with_idempotency_receipt`: `ah proposals approve` executes the held call once under the proposal id, appends the receipt, and refuses a replay
+- [`connector_gateway_cli.rs`](../crates/ah-cli/tests/connector_gateway_cli.rs) `e2e_gateway_holds_write_calls_and_proposals_approve_runs_them_once`: the same through the `ah` binary, with the stdio gateway in front of a stand-in MCP server
+- [`connector_proposal_store.rs`](../crates/ah-rest-server/tests/connector_proposal_store.rs) `proposal_store_on_sqlite`, `proposal_store_on_postgres`: on both database backends, concurrent approvals claim an effect once, concurrent take-overs of a lapsed claim claim it once, a superseded executor's outcome is refused and kept in the effect log, and proposals and claims are read back after the database is reopened (with the storage-level [`connector_proposals.rs`](../crates/ah-local-db/tests/connector_proposals.rs) beneath it)
+- [`connector_proposals.rs`](../crates/ah-rest-server/tests/connector_proposals.rs) `a_claim_left_by_a_stopped_server_is_recovered_from_the_database_after_a_restart`: a server restarted over the database recovers a stopped server's claims, never re-sending an effect to a non-idempotent receiver
+- [`hosted_rls_boot.rs`](../crates/ah-rest-server/tests/hosted_rls_boot.rs) `hosted_connector_proposals_are_unserved_and_tenant_floored`: on hosted PostgreSQL the request login reaches neither table, the tenant floor keeps one organization's proposals from another's, and the boot refuses a drifted posture

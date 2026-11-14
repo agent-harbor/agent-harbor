@@ -7,11 +7,13 @@
 //! dismissal behavior, and explicit measurement modes. Later M12 milestones add
 //! the form, tray, and Tier-2 RPC integration.
 
+#[cfg(target_os = "linux")]
+use ah_process_output::ReliableOutput;
 use std::{
     env,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     future::Future,
-    path::PathBuf,
+    path::{Path, PathBuf},
     pin::Pin,
     process::Command,
     sync::{
@@ -64,14 +66,17 @@ pub use audio::{
     parse_audio_device_selection, wav_data_is_effectively_empty_or_silent,
 };
 pub use autostart::{
-    APP_ID, APP_NAME, AutostartAction, AutostartError, AutostartOutcome, AutostartPaths,
-    AutostartState, AutostartStatus, BACKGROUND_APP, CommandOutput, CommandRunner, CommandSpec,
-    LingerState, SYSTEMD_UNIT_NAME, StartScope, SystemCommandRunner, WINDOWS_RUN_KEY_PATH,
-    WINDOWS_RUN_VALUE_NAME, background_spec, background_spec_for_current_exe,
-    install_for_current_platform, install_linux, install_macos, install_windows,
-    render_linux_systemd_unit, render_macos_launchd_plist, render_windows_run_value,
-    status_for_current_platform, uninstall_for_current_platform, uninstall_linux, uninstall_macos,
-    uninstall_windows, windows_install_command, windows_uninstall_command,
+    APP_ID, APP_NAME, APPIMAGE_BACKGROUND_PROCESS_ARG, AutostartAction, AutostartError,
+    AutostartOutcome, AutostartPaths, AutostartState, AutostartStatus, BACKGROUND_APP,
+    CommandOutput, CommandRunner, CommandSpec, LingerState, PruneReport, SYSTEMD_UNIT_NAME,
+    StartScope, SystemCommandRunner, WINDOWS_RUN_KEY_PATH, WINDOWS_RUN_VALUE_NAME,
+    appimage_background_spec, appimage_extraction_dir, background_spec,
+    background_spec_for_current_exe, install_for_current_platform, install_linux, install_macos,
+    install_report_line, install_windows, prepare_appimage_extract_base,
+    prune_appimage_extractions, render_linux_systemd_unit, render_macos_launchd_plist,
+    render_windows_run_value, status_for_current_platform, uninstall_for_current_platform,
+    uninstall_linux, uninstall_macos, uninstall_windows, windows_install_command,
+    windows_uninstall_command,
 };
 pub use tray::{
     RgbaColor, TRAY_ICON_SIZE, TRAY_MENU_NEW_CHAT_ID, TRAY_MENU_NEW_TASK_ID, TRAY_MENU_OPEN_APP_ID,
@@ -237,10 +242,21 @@ pub enum Tier1Mode {
     PreviewNotification { link: String },
     /// Render every tray activity state into one PNG sprite sheet.
     CaptureTrayGallery { output: PathBuf },
-    /// Install per-user login autostart for this Tier-1 binary.
-    Install { binary_path: Option<PathBuf> },
+    /// Install per-user login autostart: for `binary_path` (default: this
+    /// executable), or for a packaged AppImage, `appimage`
+    /// ([`autostart::appimage_background_spec`]). At most one is set.
+    /// `extract_base`, only with `appimage`, is the private extraction base
+    /// of a GUI the AppImage runtime extracted (rule 6).
+    Install {
+        binary_path: Option<PathBuf>,
+        appimage: Option<PathBuf>,
+        extract_base: Option<PathBuf>,
+    },
     /// Remove per-user login autostart for this Tier-1 binary.
     Uninstall,
+    /// Print [`USAGE`] to stdout and exit successfully, without starting the
+    /// tray or hotkeys and without touching the login item.
+    Help,
 }
 
 type LaunchFuture = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
@@ -334,14 +350,135 @@ fn tray_settings_from_env_values(
     Ok(settings)
 }
 
+/// Command-line usage printed by `ah-background --help`.
+///
+/// This text documents [`Tier1Config::from_args_and_env`] and must stay in
+/// sync with it: add, rename or remove an argument there and change it here
+/// in the same commit. `usage_lists_every_accepted_argument` checks that every
+/// flag the parser accepts is mentioned.
+pub const USAGE: &str = "\
+Agent Harbor Background Process: the resident launcher that owns the tray
+icon and the global task-entry and voice shortcuts.
+
+Usage:
+  ah-background [OPTIONS]                  Run the launcher until quit
+  ah-background [OPTIONS] <DIAGNOSTIC>     Run one diagnostic mode instead
+  ah-background install [--binary <PATH>]  Register per-user login autostart
+                                           (default: this executable)
+  ah-background install --appimage <PATH> [--extract-base <DIR>]
+                                           Register <PATH> --background-process
+                                           for a packaged AppImage; with
+                                           --extract-base, one the runtime
+                                           extracts under <DIR>
+  install prints \"running: yes\" on stdout when the login supervisor runs
+  the registration afterwards, and \"running: no\" otherwise.
+  ah-background uninstall                  Remove per-user login autostart
+  ah-background -h | --help                Print this help and exit
+
+Shortcut options (global-hotkey syntax, e.g. Cmd+Shift+Space; the three
+shortcuts must be distinct):
+  --coding-hotkey <KEYS>, --hotkey <KEYS>
+      Coding-task launcher. Env: AH_BACKGROUND_CODING_HOTKEY, then
+      AH_BACKGROUND_HOTKEY. Default: Cmd+Shift+Space on macOS,
+      Super+Shift+Space elsewhere.
+  --chat-hotkey <KEYS>
+      Web-chat launcher. Env: AH_BACKGROUND_CHAT_HOTKEY. Default:
+      Cmd+Alt+Shift+Space on macOS, Super+Alt+Shift+Space elsewhere.
+  --hold-to-talk-hotkey <KEYS>
+      Hold-to-talk voice entry. Env: AH_BACKGROUND_HOLD_TO_TALK_HOTKEY.
+      Default: Cmd+Alt+Space on macOS, Super+Alt+Space elsewhere.
+
+Voice options (<BOOL> is true/false, yes/no, on/off or 1/0):
+  --always-on-audio[=<BOOL>]
+      Listen for the leader phrase continuously. Env:
+      AH_BACKGROUND_ALWAYS_ON_AUDIO. Default: off.
+  --voice-leader <WORD>
+      Leader word. Env: AH_BACKGROUND_VOICE_LEADER. Default: Harbor.
+  --voice-leader-suffix <WORD>
+      Word after the leader. Env: AH_BACKGROUND_VOICE_LEADER_SUFFIX.
+      Default: please.
+  --voice-silence-timeout-ms <MS>
+      Silence that ends a capture. Env:
+      AH_BACKGROUND_VOICE_SILENCE_TIMEOUT_MS. Default: 1500.
+  --voice-max-capture-seconds <SECONDS>
+      Longest capture. Env: AH_BACKGROUND_VOICE_MAX_CAPTURE_SECONDS.
+      Default: 120.
+  --voice-microphone-device <DEVICE>
+      default, id:<device-id> or name:<device-name>. Env:
+      AH_BACKGROUND_VOICE_MICROPHONE_DEVICE. Default: default.
+  --voice-save-audio[=<BOOL>], --no-voice-save-audio
+      Keep captured audio. Env: AH_BACKGROUND_VOICE_SAVE_AUDIO. Default: on.
+
+Tray options:
+  --tray-animation=<BOOL>, --no-tray-animation
+      Animate the tray icon. Env: AH_BACKGROUND_TRAY_ANIMATION. Default: on.
+  --tray-target-tokens-per-sec <RATE>
+      Target rate for activity grading; 0 turns grading off. Env:
+      AH_BACKGROUND_TRAY_TARGET_TOKENS_PER_SEC. Default: the daemon's.
+
+The shortcut, voice and tray options, --capture-visuals, install --binary,
+install --appimage and install --extract-base also accept --option=<VALUE>.
+The other diagnostic options take their value as the next argument only.
+
+Diagnostic modes (at most one):
+  --verify-hotkey-x11 [--verify-hotkey-x11-timeout-ms <MS>]
+      Synthesize the coding hotkey through X11 XTEST and wait for the
+      launcher to show. Default timeout: 5000 ms.
+  --measure-idle-cpu-seconds <SECONDS>
+      Run the hidden launcher and report its idle CPU usage.
+  --measure-audio-footprint-seconds <SECONDS>
+      Report the memory and CPU cost of the voice-entry wiring.
+  --measure-ttfp [--measure-ttfp-cycles <N>] [--measure-ttfp-timeout-ms <MS>]
+      Measure hotkey-to-first-frame latency. Defaults: 100 cycles, 5000 ms.
+  --capture-visuals <DIR>
+      Render the visual review matrix to PNG files in DIR.
+  --capture-tray-gallery <PNG>
+      Render every tray activity state into one PNG sprite sheet.
+  --preview <SCENARIO>
+      Show the launcher with one visual review scenario applied.
+  --preview-notification <LINK>
+      Post a sample feedback-request notification that opens LINK.
+
+Other environment:
+  AH_BACKGROUND_APP_BIN  The Agent Harbor app executable that the tray's
+                         \"Open Agent Harbor\" starts (set by the app).
+
+-h or --help anywhere on the command line prints this help and exits 0,
+ignoring every other argument.
+";
+
+/// Whether a raw command-line argument asks for [`USAGE`].
+fn is_help_flag(arg: &OsStr) -> bool {
+    arg == "--help" || arg == "-h"
+}
+
 impl Tier1Config {
     /// Build launcher configuration from command-line arguments and the
     /// `AH_BACKGROUND_HOTKEY` environment variable.
+    ///
+    /// `-h`/`--help` anywhere after the program name selects
+    /// [`Tier1Mode::Help`] and wins over everything else on the command line:
+    /// the other arguments are not parsed, so an invalid or conflicting one
+    /// cannot turn a help request into an error, and `install --help` or
+    /// `uninstall --help` prints help instead of changing the login item. The
+    /// environment is not read either, so a malformed `AH_BACKGROUND_*`
+    /// variable cannot break `--help`. The scan does not know which arguments
+    /// are option values, so a value spelled exactly `-h` or `--help` (for
+    /// example `--voice-leader -h`) is also read as a help request; use
+    /// `--option=<VALUE>` for such a value.
     pub fn from_args_and_env<I, S>(args: I) -> anyhow::Result<Self>
     where
         I: IntoIterator<Item = S>,
         S: Into<OsString>,
     {
+        let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+        if args.iter().skip(1).any(|arg| is_help_flag(arg)) {
+            return Ok(Self {
+                mode: Tier1Mode::Help,
+                ..Self::default()
+            });
+        }
+
         let mut config = Self {
             coding_hotkey: env::var(CODING_HOTKEY_ENV_VAR)
                 .ok()
@@ -358,7 +495,7 @@ impl Tier1Config {
             mode: Tier1Mode::Run,
         };
 
-        let mut args = args.into_iter().map(Into::into);
+        let mut args = args.into_iter();
         let _program = args.next();
         while let Some(arg) = args.next() {
             let arg = arg.into_string().map_err(|_| anyhow!("arguments must be valid UTF-8"))?;
@@ -590,8 +727,12 @@ impl Tier1Config {
                     output_dir: PathBuf::from(value),
                 })?;
             } else if arg == "install" {
-                let binary_path = parse_install_args(&mut args)?;
-                config.set_mode(Tier1Mode::Install { binary_path })?;
+                let (binary_path, appimage, extract_base) = parse_install_args(&mut args)?;
+                config.set_mode(Tier1Mode::Install {
+                    binary_path,
+                    appimage,
+                    extract_base,
+                })?;
                 return Ok(config);
             } else if arg == "uninstall" {
                 ensure_no_command_args("uninstall", &mut args)?;
@@ -2055,6 +2196,11 @@ fn schedule_hide_animation_completion(
 }
 
 /// Run the Tier-1 launcher until the Slint event loop exits.
+///
+/// On Linux, native GUI modes require an entered, independently driven Tokio
+/// runtime: Slint's main-thread appearance watcher uses the Tokio-backed zbus
+/// selected by this application's features. The executable owns a bounded
+/// runtime for this lifetime; library callers retain control of their runtime.
 pub fn run(config: Tier1Config) -> anyhow::Result<()> {
     match config.mode.clone() {
         Tier1Mode::Run => {
@@ -2069,12 +2215,29 @@ pub fn run(config: Tier1Config) -> anyhow::Result<()> {
         Tier1Mode::Preview { scenario } => preview_scenario(&scenario),
         Tier1Mode::PreviewNotification { link } => preview_notification(link),
         Tier1Mode::CaptureTrayGallery { output } => capture_tray_gallery(&output),
-        Tier1Mode::Install { binary_path } => {
+        Tier1Mode::Install {
+            binary_path,
+            appimage,
+            extract_base,
+        } => {
             record_full_app_binary();
-            install_autostart(binary_path)
+            install_autostart(binary_path, appimage, extract_base)
         }
         Tier1Mode::Uninstall => uninstall_autostart(),
+        Tier1Mode::Help => print_usage(),
     }
+}
+
+/// Write [`USAGE`] to stdout. A write failure (for example a closed pipe) is
+/// returned rather than panicking, as `println!` would.
+fn print_usage() -> anyhow::Result<()> {
+    use std::io::Write;
+
+    let mut stdout = std::io::stdout().lock();
+    stdout
+        .write_all(USAGE.as_bytes())
+        .context("failed to write ah-background usage to stdout")?;
+    stdout.flush().context("failed to flush ah-background usage to stdout")
 }
 
 #[cfg(feature = "tray")]
@@ -2762,18 +2925,75 @@ fn visual_capture_backend_label() -> &'static str {
     }
 }
 
-fn install_autostart(binary_path: Option<PathBuf>) -> anyhow::Result<()> {
-    let spec = match binary_path {
-        Some(path) => autostart::background_spec(path),
-        None => autostart::background_spec_for_current_exe()?,
+fn install_autostart(
+    binary_path: Option<PathBuf>,
+    appimage: Option<PathBuf>,
+    extract_base: Option<PathBuf>,
+) -> anyhow::Result<()> {
+    let spec = match (binary_path, &appimage) {
+        // The GUI says whether the runtime extracted it (rule 6): a runtime
+        // started with --appimage-extract-and-run leaves no variable to read.
+        (_, Some(image)) => autostart::appimage_background_spec(image, extract_base.as_deref()),
+        (Some(path), None) => autostart::background_spec(path),
+        (None, None) => autostart::background_spec_for_current_exe()?,
     };
+    if let (Some(image), Some(base)) = (&appimage, &extract_base) {
+        // Before the unit starts, so a prune never races the start it makes.
+        prepare_appimage_extractions(image, base);
+    }
     let outcome = install_for_current_platform(&spec)?;
     write_diagnostic(format_args!(
         "ah-background install: {} — {}",
         outcome.action.as_str(),
         outcome.status.summary()
     ));
+    // Rule 3: the GUI starts Tier 1 itself only when this says "no". It
+    // reads stdout; the diagnostics above go to stderr.
+    {
+        use std::io::Write;
+
+        let mut stdout = std::io::stdout().lock();
+        writeln!(stdout, "{}", install_report_line(&outcome.status))
+            .and_then(|()| stdout.flush())
+            .context("failed to write the install report to stdout")?;
+    }
     Ok(())
+}
+
+/// Rule 6: make the private extraction base and prune the extractions in it
+/// that nothing uses, keeping the registered image's. Only logged on failure:
+/// the registration does not depend on it.
+fn prepare_appimage_extractions(image: &Path, base: &Path) {
+    if let Err(error) = prepare_appimage_extract_base(base) {
+        write_diagnostic(format_args!(
+            "ah-background install: could not prepare {}: {error}",
+            base.display()
+        ));
+    }
+    let keep = match appimage_extraction_dir(base, image) {
+        Ok(keep) => keep,
+        Err(error) => {
+            write_diagnostic(format_args!(
+                "ah-background install: not pruning {}: cannot read {}: {error}",
+                base.display(),
+                image.display()
+            ));
+            return;
+        }
+    };
+    let report = prune_appimage_extractions(base, &keep);
+    for removed in &report.removed {
+        write_diagnostic(format_args!(
+            "ah-background install: removed the unused extraction {}",
+            removed.display()
+        ));
+    }
+    for (path, error) in &report.failed {
+        write_diagnostic(format_args!(
+            "ah-background install: could not prune {}: {error}",
+            path.display()
+        ));
+    }
 }
 
 fn uninstall_autostart() -> anyhow::Result<()> {
@@ -3043,12 +3263,13 @@ fn app_handles_url(url: &str) -> bool {
     };
     Command::new("xdg-mime")
         .args(["query", "default", &format!("x-scheme-handler/{scheme}")])
-        .output()
+        .reliable_output()
         .is_ok_and(|output| output.status.success() && !output.stdout.trim_ascii().is_empty())
 }
 
 #[cfg(windows)]
 fn app_handles_url(url: &str) -> bool {
+    use ah_process_output::ReliableOutput;
     let Some((scheme, _)) = url.split_once(':') else {
         return false;
     };
@@ -3057,7 +3278,7 @@ fn app_handles_url(url: &str) -> bool {
     Command::new("reg")
         .args(["query", &format!("HKCR\\{scheme}"), "/v", "URL Protocol"])
         .creation_flags(CREATE_NO_WINDOW)
-        .output()
+        .reliable_output()
         .is_ok_and(|output| output.status.success())
 }
 
@@ -4663,7 +4884,10 @@ fn command_status_ok(command: &mut Command) -> bool {
 
 #[cfg(target_os = "linux")]
 fn run_qdbus<const N: usize>(args: [&str; N]) -> anyhow::Result<()> {
-    let output = Command::new("qdbus").args(args).output().context("failed to execute qdbus")?;
+    let output = Command::new("qdbus")
+        .args(args)
+        .reliable_output()
+        .context("failed to execute qdbus")?;
     if output.status.success() {
         return Ok(());
     }
@@ -4742,32 +4966,68 @@ fn ensure_distinct_hotkeys(
     Ok(())
 }
 
-fn parse_install_args<I>(args: &mut I) -> anyhow::Result<Option<PathBuf>>
+/// `install [--binary <PATH> | --appimage <PATH> [--extract-base <DIR>]]`: the
+/// binary to register, or the AppImage whose `--background-process` start is
+/// registered, and for an extracted one its private extraction base (rule 6).
+type InstallArgs = (Option<PathBuf>, Option<PathBuf>, Option<PathBuf>);
+
+fn parse_install_args<I>(args: &mut I) -> anyhow::Result<InstallArgs>
 where
     I: Iterator<Item = OsString>,
 {
     let mut binary_path = None;
+    let mut appimage = None;
+    let mut extract_base = None;
     while let Some(arg) = args.next() {
         let arg = arg
             .into_string()
             .map_err(|_| anyhow!("install arguments must be valid UTF-8"))?;
-        let value = if let Some(value) = arg.strip_prefix("--binary=") {
-            value.to_owned()
-        } else if arg == "--binary" {
-            args.next()
-                .ok_or_else(|| anyhow!("install --binary requires a value"))?
-                .into_string()
-                .map_err(|_| anyhow!("install --binary value must be valid UTF-8"))?
-        } else {
-            return Err(anyhow!("unsupported install argument: {arg}"));
+        let (option, inline) = match arg.split_once('=') {
+            Some((option, value)) => (option.to_owned(), Some(value.to_owned())),
+            None => (arg.clone(), None),
         };
-
-        if binary_path.replace(PathBuf::from(value)).is_some() {
-            return Err(anyhow!("install --binary may only be provided once"));
+        let slot = match option.as_str() {
+            "--binary" => &mut binary_path,
+            "--appimage" => &mut appimage,
+            "--extract-base" => &mut extract_base,
+            _ => return Err(anyhow!("unsupported install argument: {arg}")),
+        };
+        let value = match inline {
+            Some(value) => value,
+            None => args
+                .next()
+                .ok_or_else(|| anyhow!("install {option} requires a value"))?
+                .into_string()
+                .map_err(|_| anyhow!("install {option} value must be valid UTF-8"))?,
+        };
+        if slot.replace(PathBuf::from(value)).is_some() {
+            return Err(anyhow!("install {option} may only be provided once"));
+        }
+    }
+    if binary_path.is_some() && appimage.is_some() {
+        return Err(anyhow!("install takes --binary or --appimage, not both"));
+    }
+    // A login supervisor has no working directory to resolve it against.
+    if appimage.as_ref().is_some_and(|image| !image.is_absolute()) {
+        return Err(anyhow!("install --appimage requires an absolute path"));
+    }
+    if let Some(base) = &extract_base {
+        if appimage.is_none() {
+            return Err(anyhow!("install --extract-base requires --appimage"));
+        }
+        if !base.is_absolute() {
+            return Err(anyhow!("install --extract-base requires an absolute path"));
+        }
+        // It becomes a quoted Environment= value of the unit, which cannot
+        // hold a line break (systemd.syntax(7)).
+        if base.to_string_lossy().chars().any(char::is_control) {
+            return Err(anyhow!(
+                "install --extract-base must not contain a control character"
+            ));
         }
     }
 
-    Ok(binary_path)
+    Ok((binary_path, appimage, extract_base))
 }
 
 fn ensure_no_command_args<I>(command: &str, args: &mut I) -> anyhow::Result<()>
@@ -5671,6 +5931,116 @@ mod tests {
                 output_dir: PathBuf::from("target/captures"),
             }
         );
+    }
+
+    #[test]
+    fn help_flags_select_help_mode() {
+        for flag in ["--help", "-h"] {
+            let config = Tier1Config::from_args_and_env(["ah-background", flag])
+                .unwrap_or_else(|err| panic!("{flag} should parse: {err:#}"));
+
+            assert_eq!(
+                config,
+                Tier1Config {
+                    mode: Tier1Mode::Help,
+                    ..Tier1Config::default()
+                },
+                "{flag}"
+            );
+        }
+    }
+
+    /// Help wins over everything else on the command line (see
+    /// `Tier1Config::from_args_and_env`): invalid values, unknown or
+    /// conflicting arguments and a missing option value are not reported, and
+    /// a help flag after `install`/`uninstall` prints help instead of changing
+    /// the login item.
+    #[test]
+    fn help_wins_over_other_arguments() {
+        let cases: &[&[&str]] = &[
+            &["--hotkey", "not-a-hotkey", "--help"],
+            &["--no-such-flag", "-h"],
+            &["--measure-ttfp", "--capture-visuals", "out", "--help"],
+            &["-h", "--hotkey"],
+            &["--chat-hotkey", "Ctrl+Shift+Space", "-h"],
+            &["install", "--binary", "/opt/ah-background", "--help"],
+            &["install", "-h"],
+            &["uninstall", "--help"],
+        ];
+        for case in cases {
+            let args = std::iter::once("ah-background").chain(case.iter().copied());
+            let config = Tier1Config::from_args_and_env(args)
+                .unwrap_or_else(|err| panic!("{case:?} should select help: {err:#}"));
+
+            assert_eq!(config.mode, Tier1Mode::Help, "{case:?}");
+        }
+    }
+
+    #[test]
+    fn unknown_arguments_still_error() {
+        // Only the exact spellings `-h` and `--help` request help; near
+        // misses stay unsupported arguments.
+        for arg in [
+            "--no-such-flag",
+            "-x",
+            "--helpme",
+            "--help=yes",
+            "help",
+            "-help",
+        ] {
+            let err = Tier1Config::from_args_and_env(["ah-background", arg])
+                .expect_err("unknown argument must be rejected");
+
+            assert_eq!(err.to_string(), format!("unsupported argument: {arg}"));
+        }
+    }
+
+    #[test]
+    fn usage_lists_every_accepted_argument() {
+        // Every argument `Tier1Config::from_args_and_env` and
+        // `parse_install_args` accept. Adding one to the parser without
+        // documenting it in `USAGE` fails here.
+        let accepted = [
+            "--help",
+            "-h",
+            "--hotkey",
+            "--coding-hotkey",
+            "--chat-hotkey",
+            "--hold-to-talk-hotkey",
+            "--always-on-audio",
+            "--voice-leader",
+            "--voice-leader-suffix",
+            "--voice-silence-timeout-ms",
+            "--voice-max-capture-seconds",
+            "--voice-microphone-device",
+            "--voice-save-audio",
+            "--no-voice-save-audio",
+            "--tray-animation",
+            "--no-tray-animation",
+            "--tray-target-tokens-per-sec",
+            "--verify-hotkey-x11",
+            "--verify-hotkey-x11-timeout-ms",
+            "--measure-idle-cpu-seconds",
+            "--measure-audio-footprint-seconds",
+            "--measure-ttfp",
+            "--measure-ttfp-cycles",
+            "--measure-ttfp-timeout-ms",
+            "--capture-tray-gallery",
+            "--preview-notification",
+            "--preview",
+            "--capture-visuals",
+            "install",
+            "--binary",
+            "--appimage",
+            "--extract-base",
+            "uninstall",
+        ];
+        for arg in accepted {
+            assert!(USAGE.contains(arg), "USAGE does not mention {arg}");
+        }
+        for line in USAGE.lines() {
+            assert!(line.len() <= 80, "USAGE line over 80 columns: {line:?}");
+        }
     }
 
     fn audio_footprint_report(

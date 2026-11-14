@@ -35,7 +35,6 @@ use ah_server::client::EnsureDaemonOptions;
 use ah_server::recorder::connect_recorder_to_daemon_for_tests;
 use anyhow::Result;
 use tokio::io::AsyncWriteExt;
-use tokio::time::Instant;
 
 struct TestEnv {
     _tmp: tempfile::TempDir,
@@ -63,7 +62,7 @@ impl TestEnv {
 
     fn serve_args_with_recording(&self, idle_timeout: u64) -> ServeArgs {
         ServeArgs {
-            idle_timeout,
+            idle_timeout: Some(idle_timeout),
             daemon_child: false,
             pid_file: Some(self.pid_file.clone()),
             control_sock: Some(self.control_sock.clone()),
@@ -83,46 +82,68 @@ impl TestEnv {
     }
 }
 
-async fn wait_for_pid_file_with_tm_sock(
+type DaemonHandle = tokio::task::JoinHandle<Result<()>>;
+
+/// Wait until the in-process daemon publishes a PID file that `accept`s, or
+/// fail with the daemon's own result if it exits first.
+///
+/// There is deliberately no deadline of its own: nextest bounds the test
+/// (`daemon-spawn-heavy`, 450s). The daemon publishes the PID file only after
+/// it has constructed its local task manager, which opens the run's shared
+/// `$AH_HOME/state.db`, and the first daemon of a run migrates it: 28s on hms
+/// at load ~90 (2026-10-30), against the 5s these tests used to allow. Every
+/// later daemon took 0.3-0.8s. A fixed clock therefore failed whichever test
+/// came first, and said only "PID file should appear".
+async fn wait_for_published_pid_file(
+    handle: &mut DaemonHandle,
     path: &std::path::Path,
-    timeout: Duration,
-) -> Option<DaemonPidFile> {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
+    accept: impl Fn(&DaemonPidFile) -> bool,
+) -> DaemonPidFile {
+    loop {
         if let Ok(raw) = std::fs::read_to_string(path) {
             if let Ok(parsed) = serde_json::from_str::<DaemonPidFile>(&raw) {
-                if parsed.task_manager_sock.is_some() {
-                    return Some(parsed);
+                if accept(&parsed) {
+                    return parsed;
                 }
             }
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::select! {
+            result = &mut *handle => panic!(
+                "the daemon exited before publishing {}: {result:?}",
+                path.display()
+            ),
+            () = tokio::time::sleep(Duration::from_millis(20)) => {}
+        }
     }
-    None
 }
 
-async fn wait_for_pid_file(path: &std::path::Path, timeout: Duration) -> Option<DaemonPidFile> {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if let Ok(raw) = std::fs::read_to_string(path) {
-            if let Ok(parsed) = serde_json::from_str::<DaemonPidFile>(&raw) {
-                return Some(parsed);
-            }
+/// Wait until `events.ahr` holds `count` events, or fail with the daemon's
+/// result if it exits first. The aggregator writes asynchronously after the
+/// client closes its stream, so a fixed sleep read the file mid-flush under
+/// load; nextest bounds the wait.
+async fn wait_for_recorded_events(
+    handle: Option<&mut DaemonHandle>,
+    path: &std::path::Path,
+    count: usize,
+) -> Vec<SessionEvent> {
+    let mut handle = handle;
+    loop {
+        let events = reconstruct_session_events(path).unwrap_or_default();
+        if events.len() >= count {
+            return events;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    None
-}
-
-async fn wait_for_path(path: &std::path::Path, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if path.exists() {
-            return true;
+        match handle.as_deref_mut() {
+            Some(handle) => tokio::select! {
+                result = &mut *handle => panic!(
+                    "the daemon exited with {} of {count} events in {}: {result:?}",
+                    events.len(),
+                    path.display()
+                ),
+                () = tokio::time::sleep(Duration::from_millis(50)) => {}
+            },
+            None => tokio::time::sleep(Duration::from_millis(50)).await,
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    false
 }
 
 /// G1 + G3: drive a deterministic sequence of N `SessionEvent`s through
@@ -134,19 +155,21 @@ async fn daemon_writes_events_ahr_matching_session_event_count() {
     let env = TestEnv::new();
     let args = env.serve_args_with_recording(60);
 
-    let handle = tokio::spawn(args.run());
+    let mut handle = tokio::spawn(args.run());
 
-    let pid = wait_for_pid_file_with_tm_sock(&env.pid_file, Duration::from_secs(5))
-        .await
-        .expect("PID file with task_manager_sock should appear");
+    let pid = wait_for_published_pid_file(&mut handle, &env.pid_file, |pid| {
+        pid.task_manager_sock.is_some()
+    })
+    .await;
     let advertised = pid.task_manager_sock.expect("task_manager_sock present");
     assert_eq!(
         advertised, env.task_manager_sock,
         "PID file's task_manager_sock should match the bound path"
     );
+    // The daemon binds every advertised socket before it writes the PID file.
     assert!(
-        wait_for_path(&env.task_manager_sock, Duration::from_secs(2)).await,
-        "task_manager_sock should appear on disk"
+        env.task_manager_sock.exists(),
+        "task_manager_sock should be bound once the PID file advertises it"
     );
 
     // Connect, register, send events.
@@ -174,11 +197,8 @@ async fn daemon_writes_events_ahr_matching_session_event_count() {
     stream.shutdown().await.ok();
     drop(stream);
 
-    // Give the daemon a moment to flush the AHR writer.
-    tokio::time::sleep(Duration::from_millis(150)).await;
-
     let path = events_ahr_path(&env.recordings_dir, session_id);
-    let events_out = reconstruct_session_events(&path).expect("read events.ahr");
+    let events_out = wait_for_recorded_events(Some(&mut handle), &path, events_in.len()).await;
     assert_eq!(
         events_out.len(),
         events_in.len(),
@@ -215,12 +235,13 @@ async fn per_event_count_matches_scenario() {
     let env = TestEnv::new();
     let args = env.serve_args_with_recording(60);
 
-    let handle = tokio::spawn(args.run());
+    let mut handle = tokio::spawn(args.run());
 
-    let _pid = wait_for_pid_file_with_tm_sock(&env.pid_file, Duration::from_secs(5))
-        .await
-        .expect("PID file with task_manager_sock");
-    assert!(wait_for_path(&env.task_manager_sock, Duration::from_secs(2)).await);
+    let _pid = wait_for_published_pid_file(&mut handle, &env.pid_file, |pid| {
+        pid.task_manager_sock.is_some()
+    })
+    .await;
+    assert!(env.task_manager_sock.exists());
 
     let session_id = "g3-session";
     let mut stream =
@@ -255,20 +276,8 @@ async fn per_event_count_matches_scenario() {
     stream.shutdown().await.ok();
     drop(stream);
 
-    // Poll until the daemon has flushed all 5 events to the recording, rather
-    // than assuming a fixed 150ms is enough — the daemon's recording writer runs
-    // asynchronously and lags under heavy load, so a fixed sleep can read the
-    // file mid-flush (e.g. 2 of 5 events). The deadline still fails loudly if the
-    // events never all arrive.
     let path = events_ahr_path(&env.recordings_dir, session_id);
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let out = loop {
-        let out = reconstruct_session_events(&path).unwrap_or_default();
-        if out.len() >= 5 || Instant::now() >= deadline {
-            break out;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    };
+    let out = wait_for_recorded_events(Some(&mut handle), &path, 5).await;
     assert_eq!(out.len(), 5, "expected 5 events, got {}", out.len());
 
     handle.abort();
@@ -304,7 +313,7 @@ async fn recorder_auto_spawns_daemon_when_absent() {
         Box::pin(async move {
             counter.fetch_add(1, Ordering::SeqCst);
             ServeArgs {
-                idle_timeout: 30,
+                idle_timeout: Some(30),
                 daemon_child: false,
                 pid_file: Some(pid_file),
                 control_sock: Some(control_sock),
@@ -355,10 +364,8 @@ async fn recorder_auto_spawns_daemon_when_absent() {
     stream.shutdown().await.ok();
     drop(stream);
 
-    tokio::time::sleep(Duration::from_millis(150)).await;
-
     let path = events_ahr_path(&env.recordings_dir, session_id);
-    let events = reconstruct_session_events(&path).expect("read events.ahr");
+    let events = wait_for_recorded_events(None, &path, 1).await;
     assert_eq!(events.len(), 1, "expected 1 event, got {}", events.len());
 }
 
@@ -370,23 +377,22 @@ async fn pid_file_carries_task_manager_sock() {
     let env = TestEnv::new();
     let args = env.serve_args_with_recording(60);
 
-    let handle = tokio::spawn(args.run());
+    let mut handle = tokio::spawn(args.run());
 
-    let pid = wait_for_pid_file_with_tm_sock(&env.pid_file, Duration::from_secs(5))
-        .await
-        .expect("PID file with task_manager_sock should appear");
+    let pid = wait_for_published_pid_file(&mut handle, &env.pid_file, |pid| {
+        pid.task_manager_sock.is_some()
+    })
+    .await;
     assert_eq!(
         pid.task_manager_sock.unwrap(),
         env.task_manager_sock,
         "daemon.pid.task_manager_sock must match the bound path"
     );
-    // The PID file is written before the daemon's listener loop binds the UDS
-    // socket. Under parallel load the OS may not have created the socket inode
-    // yet by the time we inspected the PID file, so poll for the socket inode
-    // instead of asserting it exists synchronously.
+    // The daemon pre-binds every advertised IPC socket before it writes the PID
+    // file (`run_unified_server`, phase 2a), so the inode exists by now.
     assert!(
-        wait_for_path(&env.task_manager_sock, Duration::from_secs(5)).await,
-        "tm sock should be bound at {} within 5s of PID file write",
+        env.task_manager_sock.exists(),
+        "tm sock should be bound at {} when the PID file advertises it",
         env.task_manager_sock.display()
     );
 
@@ -404,13 +410,11 @@ async fn no_recording_flag_skips_listener() {
     let mut args = env.serve_args_with_recording(60);
     args.no_recording = true;
 
-    let handle = tokio::spawn(args.run());
-    let parsed = wait_for_pid_file(&env.pid_file, Duration::from_secs(5))
-        .await
-        .expect("PID file should appear");
+    let mut handle = tokio::spawn(args.run());
+    let parsed = wait_for_published_pid_file(&mut handle, &env.pid_file, |_| true).await;
     assert!(
-        wait_for_path(&env.control_sock, Duration::from_secs(5)).await,
-        "control socket should appear"
+        env.control_sock.exists(),
+        "control socket should be bound once the PID file is published"
     );
     assert!(
         parsed.task_manager_sock.is_none(),
@@ -423,4 +427,267 @@ async fn no_recording_flag_skips_listener() {
 
     handle.abort();
     let _ = handle.await;
+}
+
+/// How a test ends a recorder it started (NI-M7 (1)).
+#[derive(Debug, Clone, Copy)]
+enum RecorderEnd {
+    /// A signal to the recorder's own process, as a reboot or a logout
+    /// (`SIGTERM`), or a person's Ctrl-C (`SIGINT`), sends one.
+    OwnSignal(libc::c_int),
+    /// A stop sent to the recorder as a `TaskManagerMessage::Signal` on its
+    /// session socket, as a follower sends `ah session stop`'s.
+    StopRequest(u32),
+}
+
+/// Start a real `ah agent record --headless` (`--passthrough` or the native
+/// recorder) of a long `sleep`, reporting to this test's in-process daemon,
+/// end it with `end` once its agent runs and its first event is recorded,
+/// and answer the status events the daemon recorded for the session, in
+/// order. Everything is real: the `ah` binary, the daemon (in process, as
+/// the other tests of this file run it), its `events.ahr`, the PTY and the
+/// signal. The recorder's output goes to a log under `target/test-logs/`,
+/// whose path the assertions print.
+async fn recorded_statuses_after(
+    label: &str,
+    passthrough: bool,
+    end: RecorderEnd,
+) -> (Vec<SessionStatus>, PathBuf) {
+    let env = TestEnv::new();
+    let mut handle = tokio::spawn(env.serve_args_with_recording(120).run());
+    wait_for_published_pid_file(&mut handle, &env.pid_file, |pid| {
+        pid.task_manager_sock.is_some()
+    })
+    .await;
+
+    let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test-logs/ni-m7-1");
+    std::fs::create_dir_all(&log_dir).expect("log dir");
+    let log_path = log_dir.join(format!("{label}-{}.log", std::process::id()));
+    let log = std::fs::File::create(&log_path).expect("log file");
+    let home = env._tmp.path().join("home");
+    std::fs::create_dir_all(&home).expect("home");
+    let started = env._tmp.path().join("agent-started");
+    let session_socket = env._tmp.path().join("ses.sock");
+    let session_id = format!("ni-m7-1-{label}");
+
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_ah"));
+    command.args(["agent", "record", "--headless"]);
+    if passthrough {
+        command.arg("--passthrough");
+    }
+    command
+        .args(["--session-id", &session_id])
+        .arg("--task-manager-socket")
+        .arg(&env.task_manager_sock)
+        .arg("--session-socket")
+        .arg(&session_socket)
+        .arg("--out-file")
+        .arg(env._tmp.path().join("rec.ahr"))
+        .args(["--", "sh", "-c", "touch \"$0\"; exec sleep 300"])
+        .arg(&started)
+        .env("HOME", &home)
+        .env("AH_HOME", home.join("ah"))
+        .env("AH_DAEMON_PID_FILE", &env.pid_file)
+        .env("AH_DAEMON_CONTROL_SOCK", &env.control_sock)
+        // The daemon is this test's; the recorder must not start another.
+        .env("AH_DAEMON_CLIENT_NO_AUTOSPAWN", "1")
+        .env("RUST_LOG", "info")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(log.try_clone().expect("log")))
+        .stderr(std::process::Stdio::from(log));
+    for name in [
+        "AH_SESSION_ID",
+        "AH_TASK_MANAGER_SOCKET",
+        "AH_TASK_MANAGER_DIRECT_SOCKET",
+        "AH_DAEMON_INPROC",
+        "AH_RECORDINGS_DIR",
+        "AH_LOG_FILE",
+        "AH_RECORDER_IPC_SOCKET",
+        "AH_CMDTRACE_SOCKET",
+        "AH_CMDTRACE_SESSION_SOCKET",
+        "TMUX",
+    ] {
+        command.env_remove(name);
+    }
+    let mut tree = ah_test_process_tree::ProcessTree::new(label);
+    let recorder = tree.spawn(&mut command).expect("spawn ah agent record");
+    let recorder_pid = recorder.id() as libc::pid_t;
+    let hint = |what: &str| {
+        format!(
+            "{what}; recorder log: {} ({} bytes)",
+            log_path.display(),
+            std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0)
+        )
+    };
+
+    // The agent runs and the daemon has the session's first event.
+    let events_path = events_ahr_path(&env.recordings_dir, &session_id);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    loop {
+        if started.exists()
+            && session_socket.exists()
+            && !reconstruct_session_events(&events_path).unwrap_or_default().is_empty()
+        {
+            break;
+        }
+        if let Ok(Some(status)) = recorder.try_wait() {
+            panic!(
+                "{}",
+                hint(&format!(
+                    "the recorder ended ({status}) before its agent ran"
+                ))
+            );
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{}",
+            hint("the recorder's agent did not start")
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // A follower that sent a stop is held open until the recorder ends: one
+    // that closes at once is also read to the end, but nothing needs to race
+    // that here.
+    let mut _follower = None;
+    match end {
+        RecorderEnd::OwnSignal(signal) => {
+            // SAFETY: a signal to the recorder this test spawned and has not
+            // reaped.
+            assert_eq!(unsafe { libc::kill(recorder_pid, signal) }, 0);
+        }
+        RecorderEnd::StopRequest(signal) => {
+            let mut follower =
+                ah_ipc::connect(&session_socket).await.expect("connect to the session socket");
+            TaskManagerMessage::Signal(signal)
+                .write_to(&mut follower)
+                .await
+                .expect("send the stop");
+            follower.flush().await.ok();
+            _follower = Some(follower);
+        }
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let exit = loop {
+        if let Ok(Some(status)) = recorder.try_wait() {
+            break status;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{}",
+            hint(&format!("the recorder outlived {end:?}"))
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let statuses = |events: &[SessionEvent]| {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                SessionEvent::Status(status) => Some(status.status.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let recorded = loop {
+        let recorded = statuses(&reconstruct_session_events(&events_path).unwrap_or_default());
+        if recorded.last().is_some_and(SessionStatus::is_terminal) {
+            break recorded;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{}",
+            hint(&format!(
+                "the recorder ended ({exit}) without a terminal status: {recorded:?}"
+            ))
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    drop(tree);
+    handle.abort();
+    let _ = handle.await;
+    (recorded, log_path)
+}
+
+/// The terminal status the daemon recorded for a recorder ended by `end`.
+async fn assert_recorder_ends(
+    label: &str,
+    passthrough: bool,
+    end: RecorderEnd,
+    expected: SessionStatus,
+) {
+    let (recorded, log_path) = recorded_statuses_after(label, passthrough, end).await;
+    assert_eq!(
+        recorded.last(),
+        Some(&expected),
+        "{end:?} to the {} recorder: statuses {recorded:?}; recorder log: {}",
+        if passthrough { "passthrough" } else { "native" },
+        log_path.display()
+    );
+}
+
+/// NI-M7 (1): a `SIGTERM` the native recorder receives (a reboot, a
+/// logout) is a lost execution: the session's terminal status is
+/// `interrupted`, not `stopped`.
+///
+/// @tag session-lifecycle
+/// @tag integration
+/// @spec specs/Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn test_ni_m7_1_a_sigterm_to_the_native_recorder_is_interrupted() {
+    assert_recorder_ends(
+        "native-sigterm",
+        false,
+        RecorderEnd::OwnSignal(libc::SIGTERM),
+        SessionStatus::Interrupted,
+    )
+    .await;
+}
+
+/// NI-M7 (1): the same for the headless passthrough recorder (the one fleet
+/// and detached sessions run).
+///
+/// @tag session-lifecycle
+/// @tag integration
+/// @spec specs/Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn test_ni_m7_1_a_sigterm_to_the_passthrough_recorder_is_interrupted() {
+    assert_recorder_ends(
+        "passthrough-sigterm",
+        true,
+        RecorderEnd::OwnSignal(libc::SIGTERM),
+        SessionStatus::Interrupted,
+    )
+    .await;
+}
+
+/// NI-M7 (1): a deliberate stop stays `stopped`. A stop request on the
+/// recorder's session socket, whose number is `SIGTERM`'s, is read as a stop
+/// whatever the number, as `ah session stop`'s reaches the recorder over its
+/// task-manager connection; and a headless passthrough recorder's `SIGINT`
+/// (a person's Ctrl-C) is a stop.
+///
+/// @tag session-lifecycle
+/// @tag integration
+/// @spec specs/Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn test_ni_m7_1_a_deliberate_stop_of_a_recorder_stays_stopped() {
+    assert_recorder_ends(
+        "native-stop-request",
+        false,
+        RecorderEnd::StopRequest(libc::SIGTERM as u32),
+        SessionStatus::Stopped,
+    )
+    .await;
+    assert_recorder_ends(
+        "passthrough-sigint",
+        true,
+        RecorderEnd::OwnSignal(libc::SIGINT),
+        SessionStatus::Stopped,
+    )
+    .await;
 }

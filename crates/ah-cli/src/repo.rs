@@ -15,6 +15,7 @@ use ah_core::{RepositoryInfo, RepositoryProvider, RepositoryState};
 use ah_domain_types::{AgentUiStyle, OutputFormat};
 use ah_lib_loader::AhLib;
 use ah_local_db::connection::Database;
+use ah_process_output::ReliableOutput;
 use ah_repo::VcsRepo;
 use ah_repo_providers::LocalProvider;
 use ah_starting_point::ShellPlatform;
@@ -72,7 +73,8 @@ pub enum RepoCommands {
     /// package.json, CMakeLists.txt, build.gradle) and generates
     /// a `[starting-point]` configuration snippet with the appropriate
     /// build command.
-    Init(RepoInitArgs),
+    // Boxed: `RepoInitArgs` is much larger than the other variants.
+    Init(Box<RepoInitArgs>),
 
     /// SC11 — run the project's `.devcontainer/ah-healthcheck`.
     ///
@@ -222,9 +224,28 @@ pub struct RepoInitArgs {
     )]
     pub agent_ui_style: AgentUiStyle,
 
-    /// Print the composed task prompt without launching an agent.
+    /// Print the composed task prompt without launching an agent. With
+    /// `--template`: print the template plan and write nothing.
     #[arg(long)]
     pub dry_run: bool,
+
+    /// Initialize the repository as a single-repo workspace from a workspace
+    /// template instead of delegating to an agent: an alias for
+    /// `ah workspace init --template <NAME> <PATH>` (no agent runs)
+    #[arg(
+        long,
+        value_name = "NAME",
+        conflicts_with_all = ["project_description", "agent"]
+    )]
+    pub template: Option<String>,
+
+    /// With `--template`: override a template option (`KEY=VALUE`)
+    #[arg(long = "set", value_name = "KEY=VALUE", requires = "template")]
+    pub set: Vec<String>,
+
+    /// With `--template`: enable a department SaaS connector Extension
+    #[arg(long = "with", value_name = "CONNECTOR", requires = "template")]
+    pub with: Vec<String>,
 }
 
 pub(crate) struct RepoInitPlan {
@@ -287,7 +308,8 @@ pub async fn run_repo_check(args: &RepoCheckArgs, json: bool) -> Result<()> {
             cmd.current_dir(&repo_path);
             (
                 ".devcontainer/ah-healthcheck (host-direct)".to_string(),
-                cmd.output().with_context(|| format!("invoke {}", healthcheck.display()))?,
+                cmd.reliable_output()
+                    .with_context(|| format!("invoke {}", healthcheck.display()))?,
             )
         } else {
             // Preferred path: devcontainer exec.
@@ -304,7 +326,7 @@ pub async fn run_repo_check(args: &RepoCheckArgs, json: bool) -> Result<()> {
             }
             (
                 "devcontainer exec -- .devcontainer/ah-healthcheck".to_string(),
-                cmd.output().context("invoke devcontainer exec")?,
+                cmd.reliable_output().context("invoke devcontainer exec")?,
             )
         }
     } else {
@@ -316,14 +338,14 @@ pub async fn run_repo_check(args: &RepoCheckArgs, json: bool) -> Result<()> {
             cmd.arg("health").current_dir(&repo_path);
             (
                 "just health (fallback; no .devcontainer/ah-healthcheck found)".to_string(),
-                cmd.output().context("invoke just health")?,
+                cmd.reliable_output().context("invoke just health")?,
             )
         } else if has_make && which::which("make").is_ok() {
             let mut cmd = std::process::Command::new("make");
             cmd.arg("health").current_dir(&repo_path);
             (
                 "make health (fallback; no .devcontainer/ah-healthcheck found)".to_string(),
-                cmd.output().context("invoke make health")?,
+                cmd.reliable_output().context("invoke make health")?,
             )
         } else {
             anyhow::bail!(
@@ -439,6 +461,23 @@ pub fn detect_build_command_for(
 }
 
 impl RepoInitArgs {
+    /// The `ah workspace init` invocation `--template` forwards to, or `None`
+    /// when no template was requested. The repository (`--path`, else the
+    /// current directory) is the root of the single-repo workspace.
+    pub fn workspace_init_args(&self, json: bool) -> Option<crate::workspace_cmd::InitArgs> {
+        let template = self.template.clone()?;
+        Some(crate::workspace_cmd::InitArgs {
+            path: self.path.as_ref().map(PathBuf::from),
+            template: Some(template),
+            list_templates: false,
+            dry_run: self.dry_run,
+            set: self.set.clone(),
+            with: self.with.clone(),
+            name: None,
+            json,
+        })
+    }
+
     /// Execute repo init by composing an ah-lib prompt and delegating to `ah task create`.
     pub async fn run(
         &self,
@@ -447,6 +486,14 @@ impl RepoInitArgs {
         fs_snapshots: Option<crate::tui::FsSnapshotsType>,
         json: bool,
     ) -> Result<()> {
+        // `--template` is an alias for `ah workspace init --template`: a
+        // single-repo workspace is applied directly, with no agent task.
+        if let Some(init) = self.workspace_init_args(json) {
+            let cwd = std::env::current_dir().context("Failed to determine current directory")?;
+            let config = crate::config::load_config(self.path.as_deref(), global_config, None)?;
+            return crate::workspace_cmd::run_workspace_init(&init, &cwd, &config);
+        }
+
         let plan = self.plan(ah_lib)?;
 
         if self.dry_run {
@@ -1302,6 +1349,9 @@ build={{DETECTED_BUILD_COMMAND}}
             output_format: OutputFormat::Text,
             agent_ui_style: AgentUiStyle::Native,
             dry_run: false,
+            template: None,
+            set: Vec::new(),
+            with: Vec::new(),
         };
 
         let plan = args.plan(&ah_lib).expect("repo init plan");
@@ -1347,6 +1397,9 @@ build={{DETECTED_BUILD_COMMAND}}
             output_format: OutputFormat::Text,
             agent_ui_style: AgentUiStyle::Native,
             dry_run: false,
+            template: None,
+            set: Vec::new(),
+            with: Vec::new(),
         };
 
         let plan = args.plan(&ah_lib).expect("repo init plan");
@@ -1378,6 +1431,9 @@ build={{DETECTED_BUILD_COMMAND}}
             output_format: OutputFormat::Text,
             agent_ui_style: AgentUiStyle::Native,
             dry_run: true,
+            template: None,
+            set: Vec::new(),
+            with: Vec::new(),
         };
 
         let plan = args.plan(&ah_lib).expect("repo init plan");
@@ -1610,5 +1666,123 @@ build={{DETECTED_BUILD_COMMAND}}
         for platform in [ShellPlatform::Posix, ShellPlatform::Windows] {
             assert!(detect_build_command_for(dir.path(), platform).is_none());
         }
+    }
+
+    /// A `RepoInitArgs` for `path` that runs the agent flow unless a field is
+    /// overridden by the caller.
+    fn template_init_args(path: &std::path::Path, template: Option<&str>) -> RepoInitArgs {
+        RepoInitArgs {
+            project_description: None,
+            path: Some(path.to_string_lossy().to_string()),
+            vcs: "git".to_string(),
+            devenv: "nix".to_string(),
+            deps: None,
+            task_runner: "just".to_string(),
+            devcontainer: "auto".to_string(),
+            direnv: "auto".to_string(),
+            branch: "repo-init".to_string(),
+            agent: None,
+            output_format: OutputFormat::Text,
+            agent_ui_style: AgentUiStyle::Native,
+            dry_run: false,
+            template: template.map(str::to_string),
+            set: Vec::new(),
+            with: Vec::new(),
+        }
+    }
+
+    /// `ah repo init --template` forwards to `ah workspace init --template` with
+    /// the repository as the workspace root, and the forwarded invocation really
+    /// scaffolds that repository (real directory, real built-in template); with
+    /// no template nothing is forwarded and the agent flow is untouched.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn repo_init_template_alias_forwards_to_workspace_init() {
+        let repo = tempfile::tempdir().expect("repo tempdir");
+        assert!(
+            template_init_args(repo.path(), None).workspace_init_args(false).is_none(),
+            "no --template: the agent-driven flow runs"
+        );
+
+        let mut args = template_init_args(repo.path(), Some("engineering-department"));
+        args.set = vec!["promote_target=main".to_string()];
+        let init = args.workspace_init_args(true).expect("forwarded");
+        assert_eq!(init.template.as_deref(), Some("engineering-department"));
+        assert_eq!(init.path, Some(repo.path().to_path_buf()));
+        assert_eq!(init.set, ["promote_target=main"]);
+        assert!(init.json && !init.dry_run);
+
+        let store =
+            ah_extensions::builtin::InstalledWithBuiltins::new(Vec::new(), &AhLib::embedded());
+        let mut out = Vec::new();
+        crate::workspace_cmd::init_with(
+            &init,
+            std::path::Path::new("/nonexistent-cwd-is-not-used"),
+            &store,
+            &crate::workspace_template::VaultCredentialProbe::new(None),
+            &config_core::provenance::Provenance::default(),
+            &mut out,
+        )
+        .expect("forwarded init");
+        assert!(repo.path().join(".ah-workspace").is_file());
+        assert!(repo.path().join("specs/evidence/README.md").is_file());
+        let workspace_file =
+            std::fs::read_to_string(repo.path().join(".agents/workspace.toml")).unwrap();
+        assert!(
+            workspace_file.contains("promote_target = \"main\""),
+            "{workspace_file}"
+        );
+
+        // `--dry-run` is forwarded too, and writes nothing.
+        let fresh = tempfile::tempdir().expect("repo tempdir");
+        let mut args = template_init_args(fresh.path(), Some("engineering-department"));
+        args.dry_run = true;
+        let init = args.workspace_init_args(false).expect("forwarded");
+        crate::workspace_cmd::init_with(
+            &init,
+            fresh.path(),
+            &store,
+            &crate::workspace_template::VaultCredentialProbe::new(None),
+            &config_core::provenance::Provenance::default(),
+            &mut Vec::new(),
+        )
+        .expect("forwarded dry run");
+        assert_eq!(std::fs::read_dir(fresh.path()).unwrap().count(), 0);
+    }
+
+    /// `--template` replaces the agent flow, so it conflicts with the agent's
+    /// inputs; `--set` and `--with` belong to it.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn repo_init_template_flag_conflicts_with_the_agent_flow() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            init: RepoInitArgs,
+        }
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(std::iter::once("init").chain(args.iter().copied()))
+        };
+        let ok = parse(&[
+            "--template",
+            "solo-full-company",
+            "--set",
+            "a=1",
+            "--with",
+            "x",
+        ])
+        .expect("template with set/with");
+        assert_eq!(ok.init.template.as_deref(), Some("solo-full-company"));
+        assert_eq!(ok.init.set, ["a=1"]);
+        assert_eq!(ok.init.with, ["x"]);
+        assert!(parse(&["--template", "t", "a project description"]).is_err());
+        assert!(parse(&["--template", "t", "--agent", "codex"]).is_err());
+        assert!(parse(&["--set", "a=1"]).is_err(), "--set needs --template");
+        assert!(parse(&["--with", "x"]).is_err(), "--with needs --template");
+        assert!(
+            parse(&["a project description"]).is_ok(),
+            "the agent flow still parses"
+        );
     }
 }

@@ -252,8 +252,8 @@ pub(crate) fn write_owner_only_file(path: &Path, contents: impl AsRef<[u8]>) -> 
 /// Resolution order:
 /// 1. `--account NAME` (explicit single account) → every reviewer pinned
 ///    to NAME, regardless of how many active accounts the registry has.
-///    Back-compat with the pre-`Auto` behaviour.
-/// 2. Effective strategy = `Auto` (from `--accounts-strategy`,
+///    Back-compat with the pre-`balanced` behaviour.
+/// 2. Effective strategy = `balanced` (`auto` is its alias; from `--accounts-strategy`,
 ///    configured credentials strategy, or the `review codebase` default)
 ///    AND the registry has 2+ active accounts for `common.agent` → call
 ///    `select_assignments` with
@@ -314,12 +314,12 @@ pub(crate) async fn resolve_per_reviewer_accounts(
     credentials_config.selection_strategy =
         effective_review_account_strategy(mode, common, credentials_config.selection_strategy);
 
-    // Rule 3a: only Auto triggers the multi-slot fan-out path. Other
+    // Rule 3a: only `balanced` (alias `auto`) triggers the multi-slot fan-out path. Other
     // strategies (Default / RoundRobin / HighestLimit) are designed
     // around single-account selection and are deferred to the
     // per-launcher resolver, which will rotate / pick per reviewer
     // exactly as it does today.
-    if credentials_config.selection_strategy != ah_credentials::SelectionStrategy::Auto {
+    if credentials_config.selection_strategy != ah_credentials::SelectionStrategy::Balanced {
         return Ok(vec![None; reviewers.len()]);
     }
 
@@ -387,7 +387,7 @@ pub(crate) async fn resolve_per_reviewer_accounts(
         reviewers = reviewers.len(),
         active_accounts = active_accounts.len(),
         assigned = result.iter().filter(|x| x.is_some()).count(),
-        "Resolved per-reviewer accounts via SelectionStrategy::Auto fan-out"
+        "Resolved per-reviewer accounts via SelectionStrategy::Balanced fan-out"
     );
     Ok(result)
 }
@@ -404,7 +404,7 @@ pub(crate) fn effective_review_account_strategy(
     if matches!(mode, ReviewSubjectKind::Codebase)
         && configured_strategy == ah_credentials::SelectionStrategy::Default
     {
-        return ah_credentials::SelectionStrategy::Auto;
+        return ah_credentials::SelectionStrategy::Balanced;
     }
 
     configured_strategy
@@ -597,6 +597,11 @@ pub(crate) fn launcher_for_agent(agent: AgentSoftware) -> anyhow::Result<Launche
         },
         AgentSoftware::Grok => LauncherCommand {
             subcommand: "grok",
+            extra_args: &[],
+            max_default_concurrent: None,
+        },
+        AgentSoftware::Muse => LauncherCommand {
+            subcommand: "muse",
             extra_args: &[],
             max_default_concurrent: None,
         },
@@ -1190,6 +1195,37 @@ mod tests {
         assert!(args.common.security);
     }
 
+    /// Every agent `ah review` accepts is launched through a subcommand that
+    /// exists, so no reviewer can fail as an unknown command (Muse campaign
+    /// M4: `--agent muse` was refused until `ah muse` existed, and now runs
+    /// through it).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn every_review_launcher_names_an_existing_subcommand() {
+        let subcommands: Vec<String> = crate::on_ah_main_stack(|| {
+            use clap::CommandFactory;
+            crate::Cli::command()
+                .get_subcommands()
+                .flat_map(|command| {
+                    std::iter::once(command.get_name().to_string())
+                        .chain(command.get_all_aliases().map(str::to_string))
+                })
+                .collect()
+        });
+        for agent in AgentSoftware::all() {
+            let Ok(launcher) = launcher_for_agent(*agent) else {
+                continue;
+            };
+            assert!(
+                subcommands.iter().any(|name| name == launcher.subcommand),
+                "ah review launches {agent:?} as `ah {}`, which is not a subcommand",
+                launcher.subcommand
+            );
+        }
+        let muse = launcher_for_agent(AgentSoftware::Muse).expect("ah review --agent muse");
+        assert_eq!(muse.subcommand, "muse");
+    }
+
     #[test]
     #[serial_test::parallel(env)]
     fn jobs_zero_is_rejected() {
@@ -1327,7 +1363,7 @@ mod tests {
                 &args,
                 ah_credentials::SelectionStrategy::Default,
             ),
-            ah_credentials::SelectionStrategy::Auto
+            ah_credentials::SelectionStrategy::Balanced
         );
     }
 
@@ -1354,7 +1390,7 @@ mod tests {
             effective_review_account_strategy(
                 ReviewSubjectKind::Codebase,
                 &args,
-                ah_credentials::SelectionStrategy::Auto,
+                ah_credentials::SelectionStrategy::Balanced,
             ),
             ah_credentials::SelectionStrategy::Default
         );

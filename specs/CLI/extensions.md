@@ -98,7 +98,10 @@ ah extensions options <NAME> --set KEY=VALUE [OPTIONS]
 DESCRIPTION
   Configure extension options via `extensions.<NAME>.options.<KEY>`. Keys and value types
   are validated against the manifest's `[[options]]` schema; `secret-ref` options resolve
-  to vault credentials rather than plaintext values.
+  to vault credentials rather than plaintext values. The values are stored in the daemon
+  database (`AH_DAEMON_DB_PATH`, else `$AH_HOME/daemon.sqlite`), the database every launch
+  reads its configuration layers from (the REST server's and `ah agent start`'s); before
+  2026-10-30 they went to the CLI's own `state.db`, where no launch read them.
 
 OPTIONS
   --set <KEY=VALUE>            Option key and value (repeatable)
@@ -176,9 +179,14 @@ database scopes are written by the WebUI and the REST defaults endpoint
 `enable` refuses an Extension that is neither installed nor built in, and either
 command refuses a name the `[extensions]` section reserves
 ([Extensions → Reserved names](../Extensions.md#reserved-names)). Either command
-refuses to write a key that a more foundational scope pins — the pin masks the key
-out of every scope above it, so the written value could never take effect — and
-names the pinning scope as `ah config --explain` reports it. Either command also
+refuses to write (or, with `--clear`, delete) a key that a more foundational scope
+pins — on the key itself, on `[extensions.<NAME>]` or on `[extensions]`; the pin
+masks the key out of every scope above it, so the written value could never take
+effect — with the refusal every configuration writer reports, naming the key, the
+target scope, the pinning scope and the pinned path
+(`Cannot set 'extensions.<NAME>.enabled' in repo scope: it is enforced by the user scope's pin on 'extensions', which a repo value cannot override`;
+[Configuration → Admin-enforced values](../Configuration.md#admin-enforced-values)).
+Either command also
 refuses a write that would make enablement resolution fail for that scope. The
 refusal reports the exclusive-slot, contract, `depends_on` or `conflicts` failure
 with the origins of the keys involved
@@ -189,13 +197,15 @@ provider at the scope, then `enable` the new one.
 
 ✓ **Category filter.** `ah extensions list --category <CATEGORY>` lists only the
 Extensions whose manifest declares that category; an unregistered category is
-refused. The registered category is `practice`
+refused. The registered categories are `practice`, `workspace-template`,
+`saas-connector` and `department-preset`
 ([Extensions → Categories](../Extensions.md#categories)).
 
 ### Operational Notes
 
 - The offered Marketplace catalog is refreshed as part of the general server configuration reload (`ah config reload`).
-- Per-task overrides on agent-launch commands use `--with <ext>` and `--without <ext>`.
+- `ah extensions connector-gateway` is the stdio MCP proxy that enforces a SaaS connector's `[connector_policy]` tool tiers; the launch path runs every connector's MCP server behind it ([CLI: Proposals](proposals.md#ah-extensions-connector-gateway)).
+- Per-task overrides on agent-launch commands use `--with <ext>` and `--without <ext>`; `ah task create` accepts `--with`. A SaaS connector or department preset named by `--with` also enables its transitive `depends_on` Extensions ([Department SaaS Connectors](../Department-SaaS-Connectors.md)).
 
 ---
 

@@ -9,6 +9,7 @@
 //! These constants ensure consistency across different test modules and avoid
 //! duplication of hardcoded paths.
 
+use ah_process_output::ReliableOutput;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -22,6 +23,7 @@ pub fn cache_dir() -> PathBuf {
 /// ZFS configuration
 pub mod zfs {
     use super::cache_dir;
+    use ah_process_output::ReliableOutput;
 
     /// ZFS backing file path
     pub fn backing_file() -> std::path::PathBuf {
@@ -79,11 +81,13 @@ pub mod zfs {
     }
 
     fn zfs_list_pools() -> Vec<String> {
-        let output =
-            match std::process::Command::new("zpool").args(["list", "-H", "-o", "name"]).output() {
-                Ok(out) if out.status.success() => out,
-                _ => return Vec::new(),
-            };
+        let output = match std::process::Command::new("zpool")
+            .args(["list", "-H", "-o", "name"])
+            .reliable_output()
+        {
+            Ok(out) if out.status.success() => out,
+            _ => return Vec::new(),
+        };
         String::from_utf8_lossy(&output.stdout)
             .lines()
             .filter(|l| !l.is_empty())
@@ -163,7 +167,7 @@ pub fn get_zfs_test_mount_point() -> Result<std::path::PathBuf, anyhow::Error> {
     // Get the mountpoint using zfs get command (same as check-test-filesystems.sh)
     let output = Command::new("zfs")
         .args(["get", "-H", "-o", "value", "mountpoint", &dataset_path])
-        .output()?;
+        .reliable_output()?;
 
     let mountpoint = checked_zfs_property(&dataset_path, "mountpoint", output)?;
 
@@ -181,7 +185,7 @@ pub fn get_zfs_test_mount_point() -> Result<std::path::PathBuf, anyhow::Error> {
     // (e.g., git instead of ZFS).
     let mounted_output = Command::new("zfs")
         .args(["get", "-H", "-o", "value", "mounted", &dataset_path])
-        .output()?;
+        .reliable_output()?;
 
     let mounted = checked_zfs_property(&dataset_path, "mounted", mounted_output)?;
     if mounted != "yes" {
@@ -214,6 +218,121 @@ fn checked_zfs_property(
     Ok(String::from_utf8(output.stdout)?.trim().to_string())
 }
 
+/// A child dataset of the ZFS test dataset that one test owns, created through
+/// the snapshots daemon with this deployment's AH identity.
+///
+/// A retained ZFS snapshot is taken only of a dataset the session owns
+/// (`specs/FS-Snapshots/FS-Snapshots-Overview.md` § "What a retained ZFS
+/// snapshot may capture"), so a test that snapshots a working directory needs
+/// one of its own rather than a subdirectory of the shared test dataset — the
+/// shape of the leak. Drop destroys the snapshots below it and then the
+/// dataset, through the daemon's exact operations.
+#[cfg(unix)]
+pub struct OwnedZfsTestDataset {
+    /// The child dataset's name.
+    pub dataset: String,
+    /// Where it is mounted.
+    pub mountpoint: PathBuf,
+    socket: PathBuf,
+    owner: String,
+    branch: String,
+    lease_id: String,
+}
+
+#[cfg(unix)]
+impl OwnedZfsTestDataset {
+    /// Create `<test dataset>/ah_test_<tag>_<unique>` through the daemon at
+    /// `socket`, owned by `AH_DEPLOYMENT_ID` (default `ah-local`).
+    pub fn create(socket: &std::path::Path, tag: &str) -> Result<Self, anyhow::Error> {
+        use ah_fs_snapshots_daemon::types::{
+            ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE, ZfsResourceIdentity,
+        };
+        let unique = format!(
+            "{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let dataset = format!("{}/ah_test_{tag}_{unique}", zfs::dataset_path());
+        let owner = std::env::var("AH_DEPLOYMENT_ID").unwrap_or_else(|_| "ah-local".to_string());
+        let branch = format!("test-dataset-{tag}-{unique}");
+        let lease_id = format!("zfs-test-dataset-{tag}-{unique}");
+        let identity = ZfsResourceIdentity {
+            owner: owner.clone().into_bytes(),
+            branch: branch.clone().into_bytes(),
+            lease_id: lease_id.clone().into_bytes(),
+            lease_expires_epoch: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+                + 24 * 3600,
+            lifecycle: ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE.as_bytes().to_vec(),
+        };
+        let mountpoint = ah_fs_snapshots_daemon::client::DaemonClient::with_socket_path(socket)
+            .create_zfs_owned(&dataset, identity)
+            .map_err(|error| anyhow::anyhow!("create owned test dataset {dataset}: {error}"))?;
+        Ok(Self {
+            dataset,
+            mountpoint: PathBuf::from(mountpoint),
+            socket: socket.to_path_buf(),
+            owner,
+            branch,
+            lease_id,
+        })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for OwnedZfsTestDataset {
+    fn drop(&mut self) {
+        use ah_fs_snapshots_daemon::types::{
+            ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE, ZfsExactResourcePolicy,
+        };
+        let client = ah_fs_snapshots_daemon::client::DaemonClient::with_socket_path(&self.socket);
+        // The snapshots first: a dataset with snapshots cannot be destroyed.
+        if let Ok(out) = Command::new("zfs")
+            .args([
+                "list",
+                "-H",
+                "-p",
+                "-r",
+                "-t",
+                "snapshot",
+                "-o",
+                "name,ah:owner,ah:branch,ah:lease-id,ah:lifecycle",
+                &self.dataset,
+            ])
+            .reliable_output()
+        {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let fields: Vec<&str> = line.split('\t').collect();
+                if fields.len() != 5 || fields[1] == "-" {
+                    continue;
+                }
+                let _ = client.delete_zfs_exact(
+                    fields[0],
+                    ZfsExactResourcePolicy {
+                        owner: fields[1].as_bytes().to_vec(),
+                        branch: fields[2].as_bytes().to_vec(),
+                        lease_id: fields[3].as_bytes().to_vec(),
+                        lifecycle: fields[4].as_bytes().to_vec(),
+                    },
+                );
+            }
+        }
+        let policy = || ZfsExactResourcePolicy {
+            owner: self.owner.clone().into_bytes(),
+            branch: self.branch.clone().into_bytes(),
+            lease_id: self.lease_id.clone().into_bytes(),
+            lifecycle: ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE.as_bytes().to_vec(),
+        };
+        let _ = client.unmount_zfs_exact(&self.dataset, policy());
+        let _ = client.delete_zfs_exact(&self.dataset, policy());
+    }
+}
+
 /// Require the current user to have the complete delegation needed by ZFS
 /// snapshot integration tests.
 ///
@@ -232,12 +351,17 @@ fn require_zfs_test_delegation_with_checker(
     checker: &std::path::Path,
     dataset_path: &str,
 ) -> Result<(), anyhow::Error> {
-    let output = Command::new("bash").arg(checker).arg(dataset_path).output().map_err(|error| {
-        anyhow::anyhow!(
-            "Failed to execute ZFS delegation readiness checker {}: {error}",
-            checker.display()
-        )
-    })?;
+    let output =
+        Command::new("bash")
+            .arg(checker)
+            .arg(dataset_path)
+            .reliable_output()
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "Failed to execute ZFS delegation readiness checker {}: {error}",
+                    checker.display()
+                )
+            })?;
 
     if output.status.success() {
         return Ok(());
@@ -280,6 +404,7 @@ pub fn get_preferred_test_filesystem_root() -> Option<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::{checked_zfs_property, require_zfs_test_delegation_with_checker};
+    use ah_process_output::ReliableOutput;
     use std::fs;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -411,7 +536,7 @@ mod tests {
     fn zfs_mounted_property_command_failure_is_not_treated_as_mounted() {
         let output = std::process::Command::new("bash")
             .args(["-c", "printf 'permission denied' >&2; exit 17"])
-            .output()
+            .reliable_output()
             .expect("run property command fixture");
 
         // Capture the status's OWN rendering before `output` is moved: Rust

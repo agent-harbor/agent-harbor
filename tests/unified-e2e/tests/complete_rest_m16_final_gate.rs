@@ -1,6 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use ah_process_output::ReliableOutput;
 #[cfg(unix)]
 use std::time::Instant;
 use std::{
@@ -397,7 +398,7 @@ fn task_workspace_is_isolated_from_enclosing_git_checkout() -> Result<()> {
     let top_level = Command::new("git")
         .args(["rev-parse", "--show-toplevel"])
         .current_dir(&workspace)
-        .output()
+        .reliable_output()
         .context("probe isolated workspace Git root")?;
     log.write_all(&top_level.stdout)?;
     log.write_all(&top_level.stderr)?;
@@ -480,6 +481,7 @@ fn sample_task_request(workspace: &Path) -> Result<CreateTaskRequest> {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        allowed_tools: None,
     })
 }
 
@@ -984,7 +986,7 @@ fn run_ah_json<const N: usize>(
         .env_remove("AH_REMOTE_SERVER")
         .env_remove("AH_REST_BASE_URL")
         .current_dir(cwd)
-        .output()
+        .reliable_output()
         .with_context(|| format!("run ah {}", args.join(" ")))?;
     if !output.status.success() {
         bail!(

@@ -158,6 +158,7 @@ function transformApiSession(apiSession: Record<string, unknown>): Session {
     createdAt,
     updatedAt,
     prompt,
+    ...(typeof raw.description === 'string' ? { description: raw.description } : {}),
     vcs,
     runtime,
     workspace: raw.workspace,

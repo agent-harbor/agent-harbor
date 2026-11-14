@@ -183,6 +183,8 @@ fn launch_spec(orchestrator: &str, jti: &str) -> VmLaunchSpec {
         org_id: "tenant-1".to_string(),
         project_id: Some("proj-1".to_string()),
         runtime_env: BTreeMap::new(),
+        session_id: None,
+        session_deadline_unix: None,
     }
 }
 
@@ -466,6 +468,10 @@ fn enabled_task_firing_at(name: &str, fire_at: DateTime<Utc>) -> ScheduledTask {
         notify_on_failure: false,
         created_at: t0(),
         updated_at: t0(),
+        workspace_uid: None,
+        repository_id: None,
+        owner: None,
+        retired_at: None,
     }
 }
 

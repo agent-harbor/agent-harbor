@@ -154,6 +154,11 @@ pub struct TenantMiddlewareConfig {
     /// ([`crate::recording_upload_auth`]). `None`: the scheme is refused.
     /// Built by [`crate::recording_upload_auth::RecordingUploadTokens::for_server`].
     pub recording_upload_tokens: Option<crate::recording_upload_auth::RecordingUploadTokens>,
+    /// The daemon's UI credential store. On a single-user hub with REST
+    /// authentication it admits a browser that signed in with the WebUI password,
+    /// by its cookie, to the routes beyond the data endpoints
+    /// ([`password_session_admits`]). `None`: no cookie is admitted here.
+    pub ui_auth: Option<Arc<crate::data_auth::UiAuth>>,
 }
 
 impl Default for TenantMiddlewareConfig {
@@ -165,6 +170,7 @@ impl Default for TenantMiddlewareConfig {
             hosted_request_pool: None,
             sdk_tokens: None,
             recording_upload_tokens: None,
+            ui_auth: None,
         }
     }
 }
@@ -306,6 +312,22 @@ pub async fn tenant_middleware(
                 error.into_response()
             }
         };
+    }
+
+    // Self-Hosted-Fleet §3.9: a browser that signed in with the WebUI password
+    // holds the owner's session, so on a single-user hub with REST
+    // authentication its cookie admits the routes beyond the data endpoints,
+    // as tenant zero, exactly as the unauthenticated single-user path does.
+    // Only a request with no `Authorization` header and a password session's
+    // cookie qualifies (`password_session_admits` checks the cookie's origin).
+    if let Some(ui_auth) = config.ui_auth.as_deref() {
+        if matches!(config.deployment_mode, DeploymentMode::SingleUser)
+            && config.auth_config.requires_auth()
+            && req.headers().get(header::AUTHORIZATION).is_none()
+            && crate::data_auth::password_session_admits(ui_auth, req.headers(), req.method())
+        {
+            return admit_password_session(req, next).await;
+        }
     }
 
     // Capture audit metadata before resolve_tenant_context consumes the
@@ -557,6 +579,12 @@ fn is_tenant_exempt_path(path: &str) -> bool {
         // SDS5: the WebUI's one-time login exchange authenticates the caller
         // by the single-use code it redeems (`crate::data_auth::ui_login`).
         || path == crate::data_auth::UI_LOGIN_PATH
+        // Self-Hosted-Fleet §3.9: the WebUI password sign-in authenticates its
+        // own caller (the password, through its throttle).
+        || path == crate::webui_password::PASSWORD_SESSION_PATH
+        || path == crate::webui_passkey::SIGN_IN_METHODS_PATH
+        || path == crate::webui_passkey::PASSKEY_SIGN_IN_OPTIONS_PATH
+        || path == crate::webui_passkey::PASSKEY_SIGN_IN_PATH
         || path == "/api/v1/auth/token"
         || path == "/api/v1/auth/oauth/github"
         || path == "/api/v1/auth/oauth/github/callback"
@@ -592,7 +620,7 @@ fn is_tenant_exempt_path(path: &str) -> bool {
 }
 
 /// The remote LLM proxy's service routes (`POST /api/v1/llm-proxy/tokens/introspect`,
-/// `PUT /api/v1/llm-proxy/registration`). They authenticate the proxy's
+/// `PUT /api/v1/llm-proxy/registration`, `POST /api/v1/llm-proxy/usage`). They authenticate the proxy's
 /// service token themselves (`handlers::llm_proxy`), which no user resolver
 /// would accept, and take their organization from that token. Method-aware:
 /// `GET /api/v1/llm-proxy/registration` is a user route and is resolved
@@ -600,6 +628,7 @@ fn is_tenant_exempt_path(path: &str) -> bool {
 fn is_llm_proxy_service_request(method: &Method, path: &str) -> bool {
     (method == Method::POST && path == crate::handlers::llm_proxy::INTROSPECT_PATH)
         || (method == Method::PUT && path == crate::handlers::llm_proxy::REGISTRATION_PATH)
+        || (method == Method::POST && path == crate::handlers::llm_proxy::USAGE_PATH)
 }
 
 fn is_public_sso_path(path: &str) -> bool {
@@ -651,6 +680,30 @@ fn is_agentharborfs_share_capability_path(path: &str) -> bool {
         }
         _ => false,
     }
+}
+
+/// Admit a request authorized by a WebUI password session (see the caller in
+/// [`tenant_middleware`]). The extensions match the single-user path's: the
+/// default tenant, the owner role, and the cooperative `X-User-Id` attribution
+/// the same path would have resolved.
+async fn admit_password_session(mut req: Request, next: Next) -> Response {
+    tracing::info!(
+        target: "ah_audit",
+        event = "auth_success",
+        method = %req.method(),
+        path = %req.uri().path(),
+        auth_mode = "webui-password-session",
+        "authenticated request"
+    );
+    let user_id = extract_user_id_header(req.headers());
+    req.extensions_mut().insert(TenantContext::default());
+    req.extensions_mut().insert(TeamContext::new(TenantContext::default(), None));
+    req.extensions_mut().insert(RequestPrincipal(None));
+    req.extensions_mut().insert(AuthenticatedTenantPrincipal {
+        user_id,
+        role: Some("owner".to_string()),
+    });
+    next.run(req).await
 }
 
 /// Resolve TenantContext from request based on deployment mode.
@@ -1650,6 +1703,7 @@ mod tests {
             hosted_request_pool: None,
             sdk_tokens: None,
             recording_upload_tokens: None,
+            ui_auth: None,
         };
 
         let req = HttpRequest::builder().uri("/api/v1/tasks").body(Body::empty()).unwrap();
@@ -1678,6 +1732,7 @@ mod tests {
             hosted_request_pool: None,
             sdk_tokens: None,
             recording_upload_tokens: None,
+            ui_auth: None,
         };
 
         let req = HttpRequest::builder().uri("/api/v1/tasks").body(Body::empty()).unwrap();
@@ -1707,6 +1762,7 @@ mod tests {
             hosted_request_pool: None,
             sdk_tokens: None,
             recording_upload_tokens: None,
+            ui_auth: None,
         };
 
         let req = HttpRequest::builder()
@@ -1736,6 +1792,7 @@ mod tests {
             hosted_request_pool: None,
             sdk_tokens: None,
             recording_upload_tokens: None,
+            ui_auth: None,
         };
 
         let req = HttpRequest::builder()
@@ -1772,6 +1829,7 @@ mod tests {
             hosted_request_pool: None,
             sdk_tokens: Some(issuer),
             recording_upload_tokens: None,
+            ui_auth: None,
         };
 
         let req = HttpRequest::builder()
@@ -1814,6 +1872,7 @@ mod tests {
             hosted_request_pool: None,
             sdk_tokens: Some(issuer),
             recording_upload_tokens: None,
+            ui_auth: None,
         };
 
         for auth in [
@@ -1855,6 +1914,7 @@ mod tests {
             hosted_request_pool: None,
             sdk_tokens: None,
             recording_upload_tokens: None,
+            ui_auth: None,
         };
 
         // A request presenting the configured per-user key is attributed to alice.
@@ -1918,6 +1978,7 @@ mod tests {
             hosted_request_pool: None,
             sdk_tokens: None,
             recording_upload_tokens: None,
+            ui_auth: None,
         };
 
         let req = HttpRequest::builder()

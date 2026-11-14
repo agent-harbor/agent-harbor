@@ -1,32 +1,32 @@
 ╔════════════════════════════════════════════════════════════════════════════════════════════════════╗
-║  s under temporary dir "/tmp" (codex_home: AbsolutePathBuf("/tmp/.tmpB4ucS7/.codex"))              ║
-║  ╭───────────────────────────────────────────────╮                                                 ║
-║  │ >_ OpenAI Codex (v0.144.1)                    │                                                 ║
-║  │                                               │                                                 ║
-║  │ model:       gpt-5.2-codex   /model to change │                                                 ║
-║  │ directory:   ~                                │                                                 ║
-║  │ permissions: YOLO mode                        │                                                 ║
-║  ╰───────────────────────────────────────────────╯                                                 ║
+║s under temporary dir "/tmp" (codex_home: AbsolutePathBuf("/tmp/.tmpB4ucS7/.codex"))                ║
+║╭───────────────────────────────────────────────╮                                                   ║
+║│ >_ OpenAI Codex (v0.144.1)                    │                                                   ║
+║│                                               │                                                   ║
+║│ model:       gpt-5.2-codex   /model to change │                                                   ║
+║│ directory:   ~                                │                                                   ║
+║│ permissions: YOLO mode                        │                                                   ║
+║╰───────────────────────────────────────────────╯                                                   ║
 ║                                                                                                    ║
-║    Tip: Our most capable model yet. GPT-5.6 Sol can tackle complex code changes, dig into research,║
-║    produce polished documents, and take on your most ambitious work. Sol is highly capable at lower║
-║    reasoning efforts—try starting lower, then turn it up for harder jobs.                          ║
-║                                                                                                    ║
-║                                                                                                    ║
-║  › Run echo command to print hello and redirect to terminal-output.txt                             ║
+║  Tip: Our most capable model yet. GPT-5.6 Sol can tackle complex code changes, dig into research,  ║
+║  produce polished documents, and take on your most ambitious work. Sol is highly capable at lower  ║
+║  reasoning efforts—try starting lower, then turn it up for harder jobs.                            ║
 ║                                                                                                    ║
 ║                                                                                                    ║
-║  • Working (0s • esc to interrupt)                                                                 ║
+║› Run echo command to print hello and redirect to terminal-output.txt                               ║
 ║                                                                                                    ║
 ║                                                                                                    ║
-║  › Implement {feature}                                                                             ║
-║                                                                                                    ║
-║    gpt-5.2-codex default · ~                                                                       ║
+║• Working (0s • esc to interrupt)                                                                   ║
 ║                                                                                                    ║
 ║                                                                                                    ║
+║› Implement {feature}                                                                               ║
+║                                                                                                    ║
+║  gpt-5.2-codex default · ~                                                                         ║
 ║                                                                                                    ║
 ║                                                                                                    ║
 ║                                                                                                    ║
 ║                                                                                                    ║
-║ ⛨ 0 halts prevented • ◳ 0 changes recorded · 0 MB      69/69 ↕   Context: 0%  F4 Switch to AH TUI  ║
+║                                                                                                    ║
+║                                                                                                    ║
+║  ⛨ 0 halts prevented • ◳ 0 changes recorded · 0 MB                            F4 Switch to AH TUI  ║
 ╚════════════════════════════════════════════════════════════════════════════════════════════════════╝

@@ -22,6 +22,7 @@ use ah_domain_types::{
 };
 use ah_fs_snapshots::PreparedWorkspace;
 use ah_local_db::{SessionRecord, SpawnParentage, TaskLaunchParamsRecord, connection::Database};
+use ah_process_output::ReliableOutput;
 use ah_repo::VcsRepo;
 use ah_rest_api_contract::{
     CreateTaskRequest, CreateTaskResponse, ManagerRequest, OutputConfig as RestOutputConfig,
@@ -534,6 +535,16 @@ pub struct TaskCreateArgs {
     #[arg(long = "priority", value_enum, value_name = "LEVEL")]
     pub priority: Option<ah_domain_types::SessionPriority>,
 
+    /// When the Manager evaluates a waiting item: `elapsed` (the
+    /// elapsed-time schedule), `cache-deadline` (shortly before the
+    /// session's prompt cache expires, when that deadline is known) or
+    /// `earliest` (whichever comes first). Precedence-participating (no clap
+    /// default): `--auto-answer-timing` > `AH_AUTO_ANSWER_TIMING` >
+    /// `[manager] auto-answer-timing`; `elapsed` when none is set. See
+    /// `specs/Inbox-Prioritization.md`.
+    #[arg(long = "auto-answer-timing", value_enum, value_name = "MODE")]
+    pub auto_answer_timing: Option<ah_domain_types::AutoAnswerTiming>,
+
     /// Run task in a local sandbox
     #[arg(long = "sandbox", value_name = "TYPE", default_value = "none")]
     pub sandbox: String,
@@ -643,7 +654,7 @@ pub struct TaskCreateArgs {
     #[arg(long = "executor", value_name = "NAME")]
     pub executors: Vec<String>,
 
-    /// Control creation of metadata-only commits when task files are disabled (default: yes)
+    /// Control creation of metadata-only commits (default: yes)
     #[arg(
         long = "create-metadata-commits",
         value_name = "yes|no",
@@ -663,6 +674,17 @@ pub struct TaskCreateArgs {
     /// Servers from this file are merged with --mcp-server flags
     #[arg(long = "mcp-config", value_name = "PATH")]
     pub mcp_config: Option<PathBuf>,
+
+    /// Add an Extension to this task's effective set, as
+    /// `name[@version][:key=value[,key=value…]]`. Repeatable. Selecting a SaaS
+    /// connector (`stripe-finance`) or a department preset (`finance-suite`)
+    /// also enables its transitive `depends_on` Extensions (the preset's whole
+    /// connector stack); an unknown name is refused, listing the known ones.
+    /// The same semantics as `ah <agent> --with` and `ah workspace init --with`
+    /// (`specs/Department-SaaS-Connectors.md`). A task run on a server is
+    /// resolved by that server.
+    #[arg(long = "with", value_name = "EXTRA")]
+    pub with_extras: Vec<String>,
 
     /// Starting point mode for workspace provisioning.
     ///
@@ -766,8 +788,9 @@ pub struct TaskCreateArgs {
     #[arg(long = "schedule-notify-on-failure")]
     pub schedule_notify_on_failure: bool,
 
-    /// Scheduled-task display name.  Defaults to the branch name when
-    /// omitted.  The host enforces uniqueness within the tenant.
+    /// Scheduled-task display name.  Defaults to the branch name, else
+    /// to `scheduled-<prompt words>-<8 hex>`.  The host enforces
+    /// uniqueness within the tenant.
     #[arg(long = "schedule-name", value_name = "NAME")]
     pub schedule_name: Option<String>,
 
@@ -846,6 +869,7 @@ impl Default for TaskCreateArgs {
             notifications: "yes".to_string(),
             follow: false,
             mcp_config: None,
+            with_extras: Vec::new(),
             starting_point: None,
             from_snapshot: None,
             with_desktop: None,
@@ -864,7 +888,29 @@ impl Default for TaskCreateArgs {
             remote: crate::remote::RemoteTaskArgs::default(),
             detach: crate::common_agent_flags::DetachFlags::default(),
             priority: None,
+            auto_answer_timing: None,
         }
+    }
+}
+
+/// The name `ah task --schedule` gives a schedule created without
+/// `--schedule-name` or a branch: `scheduled-` and up to six lower-case
+/// words of the prompt, then eight hex digits of a fresh UUIDv7 so two
+/// schedules of the same prompt do not collide on the server's unique
+/// `(org, name)`.
+fn default_schedule_name(prompt: &str) -> String {
+    let words: Vec<String> = prompt
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .take(6)
+        .map(str::to_lowercase)
+        .collect();
+    let unique = uuid::Uuid::now_v7().simple().to_string();
+    let suffix = &unique[unique.len() - 8..];
+    if words.is_empty() {
+        format!("scheduled-{suffix}")
+    } else {
+        format!("scheduled-{}-{suffix}", words.join("-"))
     }
 }
 
@@ -1127,6 +1173,77 @@ impl TaskCreateArgs {
         }
     }
 
+    /// The REST `extras` request this invocation expresses: its `--with`
+    /// entries as structured selectors (`name`, pinned `version`, per-task
+    /// `options`). `None` without `--with`, so a task with no Extension
+    /// request sends exactly what it sent before. The server expands a
+    /// connector or preset and fails closed on an unknown name
+    /// ([`crate::extras_resolve::expand_with_references`] semantics).
+    ///
+    /// An entry that does not parse is passed through verbatim for the server
+    /// to refuse rather than dropped; [`Self::validate_with_extras`] has
+    /// already refused it before any side effect on every real run.
+    fn rest_extras_request(&self) -> Option<ah_rest_api_contract::ExtrasRequest> {
+        if self.with_extras.is_empty() {
+            return None;
+        }
+        let with = self
+            .with_extras
+            .iter()
+            .map(|entry| match ah_extras::parse_with_selector(entry) {
+                Ok(selector) => {
+                    let mut parsed =
+                        ah_rest_api_contract::ExtrasWithEntry::from(selector.reference);
+                    if !selector.options.is_empty() {
+                        parsed.options = Some(selector.options);
+                    }
+                    parsed
+                }
+                Err(_) => ah_rest_api_contract::ExtrasWithEntry::from(entry.as_str()),
+            })
+            .collect();
+        Some(ah_rest_api_contract::ExtrasRequest {
+            with,
+            ..Default::default()
+        })
+    }
+
+    /// Refuse a bad `--with` before the task creates a branch, workspace or
+    /// record. Every route checks the selector grammar. A task executed by
+    /// this process (the local route) also resolves the names through the
+    /// layered Extension store and expands connectors and presets, so an
+    /// unknown name or a missing dependency fails here, listing the known
+    /// Extensions, instead of in a pane that has already opened. A task sent
+    /// to a server is resolved by that server's own store and is not checked
+    /// against this machine's.
+    fn validate_with_extras(
+        &self,
+        resolved_json: &serde_json::Value,
+        provenance: &config_core::provenance::Provenance,
+        route: &TaskExecutionRoute,
+    ) -> Result<()> {
+        if self.with_extras.is_empty() {
+            return Ok(());
+        }
+        match route {
+            TaskExecutionRoute::Server { .. } => {
+                for entry in &self.with_extras {
+                    ah_extras::parse_with_selector(entry)
+                        .map_err(|message| anyhow::anyhow!(message))?;
+                }
+            }
+            TaskExecutionRoute::Local => {
+                let store = crate::extras_resolve::resolution_store_in(
+                    resolved_json,
+                    provenance,
+                    ah_extras::store::extensions_store_roots(),
+                );
+                crate::extras_resolve::expand_with_flags(&self.with_extras, &store)?;
+            }
+        }
+        Ok(())
+    }
+
     /// The fleet requirement this invocation expresses, if any.
     ///
     /// `None` when no executor was named, so a task with no placement
@@ -1149,6 +1266,7 @@ impl TaskCreateArgs {
         agent_choices: &[AgentChoice],
         labels: &[(String, String)],
         priority: ah_domain_types::SessionPriority,
+        auto_answer_timing: ah_domain_types::AutoAnswerTiming,
     ) -> CreateTaskRequest {
         CreateTaskRequest {
             execution_profile: None,
@@ -1181,7 +1299,7 @@ impl TaskCreateArgs {
             delivery: None,
             output: self.rest_output_config(),
             task_executor: Some(TaskExecutorRequest::agent_harbor()),
-            extras: None,
+            extras: self.rest_extras_request(),
             // Manager consent boundary for this task: carry the resolved
             // `--auto-answer` categories to the server so the loop driver's
             // Manager knows which blocked questions / async feedback / product
@@ -1190,6 +1308,13 @@ impl TaskCreateArgs {
             // the user narrows it (see `resolved_auto_answer`).
             manager: Some(ManagerRequest {
                 auto_answer: self.resolved_auto_answer(),
+                question_automation: None,
+                // When the Manager evaluates a waiting item (`--auto-answer-timing`).
+                // Omitted at the default: the contract reads an absent value as
+                // `elapsed`, as an execution profile without the key sends it.
+                auto_answer_timing: (auto_answer_timing
+                    != ah_domain_types::AutoAnswerTiming::default())
+                .then_some(auto_answer_timing),
             }),
             labels: labels.iter().cloned().collect(),
             webhooks: vec![],
@@ -1210,7 +1335,72 @@ impl TaskCreateArgs {
             // Resolved from --priority / AH_PRIORITY / [inbox] default-priority
             // by the caller (`crate::session_priority`).
             priority: Some(priority),
+            allowed_tools: None,
         }
+    }
+
+    /// The `POST /api/v1/tasks` body this invocation sends to a server:
+    /// [`Self::build_loop_driver_task_request`] plus the configured
+    /// question-automation mode and the enrolled workspace the repository
+    /// belongs to. `local_daemon` is whether the server is this machine's
+    /// daemon, the only one told the enrollment identity.
+    ///
+    /// Both the immediate server launch and `--schedule` (whose stored
+    /// payload must be exactly what an immediate launch posts) build it here.
+    #[allow(clippy::too_many_arguments)]
+    async fn server_launch_request(
+        &self,
+        prompt: &str,
+        prepared_workspace: &PreparedWorkspace,
+        agent_choices: &[AgentChoice],
+        labels: &[(String, String)],
+        priority: ah_domain_types::SessionPriority,
+        auto_answer_timing: ah_domain_types::AutoAnswerTiming,
+        resolved_config: &serde_json::Value,
+        repo_root: &Path,
+        local_daemon: bool,
+    ) -> Result<CreateTaskRequest> {
+        let mut request = self.build_loop_driver_task_request(
+            prompt,
+            prepared_workspace,
+            agent_choices,
+            labels,
+            priority,
+            auto_answer_timing,
+        );
+        // `question_automation.mode` (written by `ah workspace init
+        // --template zero-human-*`): under `oracle-consensus` no
+        // clarifying question may wait in the human Inbox, so the mode
+        // travels with the request and widens the answerable set to
+        // cover `questions` (the server applies the same rule).
+        let question_automation =
+            crate::auto_answer::question_automation_mode_from_config(resolved_config)
+                .map_err(|e| anyhow::anyhow!("invalid configuration: {e}"))?;
+        if question_automation != ah_domain_types::QuestionAutomationMode::default() {
+            // Replacing an explicit `--auto-answer` choice must be loud.
+            if let Some(notice) = crate::auto_answer::question_mode_override_notice(
+                self.auto_answer.as_deref(),
+                question_automation,
+            ) {
+                tracing::warn!("{notice}");
+            }
+            if let Some(manager) = request.manager.as_mut() {
+                manager.auto_answer =
+                    question_automation.apply_to(std::mem::take(&mut manager.auto_answer));
+                manager.question_automation = Some(question_automation);
+            }
+        }
+        // The task names the enrolled workspace it runs in, so its
+        // sessions record it and resolve its DB workspace layer
+        // (WA5). The local daemon's catalog holds this machine's
+        // enrollment records; a remote server is not told an
+        // identity it may not hold.
+        if let Some(workspace) =
+            crate::workspace_enrollment::launch_workspace(repo_root, local_daemon).await
+        {
+            request.workspace = Some(workspace);
+        }
+        Ok(request)
     }
 
     /// Submit the task to the REST server.
@@ -1367,6 +1557,8 @@ impl TaskCreateArgs {
             branch: None,
             final_message: None,
             priority: Some(detach_priority),
+            description: None,
+            name: None,
         };
         crate::detach::run_detachable(
             work,
@@ -1415,7 +1607,7 @@ impl TaskCreateArgs {
         // local sandbox / workspace plumbing because the host stores the
         // raw `task_payload_json` and re-POSTs it on every fire.
         if self.schedule.is_some() {
-            return self.run_schedule(global_config).await;
+            return self.run_schedule(global_config, repo_override, fs_snapshots).await;
         }
 
         // Parse boolean-ish task options
@@ -1456,6 +1648,10 @@ impl TaskCreateArgs {
             self.priority,
             &resolved_config.provenance,
         )?;
+        let auto_answer_timing = crate::auto_answer_timing::resolve_auto_answer_timing(
+            self.auto_answer_timing,
+            &resolved_config.provenance,
+        )?;
 
         // Validate remote starting-point selector boundaries before branch or
         // workspace side effects. `ah ssh`, `ah winrm`, and `ah task --remote`
@@ -1479,6 +1675,15 @@ impl TaskCreateArgs {
         // even been read at this point, which is the property this milestone
         // exists to guarantee.
         let execution_route = self.resolve_execution_route(&resolved_config.json)?;
+
+        // `--with`: refuse an unresolvable Extension before any side effect
+        // (including a `--dry-run` that would otherwise print a plan that
+        // cannot run).
+        self.validate_with_extras(
+            &resolved_config.json,
+            &resolved_config.provenance,
+            &execution_route,
+        )?;
 
         // Dry-run: print the resolved execution plan and exit before any mutations.
         if self.dry_run {
@@ -1648,6 +1853,12 @@ impl TaskCreateArgs {
             if let Some(target_branch) = &self.target_branch {
                 launch_params = launch_params.target_branch(target_branch.clone());
             }
+            if !self.with_extras.is_empty() {
+                // Validated and expanded before any side effect
+                // (`validate_with_extras`); the launched agent resolves the same
+                // selections again in its own configuration.
+                launch_params = launch_params.with_extensions(self.with_extras.clone());
+            }
             if let Some(fleet) = &self.fleet {
                 launch_params = launch_params.fleet(fleet.clone());
             }
@@ -1738,24 +1949,19 @@ impl TaskCreateArgs {
             // substitutes the LOCAL task manager — it cannot override an
             // explicit request for the server route.
             if let TaskExecutionRoute::Server { base_url } = &execution_route {
-                let mut request = self.build_loop_driver_task_request(
-                    &processed_prompt,
-                    &prepared_workspace,
-                    &agent_choices,
-                    &label_vec,
-                    session_priority,
-                );
-                // The task names the enrolled workspace it runs in, so its
-                // sessions record it and resolve its DB workspace layer
-                // (WA5). The local daemon's catalog holds this machine's
-                // enrollment records; a remote server is not told an
-                // identity it may not hold.
-                if let Some(workspace) =
-                    crate::workspace_enrollment::launch_workspace(repo.root(), base_url.is_none())
-                        .await
-                {
-                    request.workspace = Some(workspace);
-                }
+                let request = self
+                    .server_launch_request(
+                        &processed_prompt,
+                        &prepared_workspace,
+                        &agent_choices,
+                        &label_vec,
+                        session_priority,
+                        auto_answer_timing,
+                        &resolved_config.json,
+                        repo.root(),
+                        base_url.is_none(),
+                    )
+                    .await?;
                 let response =
                     self.launch_task_via_rest(&request, base_url.as_deref()).await?;
 
@@ -2051,10 +2257,23 @@ impl TaskCreateArgs {
     ///
     /// Builds the wire shape of `POST /api/v1/scheduled-tasks` from the
     /// CLI flags and POSTs it.  No working-tree mutation, no editor
-    /// invocation, no local sandbox plumbing.  The stored task
-    /// payload mirrors the regular `/api/v1/tasks` body shape so the
-    /// scheduler's dispatcher can replay it verbatim on every fire.
-    async fn run_schedule(self, global_config: Option<&str>) -> Result<()> {
+    /// invocation, no local sandbox plumbing.
+    ///
+    /// The stored task payload is the request an immediate `ah task` server
+    /// launch posts ([`Self::server_launch_request`]): the same resolved
+    /// agents, labels, priority and auto-answer settings, and the
+    /// repository's working copy as the planned workspace. A fire posts it
+    /// to `POST /api/v1/tasks`, which requires `repo` and `runtime`; a
+    /// payload of only the prompt and labels was refused on every fire
+    /// (issue `2026-10-11-ah-task-schedule-stores-a-payload-the-task-endpoint-rejects`).
+    /// Without `--schedule-name` or a branch the schedule is named after its
+    /// prompt ([`default_schedule_name`]).
+    async fn run_schedule(
+        self,
+        global_config: Option<&str>,
+        repo_override: Option<String>,
+        fs_snapshots: crate::tui::FsSnapshotsType,
+    ) -> Result<()> {
         use crate::scheduled_task::{
             build_scheduled_task_create_body, misfire_policy_from_cli, schedule_spec_from_cli,
         };
@@ -2063,6 +2282,9 @@ impl TaskCreateArgs {
             .schedule
             .as_deref()
             .ok_or_else(|| anyhow::anyhow!("run_schedule called without --schedule"))?;
+        let schedule =
+            schedule_spec_from_cli(schedule_spec, &self.schedule_timezone, self.schedule_jitter)?;
+        let misfire = misfire_policy_from_cli(&self.schedule_misfire)?;
 
         // Prompt is required for the scheduled-task body (the stored
         // task_payload_json round-trips through the regular task
@@ -2071,27 +2293,61 @@ impl TaskCreateArgs {
             anyhow::anyhow!("Scheduled tasks require a prompt; pass --prompt or --prompt-file")
         })?;
 
-        let schedule =
-            schedule_spec_from_cli(schedule_spec, &self.schedule_timezone, self.schedule_jitter)?;
-        let misfire = misfire_policy_from_cli(&self.schedule_misfire)?;
-
-        // Build the regular task payload the host will replay on each
-        // fire.  We deliberately keep this minimal (prompt + labels);
-        // the spec stores it as opaque JSON and the host's
-        // `/api/v1/tasks` handler validates the shape on every fire.
-        let labels = Self::parse_labels(&self.labels)?;
-        let labels_json: serde_json::Map<String, serde_json::Value> =
-            labels.into_iter().map(|(k, v)| (k, serde_json::Value::String(v))).collect();
-        let task_payload = serde_json::json!({
-            "prompt": prompt,
-            "labels": labels_json,
-        });
-
-        let name = self.schedule_name.clone().or_else(|| self.branch.clone()).ok_or_else(|| {
-            anyhow::anyhow!(
-                "Scheduled tasks require a name; pass --schedule-name or supply a BRANCH"
+        // The repository and configuration an immediate launch resolves.
+        let registry = Self::try_create_registry(global_config).await.ok().flatten();
+        let repo_path =
+            resolve_repository_path(registry.as_ref(), repo_override.as_deref()).await?;
+        let repo = VcsRepo::new(&repo_path).with_context(|| {
+            format!(
+                "Failed to initialize VCS repository at {}",
+                repo_path.display()
             )
         })?;
+        let resolved_config = self
+            .load_config(global_config, repo.root())
+            .context("Failed to load configuration layers")?;
+        let session_priority = crate::session_priority::resolve_session_priority(
+            self.priority,
+            &resolved_config.provenance,
+        )?;
+        let auto_answer_timing = crate::auto_answer_timing::resolve_auto_answer_timing(
+            self.auto_answer_timing,
+            &resolved_config.provenance,
+        )?;
+        let agent_selections = self.resolve_agents(&resolved_config.json)?;
+        let agent_choices = self.agent_choices_from_selection(&agent_selections)?;
+        let comment_prefix = Self::resolve_comment_prefix(repo.root(), &resolved_config.json);
+        let processed_prompt = Self::process_prompt(&prompt, &comment_prefix);
+        if processed_prompt.trim().is_empty() {
+            anyhow::bail!("Aborted: empty task prompt.");
+        }
+        let labels = Self::parse_labels(&self.labels)?;
+        let mut label_vec: Vec<(String, String)> = labels.into_iter().collect();
+        label_vec.sort();
+        // Planning is side-effect free (see `plan_workspace`): each fire's
+        // workspace is allocated by the server when it launches.
+        let prepared_workspace = self.plan_workspace(repo.root(), fs_snapshots).await?;
+        let request = self
+            .server_launch_request(
+                &processed_prompt,
+                &prepared_workspace,
+                &agent_choices,
+                &label_vec,
+                session_priority,
+                auto_answer_timing,
+                &resolved_config.json,
+                repo.root(),
+                self.schedule_rest.remote_server.is_none(),
+            )
+            .await?;
+        let task_payload = serde_json::to_value(&request)
+            .context("Failed to encode the scheduled task request")?;
+
+        let name = self
+            .schedule_name
+            .clone()
+            .or_else(|| self.branch.clone().filter(|b| !b.trim().is_empty()))
+            .unwrap_or_else(|| default_schedule_name(&processed_prompt));
 
         let body = build_scheduled_task_create_body(
             &name,
@@ -2105,7 +2361,7 @@ impl TaskCreateArgs {
         );
 
         // Reuse the existing config loader -- no repo / workspace
-        // discovery needed for the schedule path.
+        // discovery needed for the REST target.
         let config_result = crate::config::load_config(None, global_config, None)?;
         let target = self.schedule_rest.client(&config_result.config)?;
         let resp: serde_json::Value = target.post_json("/api/v1/scheduled-tasks", &body).await?;
@@ -2243,15 +2499,10 @@ impl TaskCreateArgs {
         primaries.contains(branch)
     }
 
-    /// Ensure the working tree is clean before creating a metadata commit.
-    ///
-    /// The task-file case used to be exempt: those commits were path-limited to
-    /// the file being written, so a user's own changes were left alone. Only
-    /// metadata-only commits remain, and they are NOT path-limited, so the
-    /// guard now applies whenever one is going to be made — including under an
-    /// explicitly dirty starting point, which previously skipped it.
+    /// Default task creation requires a clean tree. Explicit dirty captures
+    /// preserve user staging through the index-safe metadata-only commit.
     fn should_require_clean_working_tree(&self, create_metadata_commits: bool) -> bool {
-        create_metadata_commits
+        create_metadata_commits && self.starting_point != Some(StartingPointMode::Dirty)
     }
 
     /// Ensure working tree is clean before creating commits or task files.
@@ -3031,7 +3282,7 @@ impl TaskCreateArgs {
         let output = Command::new("git")
             .args(["config", "--get", "core.commentString"])
             .current_dir(repo_root)
-            .output()
+            .reliable_output()
             .ok()?;
         if output.status.success() {
             let val = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -3121,7 +3372,7 @@ impl TaskCreateArgs {
 
         let message = self.build_metadata_commit_message(repo, branch_name);
         let status = Command::new("git")
-            .args(["commit", "--allow-empty", "-m", &message])
+            .args(["commit", "--allow-empty", "--only", "-m", &message])
             .current_dir(repo.root())
             .status()
             .context("Failed to spawn git commit for metadata-only commit")?;
@@ -3238,7 +3489,7 @@ impl TaskCreateArgs {
         let _ = std::process::Command::new("git")
             .args(["branch", "-D", branch_name])
             .current_dir(repo.root())
-            .output();
+            .reliable_output();
     }
 
     /// Try to create a repository registry from configuration.
@@ -3508,6 +3759,9 @@ impl TaskCreateArgs {
         if let Some(ref mcp) = self.mcp_config {
             println!("- **MCP config:** {}", mcp.display());
         }
+        if !self.with_extras.is_empty() {
+            println!("- **Extensions (--with):** {}", self.with_extras.join(", "));
+        }
         if let Some(ref desktop) = self.with_desktop {
             println!("- **Desktop session:** {}", desktop);
         }
@@ -3765,12 +4019,16 @@ mod tests {
             .expect("open isolated task tracking database")
     }
 
+    /// The snapshots daemon of the ZFS substrate test. Unix-only, like that
+    /// test's body ([`agent_start_fs_snapshots_on_a_zfs_host`]) and the daemon.
+    #[cfg(unix)]
     struct TestFsSnapshotsDaemon {
         socket_path: PathBuf,
         child: Option<std::process::Child>,
         log_path: PathBuf,
     }
 
+    #[cfg(unix)]
     impl TestFsSnapshotsDaemon {
         fn existing(socket_path: PathBuf) -> Self {
             let log_path = socket_path
@@ -3878,6 +4136,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl Drop for TestFsSnapshotsDaemon {
         fn drop(&mut self) {
             if let Some(child) = &mut self.child {
@@ -3939,6 +4198,9 @@ mod tests {
         cleaned: bool,
     }
 
+    /// Only the unix ZFS substrate test arms a live cleanup; the fake-backend
+    /// cleanup tests run everywhere.
+    #[cfg(unix)]
     impl ZfsSnapshotCleanup<LiveZfsSnapshotCleanupBackend> {
         fn arm(workspace: &Path, owned_snapshot_manifest: PathBuf) -> Result<Self> {
             Self::arm_with_backend(
@@ -4116,6 +4378,9 @@ mod tests {
         }
     }
 
+    // The helpers below start and probe the snapshots daemon for the unix ZFS
+    // substrate test, their only user.
+    #[cfg(unix)]
     fn sibling_target_binary(name: &str) -> PathBuf {
         get_ah_binary_path()
             .parent()
@@ -4123,6 +4388,7 @@ mod tests {
             .join(name)
     }
 
+    #[cfg(unix)]
     fn daemon_socket_responds(socket_path: &Path) -> bool {
         Command::new(sibling_target_binary("ah-fs-snapshots-daemonctl"))
             .arg("--socket-path")
@@ -4135,6 +4401,7 @@ mod tests {
             .unwrap_or(false)
     }
 
+    #[cfg(unix)]
     fn ensure_zfs_snapshot_daemon(
         log_dir: &Path,
         allowed_zfs_dataset: &str,
@@ -4266,6 +4533,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     fn write_zfs_snapshot_manifest_wrapper(path: &Path) -> Result<()> {
         // The wrapper records only the canonical ID emitted by a successful
         // `ah agent fs snapshot`. This gives the test exact deletion authority
@@ -4587,6 +4855,7 @@ fi
             notifications: "yes".to_string(),
             follow: false,
             mcp_config: None,
+            with_extras: Vec::new(),
             starting_point: None,
             from_snapshot: None,
             with_desktop: None,
@@ -4605,6 +4874,7 @@ fi
             remote: crate::remote::RemoteTaskArgs::default(),
             detach: crate::common_agent_flags::DetachFlags::default(),
             priority: None,
+            auto_answer_timing: None,
         }
     }
 
@@ -5210,7 +5480,7 @@ kind = "fixture"
             Command::new("git")
                 .args(args)
                 .current_dir(repo_dir.path())
-                .output()
+                .reliable_output()
                 .expect("git invocation")
         };
         git(&["init", "-b", "main"]);
@@ -5290,6 +5560,131 @@ kind = "fixture"
                 base_url: Some("http://127.0.0.1:3124".to_string())
             }
         );
+    }
+
+    /// `ah task create --with` (Department-SaaS-Connectors M1): the flag is
+    /// repeatable and parses with its per-task option suffix; the REST request
+    /// carries the structured selectors (and nothing when `--with` is absent);
+    /// a local task refuses an unresolvable name (listing the known
+    /// Extensions) and expands a department preset through a real on-disk
+    /// store, while a malformed selector is refused on every route.
+    #[test]
+    #[serial_test::serial(env)]
+    fn task_create_with_flag_builds_the_rest_request_and_validates_locally() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: TaskCreateArgs,
+        }
+        let parsed = Wrapper::parse_from([
+            "ah-task",
+            "--with",
+            "finance-suite",
+            "--with",
+            "stripe-finance:access_mode=read-only",
+            "--with",
+            "legal-suite@1.0.0",
+        ]);
+        let args = parsed.args;
+        assert_eq!(
+            args.with_extras,
+            [
+                "finance-suite",
+                "stripe-finance:access_mode=read-only",
+                "legal-suite@1.0.0"
+            ]
+        );
+
+        // REST request: bare names stay bare, a pin becomes a version, an
+        // option suffix becomes the per-task option map.
+        let request = args.rest_extras_request().expect("--with yields an extras request");
+        assert_eq!(request.with.len(), 3);
+        assert_eq!(
+            request.with[0],
+            ah_rest_api_contract::ExtrasWithEntry::name("finance-suite")
+        );
+        assert_eq!(request.with[1].name, "stripe-finance");
+        assert_eq!(
+            request.with[1]
+                .options
+                .as_ref()
+                .and_then(|o| o.get("access_mode"))
+                .map(String::as_str),
+            Some("read-only")
+        );
+        assert_eq!(request.with[2].reference(), "legal-suite@1.0.0");
+        assert!(
+            base_task_args().rest_extras_request().is_none(),
+            "no --with, no extras request"
+        );
+
+        // Local validation over a real tempdir store (AH_HOME).
+        let _env = crate::test_env::EnvSnapshot::take();
+        let home = tempfile::tempdir().unwrap();
+        let _home = EnvVarGuard::set("AH_HOME", home.path());
+        let store = home.path().join("extensions");
+        for (name, body) in [
+            (
+                "stripe-finance",
+                "categories = [\"saas-connector\"]\n[connector_policy]\ndepartment = \"finance\"\n\
+                 allowed_egress_hosts = [\"api.stripe.com\"]\nread_only_tools = [\"stripe.balance.get\"]\n",
+            ),
+            (
+                "finance-suite",
+                "categories = [\"department-preset\"]\ndepends_on = [\"stripe-finance\"]\n",
+            ),
+        ] {
+            let dir = store.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("extension.toml"),
+                format!("name = \"{name}\"\nversion = \"1.0.0\"\ndescription = \"{name}\"\n{body}"),
+            )
+            .unwrap();
+        }
+        let json = serde_json::json!({});
+        let provenance = config_core::provenance::Provenance::default();
+        let mut ok = base_task_args();
+        ok.with_extras = vec![
+            "finance-suite".into(),
+            "stripe-finance:access_mode=read-only".into(),
+        ];
+        ok.validate_with_extras(&json, &provenance, &TaskExecutionRoute::Local)
+            .expect("an installed preset and connector resolve");
+
+        let mut unknown = base_task_args();
+        unknown.with_extras = vec!["finance-suit".into()];
+        let error = unknown
+            .validate_with_extras(&json, &provenance, &TaskExecutionRoute::Local)
+            .expect_err("an unknown name fails closed")
+            .to_string();
+        assert!(error.contains("--with finance-suit"), "{error}");
+        assert!(
+            error.contains("finance-suite") && error.contains("stripe-finance"),
+            "{error}"
+        );
+        // The server route resolves names on the server, so only the grammar is checked here.
+        unknown
+            .validate_with_extras(
+                &json,
+                &provenance,
+                &TaskExecutionRoute::Server { base_url: None },
+            )
+            .expect("the server resolves its own names");
+
+        let mut malformed = base_task_args();
+        malformed.with_extras = vec!["stripe-finance:oops".into()];
+        for route in [
+            TaskExecutionRoute::Local,
+            TaskExecutionRoute::Server { base_url: None },
+        ] {
+            let error = malformed
+                .validate_with_extras(&json, &provenance, &route)
+                .expect_err("malformed");
+            assert!(error.to_string().contains("expected key=value"), "{error}");
+        }
     }
 
     /// M29: no server named anywhere means the documented default — local.
@@ -5453,11 +5848,17 @@ kind = "fixture"
             &agents,
             &labels,
             ah_domain_types::SessionPriority::High,
+            ah_domain_types::AutoAnswerTiming::CacheDeadline,
         );
         assert_eq!(
             request.priority,
             Some(ah_domain_types::SessionPriority::High),
             "the resolved priority rides on the REST request"
+        );
+        assert_eq!(
+            request.manager.as_ref().and_then(|m| m.auto_answer_timing),
+            Some(ah_domain_types::AutoAnswerTiming::CacheDeadline),
+            "the resolved auto-answer timing rides on the REST request"
         );
 
         assert_eq!(
@@ -5504,6 +5905,7 @@ kind = "fixture"
             phase: Some("startup".to_string()),
             executive_summary: None,
             elapsed_ms: Some(12),
+            origins: Vec::new(),
         };
 
         let output = TaskCreateArgs::format_loop_driver_create_output(&response, true, true)
@@ -6022,6 +6424,34 @@ kind = "fixture"
         );
     }
 
+    /// `ah task --schedule` without `--schedule-name` or a branch names the
+    /// schedule after its prompt, uniquely (issue
+    /// `2026-10-11-ah-task-schedule-stores-a-payload-the-task-endpoint-rejects`:
+    /// the command demanded a name the spec's examples omit).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn default_schedule_name_is_derived_from_the_prompt() {
+        let a = default_schedule_name("Summarize the GitHub issues opened today, please!");
+        let b = default_schedule_name("Summarize the GitHub issues opened today, please!");
+        assert!(
+            a.starts_with("scheduled-summarize-the-github-issues-opened-today-"),
+            "{a}"
+        );
+        assert_eq!(
+            a.len(),
+            "scheduled-summarize-the-github-issues-opened-today-".len() + 8
+        );
+        assert_ne!(
+            a, b,
+            "two schedules of one prompt collide on the server's unique name"
+        );
+        let bare = default_schedule_name("  ...  ");
+        assert!(
+            bare.starts_with("scheduled-") && bare.len() == "scheduled-".len() + 8,
+            "{bare}"
+        );
+    }
+
     /// Tests default-agents config parsing extracts agent selections.
     #[test]
     #[serial_test::parallel(env)]
@@ -6168,7 +6598,7 @@ kind = "fixture"
         std::process::Command::new("git")
             .args(["config", "core.commentString", "// "])
             .current_dir(repo_root)
-            .output()?;
+            .reliable_output()?;
         let prefix_git = TaskCreateArgs::resolve_comment_prefix(repo_root, &serde_json::json!({}));
         assert_eq!(prefix_git, "//");
 
@@ -6241,24 +6671,24 @@ Ensure MFA is enforced
         std::process::Command::new("git")
             .args(["init"])
             .current_dir(repo_path)
-            .output()?;
+            .reliable_output()?;
 
         std::process::Command::new("git")
             .args(["config", "user.email", "test@example.com"])
             .current_dir(repo_path)
-            .output()?;
+            .reliable_output()?;
 
         std::process::Command::new("git")
             .args(["config", "user.name", "Test User"])
             .current_dir(repo_path)
-            .output()?;
+            .reliable_output()?;
 
         // Create initial commit
         fs::write(repo_path.join("test.txt"), "test")?;
         std::process::Command::new("git")
             .args(["add", "."])
             .current_dir(repo_path)
-            .output()?;
+            .reliable_output()?;
 
         std::process::Command::new("git")
             .args([
@@ -6271,7 +6701,7 @@ Ensure MFA is enforced
                 "initial",
             ])
             .current_dir(repo_path)
-            .output()?;
+            .reliable_output()?;
 
         // Manually construct TaskCreateArgs with tilde path
         let args = TaskCreateArgs {
@@ -6313,6 +6743,7 @@ Ensure MFA is enforced
             notifications: "no".to_string(),
             follow: false,
             mcp_config: Some(PathBuf::from("~/test_mcp_config_task_tilde.json")),
+            with_extras: Vec::new(),
             starting_point: None,
             from_snapshot: None,
             with_desktop: None,
@@ -6335,6 +6766,7 @@ Ensure MFA is enforced
             remote: crate::remote::RemoteTaskArgs::default(),
             detach: crate::common_agent_flags::DetachFlags::default(),
             priority: None,
+            auto_answer_timing: None,
         };
 
         // This should not panic - the tilde expansion should work
@@ -6399,24 +6831,24 @@ Ensure MFA is enforced
         std::process::Command::new("git")
             .args(["init"])
             .current_dir(repo_path)
-            .output()?;
+            .reliable_output()?;
 
         std::process::Command::new("git")
             .args(["config", "user.email", "test@example.com"])
             .current_dir(repo_path)
-            .output()?;
+            .reliable_output()?;
 
         std::process::Command::new("git")
             .args(["config", "user.name", "Test User"])
             .current_dir(repo_path)
-            .output()?;
+            .reliable_output()?;
 
         // Create initial commit
         fs::write(repo_path.join("test.txt"), "test")?;
         std::process::Command::new("git")
             .args(["add", "."])
             .current_dir(repo_path)
-            .output()?;
+            .reliable_output()?;
 
         std::process::Command::new("git")
             .args([
@@ -6429,7 +6861,7 @@ Ensure MFA is enforced
                 "initial",
             ])
             .current_dir(repo_path)
-            .output()?;
+            .reliable_output()?;
 
         // Manually construct TaskCreateArgs with absolute path
         let args = TaskCreateArgs {
@@ -6471,6 +6903,7 @@ Ensure MFA is enforced
             notifications: "no".to_string(),
             follow: false,
             mcp_config: Some(config_path.clone()),
+            with_extras: Vec::new(),
             starting_point: None,
             from_snapshot: None,
             with_desktop: None,
@@ -6493,6 +6926,7 @@ Ensure MFA is enforced
             remote: crate::remote::RemoteTaskArgs::default(),
             detach: crate::common_agent_flags::DetachFlags::default(),
             priority: None,
+            auto_answer_timing: None,
         };
 
         // Verify the absolute path doesn't need expansion
@@ -6740,31 +7174,37 @@ Ensure MFA is enforced
         };
 
         // Create bare remote repository
-        Command::new("git").args(["init", "--bare"]).current_dir(&remote_dir).output()?;
+        Command::new("git")
+            .args(["init", "--bare"])
+            .current_dir(&remote_dir)
+            .reliable_output()?;
 
         // Create local repository
         Command::new("git")
             .args(["init", "-b", "main"])
             .current_dir(&repo_dir)
-            .output()?;
+            .reliable_output()?;
 
         // Configure git
         Command::new("git")
             .args(["config", "user.email", "tester@example.com"])
             .current_dir(&repo_dir)
-            .output()?;
+            .reliable_output()?;
         Command::new("git")
             .args(["config", "user.name", "Tester"])
             .current_dir(&repo_dir)
-            .output()?;
+            .reliable_output()?;
 
         // Create initial commit
         fs::write(repo_dir.path().join("README.md"), "initial")?;
-        Command::new("git").args(["add", "README.md"]).current_dir(&repo_dir).output()?;
+        Command::new("git")
+            .args(["add", "README.md"])
+            .current_dir(&repo_dir)
+            .reliable_output()?;
         Command::new("git")
             .args(["commit", "-m", "initial"])
             .current_dir(&repo_dir)
-            .output()?;
+            .reliable_output()?;
 
         // Add remote
         Command::new("git")
@@ -6775,7 +7215,7 @@ Ensure MFA is enforced
                 &remote_dir.path().to_string_lossy(),
             ])
             .current_dir(&repo_dir)
-            .output()?;
+            .reliable_output()?;
 
         Ok((temp_home, repo_dir, remote_dir))
     }
@@ -6871,11 +7311,13 @@ exit {}
             cmd.env("HOME", home);
         }
 
-        // Set AH_HOME for database operations if provided
-        if let Some(ah_home_path) = ah_home {
-            cmd.env("AH_HOME", ah_home_path);
-            cmd.env("AH_DAEMON_DB_PATH", ah_home_path.join("daemon.sqlite"));
-        }
+        // Set AH_HOME for database operations. A caller that does not inspect
+        // it still gets one of its own: the child's state database was
+        // otherwise the developer's (`%LOCALAPPDATA%\agent-harbor\state.db`).
+        let own_ah_home = tempfile::TempDir::new()?;
+        let ah_home_path = ah_home.unwrap_or(own_ah_home.path());
+        cmd.env("AH_HOME", ah_home_path);
+        cmd.env("AH_DAEMON_DB_PATH", ah_home_path.join("daemon.sqlite"));
 
         if let Some(prompt_text) = prompt {
             cmd.arg("--prompt").arg(prompt_text);
@@ -6925,7 +7367,7 @@ exit {}
             }
         }
 
-        let output = cmd.output()?;
+        let output = cmd.reliable_output()?;
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
         let full_output = format!("{}{}", stdout, stderr);
@@ -6952,13 +7394,13 @@ exit {}
         let tip_commit_output = Command::new("git")
             .args(["rev-parse", branch])
             .current_dir(repo_path)
-            .output()?;
+            .reliable_output()?;
         let tip_commit = String::from_utf8(tip_commit_output.stdout)?.trim().to_string();
 
         let commit_count_output = Command::new("git")
             .args(["rev-list", "--count", &format!("main..{}", branch)])
             .current_dir(repo_path)
-            .output()?;
+            .reliable_output()?;
         let commit_count = String::from_utf8(commit_count_output.stdout)?.trim().parse::<i32>()?;
         assert_eq!(commit_count, 1);
 
@@ -6970,7 +7412,7 @@ exit {}
         let files_output = Command::new("git")
             .args(["show", "--name-only", "--format=", &tip_commit])
             .current_dir(repo_path)
-            .output()?;
+            .reliable_output()?;
         let files_output_str = String::from_utf8(files_output.stdout)?;
         let files: Vec<&str> = files_output_str.lines().filter(|l| !l.is_empty()).collect();
         assert!(
@@ -6981,7 +7423,7 @@ exit {}
         let message_output = Command::new("git")
             .args(["log", "-1", "--format=%B", &tip_commit])
             .current_dir(repo_path)
-            .output()?;
+            .reliable_output()?;
         let message = String::from_utf8(message_output.stdout)?;
         assert!(
             message.contains("Start-Agent-Branch:"),
@@ -6997,7 +7439,7 @@ exit {}
             let remote_commit_output = Command::new("git")
                 .args(["rev-parse", branch])
                 .current_dir(remote_path)
-                .output()?;
+                .reliable_output()?;
             let remote_commit = String::from_utf8(remote_commit_output.stdout)?.trim().to_string();
             assert_eq!(remote_commit, tip_commit);
         }
@@ -7017,7 +7459,10 @@ exit {}
 
         // Create staged changes in a clean repo to verify staging is preserved
         fs::write(repo_dir.path().join("foo.txt"), "foo")?;
-        Command::new("git").args(["add", "foo.txt"]).current_dir(&repo_dir).output()?;
+        Command::new("git")
+            .args(["add", "foo.txt"])
+            .current_dir(&repo_dir)
+            .reliable_output()?;
 
         let (status, _output, _editor_called) = run_ah_task_create_integration(
             repo_dir.path(),
@@ -7173,13 +7618,16 @@ exit {}
 
         // Create staged changes
         fs::write(repo_dir.path().join("foo.txt"), "foo")?;
-        Command::new("git").args(["add", "foo.txt"]).current_dir(&repo_dir).output()?;
+        Command::new("git")
+            .args(["add", "foo.txt"])
+            .current_dir(&repo_dir)
+            .reliable_output()?;
 
         // Check that we have staged changes
         let status_output = Command::new("git")
             .args(["status", "--porcelain"])
             .current_dir(&repo_dir)
-            .output()?;
+            .reliable_output()?;
         let status_before = String::from_utf8(status_output.stdout)?;
 
         let (status, _output, _editor_called) = run_ah_task_create_integration(
@@ -7201,14 +7649,14 @@ exit {}
         let status_output_after = Command::new("git")
             .args(["status", "--porcelain"])
             .current_dir(&repo_dir)
-            .output()?;
+            .reliable_output()?;
         let status_after = String::from_utf8(status_output_after.stdout)?;
         assert_eq!(status_before, status_after);
 
         let current_branch = Command::new("git")
             .args(["branch", "--show-current"])
             .current_dir(&repo_dir)
-            .output()?;
+            .reliable_output()?;
         assert_eq!(
             String::from_utf8(current_branch.stdout)?.trim(),
             "main",
@@ -7218,7 +7666,7 @@ exit {}
         let leftover_branch = Command::new("git")
             .args(["branch", "--list", "s1"])
             .current_dir(&repo_dir)
-            .output()?;
+            .reliable_output()?;
         assert!(
             String::from_utf8(leftover_branch.stdout)?.trim().is_empty(),
             "failed task creation should delete the empty task branch"
@@ -7230,14 +7678,20 @@ exit {}
     /// An explicit dirty starting point continues from the working copy as it
     /// is, staged changes included, and never sweeps them into a commit.
     ///
-    /// Since task files were retired (328e73b25) the only commit `ah task
-    /// create` makes is the metadata-only one, which is not path-limited, so
-    /// the clean-tree guard applies whenever that commit is asked for — under
-    /// a dirty starting point too. So: with metadata commits (the default) the
-    /// launch is refused before anything changes; without them it succeeds,
-    /// the task branch carries no commit, and the staged change is still
-    /// staged. This test used to expect the first case to succeed, which was
-    /// the pre-328e73b25 behaviour.
+    /// With `--create-metadata-commits no` the task branch carries no commit.
+    /// With metadata commits (the default) it carries exactly the metadata
+    /// commit, and that commit is path-limited to NOTHING
+    /// (`git commit --allow-empty --only`, 5025450ee): the staged change is
+    /// neither committed nor unstaged, which is why
+    /// `should_require_clean_working_tree` exempts an explicit dirty starting
+    /// point (`test_clean_tree_guard_preserves_explicit_dirty_metadata_mode`).
+    ///
+    /// This test once asserted the opposite -- that a metadata commit over a
+    /// dirty working copy is refused because it is "not path-limited"
+    /// (8c710eb95). That premise was written on a branch that did not yet have
+    /// 5025450ee; the two met in the 2026-10-27 merge of
+    /// `agents-to-dev-2026-10-11` and this test failed from then on, against
+    /// the product and against the unit test above.
     #[test]
     #[serial_test::serial(env)]
     fn integration_test_dirty_starting_point_preserves_staged_changes() -> Result<()> {
@@ -7261,10 +7715,13 @@ exit {}
         let (_temp_home, repo_dir, _remote_dir) = setup_git_repo_integration()?;
 
         fs::write(repo_dir.path().join("foo.txt"), "foo")?;
-        Command::new("git").args(["add", "foo.txt"]).current_dir(&repo_dir).output()?;
+        Command::new("git")
+            .args(["add", "foo.txt"])
+            .current_dir(&repo_dir)
+            .reliable_output()?;
 
         let git = |args: &[&str]| -> Result<String> {
-            let output = Command::new("git").args(args).current_dir(&repo_dir).output()?;
+            let output = Command::new("git").args(args).current_dir(&repo_dir).reliable_output()?;
             Ok(String::from_utf8(output.stdout)?)
         };
         let status_before = git(&["status", "--porcelain"])?;
@@ -7297,7 +7754,7 @@ exit {}
                 .env("GIT_ASKPASS", "echo")
                 .env("SSH_ASKPASS", "echo")
                 .env("AH_HOME", ah_home_dir.path())
-                .output()?;
+                .reliable_output()?;
             evidence.push_str(&format!(
                 "== {branch} (metadata commits: {metadata_commits}) status={:?}\nstdout:\n{}\nstderr:\n{}\n",
                 output.status,
@@ -7308,26 +7765,8 @@ exit {}
             Ok(output.status.success())
         };
 
-        // A metadata commit is not path-limited: refused, nothing changed.
-        assert!(
-            !create(&mut evidence, "dirty-with-metadata", "yes")?,
-            "a metadata commit over a dirty working copy must be refused; log={}",
-            log_path.display()
-        );
-        assert!(
-            evidence.contains("uncommitted or staged changes"),
-            "refused for another reason; log={}",
-            log_path.display()
-        );
-        assert_eq!(git(&["status", "--porcelain"])?, status_before);
-        assert_eq!(git(&["branch", "--show-current"])?.trim(), "main");
-        assert!(
-            git(&["branch", "--list", "dirty-with-metadata"])?.trim().is_empty(),
-            "the refused launch left its branch behind; log={}",
-            log_path.display()
-        );
-
-        // Without one, the dirty starting point is accepted as it is.
+        // Without metadata commits, the dirty starting point is accepted as
+        // it is and the task branch carries no commit.
         assert!(
             create(&mut evidence, "dirty-starting-point", "no")?,
             "a dirty starting point without metadata commits must be accepted; log={}",
@@ -7353,6 +7792,45 @@ exit {}
             log_path.display()
         );
 
+        // With metadata commits, the launch is accepted too, and its one
+        // commit is the metadata commit, which touches no path: the staged
+        // change stays staged and out of history.
+        let base = git(&["rev-parse", "HEAD"])?.trim().to_string();
+        assert!(
+            create(&mut evidence, "dirty-with-metadata", "yes")?,
+            "an explicit dirty starting point with metadata commits must be accepted; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            git(&["status", "--porcelain"])?,
+            status_before,
+            "the metadata commit must leave the staged change staged; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            git(&[
+                "rev-list",
+                "--count",
+                &format!("{base}..dirty-with-metadata")
+            ])?
+            .trim(),
+            "1",
+            "the task branch must carry exactly the metadata commit; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            git(&["show", "--name-only", "--format=", "dirty-with-metadata"])?.trim(),
+            "",
+            "the metadata commit must touch no path, the staged foo.txt included; log={}",
+            log_path.display()
+        );
+        assert!(
+            git(&["log", "-1", "--format=%B", "dirty-with-metadata"])?
+                .contains("Start-Agent-Branch: dirty-with-metadata"),
+            "the task branch's commit must be the metadata commit; log={}",
+            log_path.display()
+        );
+
         Ok(())
     }
 
@@ -7372,7 +7850,7 @@ exit {}
         let status_output = Command::new("git")
             .args(["status", "--porcelain"])
             .current_dir(&repo_dir)
-            .output()?;
+            .reliable_output()?;
         let status_before = String::from_utf8(status_output.stdout)?;
 
         let (status, _output, _editor_called) = run_ah_task_create_integration(
@@ -7394,33 +7872,25 @@ exit {}
         let status_output_after = Command::new("git")
             .args(["status", "--porcelain"])
             .current_dir(&repo_dir)
-            .output()?;
+            .reliable_output()?;
         let status_after = String::from_utf8(status_output_after.stdout)?;
         assert_eq!(status_before, status_after);
 
         Ok(())
     }
 
-    /// Verifies the clean-tree guard now follows the metadata-commit flag alone.
-    ///
-    /// This replaces a test of the task-file exemption: those commits were
-    /// path-limited to the file being written, so an explicitly dirty starting
-    /// point was allowed to keep the user's own changes unstaged. Only
-    /// metadata-only commits remain and they are not path-limited, so the
-    /// exemption went with the files — a dirty starting point no longer skips
-    /// the guard, which is a deliberate tightening and the reason this test
-    /// asserts the opposite of what it used to.
+    /// Explicit dirty captures preserve staging while default task creation
+    /// continues to require a clean tree when metadata commits are enabled.
     #[test]
     #[serial_test::parallel(env)]
-    fn test_clean_tree_guard_follows_metadata_commit_flag() {
+    fn test_clean_tree_guard_preserves_explicit_dirty_metadata_mode() {
         let dirty_args = TaskCreateArgs {
             starting_point: Some(StartingPointMode::Dirty),
             ..base_task_args()
         };
         assert!(
-            dirty_args.should_require_clean_working_tree(true),
-            "metadata-only commits are not path-limited, so even an explicit dirty \
-             starting point must require a clean tree"
+            !dirty_args.should_require_clean_working_tree(true),
+            "explicit dirty captures preserve staging through index-safe metadata commits"
         );
         assert!(
             !dirty_args.should_require_clean_working_tree(false),
@@ -7460,11 +7930,11 @@ exit {}
         Command::new("git")
             .args(["add", "flake.nix"])
             .current_dir(repo_dir.path())
-            .output()?;
+            .reliable_output()?;
         Command::new("git")
             .args(["commit", "-m", "add flake"])
             .current_dir(repo_dir.path())
-            .output()?;
+            .reliable_output()?;
 
         let (status, _output, _editor_called) = run_ah_task_create_integration(
             repo_dir.path(),
@@ -7507,11 +7977,11 @@ exit {}
         Command::new("git")
             .args(["add", "flake.nix"])
             .current_dir(repo_dir.path())
-            .output()?;
+            .reliable_output()?;
         Command::new("git")
             .args(["commit", "-m", "add flake"])
             .current_dir(repo_dir.path())
-            .output()?;
+            .reliable_output()?;
 
         let (status, _output, _editor_called) = run_ah_task_create_integration(
             repo_dir.path(),
@@ -7881,6 +8351,21 @@ exit {}
                  unskipped on unix hosts with the test dataset provisioned."
             );
         }
+        agent_start_fs_snapshots_on_a_zfs_host()
+    }
+
+    /// Off unix the ZFS body does not compile (its owned dataset is created
+    /// through the unix-only snapshots daemon client), and is never reached:
+    /// [`integration_test_agent_start_fs_snapshots`] skips first.
+    #[cfg(not(unix))]
+    fn agent_start_fs_snapshots_on_a_zfs_host() -> Result<()> {
+        anyhow::bail!("the ZFS snapshot integration test runs only on unix hosts")
+    }
+
+    /// The body of [`integration_test_agent_start_fs_snapshots`] on a unix
+    /// host, the only kind on which the ZFS test dataset can exist.
+    #[cfg(unix)]
+    fn agent_start_fs_snapshots_on_a_zfs_host() -> Result<()> {
         // The second unprovisionable case, and the ONLY other one: a unix host
         // with no ZFS userland at all. `scripts/create-test-filesystems.sh`
         // gates its whole ZFS section on `command -v zfs`/`zpool` and prints
@@ -7937,12 +8422,17 @@ exit {}
             EnvVarGuard::set("AH_FS_SNAPSHOTS_DAEMON_SOCKET", daemon.socket_path());
         let _snapshot_provider_env = EnvVarGuard::set_str("AH_SNAPSHOT_PROVIDER", "zfs");
 
-        // Create a subdirectory for this test
-        let repo_dir = zfs_test_mount.join("agent_start_fs_test");
-        if repo_dir.exists() {
-            std::fs::remove_dir_all(&repo_dir)?;
-        }
-        std::fs::create_dir_all(&repo_dir)?;
+        // A dataset of this test's own, not a subdirectory of the shared test
+        // dataset: a retained snapshot is taken only of a dataset the session
+        // owns (`specs/FS-Snapshots/FS-Snapshots-Overview.md` § "What a
+        // retained ZFS snapshot may capture"). Dropped after the snapshot
+        // cleanup below, which it outlives.
+        let owned_dataset = crate::test_config::OwnedZfsTestDataset::create(
+            daemon.socket_path(),
+            "agent_start_fs",
+        )?;
+        let repo_dir = owned_dataset.mountpoint.clone();
+        let zfs_dataset = owned_dataset.dataset.clone();
 
         // Initialize git repo using the shared helper
         ah_repo::test_helpers::initialize_git_repo(&repo_dir)
@@ -8010,7 +8500,7 @@ exit {}
             daemon.log_path().display()
         );
 
-        let output = cmd.output()?;
+        let output = cmd.reliable_output()?;
         let status = output.status;
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
         let stdout_log = log_dir.join("mock-agent.stdout.log");
@@ -8522,7 +9012,7 @@ exit {}
             .args(["-axo", "pid="])
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .output()
+            .reliable_output()
         else {
             return vec![root_pid];
         };
@@ -8955,7 +9445,7 @@ expect:
             .env("HOME", home)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_TERMINAL_PROMPT", "0")
-            .output()
+            .reliable_output()
             .with_context(|| format!("run git {}", args.join(" ")))?;
         anyhow::ensure!(
             output.status.success(),
@@ -8998,11 +9488,65 @@ expect:
     }
 
     /// Tests Codex CLI with deterministic Git-backed isolation.
+    ///
+    /// The session runs in a Git worktree of its own and the launch removes
+    /// it when the session ends (specs/FS-Snapshots/Git-Based-Snapshots.md
+    /// § "Cleanup"), so what the session saw is recorded by the agent itself,
+    /// while it runs, into the test's log directory: its working directory,
+    /// that directory's Git directory, and the file it wrote there.
     #[test]
     #[serial_test::parallel(env)]
     fn integration_test_codex_git_isolation() -> Result<()> {
         let context = CodexCliTestContext::new("integration_test_codex_git_isolation")?;
-        let server = MockCodexServer::start(&context.write_file_scenario()?, &context.log_dir)?;
+        let observed = context.log_dir.join("session-workspace.txt");
+        let observe_command = format!(
+            "{{ pwd -P; git rev-parse --path-format=absolute --git-common-dir; cat test.txt; }} > '{}'",
+            observed.display()
+        );
+        let scenario_path = context.log_dir.join("git-isolation-scenario.yaml");
+        fs::write(
+            &scenario_path,
+            format!(
+                r#"name: codex_git_isolation
+initialPrompt: {CODEX_TEST_PROMPT}
+timeline:
+  - llmResponse:
+      - assistant:
+          - content: Creating the requested test file.
+            relativeTime: 10
+  - agentToolUse:
+      toolName: writeFile
+      toolCallId: codex-write-test-file
+      args:
+        path: test.txt
+        text: {CODEX_TEST_CONTENT}
+      result: File created
+      status: ok
+  - llmResponse:
+      - assistant:
+          - content: Recording the workspace.
+            relativeTime: 10
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: codex-record-workspace
+      args:
+        command: "{}"
+      result: Workspace recorded
+      status: ok
+  - llmResponse:
+      - assistant:
+          - content: Created test.txt successfully.
+            relativeTime: 10
+expect:
+  exitCode: 0
+  artifacts:
+    - type: taskFile
+      pattern: test.txt
+"#,
+                observe_command.replace('\\', "\\\\").replace('"', "\\\"")
+            ),
+        )?;
+        let server = MockCodexServer::start(&scenario_path, &context.log_dir)?;
         let mut command = context.command(&server.host_url());
         command.arg("--working-copy").arg("isolated").arg("--fs-snapshots").arg("git");
         context.run(command)?;
@@ -9013,35 +9557,49 @@ expect:
             context.repo.path().display(),
             context.full_output_hint()
         );
+        let observed = fs::read_to_string(&observed).with_context(|| {
+            format!(
+                "read {}; {}",
+                observed.display(),
+                context.full_output_hint()
+            )
+        })?;
+        let mut observed = observed.lines();
+        let session_cwd = PathBuf::from(observed.next().unwrap_or_default());
+        let session_common_dir = PathBuf::from(observed.next().unwrap_or_default());
+        let session_file = observed.collect::<Vec<_>>().join("\n");
         let worktree_root = context.git_worktree_root();
+        anyhow::ensure!(
+            session_cwd.parent() == Some(worktree_root.canonicalize()?.as_path()),
+            "the session did not run in a Git worktree under {}: {}; {}",
+            worktree_root.display(),
+            session_cwd.display(),
+            context.full_output_hint()
+        );
+        anyhow::ensure!(
+            session_common_dir == context.repo.path().canonicalize()?.join(".git"),
+            "the session's workspace is not a worktree of the source repository: {}; {}",
+            session_common_dir.display(),
+            context.full_output_hint()
+        );
+        anyhow::ensure!(
+            session_file == CODEX_TEST_CONTENT.trim_end_matches('\n'),
+            "the session's test.txt content mismatch: {session_file:?}; {}",
+            context.full_output_hint()
+        );
+
+        // The session's worktree ended with it: nothing under the root and
+        // no registration left in the source repository.
         let mut worktrees = fs::read_dir(&worktree_root)
             .with_context(|| format!("read Git worktree root {}", worktree_root.display()))?
             .map(|entry| entry.map(|entry| entry.path()))
             .collect::<std::io::Result<Vec<_>>>()?;
         worktrees.retain(|path| path.is_dir());
         anyhow::ensure!(
-            worktrees.len() == 1,
-            "expected exactly one Git-isolated workspace under {}, found {:?}; {}",
+            worktrees.is_empty(),
+            "the ended session left Git workspaces under {}: {:?}; {}",
             worktree_root.display(),
             worktrees,
-            context.full_output_hint()
-        );
-        let worktree = &worktrees[0];
-        context.assert_expected_file(worktree)?;
-        anyhow::ensure!(
-            worktree.canonicalize()? != context.repo.path().canonicalize()?,
-            "Git-isolated workspace resolved to the source checkout; {}",
-            context.full_output_hint()
-        );
-        let git_dir = std::process::Command::new("git")
-            .args(["rev-parse", "--git-dir"])
-            .current_dir(worktree)
-            .env("HOME", context._home.path())
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .output()?;
-        anyhow::ensure!(
-            git_dir.status.success(),
-            "isolated workspace is not a valid Git worktree; {}",
             context.full_output_hint()
         );
         let worktree_list = std::process::Command::new("git")
@@ -9049,7 +9607,7 @@ expect:
             .current_dir(context.repo.path())
             .env("HOME", context._home.path())
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .output()?;
+            .reliable_output()?;
         anyhow::ensure!(
             worktree_list.status.success(),
             "list registered Git worktrees; {}",
@@ -9061,8 +9619,8 @@ expect:
             .map(PathBuf::from)
             .collect::<Vec<_>>();
         anyhow::ensure!(
-            registered.len() == 2 && registered.iter().any(|path| path == worktree),
-            "completed session did not retain exactly one registered isolated workspace: {registered:?}; {}",
+            registered.len() == 1,
+            "the ended session left a registered worktree: {registered:?}; {}",
             context.full_output_hint()
         );
         server.assert_observed()?;
@@ -9232,7 +9790,7 @@ expect:
                 .stderr(std::process::Stdio::piped());
 
             eprintln!("Running AH CLI agent record with mock agent...");
-            let output = cmd.output()?;
+            let output = cmd.reliable_output()?;
 
             eprintln!("AH CLI exit code: {}", output.status);
 
@@ -9261,7 +9819,7 @@ expect:
                 .arg("replay")
                 .arg("--print-meta")
                 .arg(&recording_file)
-                .output()?;
+                .reliable_output()?;
 
             if replay_cmd.status.success() {
                 let stdout = String::from_utf8_lossy(&replay_cmd.stdout);
@@ -9279,7 +9837,7 @@ expect:
                 .arg(&recording_file)
                 .arg("--format")
                 .arg("json")
-                .output()?;
+                .reliable_output()?;
 
             if bp_cmd.status.success() {
                 eprintln!("✓ Branch-points extraction successful");
@@ -9360,7 +9918,7 @@ expect:
                 .stderr(std::process::Stdio::piped());
 
             eprintln!("Running AH CLI agent record with Codex CLI...");
-            let output = cmd.output()?;
+            let output = cmd.reliable_output()?;
 
             eprintln!("AH CLI exit code: {}", output.status);
 
@@ -9391,7 +9949,7 @@ expect:
                     .arg("replay")
                     .arg("--print-meta")
                     .arg(&recording_file)
-                    .output()?;
+                    .reliable_output()?;
 
                 if replay_cmd.status.success() {
                     let stdout = String::from_utf8_lossy(&replay_cmd.stdout);
@@ -9409,7 +9967,7 @@ expect:
                     .arg(&recording_file)
                     .arg("--format")
                     .arg("json")
-                    .output()?;
+                    .reliable_output()?;
 
                 if bp_cmd.status.success() {
                     eprintln!("✓ Branch-points extraction successful");
@@ -9700,7 +10258,7 @@ fn run_ah_agent_record_integration(
     };
     cmd.env("PATH", new_path);
 
-    let output = cmd.output()?;
+    let output = cmd.reliable_output()?;
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
 
@@ -9736,7 +10294,7 @@ fn run_ah_agent_branch_points_integration(
         cmd.env("AH_HOME", ah_home_path);
     }
 
-    let output = cmd.output()?;
+    let output = cmd.reliable_output()?;
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
 

@@ -117,6 +117,68 @@ impl AutonomyCurve {
         raw.clamp(0.0, 1.0)
     }
 
+    /// The first whole millisecond of elapsed time at which [`bias_at`]
+    /// reaches `bias`: the delay of the elapsed-time evaluation for a Manager
+    /// that acts at that bias (`decision::timing`). `None` when the curve never
+    /// reaches it, including for a non-finite bias or curve, or a time beyond
+    /// `Duration`'s range.
+    ///
+    /// [`bias_at`]: Self::bias_at
+    pub fn time_to_reach(&self, bias: f64) -> Option<Duration> {
+        if !(bias.is_finite() && self.initial.is_finite() && self.plateau.is_finite()) {
+            return None;
+        }
+        let initial = self.initial.clamp(0.0, 1.0);
+        let plateau = self.plateau.clamp(0.0, 1.0);
+        if initial >= bias {
+            return Some(Duration::ZERO);
+        }
+        if plateau < bias {
+            return None;
+        }
+        // On the ramp: initial + (plateau - initial) * t = bias, with t in
+        // (0, 1], so the product cannot overflow the ramp.
+        let on_ramp = if self.ramp.is_zero() {
+            Duration::ZERO
+        } else {
+            self.ramp.mul_f64((bias - initial) / (plateau - initial))
+        };
+        // `bias_at` holds `initial` through the end of the defer window, and
+        // the closed form rounds: start at the whole millisecond at or below
+        // it and step to the first one that has reached the bias (a step or
+        // two at most).
+        let mut ms = u64::try_from(self.defer_for.checked_add(on_ramp)?.as_millis()).ok()?;
+        for _ in 0..8 {
+            if self.bias_at_ms(ms) >= bias {
+                return Some(Duration::from_millis(ms));
+            }
+            ms = ms.checked_add(1)?;
+        }
+        None
+    }
+
+    /// The first point after `elapsed` at which the curve changes shape: the
+    /// end of its defer window or the end of its ramp. The evaluation
+    /// scheduler re-plans an item that deferred at this point
+    /// (`specs/Manager-Agent.md` § The evaluation scheduler, "An evaluation
+    /// that defers"). A curve without a ramp steps to its plateau just after
+    /// the defer window, so its one change is the millisecond after it. `None`
+    /// for a flat curve (`initial` equals `plateau`, after clamping), past the
+    /// last change, or beyond `Duration`'s range.
+    pub fn next_change_after(&self, elapsed: Duration) -> Option<Duration> {
+        let initial = self.initial.clamp(0.0, 1.0);
+        let plateau = self.plateau.clamp(0.0, 1.0);
+        if !(initial.is_finite() && plateau.is_finite()) || initial == plateau {
+            return None;
+        }
+        let changes = if self.ramp.is_zero() {
+            [self.defer_for.checked_add(Duration::from_millis(1)), None]
+        } else {
+            [Some(self.defer_for), self.defer_for.checked_add(self.ramp)]
+        };
+        changes.into_iter().flatten().find(|change| *change > elapsed)
+    }
+
     /// The effective bias for `elapsed_ms` milliseconds of elapsed time (the
     /// wire form the per-request decision state carries).
     pub fn bias_at_ms(&self, elapsed_ms: u64) -> f64 {
@@ -189,6 +251,33 @@ mod tests {
         approx(
             c.bias_at_ms(2 * 60 * 60 * 1000),
             c.bias_at(Duration::from_secs(2 * 60 * 60)),
+        );
+    }
+
+    #[test]
+    fn next_change_is_the_end_of_the_defer_window_then_of_the_ramp() {
+        let c = AutonomyCurve::default_curve();
+        let hour = Duration::from_secs(60 * 60);
+        assert_eq!(c.next_change_after(Duration::ZERO), Some(hour));
+        assert_eq!(c.next_change_after(hour), Some(3 * hour), "strictly after");
+        assert_eq!(c.next_change_after(2 * hour), Some(3 * hour));
+        assert_eq!(c.next_change_after(3 * hour), None, "past the plateau");
+        assert_eq!(
+            AutonomyCurve::flat(0.5).next_change_after(Duration::ZERO),
+            None
+        );
+        let step = AutonomyCurve {
+            ramp: Duration::ZERO,
+            ..c
+        };
+        assert_eq!(
+            step.next_change_after(hour),
+            Some(hour + Duration::from_millis(1)),
+            "a step curve changes just after its defer window"
+        );
+        assert_eq!(
+            step.next_change_after(hour + Duration::from_millis(1)),
+            None
         );
     }
 

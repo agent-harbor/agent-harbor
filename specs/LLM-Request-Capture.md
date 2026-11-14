@@ -1,7 +1,7 @@
 ---
 title: LLM Request Capture Design Rationale
 status: Draft
-last_updated: 2026-10-20
+last_updated: 2026-11-11
 ---
 
 # LLM Request Capture Design Rationale
@@ -335,16 +335,32 @@ adapter consults it too, because it moves an API-key Grok launch to the
 A captured launch must look the same to its caller as an uncaptured one, in
 which the agent replaces the launcher process. The wrapper adds two processes
 between them: `ah agent start` waits for `llm-api-proxy`, and the proxy waits
-for the agent. On Linux each of them runs its child as a stand-in
+for the agent. On Linux and macOS each of them runs its child as a stand-in
 (`ah_proc_contain::forward_signals::run_as_stand_in`). `SIGTERM`, `SIGHUP`
 and `SIGINT` addressed to the launcher reach the agent. The terminal's own
-Ctrl-C, which the agent already received, is not sent a second time. The
-child is killed when its parent dies (`PR_SET_PDEATHSIG`), and the launcher
-exits with the agent's code. A session stop, a closed terminal or a killed
-launcher therefore ends the agent as it did before capture was on by default.
+Ctrl-C, which the agent already received, is not sent a second time, and
+neither is a stop the command supervisor sent the whole tree. The child is
+killed when its parent dies, and the launcher exits with the agent's code. A
+session stop, a closed terminal or a killed launcher therefore ends the agent
+as it did before capture was on by default.
+
+The two platforms tell these cases apart differently. Linux reports where a
+signal came from (`si_code`): the kernel's Ctrl-C, a `kill(2)`, or a queued
+signal marked as the supervisor's. It kills the child with the parent-death
+signal (`PR_SET_PDEATHSIG`). Darwin reports only the sender's pid, so on macOS
+a `SIGINT` is read as the terminal's Ctrl-C, which a child in the launcher's
+process group already received. A `SIGTERM` or `SIGHUP` is passed on unless
+it came from the supervisor the launcher runs under, which the supervisor
+names in `AH_TREE_SIGNAL_SENDER`. Each launcher reads that variable for
+itself, and the agent does not inherit it. macOS has no parent-death signal,
+so a watchdog process forked from the launcher watches both the launcher and
+the child with `kqueue` and kills the child if the launcher exits first.
 For the same reason the command-trace shim that the wrapper loads into the agent
-does not log to the agent's stderr unless `AH_CMDTRACE_LOG` (or
-`STACKABLE_HOOKS_LOG`) is set.
+does not log to the agent's stderr unless its log is asked for: `AH_CMDTRACE_LOG`
+set to `1`, `true`, `yes` or `on` turns on the shim's own diagnostics, and
+`STACKABLE_HOOKS_LOG=1` those of its interpose-hook layer. Unset, `0` or any
+other value is silence, and a recorder passes its caller's value (or `0`) to the
+agent explicitly rather than leaving it to inheritance.
 
 A default that cannot be met fails open, as described under
 [Current Implementation Status](#current-implementation-status): the agent
@@ -352,6 +368,156 @@ launches and the recording reports the degraded profile. The installed
 `agent-harbor` package ships `llm-api-proxy` in `bin/` and the command-trace
 shim in `lib/`, next to `ah`, so the default also works outside a development
 tree.
+
+#### The wrapper's own log
+
+The wrapper shares the agent's terminal: with `--inherit-child-stdio` its
+stdin, stdout and stderr are the ones it hands the agent, in a recorded launch
+the recorder's PTY on which the agent's TUI is drawn. So its log never goes to
+them. `raw-tls-mitm-launch --inherit-child-stdio`, local or device relay
+(`--remote-proxy`), logs to the file `--log-file` / `--log-dir` name, else to
+the file named by `AH_LOG_FILE` (`ah agent start`
+passes the file it logs to itself) and, when that is unset, to the standard
+`llm-api-proxy.log` beside Agent Harbor's own log, through the same bounded,
+owner-only, credential-redacting writer as `ah`
+(`ah_logging::init_to_file_with_filter`). This covers every in-process
+component of the wrapper (the MITM, the notification socket, the device
+relay, the limit recorder), at the wrapper's own filter
+`info,llm_api_proxy=debug` (or `--log-level`, below). The file ignores an
+inherited `RUST_LOG`: under a recorder that is `error`, the quiet default the recorder gives its child for
+the terminal (`ah_recorder::pty::apply_recorded_child_logging_defaults`), not a
+choice for the file. The file's filter is set instead by `AH_LLM_API_PROXY_LOG`,
+which the wrapper inherits like any variable of its caller's: an `EnvFilter`
+directive string in `RUST_LOG`'s syntax that replaces the default. It is a
+diagnostic knob and works in both directions: it may raise the level
+(`trace`, `info,llm_api_proxy=trace`) or lower it (`warn`, `error`, `off`).
+An empty value is the same as none. A value that does not parse leaves the
+default in force: the log file's first records include a warning naming the
+variable, the value and the parse error, and the wrapper says the same in one
+line on stderr when it sets up its log, before the agent starts (as for a log
+file that cannot be opened, below). The stderr line is scrubbed of secrets
+exactly as the record is (`redact_secret_tokens`), so neither echoes a
+credential pasted into the variable. The value is scrubbed before it is
+quoted, so a key after a newline, which the quoting shows as `\n`, is
+caught as well. Whatever the filter, the
+credential-bearing targets stay
+capped. A launch that logs to its stdout or stderr still follows `RUST_LOG`
+and ignores `AH_LLM_API_PROXY_LOG`. An explicit `--log-level` wins over
+either variable (below).
+
+Every `llm-api-proxy` command also takes the logging flags of the CLI policy
+([Logging-Guidelines.md § Command-Line Interface Policy](Logging-Guidelines.md#command-line-interface-policy)):
+`--log-file`, `--log-dir`, `--log-level` and `--log-format`, before or after
+the subcommand (`ah_logging::CliLoggingArgs`, global to the subcommands).
+Where a command logs is decided in this order
+(`LogDestination::resolve` in `crates/llm-api-proxy/src/main.rs`):
+
+1. `--log-file` / `--log-dir`, for every command: the file they name
+   (`--log-dir` alone names `llm-api-proxy.log` in it). An explicit flag wins
+   over `AH_LOG_FILE`. An empty value names nothing.
+2. `AH_LOG_FILE`, only for a command `ah` starts. `ah` starts only
+   `raw-tls-mitm-launch --inherit-child-stdio`: the request-capture wrapper
+   of a local launch, the same in collection mode, and the device relay of a
+   remote-proxy launch; `ah agent start` sets `AH_LOG_FILE` on it to its own
+   log file. An agent's shell inside an `ah` session inherits `ah`'s
+   `AH_LOG_FILE`, so `proxy`, `serve-remote`, `raw-tls-mitm`,
+   `credential-broker-serve`, `account-cache-simulator`, `test-server` and a
+   launch without `--inherit-child-stdio` ignore it: run there by hand, they
+   do not log into `ah`'s file. A terminal-sharing launch run by hand in such
+   a shell cannot be told apart from `ah`'s, and logs into `AH_LOG_FILE` too.
+3. A launch sharing the agent's terminal (`--inherit-child-stdio`) never logs
+   to it: without either of the above it logs to the standard
+   `llm-api-proxy.log`.
+4. Otherwise the operator's terminal: stdout, except the device relay without
+   inherited stdio, which keeps stderr.
+
+The filter is, for every destination: `--log-level <LEVEL>` when given, which
+sets that level for every target and wins over the variables, as the CLI
+policy has it ([Logging-Guidelines.md § Environment Variable Integration](Logging-Guidelines.md#environment-variable-integration)):
+both are inherited, and an agent's shell in a recorded session carries the
+recorder's `RUST_LOG=error`, which must not silently overrule a flag typed
+there; else the destination's variable when set and it parses
+(`AH_LLM_API_PROXY_LOG` for a file, `RUST_LOG` for stdout or stderr); else the
+default `info,llm_api_proxy=debug`. The credential-bearing targets
+stay capped whatever the filter. `--log-format json` writes JSON records to
+the file or the terminal; plaintext is the default. A file log keeps the
+`fmt` layer's ANSI colour codes, as `ah`'s file logs do.
+
+While the agent runs, nothing of the wrapper's reaches stderr either. It
+reserves its stderr from the agent's start to its exit
+(`ah_logging::reserve_stderr`): ah-logging's own notices (an omitted oversized
+record, a failed write, dropped records) wait for the agent's exit, and a
+panic is recorded in the log file by the panic hook `ah` uses
+(`ah_logging::install_panic_hook`, `record_panic`), with a one-line notice
+naming the log file in place of the standard library's message, also kept
+until the agent exits. A release build aborts on a panic, which on Linux ends
+the agent too: the hook then writes the kept notices and its own at once.
+A stop ends the reservation differently. When the wrapper exits because of a
+`SIGTERM`, `SIGINT` or `SIGHUP` it received while the agent ran, the session's
+terminal is being shut down (a session stop, a closed terminal) or
+interrupted, so the kept notices go to the log file, not to stderr, before the
+wrapper exits (`llm_api_proxy::terminal_reservation`,
+`ah_logging::StderrReservation::end_into_log_file`). A `SIGTERM` or `SIGHUP`
+it received is always a stop, even when the agent traps or survives it and
+exits on its own: a session stop, a supervisor or a closed terminal sent it,
+and the terminal is going away. A `SIGINT` the wrapper outlives is not one:
+when the agent survives it (an interactive agent reads Ctrl-C as "interrupt
+the turn") and later exits normally, the kept notices go to stderr after the
+agent's exit, as without a signal.
+On Linux and macOS the local launch and the device relay pass the stop on to
+the agent and outlive it (see above), then exit with the agent's code; the relay runs
+its clean-up after the agent's exit (the final traffic report, the
+refused-tunnel summary) after a stop too. The wrapper exits because of the
+stop when it received a `SIGTERM` or `SIGHUP` while the agent ran
+(`forward_signals::termination_signals_received_while_forwarding`), however
+the agent ended, whether or not a `SIGINT` came before it. This covers an
+agent killed by `SIGKILL` (exit 137) after a `SIGTERM`, as a supervisor
+escalates. After only a `SIGINT`, it exits because of the stop when the agent
+ended on a stop too, so that the wrapper exits with `128 + N` for `SIGHUP`,
+`SIGINT` or `SIGTERM` (the agent killed by one, or exiting with the code a
+shell reports for that); 137 is then an exit like any other, as is every
+code with no stop received. Only then does the reservation end into the
+log file. Every launch on another Unix platform than Linux and macOS, local
+or relay, does not pass stops on, so the signal ends the wrapper at once: there it always
+exits because of the stop. While the agent runs, such a wrapper handles the
+three signals (`KeptNoticesOnStop`): it writes the kept
+notices to the log file (`ah_logging::write_kept_notices_to_log_file`), then
+restores the signal's default action and raises it again, so it ends as it
+did before. Writing them may hold the stop back by up to about 4 s before the
+signal is raised again: up to 2 s for the records still queued for the log
+writer, then up to 2 s for the notices themselves. The handler only wakes a watcher thread, which does the writing;
+a signal it caught is acted on even if the agent exits meanwhile. A signal the wrapper inherited ignored (`nohup`) stays ignored.
+Kept notices without a log file (it could not be opened) go to stderr, as at
+the agent's exit.
+Before the agent starts and after it exits the wrapper
+may write to stderr: a log file that cannot be opened is said in one line
+before the agent starts (the launch then keeps no log; it never falls back
+to the terminal), and so is an `AH_LLM_API_PROXY_LOG` that does not parse,
+in a line of its own after that one when both hold;
+the device CA refusal (decision Q108) comes before the agent too, and the
+relay's refused-tunnel summary
+([Remote-mode launch](#remote-mode-launch-device-relay), decision Q104) after it.
+Without `--inherit-child-stdio` the agent's output goes to the launch
+directory, and the wrapper keeps logging to its own stdout (stderr for the
+relay), which is its caller's; the `[llm-api-proxy]` status lines a launch
+prints are suppressed with `--inherit-child-stdio`.
+(`a_launch_sharing_the_agents_terminal_logs_to_a_file`,
+`the_file_log_filter_ignores_an_inherited_rust_log` and
+`the_file_log_filter_follows_ah_llm_api_proxy_log` and
+`an_invalid_ah_llm_api_proxy_log_is_said_on_stderr_before_the_agent_starts`
+in `llm-api-proxy`, and
+the tests of `llm_api_proxy::terminal_reservation`;
+`ah-logging/tests/stderr_reservation.rs`;
+`capture_wrapper_logs_and_panics_reach_the_log_file_not_the_agents_terminal`
+in `ah-cli/tests/recorder_terminal_input_e2e.rs`, which makes the wrapper
+panic through the test hook `AH_LLM_API_PROXY_TEST_PANIC_TRIGGER`.)
+
+That hook is compiled only into a build with debug assertions (development
+and test builds, `#[cfg(debug_assertions)]` on `spawn_test_panic_trigger` in
+`llm-api-proxy`'s `main.rs`): a release build, the one that ships, contains
+neither the hook nor its variable's name, so the e2e test above needs a
+debug `llm-api-proxy`. The same holds for the AgentHarborFS daemon's
+`AGENTHARBORFS_DAEMON_TEST_PANIC_ON_STAT_PATH` (`stat_test_hook`).
 
 ## Process-Scoped Trust Injection
 
@@ -498,6 +664,11 @@ Payload capture must be policy-controlled. The event fusion layer needs enough
 semantic structure to correlate events, but raw prompts/responses may contain
 secrets or user data. Redaction and retention policy should be applied before
 writing long-lived AHR records.
+The opt-in full-traffic capture (`[monitoring] record-llm-traffic-in-ahr`,
+[Halt-Discovery.md § LLM traffic capture in AHR](Halt-Discovery.md#llm-traffic-capture-in-ahr))
+is such a record: its bodies are redacted by `ah_credentials::traffic_redaction`
+(which reuses the shielding detectors) in the proxy and again in the recorder,
+bounded per session, and refused for third-party grants.
 
 ### Preflight token-budget gate and exactly-once egress accounting
 
@@ -606,6 +777,13 @@ the explicit proxy path:
 Capturing plaintext files alone is not sufficient. The recorder and AHR fusion
 layer operate on semantic notifications, not only on decoded HTTP artifacts.
 
+Clients connect to the notification socket and go away at will, the recorder
+among them. A write that finds its client gone (`EPIPE`, a reset or aborted
+connection, a socket no longer connected, an end of stream) ends that
+client's delivery and is logged at `debug`, never as an error of the proxy's;
+any other failure of a client's delivery is an error
+(`notification_socket::is_client_disconnect`).
+
 The request-capture layer is responsible for provider-specific parsing:
 
 - Anthropic Messages API tool-use blocks and usage.
@@ -615,6 +793,130 @@ The request-capture layer is responsible for provider-specific parsing:
 - Gemini generate-content function calls and `usageMetadata`.
 - Cursor/OpenCode/Copilot/Qwen/Goose protocol-specific inference traffic where
   supported.
+
+### The notification sink
+
+The notification stream normally runs from a listener the capture binds to a
+client the recorder connects: the recorder advertises a socket path
+(`AH_NOTIFICATION_SOCKET`), the capture proxy binds it, and the recorder
+connects and reads. A capture that the Linux local sandbox runs cannot do its
+half. The advertised socket lives in an Agent Harbor endpoint directory, and
+the sandbox carries every such directory **read-only**, so that no sandboxed
+process can put a listener where an unsandboxed client connects
+([Local-Sandboxing-on-Linux.md](Sandboxing/Local-Sandboxing-on-Linux.md)
+§5.4.1). That rule stays: the recorder is exactly the kind of unsandboxed
+client it protects, and the fix is not to unseal the directory.
+
+What the seal does not stop is `connect(2)`. So the channel is turned around
+for that case:
+
+- A recorder that consumes a capture's notifications also binds a **sink**:
+  an owner-only (`0600`) Unix listener in an endpoint directory of its own
+  session (beside the notification socket when the recorder allocated it,
+  `notify-*/sink.sock`, else `sink-*/sink.sock`), exported to the recorded
+  command as `AH_NOTIFICATION_SINK_SOCKET`. Like the other endpoint variables,
+  the sandbox carries that directory across read-only and hides every other
+  session's.
+- A capture wrapper built for the Linux local sandbox binds its own
+  notification socket in the sandbox's private temporary directory (nothing
+  outside can reach it) and passes the proxy `--notification-sink <path>`.
+  One built for the macOS default sandbox binds no socket at all and passes
+  only `--notification-sink <path>`, because Seatbelt refuses a sandboxed
+  `bind(2)` ([LRC-AREQ6](#lrc-areq6)). The
+  proxy connects to the sink **before it starts the agent** and sends over
+  that connection exactly the stream an accepted client of its own socket
+  receives (length-prefixed SSZ `ExpectedEventRequest` frames), drained at
+  shutdown like one.
+- The recorder takes whichever attaches first: its connection to the
+  notification socket, or the capture's connection to the sink. It reads both
+  the same way.
+- **The sink takes one connection.** Once the recorder has accepted it, or has
+  attached through the notification socket instead, it removes the sink's
+  socket, so later connections fail. The capture connects before the agent
+  exists, so nothing the agent runs can be first, and nothing it runs later
+  can feed the recorder requests of its own. The direction of trust is the one
+  the seal intends: the listener is the unsandboxed recorder, and the
+  sandboxed side is only ever a client.
+- A capture that cannot reach the sink within its connect budget (5 s) still
+  launches the agent, fail-open as for any trusted capture whose recorder never
+  attaches, and the recorder records the degraded profile at session end.
+
+With the sink, a sandboxed session's captured requests reach the recorder as
+they do for an unsandboxed one, and the session keeps the captured profile:
+the recorder attached, which is the evidence the
+[Monitoring Capability Model](#monitoring-capability-model) asks for. The
+headless passthrough recorder, whose start profile cannot claim a capture
+nobody has seen yet, records the captured profile when the capture attaches.
+
+<a id="lrc-areq6"></a>
+
+#### LRC-AREQ6: Under the macOS sandbox the capture wrapper uses the socket-free notification sink `[status:approved]`
+
+<!-- cspell:ignore MACSB -->
+
+✓ Implemented for the notification channel. Operator decision of
+2026-11-11, settling item 3 of "Decision needed (2026-11-08)" in
+`issues/2026-10-22-on-macos-a-default-sandboxed-ah-claude-fails-with-eperm-and-the-event-monitor-cannot-read-its-session.org`.
+The wrapper's loopback TCP MITM listener, which this requirement does not
+cover, is admitted by MACSB-AREQ2 of
+[Local-Sandboxing-on-macOS.md](Sandboxing/Local-Sandboxing-on-macOS.md)
+(decided 2026-11-12): the launch binds the listener on `127.0.0.1` outside
+the profile and hands it to the wrapper (`raw-tls-mitm-launch --listen-fd`),
+because Seatbelt cannot confine a sandboxed bind to loopback; the profile
+admits the agent's connection to exactly that port; and the wrapper reaches
+its routes' upstreams directly on loopback or through the host-side model
+egress relay.
+
+A capture wrapper (`llm-api-proxy raw-tls-mitm-launch`) that the macOS
+default sandbox runs delivers its notifications only through the recorder's
+sink: it connects to `AH_NOTIFICATION_SINK_SOCKET` before it starts the agent
+and sends there the stream described above. It binds no notification socket
+of its own, in the sandbox's private temporary directory (MACSB-AREQ1 of
+[Local-Sandboxing-on-macOS.md](Sandboxing/Local-Sandboxing-on-macOS.md)) or
+anywhere else, so the launch hands it no `--notification-socket` to bind. The
+launcher treats the macOS sandbox arm as "inside the local sandbox" for this
+purpose, as it does the Linux one. Everything else about the sink holds
+unchanged: the recorder is the listener, the sink takes one connection, and a
+wrapper that cannot reach it within its connect budget still launches the
+agent and the recorder records the degraded profile.
+
+Rationale: under Seatbelt the wrapper's `bind(2)` of its notification socket
+is refused (`deny(1) network-bind`, the profile's `(deny network*)`), and
+that refusal failed the whole default sandboxed, captured `ah <agent>` launch
+with a bare `EPERM` before the agent ran. Allowing a sandboxed process to bind
+Unix sockets would let it put a listener where an unsandboxed client
+connects, which [Local-Sandboxing-on-Linux.md](Sandboxing/Local-Sandboxing-on-Linux.md)
+§5.4.1 forbids; a wrapper that only connects out needs no bind allowance at
+all. The profile must still let the wrapper `connect(2)` to the sink, which
+depends on the Unix-socket allowances not being overridden by the later
+network deny. They are not: an exact-path rule wins over the unfiltered deny
+in either order (measured on macOS 26 and pinned by `ah-sandbox-macos`'s
+`an_exact_unix_socket_allowance_holds_under_the_network_deny`; issue
+`2026-10-26-seatbelt-unix-socket-allowances-are-overridden-by-the-later-network-deny`,
+closed).
+This requirement covers the notification channel only, not the wrapper's
+loopback TCP listener for the agent's provider traffic (MACSB-AREQ2 does).
+
+As implemented: `ah agent start`'s macOS sandbox arm builds the wrapper with
+`WrapperSandbox::MacosSeatbelt`
+(`ah_cli::agent_launchers::request_capture_notification_endpoint`), which
+hands it `--notification-sink $AH_NOTIFICATION_SINK_SOCKET` when the recorder
+offers a sink and no `--notification-socket` in any case; with no sink the
+wrapper has no notification endpoint and still captures. The proxy, given
+`--notification-sink` without `--notification-socket`, makes a notification
+server with no listener (`NotificationSocketServer::sink_only`) and attaches
+it to the sink before it starts the agent. The launch adds the sink's path
+(as given and canonical) to the profile's AF_UNIX connect allowances
+(`(allow network-outbound (remote unix-socket (path …)))`); measured on
+macOS 26, such a rule lets the connect through whether it precedes or
+follows `(deny network*)`, while a profile without it refuses the connect,
+so the ordering the 2026-10-26 issue suspected does not decide this case.
+
+Observed when it holds: a default sandboxed, captured `ah claude` launch on
+macOS starts the agent; the kernel's sandbox log has no `network-bind` denial
+for `llm-api-proxy`; the wrapper's command line carries
+`--notification-sink` and no `--notification-socket`; and the recording
+holds the agent's `LlmRequest` events with the captured capability profile.
 
 ### Versioned ProviderObservation
 
@@ -769,13 +1071,16 @@ The first production integration is in place:
   `--no-monitoring` for the degraded profile.
 - The listener's CA key never leaves the `raw-tls-mitm-launch` process: it
   writes only `ca.pem` to `--out-dir` for the child's trust environment
-  (RLP-AREQ3). On macOS, `ah` passes `--device-ca-dir` when the local
-  proxy's persistent device CA exists; the listener then signs with it (its
-  key read from the Keychain without a dialog), so agents that verify only
-  against the system trust settings accept it, and falls back to a
-  per-session CA with a warning naming `ah health fix-proxy-trust` when the
-  device CA is unusable or does not permit a routed host
-  ([Remote-LLM-Proxy-Trust.md § CA trust and key custody](Remote-LLM-Proxy-Trust.md#-ca-trust-and-key-custody)).
+  (RLP-AREQ3). On macOS, when the local proxy's persistent device CA
+  exists, `ah` reads its key from the Keychain without a dialog and passes
+  `--device-ca-dir` with `--device-ca-key-fifo`, a pre-filled pipe that
+  carries the key (decision Q108); the listener then signs with it, so
+  agents that verify only against the system trust settings accept it, and
+  falls back to a per-session CA with a warning when it does not permit a
+  routed host. When `ah` cannot read the key it refuses the launch of such
+  an agent (`agy`) and runs any other with a per-session CA, naming `ah
+health fix-proxy-trust` either way
+  ([Remote-LLM-Proxy-Trust.md § Keychain access after an upgrade](Remote-LLM-Proxy-Trust.md#keychain-access-after-an-upgrade)).
 - CA injection is agent-specific: Node-oriented clients receive
   `NODE_EXTRA_CA_CERTS`, curl/OpenSSL-oriented clients receive
   `SSL_CERT_FILE`/`CURL_CA_BUNDLE`, and Gemini currently avoids curl/OpenSSL
@@ -810,6 +1115,19 @@ The first production integration is in place:
   receives there as an `LlmRequest` event, into the recording and to the
   session's task-manager socket, as the foreground recorder does; the event's
   timestamp is the request's start where the capture measured it.
+  **A wrapper the Linux local sandbox runs does not bind the advertised
+  socket.** The recorder's socket lives in an Agent Harbor endpoint directory,
+  which the sandbox seals read-only so that no sandboxed process can put a
+  listener where an unsandboxed client connects
+  ([Local-Sandboxing-on-Linux.md](Sandboxing/Local-Sandboxing-on-Linux.md)
+  §5.4.1); binding it there failed the whole launch with `EROFS` before the
+  agent started (a daemon-launched sandboxed reviewer never ran). Such a wrapper
+  binds a socket of its own in the sandbox's private temporary directory and
+  delivers its notifications by connecting to the recorder's
+  [notification sink](#the-notification-sink), so the recorder receives the
+  captured requests and keeps the captured profile. Only a wrapper that finds
+  no sink, or cannot reach it, leaves the recorder to record the degraded
+  capability, as for any capture that never attaches.
 - Launch wrapping is **fail-open only for trusted local sessions**: if the proxy
   binary, redirect shim, routes, or connect origins cannot be resolved, or the
   capture directory or socket directory cannot be written (a read-only static
@@ -865,7 +1183,9 @@ llm-api-proxy serve-remote --state-dir DIR --public-name NAME... \
     [--ca-watch-interval SECONDS] [--advertised-url URL] \
     [--listen ADDR] [--route HOST=URL]... [--upstream-ca-cert PEM] [--credentials-config FILE] [--credentials-dir DIR] \
     [--capture-session-idle-ttl SECONDS] [--capture-session-max-age SECONDS] \
-    [--capture-sessions-per-device COUNT]
+    [--capture-sessions-per-device COUNT] \
+    [--admin-auth disabled|none|token-file:FILE|token-hashes:FILE | --admin-token-file FILE] \
+    [--admin-listen ADDR]
 llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
 ```
 
@@ -900,7 +1220,9 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   accessible to group or others, whose key does not belong to `ca.pem`, whose
   `ca.pem` holds anything besides the one certificate (it is served
   verbatim), whose `ca.json` does not describe `ca.pem`, or whose CA does not
-  permit every public name.
+  permit every public name. With the server verifier the directory also
+  holds `device-token-answers.json`, the last good answers of decision Q117
+  ([§ Hub outages](#device-token-hub-outages)); no other file is needed.
 - `serve-remote rotate-ca` replaces the key, certificate and metadata, each
   written to a temporary file at its final mode and renamed into place
   (`ca.json` last). With the OS store the new key is stored (and read back)
@@ -912,13 +1234,21 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
 - `GET /.well-known/agent-harbor/proxy-ca.pem` returns the CA certificate and
   `GET /.well-known/agent-harbor/proxy-ca.json` returns the `ca.json` metadata.
   Both are served without a token. The CA key is never served or logged.
+- `GET /.well-known/agent-harbor/health` (public) and the admin routes
+  `GET /.well-known/agent-harbor/status` and `.../metrics` (gated by
+  `--admin-auth`, disabled by default; never by a device token) are the
+  proxy's admin surface; `--admin-listen` serves them alone over plain HTTP
+  ([Remote-LLM-Proxy.md § Observability: the admin surface](Remote-LLM-Proxy.md#observability-the-admin-surface)).
+  `llm-api-proxy proxy` takes the same flags for `/health`, `/status` and
+  `/metrics` on its port.
 - Every other request must carry a device token in `Proxy-Authorization`, as
   `Bearer <token>` or `Basic base64(<capture-session-id>:<token>)` (the
   user-name part names a capture session, see below). The token is checked
   on the request head, before the body is read and before any route lookup or
   upstream connection: a missing header is answered
-  `407`, a malformed, unknown, revoked or expired token `401`, and a verifier
-  that cannot decide `503`. `--device-tokens` names a file of
+  `407`, a malformed, unknown, revoked or expired token `401`, and a token
+  the verifier cannot decide on and has never accepted `503` (decision Q117,
+  below). `--device-tokens` names a file of
   `<sha256-hex-of-token> <device-id>` lines (`#` comments allowed); only token
   digests are stored (`--token-verifier file:FILE` is the same).
 - `--token-verifier server:URL` verifies tokens with the Agent Harbor server at
@@ -932,15 +1262,18 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   line). A positive answer is cached for `--token-cache-ttl` seconds (default
   30, 0 disables the cache, never past the token's expiry); a negative answer
   is never cached. When the server is unreachable or answers anything but an
-  introspection result, the request is refused (`503`): there is no fallback.
-  A rejected token closes every capture session issued under it, so a tunnel
-  opened earlier carries nothing more, and the tokens of open connections are
+  introspection result, a token the server has accepted before is accepted
+  on its last good answer, and a token it never accepted is refused `503`
+  (decision Q117, below): there is no fallback to an unauthenticated path.
+  A rejected token closes every capture session issued under it that the
+  proxy holds in memory, so a tunnel opened earlier carries nothing more (a
+  session only on disk, not used since the proxy started, is not closed; it
+  is usable again only once the token is accepted again, which binding it
+  needs), and the tokens of open connections are
   verified again every `--token-revalidate-interval` seconds (default 30; 0
   disables), so a revoked token stops even without a new connection.
-  Revalidation fails closed as admission does: when the server cannot be
-  reached and no positive answer younger than the cache TTL is held, the
-  token's capture sessions are closed too, and the device opens a new one once
-  the server answers again. With the
+  Revalidation the server does not answer changes nothing: the token's
+  capture sessions stay open and keep serving (decision Q117). With the
   server verifier the proxy also pushes its CA fingerprint report
   (`PUT /api/v1/llm-proxy/registration`: `--advertised-url`, default
   `https://<first --public-name>:<port>`, and the `ca.json` fields; never the
@@ -948,6 +1281,127 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   accepts it. Devices read that report over their own session
   (`ah servers proxy status`). `--server-ca-cert` adds a root certificate
   trusted for the server only.
+- <a id="device-token-hub-outages"></a>**Hub outages (decision Q117).** _Operator decision, 2026-11-10 (fleet
+  issue
+  [2026-11-08 a stalled device-token verifier closes the capture sessions of valid tokens](../issues/2026-11-08-a-stalled-device-token-verifier-closes-the-capture-sessions-of-valid-tokens.org)):_
+  a server that does not answer says nothing about a token, so it never
+  ends one. Only the server's answer does.
+  - **The last good answer.** The server verifier keeps, for each token
+    digest, the server's latest answer that accepted the token: the device
+    id and the `expires_at` it carried. The positive cache is unchanged: past
+    `--token-cache-ttl` the token is asked about again, at admission and at
+    revalidation. Only an ask that gets no introspection result (the server
+    unreachable, the request timed out, a non-success status, a malformed
+    answer) falls back to the last good answer, and it does so for as long
+    as the server does not answer: there is no grace limit and no
+    suspension. A token answered from it is accepted like a fresh one, so
+    a hub outage never closes a capture session and never refuses a request
+    of a token the server has accepted before.
+  - **What ends a token.** An introspection result that says the token is
+    not active (revoked, expired or unknown), at admission or at
+    revalidation, ends it at once: the request is refused `401`, every
+    capture session issued under the token is closed, and its last good
+    answer is dropped. A result whose `active` is `false` is such an answer
+    whatever else it holds (a `reason` the proxy does not know counts as
+    `unknown`), never a malformed one. Of two asks about one token in
+    flight together, the answer to the later one decides: an `active`
+    answer that arrives after a later ask was answered revoked neither
+    restores the last good answer nor admits the request it answers. The
+    `expires_at` of the last good answer is the
+    server's own answer too: once it has passed, an ask the server does not
+    answer treats the token as expired (`401`, its sessions closed), as the
+    server would (the decision leaves this implicit; it is followed here because the
+    expiry is the server's statement, not an assumption).
+  - **A token never accepted.** A token without a last good answer, asked
+    about while the server does not answer, is refused `503` with a JSON
+    body whose `error` is `remote_proxy_token_verifier_unavailable` and
+    whose `message` names the cause; it is asked about again on its next
+    use.
+  - **Bounds.** The last good answers are bounded by the positive cache's
+    limit (4096 tokens). When the limit is reached the oldest answer goes
+    first, but never the answer of a token an open connection holds (the
+    decision leaves this implicit too; evicting one would turn an outage
+    into a refusal of a working tunnel). With more open tokens than the
+    limit, every held answer is kept and nothing new is added until one is
+    released.
+  - **Kept across restarts** (operator decision, 2026-11-10, answering the
+    restart question of the first Q117 record). The last good answers are
+    written to `device-token-answers.json` in `--state-dir` and loaded at
+    start, so a proxy restarted while the server is unreachable still
+    serves the tokens it had accepted before the restart, both new
+    connections and the capture sessions they held before it. Only the
+    server verifier keeps the file; a file verifier (`--device-tokens`,
+    `--token-verifier file:`) neither reads nor writes it.
+  - **The file's contents.** One JSON document,
+    `{"format": "ah-device-token-answers/v1", "answers": [...]}`, each
+    answer `{"token_sha256", "device_id", "expires_at", "accepted_at"}`: the
+    lowercase hex SHA-256 of the token, the device id the server named, the
+    expiry it gave (`null` for none) and when the server last gave an answer
+    with these values (RFC 3339). It names no token and holds nothing a
+    client can present: the proxy hashes whatever a client sends, so a
+    digest read from the file is not a token. The digest is the one the
+    positive cache, the capture sessions (`token_sha256`) and the server
+    already use, an unkeyed SHA-256. That is sufficient because a device
+    token carries 256 bits from the operating system's secure random
+    generator (decision Q1; the server mints it with `OsRng`): neither a
+    dictionary nor a brute-force search of the digest is feasible, so a key
+    or salt would add nothing, and the server stores the same digest.
+  - **Its permissions.** The file has mode `0600` and is owned by the
+    proxy's user, in the owner-only state directory. Every write creates a
+    new temporary file beside it with `O_CREAT | O_EXCL` and mode `0600` (so
+    it never exists at a wider mode and never follows a planted symlink),
+    writes the document, `fsync`s it, renames it over the file and syncs
+    the directory, as `ca.json` is written. The proxy reads the file
+    through `O_NOFOLLOW` and checks the open descriptor: a symlink, a file
+    that is not regular, a file owned by another user, or one with any
+    group or other permission bit is not loaded. That is logged at `warn`,
+    naming the path and the mode, and the file is treated as empty. The
+    next write repairs it: the rename replaces the symlink or the file
+    itself with a fresh `0600` file and never writes through it.
+  - **When it is written.** An answer that is added, or whose device id or
+    expiry changed, is written at most 5 seconds after the change, with
+    every change of those 5 seconds in one write. A refreshed answer whose
+    values are unchanged does not trigger a write, so the file is not
+    rewritten on every request or every cache lapse. A removal (the server
+    answered revoked, expired or unknown, or the expiry passed) is written
+    at once, before the refusal is answered, so a rejected token is never
+    in the file a later start loads. A write that fails is logged at `warn`
+    and tried again with the next change. A crash can lose at most the
+    additions of the last 5 seconds; each lost token is asked about again
+    at its next use, and is refused `503` only if the server is also
+    unreachable then.
+  - **At start.** Entries whose `expires_at` has passed are dropped at
+    load, and so are malformed ones (a digest that is not 64 lowercase hex
+    characters, an empty device id), each logged at `warn` without naming
+    the token or its digest. The newest 4096 by `accepted_at` are kept. A
+    file that does not exist, cannot be read or parsed, is larger than
+    16 MiB (far more than 4096 answers need; it is not read past that), or
+    has another `format` is treated as empty and logged (except when it does not
+    exist); it never stops the start. A loaded answer is a last good answer
+    like any other, not a fresh one: the token is asked about at its first
+    use, and the loaded answer is used only when that ask gets no answer.
+  - **Recorded.** The first answer from a last good answer in an outage is
+    logged once at `warn` ("the Agent Harbor server does not answer device
+    token introspection; accepting tokens on their last good answer"), and
+    the first answered introspection after it at `info`; neither names a
+    token or its digest. The status document's `verifier` and the
+    `token_verifier_*` metrics count them
+    ([Remote-LLM-Proxy.md § Observability](Remote-LLM-Proxy.md#observability-the-admin-surface)).
+  - **The cost.** During a server outage a revoked token keeps working
+    until the server answers again, and a token revoked while the server
+    could not be reached is refused only from then on. That holds across a
+    proxy restart too: a token revoked on the server while the proxy could
+    not reach it is served from the file after a restart until the server
+    answers. With the server
+    answering, a revocation is seen within `--token-cache-ttl`, as before.
+  - _Rationale:_ revoking a device credential is extremely rare, while hub
+    downtime is common, especially during development. Before Q117 one
+    unanswered revalidation closed every capture session of the token, and
+    the closed sessions stayed closed after the hub recovered (Q1 as first
+    written: "outage fails closed"); on 2026-11-06 and 2026-11-07 hub stalls under load
+    closed dozens of sessions across the fleet, whose agents then needed a
+    relaunch. Revocation is issued through the same server, so closing a
+    valid device's sessions while that server is down protected nothing.
 - `POST /.well-known/agent-harbor/capture-sessions` (token-authenticated,
   never forwarded) opens a **capture session**. Its JSON body is
   `{"ah_session_id": "...", "agent": "claude", "account": "work"}`, with
@@ -961,6 +1415,14 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
 "selection_reason", "created_at"}`, `account` naming the bound account.
   The id is a UUIDv7. The session is bound to the device and to the token it
   was opened with.
+- `POST /.well-known/agent-harbor/credential-shim` (token-authenticated,
+  bound to the capture session it names, never forwarded), with
+  `Upgrade: agent-harbor-credential-shim/1` and the body
+  `{"agent", "version", "root", "key"}`, is a device relay's credential shim
+  link: answered `101` and attached to the session's switch coordinator
+  until it closes, or refused (`400`, `403`, `405`, `409`) with nothing
+  attached
+  ([3rd-Party-Agents/Credential-Switching-Shim.md § Remote-mode link](3rd-Party-Agents/Credential-Switching-Shim.md#remote-mode-link)).
 - Every `CONNECT` tunnel and base-URL request must name a capture session in
   the `Basic` user-name part. No session is answered `403`
   `remote_proxy_capture_session_required`. An unknown session, or one bound to
@@ -983,7 +1445,8 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   - A request under a closed session from its own device and token gets
     `403` `remote_proxy_capture_session_expired` (`502` with that code when
     it arrives inside an already open tunnel). Nothing is sent upstream. The
-    device opens a new session. Any other device still gets
+    device opens a new session: a running relay does so itself and retries
+    the refused tunnel ([LRC-AREQ5](#lrc-areq5)). Any other device still gets
     `remote_proxy_capture_session_rejected`.
   - After a restart, a reloaded session's last use is the later of its
     creation and the last write to its `requests.jsonl`.
@@ -992,21 +1455,38 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   [Credentials-Management.md](Credentials-Management.md) § Remote proxy
   accounts) before the `CONNECT` is answered `200` or a base-URL request is
   dialed, and the credential must belong to the requested host (an Anthropic
-  key is never presented to an OpenAI host). A failure is answered `502` with
-  a JSON body `{"error": "<code>", "message": "..."}` and nothing is dialed:
+  key is never presented to an OpenAI host). A failure is answered with a
+  JSON body `{"error": "<code>", "message": "..."}` and nothing is dialed. A
+  refusal the proxy decides from the proxy host's own registry and
+  configuration is final and answered `403` (decision Q111 of
+  [Remote-LLM-Proxy-Held-Logins.md](Remote-LLM-Proxy-Held-Logins.md#decisions);
+  before 2026-11-02 these were `502`, which agents retried as a bad hop):
   `remote_proxy_no_account`, `remote_proxy_account_not_found`,
   `remote_proxy_account_inactive`, `remote_proxy_account_locked` (encrypted),
   `remote_proxy_rotating_credential_unsupported`,
+  `remote_proxy_held_credential_missing`,
   `remote_proxy_unsupported_credential`, `remote_proxy_provider_not_routed`,
-  `remote_proxy_host_not_served_by_account`,
-  `remote_proxy_credential_store_unavailable` or
-  `remote_proxy_no_injection_rule`; a session whose repository LLM policy
-  admits no proxy-host account is refused `403`
-  `disjoint-repository-llm-policy`. The `no_injection_rule` code is for an intercepted host
-  that no storable account's credential belongs to. Today those are
-  `opencode.ai` and the Gemini and agy Cloud Code hosts. The registry stores
-  no OpenCode accounts, so the proxy never holds OpenCode's own key; if one is
-  stored in future it goes to `opencode.ai` only, never to `api.openai.com`.
+  `remote_proxy_host_not_served_by_account` and
+  `remote_proxy_no_injection_rule`, as is a session whose repository LLM
+  policy admits no proxy-host account (`disjoint-repository-llm-policy`).
+  An unnamed session whose bound account was removed or is not active is
+  first moved to another account, and is refused `remote_proxy_no_account`
+  (naming the account it lost) only when none is left (decision Q118,
+  [Remote-LLM-Proxy-Account-Selection.md § A session whose account leaves the pool](Remote-LLM-Proxy-Account-Selection.md#a-session-whose-account-leaves-the-pool)).
+  `remote_proxy_credential_store_unavailable` (the proxy host's store cannot
+  be read now) stays `502`, and a provider's verdict on a held or served
+  login (`..._needs_login`, `..._reuse_detected`, the Cursor refusals) is
+  relayed as `502`, with the transient refresh and exchange failures `503`
+  and `Retry-After` ([Remote-LLM-Proxy-Held-Logins.md § Failure behaviour of held logins](Remote-LLM-Proxy-Held-Logins.md#failure-behaviour-of-held-logins)).
+  The `no_injection_rule` code is for an intercepted host
+  that no storable account's credential belongs to; since OpenCode accounts
+  are storable (`specs/Remote-LLM-Proxy-Coverage.md` G5) `opencode.ai` has the
+  rule of OpenCode's own key, which goes to `opencode.ai` only, never to
+  `api.openai.com`, and a session of another agent's account is refused there
+  with `remote_proxy_host_not_served_by_account`. The hosts without a rule are
+  the token endpoints the proxy answers itself (`auth.openai.com`,
+  `auth.x.ai`, `authapi.ampcode.com`, `oauth2.googleapis.com`,
+  `platform.claude.com`).
   The proxy never forwards the agent's own credential to such a host. On every forwarded request
   (HTTP/1.1, HTTP/2 and WebSocket upgrades alike) the proxy drops every
   credential the agent sent (`authorization`, `x-api-key`,
@@ -1020,9 +1500,10 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   the requests on its host's allowlist: the method and path that the agents
   the proxy serves send there for inference and for the normal operation
   of a session. Any other request to an injected host is answered `403`
-  `{"error": "remote_proxy_path_refused", ...}` before any credential is
-  looked up, and nothing is forwarded, whatever the account (held login,
-  API key, setup token). This keeps a device from turning the proxy's
+  `{"error": "remote_proxy_path_refused", "message", "host", "method",
+"path"}` (the refused request, without its query; Q100) before any
+  credential is looked up, and nothing is forwarded, whatever the account
+  (held login, API key, setup token). This keeps a device from turning the proxy's
   credential into one it keeps: Anthropic's
   `/api/oauth/claude_cli/create_api_key` answers with a new API key for the
   bearer that serves `/v1/messages`. The path matched is the upstream URL's
@@ -1039,8 +1520,8 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   (`llm_api_proxy::remote::path_policy`), and the evidence they rest on
   (the real binaries' code and the requests the real-binary checks
   recorded):
-  - `api.anthropic.com` (Claude Code 2.1.300; OpenCode 1.19.0's Anthropic
-    provider):
+  - `api.anthropic.com` (Claude Code 2.1.300 and 2.1.312; OpenCode
+    1.19.0's Anthropic provider):
     - Inference: `POST /v1/messages`, `/v1/messages/count_tokens` and
       `/v1/messages/cache_touch`; `GET /v1/models` and `/v1/models/*`.
     - Session: `GET /v1/me`, `GET /v1/mcp_servers`, `GET /api/oauth/profile`,
@@ -1057,9 +1538,19 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
       `/api/event_logging/v2/batch`; `GET|POST /api/eval/*` and
       `/api/eval-authed/*` (GrowthBook).
     - No credential needed: `GET /api/hello` and `GET /api/web/domain_info`.
+    - claude.ai connectors of a subscription (Claude Code 2.1.312, Q104):
+      the built-in `claude-artifacts` MCP server,
+      `GET|POST|DELETE /api/artifacts/mcp` (one MCP Streamable HTTP
+      endpoint); its frame contract, `GET /api/frame/contract/latest`; the
+      MCP registry listing, `GET /mcp-registry/v0/servers` (which Claude
+      Code sends without a credential); and
+      `GET /api/oauth/organizations/*/referral/eligibility`. Nothing else
+      under those prefixes.
     - Observed: `POST /v1/messages`, `GET /api/oauth/profile`,
       `GET /v1/mcp_servers`, `GET /api/claude_code/settings`,
-      `GET /api/claude_code/policy_limits`.
+      `GET /api/claude_code/policy_limits`; with 2.1.312 also
+      `POST /api/artifacts/mcp`, `GET /api/frame/contract/latest`,
+      `GET /mcp-registry/v0/servers` and the referral eligibility read.
     - Refused, among others: `/api/oauth/claude_cli/create_api_key` (mints
       an API key), `/api/oauth/claude_cli/roles`, `/api/auth/trusted_devices`
       (issues a device token), the billing, overage, prepaid-credit and
@@ -1103,16 +1594,21 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
     - Allowed: `POST /v1/responses` and `/v1/chat/completions`;
       `GET /v1/models`, `/v1/models/*` and `/v1/language-models`;
       `GET /v1/api-key` (the key's read-only description); grok's image and
-      video tools.
+      video tools; `POST /v1/tokenize-text`, xAI's tokenizer, which grok
+      1.0.52 and 1.0.70 call on a `grok login` for their context snapshot
+      when telemetry is on (Q100; not inference).
     - xAI's key management is on `management-api.x.ai`, which the proxy does
       not intercept.
   - `cli-chat-proxy.grok.com` (`grok login`):
     - Allowed: `GET /`; `POST /v1/responses` and `/v1/chat/completions`;
       `GET /v1/models`, `/v1/settings`, `/v1/bundle/archive`,
-      `/v1/feedback/config` and `/v1/user`; and grok's session register and
-      search, consent, trace and tokenizer calls.
-    - Observed: the responses, settings, bundle archive, feedback config,
-      user and `/` requests.
+      `/v1/feedback/config` and `/v1/user`; grok's session register and
+      search, consent, trace and tokenizer calls; and, with grok's
+      telemetry on, the session service's reports
+      `POST /v1/sessions/*/signals` and `/v1/sessions/*/turn-deltas` (Q100).
+    - Observed (grok 1.0.52 and 1.0.70): the responses, chat completions,
+      models, settings, bundle archive, feedback config, user, `/`, traces
+      and session-report requests.
   - `generativelanguage.googleapis.com` (Gemini CLI with an API key):
     - Allowed: `POST /v1beta/models/*:generateContent`,
       `:streamGenerateContent`, `:countTokens`, `:embedContent` and
@@ -1132,11 +1628,25 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
       bounded because agy's Google login is not held (decision Q32) and its
       token serves Code Assist only; an allowlist of methods should replace
       the denylist once an agy 1.4 binary can be observed.
-  - `opencode.ai` (OpenCode's Zen and Go gateways):
-    - Allowed: `POST /zen/v1/responses`, `/chat/completions`, `/messages`,
-      and `/models/*:generateContent` and `:streamGenerateContent`;
-      `GET /zen/v1/models`. The same under `/zen/go/v1/`.
-    - Observed: `POST /zen/v1/responses`.
+  - `opencode.ai` (OpenCode's Zen and Go gateways; two generations of
+    paths, because the gateway serves both and the proxy must pass whichever
+    the installed OpenCode sends):
+    - Allowed, OpenCode 1.19.4's inference paths, one base per protocol:
+      `POST /inference/openai/v1/responses` and `/chat/completions`,
+      `GET /inference/openai/v1/models`; `POST /inference/anthropic/v1/messages`;
+      `POST /inference/google/v1beta/models/*:generateContent` and
+      `:streamGenerateContent`. The same under `/inference/go/...` (Go).
+      These are the `api` bases of the `opencode` and `opencode-go`
+      providers in the model catalogue bundled with OpenCode 1.19.4
+      (`@ai-sdk/openai-compatible` and `@ai-sdk/openai` on
+      `/inference/openai/v1`, `@ai-sdk/anthropic` on `/inference/anthropic/v1`,
+      `@ai-sdk/google` on `/inference/google/v1beta`).
+    - Allowed, OpenCode 1.19.0's paths: `POST /zen/v1/responses`,
+      `/chat/completions`, `/messages`, and `/models/*:generateContent` and
+      `:streamGenerateContent`; `GET /zen/v1/models`. The same under
+      `/zen/go/v1/`.
+    - Observed: `POST /inference/openai/v1/responses` (1.19.4);
+      `POST /zen/v1/responses` (1.19.0).
     - Refused: the console's device login and token endpoints
       (`/console/auth/device/...`) and its account API (`/console/api/...`).
   - `api.githubcopilot.com` (OpenCode's Copilot login; Copilot CLI 1.0.40,
@@ -1282,6 +1792,12 @@ logins ([Remote-LLM-Proxy-Google-Logins.md § Google OAuth logins (agy)](Remote-
 
 ### Remote-mode launch (device relay)
 
+> ☐ **To be replaced.** [Unified-Capture-Path.md](Unified-Capture-Path.md)
+> (UCP-AREQ1, UCP-AREQ2) replaces the device relay with the local capture
+> listener, which takes the remote proxy as its upstream: no `HTTPS_PROXY`,
+> and full request capture on the device. This section describes what runs
+> today.
+
 When a launch is in remote mode ([Remote-LLM-Proxy-Launch.md](Remote-LLM-Proxy-Launch.md)
 § Client side: `[llm-proxy] url` is set, or `--llm-api-proxy-url` is given
 while `[llm-proxy]` configures `url`, `server` or `ca-sha256`), `ah` does not
@@ -1332,6 +1848,11 @@ provider traffic goes.
        --remote-proxy https://HOST:PORT --remote-proxy-ca PEM \
        --remote-proxy-ca-sha256 HEX --remote-proxy-credential-fifo PATH \
        [--remote-proxy-dial IP:PORT] \
+       [--remote-proxy-capture-session-request FILE] \
+       [--remote-proxy-credential-shim-root DIR \
+        --remote-proxy-credential-shim-layout home|goose-path-root|grok-home|claude-secure-storage \
+        --remote-proxy-credential-shim-agent AGENT \
+        --remote-proxy-credential-shim-version VERSION] \
        [--inject-node-extra-ca] [--inject-curl-ca] [--inject-codex-ca] \
        [--strip-cmdtrace-skip-guard] -- AGENT ARGS...
    ```
@@ -1357,7 +1878,11 @@ provider traffic goes.
    refusal (`401`, `403`, `407`, …) is passed back to the agent verbatim. A
    `CONNECT` to any other host is tunnelled from the device directly, because
    the remote proxy refuses non-provider targets. Any other request is
-   answered `405` (`remote_relay_connect_only`).
+   answered `405` (`remote_relay_connect_only`). Every request the relay
+   answers, a refusal above all, is recorded in `relay-tunnels.jsonl` of the
+   launch's directory with its target, route, status and code, and the
+   refusals are named on the relay's stderr once the agent exits (Q104,
+   [Remote-LLM-Proxy-Launch.md § The relay's tunnel log](Remote-LLM-Proxy-Launch.md#the-relays-tunnel-log-decision-q104)).
 6. Every provider credential the operator exported
    (`ah_agents::llm_credentials::AGENT_CREDENTIAL_ENV_VARS`) is removed from
    the agent's environment and the agent's own credential variables are set
@@ -1366,6 +1891,15 @@ provider traffic goes.
    agent presents
    ([Credentials-Management.md](Credentials-Management.md) § Remote proxy
    accounts).
+7. When the agent's measured switching strategy writes its native login
+   (ACS-AREQ1; a Goose on a held ChatGPT login), the relay also runs the
+   session's **credential shim** (`--remote-proxy-credential-shim-*`, its
+   key on the credential pipe): as the agent starts it opens its own
+   link to the proxy (`POST /.well-known/agent-harbor/credential-shim`,
+   upgraded to the shim protocol), on which the proxy orders the new
+   account's placeholder login written when it switches the session; the
+   link ends with the agent
+   ([3rd-Party-Agents/Credential-Switching-Shim.md § Remote-mode link](3rd-Party-Agents/Credential-Switching-Shim.md#remote-mode-link)).
 
 **The device token never reaches the agent.** It is not in the relay's or the
 agent's argv or environment, which every process of the same user can read
@@ -1383,7 +1917,9 @@ sandbox can still read the device's token cache
 or attach to the relay process; keeping the token out of the agent's own
 inputs prevents it from being disclosed through the agent's logs,
 transcripts and tool output, not from a hostile agent with the user's full
-privileges.
+privileges. On Windows the FIFO is a named pipe with an owner-only DACL that
+`ah` serves once, and the relay is passed its name (decision Q97,
+[Remote-LLM-Proxy-Launch.md § Native Windows devices](Remote-LLM-Proxy-Launch.md#-native-windows-devices-decision-q97)).
 
 **Under the Linux namespace sandbox** (the default for `ah claude` and the
 other direct launchers), the relay runs inside the sandbox with the agent,
@@ -1415,11 +1951,15 @@ capture.
 to direct access: `agy` on macOS (its Go frontend ignores `SSL_CERT_FILE` there
 and would need the CA in the login keychain, which a launch never modifies;
 ☐ served once installation trusts the CA, RLP-AREQ2);
-the ACP client and the browser-automation agents (no local agent process the
-relay could attribute); devcontainer and VM executors (the guest starts the
+an ACP client whose bridged command names no agent remote mode serves (an
+ACP client bridged to Claude Code, Codex, OpenCode or grok is served as that
+agent, decision Q96,
+[Remote-LLM-Proxy-Launch.md § The ACP client](Remote-LLM-Proxy-Launch.md#the-acp-client-decision-q96))
+and the browser-automation agents (no local agent process the relay could
+attribute); devcontainer and VM executors (the guest starts the
 agent outside this device's relay) other than a host-network devcontainer
 and a local QEMU VM, which a guest relay on the host serves (RLP-AREQ5,
-[Remote-LLM-Proxy-Launch.md § Devcontainer and VM guests](Remote-LLM-Proxy-Launch.md#-devcontainer-and-vm-guests)); non-Unix hosts (no credential pipe); and a launch whose
+[Remote-LLM-Proxy-Launch.md § Devcontainer and VM guests](Remote-LLM-Proxy-Launch.md#-devcontainer-and-vm-guests)); on a native Windows device, `agy` (it trusts only the Windows certificate store) and a default-sandboxed launch without `--allow-network` (Q97); hosts that are neither Unix nor Windows (no credential pipe); and a launch whose
 configuration cannot say whether `[llm-proxy]` is set because
 the configuration did not load, or a layer was dropped as invalid, while one of
 the sources it could not use mentions `llm-proxy`. When none of them does,
@@ -1429,6 +1969,137 @@ remote mode is ruled out and the launch proceeds as before.
 (`{"url", "capture_session_id"}`, never the token) and writes it as
 `session_metadata.llm_proxy`, so the remote proxy's per-session capture log
 can be correlated with the AHR recording.
+
+<a id="lrc-areq5"></a>
+
+#### LRC-AREQ5: A relay whose capture session was closed opens a new one and retries
+
+(Requested by the fleet's main-manager on 2026-11-07 after the incident
+below; not yet approved by a human.) When the remote proxy answers a
+provider `CONNECT` of a running relay `403` with
+`remote_proxy_capture_session_expired` (the session was closed: expired,
+evicted, or closed because the server answered that the token it was opened
+with is no longer active) or `remote_proxy_capture_session_rejected` (the proxy does not
+know the session, for example after its state was lost), the relay opens a
+new capture session itself and repeats that `CONNECT` once under it, before
+it answers the agent. The agent sees an opened tunnel, not
+`ERR_PROXY_TUNNEL`.
+
+- **The request.** The relay sends exactly the capture-session request the
+  closed session was opened with (`ah_session_id`, `agent`, and `account`,
+  `associated_account` and `llm_policy` when the launch had them) to
+  `POST /.well-known/agent-harbor/capture-sessions` with
+  `Proxy-Authorization: Bearer <token>`, over its own TLS connection that
+  trusts only the verified CA. `ah` keeps that request from the moment it
+  opens the session (a recorded launch hands it to the inner launch in
+  `AH_RECORD_LLM_PROXY`, `capture_request`, which is not recorded), so the
+  new session names the same AH session even when no session id was given.
+  `ah` writes it, with the `placeholder` descriptor the proxy answered, to
+  `capture-session-request.json` in the launch's directory
+  (`{"request", "placeholder"}`) and passes it as
+  `--remote-proxy-capture-session-request FILE`; the relay reads it once,
+  before the agent starts, so the agent cannot change what is sent later. It
+  holds no secret. A guest relay gets the same in memory. A relay started
+  without it does not re-register, as before. The proxy's session affinity
+  ([Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md))
+  binds the new session to the account the AH session last had, or to the
+  account the request names.
+- **The same login.** A new session whose `placeholder` descriptor differs
+  from the first session's (it is bound to another held login, whose
+  placeholder the agent was not given) is not used: the request counts as
+  failed, and the refusal stands.
+- **One session for every tunnel.** Every later `CONNECT`, and the credential
+  shim link, present the new session. A refusal of a session the relay has
+  already replaced is repeated under the replacement without a new request,
+  so a burst of tunnels refused together opens one session. A shim link
+  refused for its session is retried, with its back-off, until the relay
+  has a new one.
+- **Bounds.** At most one new session and one repetition per `CONNECT`.
+  The relay sends its next capture-session request no sooner than 10
+  seconds after its last one, successful or not; after a request that
+  opened no usable session the wait is twice the wait before it (10 s,
+  20 s, 40 s, … at most 5 minutes), and it is 10 seconds again once a
+  tunnel opens under the session the relay presents (decision Q118). The
+  request has 30 seconds in all, and a tunnel waits at most 30 seconds for
+  a request another tunnel is making. A tunnel refused again after its
+  repetition gets the proxy's refusal verbatim.
+- **The cause the agent is told** (decision Q118). When the proxy refuses
+  the request itself (`403` `remote_proxy_no_account` when no account can
+  serve the session, another `403` policy refusal, `401` for a rejected
+  token, a `503` from a verifier it cannot reach for a token it never
+  accepted, decision Q117), the agent's tunnel is
+  answered with that refusal (its status, its JSON body and its
+  `Retry-After`), and so is every tunnel refused for the closed session
+  before the relay's next request, so the agent learns why no session
+  opens rather than that its old one closed. A request that got no answer,
+  or whose session the relay could not use (another login's placeholder),
+  leaves the tunnel's own refusal, verbatim. Before Q118 the relay passed
+  the closed session's refusal on and asked again every 10 seconds for as
+  long as the agent kept connecting. It never replaces the device token
+  (Q28). A device running more relays than `--capture-sessions-per-device`
+  allows (64 by default) makes each re-registration evict the least
+  recently used session of another relay, which re-registers on its next
+  `CONNECT`; before LRC-AREQ5 that relay stopped working instead.
+- **Recorded.** Each request is one line of `relay-tunnels.jsonl`, written
+  even past the file's 4 MiB soft limit as a refusal is:
+  `{"time", "method": "POST", "target": <the proxy's host:port>, "sent":
+<when the relay sent the request>, "route": "remote_proxy", "outcome":
+"capture_session_reopened" | "capture_session_reopen_failed", "status":
+<the proxy's answer to the request, 0 when there was none>, "code": <the
+refusal that triggered it>,
+"previous_capture_session_id", "capture_session_id", "account",
+"selection_reason", "detail"}`, and a `tracing` event (`info` when it
+  succeeded, `warn` when it did not). `time` is when the answer came back
+  (or the request gave up) and `sent` when the request went out, both UTC
+  RFC 3339 with milliseconds; the wait before the next request counts from
+  `sent`, so the spacing of `sent` is the relay's back-off however long the
+  proxy took to answer. A capture session id is not a
+  credential: the proxy binds each id to the device and the token, so the
+  log may name them, which correlates it with the proxy's own
+  `closed capture session` lines and with its refusal lines, which name the
+  refused session too. A failed request's `detail` ends with the wait
+  before the next one (decision Q118), and a tunnel answered with the
+  request's refusal is a `refused` line with that refusal's status and
+  code.
+- **Traffic sources.** The relay's traffic report reads the proxy's request
+  records of each session in the order the relay presented them. It moves
+  on from a session once the proxy reports it closed and every record is
+  read (or the proxy no longer knows it), sends that session's last batch
+  as final, and declares the next session as a proxy capture source of its
+  own, read from its first record
+  ([LLM-Traffic-Sources.md](LLM-Traffic-Sources.md)). The recording's
+  `session_metadata.llm_proxy` still names the first session.
+- **Out of scope.** A request inside a tunnel that was already open when its
+  session closed is answered `502` `remote_proxy_capture_session_expired` by
+  the proxy inside the agent's TLS session, which the relay cannot see or
+  repeat. The agent's next `CONNECT` is served under a new session.
+
+_Why_: on 2026-11-06 from 23:52 EET the Agent Harbor server that
+macbook-2012's proxy verifies tokens with stalled on its database for up to
+30 s at a time, so introspection timed out (10 s) and, because revalidation
+fails closed and the 30 s positive cache had lapsed, the proxy closed every
+capture session it held in memory for the affected tokens (46 sessions on 5
+devices in five such events by 00:50). The relays of the running sessions
+kept presenting the closed sessions, so every provider `CONNECT` they made
+after that was refused `403` `remote_proxy_capture_session_expired`
+(m4: 14 of its 38 relays, each refused on every provider tunnel), and each
+session sat idle after `ERR_PROXY_TUNNEL` until it was relaunched. The
+relays whose sessions were only on disk at the time (not used since the
+proxy's last start) were not closed, which is why the failure looked
+intermittent across a device's sessions. (An unanswered revalidation does not
+close a session, [§ Hub outages](#device-token-hub-outages), decision Q117;
+the relay reopens a session closed for any other reason.) _Observed_:
+`device_relay_reopens_a_capture_session_the_proxy_closed_mid_session`
+(`crates/llm-api-proxy/tests/device_relay.rs`): the proxy evicts a running
+relay's session, and the agent's next two requests are both served, under
+one new session, with one `capture_session_reopened` line;
+`device_relay_opens_one_new_session_for_tunnels_refused_together`: five
+tunnels refused together are served after one request, and the traffic
+report delivers the first session's records as final and the new
+session's after its declaration;
+`device_relay_passes_the_refusal_on_when_no_new_capture_session_opens`: a
+request the proxy refuses leaves the agent the original `403`, with one
+`capture_session_reopen_failed` line for two refused tunnels.
 
 ## Automated Test Strategy
 
@@ -1546,8 +2217,10 @@ each provider's fields, lifetimes and prices are in
   pay a full write.
 - **Prices.** A versioned price table per provider and model, including cache write
   multipliers by lifetime tier and cache read multipliers. Subscription traffic is
-  reported as API-equivalent cost alongside the plan quota it consumed. USD budgets
-  remain refused until this exists.
+  reported as API-equivalent cost alongside the plan quota it consumed, and as plan
+  cost where the plan's capacity is estimated
+  ([Credentials-Management.md § Plan cost](Credentials-Management.md#mas-plan-cost)).
+  USD budgets remain refused until this exists.
 - **Reports.** Per request, session, fork, alias and practice: tokens by category,
   cache hit rate, cost, and the misses that should have been hits.
 
@@ -1616,6 +2289,638 @@ reports are EP15 of the Enabled Practices plan.
   cache reads and writes by tier per session (`Metric::Tokens` buckets
   `cache_read`, `cache_write_5m`, `cache_write_1h`, `cache_write_default`).
 - **USD budgets.** See [Task Orchestration SDK → Spend budget](Task-Orchestration-SDK.md#spend-budget).
+
+## Live Usage, Session Cost and Context Occupancy
+
+Approved (operator, 2026-11-05). The session viewer shows a session's cost and context
+occupancy while it runs ([Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md)),
+and the account-limits store calibrates plan capacity from served usage
+([Credentials-Management.md § Plan cost](Credentials-Management.md#mas-plan-cost)).
+Both need every request's usage live, in every proxy mode. In remote-proxy mode,
+the mode `ai` launches use, the device's relay is a CONNECT tunnel
+(`run_remote_relay_launch`) and the remote proxy that holds the plaintext captures
+nothing for the session, so no usage exists on the device; in local-MITM mode the
+recorder writes `LlmRequest` events to the `.ahr` but not to the live view or the
+daemon.
+
+### Requirements
+
+<a id="lrc-areq1"></a>
+
+#### LRC-AREQ1: Every request yields one usage record, live, in every proxy mode
+
+Each LLM request a session makes yields exactly one usage record carrying the
+provider's usage (every `UsageBreakdown` category), the model, the provider
+request id, the request's role (`main`, `subagent`, `compaction`, `auxiliary`),
+the account, the window headers and the time. It reaches the live viewer, the
+`.ahr` and the local daemon while the session runs, whichever proxy serves it:
+
+- **local MITM**: the recorder forwards the `LlmApiCall` notifications it
+  already receives to the live view and the daemon, not only to the `.ahr`;
+- **remote proxy**: the proxy host emits a usage record (no request or
+  response body) for each request of a registered capture session, and the
+  device receives it through the hub's session event stream;
+- **fallback**: while neither is available, the recorder reads the agent's
+  transcript usage (Claude Code `message.usage`, de-duplicated by `requestId`,
+  since every content block repeats it) and marks the figures derived from it
+  as partial (the transcript omits the compaction call itself).
+
+Records are de-duplicated by provider request id, so a held, replayed or
+retried request is counted once. A stream cut before its final usage is
+counted from its first usage event (Anthropic `message_start`) plus output
+estimated from the streamed text, and marked estimated. _Why_: the cost and
+occupancy figures must not depend on the agent or on the proxy mode.
+_Observed_: a remote-proxy Claude Code session with one subagent call and one
+compaction delivers each record once, live.
+
+**As implemented (M2 of the status-row campaign, 2026-11-07).**
+
+- **The record** is the session event `llm_usage`
+  (`ah_rest_api_contract::SessionLlmUsageEvent`, appended last to `SessionEvent`
+  so the SSZ union stays compatible with the previous fleet pin): `requestId`,
+  `role`, `model`, `usage` (the typed `TokenUsage` of EP14's normalizer, every
+  `UsageBreakdown` category derivable from it), `estimated`, `source`
+  (`local-proxy`, `remote-proxy`, `transcript`), `account`, `windowHeaders` (the
+  response's `anthropic-ratelimit-unified-*` and `x-codex-*` headers), `sessionId`,
+  `providerHost`, `startedAtMs`, `completedAtMs`, `timestamp` and, from M4,
+  `contextWindowTokens` (below). The local capture
+  writes it beside the call's `LlmRequest`, which is unchanged. The `ah-llm-usage`
+  crate builds and reads it; consumers read records through its `UsageLedger`
+  (from `ah_llm_cost::live_usage`), which counts each request
+  id once (a proxy's record replaces the transcript's, an exact one an estimated
+  one) and says whether the figures are partial (some record is the transcript's)
+  or estimated.
+- **The effective context window** (operator-approved 2026-11-11; M4). The
+  record carries `contextWindowTokens`, optional and appended last in the
+  record: the window the request ran with, which the holder of the request
+  decides. A request that asked for the 1M window, whether by a `context-1m-*`
+  value in its `anthropic-beta` header or a model id ending in `[1m]`, has
+  1,000,000, even for a model whose default window is 200K (Claude Sonnet 4.5
+  and 4 with the 1M beta), since the record names the bare model. Otherwise
+  the holder sets the model's window from the price table's `context_window`
+  column when it has one, and leaves the field absent when it has none. A
+  reader measures occupancy (LRC-AREQ3) against the field when present and
+  against the price table, then 200K, when absent (an older record, the
+  transcript's). `model` is unchanged and still prices the request. The
+  variant is not yet in a deployed fleet release (M2 awaits its deploy), so
+  the field joins it without a compatibility step; once a release carries the
+  variant, a further field needs the fleet-compatibility handling of LU-AREQ7.
+- **The request id** is the response's `request-id` header (Anthropic; Claude Code
+  records the same value as `requestId`), else `x-request-id` / `openai-request-id`,
+  else the response message's own id.
+- **How a request's role is decided** (`ah_llm_cost::live_usage::classify_request_role`,
+  by the proxy holding the plaintext): the agent's own word first — Claude Code's
+  `x-claude-code-request-class` (`main`, `subagent` and `workflow` as `subagent`,
+  `compaction`, `auxiliary` and `side_reply` as `auxiliary`; Claude Code 2.1.312
+  sends it when its gateway hint headers are on), Codex's `x-openai-subagent`
+  (`compact` is `compaction`, `memory_consolidation` and `guardian` `auxiliary`,
+  any other value `subagent`); then a compaction body (the agents' summarization
+  prompts, a Codex remote compaction); then Claude Code's `x-claude-code-agent-id`,
+  which it sends on every sub-agent request, as `subagent`; then the
+  **side-call catalogue** (below); otherwise `main`. Until the catalogue
+  (M11) lands, a Claude Code request (by its `User-Agent: claude-cli/…` or
+  `x-app: cli`) that offers no tools is `auxiliary`, since its titles,
+  summaries and probes are its only tool-less requests; the catalogue
+  replaces that rule with signatures.
+- **The side-call catalogue** (operator decision, 2026-11-11). This
+  requirement defines an auxiliary call by its purpose, so a proxy needs a way
+  to recognise one its agent does not label. For each agent the catalogue
+  lists the signatures of its unlabelled title, summary and other side calls,
+  the way the classifier already recognises the agents' compaction prompts: the
+  fixed text the agent's own prompt template puts at a stated place (the
+  start of the system prompt, or a template-fixed instruction message; an
+  entry names the place, so a user's own words elsewhere cannot match), the `max_tokens` (or output limit) the agent sets, and
+  whether the request offers tools, each entry naming the agent and the range
+  of its versions it was captured from. A request that matches an entry is
+  `auxiliary`. **A request that matches no entry stays `main`**, whatever its
+  agent and whether or not it offers tools, so an agent whose main turns offer
+  no tools (aider) is counted right and an unrecognized side call is counted
+  as a main turn rather than dropped from the occupancy, until its signature
+  is added. Entries are data (a versioned file the classifier reads), each
+  added from a captured request of the agent, so a new agent version's side
+  call is a data change. A signature is matched against the request body by the proxy
+  that already classifies the request.
+- **Remote proxy**: `serve-remote` with `--token-verifier server:URL` posts each
+  record, and a notice for each capture session it opens, to that server (the hub)
+  at `POST /api/v1/llm-proxy/usage` with its service token, which needs the
+  `llm-usage:write` scope ([REST API § Remote LLM Proxy](REST-Service/API.md#remote-llm-proxy)).
+  The posting never delays a request: a bounded queue drops and counts what does
+  not fit. Each item names the
+  digest of the device proxy token its capture session runs on, which the proxy
+  authenticated; its owner is the user who issued that token (or, for a token
+  issued without a user, the device).
+  - For a session the hub holds a row for, it takes items only from the
+    session's launcher on record (the user who created its task) and refuses
+    every other owner's, without binding them. The launcher's item replaces a
+    binding anyone else made before the row existed, and drops that binding's
+    records.
+  - A session with no row is bound to the owner of its first item, and items of
+    any other owner are refused. The binding lasts until its owner has posted
+    nothing for a day; only the owner's items refresh it.
+  - Each owner has its own quota of sessions and bytes per organization (its
+    records and the live channel's buffered copies of them). An owner over it
+    drops only its own least recently used session, so no owner's traffic
+    evicts or replaces another owner's binding. Past an organization's or the
+    store's byte cap (live buffer included), new items are refused.
+  - Every record needs a request id; a capture without a provider id derives a
+    stable one from the exchange.
+
+  The hub sends the records on the session's owner event stream as they
+  arrive. A session with no row is served them alone, and only to the user it
+  is bound to. A session with a row is served them under that row's ordinary
+  team and ownership rules, and only its launcher's. Each stream is pinned to
+  the owner it was opened for, its records live and in any backlog it is sent
+  again, so a stream open when its session's binding goes (its owner's quota,
+  the day's expiry, or the launcher's takeover) never carries a later
+  owner's records. It gets a gap marker instead, and a stream of a session
+  with no row then ends: the client reconnects and is admitted again, or
+  refused. A reader
+  whose stream fell behind, or whose session's backlog was cut, gets a gap
+  marker (`source: gap`, which marks its figures partial), then the backlog
+  again. A recorded remote-mode launch
+  reads that stream with its own credential for the hub, reconnecting with a
+  backoff, and passes only `remote-proxy` records on: a direct launcher
+  (`ah <agent>`) hands its in-process recorder the feed, and `ah agent record` (the
+  REST executor's recorder) resolves it from the same configuration its recorded
+  agent launch reads; a configuration it cannot resolve, or a launch routed by an
+  explicit `--llm-api-proxy-url` it cannot see, gives no feed, and the transcript
+  fallback applies. This is the one place
+  the proxy pushes to the hub; the traffic-source records of
+  [LLM-Traffic-Sources.md](LLM-Traffic-Sources.md#sources) are still delivered by
+  the device.
+
+- **One feed in the recorder** (`ah_tui::live_usage_feed`): every record, whatever
+  its feed, passes through it before the live view, the recording and the daemon,
+  and only what changes the ledger is passed on, so the hub's replay after a
+  reconnect, or a request two feeds saw, is written once. The headless passthrough
+  recorder (the REST executor's) runs the same feed, with the same three inputs,
+  and sends what it passes on to the recording and the session's event sink (the
+  daemon or the REST task manager); it has no live view. The live viewer exists
+  only while the agent runs: a record that arrives after the agent exited reaches
+  the recording and the daemon, not a live view.
+- **Transcript fallback**: the recorder's Claude Code session watcher reads each
+  `assistant` entry's `requestId` and `message.usage` (a sidechain entry or a
+  sub-agent transcript is `subagent`, any other `main`). A transcript record waits
+  10 seconds for a proxy's record of the same request and is dropped when one
+  arrives; otherwise it is passed on with `source: transcript`, so a session with a
+  working proxy feed never carries transcript figures. Records still waiting when
+  the session ends are passed on after the hub's last records (read until the feed
+  is quiet for 1.5 seconds, at most 10).
+- **A cut stream** (`ah_llm_cost::live_usage::stream_usage`): an Anthropic stream
+  with a `message_start` and no `message_delta` usage keeps `message_start`'s counts
+  and takes as output the larger of its output count and ⌈characters / 4⌉ of the
+  text, thinking and tool input it streamed (the tokenizers of LRC-AREQ4 count
+  the prompt on demand and are not used here); it is marked `estimated`.
+
+<a id="lrc-areq2"></a>
+
+#### LRC-AREQ2: The session cost counts every request once, across resets
+
+(Operator, 2026-11-04.) A session's cost is the sum over its usage records of
+each request's API-equivalent cost and of its plan cost
+([Plan cost](Credentials-Management.md#mas-plan-cost)), kept as two figures. It
+includes the main conversation, subagents, compaction calls and auxiliary
+calls (titles, summaries), from the session's start, across compactions,
+`/clear`, agent crashes and restarts, and never decreases. A conversation
+resumed from an earlier session (`--resume`) also has a lineage total: the sum
+over the chain of sessions it continues. It never reads the agent's own
+counter. _Why_: Claude Code's ledger resets on `/clear` and restores on
+`--resume` only from `cost-state` transcript entries, and Codex's totals
+inherit a fork's parent; the proxy sees every request. _Observed_: a replayed
+session with a `/clear` and a resume reports one monotone total equal to the
+sum of its requests.
+
+**Spending rate** (operator, 2026-11-05). A session's
+spending rate, in each of the two figures, is the cost it incurred in a
+trailing window of wall-clock time divided by the window, in dollars per hour.
+The window is at most 5 minutes: 5 by default, settable down to 1
+(`tui.status-bar.cost-rate-window`), so the rate tracks what the session is
+doing now. Each request's cost is spread evenly over the time its response
+streamed (from the first usage event to the final one), so a long response
+raises the rate while it runs instead of as one spike when it completes, and a
+short window does not swing with every completion. Idle time counts: an idle
+session's rate falls to zero one window after its last response. A session
+younger than the window divides by its age, with a floor of one minute. The
+rate history is kept in 1-minute buckets over the session's life, for the
+[cost popup](Session-Viewer-Status-Bar.md#cost-popup).
+
+**As implemented (M5 of the status-row campaign, 2026-11-10).**
+`ah_llm_cost::session_cost` builds the ledger from the session's
+`UsageLedger` (each provider request once, LRC-AREQ1):
+
+- **API-equivalent cost** of a request: the provider's own dollars when its
+  usage reports them (OpenRouter's `usage.cost`), verbatim; otherwise the
+  price table times the usage with every multiplier of
+  [Pricing parity](#pricing-parity). A request without usage, or of a model
+  the table does not price, is unpriced: counted apart, in no figure.
+- **Real cost** before the plan-cost estimate exists (M6): a request served
+  on an API key costs its API-equivalent cost
+  ([Plan cost](Credentials-Management.md#mas-plan-cost)). The record says
+  which it was by its window headers: a response served on a subscription
+  plan carries the plan's windows (`anthropic-ratelimit-unified-*`,
+  `x-codex-*`), one served on an API key does not, so a proxy's record
+  without them is an API key's. A transcript record carries no headers and
+  cannot tell. A plan request and a transcript request have no real cost; the
+  real figure then uses their API-equivalent cost and is marked
+  approximate (`~$`, [Segments](Session-Viewer-Status-Bar.md#segments)).
+- **Never decreasing**: the total is the sum over the de-duplicated records,
+  so a `/clear`, a crash, a restart or a `--resume` inside the session,
+  a replayed feed and a retried request change nothing. One correction can
+  lower it: a record that replaces an estimated one (a cut stream's,
+  LRC-AREQ1) by the exact one.
+- **Lineage total**: the chain is found by the agent's own session id.
+  Claude Code keeps its session id on `--resume <id>` and `--continue`
+  (a new one only with `--fork-session`) and reports it, with its running
+  total, to its status line on every update; `ah agent status-line` forwards
+  both to the recorder. Codex names its thread in its rollout's
+  `session_meta` (`payload.id`, which `codex resume <id>` keeps), OpenCode
+  its session in its session file or store row (`ses_…`, which
+  `opencode --session <id>` keeps); the recorder reports the id of every
+  session header its watcher reads (Claude Code, Codex, OpenCode, Goose,
+  Gemini, Copilot, AntiGravity; a sub-agent's or forked thread's header,
+  and an OpenCode session with a `parentID`, is not the session's) and Qwen
+  Code's `sessionId`. Each
+  becomes the session's `agent_session_report` event
+  (`SessionAgentSessionReportEvent`, appended to the `SessionEvent` union),
+  stamped with whether the launch resumed a conversation (`--resume`, `-r`,
+  `--continue`, `-c`, `codex resume`, `codex exec resume`, OpenCode's
+  `--continue`, `-c`, `--session` and `-s`). The viewer
+  (`ah_tui::lineage`) searches the local daemon's durable session events for
+  the earlier sessions that reported one of the session's native ids,
+  follows the native ids those reported in turn (a `/clear` starts a new
+  one), at most 16 sessions, each once, and sums their own `llm_usage`
+  records. Every view resolves it: the live recorder and `ah session view`
+  when the agent reports a new native id, the post-record viewer and the
+  `.ahr` replay viewer from the recording's reports (its own session named by
+  its usage records). An earlier session found without records (recorded
+  before usage records existed), or a resumed launch for which no earlier
+  session is found (another machine's, or a bare `.ahr` away from its
+  daemon), makes the lineage partial; a session that was not resumed and
+  continues nothing has none. Grok and the agents the recorder runs without
+  a session watcher report no native id yet
+  (issues/2026-11-10-grok-and-unwatched-agents-report-no-native-session-id-for-the-lineage-total.org).
+  A continued Codex rollout or OpenCode session predates the launch, so the
+  recorder's watcher reads it only under rule 4's exception for a session
+  the launch's own arguments continue
+  ([AHR-Event-Fusion.md § Native Session Ownership Invariant](AHR-Event-Fusion.md#native-session-ownership-invariant),
+  rule 4, approved 2026-11-11). When the arguments name it
+  (`codex resume <uuid>`, `codex exec resume <uuid>`,
+  `opencode --session <id>` / `-s <id>` / `--session=<id>`), the recorder
+  reports that id when the launch starts, with `source: launch-arguments`
+  (`SessionAgentSessionReportEvent::source`; the others are `status-line`
+  and `session-file`), stamped resumed. A launch that continues "the most
+  recent session" (`codex resume --last`, `codex exec resume --last`,
+  `opencode --continue` / `-c`) names no id in its arguments: the recorder
+  names the session before spawn, as the agent picks it, from the sessions
+  its native home held before the launch (none on a tie). Both kinds are
+  then followed from their state at launch once the agent writes to them,
+  so only the turns of this launch are ingested, and the followed session's
+  header reports its id with `source: session-file`, stamped resumed. That
+  is the only report of a `--last` / `--continue` launch, and it is made
+  only once the named session is written to after the launch started: when
+  the recorder's pick is not the session the agent continues (Codex also
+  filters by account and model provider, which the recorder does not read),
+  nothing is reported unless another process continues the named session
+  during the recording, the trade-off rule 4 states. For an explicit id, it repeats the launch's report of
+  the same id and is not recorded again.
+- **The agent's own total** (Claude Code's `cost.total_cost_usd`, from the same
+  report) is shown in the cost popup as the cross-check, never as a figure.
+- **Spending rate**: a request's span is from its response's first usage
+  event to its completion. The proxy that streams the response stamps the
+  first chunk that opens a usage object (Anthropic `message_start`; OpenAI's
+  `"usage":null` in `response.created` is none). The record already sent
+  cannot say when that was: it carries only the send (`startedAtMs`) and the
+  completion, and a viewer receives it once, at completion. A record
+  without the time (a transcript's, a Codex WebSocket turn, a producer or a
+  path that does not carry it) spreads from its send; one without a send
+  time is a point at its completion. The session's start is when the live
+  view attached its usage feed, else its first request. The window is
+  clamped to 1 to 5 minutes. Neither wire that carries the time may change
+  a shipped layout:
+  - `SessionLlmUsageEvent` shipped in fleet pin 48a07b0ca (its 13-field SSZ
+    layout is the `LlmUsage` line of the SSZ golden), so its layout is frozen
+    ([Session-Events.md § Wire compatibility of the SSZ union](Session-Events.md#wire-compatibility-of-the-ssz-union),
+    rule 2). The time is `firstUsageAtMs`, a key of the record's JSON form
+    only, left out of its SSZ encoding: a reader of an older build ignores
+    the key, and SSZ bytes are the pinned build's. It reaches the viewer
+    wherever the record travels as JSON (the remote proxy's post, the hub's
+    stream, a recording's events) or in process. It is not served as an
+    event of its own: an older REST client ends its event stream at an event
+    type it does not know
+    (issues/2026-11-08-an-older-rest-client-ends-its-session-event-stream-on-the-new-agent-cache-report-event.org),
+    and one would come with every request.
+  - A runner's task-manager connection (its events to its daemon, and a
+    REST-owned runner's to the REST executor's direct socket; SSZ): the
+    runner sends a carrier, `SessionEvent::LlmUsageTiming` (request id,
+    time; appended to the union), in a `SessionEventSeq` frame numbered 0
+    just before the record. A reader of this build folds it into the record,
+    which it stores and serves with `firstUsageAtMs`, and never stores,
+    uploads or numbers the carrier itself. A reader that predates it drops a
+    frame numbered 0 unread (the daemon's de-duplication), so it consumes no
+    number and leaves no gap in the hub upload; a runner that predates it
+    sends none, and its records spread from their send
+    ([Daemon-Hot-Upgrades.md § Daemon Recording Aggregator](Daemon-Hot-Upgrades.md#daemon-recording-aggregator),
+    "As implemented (M5)").
+  - The local capture's notification socket: the recorder resolves
+    `llm-api-proxy` apart from itself (`AH_LLM_API_PROXY_BIN`,
+    `LLM_API_PROXY`, `PATH`), so the two may be different builds, and the
+    shipped `LlmApiCall` layout is kept. The capture sends the time in a
+    frame of its own (`LlmUsageTiming`, appended to the socket's union)
+    before the call, and only to a recorder that declared it reads it
+    (`AH_NOTIFICATION_USAGE_TIMING`, the notification endpoints it reads),
+    because a recorder that predates the frame ends its connection on it. An
+    older recorder nested in a newer one and reading its socket is not
+    guarded
+    (issues/2026-11-11-an-older-nested-recorder-loses-its-captured-llm-requests-to-a-newer-enclosing-recorders-usage-timing-frames.org).
+- **Reading a recording**: a viewer counts each record in O(1) and builds
+  the context breakdown and this ledger once per frame that reads them after
+  a change, never once per record.
+
+<a id="lrc-areq3"></a>
+
+#### LRC-AREQ3: Context occupancy is the last main request
+
+(Operator, 2026-11-04.) A session's context occupancy is its last `main`
+request's `input + cache_read + cache_write + output` tokens over the context
+window of the model that served it (the `[1m]` variants' 1M window included;
+per-model windows from the model catalog, 200K when unknown). Subagent,
+compaction and auxiliary requests do not change it; after a compaction it is
+the size of the first request that follows. It replaces the sum of per-turn
+`TurnComplete` counts, which over-counts across turns and, for Anthropic,
+omits the cached prompt. _Observed_: a fixture where the turn sum and the last
+request differ shows the last request.
+
+**As implemented (M3 of the status-row campaign, 2026-11-09).**
+`ah_llm_cost::occupancy` reads it off the session's `UsageLedger`:
+
+- **The last main request** is the `main` record with the latest
+  `completedAtMs` (ties: the one seen later) that reported usage; a main
+  request whose response reported none (an error) does not replace it.
+- **The size** is every input token, cached, written or not, plus the output
+  (`UsageBreakdown::prompt` + `output`), in whole percent of the window,
+  rounded, at most 100.
+- **The window** is the price table's `context_window` column (filled for
+  every Anthropic row from the provider's "Context window sizes by model",
+  retrieved 2026-11-09), the price table being the model catalog the code
+  has; a model id ending in `[1m]` has 1M; any other model 200K. From M4 the
+  record's own `contextWindowTokens` (LRC-AREQ1, "The effective context
+  window") comes first when present, so a request that asked for the 1M
+  window by a beta header on a 200K model is measured against 1M; the
+  table is the fallback for a record without it
+  (issues/2026-11-09-the-usage-record-does-not-say-when-a-request-ran-with-a-1m-context-window.org).
+- **Compactions** are listed with the occupancy of the main request that
+  completed last before each and first after it.
+
+<a id="lrc-areq4"></a>
+
+#### LRC-AREQ4: The context breakdown is computed on demand where the plaintext is
+
+(Operator, 2026-11-05; approved by the operator on 2026-11-11.) The operator
+decided that the breakdown is **not an event**, that its primary content is
+**which files are still in the context, with their line ranges**, and that its
+counts come from **real tokenizers run offline** (never a provider endpoint).
+The endpoint, the format and the error cases below were delegated to the
+specification.
+
+When the viewer asks for it (the operator clicks `N% ctx` or opens the Agent
+Activity view's `F2` sidebar), the component that holds the plaintext of the
+session's last `main` request computes the **context breakdown** of that
+request and answers it. The answer is a summary: token counts, labels, file
+paths and line ranges. It never carries request or response text. It is
+requested, computed and answered per ask, never per request, and it is never
+carried on the session's event streams or written to a recording.
+
+**Which request.** The last `main` request that completed with provider-reported
+usage, the request whose figure `N% ctx` shows (LRC-AREQ3). Its usage record
+is the one the viewer already holds, so the answer names it by `requestId` and
+the viewer can check that it describes the figure it shows. A `main` request
+still in flight is not the subject; the holder keeps its body aside until its
+usage completes.
+
+**What it contains** (the wire form is
+[REST API § Context Breakdown](REST-Service/API.md#context-breakdown)):
+
+- **Parts.** A partition of the request's prompt into `system` (the system
+  prompt), `tools` (tool definitions), `memory` (memory files such as
+  `CLAUDE.md` and `AGENTS.md`, and the other reminders an agent injects with
+  them) and `messages` (everything else the conversation carries, including
+  tool results and attachments). Each part has its token count. The four sum
+  exactly to the provider-reported prompt tokens of that request
+  (`UsageBreakdown::prompt`: uncached, cache-read and cache-write input);
+  the request's output tokens are reported beside them.
+- **Tool sets.** The `tools` part divided by source: one `built-in` set (every
+  tool whose name carries no server prefix) and one set per MCP server, named
+  from the tool names by the agent's convention (Claude Code:
+  `mcp__<server>__<tool>`, the convention the extractor of each other agent
+  records beside its fixtures). A tool name no convention recognises is
+  `built-in`. Each set has its token count and its number of tools.
+- **Files still in context, with line ranges.** The primary content. Each file
+  whose content is still present in the request, with the line ranges present
+  (`src/foo.rs 1-200, 410-460`) and the tokens that content takes, as defined
+  under [File attribution](#lrc-areq4-files) below.
+- **Other contributors.** The largest tool results and attachments, each named
+  by its tool (or media type) and its turn number and never by its content,
+  at most 10; and the tokens of the tool results that no extractor attributes
+  to a file (`otherToolResults`).
+- **Cache.** The cached, 5-minute-written, 1-hour-written and uncached shares
+  from the request's usage; the cache lifetime in use and the **time remaining**
+  until its expiry as the holder predicts it at the moment of the answer, from
+  the cache observation of
+  [Implementation status (EP14)](#implementation-status-ep14), as a duration
+  (the holder does not see the viewer's clock; the answer also carries the
+  holder's own clock for the viewer to correct for the answer's age); and the
+  API-equivalent cost, in micro-dollars from the price table, of the next
+  request of the same size if the cache went cold (the whole cacheable
+  prefix rewritten at the write rate of the tier in use). The cost is absent,
+  never 0, when the model is unpriced.
+- **Compactions.** Not in the answer. The viewer derives them from the usage
+  records whose role is `compaction` (the occupancy before and after each,
+  `ah_llm_cost::compactions`), as it already does.
+
+<a id="lrc-areq4-files"></a>
+
+**File attribution.** A per-agent extractor reads only what the latest
+`main` request still contains, so content the agent dropped by compaction,
+context editing or truncation is not listed. A tool result an agent replaced
+with a placeholder no longer holds the file's content and attributes nothing.
+The extractor pairs each tool call with its result (Anthropic `tool_use` and
+`tool_result` blocks by `tool_use_id`; OpenAI Responses `function_call` and
+`function_call_output` items by `call_id`) and attributes the call's tokens
+(the call's input where it carries content, plus its result) to the file or
+files the call concerns. The ranges are one-based, inclusive and merged where
+they touch or overlap; the tokens of a file are the sum over its calls still
+present, so a file read twice counts twice, since both reads occupy the
+context. The recognised forms, each pinned by captured fixtures of the agent's
+current version:
+
+| Agent       | Recognised, with the ranges taken from                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Claude Code | `Read` (the line numbers its result prints, which are exact even when the result was cut at the tool's limits; the call's `offset` and `limit` only when the result prints none); `Edit`, `MultiEdit` and `NotebookEdit` (the numbered snippet the result prints); `Write` (the whole file, lines 1 to the content's last line); `Grep` (the `path:line` matches; `files_with_matches` output lists the file without ranges) and `Glob` (the paths, no ranges); `@`-mentioned files and the `Read` results Claude Code injects as reminders for them; memory files (`CLAUDE.md` and the files it imports) |
+| Codex       | shell reads: `cat F`, `sed -n 'A,Bp' F`, `head -n N F`, `nl -ba F` with a `sed -n` filter, and `tail -n N F` (its range is unknown, so none is listed); `rg -n` and `grep -n` output; `apply_patch` (each file the patch names, no range, its tokens those of the patch and its result); `AGENTS.md` instructions. A command line is parsed with shell word-splitting, not a regular expression over the line; one it cannot parse is not attributed                                                                                                                                                      |
+| OpenCode    | `read` (the numbered lines of its result, else its `offset` and `limit`), `edit`, `write`, `patch`, `grep` and `glob`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| Any other   | none: its tool results are `otherToolResults`, and `@`-mentioned and memory files only where the agent injects them in a shape an extractor knows                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+
+A tool result whose shape no extractor knows falls into `otherToolResults`.
+Attachments (images and documents) are listed among the largest items by media
+type and turn, since they have no path. A path is shown as the agent gave it,
+absolute or relative, and is cut at 1024 bytes. The answer lists at most 200
+files (the largest by tokens; the rest are summed in `filesOmitted`) and at
+most 64 ranges per file (the rest are marked `rangesTruncated`).
+
+**Counting.** Tokens are counted **offline, inside Agent Harbor's own software**
+(operator, 2026-11-11, correcting the first decision of that day): no provider
+endpoint is ever called to count tokens, whatever the credential in hand, and
+no tokenizer data is fetched at run time. The tokenizer data is vendored or
+fetched by the build (a Nix fixed-output fetch with a pinned hash, or a crate
+that embeds it), never from the network while counting. By model family:
+
+| Family                                                                       | Tokenizer                                                                                                                                                         | Answer marked                                                                                                                                    |
+| ---------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| OpenAI models with a published tiktoken encoding                             | tiktoken, locally: `o200k_base` or `cl100k_base` as tiktoken's model table names for the model                                                                    | exact for the tokenizer's own tokens (still reconciled to the provider's total)                                                                  |
+| Gemini models                                                                | the SentencePiece model Google publishes for local counting (the Gemma tokenizer that the Vertex AI SDK's local tokenizer uses), loaded by a SentencePiece reader | proportional, not exact (the Gemini tokenizer is not the Gemma one), so `estimated`; and only once the license question below is settled         |
+| Claude models                                                                | the best offline tokenizer available, the legacy Claude BPE vocabulary                                                                                            | always `estimated`: Anthropic publishes no tokenizer for current Claude models, so the per-part counts are **proportional estimates, not exact** |
+| Any other model, or a model of a family above with no tokenizer in the build | the scaled estimate: the text's characters divided by 4, rounded up                                                                                               | `estimated`                                                                                                                                      |
+
+Counting is the same for every family in one respect: a fragment (the system
+prompt, the tool definitions, a file's content) is tokenized as text, framing
+tokens ignored, and the sizes are then **reconciled to the provider-reported
+prompt tokens of that request** (below), so for Claude and Gemini the
+provider's total is exact and each part is the tokenizer's share of it, a
+proportion, not a count. The answer says so: `counting.estimated` is `true` and
+each part and file is marked `estimated` whenever the family's tokenizer is
+not the provider's own. A count is never `exact` for a Claude model.
+
+**Tokenizer sources** (verified 2026-11-11; the build pins each by version or
+revision and hash, and a change of source or license is a spec change):
+
+| Tokenizer                            | Source and version                                                                                                                                                                                                                                  | License                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| ------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| tiktoken `o200k_base`, `cl100k_base` | the `tiktoken-rs` crate 0.12.1 (crates.io), which carries the encodings of OpenAI's `tiktoken`; M4 confirms the crate embeds the data, else fetches OpenAI's published encoding files through a Nix fixed-output derivation                         | `tiktoken-rs` MIT (crates.io metadata); OpenAI `tiktoken` MIT, Copyright 2022 OpenAI, S. Jain (its `LICENSE`). Both compatible with bundling                                                                                                                                                                                                                                                                                                                                         |
+| Legacy Claude BPE                    | `@anthropic-ai/tokenizer`, the `claude.json` vocabulary of `anthropics/anthropic-tokenizer-typescript`, fetched through a Nix fixed-output derivation at a pinned revision                                                                          | MIT, Copyright 2023 Anthropic, PBC (its `LICENSE`). Its README states that "as of the Claude 3 models, this algorithm is no longer accurate, but can be used as a very rough approximation", which is why Claude's counts are proportional estimates                                                                                                                                                                                                                                 |
+| Gemma SentencePiece model            | `tokenizer/tokenizer.model` of `google/gemma_pytorch`, at the revision and SHA-256 the Vertex AI SDK pins for its local tokenizer (`33b652c4`); read with a SentencePiece implementation (Apache-2.0; the `sentencepiece` in nixpkgs is Apache-2.0) | The `gemma_pytorch` repository is Apache-2.0 (its `LICENSE`). Google's [Gemma Terms of Use](https://ai.google.dev/gemma/terms) separately define "Distribution" of Gemma and Model Derivatives and incorporate a prohibited-use policy, and neither text says whether the tokenizer file is "Gemma" under them. **Not settled**: until the operator (or counsel) confirms that bundling the file is permitted, no Gemma tokenizer ships and Gemini is counted by the scaled estimate |
+| Counting libraries                   | the `tokenizers` crate 0.22.2 (Apache-2.0) is already in `Cargo.lock` and may serve as the reader of any of the above it supports; no tokenizer crate is a direct dependency of the workspace at this date                                          | Apache-2.0                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+
+A family whose tokenizer cannot be bundled under a compatible license falls
+back to the scaled estimate and is marked so. A model of a family above with no
+entry in tiktoken's model table (an OpenAI model newer than the pinned crate)
+is estimated, with the reason `unsupported_model`.
+
+A computation counts the five whole-request fragments (the whole prompt,
+system, tools, memory, messages), then each tool set, then every file and
+other contributor; tokenizing is local and bounded only by the body's size
+(16 MiB), and the whole computation stops at 30 seconds, after which any
+fragment not yet counted is estimated from the counted fragment that contains
+it and marked `estimated` with the reason `budget`. Counting makes no network
+call and is not a session request: it yields no usage record, is not priced
+into the session's cost and is not captured.
+
+**Reconciliation.** The counted sizes of the four parts are scaled by one factor,
+the provider's prompt tokens divided by the sum of the counts, and rounded by the
+largest-remainder method so the parts sum to the provider's total exactly.
+The tool sets, files and other contributors use the same factor, rounded
+independently and clamped so that those inside a part never total more than the
+part. The factor is reported (`scale`) so a count far from the provider's
+is visible, and the provider's total is always the authority.
+
+**Where it is computed, and what is held.** The plaintext lives at the proxy
+that serves the request: the remote proxy for a remote-relay session (the
+device never sees it) and the local capture inside the recorder for a
+local-MITM session. Only that component computes. It keeps, per live capture
+session, in memory only, the body of the
+latest completed `main` request and of the `main` request in flight: at most two
+bodies of at most 16 MiB each per session, at most 256 MiB per proxy (the least
+recently used session's bodies are evicted first), dropped when the capture
+session ends and after 2 hours without a request. A request over the cap is not
+held. Nothing derived from a body is persisted: not the body, not the
+summary, not a file list, not to a recording, the hub's store, a log or a
+metric. The computed answer is cached in memory per `(session, requestId)`
+with the body and dropped with it; the cache-state and cost fields are
+recomputed at each answer, since they depend on the time. Only the summary
+leaves the component.
+
+**Carrier and authorization.** A normal request and response, not an event:
+`GET /api/v1/sessions/{id}/context-breakdown`. The hub (for a session served by
+a remote proxy) or the local daemon (for a local-MITM session) forwards the
+viewer's request to the place that holds the body, under the same owner rules
+as the session's usage records (LRC-AREQ1): a session the hub has a row for
+answers its launcher on record, and a session with no row the owner its
+records are bound to; anyone else gets `404`, as for the records. The proxy
+holds no inbound channel from the hub: it long-polls the hub for pending
+requests and answers them, with its service token ([REST API § Remote LLM
+Proxy](REST-Service/API.md#remote-llm-proxy)). The hub does not store the
+answer or log it.
+
+**Cost.** An answer may take seconds, so the viewer shows a loading state and
+the figures it already has (the occupancy, the cache shares and the
+compactions, which come from the usage records) meanwhile; it asks again only
+when the operator does, and a request completing while the popup is open marks
+the figures stale rather than refreshing them.
+
+**Errors** (REST API § Context Breakdown has the codes): the body is no longer
+held (the capture session ended, or it was evicted, too large, or never
+captured by this holder), the requested request is not the one held, the
+holder is unreachable or times out, the caller is not the owner, too many
+asks. A family with no tokenizer in the build is not an error: it is an
+answer marked estimated.
+
+_Why_: which files are in the context, and how much each takes, is what an
+operator needs to decide what to drop or compact, and only the holder of the
+plaintext can say. Computing it on demand keeps the per-request path free of
+tokenizing and of a second record, and counting offline keeps the prompt's text
+inside the holder. _Observed_: a captured Claude Code `Read`
+with `offset` and `limit` yields exactly its line range; a file the agent has
+since compacted away is not listed; a request that offers no tools has no
+`tools` part; the parts of captured Claude Code and Codex requests sum to the
+provider's prompt tokens; another user's request for the breakdown is
+refused; no body, summary or path is in the recording or the hub's store.
+
+### What can be trusted
+
+| Source                                                                             | Gives                                                                                                                                                                                       | Use                                                                                                                                                                                                                                                                                                          |
+| ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Provider `usage` per response, read by the proxy holding the plaintext             | Anthropic: uncached input, cache reads, 5-minute and 1-hour cache writes, output, server tool use, `service_tier`, `inference_geo`, `speed`. OpenAI: input, cached input, reasoning, output | **Ground truth** for tokens and billing. What was cached never has to be inferred: the response states what was read from and written to the cache. ChatGPT-plan traffic reports 0 cache writes; OpenAI bills no write premium, so cost is unaffected ([Prompt Caching](3rd-Party-Agents/Prompt-Caching.md)) |
+| Provider-reported dollars                                                          | OpenRouter `usage.cost`; Codex's server-side thread estimates                                                                                                                               | Used verbatim as the API-equivalent cost where present. Anthropic and OpenAI return no dollar amount                                                                                                                                                                                                         |
+| Price table × usage                                                                | API-equivalent cost                                                                                                                                                                         | Exact for API-key accounts, given the multipliers below                                                                                                                                                                                                                                                      |
+| The agent's own counters (Claude Code `total_cost_usd`, Codex `total_token_usage`) | client-side totals                                                                                                                                                                          | A cross-check only (LRC-AREQ2)                                                                                                                                                                                                                                                                               |
+| Tokenizer counts (offline: tiktoken, legacy Claude BPE, SentencePiece)             | sizes of prompt parts and files                                                                                                                                                             | Never billed; scaled to the provider's total (LRC-AREQ4); a cut stream's output is estimated from characters (LRC-AREQ1)                                                                                                                                                                                     |
+| Agent transcripts                                                                  | provider usage per `requestId`                                                                                                                                                              | Trusted counts, incomplete; the fallback of LRC-AREQ1                                                                                                                                                                                                                                                        |
+| Window headers (`anthropic-ratelimit-unified-*`, `x-codex-*`)                      | per-account `used_percent`                                                                                                                                                                  | Ground truth for limits, per account, not per session ([Account-Limits-Dashboard.md](Account-Limits-Dashboard.md))                                                                                                                                                                                           |
+
+### Pricing parity
+
+The price table and `PriceTable::cost` apply every multiplier Claude Code's own
+pricer applies (Claude Code 2.1.312), so the API-equivalent figure and the
+agent's cross-check agree: 1-hour versus 5-minute cache-write rates, the
+long-prompt tier above a prompt-size threshold, `inference_geo = "us"` at 1.1×,
+fast-mode rates, and web-search requests per request. A row that cannot price a
+request leaves it unpriced (absent, never 0), as above.
+
+**As implemented (M5 of the status-row campaign, 2026-11-10).** Claude Code
+2.1.312's pricer was read from its bundle (the cost function, its model
+catalog's pricing tiers and its fast-mode table). `PriceTable::cost_with`
+applies the same rules, the inputs read from the response's usage as the
+record keeps it verbatim (`raw_provider_usage_json`):
+
+- **Cache writes**: 1-hour writes (`cache_creation.ephemeral_1h_input_tokens`)
+  at the 1-hour rate, the rest of `cache_creation_input_tokens` at the
+  5-minute rate.
+- **Long-prompt tier**: the row's `long_context` rates replace the base rates
+  for the whole request when its prompt (uncached input, cache reads and
+  writes) is more than `threshold_tokens` (Haiku 5.5: above 100,000).
+- **`inference_geo = "us"`**: the provider block's
+  `inference_geo_multipliers` (`us` 1.1) multiply every token rate, the
+  long-context and fast ones included, not the web searches.
+- **Fast mode** (`speed = "fast"`): the row's `fast` rates replace its base
+  rates for the whole prompt, the cache multipliers on top. Opus 5.5, Opus 5
+  and Opus 4.8 from the provider's "Fast mode pricing"; Opus 4.6 and 4.7
+  ($30 / $150), which that page no longer lists, from Claude Code's own table.
+  A fast request of a model without fast rates is priced at its standard
+  rates, as Claude Code does.
+- **Web search**: `server_tool_use.web_search_requests` times the provider
+  block's `web_search_usd_per_request` ($0.01, "$10 per 1,000 searches").
+- A stream's usage is merged with a later `null` keeping the earlier value
+  (a `message_delta` does not erase `message_start`'s `inference_geo`), as
+  Claude Code merges it. A `[1m]` model id is priced as its model.
 
 ## References
 

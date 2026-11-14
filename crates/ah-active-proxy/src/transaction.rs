@@ -504,6 +504,19 @@ impl CommittedCorrection {
 
 #[cfg(test)]
 mod tests {
+    //! Besides the transaction helpers, this module holds the OpenTelemetry
+    //! export M2 verification of the `ah.active_proxy.transaction` span
+    //! (`specs/OpenTelemetry-Observability-Export.md`, feature `otel`).
+    //!
+    //! No mocks: the response is the documented Anthropic Messages SSE wire
+    //! fixture (`tests/fixtures/anthropic_messages_tools.sse`), driven through
+    //! the real `ItemAssembler`, `DecisionPipeline` and `ResponseRewriter`
+    //! exactly as the proxy drives them. The correcting stage is a real
+    //! deterministic `CorrectionPlugin` (the direnv-enforcement repair of
+    //! `specs/Active-Proxy.md` § "Pilot 1"), not a stand-in for anything:
+    //! plugins are the pipeline's input. The parent `gen_ai.chat` span is a
+    //! real `ah_otel::SpanRecord` in a session trace; the proxy that will
+    //! start it lives downstream of this crate.
     use super::*;
 
     #[test]
@@ -520,5 +533,222 @@ mod tests {
             assert_eq!(minify_json("\"  \""), "\"  \"");
             assert_eq!(CandidateRevision(3).to_string(), "r3");
         });
+    }
+
+    /// The direnv-enforcement repair: a `Bash` tool call's command is run
+    /// through `direnv exec .` (`specs/Active-Proxy.md` § "Pilot 1").
+    struct DirenvEnforcer;
+
+    const DIRENV_RULE: &str = "direnv-enforcer";
+    const DIRENV_REVISION: &str = "rev-7";
+
+    impl crate::CorrectionPlugin for DirenvEnforcer {
+        fn evaluate(&self, request: crate::EvaluationRequest) -> crate::PluginFuture<'_> {
+            let decision = match &*request.candidate.body {
+                ItemBody::ToolCall(ToolCallItem {
+                    name,
+                    input: ToolInput::Json(arguments),
+                }) if name == "Bash" => {
+                    let command = arguments
+                        .value()
+                        .and_then(|value| value.get("command"))
+                        .and_then(|command| command.as_str())
+                        .unwrap_or_default();
+                    if command.starts_with("direnv exec . ") {
+                        crate::StageDecision::Unchanged
+                    } else {
+                        crate::StageDecision::Proposal(Proposal {
+                            rule: RuleRevision::new(DIRENV_RULE, DIRENV_REVISION),
+                            input_revision: request.candidate.revision,
+                            precondition_digest: request.candidate.digest,
+                            replacement: Replacement::ToolArguments {
+                                text: serde_json::json!({
+                                    "command": format!("direnv exec . {command}")
+                                })
+                                .to_string(),
+                            },
+                        })
+                    }
+                }
+                _ => crate::StageDecision::Unchanged,
+            };
+            Box::pin(async move { decision })
+        }
+    }
+
+    /// Poll a future whose every await is immediately ready (the plugins
+    /// here are in-process and synchronous).
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        let mut future = std::pin::pin!(future);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        loop {
+            if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut cx) {
+                return output;
+            }
+        }
+    }
+
+    /// Drive the fixture through the assembler and settle every completed
+    /// item with `pipeline` (`None`: Active Proxy off). Returns the bytes
+    /// released downstream, the decisions, and the transaction spans.
+    fn run_response(
+        pipeline: Option<&crate::DecisionPipeline>,
+        gen_ai_span: &ah_otel::TraceContext,
+        body: &[u8],
+    ) -> (Vec<u8>, Vec<crate::ItemDecision>, Vec<ah_otel::SpanRecord>) {
+        let mut assembler = crate::ItemAssembler::new(
+            crate::WireFormat::AnthropicMessages,
+            crate::Transport::Sse,
+            AssemblyLimits::default(),
+            crate::ItemSelection::ALL,
+        );
+        let mut rewriter = crate::ResponseRewriter::new();
+        let now = std::time::Instant::now();
+        let mut events = Vec::new();
+        // Provider-sized chunks that split events mid-line.
+        for chunk in body.chunks(97) {
+            events.extend(assembler.push(chunk, now));
+        }
+        events.extend(assembler.finish(now));
+        let (mut delivered, mut decisions, mut spans) = (Vec::new(), Vec::new(), Vec::new());
+        for event in events {
+            let released = match event {
+                crate::AssemblyEvent::Frame(frame) => rewriter.admit(frame),
+                crate::AssemblyEvent::ItemCompleted(item) => {
+                    let settled = block_on(crate::telemetry::settle_item_traced(
+                        pipeline,
+                        &mut rewriter,
+                        item,
+                        Some(gen_ai_span),
+                    ));
+                    decisions.extend(settled.decision);
+                    spans.extend(settled.span);
+                    settled.released
+                }
+                crate::AssemblyEvent::ItemFailed(failure) => {
+                    rewriter.release_unmodified(failure.item)
+                }
+                _ => Vec::new(),
+            };
+            for frame in released {
+                delivered.extend_from_slice(&frame.bytes);
+            }
+        }
+        (delivered, decisions, spans)
+    }
+
+    #[test]
+    fn test_active_proxy_correction_emits_child_span_with_rule_metadata() {
+        crate::test_log::run_logged(
+            "test_active_proxy_correction_emits_child_span_with_rule_metadata",
+            |log| {
+                use std::io::Write;
+                let body: &[u8] = include_bytes!("../tests/fixtures/anthropic_messages_tools.sse");
+                // The exchange's LLM span, inside a session trace.
+                let session = ah_otel::SessionTraceIds::derive("campaign-ap", "session-ap").session;
+                let gen_ai = ah_otel::SpanRecord::child_of(
+                    &session,
+                    "chat claude-sonnet-4-5",
+                    ah_otel::SpanKind::Client,
+                );
+                let pipeline = crate::DecisionPipeline::new(
+                    "pipeline-rev-3",
+                    crate::PipelineMode::Correct,
+                    ah_domain_types::active_proxy::FallbackPolicy::Passthrough,
+                    DigestKey::new([0x5a; 32]),
+                    AssemblyLimits::default(),
+                    vec![crate::PipelineStage {
+                        plugin: Arc::new(DirenvEnforcer),
+                        rules: vec![RuleRevision::new(DIRENV_RULE, DIRENV_REVISION)],
+                        failure_policy: ah_domain_types::active_proxy::FallbackPolicy::Passthrough,
+                    }],
+                );
+
+                let (delivered, decisions, spans) =
+                    run_response(Some(&pipeline), &gen_ai.context, body);
+                let _ = writeln!(log, "decisions: {decisions:#?}");
+                let _ = writeln!(log, "spans: {spans:#?}");
+                let delivered = String::from_utf8(delivered).expect("UTF-8 response");
+                // The repair really ran: the agent receives the rewritten call.
+                assert!(
+                    delivered.contains("direnv exec . ls -la src"),
+                    "the corrected command was not delivered"
+                );
+                assert_eq!(
+                    decisions
+                        .iter()
+                        .filter(|d| d.disposition == crate::Disposition::Corrected)
+                        .count(),
+                    1,
+                    "exactly the Bash call is corrected"
+                );
+                assert_eq!(spans.len(), decisions.len(), "one span per transaction");
+
+                // Vacuity guard: the repaired call's span, parented under the
+                // gen_ai span, with the exact rule metadata.
+                let attribute = |span: &ah_otel::SpanRecord, key: &str| match span.attribute(key) {
+                    Some(ah_otel::AttributeValue::String(value)) => Some(value.clone()),
+                    _ => None,
+                };
+                let corrected: Vec<_> = spans
+                    .iter()
+                    .filter(|span| {
+                        attribute(span, "ah.active_proxy.status").as_deref() == Some("corrected")
+                    })
+                    .collect();
+                assert_eq!(corrected.len(), 1);
+                let corrected = corrected[0];
+                assert_eq!(corrected.name, "ah.active_proxy.transaction");
+                assert_eq!(corrected.kind, ah_otel::SpanKind::Internal);
+                assert_eq!(corrected.parent_span_id, Some(gen_ai.context.span_id));
+                assert_eq!(corrected.context.trace_id, gen_ai.context.trace_id);
+                assert_ne!(corrected.context.span_id, gen_ai.context.span_id);
+                assert_eq!(
+                    attribute(corrected, "ah.active_proxy.rule_id").as_deref(),
+                    Some(DIRENV_RULE)
+                );
+                assert_eq!(
+                    attribute(corrected, "ah.active_proxy.rule_revision").as_deref(),
+                    Some(DIRENV_REVISION)
+                );
+                assert_eq!(
+                    attribute(corrected, "ah.active_proxy.decision").as_deref(),
+                    Some("corrected")
+                );
+                assert_eq!(
+                    attribute(corrected, "ah.active_proxy.pipeline_revision").as_deref(),
+                    Some("pipeline-rev-3")
+                );
+                // Transaction latency: a closed interval.
+                assert!(corrected.start_unix_nanos > 0);
+                assert!(corrected.end_unix_nanos >= corrected.start_unix_nanos);
+                // Every other item was validated unchanged, under the same parent,
+                // and names no rule.
+                for span in spans.iter().filter(|span| !std::ptr::eq(*span, corrected)) {
+                    assert_eq!(
+                        attribute(span, "ah.active_proxy.status").as_deref(),
+                        Some("validated")
+                    );
+                    assert_eq!(span.parent_span_id, Some(gen_ai.context.span_id));
+                    assert!(span.attribute("ah.active_proxy.rule_id").is_none());
+                }
+                // Only metadata: no item content reached a span.
+                let rendered = format!("{spans:?}");
+                assert!(!rendered.contains("ls -la"), "item content on a span");
+
+                // Negative control: Active Proxy disabled — the same response
+                // passes through byte for byte, with no transaction span.
+                let (passthrough, decisions, spans) = run_response(None, &gen_ai.context, body);
+                assert_eq!(
+                    passthrough, body,
+                    "the off path delivers the provider bytes"
+                );
+                assert!(decisions.is_empty());
+                assert!(
+                    spans.is_empty(),
+                    "no ah.active_proxy.transaction span when disabled"
+                );
+            },
+        );
     }
 }

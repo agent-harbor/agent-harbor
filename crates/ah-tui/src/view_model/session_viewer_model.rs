@@ -15,7 +15,7 @@ use crate::view_model::autocomplete::{AutocompleteDependencies, InlineAutocomple
 use crate::view_model::changes_modal::{ChangesModalRow, ChangesModalViewModel};
 use crate::view_model::input::minor_modes;
 use crate::view_model::moment_source::{LocalMomentSource, MomentSource};
-use crate::view_model::session_indicators::SessionIndicatorsViewModel;
+use crate::view_model::session_indicators::{FsSnapshotMode, SessionIndicatorsViewModel};
 use crate::view_model::task_entry::DRAFT_TEXT_EDITING_MODE;
 use crate::view_model::task_entry::{
     AutocompleteManager, KeyboardOperationResult, TaskEntryControlsViewModel, TaskEntryViewModel,
@@ -26,7 +26,7 @@ use ah_rest_api_contract::types::{
     ReclaimSessionFsSnapshotsResponse, SessionFsSnapshot, SessionSnapshotFootprint,
 };
 use chrono::Utc;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use ratatui::style::{Modifier, Style};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -89,6 +89,12 @@ pub static SNAPSHOT_MANAGEMENT_MODE: crate::view_model::input::InputMinorMode =
         KeyboardOperation::DismissOverlay,
     ]);
 
+/// What the status row says after a moment jump lands on the oldest held line
+/// because the moment's own line has dropped off the top of the scrollback
+/// (`specs/ah-agent-record.md` §7.7). A jump never lands there silently.
+pub const DROPPED_MOMENT_NOTICE: &str =
+    "this moment's output is no longer held; showing the oldest line kept";
+
 /// Deep-link navigation intent produced by activating a status-bar indicator.
 ///
 /// The Analytics session view itself is delivered by Session-Analytics M5; this
@@ -111,7 +117,46 @@ const AGENT_PTY_PASSTHROUGH_OPERATIONS: &[KeyboardOperation] = &[
     KeyboardOperation::MoveToPreviousLine, // Up arrow — agent prompt history
     KeyboardOperation::MoveToNextField, // Tab — agent tab completion, Codex prompt queue
     KeyboardOperation::MoveToPreviousField, // Shift+Tab — agent interaction
+    // Enter — submits the agent's prompt and confirms its dialogs (folder
+    // trust, permission prompts). The live viewer has no current item to
+    // activate (click-to-open runs in the post-record viewer), and consuming
+    // Enter here left a recorded agent unable to accept any input (FC4 UXFIX,
+    // HL15 of the Host-Home Launch Composition milestones).
+    KeyboardOperation::ActivateCurrentItem,
 ];
+
+/// The session-viewer command bound to `key` that the viewer resolves ahead of
+/// its minor modes, whatever has the focus: `keys:show-recorded-changes`
+/// (Ctrl+Shift+S) and `keys:scroll-up-three-lines` /
+/// `keys:scroll-down-three-lines` (Ctrl+Up/Down). A cursor-key matcher also
+/// accepts Shift, so a key bound to snapshot navigation (Ctrl+Shift+Up/Down)
+/// is left to it rather than taken as a three-line scroll.
+///
+/// `keys:show-recorded-changes` is the viewer's key even in a session without
+/// snapshots, where its command is not offered and does nothing
+/// (SVSB-AREQ1): falling through, `Ctrl+Shift+S` would open the search,
+/// whose `Ctrl+S` it also matches.
+fn focus_independent_operation(
+    keymap: &crate::settings::KeymapConfig,
+    key: &KeyEvent,
+) -> Option<KeyboardOperation> {
+    if keymap.matches(KeyboardOperation::ShowRecordedChanges, key) {
+        return Some(KeyboardOperation::ShowRecordedChanges);
+    }
+    let snapshot_navigation = [
+        KeyboardOperation::MoveToPreviousSnapshot,
+        KeyboardOperation::MoveToNextSnapshot,
+    ];
+    if snapshot_navigation.iter().any(|op| keymap.matches(*op, key)) {
+        return None;
+    }
+    [
+        KeyboardOperation::ScrollUpThreeLines,
+        KeyboardOperation::ScrollDownThreeLines,
+    ]
+    .into_iter()
+    .find(|op| keymap.matches(*op, key))
+}
 
 /// Best-effort switch the tmux client back to the dashboard window.
 ///
@@ -140,12 +185,17 @@ pub fn switch_to_dashboard_window() {
     let socket = ah_mux::tmux::resolve_tmux_socket();
     // Build the switch command with explicit client discovery via list-clients.
     let cmd = build_dashboard_switch_command(&socket);
-    let _ = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(&cmd)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+    // Not waited for here, so the viewer never blocks on tmux; dropping the
+    // handle hands the shell to a reaper thread, so it does not stay a zombie
+    // of the viewer once the switch is done (`specs/Auto-Daemonization.md`
+    // § "Reaping what a long-lived process spawns").
+    let _ = ah_proc_contain::ReapOnDrop::spawn(
+        std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&cmd)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null()),
+    );
 }
 
 /// Synchronous variant of [`switch_to_dashboard_window`].
@@ -195,8 +245,6 @@ pub fn build_dashboard_switch_command(socket: &str) -> String {
 pub enum SessionViewerMouseAction {
     /// Click on a specific line in the terminal output
     ClickLine(usize),
-    /// Click on the gutter area
-    ClickGutter,
     /// Footer switch affordance click — flip to the Agent Activity UI
     /// (Session-Viewer-UI-Extensions M2).
     SwitchUi,
@@ -204,6 +252,49 @@ pub enum SessionViewerMouseAction {
     /// (Session-Viewer-UI-Extensions M5). Carries the index into the view
     /// model's terminal [`link_spans`](SessionViewerViewModel::link_spans).
     OpenFileLink(usize),
+    /// Click on the live recorder's leader caption: enter leader mode, so the
+    /// follower list is discoverable by mouse (`specs/ah-agent-record.md`
+    /// §6.0.5 LRK-AREQ8).
+    EnterLeader,
+    /// Click on the inbox segment's `‹` / `›` (LRK-AREQ7).
+    InboxPrev,
+    InboxNext,
+    /// Click on `N% ctx`: open the context breakdown popup
+    /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ3).
+    OpenContextBreakdown,
+    /// Click on the cost or the spending-rate segment: open the cost popup
+    /// (SVSB-AREQ6, SVSB-AREQ10).
+    OpenCostPopup,
+    /// Click on a contributed status row widget with an action (SVSB-AREQ9):
+    /// the index of its name among the template's contributed widgets
+    /// ([`crate::view::status_bar::StatusTemplate::contributed_names`]).
+    ContributedWidget(usize),
+}
+
+/// What the live recorder's native status row shows besides the session
+/// health (`specs/Session-Viewer-Status-Bar.md` § Layout; the leader caption
+/// and inbox segment of `specs/ah-agent-record.md` §6.0.5 LRK-AREQ5 and
+/// LRK-AREQ7). Set by the switchable session before every render; `None`
+/// outside the live recorder. The live row has no switch affordance
+/// (SVSB-AREQ4): the leader and the palette reach the switch.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LiveStatusRow {
+    /// `<leader> to execute AH commands`, drawn at the right edge; a click
+    /// on it enters leader mode. `None` when the leader has no binding.
+    pub leader_caption: Option<String>,
+    /// The caption's short form, `<leader> AH commands`, drawn when the row
+    /// is too narrow for the full one.
+    pub leader_caption_short: Option<String>,
+    /// The caption's shortest form, the leader alone (`<leader>`), drawn when
+    /// the row is too narrow for the halts and changes' compact forms beside
+    /// the short caption.
+    pub leader_key: Option<String>,
+    /// While leader mode is active: the followers that replace the whole row,
+    /// in order, truncated from the right to fit.
+    pub leader_followers: Option<Vec<String>>,
+    /// The inbox item count while an inbox source is attached: the `N` of the
+    /// clickable `‹ N ›` segment.
+    pub inbox_count: Option<usize>,
 }
 
 /// UI messages for the SessionViewer interface
@@ -227,31 +318,6 @@ pub enum SessionViewerMsg {
     Tick,
     /// Application lifecycle events
     Quit,
-}
-
-/// Gutter position options
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum GutterPosition {
-    Left,
-    Right,
-    None,
-}
-
-/// Gutter display configuration
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct GutterConfig {
-    pub position: GutterPosition,
-    pub show_line_numbers: bool,
-}
-
-impl GutterConfig {
-    /// Width in columns required by the gutter configuration
-    pub fn width(&self) -> usize {
-        match self.position {
-            GutterPosition::None => 0,
-            GutterPosition::Left | GutterPosition::Right => 2, // Always 3 columns: 1 for left space, 1 for snapshot indicator, 1 for right space
-        }
-    }
 }
 
 /// Search mode state for incremental search
@@ -321,11 +387,14 @@ impl TerminalOutputSpan {
 pub struct DisplayStructure {
     /// Terminal output span for all visible lines
     pub terminal_output: TerminalOutputSpan,
-    /// Terminal lines before the task entry (empty if task entry not visible)
+    /// Terminal lines before the task entry: every visible line, since the
+    /// task entry is drawn at the bottom of the pane (`specs/ah-agent-record.md`
+    /// §6.0.1)
     pub before_task_entry: TerminalOutputSpan,
-    /// Height of the task entry (0 if not visible)
+    /// Height of a task entry drawn between terminal lines: always 0, since
+    /// that placement is retired
     pub task_entry_height: usize,
-    /// Terminal lines after the task entry (empty if task entry not visible)
+    /// Terminal lines after a task entry drawn between them: always empty
     pub after_task_entry: TerminalOutputSpan,
 }
 
@@ -363,9 +432,6 @@ pub struct SessionViewerViewModel {
     /// Status bar state
     pub status_bar: StatusBarViewModel,
 
-    /// Gutter configuration
-    pub gutter_config: GutterConfig,
-
     /// Terminal recording state (shared with viewer)
     pub recording_terminal_state: Rc<RefCell<TerminalState>>,
 
@@ -387,13 +453,20 @@ pub struct SessionViewerViewModel {
     /// This represents an absolute line position in the complete terminal output history,
     /// using the same coordinate system as snapshot positioning (LineIndex).
     ///
-    /// When lines scroll out of memory, scroll_offset may need adjustment to stay within
-    /// the currently available content range, but the LineIndex type ensures type safety
-    /// and clear reasoning about absolute positioning.
+    /// Every line position the viewer computes (this offset, the display
+    /// structure's spans, the scroll indicator, the click-to-open line map) is
+    /// in this absolute numbering; only `TerminalState` converts to in-memory
+    /// indices when it reads a line. Once the recorder's scrollback passes its
+    /// cap, lines drop off the top: the count of lines held stops growing while
+    /// absolute indices keep advancing (`specs/ah-agent-record.md` §7.7).
     ///
-    /// Valid range: LineIndex(0) <= scroll_offset <= LineIndex(max(0, total_rows_in_memory - viewport_height))
-    /// When scroll_offset = LineIndex(0), the oldest available line is at the top of the viewport.
-    /// When scroll_offset = LineIndex(total_rows_in_memory - viewport_height), the newest lines are visible.
+    /// Valid range: `first_held_line() <= scroll_offset <= first_held_line() +
+    /// max(0, lines_in_memory - viewport_height)`, where [`Self::first_held_line`] is the
+    /// absolute index of the oldest line still in memory (0 until the cap is
+    /// reached). At the lower bound the oldest held line is at the top of the
+    /// viewport; at the upper bound the newest lines are visible. Callers may
+    /// store a value below the lower bound (e.g. `LineIndex(0)` for "the top");
+    /// [`Self::get_display_structure`] clamps it.
     pub scroll_offset: LineIndex,
     pub auto_follow: bool,
     /// True when `auto_follow` was disabled specifically by tmux wheel scrolling
@@ -460,11 +533,59 @@ pub struct SessionViewerViewModel {
     /// unchanged.
     pub show_switch_affordance: bool,
 
-    /// The footer runtime UI-switch affordance label (e.g. ` F4 Switch to AH TUI `).
+    /// The footer runtime UI-switch affordance label (e.g. `F4 Switch to AH TUI`).
     /// Computed with the dynamically-resolved key hint by the switchable session
     /// loop (which owns the keymap); empty until that loop sets it. Only rendered
     /// when `show_switch_affordance` is enabled.
     pub switch_affordance_label: String,
+
+    /// The switch affordance's short form (`AH TUI`), drawn when the row is
+    /// too narrow for [`Self::switch_affordance_label`]
+    /// (`specs/Session-Viewer-Status-Bar.md` § "When the row is too narrow").
+    /// Set with the label by the switchable session loop.
+    pub switch_affordance_short: String,
+
+    /// Whether the session takes filesystem snapshots: the changes segment
+    /// and the recorded-changes command are offered only when it does
+    /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ1). Unknown sessions
+    /// count as taking them.
+    fs_snapshot_mode: FsSnapshotMode,
+
+    /// The gutter table's inset for the session's agent
+    /// ([`crate::view::status_bar::status_row_inset`]): the status row's
+    /// gutter at both ends until one is measured from the agent's screen
+    /// (SVSB-AREQ5, [`Self::status_row_gutter`]).
+    status_row_inset: u16,
+
+    /// `tui.status-bar.gutter`: measure the status row's gutter or use the
+    /// configured one ([`Self::status_row_gutter`]).
+    status_row_gutter_setting: crate::view::status_bar::GutterSetting,
+
+    /// The status row's configured template and drop order
+    /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ8).
+    status_template: crate::view::status_bar::StatusTemplateState,
+
+    /// The widgets Extensions contribute to the status row (SVSB-AREQ9).
+    contributed_widgets: crate::view_model::contributed_widgets::ContributedWidgets,
+
+    /// The live recorder's status-row additions (leader caption, leader-mode
+    /// followers, inbox segment); `None` elsewhere.
+    pub live_status: Option<LiveStatusRow>,
+
+    /// The live recorder's relay notice (`specs/ah-agent-record.md` § "Relay
+    /// guarantees"), e.g. `agent not reading input (12.0 KiB held)`, shown at
+    /// the left of the status row while the relay is degraded. `None` otherwise.
+    pub relay_notice: Option<String>,
+
+    /// The dropped-moment notice ([`DROPPED_MOMENT_NOTICE`]) while the last
+    /// moment jump landed on the oldest held line in place of a moment whose
+    /// line has dropped off (`specs/ah-agent-record.md` §7.7). Transient like
+    /// the exit confirmation: the next key clears it on every path a key
+    /// takes (`handle_key_event`, the live recorder's `run_operation`,
+    /// `handle_instruction_key`, closing the overlay, `refocus_on_agent_input`
+    /// before input written to the agent), as does a wheel scroll; the next
+    /// jump sets it again or clears it. `None` otherwise.
+    moment_notice: Option<&'static str>,
 
     /// Terminal file-link source map (Session-Viewer-UI-Extensions M5): the
     /// `SPAN_TERMINAL` [`LinkSpan`]s produced by the executor's eager resolver
@@ -518,9 +639,15 @@ pub struct SessionViewerViewModel {
 
     /// Context-window usage percentage for the unified footer, propagated from
     /// the co-owned Agent Activity model by the switchable session loop (which is
-    /// the only component with a live token source). `None` when no token source
-    /// is attached (standalone native renders), which hides `Context: N%`.
+    /// the only component with a live usage source). `None` when no token source
+    /// is attached (standalone native renders), which hides `N% ctx`.
     pub footer_context_percent: Option<u8>,
+
+    /// The cost and spending-rate segments (SVSB-AREQ6, SVSB-AREQ10), set like
+    /// [`Self::footer_context_percent`] from the co-owned Agent Activity
+    /// model's usage source, each frame (the rate moves with the clock).
+    /// `None` hides both.
+    pub footer_cost: Option<crate::view_model::context_breakdown::CostSegment>,
 
     /// Whether the `?` keyboard-shortcut help modal is open. Mirrors the Agent
     /// Activity view so both views expose the same `?` help affordance.
@@ -579,7 +706,6 @@ impl SessionViewerViewModel {
     pub fn new(
         task_entry: TaskEntryViewModel,
         recording_terminal_state: Rc<RefCell<TerminalState>>,
-        gutter_config: GutterConfig,
         terminal_cols: u16,
         terminal_rows: u16,
         autocomplete_dependencies: std::sync::Arc<AutocompleteDependencies>,
@@ -617,7 +743,6 @@ impl SessionViewerViewModel {
                 status_message: None,
                 exit_confirmation_message: None,
             },
-            gutter_config,
             recording_terminal_state,
             autocomplete: InlineAutocomplete::with_dependencies(autocomplete_dependencies.clone()),
             autocomplete_dependencies,
@@ -641,6 +766,15 @@ impl SessionViewerViewModel {
             session_id: None,
             show_switch_affordance: false,
             switch_affordance_label: String::new(),
+            switch_affordance_short: String::new(),
+            fs_snapshot_mode: FsSnapshotMode::default(),
+            status_row_inset: crate::view::status_bar::DEFAULT_STATUS_ROW_INSET,
+            status_row_gutter_setting: crate::view::status_bar::GutterSetting::Auto,
+            status_template: Default::default(),
+            contributed_widgets: Default::default(),
+            live_status: None,
+            relay_notice: None,
+            moment_notice: None,
             link_spans: Vec::new(),
             click_to_open_enabled: false,
             last_terminal_area: ratatui::layout::Rect::default(),
@@ -651,6 +785,7 @@ impl SessionViewerViewModel {
             pending_seek: None,
             scrub_grid: None,
             footer_context_percent: None,
+            footer_cost: None,
             show_shortcut_help: false,
             moment_fs_correlation: Vec::new(),
         }
@@ -883,14 +1018,11 @@ impl SessionViewerViewModel {
         Some((abs_line, abs_col))
     }
 
-    /// Calculate the display area columns (terminal width minus horizontal padding and gutter)
+    /// The display area columns: the agent's terminal gets the viewer's whole
+    /// width. Nothing is drawn beside it (`specs/ah-agent-record.md` §6), so
+    /// the recorder sizes the agent's PTY to this width.
     pub fn display_cols(&self) -> u16 {
-        const LEFT_PADDING: u16 = 2; // Left padding
-        const RIGHT_PADDING: u16 = 2; // Right padding (3 spaces as requested)
         self.terminal_cols
-            .saturating_sub(LEFT_PADDING)
-            .saturating_sub(RIGHT_PADDING)
-            .saturating_sub(self.gutter_config.width() as u16)
     }
 
     /// Get the dimensions of the recorded terminal content
@@ -899,12 +1031,14 @@ impl SessionViewerViewModel {
         state.dimensions()
     }
 
-    /// Calculate the display area rows (terminal height minus status bar, and task entry if in bottom positioning)
+    /// Calculate the display area rows: the terminal height minus the status
+    /// bar and, while it is open, the task entry, which is drawn at the bottom
+    /// of the pane for a selected moment too (`specs/ah-agent-record.md`
+    /// §6.0.1).
     pub fn display_rows(&self) -> u16 {
         let mut rows = self.terminal_rows.saturating_sub(1); // status bar
 
-        // Subtract task entry height if visible in bottom positioning (when current_snapshot_index is None)
-        if self.task_entry_visible && self.current_snapshot_index.is_none() {
+        if self.task_entry_visible {
             rows = rows.saturating_sub(self.task_entry.full_height());
         }
 
@@ -944,6 +1078,10 @@ impl SessionViewerViewModel {
     /// Clear the task entry overlay contents without modifying the underlying model
     pub fn clear_task_entry_overlay(&mut self) {
         self.task_entry_visible = false;
+        // The dropped-moment notice belongs to the jump that opened the
+        // overlay; closing it (the recorder's `Esc`, a launched task) is the
+        // next key.
+        self.moment_notice = None;
     }
 
     /// Check if the session is in live recording mode
@@ -968,22 +1106,14 @@ impl SessionViewerViewModel {
             return true;
         }
 
-        // Ctrl+Shift+S opens the recorded-changes management modal.
-        if key.modifiers == KeyModifiers::CONTROL | KeyModifiers::SHIFT
-            && matches!(key.code, KeyCode::Char('s') | KeyCode::Char('S'))
-        {
-            return true;
-        }
-
-        // Ctrl+Up/Down (without Shift) are always handled as 3-line scroll
-        // from tmux mouse wheel. Claim them so record.rs doesn't forward to PTY.
-        // Ctrl+Shift+Up/Down are snapshot navigation and handled by SESSION_VIEWER_MODE.
-        if key.modifiers == KeyModifiers::CONTROL && matches!(key.code, KeyCode::Up | KeyCode::Down)
-        {
-            return true;
-        }
-
         let settings = crate::Settings::default();
+
+        // `keys:show-recorded-changes` (Ctrl+Shift+S) and the three-line
+        // scrolls (Ctrl+Up/Down, from tmux's mouse-wheel bindings) work
+        // regardless of focus.
+        if focus_independent_operation(&settings.keymap(), key).is_some() {
+            return true;
+        }
 
         // Check TERMINAL_NAVIGATION_MODE
         if let Some(op) = TERMINAL_NAVIGATION_MODE.resolve_key_to_operation(key, &settings) {
@@ -1048,6 +1178,10 @@ impl SessionViewerViewModel {
 
     /// Handle keyboard events
     fn handle_key_event(&mut self, key: KeyEvent) -> Vec<super::Msg> {
+        // The dropped-moment notice lasts until the next key; a key that jumps
+        // to another moment sets it again if that moment has dropped off too.
+        self.moment_notice = None;
+
         // The recorded-changes management modal captures all input while open.
         if self.changes_modal.is_some() {
             return self.handle_changes_modal_key(key);
@@ -1067,13 +1201,13 @@ impl SessionViewerViewModel {
             return vec![];
         }
 
-        // Ctrl+Shift+S opens the recorded-changes management modal. Handled as a
-        // raw key (like Ctrl+Up/Down below) so it works regardless of focus.
-        if key.modifiers == KeyModifiers::CONTROL | KeyModifiers::SHIFT
-            && matches!(key.code, KeyCode::Char('s') | KeyCode::Char('S'))
-        {
-            self.open_changes_modal();
-            return vec![];
+        let settings = crate::Settings::default();
+
+        // `keys:show-recorded-changes` (Ctrl+Shift+S) opens the recorded-changes
+        // management modal, regardless of focus.
+        let focus_independent = focus_independent_operation(&settings.keymap(), &key);
+        if focus_independent == Some(KeyboardOperation::ShowRecordedChanges) {
+            return self.run_operation(KeyboardOperation::ShowRecordedChanges);
         }
 
         // Clear exit confirmation on any non-ESC key
@@ -1082,19 +1216,15 @@ impl SessionViewerViewModel {
             self.status_bar.exit_confirmation_message = None;
         }
 
-        // Ctrl+Up/Down (without Shift) → 3-line scroll. Triggered by tmux
+        // `keys:scroll-up-three-lines` / `keys:scroll-down-three-lines`
+        // (Ctrl+Up/Down) → 3-line scroll, regardless of focus. Triggered by tmux
         // WheelUpPane/WheelDownPane bindings which send C-Up/C-Down to
         // alternate-screen panes (where tmux copy-mode has no scrollback buffer).
-        // We must NOT intercept Ctrl+Shift+Up/Down, which are used for snapshot navigation.
-        if key.modifiers == KeyModifiers::CONTROL {
-            match key.code {
-                KeyCode::Up => return self.handle_mouse_scroll_up(),
-                KeyCode::Down => return self.handle_mouse_scroll_down(),
-                _ => {}
-            }
+        // Ctrl+Shift+Up/Down stay snapshot navigation
+        // (`focus_independent_operation`).
+        if let Some(operation) = focus_independent {
+            return self.run_operation(operation);
         }
-
-        let settings = crate::Settings::default();
 
         // Try terminal navigation operations first (always available, even when task entry is focused).
         // In LiveRecording mode, agent-passthrough keys (Up/Down) are skipped so they reach the PTY.
@@ -1292,7 +1422,20 @@ impl SessionViewerViewModel {
             }
         }
 
-        // Handle session viewer specific operations
+        self.run_operation(operation)
+    }
+
+    /// Run a session-viewer command (scrolling, snapshot navigation, search,
+    /// the instruction overlay, focus dashboard) on its own, without a key:
+    /// the bare key's behaviour, also reached in the live recorder as the
+    /// leader's follower or from its command palette
+    /// (`specs/ah-agent-record.md` §6.0.5). Operations the viewer has no
+    /// handling for do nothing.
+    pub fn run_operation(&mut self, operation: KeyboardOperation) -> Vec<super::Msg> {
+        // The live recorder runs its leader commands here without
+        // `handle_key_event`; the dropped-moment notice lasts until the next
+        // one, and a moment jump sets it again.
+        self.moment_notice = None;
         match operation {
             KeyboardOperation::MoveToNextSnapshot | KeyboardOperation::MoveToNextLine => {
                 debug!(operation = ?operation, "Resolved keyboard operation in session viewer");
@@ -1322,7 +1465,7 @@ impl SessionViewerViewModel {
             }
             KeyboardOperation::MoveToBeginningOfDocument => {
                 debug!(operation = ?operation, "Resolved keyboard operation in session viewer");
-                self.scroll_offset = LineIndex(0);
+                self.scroll_offset = LineIndex(self.first_held_line());
                 self.auto_follow = false;
                 self.auto_follow_suspended_by_wheel = false;
                 return vec![];
@@ -1393,6 +1536,16 @@ impl SessionViewerViewModel {
                 switch_to_dashboard_window();
                 return vec![];
             }
+            KeyboardOperation::ShowRecordedChanges => {
+                // Not offered in a session without snapshots (SVSB-AREQ1),
+                // whichever path the command came by.
+                if self.fs_snapshot_mode.records_changes() {
+                    self.open_changes_modal();
+                }
+                return vec![];
+            }
+            KeyboardOperation::ScrollUpThreeLines => return self.handle_mouse_scroll_up(),
+            KeyboardOperation::ScrollDownThreeLines => return self.handle_mouse_scroll_down(),
             _ => {}
         }
 
@@ -1407,6 +1560,7 @@ impl SessionViewerViewModel {
     }
 
     fn handle_mouse_scroll_up(&mut self) -> Vec<super::Msg> {
+        self.moment_notice = None;
         // Scroll up by 3 lines (typical mouse wheel scroll amount)
         let viewport_height = self.display_rows() as usize;
         let total_lines = self.total_rows();
@@ -1441,6 +1595,7 @@ impl SessionViewerViewModel {
     }
 
     fn handle_mouse_scroll_down(&mut self) -> Vec<super::Msg> {
+        self.moment_notice = None;
         // Scroll down by 3 lines (typical mouse wheel scroll amount)
         let viewport_height = self.display_rows() as usize;
 
@@ -1584,10 +1739,15 @@ impl SessionViewerViewModel {
     fn land_on_moment(&mut self, moment: &Snapshot) {
         if self.moment_source.is_rpc() && moment.anchor_byte < self.earliest_buffered_byte {
             self.pending_seek = Some(moment.clone());
+            self.moment_notice = None;
         } else {
             self.scrub_grid = None;
             self.pending_seek = None;
             self.scroll_to_snapshot(moment);
+            // A moment whose line has dropped off the top lands on the oldest
+            // held line (`scroll_to_snapshot` clamps there); say so (§7.7).
+            self.moment_notice =
+                (moment.line.as_usize() < self.first_held_line()).then_some(DROPPED_MOMENT_NOTICE);
         }
     }
 
@@ -1602,51 +1762,19 @@ impl SessionViewerViewModel {
         }
     }
 
-    /// Scroll to make a snapshot visible in the viewport
+    /// Position the window on a snapshot: it ends at the snapshot's line, so
+    /// that line, drawn as the branch point, sits right above the task entry
+    /// at the bottom of the pane, with the output before it above
+    /// (`specs/ah-agent-record.md` §6.0.1). A snapshot with less than a
+    /// window of output before it leaves the window at the first held line.
     fn scroll_to_snapshot(&mut self, snapshot: &ah_recorder::Snapshot) {
         let viewport_height = self.display_rows() as usize;
         let target_line = snapshot.line.as_usize();
+        let (min_scroll, max_scroll) = self.scroll_bounds(viewport_height);
 
-        // Check if target is already visible with enough room for task entry
-        let current_start = self.scroll_offset.as_usize();
-        let current_end = current_start + viewport_height;
-        let task_entry_height = if self.task_entry_visible {
-            self.task_entry.full_height() as usize
-        } else {
-            0
-        };
-
-        // Check if the snapshot is visible and there's enough room for the task entry
-        let has_room_for_task_entry = if self.task_entry_visible {
-            // The task entry starts at the snapshot line and needs task_entry_height lines
-            target_line + task_entry_height <= current_start + viewport_height
-        } else {
-            true
-        };
-
-        if target_line >= current_start && target_line < current_end && has_room_for_task_entry {
-            // Already visible with enough room, don't scroll
-            self.auto_follow = false;
-            self.auto_follow_suspended_by_wheel = false;
-            return;
-        }
-
-        // Not visible or not enough room, center the snapshot in the viewport
-        // Account for task entry height when centering
-        let available_height_for_content = if self.task_entry_visible {
-            viewport_height.saturating_sub(task_entry_height)
-        } else {
-            viewport_height
-        };
-
-        let target_scroll = if target_line < available_height_for_content / 2 {
-            0 // Show at top if in first half of available content height
-        } else {
-            target_line.saturating_sub(available_height_for_content / 2)
-        };
-
-        self.scroll_offset =
-            LineIndex(target_scroll.min(self.total_rows().saturating_sub(viewport_height)));
+        // A moment older than the oldest held line lands on the oldest held line.
+        let target_scroll = (target_line + 1).saturating_sub(viewport_height);
+        self.scroll_offset = LineIndex(target_scroll.clamp(min_scroll, max_scroll));
         self.auto_follow = false;
         self.auto_follow_suspended_by_wheel = false;
     }
@@ -1681,8 +1809,8 @@ impl SessionViewerViewModel {
     }
 
     /// Context-window usage percentage for the unified footer, or `None` to hide
-    /// `Context: N%` (no token source attached). Set by the switchable session
-    /// loop from the co-owned Agent Activity model's live token usage.
+    /// `N% ctx` (no usage source attached). Set by the switchable session
+    /// loop from the co-owned Agent Activity model's `N% ctx` (LRC-AREQ3).
     pub fn footer_context_percent(&self) -> Option<u8> {
         self.footer_context_percent
     }
@@ -1690,6 +1818,19 @@ impl SessionViewerViewModel {
     /// Set (or clear) the unified footer's context percentage.
     pub fn set_footer_context_percent(&mut self, pct: Option<u8>) {
         self.footer_context_percent = pct;
+    }
+
+    /// The cost and spending-rate segments, or `None` to hide them.
+    pub fn footer_cost(&self) -> Option<&crate::view_model::context_breakdown::CostSegment> {
+        self.footer_cost.as_ref()
+    }
+
+    /// Set (or clear) the cost and spending-rate segments.
+    pub fn set_footer_cost(
+        &mut self,
+        cost: Option<crate::view_model::context_breakdown::CostSegment>,
+    ) {
+        self.footer_cost = cost;
     }
 
     /// Whether the `?` shortcut-help modal is open.
@@ -1722,48 +1863,103 @@ impl SessionViewerViewModel {
         self.snapshot_footprint.total_nominal_bytes
     }
 
-    /// Actual number of terminal content lines in memory (unpadded).
-    ///
-    /// Unlike [`total_rows`](Self::total_rows), this does not pad up to the
-    /// terminal height, so it reflects whether the content is really scrollable.
-    fn content_lines(&self) -> usize {
-        self.recording_terminal_state.borrow().total_output_lines_in_memory()
+    /// The absolute index of the oldest line still held in memory: the number
+    /// of lines that have dropped off the top of the scrollback (0 until the
+    /// scrollback cap is reached). No viewport may start above it.
+    pub fn first_held_line(&self) -> usize {
+        self.recording_terminal_state.borrow().first_line_index_in_memory().as_usize()
     }
 
-    /// The 1-based number of the last content line currently visible.
-    fn last_visible_line(&self) -> usize {
-        let viewport_height = self.display_rows() as usize;
-        let content = self.content_lines();
-        let first_visible = if self.auto_follow && !self.task_entry_visible {
-            content.saturating_sub(viewport_height)
+    /// Whether the session takes filesystem snapshots (SVSB-AREQ1).
+    pub fn fs_snapshot_mode(&self) -> FsSnapshotMode {
+        self.fs_snapshot_mode
+    }
+
+    /// Set whether the session takes filesystem snapshots, from the
+    /// `--fs-snapshots` selector its launch ran with. Without snapshots the
+    /// status row shows no changes segment and `keys:show-recorded-changes`
+    /// does nothing (SVSB-AREQ1).
+    pub fn set_fs_snapshot_mode(&mut self, mode: FsSnapshotMode) {
+        self.fs_snapshot_mode = mode;
+    }
+
+    /// The blank columns at the two ends of the status row (SVSB-AREQ5,
+    /// § Gutters): the configured gutter, else the one measured from the
+    /// agent's screen ([`ah_recorder::TerminalState::measured_gutter`]), else
+    /// the gutter table's inset for the session's agent.
+    pub fn status_row_gutter(&self) -> crate::view::status_bar::Gutter {
+        crate::view::status_bar::resolve_status_row_gutter(
+            self.status_row_gutter_setting,
+            self.recording_terminal_state.borrow().measured_gutter(),
+            self.status_row_inset,
+        )
+    }
+
+    /// Set the gutter table's inset for the session's agent
+    /// ([`crate::view::status_bar::status_row_inset`]), the status row's
+    /// gutter until one is measured.
+    pub fn set_status_row_inset(&mut self, inset: u16) {
+        self.status_row_inset = inset;
+    }
+
+    /// Apply the status row's configured layout (`tui.status-bar.template`,
+    /// the native views' templates, `drop-order`; SVSB-AREQ8).
+    /// The announcement of a rejected template survives setting the same
+    /// layout again.
+    pub fn set_status_bar_layout(&mut self, layout: crate::view::status_bar::StatusBarLayout) {
+        if self.status_template.layout() != &layout {
+            self.status_template = crate::view::status_bar::StatusTemplateState::new(layout);
+        }
+    }
+
+    /// The status row's template state.
+    pub fn status_template(&self) -> &crate::view::status_bar::StatusTemplateState {
+        &self.status_template
+    }
+
+    /// The view the native status row is laid out for: the live recorder's
+    /// while it carries the live status, else the post-record viewer's.
+    pub fn status_view(&self) -> crate::view::status_bar::StatusView {
+        if self.live_status.is_some() {
+            crate::view::status_bar::StatusView::NativeLive
         } else {
-            self.scroll_offset.as_usize()
-        };
-        (first_visible + viewport_height).min(content).max(1)
+            crate::view::status_bar::StatusView::PostRecord
+        }
     }
 
-    /// Derive the render-ready status-bar indicators from model state.
-    ///
-    /// This is the lowest presentation layer for the status bar: it produces the
-    /// halts-prevented count, the changes-recorded count + disk, and the
-    /// conditional scroll indicator, which is present only when the content is
-    /// actually scrollable (there is scrollback beyond the on-screen rows) and
-    /// is docked to the opposite edge.
-    ///
-    /// The vt100 model always pads the current screen to the terminal height, so
-    /// "scrollable" is keyed off whether the total content exceeds the on-screen
-    /// row count (i.e. scrollback exists), not merely the slightly-shorter
-    /// viewport left after the status bar.
+    /// Set the contributed widgets the status row may show (SVSB-AREQ9).
+    pub fn set_contributed_widgets(
+        &mut self,
+        widgets: crate::view_model::contributed_widgets::ContributedWidgets,
+    ) {
+        self.contributed_widgets = widgets;
+    }
+
+    /// The contributed widgets the status row may show.
+    pub fn contributed_widgets(
+        &self,
+    ) -> &crate::view_model::contributed_widgets::ContributedWidgets {
+        &self.contributed_widgets
+    }
+
+    /// Apply `tui.status-bar.gutter` ([`Self::status_row_gutter`]).
+    pub fn set_status_row_gutter_setting(
+        &mut self,
+        setting: crate::view::status_bar::GutterSetting,
+    ) {
+        self.status_row_gutter_setting = setting;
+    }
+
+    /// Derive the render-ready status-bar indicators from model state: the
+    /// halts-prevented count, and the changes-recorded count and disk with
+    /// whether the session takes snapshots at all (SVSB-AREQ1). The row shows
+    /// no scroll position (SVSB-AREQ2).
     pub fn status_bar_indicators(&self) -> SessionIndicatorsViewModel {
-        let content = self.content_lines();
-        let screen_rows = self.terminal_rows as usize;
         SessionIndicatorsViewModel::derive(
             self.halts_prevented,
             self.changes_recorded(),
             self.changes_disk_bytes(),
-            self.last_visible_line(),
-            content,
-            screen_rows,
+            self.fs_snapshot_mode,
         )
     }
 
@@ -1858,6 +2054,13 @@ impl SessionViewerViewModel {
         self.status_bar.error_message = message;
     }
 
+    /// The dropped-moment notice the status row shows after a moment jump
+    /// landed on the oldest held line in place of a moment whose line has
+    /// dropped off the scrollback (`specs/ah-agent-record.md` §7.7).
+    pub fn moment_notice(&self) -> Option<&'static str> {
+        self.moment_notice
+    }
+
     /// Set status message
     pub fn set_status_message(&mut self, message: Option<String>) {
         self.status_bar.status_message = message;
@@ -1911,42 +2114,41 @@ impl SessionViewerViewModel {
         self.search_state = None;
     }
 
-    /// Current number of terminal rows in scrollback
+    /// One past the absolute index of the newest terminal row, in the same
+    /// numbering as [`Self::scroll_offset`]: the rows held in memory (padded up
+    /// to the terminal height) after the rows that have dropped off the top.
     pub fn total_rows(&self) -> usize {
-        let lines_in_memory = self.recording_terminal_state.borrow().total_output_lines_in_memory();
+        let state = self.recording_terminal_state.borrow();
+        let first_held = state.first_line_index_in_memory().as_usize();
         // For empty terminals, we conceptually have terminal_height worth of empty lines
-        lines_in_memory.max(self.terminal_rows as usize)
+        first_held + state.total_output_lines_in_memory().max(self.terminal_rows as usize)
     }
 
-    /// Clamp `scroll_offset` to the valid range `[0, max_scroll]`.
+    /// The valid range of the absolute scroll offset for a `viewport`-tall
+    /// window: from the oldest held line to the newest full window, which
+    /// collapses to the oldest held line when the content fits on one screen.
+    fn scroll_bounds(&self, viewport: usize) -> (usize, usize) {
+        let state = self.recording_terminal_state.borrow();
+        let first_held = state.first_line_index_in_memory().as_usize();
+        let max_scroll = first_held + state.total_output_lines_in_memory().saturating_sub(viewport);
+        (first_held, max_scroll)
+    }
+
+    /// Clamp `scroll_offset` to the valid range `[first_held_line, max_scroll]`.
     ///
-    /// The maximum scroll position is `total_content_lines - viewport_height`,
-    /// clamped to zero when content fits within a single screen. This helper
-    /// is called after every scroll-up operation and from `get_display_structure`
-    /// to repair stale offsets caused by content shrinking (e.g. Codex full-screen
-    /// redraws that reduce frame scrollback).
+    /// The maximum scroll position is the newest full window
+    /// (`first_held_line + lines_in_memory - viewport_height`), and the
+    /// minimum is the oldest line still held. This helper is called after
+    /// every scroll-up operation and from `get_display_structure` to repair
+    /// stale offsets caused by content shrinking (e.g. Codex full-screen
+    /// redraws that reduce frame scrollback) or by lines dropping off the top
+    /// of a full scrollback.
     fn clamp_scroll_offset(&mut self) {
-        let viewport = self.display_rows() as usize;
-        let content = self.recording_terminal_state.borrow().total_output_lines_in_memory();
-        let max_scroll = content.saturating_sub(viewport);
-        if self.scroll_offset.as_usize() > max_scroll {
-            self.scroll_offset = LineIndex(max_scroll);
+        let (min_scroll, max_scroll) = self.scroll_bounds(self.display_rows() as usize);
+        let clamped = self.scroll_offset.as_usize().clamp(min_scroll, max_scroll);
+        if clamped != self.scroll_offset.as_usize() {
+            self.scroll_offset = LineIndex(clamped);
         }
-    }
-
-    /// Find nearest snapshot for provided row index
-    pub fn find_nearest_snapshot(&self, row_index: usize) -> Option<Snapshot> {
-        let recording_state = self.recording_terminal_state.borrow();
-        let snapshots = recording_state.all_snapshots();
-
-        if let Some(snapshot) = snapshots.iter().find(|s| s.line.0 == row_index) {
-            return Some(snapshot.clone());
-        }
-
-        snapshots
-            .iter()
-            .min_by_key(|s| (s.line.0 as i64 - row_index as i64).abs())
-            .cloned()
     }
 
     /// Start instruction overlay seeded with optional text
@@ -1975,131 +2177,78 @@ impl SessionViewerViewModel {
 
     /// Get the display structure describing what should be shown.
     ///
-    /// This method returns a DisplayStructure that describes the layout of the session viewer UI.
-    /// The structure contains:
+    /// This method returns a DisplayStructure that describes the terminal lines of the session
+    /// viewer's pane. The task entry is drawn at the bottom of the pane, below these lines, and
+    /// `display_rows` leaves its rows out, so it is never placed between them:
     /// - `terminal_output`: The complete span of visible terminal lines
-    /// - `before_task_entry`: Terminal lines before the inline task entry (empty if task entry not visible)
-    /// - `task_entry_height`: Height of the task entry widget (0 if not visible)
-    /// - `after_task_entry`: Terminal lines after the inline task entry (empty if task entry not visible)
+    /// - `before_task_entry`: The same lines, all of which are above the task entry
+    /// - `task_entry_height`: Always 0 (no task entry between terminal lines)
+    /// - `after_task_entry`: Always empty
     ///
-    /// The total height of all spans plus task_entry_height is less than or equal to the display height.
-    /// When task_entry is not visible, after_task_entry is empty.
-    /// When task_entry is visible but not in the visible range, before_task_entry and after_task_entry are empty.
+    /// The total height of all spans is the display height.
     pub fn get_display_structure(&mut self) -> DisplayStructure {
         let viewport_height = self.display_rows() as usize;
+        let (min_scroll, max_scroll) = self.scroll_bounds(viewport_height);
 
         let recording_state = self.recording_terminal_state.borrow();
         let total_lines_in_memory = recording_state.total_output_lines_in_memory();
 
+        // Every line position below is absolute (`LineIndex`), the numbering
+        // the view reads lines back in: the held lines start at `min_scroll`,
+        // the number of lines that have dropped off the top of the scrollback.
+        // Picking the window from the in-memory count instead froze the viewer
+        // once the scrollback passed its cap, because that count stops growing
+        // (`specs/ah-agent-record.md` §7.7).
+        //
         // Total lines for display: use the actual content size, padded to fill
         // the viewport when content is shorter than one screen. Never inflate
         // beyond content bounds — the old formula
         //   (scroll_offset + viewport_height).max(total_lines_in_memory)
         // created phantom lines that caused overscroll.
-        let total_lines = total_lines_in_memory.max(viewport_height);
+        let total_lines = min_scroll + total_lines_in_memory.max(viewport_height);
 
         // Compute effective scroll offset, clamped to valid content bounds.
         // Also repair the stored scroll_offset when it has become stale due to
         // content shrinking (e.g. Codex full-screen redraws that reduce frame
-        // scrollback). Without this, subsequent scroll operations would start
-        // from the stale position and the viewport would appear frozen.
-        let max_scroll = total_lines_in_memory.saturating_sub(viewport_height);
+        // scrollback) or lines dropping off the top. Without this, subsequent
+        // scroll operations would start from the stale position and the
+        // viewport would appear frozen.
         let effective_scroll_offset = if self.auto_follow && !self.task_entry_visible {
             // Auto-follow: show the last viewport_height lines
             total_lines.saturating_sub(viewport_height)
         } else {
-            let clamped = self.scroll_offset.as_usize().min(max_scroll);
+            let clamped = self.scroll_offset.as_usize().clamp(min_scroll, max_scroll);
             if clamped != self.scroll_offset.as_usize() {
                 self.scroll_offset = LineIndex(clamped);
             }
             clamped
         };
 
-        // Get the task entry line position if we're in inline mode
-        let task_entry_line_position = if self.task_entry_visible {
-            self.current_snapshot_index
-                .map(|snapshot_idx| recording_state.snapshot_line_index(snapshot_idx).as_usize())
-        } else {
-            None
-        };
-
-        let task_entry_height = if self.task_entry_visible {
-            self.task_entry.full_height() as usize
-        } else {
-            0
-        };
-
-        let start_line = effective_scroll_offset;
-
-        let (before_task_entry, after_task_entry, task_entry_height_for_structure, end_line) =
-            if let Some(task_entry_pos) = task_entry_line_position {
-                if task_entry_pos >= start_line
-                    && task_entry_pos < start_line + (viewport_height - task_entry_height)
-                    && task_entry_height > 0
-                {
-                    // TaskEntry is visible, split terminal output around it
-                    let terminal_lines_height = viewport_height - task_entry_height;
-                    let end_line = (start_line + terminal_lines_height).min(total_lines);
-
-                    let before_start = start_line;
-                    let before_end = task_entry_pos;
-                    let after_start = task_entry_pos;
-                    let after_end = end_line;
-
-                    let before_span = if before_start < before_end {
-                        TerminalOutputSpan {
-                            first_line: LineIndex(before_start),
-                            last_line: LineIndex(before_end - 1),
-                        }
-                    } else {
-                        TerminalOutputSpan::empty()
-                    };
-
-                    let after_span = if after_start < after_end {
-                        TerminalOutputSpan {
-                            first_line: LineIndex(after_start),
-                            last_line: LineIndex(after_end - 1),
-                        }
-                    } else {
-                        TerminalOutputSpan::empty()
-                    };
-
-                    (before_span, after_span, task_entry_height, end_line)
-                } else {
-                    // TaskEntry is not in visible range, treat all as before
-                    let terminal_lines_height = viewport_height;
-                    let end_line = (start_line + terminal_lines_height).min(total_lines);
-
-                    let before_span = TerminalOutputSpan {
-                        first_line: LineIndex(start_line),
-                        last_line: LineIndex(end_line.saturating_sub(1)),
-                    };
-
-                    (before_span, TerminalOutputSpan::empty(), 0, end_line)
+        // The terminal lines from `start` up to `end` (exclusive), or the empty
+        // span when none fit (a zero-row viewport, or a task entry filling it).
+        let span = |start: usize, end: usize| {
+            if start < end {
+                TerminalOutputSpan {
+                    first_line: LineIndex(start),
+                    last_line: LineIndex(end - 1),
                 }
             } else {
-                // No task entry, treat all as before
-                let terminal_lines_height = viewport_height;
-                let end_line = (start_line + terminal_lines_height).min(total_lines);
-
-                let before_span = TerminalOutputSpan {
-                    first_line: LineIndex(start_line),
-                    last_line: LineIndex(end_line.saturating_sub(1)),
-                };
-
-                (before_span, TerminalOutputSpan::empty(), 0, end_line)
-            };
-
-        let terminal_output = TerminalOutputSpan {
-            first_line: LineIndex(start_line),
-            last_line: LineIndex(end_line.saturating_sub(1)),
+                TerminalOutputSpan::empty()
+            }
         };
 
+        // The task entry is drawn at the bottom of the pane, below the
+        // window, for a selected moment too (`specs/ah-agent-record.md`
+        // §6.0.1): `display_rows` already leaves its rows out, and all the
+        // terminal lines are before it.
+        let start_line = effective_scroll_offset;
+        let end_line = (start_line + viewport_height).min(total_lines);
+
         let structure = DisplayStructure {
-            terminal_output,
-            before_task_entry,
-            task_entry_height: task_entry_height_for_structure,
-            after_task_entry,
+            terminal_output: span(start_line, end_line),
+            before_task_entry: span(start_line, end_line),
+            task_entry_height: 0,
+            after_task_entry: TerminalOutputSpan::empty(),
         };
 
         // Validate the structure
@@ -2138,6 +2287,9 @@ impl SessionViewerViewModel {
         if !self.task_entry_visible {
             return false;
         }
+        // A key in the overlay is the next key for the dropped-moment notice;
+        // its moment keys set it again if they land on a dropped moment.
+        self.moment_notice = None;
 
         struct NoOpAutocompleteManager;
         impl AutocompleteManager for NoOpAutocompleteManager {
@@ -2237,6 +2389,9 @@ impl SessionViewerViewModel {
     /// so `total_rows()` may not increase. Without this refocus, the user can type while scrolled
     /// up and never see their own input until they manually return to the bottom.
     pub fn refocus_on_agent_input(&mut self) {
+        // Input written to the agent ends the dropped-moment notice: the user
+        // has moved on, and the window is about to leave the oldest held line.
+        self.moment_notice = None;
         if self.session_mode != SessionViewerMode::LiveRecording {
             return;
         }
@@ -2327,18 +2482,11 @@ impl SessionViewerViewModel {
     }
 }
 
-impl Default for GutterConfig {
-    fn default() -> Self {
-        Self {
-            position: GutterPosition::Left,
-            show_line_numbers: false,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use ah_process_output::ReliableOutput;
     // Only the Unix-gated tmux tests below spawn external processes.
     #[cfg(unix)]
     use std::process::Command;
@@ -2365,7 +2513,7 @@ mod tests {
         use std::io::Write;
 
         // Cleanup any stale server on this socket
-        let _ = Command::new("tmux").args(["-L", socket, "kill-server"]).output();
+        let _ = Command::new("tmux").args(["-L", socket, "kill-server"]).reliable_output();
         std::thread::sleep(std::time::Duration::from_millis(100));
 
         // Create dashboard session with a named window
@@ -2452,7 +2600,7 @@ mod tests {
         let output = Command::new("sh")
             .arg("-c")
             .arg(&target_cmd)
-            .output()
+            .reliable_output()
             .expect("run target resolution");
         let target = String::from_utf8_lossy(&output.stdout).trim().to_string();
         writeln!(log, "resolved target: '{target}'").ok();
@@ -2464,7 +2612,7 @@ mod tests {
         // Verify list-clients works (no client attached in test, so empty)
         let clients_output = Command::new("tmux")
             .args(["-L", socket, "list-clients", "-F", "#{client_name}"])
-            .output()
+            .reliable_output()
             .expect("list clients");
         let clients = String::from_utf8_lossy(&clients_output.stdout).trim().to_string();
         writeln!(log, "clients: '{clients}'").ok();
@@ -2484,7 +2632,7 @@ mod tests {
         let full_output = Command::new("sh")
             .arg("-c")
             .arg(&cmd)
-            .output()
+            .reliable_output()
             .expect("run full switch command");
         writeln!(
             log,
@@ -2495,7 +2643,7 @@ mod tests {
         .ok();
 
         // Cleanup
-        let _ = Command::new("tmux").args(["-L", socket, "kill-server"]).output();
+        let _ = Command::new("tmux").args(["-L", socket, "kill-server"]).reliable_output();
 
         // Minimal success breadcrumb — the log file has full details.
         // (println! is disallowed by project clippy config)
@@ -2525,7 +2673,7 @@ mod tests {
         use std::io::Write;
 
         // Cleanup any stale server
-        let _ = Command::new("tmux").args(["-L", socket, "kill-server"]).output();
+        let _ = Command::new("tmux").args(["-L", socket, "kill-server"]).reliable_output();
         std::thread::sleep(std::time::Duration::from_millis(100));
 
         // Step 1: Simulate first dashboard run in session "old-dash"
@@ -2604,7 +2752,7 @@ mod tests {
                 "-v",
                 "@ah_dashboard_window",
             ])
-            .output()
+            .reliable_output()
             .expect("query stale option");
         let stale_value = String::from_utf8_lossy(&stale_output.stdout).trim().to_string();
         writeln!(log, "stale session value on old-dash: '{stale_value}'").ok();
@@ -2621,7 +2769,7 @@ mod tests {
         let output = Command::new("sh")
             .arg("-c")
             .arg(&target_cmd)
-            .output()
+            .reliable_output()
             .expect("run target resolution");
         let target = String::from_utf8_lossy(&output.stdout).trim().to_string();
         writeln!(log, "resolved target: '{target}'").ok();
@@ -2642,7 +2790,7 @@ mod tests {
         );
 
         // Cleanup
-        let _ = Command::new("tmux").args(["-L", socket, "kill-server"]).output();
+        let _ = Command::new("tmux").args(["-L", socket, "kill-server"]).reliable_output();
         let _ = writeln!(log, "PASSED");
     }
 

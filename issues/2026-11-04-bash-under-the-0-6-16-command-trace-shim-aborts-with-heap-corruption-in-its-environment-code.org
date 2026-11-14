@@ -1,0 +1,173 @@
+#+TITLE: bash running under the 0.6.16 command-trace shim aborts with glibc heap corruption in its environment code, hundreds of times a day on xps-nixos
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-04
+  :observed_in: installed agent-harbor-cli 0.6.16 (/nix/store/rzz4gqzpvbc2s8wx6sgf55i5fn7w3zfq-agent-harbor-cli-0.6.16/lib/libah_command_trace_shim.so, preloaded by the session) on xps-nixos (NixOS, Linux 6.18.55, x86_64)
+  :area: crates/ah-command-trace-shim (environment handling around exec), crates/stackable-hooks
+  :END:
+
+* Observed
+
+  Agent shells inside =ah= sessions run with
+  =LD_PRELOAD=…/agent-harbor-cli-0.6.16/lib/libah_command_trace_shim.so=.
+  Their =bash= processes abort intermittently in glibc's allocator. For
+  example, a =git push= whose pre-push hook (=sh .git/hooks/pre-push=, bash
+  5.3p9 as =sh=) died mid-run printed only:
+
+  #+begin_example
+  free(): invalid next size (fast)
+  error: failed to push some refs to 'https://github.com/metacraft-labs/codetracer-trace-format'
+  #+end_example
+
+  The same push, re-run unchanged, passed the hook. =coredumpctl= on the host
+  shows how widespread it is: 183 bash-interactive 5.3p3 cores and 30 more
+  across the 5.3p9 builds in the 24 hours to 2026-11-04 03:20 EET, from
+  several unrelated sessions. The earliest bash core on record is from
+  2026-11-02 11:23. Every stack is a SIGABRT from =malloc_printerr= inside
+  bash's own environment bookkeeping:
+
+  #+begin_example
+  #4  malloc_printerr (libc.so.6)
+  #5  _int_free_chunk (libc.so.6)
+  #6  dispose_temporary_env (bash)
+  #7  dispose_used_env_vars (bash)
+  #8  execute_command_internal (bash)
+  ...
+  #13 command_substitute (bash)
+  #+end_example
+
+  (Another core has =maybe_make_export_env= ← =command_substitute= at the
+  same depth.)
+
+* Evidence that the shim is involved
+
+  - In a random sample of 25 bash cores from the 24 hours, 22 have
+    =libah_command_trace_shim.so= mapped. The 3 without it are not
+    allocator aborts: they come from someone's =/bin/sh -c 'echo ok'=
+    probes and stop at =__libc_start_main=.
+  - The shim rewrites the environment it passes on at exec (it hides its own
+    preload variables, using =environ= directly when =envp= is null;
+    =crates/ah-command-trace-shim/src/lib.rs= around line 54 and the
+    =ENV_HIDE_PRELOAD= handling near line 231 at =origin/agents=). The aborts
+    happen while bash frees or rebuilds its exported environment. This fits
+    the shim and bash freeing or reusing the same environment storage.
+  - Related, but a different mechanism: issue
+    =2026-11-02-a-second-command-trace-shim-preloaded-…-overflows-the-stack…=
+    (stack overflow when two shims stack, fixed in stackable-hooks
+    =resolve_original=). Here only one shim is loaded. The heap-corruption
+    aborts in =2026-11-04-direct-sessions-m20-suite-fails-and-aborts-on-the-host…=
+    may share this cause; that issue does not say whether the shim was
+    loaded.
+
+  Not established: whether the fix in the 2026-11-02 issue also covers this
+  (the installed 0.6.16 predates it), and a deterministic reproduction.
+
+* Expected
+
+  Not specified as such. The shim is meant to observe commands without
+  changing what they do. A preloaded tracer that corrupts its host's heap
+  breaks that contract, and every interposition spec under
+  =crates/stackable-hooks= assumes the original call's semantics are
+  preserved.
+
+* Suggested direction
+
+  Run a tight bash loop under the 0.6.16 shim, e.g.
+  =for i in $(seq 1 20000); do x=$(FOO=$i true); done=, to get a
+  deterministic reproduction. Then run it under the shim built from
+  =origin/agents= and under =env -u LD_PRELOAD=, to see whether the current
+  tree still corrupts the heap and whether the shim is necessary for it.
+  Check every place the shim builds, replaces or frees an =envp= / =environ=
+  array that the calling process still owns.
+
+* Also observed: rr cannot record under the shim (2026-11-04, same host)
+
+  Inside the same session, =rr record true= does not work:
+  - the rr-soft build that codetracer-native-backend pins hangs, looping on
+    SIGSEGV in its child before exec;
+  - upstream rr 5.9.0 dies with =Failed to SETOWN_EX ticks event fd= (EFAULT).
+  With =env -u LD_PRELOAD=, both record normally in hardware and in soft
+  mode (=perf_event_paranoid=2=, counters available). The shim wraps =fork=,
+  =clone= and =fcntl=. rr needs both its own =clone= semantics and
+  =F_SETOWN_EX= on its perf event fds, so those wrappers are the likely
+  point of failure.
+
+  This makes every rr-based test suite (codetracer-native-backend's
+  =just test-rr= / =test-soft= among them) fail when an agent runs it from
+  its session, while CI, which has no shim, is unaffected. The current
+  workaround is to run them with =env -u LD_PRELOAD=.
+
+* Also observed: a cargo child deadlocks between fork and exec (2026-11-05, nixos-ci-bare-003)
+
+  =just test-rust-package acp-client-runs-scenario= run from an agent session
+  stalled for 30 minutes in =scripts/build-fuse-test-binaries.sh=. Its
+  =cargo build --release --package ah-fs-snapshots-daemon --bins= (holding the
+  release target's =.cargo-lock= and the package cache) had a forked child
+  with the identical command line, no build-script environment, two zombie
+  =rustc= siblings, and =wchan= =futex_do_wait=. The child had
+  =libah_command_trace_shim.so= mapped: a fork of a multithreaded cargo that
+  waits on a lock before it reaches =exec=, which fits the shim's =fork=
+  wrapper. No output, no exit: the run hangs rather than aborts, so a caller
+  sees only silence. Killed and rerun with =env -u LD_PRELOAD=.
+
+* Same cause as the SIGCHLD issue (2026-11-05)
+
+  These heap-corruption aborts in bash's environment code are, with high
+  confidence, the late form of
+  [[file:2026-11-04-the-command-trace-shim-allocates-in-sigchld-context-and-aborts-bash.org]].
+  The shim's =waitpid= hook allocates inside bash's =SIGCHLD= handler. When
+  the signal lands while bash is inside =malloc=/=free=, the heap is
+  corrupted, and glibc's checks fire either at once (the shim on the stack
+  under =sigchld_handler=) or at the next allocation that walks the damaged
+  bins. =command_substitute= forks and reaps children, and the next thing
+  it does is rebuild or free the exported environment
+  (=maybe_make_export_env=, =dispose_temporary_env=), so that code is where
+  the late aborts show up. The shim's =execve= environment rewriting is not
+  needed to explain them.
+
+  Evidence from nixos-ci-bare-002 on 2026-11-05: in a sample of 25 of the
+  259 bash cores of the last 24 hours, all have the shim mapped. 6 show the
+  shim on the stack under =sigchld_handler=; 19 abort later in bash's own
+  =xmalloc=/=xrealloc= (=unlink_chunk=, =malloc_consolidate=), 9 of them in
+  =maybe_make_export_env=/=dispose_temporary_env=, the stack quoted above.
+  Both forms come from the same scripts (=cleanup-test-processes.sh=,
+  =check-test-tmux-servers.sh=). The new test
+  =crates/ah-command-trace-shim/tests/signal_context_wait.rs= reproduces both
+  forms deterministically against the unfixed shim and passes with the fix.
+  The cores from this issue's host (xps-nixos) were not re-examined, so it is
+  not proven that every one of them is this mechanism. The rr and
+  cargo-deadlock observations above are separate problems that the fix does
+  not address.
+
+
+* 2026-11-05: the =LD_PRELOAD= merge touches the propagation layer's envp code
+
+  The fix for
+  [[file:2026-11-04-the-command-trace-shim-replaces-a-childs-ld-preload-dropping-every-other-preloaded-library.org]]
+  changes =stackable_hooks::auto_propagation::modify_envp_with_injection=,
+  which builds the environment the exec and spawn hooks pass on: the child's
+  =LD_PRELOAD= entry now keeps the caller's value and appends the shim
+  instead of replacing it. Its ownership is unchanged: it reads the caller's
+  array (=environ= when =envp= is null) and one entry of it, builds its own
+  =malloc=ed copy with =strdup=ed strings, and the hooks free only that copy,
+  after an exec that failed or a spawn that returned. It never writes or
+  frees an array or string the calling process owns. The code this issue
+  names, the shim's own =std::env= writes to its process environment (the
+  =ENV_HIDE_PRELOAD= removal and =POSIX_SPAWN_USEVFORK= at load, the
+  passthrough markers' removal in =passthrough.rs=), is untouched. Not reproduced, so nothing here is
+  claimed fixed.
+
+* 2026-11-07: the passthrough markers' removal in a forked child no longer calls =unsetenv=
+
+  In a child the shim's =fork= hook made, =fork_window::remove_var= (which
+  =passthrough.rs= uses to consume =AH_CMDTRACE_PASSTHROUGH= and clear a
+  stale =AH_CMDTRACE_SKIP_REWRITE=) used to call the C library's =unsetenv=,
+  which waits for ever on a lock a thread of a multithreaded parent held at
+  the fork. While the child still has only its forking thread it now drops
+  the entries from =environ= in place, as glibc's =unsetenv= does (the later
+  pointers move down; no string or array is allocated or freed), so the
+  ownership described above is unchanged: it still never frees memory the
+  calling process owns. It does not touch the heap-corruption mechanism
+  here, and nothing here is claimed fixed by it.

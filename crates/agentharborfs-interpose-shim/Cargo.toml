@@ -32,6 +32,7 @@ tempfile = "3"
 thiserror = "1.0"
 
 [dev-dependencies]
+ah-process-output = { workspace = true }
 
 # macOS-specific dependencies
 [target.'cfg(target_os = "macos")'.dependencies]

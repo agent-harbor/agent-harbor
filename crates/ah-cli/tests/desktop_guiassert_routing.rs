@@ -45,6 +45,7 @@
 #![cfg(unix)]
 #![allow(clippy::disallowed_methods)] // test diagnostics go to the console
 
+use ah_process_output::ReliableOutput;
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -90,6 +91,43 @@ fn require_fixture(test: &str) -> Option<PathBuf> {
 }
 
 impl Env {
+    /// [`Env::new`] for the `ah agent start --with-desktop` tests, or `None`
+    /// after recording a skip where `--with-desktop` does not exist: it
+    /// builds the agent's desktop on a Wayland compositor (sway), so `ah`
+    /// refuses it outside Linux by design ("--with-desktop is only supported
+    /// on Linux"; `e2e_ah_agent_start_with_desktop_is_refused_outside_linux`
+    /// asserts that refusal).
+    fn new_with_desktop(test: &str) -> Option<Self> {
+        if !cfg!(target_os = "linux") {
+            let reason = "`ah agent start --with-desktop` is Linux-only (a sway desktop)";
+            ci_skip_tracker::record_skipped_test(test, reason);
+            eprintln!("SKIP {test}: {reason}");
+            return None;
+        }
+        Self::new(test)
+    }
+
+    /// [`Env::new`] for the tests that start isolated GuiAssert sessions
+    /// (`ah desktop session new` answering a `d-…` session), or `None` after
+    /// recording a skip where `ah` never starts one: on macOS every
+    /// `AH_DESKTOP_SESSION_BACKEND` other than `mock` resolves to `local`,
+    /// GuiAssert's reserved `host` session, because macOS has no way to
+    /// bootstrap an isolated GUI session
+    /// (`use_cmd::desktop::session::DesktopSessionBackend::from_env`). There
+    /// `session new` attaches to `host`, so these tests' read-backs of their
+    /// own session cannot apply; what macOS does instead is
+    /// `e2e_ah_desktop_session_new_attaches_the_host_session_on_macos_via_guiassert`.
+    fn new_isolated(test: &str) -> Option<Self> {
+        if cfg!(target_os = "macos") {
+            let reason = "isolated GuiAssert desktop sessions do not exist on macOS: \
+                          `ah desktop session new` attaches the `host` session there";
+            ci_skip_tracker::record_skipped_test(test, reason);
+            eprintln!("SKIP {test}: {reason}");
+            return None;
+        }
+        Self::new(test)
+    }
+
     fn new(test: &str) -> Option<Self> {
         let fixture = require_fixture(test)?;
         let tmp = tempfile::Builder::new().prefix("ah-ga-route-").tempdir().expect("tempdir");
@@ -143,7 +181,7 @@ impl Env {
     }
 
     fn run(&mut self, label: &str, mut cmd: Command) -> Output {
-        let output = cmd.output().expect("spawn");
+        let output = cmd.reliable_output().expect("spawn");
         let _ = writeln!(
             self.log,
             "== {label}: {cmd:?}\nstatus={}\n-- stdout --\n{}\n-- stderr --\n{}",
@@ -195,7 +233,7 @@ impl Drop for Env {
             .env("AH_GUIASSERT_STATE_DIR", self.state_dir())
             .env("GUIASSERT_BACKEND", "fixture")
             .args(["desktop", "session", "kill", "--all"])
-            .output();
+            .reliable_output();
         if std::thread::panicking() {
             let size = fs::metadata(&self.log_path).map(|m| m.len()).unwrap_or(0);
             eprintln!("test log: {} ({size} bytes)", self.log_path.display());
@@ -266,10 +304,53 @@ fn new_session(env: &mut Env, extra: &[&str]) -> Value {
 // Session lifecycle
 // ---------------------------------------------------------------------------
 
+/// What macOS does instead of the isolated sessions the tests below start
+/// ([`Env::new_isolated`]): `local` is the default backend there (spec, the
+/// `session new` row), so `session new` attaches GuiAssert's reserved `host`
+/// session and starts nothing, and the options that would start a desktop
+/// are refused rather than ignored.
+#[cfg(target_os = "macos")]
+#[test]
+fn e2e_ah_desktop_session_new_attaches_the_host_session_on_macos_via_guiassert() {
+    let test = "e2e_ah_desktop_session_new_attaches_the_host_session_on_macos_via_guiassert";
+    let Some(mut env) = Env::new(test) else {
+        return;
+    };
+    assert_eq!(guiassert_session_ids(&mut env), vec!["host".to_string()]);
+
+    let record = new_session(&mut env, &["--idle-timeout", "0"]);
+    let id = record["id"].as_str().expect("id").to_string();
+    assert!(id.starts_with("d-"), "{record}");
+    assert_eq!(record["backend"], "guiassert", "{record}");
+    assert_eq!(record["state"], "ready", "{record}");
+    assert_eq!(record["guiassertSession"], "host", "{record}");
+    assert_eq!(
+        guiassert_session_ids(&mut env),
+        vec!["host".to_string()],
+        "attaching `host` starts no GuiAssert session"
+    );
+
+    let cmd = env.ah(&["session", "new", "--width", "900", "--height", "700"]);
+    let refused = env.run("session new with a display size", cmd);
+    assert!(!refused.status.success(), "a display size starts a desktop");
+    assert!(
+        text(&refused.stderr).contains("a `local` session"),
+        "{}",
+        text(&refused.stderr)
+    );
+    assert_eq!(guiassert_session_ids(&mut env), vec!["host".to_string()]);
+
+    // Killing the Agent Harbor session never stops the user's own desktop.
+    env.ok("session kill", &["session", "kill", &id]);
+    let (code, info) = env.guiassert("session-info host", &["session-info", "host"]);
+    assert_eq!(code, Some(0), "{info}");
+    assert_eq!(info["data"]["session"]["state"], "running", "{info}");
+}
+
 #[test]
 fn e2e_ah_desktop_session_lifecycle_via_guiassert() {
     let test = "e2e_ah_desktop_session_lifecycle_via_guiassert";
-    let Some(mut env) = Env::new(test) else {
+    let Some(mut env) = Env::new_isolated(test) else {
         return;
     };
 
@@ -403,7 +484,7 @@ fn e2e_ah_desktop_session_lifecycle_via_guiassert() {
 #[test]
 fn e2e_ah_desktop_orphan_of_a_killed_host_is_stopped_via_guiassert() {
     let test = "e2e_ah_desktop_orphan_of_a_killed_host_is_stopped_via_guiassert";
-    let Some(mut env) = Env::new(test) else {
+    let Some(mut env) = Env::new_isolated(test) else {
         return;
     };
     let kept = new_session(&mut env, &["--name", "kept-desk", "--idle-timeout", "0"]);
@@ -462,7 +543,7 @@ fn e2e_ah_desktop_orphan_of_a_killed_host_is_stopped_via_guiassert() {
 #[test]
 fn e2e_ah_desktop_records_by_id_via_guiassert() {
     let test = "e2e_ah_desktop_records_by_id_via_guiassert";
-    let Some(mut env) = Env::new(test) else {
+    let Some(mut env) = Env::new_isolated(test) else {
         return;
     };
     let record = new_session(&mut env, &["--idle-timeout", "0"]);
@@ -601,7 +682,7 @@ fn recordings_of(env: &mut Env, session: &str) -> Vec<(String, String)> {
 #[test]
 fn e2e_ah_desktop_record_stop_is_scoped_to_its_session_via_guiassert() {
     let test = "e2e_ah_desktop_record_stop_is_scoped_to_its_session_via_guiassert";
-    let Some(mut env) = Env::new(test) else {
+    let Some(mut env) = Env::new_isolated(test) else {
         return;
     };
     let a = new_session(&mut env, &["--name", "take-a", "--idle-timeout", "0"]);
@@ -684,7 +765,7 @@ fn e2e_ah_desktop_record_stop_is_scoped_to_its_session_via_guiassert() {
 #[test]
 fn e2e_ah_desktop_capture_pass_via_guiassert() {
     let test = "e2e_ah_desktop_capture_pass_via_guiassert";
-    let Some(mut env) = Env::new(test) else {
+    let Some(mut env) = Env::new_isolated(test) else {
         return;
     };
     let record = new_session(&mut env, &["--idle-timeout", "0"]);
@@ -770,7 +851,7 @@ fn e2e_ah_desktop_capture_pass_via_guiassert() {
 #[test]
 fn e2e_ah_desktop_run_script_via_guiassert() {
     let test = "e2e_ah_desktop_run_script_via_guiassert";
-    let Some(mut env) = Env::new(test) else {
+    let Some(mut env) = Env::new_isolated(test) else {
         return;
     };
     if which::which("node").is_err() {
@@ -901,7 +982,7 @@ fn logged_runs(requests: &Path) -> Vec<(String, Vec<String>)> {
 #[test]
 fn e2e_ah_desktop_human_cadence_via_guiassert() {
     let test = "e2e_ah_desktop_human_cadence_via_guiassert";
-    let Some(mut env) = Env::new(test) else {
+    let Some(mut env) = Env::new_isolated(test) else {
         return;
     };
     let record = new_session(&mut env, &["--idle-timeout", "0"]);
@@ -1111,7 +1192,7 @@ fn guiassert_session_ids(env: &mut Env) -> Vec<String> {
 #[test]
 fn e2e_ah_desktop_new_flag_is_refused_via_guiassert() {
     let test = "e2e_ah_desktop_new_flag_is_refused_via_guiassert";
-    let Some(mut env) = Env::new(test) else {
+    let Some(mut env) = Env::new_isolated(test) else {
         return;
     };
     let record = new_session(&mut env, &["--idle-timeout", "0"]);
@@ -1383,6 +1464,29 @@ fn serve_daemon_running(state_dir: &Path) -> bool {
     })
 }
 
+/// Outside Linux `ah agent start --with-desktop` is refused, naming why, and
+/// starts no desktop ([`Env::new_with_desktop`]). The probe the Linux tests
+/// use does not exist there, so this is the real launch, which must fail
+/// before any agent runs.
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn e2e_ah_agent_start_with_desktop_is_refused_outside_linux() {
+    let test = "e2e_ah_agent_start_with_desktop_is_refused_outside_linux";
+    let Some(mut env) = Env::new(test) else {
+        return;
+    };
+    let mut cmd = env.ah_top();
+    cmd.args(AGENT_START).stdin(std::process::Stdio::null());
+    let refused = env.run("agent start --with-desktop", cmd);
+    assert!(!refused.status.success(), "--with-desktop must be refused");
+    assert!(
+        text(&refused.stderr).contains("--with-desktop is only supported on Linux"),
+        "{}",
+        text(&refused.stderr)
+    );
+    assert_eq!(guiassert_session_ids(&mut env), vec!["host".to_string()]);
+}
+
 /// `ah agent start --with-desktop` on the GuiAssert substrate owns an
 /// agent-owned GuiAssert session (`--lifetime owner`, spec § "Sessions"):
 /// while the agent runs, GuiAssert reports the session running with the
@@ -1395,7 +1499,7 @@ fn serve_daemon_running(state_dir: &Path) -> bool {
 #[test]
 fn e2e_ah_agent_start_with_desktop_owns_a_guiassert_session() {
     let test = "e2e_ah_agent_start_with_desktop_owns_a_guiassert_session";
-    let Some(mut env) = Env::new(test) else {
+    let Some(mut env) = Env::new_with_desktop(test) else {
         return;
     };
     // Negative control: only `host` before the agent starts.
@@ -1521,7 +1625,7 @@ fn e2e_ah_agent_start_with_desktop_owns_a_guiassert_session() {
 #[test]
 fn e2e_ah_agent_start_with_desktop_sigkill_stops_its_guiassert_session() {
     let test = "e2e_ah_agent_start_with_desktop_sigkill_stops_its_guiassert_session";
-    let Some(mut env) = Env::new(test) else {
+    let Some(mut env) = Env::new_with_desktop(test) else {
         return;
     };
     let kill = |pid: u32| {
@@ -1581,7 +1685,7 @@ fn e2e_ah_agent_start_with_desktop_sigkill_stops_its_guiassert_session() {
 #[test]
 fn e2e_ah_agent_start_with_desktop_native_opt_out() {
     let test = "e2e_ah_agent_start_with_desktop_native_opt_out";
-    let Some(mut env) = Env::new(test) else {
+    let Some(mut env) = Env::new_with_desktop(test) else {
         return;
     };
     let probe = |env: &Env| {
@@ -1635,7 +1739,7 @@ fn e2e_ah_agent_start_with_desktop_native_opt_out() {
 #[test]
 fn e2e_ah_agent_start_with_desktop_real_agent_never_inherits_env_unset() {
     let test = "e2e_ah_agent_start_with_desktop_real_agent_never_inherits_env_unset";
-    let Some(mut env) = Env::new(test) else {
+    let Some(mut env) = Env::new_with_desktop(test) else {
         return;
     };
     let root = env.root().to_path_buf();

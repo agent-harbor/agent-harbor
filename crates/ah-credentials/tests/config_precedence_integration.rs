@@ -10,6 +10,97 @@ use std::fs;
 use std::path::PathBuf;
 use tempfile::TempDir;
 
+/// Merge the layers of `paths` through `load_all`, failing on a layer that did
+/// not load.
+///
+/// `load_all` drops an invalid layer and records why in `layer_errors`, so
+/// without this check a layer the schema rejects reads as one that set nothing
+/// and the test fails, if at all, with `missing path: credentials` instead of
+/// the key the schema refused.
+fn load_layers(paths: &Paths) -> config_core::Resolved {
+    let resolved = load_all(paths, None).unwrap();
+    assert!(
+        resolved.layer_errors.is_empty(),
+        "a configuration layer did not load: {:?}",
+        resolved.layer_errors
+    );
+    resolved
+}
+
+/// Every key `CredentialsConfig` reads is one the configuration schema
+/// accepts.
+///
+/// `[credentials]` in config-core's schema rejects unknown keys and a rejected
+/// key fails its whole layer, so a field added to `CredentialsConfig` without
+/// its schema counterpart is a setting no configuration file can carry. The
+/// config is filled with a non-default value in every field, serialized the way
+/// it reads, and validated against the schema as a layer would be.
+#[test]
+fn every_credentials_key_the_reader_honours_passes_the_schema() {
+    let config = CredentialsConfig {
+        storage_path: Some("/custom/credentials".into()),
+        default_accounts: HashMap::from([("codex".to_string(), "work".to_string())]),
+        auto_verify: ah_credentials::config::AutoVerifyConfig {
+            on_start: true,
+            interval: Some(3600),
+        },
+        usage_refresh: ah_credentials::UsageRefreshConfig {
+            enabled: true,
+            interval_seconds: 600,
+        },
+        crypto: ah_credentials::config::CryptoTunables {
+            memory_kib: 1024,
+            iterations: 2,
+            parallelism: 2,
+            cache_ttl_secs: 60,
+        },
+        selection_strategy: ah_credentials::SelectionStrategy::Balanced,
+        proxy_auto_switch: true,
+        codex: Default::default(),
+        entitlement: Default::default(),
+        minting: ah_credentials::vault_account::MintingConfig {
+            on_demand_accounts: vec!["claude:work".to_string()],
+        },
+        base_config_dir: None,
+        ah_home_override: None,
+    };
+    let layer = serde_json::json!({ "credentials": serde_json::to_value(&config).unwrap() });
+    let faults = config_core::loader::schema_faults(&layer);
+    assert!(
+        faults.is_empty(),
+        "the schema rejects keys CredentialsConfig reads: {faults:?}"
+    );
+}
+
+/// ASTR-AREQ1: `auto` is accepted wherever a strategy name is, as the alias of
+/// `balanced`, so a configuration file that says `selection-strategy = "auto"`
+/// passes the schema (which rejects a misspelling) and reads as `balanced`.
+#[test]
+fn selection_strategy_auto_is_accepted_by_the_schema_as_the_alias_of_balanced() {
+    for accepted in [
+        "balanced",
+        "auto",
+        "default",
+        "round-robin",
+        "highest-limit",
+    ] {
+        let layer = serde_json::json!({ "credentials": { "selection-strategy": accepted } });
+        let faults = config_core::loader::schema_faults(&layer);
+        assert!(
+            faults.is_empty(),
+            "the schema rejects selection-strategy = {accepted:?}: {faults:?}"
+        );
+    }
+    let misspelt = serde_json::json!({ "credentials": { "selection-strategy": "fastest" } });
+    assert!(
+        !config_core::loader::schema_faults(&misspelt).is_empty(),
+        "a misspelling must still fail the layer"
+    );
+    let parsed: ah_credentials::SelectionStrategy =
+        serde_json::from_value(serde_json::json!("auto")).expect("auto reads");
+    assert_eq!(parsed, ah_credentials::SelectionStrategy::Balanced);
+}
+
 /// Tests extracting credentials config from merged config-core JSON.
 #[tokio::test]
 async fn test_credentials_config_extraction_from_merged_config() {
@@ -51,7 +142,7 @@ async fn test_credentials_config_extraction_from_merged_config() {
     };
 
     // Load and merge configuration
-    let resolved = load_all(&paths, None).unwrap();
+    let resolved = load_layers(&paths);
 
     // Extract credentials config from merged JSON using from_resolved_config
     // This demonstrates the real integration path where base_config_dir is set
@@ -130,7 +221,7 @@ async fn test_config_precedence_user_over_system() {
         cli_config: None,
     };
 
-    let resolved = load_all(&paths, None).unwrap();
+    let resolved = load_layers(&paths);
     let credentials_config: CredentialsConfig =
         config_core::extract::get_at(&resolved.json, "credentials").unwrap();
 
@@ -201,7 +292,7 @@ async fn test_config_precedence_repo_over_user() {
         cli_config: None,
     };
 
-    let resolved = load_all(&paths, None).unwrap();
+    let resolved = load_layers(&paths);
     let credentials_config: CredentialsConfig =
         config_core::extract::get_at(&resolved.json, "credentials").unwrap();
 
@@ -242,6 +333,7 @@ async fn test_ah_home_environment_override() {
         proxy_auto_switch: false,
         codex: Default::default(),
         entitlement: Default::default(),
+        minting: Default::default(),
         base_config_dir: None,
         ah_home_override: Some(ah_home.clone()),
     };
@@ -288,6 +380,7 @@ async fn test_ah_home_custom_storage_path_precedence() {
         proxy_auto_switch: false,
         codex: Default::default(),
         entitlement: Default::default(),
+        minting: Default::default(),
         base_config_dir: None,
         ah_home_override: Some(ah_home.clone()),
     };
@@ -334,6 +427,7 @@ async fn test_credentials_config_serialization() {
         proxy_auto_switch: false,
         codex: Default::default(),
         entitlement: Default::default(),
+        minting: Default::default(),
         base_config_dir: None,
         ah_home_override: None,
     };
@@ -456,7 +550,7 @@ async fn test_full_config_precedence_system_user_repo_ah_home() {
     };
 
     // Load and merge configuration
-    let resolved = load_all(&paths, None).unwrap();
+    let resolved = load_layers(&paths);
 
     // Extract credentials config using from_resolved_config (real integration path)
     let credentials_config =
@@ -472,6 +566,12 @@ async fn test_full_config_precedence_system_user_repo_ah_home() {
     ) {
         panic!("Failed to write to test log {}: {}", log_path.display(), e);
     }
+
+    // The repo layer's default account overrides the user's and the system's.
+    assert_eq!(
+        credentials_config.default_account_for_agent("codex"),
+        Some("repo-default")
+    );
 
     // Verify precedence: AH_HOME should win over base_config_dir (which contains repo/user/system configs)
     let storage_dir = credentials_config.storage_dir().unwrap();
@@ -492,6 +592,7 @@ async fn test_full_config_precedence_system_user_repo_ah_home() {
         proxy_auto_switch: false,
         codex: Default::default(),
         entitlement: Default::default(),
+        minting: Default::default(),
         base_config_dir: credentials_config.base_config_dir,
         ah_home_override: None,
     };

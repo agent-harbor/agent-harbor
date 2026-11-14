@@ -1,0 +1,23 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-badge-attribution"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Agent Harbor session Git, pull-request and workspace-inventory attribution for public telemetry badges: blinded repository fingerprints, start..end and command-trace commit attribution, forge CLI reference parsing"
+
+[dependencies]
+ah-process-output = { workspace = true }
+ah-rest-api-contract = { workspace = true }
+chrono = { workspace = true }
+regex = "1"
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+tempfile = { workspace = true }

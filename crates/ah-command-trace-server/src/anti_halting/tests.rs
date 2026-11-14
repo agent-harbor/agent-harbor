@@ -7,6 +7,7 @@
 //! including event emission, feedback generation, and detector integration.
 
 use super::*;
+use ah_process_output::ReliableOutput;
 use std::fs::File;
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -828,6 +829,82 @@ fn test_output_truncation_feedback() {
     }
 }
 
+/// The output a live session was printing when the guard's analysis panicked
+/// on its em dash and aborted `ah` with the agent (2026-10-31).
+const EM_DASH_OUTPUT: &[u8] =
+    "> issuer — under `services.isonim-web.*`. The two can run on one machine and\n".as_bytes();
+
+/// A panic in the guard's analysis when a command ends (where the analysis
+/// runs) costs only the guard's report: the stop succeeds with a byte-count
+/// summary and the monitor goes on monitoring the next command.
+#[test]
+fn a_panic_in_the_output_analysis_does_not_end_the_session() {
+    use super::monitor::guard_panic_injection;
+
+    let mut log = TestLog::new("a_panic_in_the_output_analysis_does_not_end_the_session");
+    let mut monitor = AntiHaltingMonitor::new(AntiHaltingConfig::default());
+    monitor.start_command(12345, "cat notes.md").expect("start");
+    let taken = monitor.process_output(EM_DASH_OUTPUT);
+    log.line(format!("process_output: {taken:?}"));
+    assert!(matches!(taken, Ok(None)), "{log}");
+
+    guard_panic_injection::arm("summarising");
+    let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        monitor.stop_command(Some(0))
+    }));
+    log.line(format!("stop_command: {stopped:?}"));
+    let summary = match stopped {
+        Ok(Ok(summary)) => summary,
+        other => panic!("the stop survives the analysis panic, got {other:?}: {log}"),
+    };
+    assert_eq!(summary.total_bytes, EM_DASH_OUTPUT.len(), "{log}");
+    assert!(!monitor.is_monitoring(), "{log}");
+
+    // The next command gets a guard of its own, which works.
+    monitor.start_command(12346, "cat notes.md").expect("restart");
+    assert!(
+        matches!(monitor.process_output(EM_DASH_OUTPUT), Ok(None)),
+        "{log}"
+    );
+    let summary = monitor.stop_command(Some(0)).expect("stop");
+    assert_eq!(summary.head_lines.len(), 1, "{log}");
+}
+
+/// A panic while the guard takes a chunk retires the guard for that command
+/// (logged once) instead of propagating: the chunk is still counted, later
+/// chunks skip the guard, and the command stays monitored.
+#[test]
+fn a_panic_while_the_guard_takes_a_chunk_retires_only_the_guard() {
+    use super::monitor::guard_panic_injection;
+
+    let mut log = TestLog::new("a_panic_while_the_guard_takes_a_chunk_retires_only_the_guard");
+    let mut monitor = AntiHaltingMonitor::new(AntiHaltingConfig::default());
+    monitor.start_command(12345, "cat notes.md").expect("start");
+
+    guard_panic_injection::arm("taking a chunk");
+    let taken = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        monitor.process_output(EM_DASH_OUTPUT)
+    }));
+    log.line(format!("first chunk: {taken:?}"));
+    assert!(
+        matches!(taken, Ok(Ok(None))),
+        "the chunk survives the panic: {log}"
+    );
+    assert!(monitor.is_monitoring(), "{log}");
+
+    let taken = monitor.process_output(EM_DASH_OUTPUT);
+    log.line(format!("second chunk: {taken:?}"));
+    assert!(matches!(taken, Ok(None)), "{log}");
+
+    let summary = monitor.stop_command(Some(0)).expect("stop");
+    log.line(format!("summary: {summary:?}"));
+    assert_eq!(summary.total_bytes, 2 * EM_DASH_OUTPUT.len(), "{log}");
+    assert!(
+        summary.head_lines.is_empty(),
+        "the retired guard reported nothing: {log}"
+    );
+}
+
 /// Test feedback from classification.
 #[test]
 fn test_feedback_from_classification() {
@@ -996,7 +1073,8 @@ fn drain_ladder(
     events
 }
 
-/// Every regular file under `root`, recursively.
+/// Every regular file under `root`, recursively, but the evidence
+/// directory's own `.gitignore`.
 fn walk_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut files = Vec::new();
     let mut pending = vec![root.to_path_buf()];
@@ -1005,7 +1083,7 @@ fn walk_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
             let path = entry.path();
             if path.is_dir() {
                 pending.push(path);
-            } else {
+            } else if path != root.join(".gitignore") {
                 files.push(path);
             }
         }
@@ -1105,6 +1183,131 @@ fn test_an_unpersistable_bundle_still_concludes_without_a_reference() {
         drain_ladder(&mut ladder),
         vec![LadderEvent::Concluded(conclusion)]
     );
+}
+
+/// Run `git` in `dir` with no system or user configuration, logging the
+/// invocation and its output to `log`; returns stdout and the exit status.
+fn isolated_git(log: &mut TestLog, dir: &std::path::Path, args: &[&str]) -> (String, bool) {
+    let output = Command::new("git")
+        .args(["-c", "core.hooksPath=/dev/null"])
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+        .env("GIT_COMMITTER_NAME", "test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .reliable_output()
+        .expect("run git");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    log.line(format!(
+        "$ git {} (in {})\n{stdout}{}",
+        args.join(" "),
+        dir.display(),
+        String::from_utf8_lossy(&output.stderr)
+    ));
+    (stdout, output.status.success())
+}
+
+/// Conclude a stall whose evidence directory is `working_copy/.ah/diagnostics`
+/// and return the persisted bundle's path.
+fn conclude_into(working_copy: &std::path::Path) -> PathBuf {
+    use ah_hang_diag::{Classification, HangEvidenceBundle};
+
+    let evidence_dir = working_copy.join(DEFAULT_EVIDENCE_DIR);
+    let (mut monitor, _ladder) =
+        monitor_with_ladder(AntiHaltingConfig::default().with_evidence_dir(&evidence_dir));
+    monitor.start_command(31, "npm init").expect("start");
+    let conclusion = monitor
+        .conclude_stall(HangEvidenceBundle::new(31, Classification::unknown()))
+        .expect("conclude");
+    conclusion.bundle_path.expect("the bundle was persisted")
+}
+
+/// A bundle persisted into a Git working copy never shows in `git status`
+/// and so is never committed — in an ordinary checkout and in a linked
+/// worktree — while the rest of `.ah/` (the repository's own configuration)
+/// stays visible to Git (`specs/Agent-Anti-Halting.md` § "Configuration").
+#[test]
+fn test_a_bundle_persisted_into_a_working_copy_is_kept_out_of_git() {
+    let mut log = TestLog::new("bundle_kept_out_of_git");
+    let root = tempfile::tempdir().expect("tempdir");
+    let repo = root.path().join("repo");
+    std::fs::create_dir_all(repo.join(".ah")).expect("create .ah");
+    std::fs::write(repo.join(".ah/config.toml"), "[anti_halting]\n").expect("write config");
+    let (_, ok) = isolated_git(&mut log, &repo, &["init", "-q", "-b", "main"]);
+    assert!(ok, "git init: {log}");
+    let (_, ok) = isolated_git(&mut log, &repo, &["add", ".ah/config.toml"]);
+    assert!(ok, "git add: {log}");
+    let (_, ok) = isolated_git(&mut log, &repo, &["commit", "-q", "-m", "config"]);
+    assert!(ok, "git commit: {log}");
+    let linked = root.path().join("linked");
+    let linked_arg = linked.to_str().expect("utf-8 path");
+    let (_, ok) = isolated_git(
+        &mut log,
+        &repo,
+        &["worktree", "add", "-q", "-b", "side", linked_arg],
+    );
+    assert!(ok, "git worktree add: {log}");
+
+    for working_copy in [&repo, &linked] {
+        // An untracked file elsewhere in `.ah/` must stay visible.
+        std::fs::write(working_copy.join(".ah/notes.toml"), "x = 1\n").expect("write notes");
+        let bundle = conclude_into(working_copy);
+        assert!(
+            bundle.starts_with(working_copy) && bundle.is_file(),
+            "the bundle is in the working copy: {bundle:?}"
+        );
+
+        let (status, ok) = isolated_git(
+            &mut log,
+            working_copy,
+            &["status", "--porcelain", "--untracked-files=all"],
+        );
+        assert!(ok, "git status: {log}");
+        assert_eq!(
+            status.lines().collect::<Vec<_>>(),
+            vec!["?? .ah/notes.toml"],
+            "only the user's own untracked file is reported, never the bundle \
+             ({}): {log}",
+            working_copy.display()
+        );
+        let (ignored, _) = isolated_git(
+            &mut log,
+            working_copy,
+            &[
+                "status",
+                "--porcelain",
+                "--ignored",
+                "--untracked-files=all",
+            ],
+        );
+        let ignored: Vec<_> = ignored.lines().filter(|line| line.starts_with("!! ")).collect();
+        assert!(
+            !ignored.is_empty()
+                && ignored.iter().all(|line| line.starts_with("!! .ah/diagnostics/")),
+            "the evidence directory, and nothing else of .ah/, is ignored: {log}"
+        );
+        let (_, config_ignored) = isolated_git(
+            &mut log,
+            working_copy,
+            &["check-ignore", "-q", ".ah/config.toml"],
+        );
+        assert!(!config_ignored, ".ah/config.toml is not ignored: {log}");
+        // Adding everything stages nothing of the evidence directory.
+        let (_, ok) = isolated_git(&mut log, working_copy, &["add", "-A"]);
+        assert!(ok, "git add -A: {log}");
+        let (staged, _) =
+            isolated_git(&mut log, working_copy, &["diff", "--cached", "--name-only"]);
+        assert_eq!(
+            staged.lines().collect::<Vec<_>>(),
+            vec![".ah/notes.toml"],
+            "git add -A stages no evidence: {log}"
+        );
+    }
 }
 
 /// The ladder exhausting its extensions is the monitor's conclusion: the
@@ -1575,6 +1778,49 @@ fn test_a_progressing_command_gets_its_deadline_extended() {
     );
     monitor.start_command(fixture.pid(), "curl -O big.bin").expect("start");
     drain_ladder(&mut ladder);
+
+    // Progress, to the engine, is an observed file write
+    // (`RecoveryAction::shows_progress`: a written file, or a clean exit).
+    // `progress_download` signals READY *before* it creates its download
+    // file, then writes 4 KiB every 50 ms, so `spawn_ready` returning means
+    // nothing has been written yet. Sleeping 150 ms assumed a write had
+    // landed by then; on a loaded x86_64-linux shard it had not, the engine's
+    // verdict was "stalled", and the first decisive action -- the one
+    // `check_until_decided` stops at -- was `Kill` (run 41657925477).
+    //
+    // So wait for the writing itself. Two increases in the file's length mean
+    // the fixture is actively writing at the moment the check runs, which is
+    // the precondition this test's name states and the only thing that makes
+    // a progress verdict meaningful.
+    let download = std::env::temp_dir()
+        .join(format!("download_fixture_{}", fixture.pid()))
+        .join("downloaded_file.bin");
+    let writing = {
+        let until = Instant::now() + Duration::from_secs(15);
+        let mut last = 0u64;
+        let mut increases = 0;
+        loop {
+            if let Ok(len) = std::fs::metadata(&download).map(|m| m.len()) {
+                if len > last {
+                    last = len;
+                    increases += 1;
+                }
+            }
+            if increases >= 2 {
+                break true;
+            }
+            if Instant::now() >= until {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    assert!(
+        writing,
+        "the fixture must be writing before a progress verdict means anything: {}",
+        download.display()
+    );
+    // Past the deadline, so the next check diagnoses rather than waits.
     std::thread::sleep(Duration::from_millis(150));
 
     let results = check_until_decided(&mut monitor, Duration::from_secs(20));
@@ -2576,7 +2822,7 @@ async fn test_auto_background_block_and_containment_without_a_transport() {
         loop {
             let alive = std::process::Command::new("/bin/ps")
                 .args(["-o", "stat=", "-p", &pid.to_string()])
-                .output()
+                .reliable_output()
                 .map(|o| {
                     let s = String::from_utf8_lossy(&o.stdout);
                     let s = s.trim();

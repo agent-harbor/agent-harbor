@@ -44,9 +44,20 @@
     =ReceivedSignal { signal: 15, origin: Unknown, sender: 0 }= where it
     expected =origin: Sent, sender: <own pid>=. The test was not landed, so
     that it would not encode either reading before the owner decides.
-  - Not measured: what =si_code= and =si_pid= a terminal-generated signal
-    (Ctrl-C, hangup) carries on Darwin. Whether =si_pid > 0= alone tells a
-    =kill(2)= from a kernel signal depends on it.
+  - Measured on 2026-11-13 (m1, Darwin 25.5): what =si_code= and =si_pid=
+    a terminal-generated signal carries. A C probe with =SA_SIGINFO=
+    handlers ran as the session leader of a pseudo-terminal that a Python
+    driver held (=pty.fork=). A =^C= written to the terminal arrived as
+    =SIGINT= with =si_code=0= and =si_pid= the driver's pid (the process
+    that wrote it). Closing the terminal's master arrived as =SIGHUP= with
+    =si_code=0= and =si_pid= the driver's pid. A member of the leader's
+    foreground group got no =SIGHUP= while the leader lived. It got one
+    when the leader exited, from the leader's pid. So =si_pid > 0= does not
+    tell a =kill(2)= from a terminal's signal on Darwin: all three arrive
+    as =si_code= 0 with a sender's pid. What it can still tell is *which*
+    sender, which is enough to recognise the supervisor named in
+    =AH_TREE_SIGNAL_SENDER=. =ah_proc_contain::walk::darwin_command_received_forwarded_signal=
+    reads it that way.
 
 * Suggested direction
 
@@ -62,6 +73,13 @@
   - e0ee160af, which fixed the macOS build break of the same comparison
     (=libc= defines no =SI_USER= for Apple targets) and so made this
     observable.
+  - eb4e391ce9 (=ah agent start= passes stops on on macOS) made the
+    adopted-row wait read =AH_TREE_SIGNAL_SENDER= through
+    =start::launch_tree_signal_sender=, because the environment is
+    scrubbed before that wait is prepared. Nothing tests that read: while
+    this issue stands, the macOS =siginfo_origin= never consults the
+    sender. The =TreeWide= test suggested above should drive it through
+    that wait.
 
 * Owner
 

@@ -221,7 +221,11 @@ impl ProxyProcess {
             url: format!("http://127.0.0.1:{port}"),
             stdout,
             _child: child,
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder()
+                // Local server on 127.0.0.1: bypass any ambient HTTP(S)_PROXY.
+                .no_proxy()
+                .build()
+                .expect("local test client"),
         }
     }
 
@@ -324,6 +328,9 @@ fn anthropic_provider(base_url: &str, credential: &str, alternates: Value) -> Va
         "base_url": base_url,
         "headers": {"authorization": format!("Bearer {credential}")},
         "auth_mode": "o_auth_subscription",
+        // The subscription path is the one under test; it runs only under
+        // the cloaking opt-in (ACS-M2, decision Q3).
+        "cloaking": true,
         "alternate_credentials": alternates,
     })
 }
@@ -854,6 +861,7 @@ impl Mitm {
             event_tx: None,
             request_shield_runtime: None,
             response_rehydrator: None,
+            telemetry: None,
             shield_event_tx: None,
             pattern_event_tx: None,
             allowlist: None,
@@ -869,6 +877,7 @@ impl Mitm {
                 ..AccountCacheCapture::default()
             },
             monitor_bootstrap: None,
+            spend_gate: None,
             notification_injector: None,
             task_tracker: None,
             collection_mode: None,
@@ -887,6 +896,9 @@ impl Mitm {
     /// an agent launched behind the MITM does.
     fn client(&self, host: &str, http1_only: bool) -> reqwest::Client {
         let builder = reqwest::Client::builder()
+            // Connect straight to the local listener: an ambient HTTPS_PROXY must
+            // not intercept the client.
+            .no_proxy()
             .use_rustls_tls()
             .tls_built_in_root_certs(false)
             .add_root_certificate(
@@ -1310,10 +1322,22 @@ async fn e2e_proxy_records_agent_usage_call_bodies() {
         ])
     );
 
-    // Anthropic: rolling_5h, weekly, weekly/opus, weekly/sonnet and the
-    // extra-usage balance ($20.00 monthly limit, $5.00 used).
-    let rows = wait_for_windows(&database, "claude:work-a", |rows| rows.len() >= 5).await;
-    assert_eq!(rows.len(), 5, "{rows:#?}");
+    // Anthropic: rolling_5h, weekly, weekly/opus, weekly/sonnet, the
+    // extra-usage balance ($20.00 monthly limit, $5.00 used) and the
+    // 5-hour-limit marker, `present` (AL48).
+    let rows = wait_for_windows(&database, "claude:work-a", |rows| rows.len() >= 6).await;
+    assert_eq!(rows.len(), 6, "{rows:#?}");
+    assert_eq!(
+        window(
+            &rows,
+            WindowKind::Other,
+            ah_account_limits::FIVE_HOUR_LIMIT_API_SCOPE
+        )
+        .values
+        .label
+        .as_deref(),
+        Some("present")
+    );
     for row in &rows {
         assert_body_provenance(row, "claude:work-a", "/api/oauth/usage");
         assert_eq!(row.values.limit_provider, LimitProvider::Anthropic);
@@ -1466,15 +1490,201 @@ async fn e2e_proxy_records_agent_usage_call_bodies() {
     assert_no_body_text_stored(&database);
 }
 
+/// AL27: Codex's own `wham/usage` call through the MITM listener records
+/// the account's banked resets (`rate_limit_reset_credits.available_count`)
+/// as the banked-reset row with `source = proxy_body`, beside the limits,
+/// from the one call the agent made. The recorder adds no request header:
+/// the provider receives no `x-openai-codex-luna-reserve` from a call that
+/// carried none, and the agent's own header, when it sends one, passes
+/// unchanged (the agent applies the reserve; the proxy only reads). A
+/// reshaped member records the limits and leaves the stored count alone.
+#[tokio::test]
+async fn e2e_al27_proxy_records_banked_resets_and_never_adds_the_reserve_header() {
+    use ah_account_limits::{RESET_CREDITS_SCOPE, RESET_CREDITS_UNIT};
+    use ah_cred_test_server::usage::{
+        UsageFixture, UsageReply, UsageScript, chatgpt_usage_body_with_reset_credits,
+    };
+    use ah_domain_types::AgentSoftware;
+
+    const CHATGPT_HOST: &str = "chatgpt.com";
+    const RESERVE_HEADER: &str = "x-openai-codex-luna-reserve";
+
+    let dir = TestDir::new("banked-resets");
+    let database = dir.path().join("daemon.sqlite");
+    let provider = Provider::start(InferenceScript::default()).await;
+    provider.state.set_usage_script(UsageScript::default().with(
+        UsageFixture::Chatgpt,
+        UsageReply::json(chatgpt_usage_body_with_reset_credits(
+            json!({"available_count": 3}),
+        )),
+    ));
+    let codex = Mitm::start(
+        dir.path(),
+        &provider.url,
+        &[CHATGPT_HOST],
+        AgentSoftware::Codex,
+        "work-b",
+        &database,
+    )
+    .await;
+    let codex_usage = |client: reqwest::Client, reserve: bool| async move {
+        let request = client
+            .get(format!("https://{CHATGPT_HOST}/backend-api/wham/usage"))
+            .bearer_auth(CREDENTIAL_USAGE_CODEX)
+            .header("chatgpt-account-id", "account-fixture-al27-0001");
+        let request = if reserve {
+            request.header(RESERVE_HEADER, "1")
+        } else {
+            request
+        };
+        request.send().await.expect("the Codex usage call through the MITM")
+    };
+    let reserve_sent = || {
+        provider
+            .state
+            .usage_request_headers(UsageFixture::Chatgpt)
+            .expect("the fixture recorded the call")
+            .iter()
+            .any(|header| header.name == RESERVE_HEADER)
+    };
+
+    let response = codex_usage(codex.client(CHATGPT_HOST, false), false).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.json::<Value>().await.expect("the body"),
+        chatgpt_usage_body_with_reset_credits(json!({"available_count": 3})),
+        "the agent receives the body unchanged"
+    );
+    assert!(!reserve_sent(), "the proxy added the reserve opt-in");
+    assert_eq!(
+        provider.state.usage_calls().get("chatgpt").copied(),
+        Some(1),
+        "no call of its own"
+    );
+    let rows = wait_for_windows(&database, "codex:work-b", |rows| rows.len() >= 5).await;
+    assert_eq!(rows.len(), 5, "{rows:#?}");
+    let banked = window(&rows, WindowKind::Credits, RESET_CREDITS_SCOPE);
+    assert_body_provenance(banked, "codex:work-b", "/backend-api/wham/usage");
+    assert_eq!(banked.values.limit_value, Some(3.0));
+    assert_eq!(banked.values.unit.as_deref(), Some(RESET_CREDITS_UNIT));
+    assert_eq!(banked.values.status, WindowStatus::Ok);
+
+    // The agent's own opt-in is the agent's: it passes unchanged.
+    assert_eq!(
+        codex_usage(codex.client(CHATGPT_HOST, false), true).await.status(),
+        200
+    );
+    assert!(reserve_sent(), "the agent's own header passes through");
+
+    // A reshaped member: the changed limits are recorded, the count stays.
+    let mut reshaped = chatgpt_usage_body_with_reset_credits(json!({"available_count": "3"}));
+    reshaped["rate_limit"]["primary_window"]["used_percent"] = json!(61);
+    provider.state.set_usage_script(
+        UsageScript::default().with(UsageFixture::Chatgpt, UsageReply::json(reshaped)),
+    );
+    assert_eq!(
+        codex_usage(codex.client(CHATGPT_HOST, false), false).await.status(),
+        200
+    );
+    let rows = wait_for_windows(&database, "codex:work-b", |rows| {
+        rows.iter().any(|row| {
+            row.values.window_kind == WindowKind::Rolling5h
+                && row.values.scope.is_empty()
+                && row.values.used_percent == Some(61.0)
+        })
+    })
+    .await;
+    assert_eq!(
+        window(&rows, WindowKind::Credits, RESET_CREDITS_SCOPE).values.limit_value,
+        Some(3.0),
+        "a reshaped member never overwrites the count"
+    );
+    assert_no_body_text_stored(&database);
+}
+
+/// AL27, Claude: Claude Code's own `/api/oauth/usage?at_wall=1&skip_spend=1`
+/// call through the MITM listener records the account's limit reset from
+/// the body's `juniper_tide` member (U: the Claude Code 2.1.300 bundle's
+/// layout) as the banked-reset row: 0 usable now, the next availability as
+/// its reset, `five_hour` cleared. Only the agent's one GET reaches the
+/// provider: the recorder makes no request of its own, so it never claims a
+/// reset (`POST …/reset_rate_limits`).
+#[tokio::test]
+async fn e2e_al27_proxy_records_a_claude_limit_reset_from_the_usage_body_and_claims_nothing() {
+    use ah_account_limits::RESET_CREDITS_SCOPE;
+    use ah_cred_test_server::usage::{
+        UsageFixture, UsageReply, UsageScript, anthropic_usage_body_with_limit_resets,
+    };
+    use ah_domain_types::AgentSoftware;
+
+    const ANTHROPIC_HOST: &str = "api.anthropic.com";
+    let dir = TestDir::new("claude-limit-reset");
+    let database = dir.path().join("daemon.sqlite");
+    let provider = Provider::start(InferenceScript::default()).await;
+    let body = anthropic_usage_body_with_limit_resets(
+        "juniper_tide",
+        json!({"eligible": true, "in_experiment": true, "arm": "reset",
+            "available": false, "next_available_at": "2026-10-28T09:00:00Z",
+            "resets_per_week": 1}),
+    );
+    provider.state.set_usage_script(
+        UsageScript::default().with(UsageFixture::Anthropic, UsageReply::json(body.clone())),
+    );
+    let claude = Mitm::start(
+        dir.path(),
+        &provider.url,
+        &[ANTHROPIC_HOST],
+        AgentSoftware::Claude,
+        "work-a",
+        &database,
+    )
+    .await;
+    let response = claude
+        .client(ANTHROPIC_HOST, true)
+        .get(format!(
+            "https://{ANTHROPIC_HOST}/api/oauth/usage?at_wall=1&skip_spend=1"
+        ))
+        .bearer_auth(CREDENTIAL_USAGE_CLAUDE)
+        .header("anthropic-beta", "oauth-2025-04-20")
+        .send()
+        .await
+        .expect("the Claude usage call through the MITM");
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.json::<Value>().await.expect("the body"), body);
+    let rows = wait_for_windows(&database, "claude:work-a", |rows| {
+        rows.iter().any(|row| row.values.scope == RESET_CREDITS_SCOPE)
+    })
+    .await;
+    let reset = window(&rows, WindowKind::Credits, RESET_CREDITS_SCOPE);
+    assert_body_provenance(reset, "claude:work-a", "/api/oauth/usage");
+    assert_eq!(reset.values.limit_value, Some(0.0));
+    assert_eq!(
+        reset.values.reset_at_ms,
+        Some(1_793_178_000_000),
+        "2026-10-28T09:00:00Z"
+    );
+    assert_eq!(reset.values.label.as_deref(), Some("five_hour"));
+    // The limits are read as before, and only the agent's call went out.
+    assert!(rows.iter().any(|row| row.values.window_kind == WindowKind::Rolling5h));
+    assert_eq!(
+        provider.state.usage_calls(),
+        BTreeMap::from([("anthropic".to_string(), 1)]),
+        "no request of the recorder's own (no claim)"
+    );
+    assert_no_body_text_stored(&database);
+}
+
 // ---------------------------------------------------------------------------
 // AL2b: a short `raw-tls-mitm-launch` session keeps its last write
 // ---------------------------------------------------------------------------
 
 /// The invented credential of the drained-launch account.
+#[cfg(unix)]
 const CREDENTIAL_WORK_DRAIN: &str = "invented-oauth-credential-work-drain";
 
 /// The exit code the stand-in agent ends with: the launch must report it as
 /// its own whatever the recorder does.
+#[cfg(unix)]
 const STAND_IN_EXIT_CODE: i32 = 7;
 
 /// The stand-in agent of the drained-launch test: one inference request to
@@ -1483,6 +1693,7 @@ const STAND_IN_EXIT_CODE: i32 = 7;
 /// `NODE_EXTRA_CA_CERTS`), then it writes the response's status line to
 /// `argv[1]` and exits at once with [`STAND_IN_EXIT_CODE`] — the shape of an
 /// operator's one-prompt `--non-interactive` session.
+#[cfg(unix)]
 const STAND_IN_AGENT_PY: &str = r#"
 import json, os, socket, ssl, sys, urllib.parse
 marker, token, code = sys.argv[1], sys.argv[2], int(sys.argv[3])
@@ -1520,6 +1731,7 @@ sys.exit(code)
 
 /// One real `llm-api-proxy raw-tls-mitm-launch` of the stand-in agent, with
 /// the limit recorder configured as `ah agent start` configures it (AL2b).
+#[cfg(unix)]
 struct DrainedLaunch {
     child: tokio::process::Child,
     /// Where the stand-in writes the status line of its one response, the
@@ -1527,6 +1739,7 @@ struct DrainedLaunch {
     marker: PathBuf,
 }
 
+#[cfg(unix)]
 impl DrainedLaunch {
     fn start(dir: &Path, provider_url: &str, database: &Path) -> Self {
         Self::start_with(
@@ -1627,8 +1840,10 @@ impl DrainedLaunch {
 /// Hold the daemon database's write lock (`BEGIN EXCLUSIVE`) until dropped
 /// or [`WriteLock::release`]d: the recorder's write then waits on
 /// `busy_timeout`, deterministically, for as long as the test chooses.
+#[cfg(unix)]
 struct WriteLock(Option<sqlx::SqliteConnection>);
 
+#[cfg(unix)]
 impl WriteLock {
     async fn take(database: &Path) -> Self {
         use sqlx::Connection as _;
@@ -1777,6 +1992,7 @@ async fn raw_mitm_launch_drains_the_last_limit_write_before_it_exits() {
 // ---------------------------------------------------------------------------
 
 /// The invented credential of the ingest account.
+#[cfg(unix)]
 const CREDENTIAL_WORK_INGEST: &str = "invented-oauth-credential-work-ingest";
 
 /// The daemon's own device id in the ingest test: the device a session

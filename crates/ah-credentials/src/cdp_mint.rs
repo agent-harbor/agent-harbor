@@ -182,6 +182,49 @@ impl BrowserLaunch {
             startup_timeout: Duration::from_secs(30),
         }
     }
+
+    /// The browser's command line, before the start page.
+    ///
+    /// No `--use-mock-keychain`. On macOS a Chromium keeps the key that
+    /// encrypts its cookies ("Chromium Safe Storage") in the login Keychain
+    /// unless that switch replaces it with a fixed mock key
+    /// (<https://source.chromium.org/chromium/chromium/src/+/main:components/os_crypt/sync/keychain_password_mac.mm>).
+    /// This browser opens the user's own profile in place, never a copy of it:
+    /// the managed Agent Browser Profile the enrollment browser
+    /// (`cdp_enrollment::ChromiumLaunch`) and `ah credentials login` also sign
+    /// in, or a `--profile-dir` a Chromium of the user's signed in. With a mock
+    /// key it could not decrypt the cookies those browsers wrote, so a
+    /// signed-in profile would look signed out, and the cookies it wrote would
+    /// in turn be unreadable to them. Tests that must keep a macOS Chromium
+    /// off the login Keychain pass the switch through `extra_args`
+    /// (`AH_MINT_BROWSER_ARGS`, `specs/CLI/credentials.md`).
+    pub(crate) fn args(&self) -> Vec<String> {
+        let mut args = vec![
+            // Port 0: Chromium picks a free port and binds it on loopback only
+            // (`--remote-debugging-address` is deliberately never passed).
+            "--remote-debugging-port=0".to_string(),
+            format!("--user-data-dir={}", self.user_data_dir.display()),
+            "--no-first-run".to_string(),
+            "--no-default-browser-check".to_string(),
+            // Linux: never prompt a keyring from here. The managed profile's
+            // imported cookies are stored without OS-keystore encryption.
+            // (The switch selects a Linux backend only; see above for macOS.)
+            "--password-store=basic".to_string(),
+            // Hermeticity: this browser is only here to drive one provider
+            // flow, so it must not sync, update components or phone home
+            // meanwhile.
+            "--disable-background-networking".to_string(),
+            "--disable-sync".to_string(),
+            "--disable-component-update".to_string(),
+            "--disable-default-apps".to_string(),
+            "--no-pings".to_string(),
+        ];
+        if self.headless {
+            args.push("--headless=new".to_string());
+        }
+        args.extend(self.extra_args.iter().cloned());
+        args
+    }
 }
 
 /// What to drive and how long to wait.
@@ -266,33 +309,7 @@ impl LaunchedBrowser {
             command.env_remove(name);
         }
         command
-            // Port 0: Chromium picks a free port and binds it on loopback only
-            // (`--remote-debugging-address` is deliberately never passed).
-            .arg("--remote-debugging-port=0")
-            .arg(format!(
-                "--user-data-dir={}",
-                options.user_data_dir.display()
-            ))
-            .arg("--no-first-run")
-            .arg("--no-default-browser-check")
-            // The managed profile's cookies are stored without OS-keystore
-            // encryption; never prompt a keychain/keyring from here.
-            .arg("--password-store=basic")
-            .arg("--use-mock-keychain")
-            // Hermeticity: this browser is only here to approve one consent page,
-            // so it must not sync, update components or phone home meanwhile.
-            .args([
-                "--disable-background-networking",
-                "--disable-sync",
-                "--disable-component-update",
-                "--disable-default-apps",
-                "--no-pings",
-            ]);
-        if options.headless {
-            command.arg("--headless=new");
-        }
-        command
-            .args(&options.extra_args)
+            .args(options.args())
             .arg("about:blank")
             // The browser must not share the caller's terminal: null streams
             // mean it can neither read keys nor change terminal modes.
@@ -856,7 +873,7 @@ pub async fn probe_organization(
         .header("anthropic-version", "2023-06-01")
         .header("anthropic-beta", "oauth-2025-04-20")
         .json(&json!({
-            "model": "claude-haiku-4-5",
+            "model": ah_domain_types::model_defaults::ANTHROPIC_PROBE,
             "max_tokens": 1,
             "messages": [{ "role": "user", "content": "ping" }],
         }))
@@ -889,6 +906,39 @@ mod tests {
     use super::*;
 
     const ORIGIN: &str = "http://claude.example.test:8080";
+
+    #[test]
+    fn production_launch_keeps_the_os_keychain_and_appends_the_extra_switches() {
+        let mut launch = BrowserLaunch::new(
+            PathBuf::from("/bin/chromium"),
+            PathBuf::from("/tmp/profile"),
+        );
+        let args = launch.args();
+        assert!(args.contains(&"--remote-debugging-port=0".to_string()));
+        assert!(args.contains(&"--user-data-dir=/tmp/profile".to_string()));
+        assert!(args.contains(&"--password-store=basic".to_string()));
+        // The profile is opened in place, so it must read the cookies the
+        // enrollment and login browsers wrote with the login Keychain's key
+        // on macOS: no mock keychain in production.
+        assert!(!args.contains(&"--use-mock-keychain".to_string()));
+        assert!(!args.iter().any(|a| a.starts_with("--headless")));
+
+        launch.headless = true;
+        launch.extra_args = vec![
+            "--use-mock-keychain".to_string(),
+            "--no-sandbox".to_string(),
+        ];
+        let args = launch.args();
+        assert!(args.contains(&"--headless=new".to_string()));
+        assert_eq!(
+            args[args.len() - 2..],
+            [
+                "--use-mock-keychain".to_string(),
+                "--no-sandbox".to_string()
+            ],
+            "a test's switches come from `extra_args`, last, so they can override"
+        );
+    }
 
     #[test]
     fn secret_environment_is_withheld_from_the_browser_and_the_rest_is_kept() {

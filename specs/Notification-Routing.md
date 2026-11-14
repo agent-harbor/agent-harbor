@@ -199,6 +199,9 @@ pub enum NotificationKind {
     ExecutorUnhealthy,
     QuotaExceeded,
     ResourceCleanupSuggested, // level-triggered: a resource is a prime cleanup candidate (see Task-Resource-Management.md)
+
+    // Inbox-driven
+    SessionCacheExpiring,     // a boosted inbox item's cache deadline is within inbox.notify-before (see Inbox-Prioritization.md)
 }
 
 pub enum Urgency {
@@ -659,6 +662,20 @@ Authorization: users may CRUD their own routes; tenant admins may CRUD
 tenant-scope routes; delegated-agent routes are CRUD-able by the AH user
 who owns the delegated agent (set on the `delegated_agents.created_by_ah_user_id`).
 
+These routes and the `/notifications` routes below sit behind the daemon's
+authentication layers like every other REST route: the data-auth layer
+refuses a session capability token on them, the tenant middleware resolves
+the caller, and an SDK token is held to the SDK route allowlist, which names
+none of them, on the main port and on the token-only session listener
+([Sensitive-Data-Sources § Daemon authentication as implemented](Sensitive-Data-Sources.md#daemon-authentication-as-implemented-sds5)).
+On a single-user daemon without REST authentication they keep the
+unauthenticated tenant-zero path that spec gives every route but the data
+endpoints, so a local caller may write a route. A route therefore never takes
+a person-answered notification out of the person's inbox: the router always
+delivers one to `webui_inbox` besides whatever its routes select (a sink a
+route adds gets it with the secret redacted; [Person-answered
+notifications](#requesthumanattention-js-api-automation-sources)).
+
 ### Notifications
 
 ```
@@ -681,7 +698,12 @@ correlation id the raising command printed, and `ah agent command reply <id>` as
 retrieval command — never the response itself
 ([Agent-Notification-Channel.md § 3](Agent-Notification-Channel.md#3-messages-addressed-to-this-agent)).
 When an awaiter consumed the response, the raising command hands the answer back
-itself, so no pointer is added. `manager_agent { session_id }` is excluded: the
+itself, so no pointer is added.
+
+`/acknowledge` moves a delivery to `acknowledged`, a terminal delivery state;
+on a person-answered notification it needs the person's UI credential like
+`/respond` and `/reassign`, and is otherwise refused (`403`, audited as
+`person_answer_acknowledge_refused`). `manager_agent { session_id }` is excluded: the
 suggestion path records the _target_ session there, not a session that raised anything.
 
 ### Sink Registry
@@ -766,6 +788,56 @@ The script awaits the promise; the host blocks the automation session
 until the response arrives (or `expires_in_secs` elapses, in which case
 the promise rejects). The session's TTL is paused while awaiting; it
 resumes counting once resolved.
+
+A host that is not the process serving `/respond` but shares its store
+(`ah browser run-script` publishing into the local daemon's database) cannot
+be woken by that process's in-memory awaiter. It publishes with the bridge's
+`request_human_attention_via_store` and waits with
+`await_response_in_store`, which reads the notification's state and its
+responded delivery from the store until it completes, expires (the row is
+then marked `Expired`), fails or is retracted. Such a host withdraws a
+request it stops waiting on (`retract_open_notification`: the parent moves to
+`retracted` and its open deliveries are superseded and `Sink::retract`ed, as
+in a source-initiated retraction above); a response to a `retracted`
+notification is refused like one to any other terminal notification (409),
+so a late answer never revives a withdrawn request. It may annotate the
+request after it completed with `set_payload_extra` (the browser handoff
+measurements of
+[Browser-Command.md § Handing the page to a person](Browser-Automation/Browser-Command.md#handing-the-page-to-a-person)).
+
+**Person-answered notifications.** A publisher can mark a notification as one
+only the person may answer (`RequestHumanAttentionOpts::answer_by_person`,
+stored as `payload.extras.answer_by = "person"` in the creating insert); the
+browser handoff does. Its `visual_handoff_url` is then the secret the
+person's answer is bound to. The ordinary response path (`record_response`,
+`record_level_triggered_response`, an inline sink response) refuses it with
+`PersonAnswerRequired`; `/respond` answers it only for a request carrying the
+person's UI credential (the GUI's `AhUiToken`, or the WebUI session cookie on
+a same-origin request), and otherwise answers `403` and audits the attempt.
+The person's answer (`record_person_answer`) writes
+`payload.extras.person_answer` (`proof`, `via`, `responder`, `at`) before the
+response, and the waiter checks the proof against its own copy of the URL
+(`verify_person_answer`). `GET /notifications[/{id}]` replaces the URL with a
+placeholder, and drops the proof, for a caller without the person's
+credential, and so does `/reassign`, which it refuses (`403`) without that
+credential, as it refuses `/acknowledge`. The router delivers such a
+notification to `webui_inbox` whatever its routes select, and with the URL
+redacted to every other sink (`notification_for_sink`; the chat-session and
+email sinks render a pointer to the signed-in inbox instead of the link).
+The waiter removes the URL from the store when it stops waiting
+(`scrub_person_answer_secret`).
+
+A host inside an agent session, where a sandbox hides the store, raises and
+follows the request through the daemon instead
+(`ah_notification_routing::session_handoff`, the `/api/v1/browser-handoffs`
+routes of
+[Browser-Command.md § From inside a sandbox](Browser-Automation/Browser-Command.md#handing-the-page-to-a-person)):
+the daemon builds the notification itself, always person-answered, and
+records the raising session (`payload.extras.raised_by_session`) and the
+SHA-256 of a broker key it answers once (`payload.extras.broker_key_digest`,
+dropped from every read); every later call about the request needs that key
+from that session. The threat model is in
+[Browser-Command.md § Handing the page to a person](Browser-Automation/Browser-Command.md#handing-the-page-to-a-person).
 
 The `visual_handoff_url` is generated by the host from the existing
 CDP-screencast / VNC infrastructure (see
@@ -1105,7 +1177,8 @@ prove.
     agents and read responses written by Notification Routing.
 11. `ah browser` script calling `await ah.requestHumanAttention(...)`
     blocks the automation session, surfaces a notification through the
-    user's configured route, resumes on response.
+    user's configured route, resumes on response; inside an agent session
+    it does so through the daemon without opening the store.
 12. A delegated agent's `DraftApproval` notification follows that
     agent's `approval_routing` rules, not the operator's user-scope
     rules.
@@ -1117,6 +1190,9 @@ prove.
 15. Idempotency: a publish with a repeated `idempotency_key` within the
     same tenant returns the existing Notification rather than creating
     a duplicate.
+16. A person-answered notification reaches `webui_inbox` whatever its
+    routes select, and `/acknowledge`, `/respond` and `/reassign` of it are
+    refused without the person's credential.
 
 ## Cross-References
 

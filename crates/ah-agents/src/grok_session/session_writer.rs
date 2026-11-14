@@ -6,6 +6,7 @@
 //! Generates `chat_history.jsonl` files from [`ObservedEventTimeline`] data for
 //! Agent Time Travel / session forking.
 
+use crate::session_writer_registry::WriterLoss;
 use ah_core::{
     AgentSessionWriter, AgentType, ObservedEventKind, ObservedEventTimeline, Result as AhResult,
     SessionFileContent, SessionMetadata,
@@ -110,6 +111,16 @@ pub struct GrokSessionWriter {
 }
 
 impl GrokSessionWriter {
+    /// What this writer loses of the history the model receives
+    /// ([`crate::session_writer_registry::production_writer_fidelity`]): it keeps thinking as a
+    /// reasoning entry and skips the observed side effects that map to no entry.
+    pub const HISTORY_LOSSES: &'static [WriterLoss] = &[
+        WriterLoss::FileModification,
+        WriterLoss::TerminalCommand,
+        WriterLoss::SubAgentBoundary,
+        WriterLoss::LlmRequest,
+    ];
+
     /// Create a new Grok session writer with the default system prompt.
     pub fn new() -> Self {
         Self {

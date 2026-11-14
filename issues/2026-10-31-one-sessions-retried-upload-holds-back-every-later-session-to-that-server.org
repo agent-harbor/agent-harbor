@@ -1,0 +1,41 @@
+#+TITLE: One session whose upload must be retried holds back every later session the daemon owes the same server
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-31
+  :observed_in: agent-harbor origin/agents d64b90934f (code reading; not observed on a fleet host)
+  :area: crates/ah-server/src/direct_upstream.rs (run_upload_worker, pay_session), crates/ah-rest-server/src/handlers/direct_sessions.rs (register_direct_session)
+  :END:
+
+* Observed
+
+  Found while investigating "of two sessions launched on the same host at
+  10:42Z, only one appeared on the hub" (fleet build 0.6.16). That report
+  did not reproduce: on the host both sessions' outboxes
+  (=<recordings>/<id>/upstream/hms.json=) hold acknowledged records (91 and
+  30) and the hub lists and shows both. Their hub rows were identical but for
+  the id (same agent, "Unknown task", started 12 ms apart; see
+  =issues/2026-10-31-the-hubs-record-of-a-direct-session-does-not-identify-it.org=),
+  which is the likely reason one was taken for the other.
+
+  Two defects on the same path could lose a session for real:
+
+  - =run_upload_worker= visits the owed sessions in id order and =break=s
+    the pass on the first =Pass::Retry=. A session whose own registration or
+    append keeps failing with a timeout or a =5xx= therefore stops every
+    session sorted after it from being registered with that server, for as
+    long as it keeps failing (the backoff grows to 30 s per pass).
+  - =register_direct_session= turns any error of the =sessions= insert (a
+    busy database, for one) into "a concurrent registration wrote the row
+    first"; when the follow-up lookup then finds no row it answers =409
+    session_conflict=, which the daemon treats as a refusal and records as
+    =abandoned=, so that session never reaches that server.
+
+* Expected
+
+  specs/Auto-Daemonization.md AD-AREQ1 and AD-AREQ5: every session reaches
+  every connected server, and one failure delays nothing else. A
+  session-specific failure should retry that session without holding back
+  the others, and a storage failure on the hub should be a =5xx= (retried),
+  not a =409=.

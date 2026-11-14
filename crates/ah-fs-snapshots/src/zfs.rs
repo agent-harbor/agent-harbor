@@ -17,6 +17,7 @@ use ah_local_db::{
     ResourceProvider as LedgerProvider, ZFS_STARTING_POINT_CANDIDATE_KIND,
     ZfsStartingPointClosureIdentity,
 };
+use ah_process_output::ReliableOutput;
 use std::collections::HashMap;
 use std::path::Component;
 use std::path::{Path, PathBuf};
@@ -159,7 +160,7 @@ fn query_zfs_space(client: &DaemonClient, target: &str) -> Option<(u64, u64)> {
         .args(["list", "-H", "-p", "-o", "used,referenced", target])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output();
+        .reliable_output();
     if let Ok(output) = &direct {
         if output.status.success() {
             if let Some(space) = parse_zfs_space_fields(&String::from_utf8_lossy(&output.stdout)) {
@@ -382,6 +383,109 @@ enum ZfsDaemonDatasetAccess {
     Denied(String),
 }
 
+/// The locally-set (`source` = `local`) `ah:owner` and `ah:lifecycle` of a
+/// dataset, `None` for a property that is unset or only inherited.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct LocalOwnership {
+    pub owner: Option<String>,
+    pub lifecycle: Option<String>,
+}
+
+/// Parse `zfs get -H -p -o property,value,source ah:owner,ah:lifecycle <ds>`.
+/// Only locally-set values count: an inherited `ah:owner` says nothing about
+/// whether *this* dataset is an Agent Harbor workspace.
+pub(crate) fn parse_local_ownership(output: &str) -> LocalOwnership {
+    let mut ownership = LocalOwnership::default();
+    for line in output.lines() {
+        let mut fields = line.split('\t');
+        let (Some(property), Some(value), Some(source)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if source.trim() != "local" || value.is_empty() || value == "-" {
+            continue;
+        }
+        match property {
+            "ah:owner" => ownership.owner = Some(value.to_string()),
+            "ah:lifecycle" => ownership.lifecycle = Some(value.to_string()),
+            _ => {}
+        }
+    }
+    ownership
+}
+
+/// Read [`LocalOwnership`] of `dataset` (an unprivileged `zfs get`).
+fn query_local_ownership(dataset: &str) -> Result<LocalOwnership> {
+    let output = std::process::Command::new("zfs")
+        .args([
+            "get",
+            "-H",
+            "-p",
+            "-o",
+            "property,value,source",
+            "ah:owner,ah:lifecycle",
+            dataset,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .reliable_output()?;
+    if !output.status.success() {
+        return Err(ah_fs_snapshots_traits::Error::provider(format!(
+            "could not read the Agent Harbor ownership of ZFS dataset '{dataset}': {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(parse_local_ownership(&String::from_utf8_lossy(
+        &output.stdout,
+    )))
+}
+
+/// Decide whether a retained snapshot of `dataset` may be taken for a
+/// workspace at `workspace`.
+///
+/// A ZFS snapshot always captures a whole dataset, and a retained one pins
+/// every block of it for its lease and beyond. Taken for a workspace that is
+/// only a subdirectory of a larger dataset — a repository in the user's home —
+/// it pins the user's entire home on every call
+/// (milestone HSL1, `milestones/2026-11-02-Host-Home-Snapshot-Leak.milestones.org`:
+/// 2.9 TB of `/home` snapshots filled a host). So it is taken only of a
+/// dataset the session owns:
+///
+/// - the workspace **is** the dataset's mount point (the dataset holds the
+///   workspace and nothing else the session did not choose), or
+/// - the dataset is an Agent Harbor workspace of this deployment: its
+///   `ah:owner` is `deployment` and it carries an `ah:lifecycle`, both set
+///   locally (a session clone or a branch).
+///
+/// Anything else is refused with an error naming the dataset and the ways out.
+/// `ownership` is only consulted when the first rule does not decide.
+pub(crate) fn retained_snapshot_scope(
+    workspace: &Path,
+    dataset: &str,
+    mountpoint: &Path,
+    deployment: &str,
+    ownership: impl FnOnce() -> Result<LocalOwnership>,
+) -> Result<()> {
+    let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    if canonical(workspace) == canonical(mountpoint) {
+        return Ok(());
+    }
+    let ownership = ownership()?;
+    if ownership.owner.as_deref() == Some(deployment) && ownership.lifecycle.is_some() {
+        return Ok(());
+    }
+    Err(ah_fs_snapshots_traits::Error::provider(format!(
+        "refusing to take a retained ZFS snapshot of dataset '{dataset}' (mounted at {}): the \
+         workspace {} is only a subdirectory of it, and the dataset is not an Agent Harbor \
+         workspace of this deployment. A snapshot would capture and pin the whole dataset, not \
+         the workspace. Run the session in an isolated working copy (--working-copy auto), give \
+         the workspace a ZFS dataset of its own, or use --fs-snapshots git",
+        mountpoint.display(),
+        workspace.display(),
+    )))
+}
+
 impl ZfsProvider {
     const DEFAULT_LEASE_TTL_SECS: u64 = 24 * 60 * 60;
 
@@ -469,6 +573,17 @@ impl ZfsProvider {
         let token = format!("zfs-retained-snapshot-{operation_id}");
         let (dataset, dataset_mountpoint) =
             self.get_dataset_and_mountpoint_for_path(&workspace.exec_path)?;
+        // Bound before anything is asked of the daemon: a retained snapshot
+        // pins the WHOLE dataset, so it is taken only of a dataset the session
+        // owns (`specs/FS-Snapshots/FS-Snapshots-Overview.md` § "What a
+        // retained ZFS snapshot may capture").
+        retained_snapshot_scope(
+            &workspace.exec_path,
+            &dataset,
+            &dataset_mountpoint,
+            &Self::resource_owner(),
+            || query_local_ownership(&dataset),
+        )?;
         self.daemon_client.validate_zfs_owned_protocol(&dataset).map_err(|error| {
             ah_fs_snapshots_traits::Error::provider(format!(
                 "ZFS daemon cannot perform owned operations on dataset '{dataset}': {error}"
@@ -1183,7 +1298,7 @@ impl ZfsProvider {
                 .arg(path)
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null())
-                .output()?;
+                .reliable_output()?;
 
             if linux_output.status.success() {
                 let name = String::from_utf8_lossy(&linux_output.stdout).trim().to_string();
@@ -1207,7 +1322,7 @@ impl ZfsProvider {
         let mount_output = std::process::Command::new("mount")
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
-            .output()?;
+            .reliable_output()?;
 
         if mount_output.status.success() {
             let mount_stdout = String::from_utf8_lossy(&mount_output.stdout);
@@ -1259,7 +1374,7 @@ impl ZfsProvider {
             .args(["list", "-H", "-o", "mountpoint"])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .output();
+            .reliable_output();
 
         if let Ok(output) = zfs_list {
             if output.status.success() {
@@ -1313,7 +1428,7 @@ impl ZfsProvider {
             .arg("mount")
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
-            .output()
+            .reliable_output()
             .map_err(|error| {
                 ah_fs_snapshots_traits::Error::provider(format!(
                     "Failed to query ZFS mounts: {error}"
@@ -1457,7 +1572,7 @@ impl ZfsProvider {
             .args(["mount"])
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
-            .output()?;
+            .reliable_output()?;
 
         if mount_output.status.success() {
             let mut candidates = Vec::new();
@@ -1498,7 +1613,7 @@ impl ZfsProvider {
             .args(["list", "-H", "-o", "name,mountpoint"])
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
-            .output()?;
+            .reliable_output()?;
 
         if !output.status.success() {
             return Err(ah_fs_snapshots_traits::Error::provider(
@@ -1623,7 +1738,7 @@ impl ZfsProvider {
         let mount_output = std::process::Command::new("mount")
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
-            .output()?;
+            .reliable_output()?;
 
         if mount_output.status.success() {
             let mount_stdout = String::from_utf8_lossy(&mount_output.stdout);
@@ -1997,7 +2112,7 @@ impl ZfsProvider {
             .args(["list", "-H", "-o", "name", "-t", "filesystem"])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .output()?;
+            .reliable_output()?;
 
         if !output.status.success() {
             return Err(ah_fs_snapshots_traits::Error::provider(
@@ -2023,7 +2138,7 @@ impl ZfsProvider {
                 .args(["get", "-H", "-o", "value", "mountpoint", dataset])
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
-                .output()?;
+                .reliable_output()?;
 
             if mountpoint_output.status.success() {
                 let mountpoint = String::from_utf8(mountpoint_output.stdout)
@@ -2234,7 +2349,7 @@ fn read_retained_child_identity(child: &str) -> anyhow::Result<(String, String)>
         ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
+        .reliable_output()
         .map_err(|error| anyhow::anyhow!("failed to read AH identity of {child}: {error}"))?;
     if !output.status.success() {
         anyhow::bail!(
@@ -2410,7 +2525,8 @@ fn zfs_cleanup_error_is_idempotent_absence(
         DaemonError::DaemonError(message) => crate::resource_provider::is_absent_error(message),
         DaemonError::ConnectionError(_)
         | DaemonError::CommunicationError(_)
-        | DaemonError::ProtocolError(_) => false,
+        | DaemonError::ProtocolError(_)
+        | DaemonError::RefusedUnderTest(_) => false,
     }
 }
 
@@ -3073,7 +3189,7 @@ impl ZfsProvider {
                 "used,referenced",
                 &snap.id,
             ])
-            .output();
+            .reliable_output();
 
         if let Ok(out) = &direct {
             if out.status.success() {
@@ -3148,7 +3264,7 @@ fn snapshot_out_of_space_hint(dataset: &str, error: &str) -> Option<String> {
             dataset,
         ])
         .stderr(std::process::Stdio::null())
-        .output()
+        .reliable_output()
         .ok()
         .filter(|output| output.status.success())?;
     let text = String::from_utf8_lossy(&output.stdout);
@@ -3249,7 +3365,7 @@ fn dataset_available_bytes(dataset: &str) -> Option<u64> {
     let output = std::process::Command::new("zfs")
         .args(["get", "-Hp", "-o", "value", "available", dataset])
         .stderr(std::process::Stdio::null())
-        .output()
+        .reliable_output()
         .ok()
         .filter(|output| output.status.success())?;
     String::from_utf8_lossy(&output.stdout).trim().parse::<u64>().ok()
@@ -3504,7 +3620,7 @@ mod tests {
             .path()
             .join("missing-daemon.sock");
         let provider = ZfsProvider {
-            daemon_client: DaemonClient::with_socket_path(unavailable_socket),
+            daemon_client: DaemonClient::for_fake_daemon(unavailable_socket),
             wait_out_busy_teardown: false,
         };
         let presence = provider.snapshot_presence(&snapshot);
@@ -4455,7 +4571,7 @@ mod tests {
             identity: identity.clone(),
         };
         let provider = ZfsProvider {
-            daemon_client: DaemonClient::with_socket_path(&socket)
+            daemon_client: DaemonClient::for_fake_daemon(&socket)
                 .with_io_timeout(std::time::Duration::from_secs(2)),
             wait_out_busy_teardown: false,
         };
@@ -5708,7 +5824,7 @@ tmpfs on /run type tmpfs (rw,nosuid,nodev,mode=755)
                 // The space figures share the same level budget, and their extra
                 // `zfs list` must not be paid for at info either.
                 log_zfs_space_before_destroy(
-                    &DaemonClient::with_socket_path("/nonexistent/ah-cost-logging.sock"),
+                    &DaemonClient::for_fake_daemon("/nonexistent/ah-cost-logging.sock"),
                     "ah_cost_pool/dataset@ah_snapshot_cost",
                 );
                 planned
@@ -5907,7 +6023,7 @@ tmpfs on /run type tmpfs (rw,nosuid,nodev,mode=755)
             // Diagnostics must not be able to change a teardown's outcome, so the
             // query has no error path of its own: an absent dataset, an absent
             // `zfs`, and an absent daemon all mean "no figure".
-            let client = DaemonClient::with_socket_path("/nonexistent/ah-cost-logging.sock");
+            let client = DaemonClient::for_fake_daemon("/nonexistent/ah-cost-logging.sock");
             let (measured, _events) =
                 capture_debug(|| query_zfs_space(&client, "ah_cost_pool_absent/dataset_absent"));
             assert_eq!(measured, None);
@@ -5919,7 +6035,7 @@ tmpfs on /run type tmpfs (rw,nosuid,nodev,mode=755)
         /// without a pool, a daemon, or root.
         fn unreachable_provider() -> ZfsProvider {
             ZfsProvider {
-                daemon_client: DaemonClient::with_socket_path(
+                daemon_client: DaemonClient::for_fake_daemon(
                     "/nonexistent/ah-cost-logging-provider.sock",
                 ),
                 wait_out_busy_teardown: false,
@@ -6209,5 +6325,88 @@ mod refreservation_hint_tests {
             refreservation_snapshot_hint("tank/home", 158 * GIB, 158 * GIB),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod retained_snapshot_scope_tests {
+    use super::{LocalOwnership, parse_local_ownership, retained_snapshot_scope};
+    use std::path::Path;
+
+    fn owned_by(owner: &str) -> LocalOwnership {
+        LocalOwnership {
+            owner: Some(owner.to_string()),
+            lifecycle: Some("ephemeral-workspace".to_string()),
+        }
+    }
+
+    /// The dataset's own mount point is the session's to snapshot; the
+    /// ownership properties are not even read.
+    #[test]
+    fn the_dataset_root_is_always_in_scope() {
+        retained_snapshot_scope(
+            Path::new("/zfs/ws"),
+            "tank/ws",
+            Path::new("/zfs/ws"),
+            "ah-local",
+            || panic!("ownership must not be consulted for the dataset root"),
+        )
+        .expect("the dataset root is owned by the session");
+    }
+
+    /// The leak: a repository inside the user's home dataset. Refused, and
+    /// the message names the dataset, its mount point and the ways out.
+    #[test]
+    fn a_subdirectory_of_a_foreign_dataset_is_refused() {
+        let error = retained_snapshot_scope(
+            Path::new("/home/user/src/repo"),
+            "zfs_root/root/home",
+            Path::new("/home"),
+            "ah-local",
+            || Ok(LocalOwnership::default()),
+        )
+        .expect_err("a home subdirectory must not pin the whole home dataset");
+        let message = error.to_string();
+        assert!(
+            message.contains("dataset 'zfs_root/root/home' (mounted at /home)"),
+            "{message}"
+        );
+        assert!(message.contains("--working-copy auto"), "{message}");
+        assert!(message.contains("--fs-snapshots git"), "{message}");
+    }
+
+    /// A subdirectory of an Agent Harbor workspace clone of this deployment
+    /// (a branch view's repository) is in scope; another deployment's clone,
+    /// or one without a lifecycle, is not.
+    #[test]
+    fn a_subdirectory_of_this_deployments_workspace_is_in_scope() {
+        let call = |ownership: LocalOwnership| {
+            retained_snapshot_scope(
+                Path::new("/zfs/ws-ah_branch_b/repo"),
+                "tank/ws-ah_branch_b",
+                Path::new("/zfs/ws-ah_branch_b"),
+                "ah-local",
+                move || Ok(ownership),
+            )
+        };
+        call(owned_by("ah-local")).expect("this deployment's workspace");
+        call(owned_by("other-deployment")).expect_err("another deployment's dataset");
+        call(LocalOwnership {
+            owner: Some("ah-local".to_string()),
+            lifecycle: None,
+        })
+        .expect_err("no AH lifecycle");
+    }
+
+    /// Only locally-set values count.
+    #[test]
+    fn inherited_ownership_does_not_count() {
+        let ownership = parse_local_ownership(
+            "ah:owner\tah-local\tinherited from tank\nah:lifecycle\tephemeral-workspace\tlocal\n",
+        );
+        assert_eq!(ownership.owner, None);
+        assert_eq!(ownership.lifecycle.as_deref(), Some("ephemeral-workspace"));
+        let ownership = parse_local_ownership("ah:owner\t-\t-\nah:lifecycle\t-\t-\n");
+        assert_eq!(ownership, LocalOwnership::default());
     }
 }

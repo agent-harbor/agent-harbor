@@ -1,0 +1,131 @@
+#+TITLE: A session launched directly on a fleet host never reaches the fleet hub, so no other machine can list, show or attach to it
+
+* Issue
+  :PROPERTIES:
+  :status: in_progress
+  :recorded: 2026-10-27
+  :observed_in: agent-harbor, a fleet host running a release build with a healthy per-user daemon, enrolled in the fleet hub; queried from a Mac signed in to the same hub
+  :area: crates/ah-server/src/uploader.rs, crates/ah-server/src/recorder.rs (RecordingAggregator), crates/ah-cli/src/daemon/runtime.rs (resolve_daemon_remote_server, uploader wiring), crates/ah-rest-server/src/handlers/recording.rs (require_recording_session), crates/ah-rest-server/src/recording_upload_auth.rs, crates/ah-rest-server/src/handlers/sessions.rs (list_sessions), specs/Auto-Daemonization.md (Remote-mode integration), specs/Self-Hosted-Fleet.md §3.8
+  :milestone: milestones/2026-10-13-Self-Hosted-Fleet.milestones.org M20
+  :END:
+
+* Observed
+
+  On a fleet host, an interactive direct launch (=ah claude ...=; the same
+  holds for the host-home composition =ah claude --no-sandbox --working-copy
+  in-place --fs-snapshots disable --home-isolation host=) runs and registers
+  with the host's local daemon: =ah session list= and =ah session show= on
+  that host show it, including its "Awaiting input" state.
+
+  From a Mac signed in to the fleet hub:
+  - =ah session list --server <hub>= does not list it;
+  - =ah session show <id> --server <hub>= answers 404;
+  - =ah session attach <id>= says "No session <id> here or in your fleet"
+    (crates/ah-cli/src/session_attach_resolve.rs, =NoSuchSessionAnywhere=).
+
+  Nothing on the fleet host ever creates the session on the hub:
+
+  - The direct launcher registers the session with the local daemon only.
+    The daemon's recording aggregator forwards frames to an =AhrUploader=,
+    which only appends to an existing hub session
+    (=POST /api/v1/sessions/{id}/recording/append=); no code on this path
+    calls =POST /api/v1/sessions= or any other registration route.
+  - The hub refuses an append for a session it does not have:
+    =append_recording= calls =require_recording_session=, which answers
+    =SessionNotFound= (404). The uploader treats a 4xx as terminal and stops
+    upstreaming for that session.
+  - On a fleet host the executor's recording credential is scoped to a
+    session the hub placed on that executor (=authorize_recording_upload=
+    re-checks the hub's placement row), so a direct launch, which has no
+    placement, is refused there too.
+  - The daemon builds the uploader at all only when the user has an
+    =ah login= session for the resolved server (=resolve_daemon_remote_server=,
+    =access.renewal.is_some()=); an enrolled host with no interactive login
+    runs without one.
+  - The hub's =GET /api/v1/sessions= lists its own session store plus its own
+    recordings directory; it does not ask enrolled executors for their local
+    sessions.
+
+  So only sessions the hub created (=ah task= / =ah agent start= against the
+  hub, placed on an executor) are visible fleet-wide. This is not a
+  configuration gap: no setting makes a direct launch appear on the hub.
+
+* Expected
+
+  Specified, not implemented and not planned in any milestone:
+  - specs/Auto-Daemonization.md, Spawning model step 6: the daemon "(if a
+    remote server is configured) streams events upstream"; and
+    "Daemon as local proxy ..." item 5: "Foreground agents continue to report
+    locally; the daemon then re-emits their events to the appropriate remote
+    server."
+  - specs/Self-Hosted-Fleet.md §3.8: the desktop workstation "sees every
+    session in the fleet".
+  - specs/CLI/session.md, =ah session attach=: case 2, "A session on any
+    machine in your fleet", is reached through the server.
+
+  The M10 uploader (milestones/Auto-Daemonization.status.md, M10) was tested
+  against a mock server that accepts any session id, so the missing
+  registration step was never exercised. Federated-Remote-Daemon M2 covers
+  the hub-to-workstation lifecycle sync, which can only relay sessions the hub
+  already has. Fleet-Session-Archive covers post-hoc import of ended native
+  sessions, not live ones.
+
+  Proposed: when a direct launch registers with a daemon that has a fleet
+  enrollment (or a signed-in connected server), the daemon registers the
+  session on the hub (a hub-side session row attributed to the executor, so
+  the hub can mediate =AttachSessionTerminal= to it), with an upload
+  credential scoped to that session, and then streams its recording as it
+  does for a placed session. The owning campaign also decides whether this
+  is opt-out per launch and whether the launch's working directory and
+  prompt are disclosed to the hub.
+
+* Evidence
+
+  - specs/Auto-Daemonization.md:508 and :818 (the promised upstream re-emit).
+  - crates/ah-rest-server/src/handlers/recording.rs:76 and :143
+    (=require_recording_session=, 404 for an unknown session).
+  - crates/ah-server/src/uploader.rs header and =is_terminal_error= (4xx stops
+    the session's upload).
+  - crates/ah-cli/src/daemon/runtime.rs:401-427 (uploader only with an
+    =ah login= session) and :2484 (uploader wiring; no registration call).
+  - crates/ah-rest-server/src/recording_upload_auth.rs =authorize_recording_upload=
+    (placement check).
+  - crates/ah-rest-server/src/handlers/sessions.rs =list_sessions= (store plus
+    local recordings only).
+
+* Related
+
+  - milestones/2026-10-13-Self-Hosted-Fleet.milestones.org M20 (the fix).
+  - specs/Auto-Daemonization.md § Authoritative Requirements (AD-AREQ1 to
+    AD-AREQ5), § Daemon as local proxy and fleet connection broker (items 1,
+    5 and 6) and § AHR streaming upstream.
+  - specs/REST-Service/API.md =PUT /api/v1/sessions/{id}/direct=,
+    =GET /api/v1/daemon-channel=, =POST /api/v1/daemon-channel/{requestId}=.
+
+* Workaround
+
+  Start the work through the hub (=ah task= or =ah agent start= with
+  =--server <hub>= and the host as executor), or attach on the fleet host
+  itself (=ah session attach <id>= over SSH).
+
+* Resolution (in progress)
+
+  Decided by the operator (2026-10-27): a federated model in which the local
+  daemon holds one connection per upstream server, need not be live, and
+  handles disconnects gracefully — AD-AREQ1 to AD-AREQ5 of
+  specs/Auto-Daemonization.md. Implemented under Self-Hosted-Fleet M20:
+
+  - the daemon registers every session that reports to it with each enabled
+    =[servers.<name>]= entry (=PUT /api/v1/sessions/{id}/direct=, naming its
+    device id), uploads its =events.ahr= from the server's last acknowledged
+    record over the pool connection, and finalizes it; what is owed is
+    persisted beside the recording, so outages and daemon restarts lose
+    nothing. No =ah login= is needed: the catalog entry's API key file is the
+    credential (Self-Hosted-Fleet.md §3.5).
+  - an unknown-session answer re-registers the session (bounded); other
+    refusals end that session's upload.
+  - the hub serves list, show and logs from what was uploaded, and attach and
+    diff over the daemon's reverse stream (=GET /api/v1/daemon-channel=).
+  - the two open questions: the hub learns the agent, the times, the status
+    and the events only (no working directory, no prompt); a per-launch
+    opt-out stays open (no flag added).

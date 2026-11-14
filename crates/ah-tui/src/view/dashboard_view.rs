@@ -43,6 +43,7 @@ use crate::view::draft_card;
 use crate::view::header::render_agent_harbor_ascii_logo;
 use crate::view::{HitTestRegistry, Theme, ViewCache};
 use crate::view_model::AgentActivityRow;
+use crate::view_model::dashboard_inbox::{CardInboxView, WarmthTone, priority_chip};
 use crate::view_model::task_execution::{
     ArenaOutcome, ArenaSide, format_elapsed, format_time_breakdown, format_tokens,
 };
@@ -51,6 +52,7 @@ use crate::view_model::{
     DraftSaveState, TaskEntryViewModel, TaskExecutionFocusState, TaskExecutionViewModel,
 };
 use crate::view_model::{MouseAction, ViewModel};
+use ah_domain_types::SessionPriority;
 // (no ah_core items needed at module scope)
 use ah_domain_types::TaskState;
 use ratatui::{prelude::*, widgets::*};
@@ -129,6 +131,53 @@ fn render_header(
     render_agent_harbor_ascii_logo(frame, content_area, theme);
 }
 
+/// The "Limits" header button (milestone AL43; `specs/TUI-PRD.md`
+/// § Simplified Task-Centric Layout): the top-right corner of the dashboard,
+/// the header row beside the draft card's tab, with the key that opens the
+/// page. Drawn only when the dashboard has an account limits source, so a
+/// dashboard without one shows no button that would do nothing.
+fn render_limits_button(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    view_model: &ViewModel,
+    hit_registry: &mut HitTestRegistry<MouseAction>,
+    theme: &Theme,
+) {
+    if !view_model.account_limits_available() || area.height == 0 {
+        return;
+    }
+    let key = view_model
+        .settings
+        .keymap()
+        .get_bindings_display(crate::settings::KeyboardOperation::OpenAccountLimits)
+        .into_iter()
+        .next();
+    let label = match key {
+        Some(key) => format!(" Limits {key} "),
+        None => " Limits ".to_string(),
+    };
+    let width = label.width() as u16;
+    if area.width < width + 4 {
+        return;
+    }
+    let rect = Rect {
+        x: area.x + area.width - width - 2,
+        y: area.y,
+        width,
+        height: 1,
+    };
+    frame.render_widget(
+        Paragraph::new(label).style(
+            Style::default()
+                .fg(theme.primary)
+                .bg(theme.surface)
+                .add_modifier(Modifier::BOLD),
+        ),
+        rect,
+    );
+    hit_registry.register(rect, MouseAction::OpenAccountLimits);
+}
+
 /// Main rendering function - transforms ViewModel to Ratatui widgets
 #[allow(clippy::needless_borrow)]
 pub fn render(
@@ -170,6 +219,13 @@ pub fn render(
     // deep-link). Render it and return before the dashboard layout runs.
     if let Some(analytics) = view_model.analytics_screen.as_mut() {
         crate::view::analytics_view::render_analytics_screen(frame, analytics, size, theme);
+        return;
+    }
+
+    // AL43: the account limits page, when open, takes over the viewport the
+    // same way; it draws its last projection (the tick pumps it).
+    if let Some(page) = view_model.account_limits_page.as_ref() {
+        crate::account_limits::view::render_page(page.view(), size, frame.buffer_mut(), theme);
         return;
     }
 
@@ -244,6 +300,7 @@ pub fn render(
     // Render tasks (draft + filter bar + grid of existing tasks).
     let tasks_area = main_layout[1];
     render_tasks_grid(frame, tasks_area, view_model, cache, hit_registry, theme);
+    render_limits_button(frame, size, view_model, hit_registry, theme);
 
     // Render footer (only when no modal is open)
     if footer_y < size.height && view_model.modal_state == crate::view_model::ModalState::None {
@@ -740,8 +797,15 @@ fn render_tasks_grid(
             DashboardFocusState::ExistingTask(idx) if idx == task_idx
         );
 
-        let (hit_zones, task_state) =
-            render_compact_task_card(frame, rect, &card_guard, theme, is_selected);
+        let inbox_view = view_model.card_inbox_view(&card_guard);
+        let (hit_zones, task_state) = render_compact_task_card(
+            frame,
+            rect,
+            &card_guard,
+            inbox_view.as_ref(),
+            theme,
+            is_selected,
+        );
 
         // Keep mouse selection semantics consistent with ViewModel::perform_mouse_action:
         // index 0 selects the primary draft card; tasks are offset by +1.
@@ -843,6 +907,7 @@ fn render_compact_task_card(
     frame: &mut Frame<'_>,
     area: Rect,
     card: &TaskExecutionViewModel,
+    inbox: Option<&CardInboxView>,
     theme: &Theme,
     is_selected: bool,
 ) -> (TaskCardHitZones, TaskState) {
@@ -1086,6 +1151,25 @@ fn render_compact_task_card(
     let content_width = inner.width.saturating_sub(content_pad_x.saturating_mul(2));
     let content_height = inner.height.saturating_sub(content_pad_y.saturating_mul(2));
 
+    // A waiting session's card leads with why it is where it is in the inbox
+    // (`specs/Inbox-Prioritization.md` § "TUI dashboard"), on the row above
+    // its content, which a compact card otherwise leaves blank.
+    if let Some(inbox) = inbox.filter(|_| content_pad_y > 0 && content_width > 0) {
+        frame.render_widget(
+            Paragraph::new(truncate_to_width(
+                &inbox.explanation,
+                content_width as usize,
+            ))
+            .style(Style::default().fg(theme.text)),
+            Rect {
+                x: content_x,
+                y: inner.y,
+                width: content_width,
+                height: 1,
+            },
+        );
+    }
+
     let show_arena_metadata = !is_arena_card || content_height >= ARENA_MIN_CARD_HEIGHT;
     if show_arena_metadata {
         // Row 0: repo/branch
@@ -1115,6 +1199,15 @@ fn render_compact_task_card(
                     .style(status_style),
                 status_row,
             );
+            // A waiting session's priority chip and warmth indicator, at the
+            // row's right; the status keeps its place on the left.
+            if let Some(chips) = inbox.and_then(|inbox| inbox_chips_line(inbox, theme)) {
+                let chips_width = chips.width() as u16;
+                let status_width = UnicodeWidthStr::width(status_left.as_str()) as u16;
+                if status_width.saturating_add(chips_width).saturating_add(1) <= status_row.width {
+                    frame.render_widget(Paragraph::new(chips.right_aligned()), status_row);
+                }
+            }
         }
     }
 
@@ -1278,6 +1371,41 @@ fn render_compact_task_card(
     hit_zones.open_rect = bottom_hit_zones.open_rect;
     hit_zones.stop_rect = bottom_hit_zones.stop_rect;
     (hit_zones, state)
+}
+
+/// The priority chip (none for `normal`) and the compact warmth indicator of
+/// a waiting session's card, joined by " · "; `None` when it has neither.
+fn inbox_chips_line(inbox: &CardInboxView, theme: &Theme) -> Option<Line<'static>> {
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    if let Some((level, label)) = inbox
+        .priority
+        .and_then(|level| priority_chip(level).map(|label| (level, label)))
+    {
+        let color = match level {
+            SessionPriority::Urgent => theme.error,
+            SessionPriority::High => theme.warning,
+            SessionPriority::Normal | SessionPriority::Low => theme.muted,
+        };
+        spans.push(Span::styled(
+            label,
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        ));
+    }
+    if let Some(warmth) = &inbox.warmth {
+        if !spans.is_empty() {
+            spans.push(Span::styled(" · ", Style::default().fg(theme.muted)));
+        }
+        let color = match warmth.tone {
+            WarmthTone::Warm => theme.success,
+            WarmthTone::Expiring => theme.warning,
+            WarmthTone::Cold => theme.muted,
+        };
+        spans.push(Span::styled(
+            warmth.label.clone(),
+            Style::default().fg(color),
+        ));
+    }
+    (!spans.is_empty()).then(|| Line::from(spans))
 }
 
 /// Hit zones returned by arena task rendering — keep buttons for winner

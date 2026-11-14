@@ -10,6 +10,7 @@
 //!
 //! - `one_executor_serves_multiple_teams`
 //! - `command_dispatched_by_connection_owner`
+//! - `a_lease_with_no_svid_bound_is_never_delivered_to`
 //! - `gateway_failover_reconnect_reassign_redeliver`
 //! - `gateway_reconnect_storm`
 //! - `team_mutation_routes_to_owner`
@@ -65,6 +66,53 @@ async fn fresh_pool() -> (Database, AnyPool) {
 
 async fn register_node(pool: &AnyPool, node: &str) {
     ServerNodeStore::new(pool).register(node, "v1", "internal").await.unwrap();
+}
+
+/// Take `executor_id`'s gateway lease for organization `org` on `node` the way
+/// the access point does when it admits a connection
+/// (`access_point::handle_executor_connection`): bound to the serial of the
+/// SVID the executor presented, which is recorded as an active issuance first,
+/// as the enrollment service does.
+///
+/// A lease taken with the bare [`ExecutorGatewayStore::claim`] has no serial,
+/// which is the state of a *released* lease (`release` clears it). The command
+/// dispatcher's delivery re-check (Executor-Enrollment §3.1.1, "A live
+/// connection follows its SVID") rightly refuses to deliver to such a lease's
+/// executor: it closes the connection and requeues the command. A test that
+/// drains commands for an executor whose lease it took must therefore take it
+/// with the SVID binding, or it is testing a released connection.
+async fn claim_admitted_lease(
+    pool: &AnyPool,
+    executor_id: &str,
+    org: &str,
+    node: &str,
+) -> ah_local_db::GatewayClaim {
+    let serial = format!("serial-{executor_id}-{org}");
+    let svids = ah_local_db::IssuedSvidStore::new(pool);
+    if svids.get_by_serial(&serial).await.unwrap().is_none() {
+        let now = chrono::Utc::now().timestamp();
+        svids
+            .record_issued(&ah_local_db::IssuedSvidRow {
+                serial_hex: serial.clone(),
+                tenant: org.to_string(),
+                team_id: None,
+                owner_user_id: None,
+                project: None,
+                vm_id: executor_id.to_string(),
+                spiffe_id: format!("spiffe://test.fleet/executor/{executor_id}"),
+                issued_at: now - 1,
+                expires_at: now + 3_600,
+                revoked_at: None,
+                session: None,
+                managed: None,
+            })
+            .await
+            .expect("record the executor's SVID as the enrollment service does");
+    }
+    ExecutorGatewayStore::new(pool)
+        .claim_authorized(CELL, executor_id, org, node, 300, &serial)
+        .await
+        .expect("claim the executor's gateway lease bound to its SVID")
 }
 
 // ===========================================================================
@@ -614,6 +662,53 @@ async fn command_dispatched_by_connection_owner() {
     );
 }
 
+/// Executor-Enrollment §3.1.1 ("A live connection follows its SVID"): the
+/// dispatcher re-reads the SVID the executor's gateway lease is bound to before
+/// every delivery. A lease with no SVID bound is a released one (`release`
+/// clears the serial), so its connection is going: nothing is delivered over
+/// it, the connection is closed and the command stays queued for the
+/// executor's next admitted connection.
+///
+/// This pins the behaviour that made the M5 redelivery tests fail when they
+/// took their lease with the bare `claim`, which binds no SVID; they now take
+/// it as the access point does ([`claim_admitted_lease`]).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lease_with_no_svid_bound_is_never_delivered_to() {
+    let (_db, pool) = fresh_pool().await;
+    register_node(&pool, "gateway-unbound").await;
+    let executor_id = "exec-unbound";
+    let shard = shard_id_for("org", "session", "0");
+
+    let (presence, _t, _c, conn, exec_calls) = stand_up_executor(&pool, executor_id).await;
+    let claim = ExecutorGatewayStore::new(&pool)
+        .claim(CELL, executor_id, "org", "gateway-unbound", 300)
+        .await
+        .unwrap();
+    assert!(claim.claimed);
+    let store = CommandStore::new(&pool);
+    store
+        .enqueue(&mk_cmd("cmd-unbound", executor_id, &shard, 1, true))
+        .await
+        .unwrap();
+
+    command_dispatch_worker::drain_once(&pool, &presence, "gateway-unbound").await;
+
+    assert_eq!(
+        store.state_of("cmd-unbound").await.unwrap(),
+        Some(CommandState::Queued),
+        "the command is requeued for the executor's next admitted connection"
+    );
+    assert_eq!(
+        exec_calls.load(Ordering::SeqCst),
+        0,
+        "nothing is delivered over a connection whose lease binds no SVID"
+    );
+    assert!(
+        conn.close_reason().is_some(),
+        "the connection of a lease with no SVID bound is closed"
+    );
+}
+
 // ===========================================================================
 // 3. gateway_failover_reconnect_reassign_redeliver
 // ===========================================================================
@@ -637,7 +732,7 @@ async fn gateway_failover_reconnect_reassign_redeliver() {
 
     // The OLD gateway owns the connection and claims a command, then "dies"
     // mid-dispatch: the command is left claimed with an EXPIRED claim deadline.
-    let old_claim = gw.claim(CELL, executor_id, "org", "gateway-old", 300).await.unwrap();
+    let old_claim = claim_admitted_lease(&pool, executor_id, "org", "gateway-old").await;
     assert!(old_claim.claimed);
     store.enqueue(&mk_cmd("cmd-x", executor_id, &shard, 1, false)).await.unwrap();
     // Claim with a negative TTL to model a dead gateway whose claim has expired.
@@ -662,7 +757,7 @@ async fn gateway_failover_reconnect_reassign_redeliver() {
 
     // ---- STEP 2: gateway OWNERSHIP of the executor_id is REASSIGNED via the
     // leaderless lease claim by the new gateway. ----
-    let new_claim = gw.claim(CELL, executor_id, "org", "gateway-new", 300).await.unwrap();
+    let new_claim = claim_admitted_lease(&pool, executor_id, "org", "gateway-new").await;
     assert!(
         new_claim.claimed,
         "ownership reassigned to the new gateway via lease claim"
@@ -1222,6 +1317,7 @@ fn fenced_execute_agent(operation_id: &str, shard: &str, epoch: i64) -> FencedPu
             credential_reference: None,
             credential_projection: None,
             output_files: Vec::new(),
+            prompt_snapshot: None,
         },
     }
 }
@@ -1329,8 +1425,7 @@ async fn non_idempotent_exec_dispatch_crash_reports_outcome_unknown() {
     let executor_id = "exec-m5-ou";
     let (presence, _server_task, _client, _conn, _ec) = stand_up_executor(&pool, executor_id).await;
     let store = CommandStore::new(&pool);
-    let gw = ExecutorGatewayStore::new(&pool);
-    gw.claim(CELL, executor_id, "org", "gateway-m5", 300).await.unwrap();
+    claim_admitted_lease(&pool, executor_id, "org", "gateway-m5").await;
     let mut cmd = mk_cmd(command_id, executor_id, &shard, 1, false);
     cmd.payload = Some(r#"{"agent":"claude","prompt":"do the irreversible thing"}"#.to_string());
     store.enqueue(&cmd).await.unwrap();
@@ -1364,6 +1459,7 @@ async fn non_idempotent_exec_dispatch_crash_reports_outcome_unknown() {
 
 /// A fenced `ExecuteOperation` for `command_id` running `content` as a
 /// script in `cwd`.
+#[cfg(unix)]
 fn fenced_execute_operation(
     command_id: &str,
     shard: &str,
@@ -1396,12 +1492,15 @@ fn fenced_execute_operation(
                 cwd: cwd.display().to_string(),
                 timeout_seconds: Some(120),
                 sandbox: None,
+                credential_env: Vec::new(),
+                credential_reference: None,
             },
         ),
     }
 }
 
 /// How many times a program recorded a run in `marker` (one line per run).
+#[cfg(unix)]
 fn runs_in(marker: &std::path::Path) -> usize {
     std::fs::read_to_string(marker).map(|text| text.lines().count()).unwrap_or(0)
 }
@@ -1632,6 +1731,7 @@ fn fenced_resume_agent(command_id: &str, shard: &str) -> FencedPullRpcRequest {
             },
             prompt: "go on".to_string(),
             cwd: None,
+            prompt_snapshot: None,
         }),
     }
 }

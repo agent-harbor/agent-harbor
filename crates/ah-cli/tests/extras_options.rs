@@ -16,6 +16,7 @@
 //!   plaintext secret never lands in the config or the database — and
 //!   `--resolve` materializes it through the vault to the real credential value.
 
+use ah_process_output::ReliableOutput;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -72,7 +73,7 @@ fn run(ah_home: &Path, args: &[&str]) -> (bool, String, String) {
         .env("AH_HOME", ah_home)
         .env("AH_VAULT_PASSPHRASE", VAULT_PASSPHRASE)
         .args(args)
-        .output()
+        .reliable_output()
         .expect("run ah binary");
     (
         output.status.success(),
@@ -265,4 +266,107 @@ fn verify_cli_options_set_and_per_task_override() {
             path.display()
         );
     }
+}
+
+/// The `window` option of `repo-stats` stored at the organization scope of the
+/// SQLite database at `path`, read back from its `config_fragments` table (the
+/// fragment launches resolve), or `None` when that database holds none.
+fn stored_window(path: &Path) -> Option<String> {
+    if !path.exists() {
+        return None;
+    }
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let db = ah_local_db::Database::open_sqlite_path(path, &ah_local_db::PoolConfig::default())
+            .await
+            .expect("open the database");
+        // The `extensions` fragment of the organization scope, as the
+        // configuration layers read it (`config_fragments`, CFG3).
+        let documents: Vec<String> = sqlx::query_scalar(
+            "SELECT CAST(document AS TEXT) FROM config_fragments \
+             WHERE scope = 'org' AND scope_key = '' AND fragment_name = 'extensions'",
+        )
+        .fetch_all(db.pool())
+        .await
+        .unwrap_or_default();
+        documents.iter().find_map(|document| {
+            let document: Value = serde_json::from_str(document).ok()?;
+            document["extensions"]["repo-stats"]["options"]["window"]
+                .as_str()
+                .map(str::to_string)
+        })
+    })
+}
+
+/// A stored option reaches the database a launch reads: `--set` writes it into
+/// the daemon database (`AH_DAEMON_DB_PATH`, else `AH_HOME/daemon.sqlite`),
+/// which the REST server and `ah agent start` read their database layers from,
+/// and not into the CLI's own `state.db`, where no launch would ever see it.
+#[test]
+fn verify_cli_options_land_in_the_database_launches_read() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let ah_home = temp.path().join("ah-home");
+    fs::create_dir_all(&ah_home).unwrap();
+    write_extra_with_options(&ah_home.join("extras"), "repo-stats");
+
+    // Without `AH_DAEMON_DB_PATH`, which the test suite sets for every test
+    // (scripts/run-test-suite.sh), the daemon database is `AH_HOME`'s.
+    let output = Command::new(env!("CARGO_BIN_EXE_ah"))
+        .env("AH_HOME", &ah_home)
+        .env_remove("AH_DAEMON_DB_PATH")
+        .env("AH_VAULT_PASSPHRASE", VAULT_PASSPHRASE)
+        .args([
+            "extras",
+            "options",
+            "repo-stats",
+            "--set",
+            "window=90d",
+            "--scope",
+            "org",
+        ])
+        .reliable_output()
+        .expect("run ah binary");
+    assert!(
+        output.status.success(),
+        "set window should succeed; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        stored_window(&ah_home.join("daemon.sqlite")).as_deref(),
+        Some("90d"),
+        "the option is in the daemon database"
+    );
+    assert_eq!(
+        stored_window(&ah_home.join("state.db")),
+        None,
+        "the option is not in the CLI's own state.db"
+    );
+
+    // An explicit daemon database path is honoured as the server honours it.
+    let elsewhere = temp.path().join("server-db").join("daemon.sqlite");
+    fs::create_dir_all(elsewhere.parent().unwrap()).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_ah"))
+        .env("AH_HOME", &ah_home)
+        .env("AH_DAEMON_DB_PATH", &elsewhere)
+        .env("AH_VAULT_PASSPHRASE", VAULT_PASSPHRASE)
+        .args([
+            "extras",
+            "options",
+            "repo-stats",
+            "--set",
+            "window=7d",
+            "--scope",
+            "org",
+        ])
+        .reliable_output()
+        .expect("run ah binary");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(stored_window(&elsewhere).as_deref(), Some("7d"));
+    assert_eq!(
+        stored_window(&ah_home.join("daemon.sqlite")).as_deref(),
+        Some("90d")
+    );
 }

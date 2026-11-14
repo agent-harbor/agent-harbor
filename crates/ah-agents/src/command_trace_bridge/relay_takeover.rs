@@ -67,6 +67,14 @@ impl RelayTakeover {
         ]
     }
 
+    /// The relay binary the session's commands run as: the shim starts each
+    /// relay with this path as its `argv[0]` (`RELAY_PATH_ENV`), which is how
+    /// a process listing recognises one.
+    #[must_use]
+    pub fn relay_path(&self) -> &Path {
+        &self.relay
+    }
+
     /// The relayed commands running now (by pid).
     #[must_use]
     pub fn relayed_commands(&self) -> Vec<u32> {
@@ -162,4 +170,18 @@ pub fn find_relay_binary() -> Option<PathBuf> {
         .map(|dir| dir.join(RELAY_BINARY_NAME))
         .find(|candidate| candidate.is_file());
     found
+}
+
+#[cfg(all(test, unix))]
+mod supervisor_marker_tests {
+    /// The shim's exclusion of the command supervisor's re-execution
+    /// (`ah_command_trace_proto::command_relay::is_command_supervisor`) names the
+    /// same argument the supervisor is started with and the monitor recognises.
+    #[test]
+    fn the_supervisor_argument_is_the_one_the_shim_excludes() {
+        assert_eq!(
+            ah_command_trace_proto::command_relay::COMMAND_SUPERVISOR_ARGUMENT,
+            ah_proc_contain::command_supervisor::ARGUMENT
+        );
+    }
 }

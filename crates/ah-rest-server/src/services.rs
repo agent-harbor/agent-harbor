@@ -49,6 +49,7 @@ impl SessionService {
             phase: None,
             executive_summary: None,
             elapsed_ms: None,
+            origins: Vec::new(),
         })
     }
 
@@ -73,6 +74,7 @@ impl SessionService {
             items: sessions,
             next_page: None, // TODO: Implement pagination
             total: Some(total),
+            offset: None,
         })
     }
 

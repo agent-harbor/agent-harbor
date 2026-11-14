@@ -26,6 +26,10 @@
 //!    the placeholder (Q12), and the device token goes to the relay on a
 //!    named pipe ([`llm_api_proxy::remote::relay::create_credential_fifo`]),
 //!    never in an argument or an environment variable (Q6).
+//!    When the agent's measured switching strategy writes its native login
+//!    (`specs/3rd-Party-Agents/Credential-Switching-Shim.md`), the relay also
+//!    runs the session's credential shim ([`plan_credential_shim`]), with
+//!    its per-session key on the same pipe.
 //! 4. [`prepare_recorded_launch`] runs the same preparation for a recorded
 //!    launch before the recorder starts, so the recording's session metadata
 //!    names the proxy and the capture session (Q15); the inner launch joins
@@ -52,11 +56,14 @@ use ah_domain_types::AgentSoftware;
 pub use ah_tui::record::{RECORD_LLM_PROXY_ENV, RecordedLlmProxy};
 use anyhow::Context as _;
 
+use crate::connect_retry::ConnectRetry;
 use crate::llm_proxy_client::{CaptureSessionParams, RemoteProxyClient};
 use ah_credentials::held_placeholder::PlaceholderDescriptor;
 
+pub mod acp_bridge;
 pub mod guest;
 mod held_placeholder;
+pub mod usage_feed;
 
 /// A launch in remote mode: the proxy and its trust anchors, and the layered
 /// configuration they were read from. The configuration is kept because the
@@ -67,6 +74,13 @@ mod held_placeholder;
 pub struct RemoteLlmProxyLaunch {
     /// The remote proxy (Q5).
     pub proxy: RemoteLlmProxy,
+    /// The agent whose provider traffic the launch carries: the launched
+    /// agent, or for the ACP client the agent it bridges to (decision Q96).
+    /// The capture session, the proxy host's account, the placeholders and
+    /// the trust variables are this agent's.
+    served_agent: AgentSoftware,
+    /// For the ACP client, the bridged agent it was resolved from.
+    bridge: Option<acp_bridge::AcpBridge>,
     config: std::sync::Arc<crate::config::ConfigResult>,
     /// `llm-proxy.unserved-agents` (decision Q31).
     unserved: UnservedAgents,
@@ -80,6 +94,12 @@ pub struct RemoteLlmProxyLaunch {
     /// hint (decision Q34): a fork's inherited account, a resumed or migrated
     /// session's.
     associated_account: Option<String>,
+    /// The agent conversation the operator's passthrough arguments continue
+    /// (`--resume <id>`, with or without `--fork-session`; `codex exec
+    /// resume|fork <id>`), sent as `continues_native_session` so the proxy
+    /// keeps the conversation on the account that holds its prompt cache
+    /// (RAR-AREQ6, decision Q119).
+    continues_native_session: Option<String>,
     /// The account the proxy bound the capture session this launch opened
     /// to, with why (`selection_reason`).
     selected: Option<(String, Option<String>)>,
@@ -90,6 +110,11 @@ pub struct RemoteLlmProxyLaunch {
     /// address.
     #[cfg(target_os = "linux")]
     linux_sandbox_route: std::sync::OnceLock<LinuxSandboxRoute>,
+    /// The launch's one budget for retrying transient connection and name
+    /// resolution failures, drawn from by every call to the server and the
+    /// proxy and by the proxy host's lookup (decision Q103), so the latency
+    /// the retries add to the launch stays bounded.
+    connect_retry: ConnectRetry,
 }
 
 impl RemoteLlmProxyLaunch {
@@ -105,10 +130,64 @@ impl RemoteLlmProxyLaunch {
         self
     }
 
+    /// Name the agent conversation the launch continues (decision Q119),
+    /// read from its passthrough arguments
+    /// ([`continued_native_session`]).
+    pub fn with_continued_native_session(mut self, conversation: Option<String>) -> Self {
+        self.continues_native_session = conversation;
+        self
+    }
+
     /// The account the proxy bound the capture session this launch opened
     /// to (`None` when it joined a session opened elsewhere).
     pub fn selected_account(&self) -> Option<&str> {
         self.selected.as_ref().map(|(account, _)| account.as_str())
+    }
+
+    /// The OpenCode provider whose models the session must run (decision
+    /// Q106): the provider of the placeholder login of the capture session
+    /// this launch opened, or of the one it joins (as [`prepare_relay`] will
+    /// find it). Every OpenCode account carries one, a provider API key
+    /// included (Q106 as amended on 2026-11-02). `None` when the launch
+    /// serves another agent, when the session carries a login OpenCode
+    /// cannot use, or before a session is opened.
+    pub fn opencode_session_provider(&self) -> Option<String> {
+        if self.served_agent != AgentSoftware::Opencode || self.bridge.is_some() {
+            return None;
+        }
+        session_opencode_provider(
+            self.proxy.url.origin(),
+            self.opened.clone().or_else(joined_capture_session),
+        )
+    }
+
+    /// The agent whose provider traffic the launch carries, and whose
+    /// account the proxy host selects: for the ACP client, the bridged agent
+    /// (decision Q96), otherwise the launched agent.
+    pub fn served_agent(&self) -> AgentSoftware {
+        self.served_agent
+    }
+
+    /// The agent [`prepare_agent_command`] prepares for `launched`: for the
+    /// ACP client, the bridged agent it was resolved with (decision Q96);
+    /// otherwise `launched` itself. The ACP client without a resolved
+    /// bridge, or a bridge resolved for another launch, is refused, never
+    /// served under another agent's capture session.
+    fn served_agent_for(&self, launched: AgentSoftware) -> anyhow::Result<AgentSoftware> {
+        match (&self.bridge, launched) {
+            (Some(bridge), AgentSoftware::Acp) => Ok(bridge.agent),
+            (None, AgentSoftware::Acp) => anyhow::bail!(
+                "remote LLM proxy mode cannot launch the ACP client without the agent it bridges \
+                 to; the launch is refused rather than sent to the provider directly"
+            ),
+            (Some(bridge), other) => anyhow::bail!(
+                "remote LLM proxy mode was resolved for the ACP client bridged to `{}` but asked \
+                 to launch `{}`; the launch is refused",
+                bridge.command,
+                other.cli_arg()
+            ),
+            (None, other) => Ok(other),
+        }
     }
 }
 
@@ -221,8 +300,19 @@ impl RemoteLlmProxyLaunch {
         }
         let url = &self.proxy.url;
         let addresses: Vec<std::net::IpAddr> = if names_a_host(url) {
-            tokio::net::lookup_host((url.bare_host(), url.port()))
+            // A busy resolver (an mDNS responder answering `EBUSY` for a
+            // `.local` name) is retried within the launch's budget (Q103).
+            self.connect_retry
+                .run(
+                    &format!("resolve {}", url.bare_host()),
+                    || tokio::net::lookup_host((url.bare_host(), url.port())),
+                    crate::connect_retry::transient_lookup_failure,
+                )
                 .await
+                .map_err(|failed| {
+                    let note = failed.note();
+                    anyhow::anyhow!("{}{note}", failed.error)
+                })
                 .with_context(|| {
                     format!(
                         "resolve the remote LLM proxy's host {} on this host, to route the \
@@ -362,6 +452,48 @@ pub fn macos_seatbelt_refusal(sandboxed: bool, allow_network: bool) -> Option<St
     })
 }
 
+/// Why a remote-mode launch cannot run in the default Windows sandbox, if it
+/// cannot (decision Q97). The job-object launcher injects the interpose
+/// shim into the relay, the first process of the session tree, and without
+/// `--allow-network` its policy is `loopback_only`: the relay could listen
+/// for the agent but never reach the proxy, nor tunnel the agent's other
+/// hosts, and the shim's policy has no per-destination allowlist that could
+/// admit the proxy alone (`specs/Sandboxing/Local-Sandboxing-on-Windows.md`
+/// §7.1). Refusing up front replaces the relay's `502` with what to do.
+/// Platform-independent so it is tested everywhere; only the Windows launch
+/// calls it.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn windows_job_object_refusal(sandboxed: bool, allow_network: bool) -> Option<String> {
+    (sandboxed && !allow_network).then(|| {
+        "remote mode cannot run in the default Windows sandbox: its network policy without \
+         --allow-network admits the loopback only, so the device relay could not reach the \
+         remote LLM proxy, and the policy has no egress allowlist that could admit the proxy \
+         alone. Launch with --allow-network true (the sandbox then allows all network) or \
+         with --no-sandbox"
+            .to_string()
+    })
+}
+
+/// Why remote mode cannot serve `agent` on a native Windows device, if it
+/// cannot (decision Q97). An agent that verifies TLS only against the
+/// operating system's trust store (`agy`'s Go frontend: Go's platform
+/// verifier on Windows ignores `SSL_CERT_FILE`) would need the proxy's CA in
+/// the Windows certificate store, which neither a launch nor, today,
+/// installation puts there (RLP-AREQ2 covers macOS only). Every other agent
+/// takes the CA per process, as on Linux. `windows` is whether this is a
+/// Windows host; the launch passes `cfg!(windows)`.
+pub fn windows_agent_refusal(agent: AgentSoftware, windows: bool) -> Option<String> {
+    (windows && verifies_only_against_system_trust(agent)).then(|| {
+        format!(
+            "`{agent}` verifies TLS only against the Windows certificate store, and nothing on \
+             Windows makes the LLM proxy's CA trusted there yet (RLP-AREQ2 covers macOS only); \
+             the launch is refused rather than sent to the provider directly. List `{agent}` in \
+             llm-proxy.direct-agents to launch it with this device's own login",
+            agent = agent.cli_arg()
+        )
+    })
+}
+
 impl std::fmt::Debug for RemoteLlmProxyLaunch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RemoteLlmProxyLaunch")
@@ -377,9 +509,10 @@ impl std::fmt::Debug for RemoteLlmProxyLaunch {
 
 /// Agents remote mode refuses, and why.
 ///
-/// - The ACP client: it bridges to another agent whose own provider and
-///   credential the relay cannot name, and its socket-forwarding launch path
-///   starts the agent outside the relay.
+/// - The ACP client as itself: since decision Q96 it is served as the agent
+///   it bridges to ([`acp_bridge`]), resolved before this is asked, and its
+///   socket-forwarding launch path (which starts the agent outside the
+///   relay) is not taken in remote mode.
 /// - The browser-automation agents (`cloud-*`): they have no local agent
 ///   process whose provider traffic could be routed.
 ///
@@ -388,10 +521,12 @@ impl std::fmt::Debug for RemoteLlmProxyLaunch {
 /// settings, and [`require_system_trust`] checks that trust at launch.
 fn unsupported_agent_reason(agent: AgentSoftware) -> Option<&'static str> {
     match agent {
-        AgentSoftware::Acp => Some(
-            "the ACP client bridges to another agent whose provider traffic the relay cannot \
-             attribute",
-        ),
+        // Decision Q96: the ACP client is served as the agent it bridges to
+        // (`acp_bridge`), never as itself; `resolve_with` resolves that agent
+        // first, so this arm only refuses a launch that skipped it.
+        AgentSoftware::Acp => {
+            Some("the ACP client is served only as the agent it bridges to, and none was resolved")
+        }
         AgentSoftware::CloudCodex
         | AgentSoftware::CloudCopilot
         | AgentSoftware::CloudCursor
@@ -494,10 +629,15 @@ pub(crate) fn require_system_trust(
 /// `None` for an agent on this host. A guest is served by a guest relay on
 /// this host (RLP-AREQ5, decisions Q63-Q66, [`guest`]); a guest that cannot
 /// reach it, or an agent the guest cannot yet be given, is refused here.
+///
+/// `acp_agent_cmd` is the ACP client's bridged command (`--acp-agent-cmd`),
+/// which names the agent an `acp` launch is served as (decision Q96,
+/// [`acp_bridge`]); other agents ignore it.
 pub fn resolve_for_launch(
     cwd: Option<&Path>,
     llm_api_proxy_url: Option<&str>,
     agent: AgentSoftware,
+    acp_agent_cmd: Option<&str>,
     guest: Option<&guest::GuestNetwork>,
     announce: bool,
 ) -> anyhow::Result<Option<RemoteLlmProxyLaunch>> {
@@ -522,8 +662,8 @@ pub fn resolve_for_launch(
         }
     };
     let section = config.config.llm_proxy();
-    let proxy = match resolve_with(section, llm_api_proxy_url, agent)? {
-        Resolution::Remote(proxy) => Some(proxy),
+    let resolved = match resolve_with(section, llm_api_proxy_url, agent, acp_agent_cmd)? {
+        Resolution::Remote(proxy, bridge) => Some((proxy, bridge)),
         Resolution::Direct(note) => {
             if announce {
                 announce_direct_launch(&note);
@@ -532,7 +672,7 @@ pub fn resolve_for_launch(
         }
         Resolution::NotRemote => None,
     };
-    let Some(proxy) = proxy else {
+    let Some((proxy, bridge)) = resolved else {
         if let Some(source) = unresolved_llm_proxy_source(cwd, Some(&config)) {
             anyhow::bail!(
                 "{source} could not be loaded and may set [llm-proxy]; the launch is refused \
@@ -542,6 +682,16 @@ pub fn resolve_for_launch(
         }
         return Ok(None);
     };
+    refuse_bridge_in_guest(guest.is_some(), bridge.as_ref())?;
+    // Decision Q97: on a Windows host, an agent that trusts only the
+    // system's certificate store is refused before anything is opened. A
+    // guest's agent runs on Linux and is not this host's.
+    let served_agent = bridge.as_ref().map_or(agent, |bridge| bridge.agent);
+    if guest.is_none() {
+        if let Some(refusal) = windows_agent_refusal(served_agent, cfg!(windows)) {
+            anyhow::bail!(refusal);
+        }
+    }
     if let Some(network) = guest {
         let url = proxy.url.origin().to_string();
         network.require_reachable(&url)?;
@@ -554,15 +704,39 @@ pub fn resolve_for_launch(
     let unserved = section.map(|section| section.unserved_agents).unwrap_or_default();
     Ok(Some(RemoteLlmProxyLaunch {
         proxy,
+        served_agent,
+        bridge,
         config: std::sync::Arc::new(config),
         unserved,
         opened: None,
         llm_policy: None,
         associated_account: None,
+        continues_native_session: None,
         selected: None,
         #[cfg(target_os = "linux")]
         linux_sandbox_route: std::sync::OnceLock::new(),
+        connect_retry: ConnectRetry::new(),
     }))
+}
+
+/// Decision Q96: a devcontainer or VM guest's executor daemon builds the
+/// agent's launch itself, and its ACP client launch is not given the bridged
+/// agent's placeholders, so the ACP client is refused in a guest before the
+/// guest boots.
+fn refuse_bridge_in_guest(
+    in_guest: bool,
+    bridge: Option<&acp_bridge::AcpBridge>,
+) -> anyhow::Result<()> {
+    match bridge {
+        Some(bridge) if in_guest => anyhow::bail!(
+            "remote LLM proxy mode cannot yet serve the ACP client (bridged to `{}`) in a \
+             devcontainer or VM guest; the launch is refused rather than sent to the provider \
+             directly. Launch `ah {}` in the guest, or run the ACP client on this host",
+            bridge.command,
+            bridge.agent.cli_arg()
+        ),
+        _ => Ok(()),
+    }
 }
 
 /// Open the launch's capture session now, before the agent is prepared, so
@@ -584,11 +758,13 @@ pub fn resolve_for_launch(
 /// unchanged; it joins that session.
 pub async fn open_capture_session(
     mut launch: RemoteLlmProxyLaunch,
-    agent: AgentSoftware,
     session_id: Option<&str>,
     account: Option<&str>,
     announce: bool,
 ) -> anyhow::Result<Option<RemoteLlmProxyLaunch>> {
+    // The served agent: for the ACP client, the bridged one (decision Q96),
+    // whose account the proxy host selects and whose traffic it attributes.
+    let agent = launch.served_agent;
     let params = capture_params(
         &launch,
         agent,
@@ -603,10 +779,60 @@ pub async fn open_capture_session(
         return Ok(Some(launch));
     }
     let client = RemoteProxyClient::for_config(launch.proxy.clone(), &launch.config)
-        .context("prepare the remote LLM proxy client")?;
-    match client.prepare(&params).await {
+        .context("prepare the remote LLM proxy client")?
+        .with_connect_retry(launch.connect_retry.clone());
+    let mut params = params;
+    let mut prepared = client.prepare(&params).await;
+    // Decision Q119: a proxy host that predates `continues_native_session`
+    // refuses it as an unknown field, and opened nothing. The continuation
+    // is then opened without it, on whatever account that proxy selects:
+    // the launch loses the conversation's prompt cache, not its start.
+    if params.continues_native_session.is_some()
+        && prepared.as_ref().is_err_and(refused_as_invalid_request)
+    {
+        tracing::warn!(
+            component = "ah-cli",
+            operation = "remote_llm_proxy_capture_session",
+            proxy = %launch.proxy.url.origin(),
+            "the remote LLM proxy refused the capture-session request as invalid; it may \
+             predate decision Q119 and not take the conversation this launch continues, so the \
+             request is sent once more without it, and the launch may get another account \
+             than the one that holds the conversation's prompt cache"
+        );
+        params.continues_native_session = None;
+        // The relay's capture-session request (`prepare_relay`, its
+        // re-registration) is built from the launch again: it must be the
+        // request this proxy accepted.
+        launch.continues_native_session = None;
+        prepared = client.prepare(&params).await;
+    }
+    match prepared {
         Ok(prepared) => {
             let issued = prepared.capture_session;
+            log_capture_session_opened(launch.proxy.url.origin(), &issued);
+            // The issue's "say that it changes the account": a continuation
+            // the proxy did not bind by its conversation (no record yet, or
+            // the record's account is limited or no longer permitted) may
+            // start without the conversation's prompt cache.
+            if let Some(conversation) = params.continues_native_session.as_deref() {
+                let kept = matches!(
+                    issued.selection_reason.as_deref(),
+                    Some("native_session_affinity" | "session_affinity" | "named" | "only_account")
+                );
+                if !kept {
+                    tracing::warn!(
+                        component = "ah-cli",
+                        operation = "remote_llm_proxy_capture_session",
+                        native_session_id = %conversation,
+                        account = issued.account.as_deref().unwrap_or(""),
+                        selection_reason = issued.selection_reason.as_deref().unwrap_or(""),
+                        "the launch continues an agent conversation, but the remote LLM proxy \
+                         did not bind it to the account that served the conversation (none is \
+                         recorded, or that account cannot be used now): its prompt cache may \
+                         not be reused"
+                    );
+                }
+            }
             launch.selected =
                 issued.account.clone().map(|account| (account, issued.selection_reason.clone()));
             launch.opened = Some(RecordedLlmProxy {
@@ -618,6 +844,7 @@ pub async fn open_capture_session(
                     .map(serde_json::to_value)
                     .transpose()
                     .context("serialise the placeholder descriptor")?,
+                capture_request: Some(request_body(&params)?),
             });
             Ok(Some(launch))
         }
@@ -639,6 +866,61 @@ pub async fn open_capture_session(
     }
 }
 
+/// Refuses a remote-mode launch that chose an automatic strategy the proxy
+/// host does not serve.
+///
+/// The proxy host chooses the account of a remote-mode launch, and today it
+/// serves only the scored selection (`balanced`, with `auto` as its alias): the
+/// capture-session request has no `selection_strategy` and a host advertises no
+/// `selection_strategies` (`specs/Remote-LLM-Proxy-Account-Selection.md`
+/// ASTR-AREQ1, "How a strategy name travels"; the gap is recorded in
+/// `issues/2026-11-12-remote-proxy-hosts-serve-no-selection-strategies-so-a-launch-choice-of-highest-limit-or-round-robin-never-reaches-the-proxy.org`).
+/// `--accounts-strategy highest-limit` or `round-robin` would otherwise run on
+/// the scored selection's account without saying so, so the launch is refused
+/// naming the strategy and what the host serves, like the host's own
+/// `remote_proxy_unknown_strategy`. A named account (`--account`) is step 1 of
+/// the selection and takes no strategy, and `default` is the device's own
+/// prompting rule, which remote mode never runs.
+pub(crate) fn refuse_unserved_strategy(
+    strategy: Option<ah_credentials::SelectionStrategy>,
+    account: Option<&str>,
+) -> anyhow::Result<()> {
+    use ah_credentials::SelectionStrategy;
+    match strategy {
+        Some(unserved @ (SelectionStrategy::HighestLimit | SelectionStrategy::RoundRobin))
+            if account.is_none() =>
+        {
+            anyhow::bail!(
+                "remote_proxy_unknown_strategy: --accounts-strategy {} cannot be served by the                  remote LLM proxy host, which serves only: balanced (auto is its alias); name an                  account with --account or choose balanced",
+                unserved.as_cli_str()
+            )
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Log the account the proxy host bound the launch's capture session to, once,
+/// when the session is opened (`specs/Remote-LLM-Proxy-Account-Selection.md`
+/// § Affinity, the operator's log). The launch runs in this `ah` process, so
+/// the line lands in its log (`agent-harbor.log`); the proxy's journal has the
+/// matching `issued capture session` line under the same ids. The account's
+/// label and the ids only: the placeholder descriptor and the device token are
+/// never logged.
+fn log_capture_session_opened(proxy: &str, issued: &llm_api_proxy::remote::CaptureSessionIssued) {
+    tracing::info!(
+        target: "ah::agent::remote_llm_proxy",
+        ah_session_id = %issued.ah_session_id,
+        capture_session_id = %issued.capture_session_id,
+        agent = %issued.agent,
+        // A proxy that predates account selection names no account: the
+        // host's default serves the session.
+        account = %issued.account.as_deref().unwrap_or("<proxy host default>"),
+        selection_reason = %issued.selection_reason.as_deref().unwrap_or("unknown"),
+        proxy = %proxy,
+        "the remote LLM proxy bound the launch to an account"
+    );
+}
+
 /// What [`resolve_with`] decided for one launch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Resolution {
@@ -647,36 +929,70 @@ enum Resolution {
     /// Remote mode is on, but `llm-proxy.direct-agents` lists the agent
     /// (decision Q31): it launches directly. The line to print.
     Direct(String),
-    /// Remote mode.
-    Remote(RemoteLlmProxy),
+    /// Remote mode, with the ACP client's bridged agent (decision Q96).
+    Remote(RemoteLlmProxy, Option<acp_bridge::AcpBridge>),
 }
 
 /// [`resolve_for_launch`] over an already-loaded section, for tests.
+///
+/// For the ACP client (decision Q96) the bridged agent is resolved from
+/// `acp_agent_cmd` once remote mode is on: `direct-agents` listing `acp`
+/// or the bridged agent launches it directly; an unresolvable bridge, or
+/// one remote mode does not serve, is refused naming the command and the
+/// served set; otherwise the bridged agent's own refusals apply.
 fn resolve_with(
     section: Option<&ah_config_types::llm_proxy::LlmProxyConfig>,
     llm_api_proxy_url: Option<&str>,
     agent: AgentSoftware,
+    acp_agent_cmd: Option<&str>,
 ) -> anyhow::Result<Resolution> {
     let mode = select_llm_proxy_mode(section, llm_api_proxy_url)
         .context("the [llm-proxy] configuration or --llm-api-proxy-url is invalid")?;
     let LlmProxyMode::Remote(proxy) = mode else {
         return Ok(Resolution::NotRemote);
     };
+    let launches_directly =
+        |agent: AgentSoftware| section.is_some_and(|section| section.launches_directly(agent));
     // Decision Q31: a listed agent is not routed, so none of the refusals of
     // routed launches below applies to it.
-    if section.is_some_and(|section| section.launches_directly(agent)) {
+    if launches_directly(agent) {
         return Ok(Resolution::Direct(direct_agent_note(agent, &proxy)));
     }
-    if let Some(reason) = unsupported_agent_reason(agent) {
+    let bridge = match agent {
+        AgentSoftware::Acp => {
+            let bridge = acp_bridge::resolve(acp_agent_cmd).map_err(|refusal| {
+                anyhow::anyhow!(
+                    "remote LLM proxy mode ([llm-proxy] url {}) cannot launch the ACP client: {}. \
+                     The launch is refused rather than sent to the provider directly; list `acp` \
+                     in llm-proxy.direct-agents to run it with this device's own login.",
+                    proxy.url,
+                    refusal.reason()
+                )
+            })?;
+            // The bridged agent's traffic is that agent's: an operator who
+            // keeps the agent off the proxy keeps its ACP bridge off too.
+            if launches_directly(bridge.agent) {
+                return Ok(Resolution::Direct(format!(
+                    "{} (the ACP client bridges to it with `{}`)",
+                    direct_agent_note(bridge.agent, &proxy),
+                    bridge.command
+                )));
+            }
+            Some(bridge)
+        }
+        _ => None,
+    };
+    let served = bridge.as_ref().map_or(agent, |bridge| bridge.agent);
+    if let Some(reason) = unsupported_agent_reason(served) {
         anyhow::bail!(
             "remote LLM proxy mode ([llm-proxy] url {}) cannot launch `{}`: {reason}. The launch \
              is refused rather than sent to the provider directly; remove [llm-proxy] url from \
              the configuration to run this agent without the proxy.",
             proxy.url,
-            agent.cli_arg()
+            served.cli_arg()
         );
     }
-    Ok(Resolution::Remote(proxy))
+    Ok(Resolution::Remote(proxy, bridge))
 }
 
 /// The agent adapter's view of a remote-mode launch: the placeholder
@@ -777,9 +1093,307 @@ struct PreparedRelay {
     ca_sha256: String,
     token: crate::llm_proxy_client::DeviceProxyToken,
     capture_session_id: String,
+    /// The capture-session request body the session was opened with, which
+    /// the relay sends again when the proxy closes the session while the
+    /// agent runs (LRC-AREQ5 of `specs/LLM-Request-Capture.md`). A joined
+    /// session's is the one its opener handed on, so the replacement names
+    /// the same AH session even when no session id was given.
+    capture_request: serde_json::Value,
     /// For an account whose login the proxy holds, the shape of the
     /// placeholder login the agent runs with (`held_placeholder`).
     placeholder: Option<PlaceholderDescriptor>,
+}
+
+impl PreparedRelay {
+    /// What the relay replaces a closed capture session with (LRC-AREQ5):
+    /// the request the session was opened with and the placeholder
+    /// descriptor the agent's login is written from.
+    fn capture_session_replay(
+        &self,
+    ) -> anyhow::Result<llm_api_proxy::remote::relay::CaptureSessionReplay> {
+        let placeholder = self
+            .placeholder
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .context("serialise the placeholder descriptor")?;
+        llm_api_proxy::remote::relay::CaptureSessionReplay::new(&self.capture_request, placeholder)
+            .context("the capture-session request")
+    }
+}
+
+/// Where a remote-mode launch runs its relay, and so the credential shim the
+/// relay runs beside the agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayPlacement {
+    /// On this host, without a sandbox.
+    Host,
+    /// Inside the Linux namespace sandbox, with the agent: the relay, and the
+    /// shim in it, see the agent's filesystem as the agent does.
+    LinuxNamespaceSandbox,
+    /// Inside another sandbox (macOS Seatbelt, a Windows job object), whose
+    /// placement of the shim is the open Q2 of
+    /// `specs/3rd-Party-Agents/Credential-Switching-Shim.md`: no shim, the
+    /// session's switches are substituted.
+    OtherSandbox,
+    /// On a native Windows host without a sandbox (decision Q97). Q2 is open
+    /// for Windows as a whole, so no shim runs here either: the session's
+    /// switches are substituted.
+    WindowsHost,
+}
+
+impl RelayPlacement {
+    /// Where the relay of a launch runs: `sandboxed` is the launch's
+    /// sandbox, `linux_namespace_sandbox` whether that sandbox is the Linux
+    /// namespace sandbox (`--sandbox-type local` on Linux), and `windows`
+    /// whether this is a native Windows host. Platform-independent so every
+    /// platform's answer is tested everywhere; the launch passes
+    /// `cfg!(windows)`.
+    pub fn for_launch(sandboxed: bool, linux_namespace_sandbox: bool, windows: bool) -> Self {
+        match (sandboxed, linux_namespace_sandbox) {
+            (false, _) if windows => Self::WindowsHost,
+            (false, _) => Self::Host,
+            (true, true) => Self::LinuxNamespaceSandbox,
+            (true, false) => Self::OtherSandbox,
+        }
+    }
+
+    /// Why the credential shim cannot run beside the relay here, if it
+    /// cannot (`specs/3rd-Party-Agents/Credential-Switching-Shim.md`
+    /// § Sandboxes and Q2).
+    const fn shim_refusal(self) -> Option<&'static str> {
+        match self {
+            Self::Host | Self::LinuxNamespaceSandbox => None,
+            Self::OtherSandbox => Some("sandbox_placement_unsupported"),
+            Self::WindowsHost => Some("windows_placement_unsupported"),
+        }
+    }
+}
+
+/// How the agent of a session holds its placeholder login, as the
+/// credential shim would have to rewrite it.
+pub(crate) struct ShimLogin<'a> {
+    /// The login's placeholder descriptor.
+    pub(crate) descriptor: &'a PlaceholderDescriptor,
+    /// How the launch hands the login to the agent.
+    pub(crate) delivery: ah_credentials::switch_strategy::LoginDelivery,
+    /// The agent's configuration root holding the login file, when the
+    /// launch made one.
+    pub(crate) root: Option<(PathBuf, ah_credentials::switch_shim::ConfigRoot)>,
+}
+
+/// The [`ShimLogin`] of `agent`'s launch: Goose reads its ChatGPT login from
+/// the session's `GOOSE_PATH_ROOT`; grok reads its OIDC login from the
+/// session's `GROK_HOME` and Claude Code its claude.ai login from the
+/// secure-storage directory `CLAUDE_SECURESTORAGE_CONFIG_DIR` names (both the
+/// directory [`held_placeholder::write_placeholder_home`] made); OpenCode is
+/// handed its login in `OPENCODE_AUTH_CONTENT` (G5), which it prefers to its
+/// `auth.json` (`specs/3rd-Party-Agents/Credential-Switching-Shim.md` Q4,
+/// measured 2026-10-27); every other agent has no login the shim can write.
+fn shim_login<'a>(
+    agent: AgentSoftware,
+    descriptor: Option<&'a PlaceholderDescriptor>,
+    placeholder_home: Option<&held_placeholder::PlaceholderHome>,
+    session_home: Option<&Path>,
+) -> Option<ShimLogin<'a>> {
+    use ah_credentials::switch_shim::ConfigRoot;
+    use ah_credentials::switch_strategy::LoginDelivery;
+    let descriptor = descriptor?;
+    Some(match agent {
+        AgentSoftware::Goose => ShimLogin {
+            descriptor,
+            delivery: LoginDelivery::NativeFile,
+            root: placeholder_home.map(|home| (home.dir.clone(), ConfigRoot::GoosePathRoot)),
+        },
+        AgentSoftware::Opencode => ShimLogin {
+            descriptor,
+            delivery: LoginDelivery::Environment,
+            root: session_home.map(|home| (home.to_path_buf(), ConfigRoot::Home)),
+        },
+        AgentSoftware::Grok => ShimLogin {
+            descriptor,
+            delivery: LoginDelivery::NativeFile,
+            root: placeholder_home.map(|home| (home.dir.clone(), ConfigRoot::GrokHome)),
+        },
+        AgentSoftware::Claude => ShimLogin {
+            descriptor,
+            delivery: LoginDelivery::NativeFile,
+            root: placeholder_home.map(|home| (home.dir.clone(), ConfigRoot::ClaudeSecureStorage)),
+        },
+        _ => ShimLogin {
+            descriptor,
+            delivery: LoginDelivery::NativeFile,
+            root: None,
+        },
+    })
+}
+
+/// Whether `agent` gets a credential shim at all before its version is
+/// known: a strategy that may write its login, a placement the shim can
+/// run in, and a placeholder login. Only then is the agent asked its
+/// version.
+fn may_run_credential_shim(
+    agent: AgentSoftware,
+    placement: RelayPlacement,
+    login: Option<&ShimLogin<'_>>,
+) -> bool {
+    ah_credentials::switch_strategy::StrategyTable::measured().may_write_native_login(agent)
+        && placement.shim_refusal().is_none()
+        && login.is_some()
+}
+
+/// Whether M1′ (a `401` after the shim rewrote the login, decision Q1 of
+/// `specs/3rd-Party-Agents/Credential-Switching.md`) may be planned on this
+/// host: Linux only. Every M1′ measurement ran on Linux; on macOS Claude Code
+/// reads its login from the Keychain item named after its secure-storage
+/// directory before the file (decision Q40), so a rewritten file would not
+/// be what it re-reads on the `401`, and Q2 of the shim spec (macOS Seatbelt,
+/// Windows) is open. Elsewhere Claude Code and grok stay substituted.
+const M1_PRIME_ON_THIS_HOST: bool = cfg!(target_os = "linux");
+
+/// Decide whether the session runs a credential shim
+/// (`specs/3rd-Party-Agents/Credential-Switching-Shim.md` § Components): only
+/// when the agent's measured strategy at `version`, with the way the launch
+/// delivers its login, writes a native login (M1, M1′), the shim can write
+/// this agent's login, and the relay runs where the shim may (`placement`).
+/// The reason, otherwise; the session's account switches are then
+/// substituted (M6), as without a shim.
+pub(crate) fn plan_credential_shim(
+    agent: AgentSoftware,
+    version: Option<&str>,
+    placement: RelayPlacement,
+    login: Option<ShimLogin<'_>>,
+) -> Result<llm_api_proxy::remote::shim_link::CredentialShimLaunch, &'static str> {
+    plan_credential_shim_on(agent, version, placement, login, M1_PRIME_ON_THIS_HOST)
+}
+
+/// [`plan_credential_shim`] on a host where M1′ is (`m1_prime_host`) or is
+/// not ([`M1_PRIME_ON_THIS_HOST`]) planned, so every platform's answer is
+/// tested everywhere.
+fn plan_credential_shim_on(
+    agent: AgentSoftware,
+    version: Option<&str>,
+    placement: RelayPlacement,
+    login: Option<ShimLogin<'_>>,
+    m1_prime_host: bool,
+) -> Result<llm_api_proxy::remote::shim_link::CredentialShimLaunch, &'static str> {
+    use ah_credentials::switch_strategy::{StrategySelection, StrategyTable};
+    let table = StrategyTable::measured();
+    if !table.may_write_native_login(agent) {
+        return Err("strategy_substitution");
+    }
+    if let Some(refusal) = placement.shim_refusal() {
+        return Err(refusal);
+    }
+    let login = login.ok_or("no_placeholder_login")?;
+    // The proxy accepts only 1-128 printable characters without whitespace
+    // as the attach request's version (`ShimAttachRequest::parse`) and
+    // refuses any other for good; a version it would refuse runs no shim
+    // rather than one whose link can never attach.
+    let version = version.map(str::trim).filter(|version| {
+        !version.is_empty()
+            && version.len() <= 128
+            && version.bytes().all(|byte| byte.is_ascii_graphic())
+    });
+    let version = version.ok_or("unknown_version")?;
+    let strategy = table.lookup_for_delivery(agent, Some(version), login.delivery);
+    if !strategy.writes_native_login() {
+        return Err(match strategy.selection {
+            StrategySelection::Measured => "strategy_substitution",
+            other => other.as_str(),
+        });
+    }
+    if strategy.answers_with_credential_error() && !m1_prime_host {
+        return Err("credential_error_platform_unsupported");
+    }
+    let (root, layout) = login.root.ok_or("no_configuration_root")?;
+    // The shim writes only the logins whose native-file switch was measured
+    // (OpenCode's and Goose's ChatGPT logins, Claude Code's claude.ai and
+    // grok's OIDC logins).
+    if ah_credentials::switch_shim::placeholder_switch_files(
+        agent,
+        layout,
+        login.descriptor,
+        chrono::Utc::now(),
+    )
+    .is_none()
+    {
+        return Err("no_native_login_writer");
+    }
+    Ok(llm_api_proxy::remote::shim_link::CredentialShimLaunch {
+        agent,
+        version: version.to_string(),
+        root,
+        layout,
+    })
+}
+
+/// [`plan_credential_shim`] for a launch, asking `version_source` the agent's
+/// version only when the answer can matter; logs the decision. Without a
+/// version source (an ACP adapter that is not the agent's own CLI, decision
+/// Q96) the version is unknown and no shim runs.
+async fn credential_shim_for_launch(
+    version_source: Option<&dyn AgentExecutor>,
+    agent_software: AgentSoftware,
+    placement: RelayPlacement,
+    login: Option<ShimLogin<'_>>,
+) -> Option<llm_api_proxy::remote::shim_link::CredentialShimLaunch> {
+    let version = if may_run_credential_shim(agent_software, placement, login.as_ref()) {
+        match version_source {
+            None => {
+                tracing::info!(
+                    agent = agent_software.cli_arg(),
+                    "the agent runs behind an adapter whose version is not the agent's, so no \
+                     credential shim runs beside it"
+                );
+                None
+            }
+            Some(source) => source
+                .detect_version()
+                .await
+                .map_err(|error| {
+                    tracing::info!(
+                        agent = agent_software.cli_arg(),
+                        %error,
+                        "the agent's version is unknown, so no credential shim runs beside it"
+                    );
+                })
+                .ok()
+                .map(|version| version.version),
+        }
+    } else {
+        None
+    };
+    match plan_credential_shim(agent_software, version.as_deref(), placement, login) {
+        Ok(launch) => {
+            tracing::info!(
+                agent = agent_software.cli_arg(),
+                version = %launch.version,
+                "the session's account switches reach the agent through its own login: a \
+                 credential shim runs beside it"
+            );
+            Some(launch)
+        }
+        Err(reason) => {
+            tracing::info!(
+                agent = agent_software.cli_arg(),
+                reason,
+                "no credential shim runs beside the agent; its account switches are substituted"
+            );
+            None
+        }
+    }
+}
+
+/// The OpenCode provider of `session`'s placeholder login (decision Q106),
+/// when `session` is a capture session on the proxy at `url` (the check
+/// [`prepare_relay`] makes before joining it) and its descriptor names a
+/// login OpenCode uses. A malformed descriptor names none here;
+/// [`prepare_relay`] refuses it when the relay is prepared.
+fn session_opencode_provider(url: &str, session: Option<RecordedLlmProxy>) -> Option<String> {
+    let session = session.filter(|session| session.url == url)?;
+    let descriptor: PlaceholderDescriptor = serde_json::from_value(session.placeholder?).ok()?;
+    descriptor.opencode_provider().map(str::to_string)
 }
 
 /// Obtain the verified CA, the device token and a capture session for
@@ -791,7 +1405,8 @@ async fn prepare_relay(
     joined: Option<RecordedLlmProxy>,
 ) -> anyhow::Result<PreparedRelay> {
     let client = RemoteProxyClient::for_config(launch.proxy.clone(), &launch.config)
-        .context("prepare the remote LLM proxy client")?;
+        .context("prepare the remote LLM proxy client")?
+        .with_connect_retry(launch.connect_retry.clone());
     let url = launch.proxy.url.origin().to_string();
     let failed = |error: crate::llm_proxy_client::RemoteProxyClientError| {
         anyhow::anyhow!(
@@ -816,17 +1431,23 @@ async fn prepare_relay(
                 ca_sha256: ca.sha256,
                 token,
                 capture_session_id: joined.capture_session_id,
+                capture_request: match joined.capture_request {
+                    Some(request) => request,
+                    None => request_body(params)?,
+                },
                 placeholder,
             })
         }
         None => {
             let prepared = client.prepare(params).await.map_err(failed)?;
+            log_capture_session_opened(&url, &prepared.capture_session);
             Ok(PreparedRelay {
                 url,
                 ca_path: prepared.ca.path,
                 ca_sha256: prepared.ca.sha256,
                 token: prepared.token,
                 capture_session_id: prepared.capture_session.capture_session_id,
+                capture_request: request_body(params)?,
                 placeholder: prepared.capture_session.placeholder,
             })
         }
@@ -840,13 +1461,50 @@ fn capture_params(
     session_id: &str,
     account: Option<&str>,
 ) -> CaptureSessionParams {
-    session_params(
-        agent,
-        session_id,
-        account,
-        launch.associated_account.as_deref(),
-        launch.llm_policy.as_ref(),
+    CaptureSessionParams {
+        continues_native_session: launch.continues_native_session.clone(),
+        ..session_params(
+            agent,
+            session_id,
+            account,
+            launch.associated_account.as_deref(),
+            launch.llm_policy.as_ref(),
+        )
+    }
+}
+
+/// The agent conversation a launch of `agent` with the operator's
+/// passthrough arguments `args` continues, for `continues_native_session`
+/// (decision Q119): Claude Code's `--resume <id>` (in place or with
+/// `--fork-session`), Codex's `resume|fork <id>` (also under `exec`). `None`
+/// for every other launch and agent.
+pub fn continued_native_session(agent: AgentSoftware, args: &[String]) -> Option<String> {
+    match agent {
+        AgentSoftware::Claude => ah_agents::passthrough_args::claude_continued_session_id(args),
+        AgentSoftware::Codex => ah_agents::passthrough_args::codex_continued_session_id(args),
+        _ => None,
+    }
+}
+
+/// Whether `error` is the proxy refusing a capture-session request as
+/// invalid: what a proxy host older than decision Q119 answers a request
+/// that carries `continues_native_session`, a field it does not know.
+fn refused_as_invalid_request(error: &crate::llm_proxy_client::RemoteProxyClientError) -> bool {
+    matches!(
+        error,
+        crate::llm_proxy_client::RemoteProxyClientError::ProxyRefused { status: 400, code }
+            if code == INVALID_CAPTURE_SESSION_REQUEST_CODE
     )
+}
+
+/// The proxy's refusal code for a capture-session request it cannot read
+/// (`llm_api_proxy::remote::CaptureSessionError::InvalidRequest`).
+const INVALID_CAPTURE_SESSION_REQUEST_CODE: &str = "remote_proxy_invalid_capture_session_request";
+
+/// The JSON body of the capture-session request `params`, as the proxy
+/// receives it.
+fn request_body(params: &CaptureSessionParams) -> anyhow::Result<serde_json::Value> {
+    serde_json::to_value(params).context("serialise the capture-session request")
 }
 
 /// [`capture_params`] from its parts: blank names are dropped, and a policy
@@ -867,6 +1525,8 @@ fn session_params(
         account: trimmed(account),
         associated_account: trimmed(associated_account),
         llm_policy: llm_policy.filter(|policy| policy.restricts()).cloned(),
+        // Set by [`capture_params`] from the launch's arguments.
+        continues_native_session: None,
     }
 }
 
@@ -892,10 +1552,14 @@ pub async fn prepare_recorded_launch(
     guest: Option<&guest::GuestNetwork>,
     session_id: &str,
     account: Option<&str>,
-) -> anyhow::Result<Option<String>> {
+    continues_native_session: Option<String>,
+) -> anyhow::Result<Option<RecordedRemoteLaunch>> {
     // The launch the recorder runs makes the same decisions and prints the
-    // Q31 lines, so they are not printed here.
-    let Some(launch) = resolve_for_launch(cwd, llm_api_proxy_url, agent, guest, false)? else {
+    // Q31 lines, so they are not printed here. The recorded launchers are
+    // the direct launchers (`ah <agent>`), none of which is the ACP client,
+    // so no bridged command is resolved here.
+    let Some(launch) = resolve_for_launch(cwd, llm_api_proxy_url, agent, None, guest, false)?
+    else {
         return Ok(None);
     };
     // The session's repository LLM policy goes with the capture session the
@@ -909,31 +1573,99 @@ pub async fn prepare_recorded_launch(
         &crate::agent::repo_llm_policy::process_credentials_config()?,
     )
     .await?;
-    let launch = launch.with_session_context(llm_policy, None);
-    let Some(launch) =
-        open_capture_session(launch, agent, Some(session_id), account, false).await?
-    else {
+    // RAR-AREQ6, decision Q119: the conversation the operator's passthrough
+    // arguments continue goes with the capture session the inner launch
+    // joins, so the joined session is bound to that conversation's account.
+    let launch = launch
+        .with_session_context(llm_policy, None)
+        .with_continued_native_session(continues_native_session);
+    let Some(launch) = open_capture_session(launch, Some(session_id), account, false).await? else {
         return Ok(None);
     };
     let prepared = prepare_relay(
         &launch,
-        &capture_params(&launch, agent, session_id, account),
+        &capture_params(&launch, launch.served_agent, session_id, account),
         launch.opened.clone(),
     )
     .await?;
-    Ok(Some(
-        RecordedLlmProxy {
-            url: prepared.url,
-            capture_session_id: prepared.capture_session_id,
-            placeholder: prepared
-                .placeholder
-                .as_ref()
-                .map(serde_json::to_value)
-                .transpose()
-                .context("serialise the placeholder descriptor")?,
+    let env_value = RecordedLlmProxy {
+        url: prepared.url,
+        capture_session_id: prepared.capture_session_id,
+        placeholder: prepared
+            .placeholder
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .context("serialise the placeholder descriptor")?,
+        capture_request: Some(prepared.capture_request),
+    }
+    .to_env_value();
+    Ok(Some(RecordedRemoteLaunch {
+        env_value,
+        usage_feed: hub_usage_feed(&launch),
+    }))
+}
+
+/// The hub's feed of the remote proxy's usage records for a launch in remote
+/// mode (LRC-AREQ1): read from the hub that vouches for the proxy, with this
+/// device's credential for it. A hub the launch cannot address leaves the
+/// recorder on the transcript fallback; it never fails the launch.
+fn hub_usage_feed(
+    launch: &RemoteLlmProxyLaunch,
+) -> Option<ah_tui::live_usage_feed::RemoteUsageFeed> {
+    match RemoteProxyClient::for_config(launch.proxy.clone(), &launch.config) {
+        Ok(client) => Some(ah_tui::live_usage_feed::RemoteUsageFeed(
+            std::sync::Arc::new(usage_feed::HubUsageSource::new(
+                client.server_target().rest_client().clone(),
+            )),
+        )),
+        Err(error) => {
+            tracing::warn!(%error, "no hub usage feed for this launch; usage figures fall back to the transcript");
+            None
         }
-        .to_env_value(),
-    ))
+    }
+}
+
+/// The hub's usage feed for a recording started as `ah agent record` (the
+/// REST executor's recorder and the other launchers that run the recorder
+/// as its own command; LRC-AREQ1), whose recorded command is an `agent`
+/// launch that decides remote mode itself: the feed of the hub that vouches
+/// for the remote proxy when the configuration seen from `cwd` puts `agent`
+/// in remote mode, `None` otherwise.
+///
+/// The recorder only reads usage here, so it decides nothing for the launch:
+/// a configuration that cannot be resolved (which the recorded launch then
+/// refuses itself) gives no feed, and so does a launch routed by an explicit
+/// `--llm-api-proxy-url` the recorder cannot see. Without a feed the
+/// recorder counts the session's usage from the agent's transcript, marked
+/// partial.
+pub fn recorder_usage_feed(
+    cwd: Option<&Path>,
+    agent: AgentSoftware,
+) -> Option<ah_tui::live_usage_feed::RemoteUsageFeed> {
+    match resolve_for_launch(cwd, None, agent, None, None, false) {
+        Ok(Some(launch)) => {
+            tracing::info!(
+                proxy = %launch.proxy.url,
+                "the recorder reads the remote proxy's usage records from its hub"
+            );
+            hub_usage_feed(&launch)
+        }
+        Ok(None) => None,
+        Err(error) => {
+            tracing::debug!(%error, "remote mode undecided for the recorder's usage feed");
+            None
+        }
+    }
+}
+
+/// What [`prepare_recorded_launch`] prepared for the recorder.
+pub struct RecordedRemoteLaunch {
+    /// The [`RECORD_LLM_PROXY_ENV`] value (session metadata, and the capture
+    /// session the inner launch joins).
+    pub env_value: String,
+    /// The hub's feed of the remote proxy's usage records (LRC-AREQ1).
+    pub usage_feed: Option<ah_tui::live_usage_feed::RemoteUsageFeed>,
 }
 
 /// Prepare the agent and wrap it in the device relay
@@ -944,20 +1676,32 @@ pub async fn prepare_recorded_launch(
 /// launchers make visible to the relay; the credential FIFO lives there until
 /// the relay drains and unlinks it.
 ///
-/// `in_linux_namespace_sandbox` says the relay will run inside the Linux
-/// namespace sandbox with the agent; the relay then dials the proxy where
+/// `placement` says where the relay runs. Inside the Linux namespace sandbox
+/// with the agent, the relay dials the proxy where
 /// `RemoteLlmProxyLaunch::resolve_linux_sandbox_route` says: a proxy on this
 /// host's loopback at the sandbox's gateway, one named by a host name at the
 /// address this host resolves it to (`LinuxSandboxRoute::dial`).
+///
+/// `launched_agent` is the agent `agent` launches. For the ACP client
+/// (decision Q96) the agent the launch is prepared as (its capture session,
+/// placeholders, trust variables and credential shim) is the bridged agent
+/// the launch was resolved with, which runs as the ACP client's child and
+/// inherits the relay's environment; `agent` still builds the ACP client's
+/// own command.
 pub async fn prepare_agent_command(
     launch: &RemoteLlmProxyLaunch,
     agent: &dyn AgentExecutor,
-    agent_software: AgentSoftware,
+    launched_agent: AgentSoftware,
     config: AgentLaunchConfig,
     session_id: Option<&str>,
     account: Option<&str>,
-    in_linux_namespace_sandbox: bool,
+    placement: RelayPlacement,
 ) -> anyhow::Result<tokio::process::Command> {
+    // The served agent (decision Q96): the launched one, or the ACP client's
+    // bridged agent, refused when the launch was resolved for another.
+    let agent_software = launch.served_agent_for(launched_agent)?;
+    let bridge = launch.bridge.as_ref();
+    let in_linux_namespace_sandbox = placement == RelayPlacement::LinuxNamespaceSandbox;
     let session_id = session_id
         .map(str::to_string)
         .unwrap_or_else(|| format!("agent-start-{}", uuid::Uuid::new_v4()));
@@ -1007,14 +1751,42 @@ pub async fn prepare_agent_command(
         None => config,
     };
     let mut config = descriptor_config(agent_software, config, relay.placeholder.as_ref());
+    // A placeholder login the agent takes in its environment (OpenCode's
+    // `OPENCODE_AUTH_CONTENT`, Claude Code's `CLAUDE_CODE_OAUTH_TOKEN` on a
+    // static subscription token). Claude Code's is also named in the
+    // launch, so its adapter sees the session's credential: it then
+    // projects nothing else and its non-interactive preflight passes.
+    let env_login = match login_placeholder {
+        Some(descriptor)
+            if held_placeholder::login_is_environment_only(agent_software, descriptor) =>
+        {
+            Some(held_placeholder::placeholder_login_env(
+                agent_software,
+                descriptor,
+                chrono::Utc::now(),
+            )?)
+        }
+        _ => None,
+    };
+    if agent_software == AgentSoftware::Claude {
+        for (var, value) in env_login.iter().flatten() {
+            config = config.env(*var, value.clone());
+        }
+    }
     let out_dir = crate::agent_launchers::request_capture_out_dir(agent_software, &session_id);
+    // Created owner-only before anything is written into it (a held login's
+    // placeholder, cursor-agent's configuration), decision Q115.
+    llm_api_proxy::capture_dir::create_private_dir_all(&out_dir)
+        .with_context(|| format!("create the launch's directory {}", out_dir.display()))?;
+    // The session home, for an agent whose login lives in it.
+    let session_home = config.uses_isolated_home().then(|| config.home_dir.clone());
     // Claude Code's placeholder lives in a directory of its own (its
     // secure-storage directory), which needs nothing from the prepared
     // command but the session `HOME`: it is written before the launch is
     // prepared and named in the launch, so the adapter sees the session's
     // login (Q40).
     let early_placeholder_home = match login_placeholder {
-        Some(descriptor) if agent_software == AgentSoftware::Claude => {
+        Some(descriptor) if agent_software == AgentSoftware::Claude && env_login.is_none() => {
             let mut session = std::process::Command::new(agent_software.cli_arg());
             if config.uses_isolated_home() {
                 session.env("HOME", &config.home_dir);
@@ -1033,20 +1805,29 @@ pub async fn prepare_agent_command(
         }
         _ => None,
     };
+    // The ACP client (decision Q96) runs the bridged agent with the session
+    // home as its `HOME` (`--session-home`) and otherwise its own
+    // environment, which is the relay's: the bridged agent's configuration
+    // directories are found as they would be in that environment.
+    let bridged_home = bridge.map(|_| config.home_dir.clone());
     let mut prepared = agent.prepare_launch(config).await?;
     ah_agents::prompt_stdin::mark_agent_launch(prepared.as_std_mut());
-    // OpenCode reads its placeholder from `OPENCODE_AUTH_CONTENT`, so it
-    // needs no session-scoped directory (G5); the other agents read theirs
-    // from one.
+    let bridged_view =
+        bridged_home.as_deref().map(|home| bridged_agent_view(prepared.as_std(), home));
+    // The process whose environment locates the agent's configuration: the
+    // prepared agent, or the ACP client's bridged agent.
+    let agent_process: &std::process::Command =
+        bridged_view.as_ref().unwrap_or_else(|| prepared.as_std());
+    // OpenCode reads its placeholder from `OPENCODE_AUTH_CONTENT` (G5), and
+    // Claude Code on a static subscription token from
+    // `CLAUDE_CODE_OAUTH_TOKEN`, so they need no session-scoped directory;
+    // the other agents read theirs from one.
     let (placeholder_home, placeholder_env) = match login_placeholder {
         Some(_) if early_placeholder_home.is_some() => (early_placeholder_home, Vec::new()),
-        Some(descriptor) if agent_software == AgentSoftware::Opencode => (
-            None,
-            held_placeholder::opencode_placeholder_env(descriptor, chrono::Utc::now())?,
-        ),
+        Some(_) if env_login.is_some() => (None, env_login.unwrap_or_default()),
         Some(descriptor) => (
             Some(held_placeholder::write_placeholder_home(
-                prepared.as_std(),
+                agent_process,
                 agent_software,
                 descriptor,
                 &out_dir,
@@ -1056,11 +1837,34 @@ pub async fn prepare_agent_command(
         ),
         None => (None, Vec::new()),
     };
+    // ACS-AREQ1: a shim beside the agent, when its strategy writes its login.
+    // The agent's version selects its strategy. The ACP client's own version
+    // is not the bridged agent's: that is asked of the agent's own CLI when
+    // the bridge runs it directly, and is otherwise unknown (no shim).
+    let bridged_version_source = bridge
+        .and_then(|bridge| bridge.agent_binary.clone())
+        .map(ah_agents::acp::AcpAgent::with_binary);
+    let version_source: Option<&dyn AgentExecutor> = match bridge {
+        Some(_) => bridged_version_source.as_ref().map(|source| source as &dyn AgentExecutor),
+        None => Some(agent),
+    };
+    let credential_shim = credential_shim_for_launch(
+        version_source,
+        agent_software,
+        placement,
+        shim_login(
+            agent_software,
+            login_placeholder,
+            placeholder_home.as_ref(),
+            session_home.as_deref(),
+        ),
+    )
+    .await;
     // cursor-agent runs its agent turn over HTTP/1.1 through the proxy
     // (decision Q45): a configuration directory of the session's own.
     let agent_env: Vec<(&'static str, std::ffi::OsString)> =
         if agent_software == AgentSoftware::CursorCli {
-            let dir = cursor_session_config_dir(prepared.as_std(), &out_dir)?;
+            let dir = cursor_session_config_dir(agent_process, &out_dir)?;
             vec![(CURSOR_CONFIG_DIR_ENV, dir.into_os_string())]
         } else {
             Vec::new()
@@ -1082,18 +1886,25 @@ pub async fn prepare_agent_command(
         agent_software,
         &relay,
         &proxy_bin,
-        &out_dir,
-        dial,
+        RelaySite {
+            out_dir: &out_dir,
+            dial,
+            inside_local_sandbox: in_linux_namespace_sandbox,
+        },
         PlaceholderLaunch {
             home: placeholder_home.as_ref(),
             env: &placeholder_env,
             agent_env: &agent_env,
+            credential_shim: credential_shim.as_ref(),
+            bridged: bridge.is_some(),
         },
     )
 }
 
 /// Whether the agent of a session with `descriptor` runs with a placeholder
-/// **login** (a file or `OPENCODE_AUTH_CONTENT` written from it). Amp, and
+/// **login** (a file, `OPENCODE_AUTH_CONTENT` or, for Claude Code on a
+/// static subscription token, `CLAUDE_CODE_OAUTH_TOKEN` written from it), in
+/// place of every credential variable. Amp, and
 /// the endpoint-bound keys of Goose, Qwen Code and Copilot (G9), run with
 /// the remote-mode placeholder key in the environment instead; their
 /// descriptor names the provider, endpoint or session-scoped host only.
@@ -1171,6 +1982,29 @@ struct PlaceholderLaunch<'a> {
     /// Variables the agent needs in remote mode whatever its account
     /// (cursor-agent's session-scoped configuration directory, Q45).
     agent_env: &'a [(&'static str, std::ffi::OsString)],
+    /// The credential shim the relay runs beside the agent, if any
+    /// ([`plan_credential_shim`]).
+    credential_shim: Option<&'a llm_api_proxy::remote::shim_link::CredentialShimLaunch>,
+    /// Whether the prepared command is the ACP client bridging to the agent
+    /// (decision Q96), whose arguments are the client's, not the agent's.
+    bridged: bool,
+}
+
+/// The bridged agent of an ACP client launch (decision Q96) as the
+/// placeholder and configuration helpers must see it: the ACP client's
+/// prepared environment, with the session home `home` as its `HOME`, which
+/// `ah tui acp-client --session-home` gives the agent it spawns. Only its
+/// environment is read; it is never run.
+fn bridged_agent_view(prepared: &std::process::Command, home: &Path) -> std::process::Command {
+    let mut view = std::process::Command::new(prepared.get_program());
+    for (key, value) in prepared.get_envs() {
+        match value {
+            Some(value) => view.env(key, value),
+            None => view.env_remove(key),
+        };
+    }
+    view.env("HOME", home);
+    view
 }
 
 /// The session-scoped hosts ([`ah_domain_types::REMOTE_PROXY_SESSION_SCOPED_HOSTS`])
@@ -1184,6 +2018,22 @@ fn session_scoped_hosts(placeholder: Option<&PlaceholderDescriptor>) -> Vec<&'st
         .filter(|host| ah_domain_types::REMOTE_PROXY_SESSION_SCOPED_HOSTS.contains(host))
         .collect()
 }
+
+/// Decision Q104: a remote-mode Claude Code does not update itself.
+/// `DISABLE_AUTOUPDATER=1` is Claude Code's documented switch
+/// (<https://code.claude.com/docs/en/settings#environment-variables>; read
+/// from the bundle of 2.1.312, where it outranks `autoUpdates` in
+/// `~/.claude.json`, which a native install ignores when
+/// `autoUpdatesProtectedForNative` is set). It is set in the launch's
+/// environment only, never in the user's settings. The proxy's handling of a
+/// Claude Code session (its placeholder logins, the path allowlist, the
+/// credential-switching strategy, which is measured per version) is known for
+/// the versions it was read from and measured on; an update the agent
+/// installs mid-session, or for the next session, moves it to a version
+/// nobody checked, outside the fleet's pin. Updating stays the operator's
+/// decision (`claude update`, the package manager, the fleet pin).
+pub(crate) const CLAUDE_AUTOUPDATER_DISABLED: (&str, Option<&str>) =
+    ("DISABLE_AUTOUPDATER", Some("1"));
 
 /// The variables every remote-mode Claude Code launch removes besides the
 /// credential variables (decision Q44, read from Claude Code 2.1.300): each
@@ -1484,45 +2334,82 @@ fn cursor_session_config_dir(
 /// grok's extra root bundle variable (grok 1.0.52, `xai-grok-extra-ca`).
 pub(crate) const GROK_EXTRA_CA_BUNDLE_ENV: &str = "GROK_EXTRA_CA_BUNDLE";
 
+/// Where a launch's relay runs ([`wrap_in_relay`]).
+struct RelaySite<'a> {
+    /// The launch's directory (the relay's `--out-dir`).
+    out_dir: &'a Path,
+    /// Where the relay opens its connection to the remote proxy, when that is
+    /// not the proxy URL's own address (`--remote-proxy-dial`).
+    dial: Option<std::net::SocketAddr>,
+    /// The relay runs inside the Linux namespace sandbox
+    /// ([`RelayPlacement::LinuxNamespaceSandbox`]), which seals the
+    /// recorder's notification socket directory read-only.
+    inside_local_sandbox: bool,
+}
+
 /// Build the relay command around the prepared agent command.
-// Off Unix the credential hand-off refuses the launch before the relay is
-// built, so everything after it is unreachable there.
-#[cfg_attr(not(unix), allow(unreachable_code, unused_variables))]
+// Off Unix and Windows the credential hand-off refuses the launch before the
+// relay is built, so everything after it is unreachable there.
+#[cfg_attr(not(any(unix, windows)), allow(unreachable_code, unused_variables))]
 fn wrap_in_relay(
     prepared: &tokio::process::Command,
     agent: AgentSoftware,
     relay: &PreparedRelay,
     proxy_bin: &str,
-    out_dir: &Path,
-    dial: Option<std::net::SocketAddr>,
+    site: RelaySite<'_>,
     placeholder: PlaceholderLaunch<'_>,
 ) -> anyhow::Result<tokio::process::Command> {
+    let RelaySite {
+        out_dir,
+        dial,
+        inside_local_sandbox,
+    } = site;
     let PlaceholderLaunch {
         home: placeholder_home,
         env: placeholder_env,
         agent_env,
+        credential_shim,
+        bridged,
     } = placeholder;
-    std::fs::create_dir_all(out_dir)
+    llm_api_proxy::capture_dir::create_private_dir_all(out_dir)
         .with_context(|| format!("create the relay's directory {}", out_dir.display()))?;
     // The relay and the agent read the CA from the launch's directory, which
     // every substrate makes visible; the relay re-checks its fingerprint.
     let ca_copy = out_dir.join("verified-proxy-ca.pem");
     std::fs::copy(&relay.ca_path, &ca_copy)
         .with_context(|| format!("copy the verified proxy CA to {}", ca_copy.display()))?;
+    // The shim's per-session key goes to the relay on the same pipe as the
+    // device token, never to the agent's environment; the relay hands it to
+    // the shim and, on its authenticated link, to the proxy.
+    #[cfg(any(unix, windows))]
+    let shim_key = credential_shim.map(|_| ah_credentials::switch_shim::ShimKey::generate());
     #[cfg(unix)]
-    let fifo = llm_api_proxy::remote::relay::create_credential_fifo(
-        out_dir,
+    let fifo: std::ffi::OsString =
+        llm_api_proxy::remote::relay::create_credential_fifo_with_shim_key(
+            out_dir,
+            &relay.capture_session_id,
+            relay.token.expose(),
+            shim_key.as_ref(),
+        )
+        .context("hand the device token to the relay")?
+        .into();
+    // Windows (decision Q97): a named pipe with an owner-only DACL that this
+    // process serves once; its name takes the FIFO's place.
+    #[cfg(windows)]
+    let fifo: std::ffi::OsString = llm_api_proxy::remote::relay::create_credential_pipe(
         &relay.capture_session_id,
         relay.token.expose(),
+        shim_key.as_ref(),
     )
-    .context("hand the device token to the relay")?;
-    #[cfg(not(unix))]
-    let fifo: PathBuf = {
+    .context("hand the device token to the relay")?
+    .into();
+    #[cfg(not(any(unix, windows)))]
+    let fifo: std::ffi::OsString = {
         let _ = (&relay.token, &relay.capture_session_id);
         anyhow::bail!(
             "remote LLM proxy mode hands the device token to its relay on a named pipe, which \
-             this build supports on Unix only; the launch is refused rather than sent to the \
-             provider directly"
+             this build supports on Unix and Windows only; the launch is refused rather than \
+             sent to the provider directly"
         );
     };
 
@@ -1539,11 +2426,46 @@ fn wrap_in_relay(
         "--remote-proxy-ca-sha256".into(),
         relay.ca_sha256.clone().into(),
         "--remote-proxy-credential-fifo".into(),
-        fifo.into(),
+        fifo,
     ];
     if let Some(dial) = dial {
         args.push("--remote-proxy-dial".into());
         args.push(dial.to_string().into());
+    }
+    // LRC-AREQ5 (specs/LLM-Request-Capture.md): when the proxy closes the
+    // capture session while the agent runs, the relay opens a new one with
+    // the same request. It holds no secret; the relay reads it before the
+    // agent starts.
+    let replay_file = out_dir.join(llm_api_proxy::remote::relay::CAPTURE_SESSION_REQUEST_FILE_NAME);
+    std::fs::write(
+        &replay_file,
+        relay.capture_session_replay()?.to_file_bytes()?,
+    )
+    .with_context(|| format!("write the capture-session replay {}", replay_file.display()))?;
+    args.push("--remote-proxy-capture-session-request".into());
+    args.push(replay_file.into());
+    // specs/LLM-Traffic-Sources.md: the relay reports the session's traffic
+    // sources (the proxy's request records, its own tunnel records) to the
+    // recorder over the same notification endpoint a capture wrapper uses.
+    // The relay never runs under Seatbelt (decision Q93 refuses remote mode
+    // there), so it is unsandboxed or in the Linux namespace sandbox.
+    let sandbox = if inside_local_sandbox {
+        crate::agent_launchers::WrapperSandbox::LinuxNamespace
+    } else {
+        crate::agent_launchers::WrapperSandbox::None
+    };
+    if let Some((socket, sink)) = crate::agent_launchers::request_capture_notification_endpoint(
+        &relay.capture_session_id,
+        sandbox,
+    ) {
+        if let Some(socket) = socket {
+            args.push("--notification-socket".into());
+            args.push(socket.into());
+        }
+        if let Some(sink) = sink {
+            args.push("--notification-sink".into());
+            args.push(sink.into());
+        }
     }
     // Google's OAuth and API hosts reach the proxy only for a session whose
     // placeholder needs them (agy's Google login, decision Q32); every other
@@ -1551,6 +2473,16 @@ fn wrap_in_relay(
     for host in session_scoped_hosts(relay.placeholder.as_ref()) {
         args.push("--remote-proxy-session-host".into());
         args.push(host.into());
+    }
+    if let Some(shim) = credential_shim {
+        args.push("--remote-proxy-credential-shim-root".into());
+        args.push(shim.root.clone().into());
+        args.push("--remote-proxy-credential-shim-layout".into());
+        args.push(llm_api_proxy::remote::shim_link::layout_arg(shim.layout).into());
+        args.push("--remote-proxy-credential-shim-agent".into());
+        args.push(shim.agent.cli_arg().into());
+        args.push("--remote-proxy-credential-shim-version".into());
+        args.push(shim.version.clone().into());
     }
     // The same per-agent trust variables as the local launch.
     let trust = llm_api_proxy::trust_env::TrustEnvFlags::for_agent(agent);
@@ -1568,8 +2500,22 @@ fn wrap_in_relay(
     args.push("--strip-cmdtrace-skip-guard".into());
     args.push("--".into());
     args.push(std_prepared.get_program().to_os_string());
-    args.extend(std_prepared.get_args().map(std::ffi::OsStr::to_os_string));
-    if agent == AgentSoftware::Copilot {
+    let agent_args: Vec<std::ffi::OsString> =
+        std_prepared.get_args().map(std::ffi::OsStr::to_os_string).collect();
+    // Codex on a held login runs in the session-scoped directory, whose
+    // linked `hooks.json` / `config.toml` are new paths to Codex's hook
+    // trust: the user's trust is carried there (decision Q101). An ACP
+    // client's arguments are the client's own, never Codex's.
+    let agent_args = match placeholder_home {
+        Some(home) if agent == AgentSoftware::Codex && !bridged => {
+            held_placeholder::codex_args_with_carried_hook_trust(std_prepared, home, agent_args)
+        }
+        _ => agent_args,
+    };
+    args.extend(agent_args);
+    // Copilot is never an ACP client's bridged agent (decision Q96), whose
+    // arguments would be the client's; the flag is the agent's own.
+    if agent == AgentSoftware::Copilot && !bridged {
         args.push(COPILOT_DISABLE_BUILTIN_MCPS.into());
     }
 
@@ -1650,6 +2596,9 @@ fn agent_environment_overrides(agent: AgentSoftware) -> Vec<(&'static str, Optio
     // proxy or off the account it serves.
     if agent == AgentSoftware::Claude {
         overrides.extend(CLAUDE_REMOTE_ROUTING_REMOVALS.iter().map(|name| (*name, None)));
+        // Decision Q104: the session keeps the version it was launched at
+        // (`CLAUDE_AUTOUPDATER_DISABLED`).
+        overrides.push(CLAUDE_AUTOUPDATER_DISABLED);
     }
     // cursor-agent (decision Q45): its endpoint variables would take it
     // around the proxy, and its credential store is the in-memory one, so it
@@ -1668,7 +2617,10 @@ fn agent_environment_overrides(agent: AgentSoftware) -> Vec<(&'static str, Optio
         ));
     }
     for role in launch_credential_roles(agent.cli_arg()) {
-        for var in role.vars {
+        // Claude Code's goes to `ANTHROPIC_AUTH_TOKEN`, so an interactive
+        // launch does not stop at "Do you want to use this API key?"
+        // (`CredentialRole::placeholder_vars`).
+        for var in role.placeholder_vars() {
             overrides.push((var, Some(PROXY_PLACEHOLDER_API_KEY)));
         }
     }
@@ -1720,6 +2672,41 @@ mod tests {
     use super::*;
     use ah_config_types::llm_proxy::LlmProxyConfig;
 
+    /// ASTR-AREQ1: a strategy the proxy host does not serve is refused, never
+    /// run as `balanced`; a named account, `balanced`, its alias `auto` and no
+    /// strategy at all pass.
+    #[test]
+    fn a_strategy_the_proxy_host_does_not_serve_is_refused() {
+        use ah_credentials::SelectionStrategy as S;
+        for (strategy, name) in [
+            (S::HighestLimit, "highest-limit"),
+            (S::RoundRobin, "round-robin"),
+        ] {
+            let error = refuse_unserved_strategy(Some(strategy), None)
+                .expect_err("an unserved strategy must be refused")
+                .to_string();
+            assert!(
+                error.starts_with("remote_proxy_unknown_strategy:"),
+                "{error}"
+            );
+            assert!(
+                error.contains(&format!("--accounts-strategy {name}")),
+                "{error}"
+            );
+            assert!(error.contains("balanced"), "{error}");
+            // A named account is step 1 and takes no strategy.
+            refuse_unserved_strategy(Some(strategy), Some("work")).unwrap();
+        }
+        for served in [
+            None,
+            Some(S::Balanced),
+            Some(S::Default),
+            "auto".parse::<S>().ok(),
+        ] {
+            refuse_unserved_strategy(served, None).unwrap();
+        }
+    }
+
     fn section(url: &str) -> LlmProxyConfig {
         LlmProxyConfig {
             url: Some(url.to_string()),
@@ -1731,12 +2718,87 @@ mod tests {
         }
     }
 
+    /// Q106: the provider a remote-mode OpenCode's model is chosen for comes
+    /// from the placeholder login of the capture session the launch opened
+    /// or joins on the same proxy: `openai` for a held ChatGPT (Codex) login,
+    /// `xai` for a held SuperGrok (grok) login, the gateway of a Zen key;
+    /// none for a session on another proxy, without a descriptor or with one
+    /// OpenCode cannot use.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn opencode_provider_follows_the_sessions_placeholder_login() {
+        let url = "https://proxy.example.com:18443";
+        let session = |url: &str, placeholder: Option<serde_json::Value>| {
+            Some(RecordedLlmProxy {
+                url: url.to_string(),
+                capture_session_id: "cs-1".to_string(),
+                placeholder,
+                capture_request: None,
+            })
+        };
+        let codex = serde_json::json!({"shape": "codex-chatgpt", "account_id": "acct"});
+        let grok = serde_json::json!({
+            "shape": "grok-oidc", "issuer": "https://auth.x.ai", "client_id": "fake"
+        });
+        let zen = serde_json::json!({"shape": "opencode-key", "provider": "opencode"});
+        let agy = serde_json::json!({"shape": "agy-google", "auth_method": "consumer"});
+        assert_eq!(
+            session_opencode_provider(url, session(url, Some(codex.clone()))).as_deref(),
+            Some("openai")
+        );
+        assert_eq!(
+            session_opencode_provider(url, session(url, Some(grok))).as_deref(),
+            Some("xai")
+        );
+        assert_eq!(
+            session_opencode_provider(url, session(url, Some(zen))).as_deref(),
+            Some("opencode")
+        );
+        assert_eq!(
+            session_opencode_provider(url, session(url, Some(agy))),
+            None
+        );
+        assert_eq!(session_opencode_provider(url, session(url, None)), None);
+        assert_eq!(
+            session_opencode_provider(url, session("https://other.example.com", Some(codex))),
+            None
+        );
+        assert_eq!(session_opencode_provider(url, None), None);
+    }
+
+    /// Decision Q106 as amended: a session on an OpenCode account that is a
+    /// provider API key names that provider through its `opencode-key`
+    /// descriptor, so `remote_proxy_model` pins `<provider>/<built-in model>`
+    /// as it does for a held ChatGPT login (`ah_agents::opencode_model_for_provider`
+    /// has a built-in model for each of these providers; the real-OpenCode run is
+    /// `e2e_real_opencode_on_an_api_key_account_runs_the_keys_provider`).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn opencode_provider_follows_an_api_key_accounts_session() {
+        let url = "https://proxy.example.com:18443";
+        for provider in ah_credentials::opencode_login::PROVIDER_KEY_PROVIDERS {
+            let session = Some(RecordedLlmProxy {
+                url: url.to_string(),
+                capture_session_id: "cs-key".to_string(),
+                placeholder: Some(
+                    serde_json::json!({"shape": "opencode-key", "provider": provider}),
+                ),
+                capture_request: None,
+            });
+            assert_eq!(
+                session_opencode_provider(url, session).as_deref(),
+                Some(provider),
+                "{provider}"
+            );
+        }
+    }
+
     #[test]
     #[serial_test::parallel(env)]
     fn remote_mode_follows_q5_and_refuses_unsupported_agents() {
         let config = section("https://proxy.example.com:18443");
-        let Resolution::Remote(launch) =
-            resolve_with(Some(&config), None, AgentSoftware::Claude).expect("resolves")
+        let Resolution::Remote(launch, None) =
+            resolve_with(Some(&config), None, AgentSoftware::Claude, None).expect("resolves")
         else {
             panic!("remote mode");
         };
@@ -1745,12 +2807,17 @@ mod tests {
 
         // No section: off; a bare flag: /prepare-session, both handled by the caller.
         assert_eq!(
-            resolve_with(None, None, AgentSoftware::Claude).expect("off"),
+            resolve_with(None, None, AgentSoftware::Claude, None).expect("off"),
             Resolution::NotRemote
         );
         assert_eq!(
-            resolve_with(None, Some("http://127.0.0.1:1"), AgentSoftware::Claude)
-                .expect("prepare-session"),
+            resolve_with(
+                None,
+                Some("http://127.0.0.1:1"),
+                AgentSoftware::Claude,
+                None
+            )
+            .expect("prepare-session"),
             Resolution::NotRemote
         );
         // A non-https flag under a configured section is refused (no fallback).
@@ -1758,7 +2825,8 @@ mod tests {
             resolve_with(
                 Some(&config),
                 Some("http://127.0.0.1:1"),
-                AgentSoftware::Claude
+                AgentSoftware::Claude,
+                None
             )
             .is_err()
         );
@@ -1767,15 +2835,15 @@ mod tests {
         // platform; on macOS the launch then requires the proxy CA's system
         // trust (`require_system_trust`).
         assert!(matches!(
-            resolve_with(Some(&config), None, AgentSoftware::AntiGravity).expect("agy"),
-            Resolution::Remote(_)
+            resolve_with(Some(&config), None, AgentSoftware::AntiGravity, None).expect("agy"),
+            Resolution::Remote(..)
         ));
         for agent in [AgentSoftware::Acp, AgentSoftware::CloudCodex] {
-            assert!(resolve_with(Some(&config), None, agent).is_err());
+            assert!(resolve_with(Some(&config), None, agent, None).is_err());
         }
         // Decision Q47: the Cursor GUI is refused, naming why and what to
         // use instead; the Cursor CLI is served.
-        let gui = resolve_with(Some(&config), None, AgentSoftware::Cursor)
+        let gui = resolve_with(Some(&config), None, AgentSoftware::Cursor, None)
             .expect_err("the Cursor GUI is refused")
             .to_string();
         assert!(
@@ -1783,12 +2851,12 @@ mod tests {
             "{gui}"
         );
         assert!(matches!(
-            resolve_with(Some(&config), None, AgentSoftware::CursorCli).expect("cursor-cli"),
-            Resolution::Remote(_)
+            resolve_with(Some(&config), None, AgentSoftware::CursorCli, None).expect("cursor-cli"),
+            Resolution::Remote(..)
         ));
         // Decision Q56: the Antigravity GUI is refused alike, naming why and
         // what to use instead; agy (the CLI) is served.
-        let gui = resolve_with(Some(&config), None, AgentSoftware::Antigravity)
+        let gui = resolve_with(Some(&config), None, AgentSoftware::Antigravity, None)
             .expect_err("the Antigravity GUI is refused")
             .to_string();
         assert!(
@@ -1799,9 +2867,9 @@ mod tests {
         );
     }
 
-    /// Decision Q31: a listed agent is not routed, so even the agents remote
-    /// mode refuses (the ACP client) launch directly, with the line naming
-    /// the agent, the key and the proxy.
+    /// Decision Q31: a listed agent is not routed, so even the launches remote
+    /// mode refuses (the ACP client without a bridge it serves) launch
+    /// directly, with the line naming the agent, the key and the proxy.
     #[test]
     #[serial_test::parallel(env)]
     fn direct_agents_launch_directly_before_any_remote_refusal() {
@@ -1809,7 +2877,7 @@ mod tests {
         config.direct_agents = vec!["agy".into(), "acp".into()];
         for agent in [AgentSoftware::AntiGravity, AgentSoftware::Acp] {
             let Resolution::Direct(note) =
-                resolve_with(Some(&config), None, agent).expect("not refused")
+                resolve_with(Some(&config), None, agent, None).expect("not refused")
             else {
                 panic!("{agent:?} launches directly");
             };
@@ -1818,11 +2886,183 @@ mod tests {
             assert!(note.contains("https://proxy.example.com:18443"), "{note}");
         }
         assert!(matches!(
-            resolve_with(Some(&config), None, AgentSoftware::Claude).expect("claude"),
-            Resolution::Remote(_)
+            resolve_with(Some(&config), None, AgentSoftware::Claude, None).expect("claude"),
+            Resolution::Remote(..)
         ));
     }
 
+    /// Decision Q96: the ACP client is served as the agent its
+    /// `--acp-agent-cmd` bridges to, in each form that names a served agent.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_acp_client_is_served_as_its_bridged_agent() {
+        let config = section("https://proxy.example.com:18443");
+        for (command, served) in [
+            ("claude-code-acp", AgentSoftware::Claude),
+            ("/opt/agents/bin/claude-agent-acp", AgentSoftware::Claude),
+            (
+                "npx -y @zed-industries/claude-code-acp",
+                AgentSoftware::Claude,
+            ),
+            ("codex-acp", AgentSoftware::Codex),
+            (
+                "bunx @zed-industries/codex-acp@latest",
+                AgentSoftware::Codex,
+            ),
+            ("opencode acp", AgentSoftware::Opencode),
+            ("grok agent stdio", AgentSoftware::Grok),
+        ] {
+            let resolved = resolve_with(Some(&config), None, AgentSoftware::Acp, Some(command))
+                .unwrap_or_else(|error| panic!("{command}: {error:#}"));
+            let Resolution::Remote(proxy, Some(bridge)) = resolved else {
+                panic!("{command}: remote mode with a bridge, got {resolved:?}");
+            };
+            assert_eq!(proxy.url.origin(), "https://proxy.example.com:18443");
+            assert_eq!(bridge.agent, served, "{command}");
+            assert_eq!(bridge.command, command);
+        }
+        // Another agent's launch is not given a bridge, whatever the flag.
+        assert!(matches!(
+            resolve_with(
+                Some(&config),
+                None,
+                AgentSoftware::Claude,
+                Some("codex-acp")
+            )
+            .expect("claude"),
+            Resolution::Remote(_, None)
+        ));
+    }
+
+    /// Decision Q96: an ACP client launch whose bridge names no served agent
+    /// is refused, naming the command, the served set and the way to run it
+    /// without the proxy; an agent remote mode does not serve behind the ACP
+    /// client is refused naming `ah <agent>`.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_acp_client_without_a_served_bridge_is_refused() {
+        let config = section("https://proxy.example.com:18443");
+        for command in [
+            None,
+            Some("mock-agent --scenario s.yaml"),
+            Some("ah claude"),
+        ] {
+            let refusal = resolve_with(Some(&config), None, AgentSoftware::Acp, command)
+                .expect_err("refused")
+                .to_string();
+            assert!(
+                refusal.contains("cannot launch the ACP client"),
+                "{refusal}"
+            );
+            assert!(
+                refusal.contains("https://proxy.example.com:18443"),
+                "{refusal}"
+            );
+            assert!(refusal.contains("llm-proxy.direct-agents"), "{refusal}");
+            assert!(
+                refusal.contains("claude-code-acp")
+                    && refusal.contains("codex-acp")
+                    && refusal.contains("opencode acp")
+                    && refusal.contains("grok agent stdio"),
+                "{refusal}"
+            );
+            if let Some(command) = command.filter(|command| !command.starts_with("ah ")) {
+                assert!(refusal.contains(command), "{refusal}");
+            }
+        }
+        for (command, agent) in [
+            ("goose acp", "goose"),
+            ("gemini --experimental-acp", "gemini"),
+            ("copilot --acp", "copilot"),
+        ] {
+            let refusal = resolve_with(Some(&config), None, AgentSoftware::Acp, Some(command))
+                .expect_err(command)
+                .to_string();
+            assert!(
+                refusal.contains(command) && refusal.contains(&format!("`ah {agent}`")),
+                "{refusal}"
+            );
+        }
+    }
+
+    /// Decision Q96 with Q31: `direct-agents` listing the bridged agent keeps
+    /// its ACP bridge off the proxy too; listing `acp` keeps every bridge off,
+    /// resolvable or not.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn direct_agents_apply_to_the_bridged_agent() {
+        let mut config = section("https://proxy.example.com:18443");
+        config.direct_agents = vec!["codex".into()];
+        let Resolution::Direct(note) =
+            resolve_with(Some(&config), None, AgentSoftware::Acp, Some("codex-acp"))
+                .expect("not refused")
+        else {
+            panic!("the bridge to a listed agent launches directly");
+        };
+        assert!(
+            note.contains("codex is listed in llm-proxy.direct-agents")
+                && note.contains("codex-acp"),
+            "{note}"
+        );
+        assert!(matches!(
+            resolve_with(
+                Some(&config),
+                None,
+                AgentSoftware::Acp,
+                Some("claude-code-acp")
+            )
+            .expect("claude bridge"),
+            Resolution::Remote(_, Some(_))
+        ));
+        config.direct_agents = vec!["acp".into()];
+        for command in [Some("codex-acp"), Some("mock-agent"), None] {
+            assert!(matches!(
+                resolve_with(Some(&config), None, AgentSoftware::Acp, command)
+                    .expect("not refused"),
+                Resolution::Direct(_)
+            ));
+        }
+    }
+
+    /// Decision Q96: the ACP client is refused in a devcontainer or VM guest,
+    /// naming the bridge and `ah <agent>`; other guests are left to the guest
+    /// checks.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_acp_client_is_refused_in_a_guest() {
+        let bridge = acp_bridge::resolve(Some("codex-acp")).expect("bridge");
+        let refusal = refuse_bridge_in_guest(true, Some(&bridge)).expect_err("guest").to_string();
+        assert!(
+            refusal.contains("codex-acp") && refusal.contains("`ah codex`"),
+            "{refusal}"
+        );
+        refuse_bridge_in_guest(false, Some(&bridge)).expect("host");
+        refuse_bridge_in_guest(true, None).expect("no bridge");
+    }
+
+    /// Decision Q96: the bridged agent's configuration is located in the
+    /// ACP client's environment with the session home as `HOME`, as
+    /// `ah tui acp-client --session-home` runs it.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_bridged_agent_view_has_the_session_home() {
+        let mut prepared = std::process::Command::new("ah");
+        prepared
+            .env("HOME", "/caller-home")
+            .env("CODEX_HOME", "/session/.codex")
+            .env_remove("XAI_API_KEY");
+        let view = bridged_agent_view(&prepared, Path::new("/session"));
+        let envs: std::collections::BTreeMap<_, _> = view
+            .get_envs()
+            .map(|(key, value)| (key.to_os_string(), value.map(std::ffi::OsStr::to_os_string)))
+            .collect();
+        assert_eq!(envs[std::ffi::OsStr::new("HOME")], Some("/session".into()));
+        assert_eq!(
+            envs[std::ffi::OsStr::new("CODEX_HOME")],
+            Some("/session/.codex".into())
+        );
+        assert_eq!(envs[std::ffi::OsStr::new("XAI_API_KEY")], None);
+    }
     /// RLP-AREQ2 (Q11 as amended): on macOS, agy is launched only when the
     /// system trust settings trust the proxy's CA; otherwise the refusal
     /// names the repair command. Other agents and other platforms are not
@@ -1830,20 +3070,25 @@ mod tests {
     #[test]
     #[serial_test::parallel(env)]
     fn agy_on_macos_requires_the_system_trust_of_the_proxy_ca() {
-        use crate::health::proxy_trust::system_trust::{SystemTrust, TrustState};
+        use crate::health::proxy_trust::system_trust::{
+            SessionSignals, SystemTrust, TrustCallError, TrustState,
+        };
 
         struct Fixed(Result<TrustState, String>, std::sync::Mutex<usize>);
         impl SystemTrust for Fixed {
             fn state(&self, _der: &[u8]) -> Result<TrustState, String> {
                 self.0.clone()
             }
-            fn trust(&self, _pem: &str, _sha: &str) -> Result<(), String> {
+            fn trust(&self, _pem: &str, _sha: &str) -> Result<(), TrustCallError> {
                 *self.1.lock().expect("lock") += 1;
                 Ok(())
             }
-            fn untrust(&self, _pem: &str, _sha: &str) -> Result<(), String> {
+            fn untrust(&self, _pem: &str, _sha: &str) -> Result<(), TrustCallError> {
                 *self.1.lock().expect("lock") += 1;
                 Ok(())
+            }
+            fn session(&self) -> SessionSignals {
+                SessionSignals::default()
             }
         }
         let names: Vec<llm_api_proxy::remote::ca::PublicName> =
@@ -2016,15 +3261,17 @@ mod tests {
                 "{name} is removed from the agent environment"
             );
         }
-        // The last word on ANTHROPIC_API_KEY is the placeholder.
+        // The last word on ANTHROPIC_AUTH_TOKEN is the placeholder: in
+        // ANTHROPIC_API_KEY an interactive Claude Code would stop at "Do you
+        // want to use this API key?" (FC4 UXFIX, HL15).
         let last = overrides
             .iter()
             .rev()
-            .find(|(name, _)| *name == "ANTHROPIC_API_KEY")
-            .expect("ANTHROPIC_API_KEY");
+            .find(|(name, _)| *name == "ANTHROPIC_AUTH_TOKEN")
+            .expect("ANTHROPIC_AUTH_TOKEN");
         assert_eq!(last.1, Some(PROXY_PLACEHOLDER_API_KEY));
         // Claude's other credential forms stay removed.
-        for name in ["ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"] {
+        for name in ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"] {
             let last = overrides.iter().rev().find(|(n, _)| *n == name).expect(name);
             assert_eq!(last.1, None, "{name} stays removed");
         }
@@ -2087,6 +3334,34 @@ mod tests {
             !codex.iter().any(|(name, _)| *name == "AGENT_CLI_CREDENTIAL_STORE"),
             "only cursor-agent's launch selects its credential store"
         );
+    }
+
+    /// Decision Q104: a remote-mode Claude Code launch disables Claude Code's
+    /// auto-updater in its own environment (the last word, so an exported
+    /// `DISABLE_AUTOUPDATER=0` cannot turn it back on), and no other agent's
+    /// launch sets Claude Code's variable.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn claude_remote_launch_disables_the_auto_updater() {
+        let overrides = agent_environment_overrides(AgentSoftware::Claude);
+        let last = overrides
+            .iter()
+            .rev()
+            .find(|(name, _)| *name == "DISABLE_AUTOUPDATER")
+            .expect("DISABLE_AUTOUPDATER is set");
+        assert_eq!(last.1, Some("1"));
+        for agent in [
+            AgentSoftware::Codex,
+            AgentSoftware::Grok,
+            AgentSoftware::Opencode,
+        ] {
+            assert!(
+                !agent_environment_overrides(agent)
+                    .iter()
+                    .any(|(name, _)| *name == "DISABLE_AUTOUPDATER"),
+                "{agent:?}"
+            );
+        }
     }
 
     /// G9 (decisions Q53-Q55): a remote Goose launch carries the placeholder
@@ -2214,6 +3489,11 @@ mod tests {
         }
         assert!(writes_login_placeholder(
             &PlaceholderDescriptor::gemini_google()
+        ));
+        // Q99: Claude Code's static subscription token replaces the
+        // credential variables as a login does (in its environment).
+        assert!(writes_login_placeholder(
+            &PlaceholderDescriptor::ClaudeOauthToken {}
         ));
 
         // Decision Q57: a Goose session on a held ChatGPT or SuperGrok login
@@ -2445,6 +3725,99 @@ mod tests {
         assert_eq!(macos_seatbelt_refusal(false, false), None);
     }
 
+    /// Decision Q97: the default Windows sandbox's `loopback_only` policy
+    /// leaves the relay no route to the proxy, so a sandboxed launch
+    /// without `--allow-network` is refused naming both ways out; with
+    /// `--allow-network` or without the sandbox it is not.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn windows_job_object_refuses_only_a_sandboxed_launch_without_network() {
+        let refusal = windows_job_object_refusal(true, false).expect("refused");
+        assert!(
+            refusal.contains("Windows sandbox")
+                && refusal.contains("--allow-network")
+                && refusal.contains("--no-sandbox"),
+            "{refusal}"
+        );
+        assert_eq!(windows_job_object_refusal(true, true), None);
+        assert_eq!(windows_job_object_refusal(false, false), None);
+    }
+
+    /// Decision Q97: on Windows only the agents that trust nothing but the
+    /// system's certificate store (agy) are refused, naming the agent and
+    /// `direct-agents`; every agent that takes the CA per process is served,
+    /// and nothing is refused on another platform.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn windows_refuses_only_the_agents_that_trust_only_the_system_store() {
+        let refusal = windows_agent_refusal(AgentSoftware::AntiGravity, true).expect("refused");
+        assert!(
+            refusal.contains("`agy`")
+                && refusal.contains("Windows certificate store")
+                && refusal.contains("llm-proxy.direct-agents"),
+            "{refusal}"
+        );
+        for agent in AgentSoftware::all() {
+            assert_eq!(
+                windows_agent_refusal(*agent, false),
+                None,
+                "{agent:?} is never refused off Windows here"
+            );
+            assert_eq!(
+                windows_agent_refusal(*agent, true).is_some(),
+                verifies_only_against_system_trust(*agent),
+                "{agent:?}"
+            );
+        }
+        for served in [
+            AgentSoftware::Claude,
+            AgentSoftware::Codex,
+            AgentSoftware::Grok,
+            AgentSoftware::Opencode,
+            AgentSoftware::Goose,
+        ] {
+            assert_eq!(windows_agent_refusal(served, true), None, "{served:?}");
+        }
+    }
+
+    /// Decision Q97: where the relay runs, per platform and sandbox, and
+    /// that no credential shim runs on Windows with or without a sandbox
+    /// (Credential-Switching-Shim.md Q2 is open for Windows).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn relay_placement_runs_no_shim_on_windows() {
+        assert_eq!(
+            RelayPlacement::for_launch(false, false, false),
+            RelayPlacement::Host
+        );
+        assert_eq!(
+            RelayPlacement::for_launch(true, true, false),
+            RelayPlacement::LinuxNamespaceSandbox
+        );
+        assert_eq!(
+            RelayPlacement::for_launch(true, false, false),
+            RelayPlacement::OtherSandbox
+        );
+        assert_eq!(
+            RelayPlacement::for_launch(false, false, true),
+            RelayPlacement::WindowsHost
+        );
+        assert_eq!(
+            RelayPlacement::for_launch(true, false, true),
+            RelayPlacement::OtherSandbox
+        );
+        assert_eq!(RelayPlacement::Host.shim_refusal(), None);
+        assert_eq!(RelayPlacement::LinuxNamespaceSandbox.shim_refusal(), None);
+        assert_eq!(
+            RelayPlacement::OtherSandbox.shim_refusal(),
+            Some("sandbox_placement_unsupported")
+        );
+        assert_eq!(
+            RelayPlacement::WindowsHost.shim_refusal(),
+            Some("windows_placement_unsupported")
+        );
+    }
+
     /// RLP-AREQ6 and decision Q34: the capture-session request carries the
     /// session's restricting policy and its affinity hint (a session under a
     /// policy is no longer refused); blank names and a policy that restricts
@@ -2487,5 +3860,503 @@ mod tests {
             serde_json::json!({"ah_session_id": "s", "agent": "claude"}),
             "nothing restricting or named is sent"
         );
+    }
+
+    /// Decision Q119: a launch whose passthrough arguments continue an agent
+    /// conversation names it; any other launch, and an agent the proxy has
+    /// no conversation header for, sends no field (the request an older
+    /// proxy accepts). Only the proxy's invalid-request refusal is taken for
+    /// an older proxy.
+    #[test]
+    fn a_continuation_names_its_native_conversation() {
+        use crate::llm_proxy_client::RemoteProxyClientError;
+        const ID: &str = "4f1c2d8e-0b7a-4c55-9a39-1f0e6d2b7c11";
+        let args = |list: &[&str]| list.iter().map(|arg| (*arg).to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            continued_native_session(
+                AgentSoftware::Claude,
+                &args(&["--resume", ID, "--fork-session"])
+            )
+            .as_deref(),
+            Some(ID)
+        );
+        assert_eq!(
+            continued_native_session(AgentSoftware::Codex, &args(&["exec", "fork", ID, "q"]))
+                .as_deref(),
+            Some(ID)
+        );
+        assert_eq!(
+            continued_native_session(
+                AgentSoftware::Claude,
+                &args(&["-p", "q", "--session-id", ID])
+            ),
+            None
+        );
+        assert_eq!(
+            continued_native_session(AgentSoftware::Opencode, &args(&["--resume", ID])),
+            None
+        );
+
+        let body = |conversation: Option<&str>| {
+            let params = CaptureSessionParams {
+                continues_native_session: conversation.map(str::to_string),
+                ..session_params(AgentSoftware::Claude, "s", None, None, None)
+            };
+            serde_json::to_value(&params).expect("json")
+        };
+        assert_eq!(body(Some(ID))["continues_native_session"], ID);
+        assert!(body(None).get("continues_native_session").is_none());
+
+        let refused = |status: u16, code: &str| RemoteProxyClientError::ProxyRefused {
+            status,
+            code: code.to_string(),
+        };
+        assert!(refused_as_invalid_request(&refused(
+            400,
+            "remote_proxy_invalid_capture_session_request"
+        )));
+        assert!(!refused_as_invalid_request(&refused(400, "Bad Request")));
+        assert!(!refused_as_invalid_request(&refused(
+            502,
+            "remote_proxy_no_account"
+        )));
+    }
+
+    /// ACS-AREQ1 phase 2: which remote-mode launches run a credential shim
+    /// beside the agent, and why the others substitute.
+    mod credential_shim {
+        use super::*;
+        use ah_credentials::switch_shim::ConfigRoot;
+        use ah_credentials::switch_strategy::LoginDelivery;
+
+        fn chatgpt() -> PlaceholderDescriptor {
+            PlaceholderDescriptor::CodexChatgpt {
+                account_id: Some("acct-test".to_string()),
+                plan_type: None,
+            }
+        }
+
+        fn login(
+            descriptor: &PlaceholderDescriptor,
+            delivery: LoginDelivery,
+            layout: ConfigRoot,
+        ) -> ShimLogin<'_> {
+            ShimLogin {
+                descriptor,
+                delivery,
+                root: Some((PathBuf::from("/session/root"), layout)),
+            }
+        }
+
+        /// Goose on a held ChatGPT login is M1: unsandboxed and in the
+        /// Linux namespace sandbox (where the relay, and the shim in it,
+        /// share the agent's view of its files) the shim runs, rooted at
+        /// the session's `GOOSE_PATH_ROOT`.
+        #[test]
+        #[serial_test::parallel(env)]
+        fn goose_on_a_chatgpt_login_runs_a_shim_where_its_relay_runs() {
+            let descriptor = chatgpt();
+            for placement in [RelayPlacement::Host, RelayPlacement::LinuxNamespaceSandbox] {
+                let launch = plan_credential_shim(
+                    AgentSoftware::Goose,
+                    Some("1.50.1"),
+                    placement,
+                    Some(login(
+                        &descriptor,
+                        LoginDelivery::NativeFile,
+                        ConfigRoot::GoosePathRoot,
+                    )),
+                )
+                .expect("a shim runs");
+                assert_eq!(launch.agent, AgentSoftware::Goose);
+                assert_eq!(launch.version, "1.50.1");
+                assert_eq!(launch.root, PathBuf::from("/session/root"));
+                assert_eq!(launch.layout, ConfigRoot::GoosePathRoot);
+            }
+        }
+
+        /// Decision Q97: a Windows host without a sandbox runs no shim
+        /// either (Q2 of the shim spec is open for Windows as a whole); the
+        /// agent whose shim would run on Linux is substituted.
+        #[test]
+        #[serial_test::parallel(env)]
+        fn a_windows_host_falls_back_to_substitution() {
+            let descriptor = chatgpt();
+            let goose = login(
+                &descriptor,
+                LoginDelivery::NativeFile,
+                ConfigRoot::GoosePathRoot,
+            );
+            assert!(!may_run_credential_shim(
+                AgentSoftware::Goose,
+                RelayPlacement::WindowsHost,
+                Some(&goose),
+            ));
+            assert_eq!(
+                plan_credential_shim(
+                    AgentSoftware::Goose,
+                    Some("1.50.1"),
+                    RelayPlacement::WindowsHost,
+                    Some(goose),
+                )
+                .unwrap_err(),
+                "windows_placement_unsupported"
+            );
+        }
+
+        /// Q2 of the shim spec: a sandbox whose shim placement is not
+        /// settled (macOS Seatbelt, a Windows job object) runs no shim, and
+        /// the session is substituted, before the agent is even asked its
+        /// version.
+        #[test]
+        #[serial_test::parallel(env)]
+        fn another_sandbox_falls_back_to_substitution() {
+            let descriptor = chatgpt();
+            let goose = login(
+                &descriptor,
+                LoginDelivery::NativeFile,
+                ConfigRoot::GoosePathRoot,
+            );
+            assert!(!may_run_credential_shim(
+                AgentSoftware::Goose,
+                RelayPlacement::OtherSandbox,
+                Some(&goose),
+            ));
+            assert_eq!(
+                plan_credential_shim(
+                    AgentSoftware::Goose,
+                    Some("1.50.1"),
+                    RelayPlacement::OtherSandbox,
+                    Some(goose),
+                )
+                .unwrap_err(),
+                "sandbox_placement_unsupported"
+            );
+        }
+
+        /// Q4, measured 2026-10-27: a remote-mode OpenCode launch hands the
+        /// login in `OPENCODE_AUTH_CONTENT`, which OpenCode 1.19.0 prefers
+        /// to a rewritten `auth.json`, so it runs no shim (M6) and no `503`
+        /// is spent on a switch it would not see.
+        #[test]
+        #[serial_test::parallel(env)]
+        fn opencode_with_its_login_in_the_environment_is_substituted() {
+            let descriptor = chatgpt();
+            let delivered = shim_login(
+                AgentSoftware::Opencode,
+                Some(&descriptor),
+                None,
+                Some(Path::new("/session/home")),
+            )
+            .expect("a login");
+            assert_eq!(delivered.delivery, LoginDelivery::Environment);
+            assert_eq!(
+                plan_credential_shim(
+                    AgentSoftware::Opencode,
+                    Some("1.19.0"),
+                    RelayPlacement::Host,
+                    Some(delivered),
+                )
+                .unwrap_err(),
+                "login_in_environment"
+            );
+        }
+
+        #[test]
+        #[serial_test::parallel(env)]
+        fn agents_and_versions_without_a_native_login_plan_are_substituted() {
+            let descriptor = chatgpt();
+            let file = || login(&descriptor, LoginDelivery::NativeFile, ConfigRoot::Home);
+            // Measured M6.
+            for (agent, version) in [
+                (AgentSoftware::Codex, "0.162.1"),
+                (AgentSoftware::Gemini, "0.64.0"),
+            ] {
+                assert_eq!(
+                    plan_credential_shim(agent, Some(version), RelayPlacement::Host, Some(file()))
+                        .unwrap_err(),
+                    "strategy_substitution",
+                    "{agent:?}"
+                );
+            }
+            // An unmeasured or unknown Goose version.
+            assert_eq!(
+                plan_credential_shim(
+                    AgentSoftware::Goose,
+                    Some("1.99.0"),
+                    RelayPlacement::Host,
+                    Some(file()),
+                )
+                .unwrap_err(),
+                "unmeasured_version"
+            );
+            assert_eq!(
+                plan_credential_shim(
+                    AgentSoftware::Goose,
+                    None,
+                    RelayPlacement::Host,
+                    Some(file())
+                )
+                .unwrap_err(),
+                "unknown_version"
+            );
+            // A version the proxy's attach request would refuse for good
+            // (whitespace inside, or too long) runs no shim either.
+            let long = "1".repeat(129);
+            for version in ["1.50.1 (build 7)", "1.50.1\tx", long.as_str()] {
+                assert_eq!(
+                    plan_credential_shim(
+                        AgentSoftware::Goose,
+                        Some(version),
+                        RelayPlacement::Host,
+                        Some(file()),
+                    )
+                    .unwrap_err(),
+                    "unknown_version",
+                    "{version:?}"
+                );
+            }
+            // No placeholder login (an API key account): nothing to write.
+            assert_eq!(
+                plan_credential_shim(
+                    AgentSoftware::Goose,
+                    Some("1.50.1"),
+                    RelayPlacement::Host,
+                    None,
+                )
+                .unwrap_err(),
+                "no_placeholder_login"
+            );
+            // Goose on a held SuperGrok login: no measured native-file switch.
+            let grok = PlaceholderDescriptor::GrokOidc {
+                issuer: "https://auth.x.ai".to_string(),
+                client_id: "client".to_string(),
+            };
+            assert_eq!(
+                plan_credential_shim(
+                    AgentSoftware::Goose,
+                    Some("1.50.1"),
+                    RelayPlacement::Host,
+                    Some(login(
+                        &grok,
+                        LoginDelivery::NativeFile,
+                        ConfigRoot::GoosePathRoot
+                    )),
+                )
+                .unwrap_err(),
+                "no_native_login_writer"
+            );
+            // Claude Code with another agent's placeholder: no writer.
+            assert_eq!(
+                plan_credential_shim_on(
+                    AgentSoftware::Claude,
+                    Some("2.1.300"),
+                    RelayPlacement::Host,
+                    Some(login(
+                        &grok,
+                        LoginDelivery::NativeFile,
+                        ConfigRoot::ClaudeSecureStorage
+                    )),
+                    true,
+                )
+                .unwrap_err(),
+                "no_native_login_writer"
+            );
+        }
+
+        fn claude() -> PlaceholderDescriptor {
+            PlaceholderDescriptor::ClaudeAiOauth {
+                scopes: Vec::new(),
+                subscription_type: None,
+                rate_limit_tier: None,
+            }
+        }
+
+        fn grok() -> PlaceholderDescriptor {
+            PlaceholderDescriptor::GrokOidc {
+                issuer: "https://auth.x.ai".to_string(),
+                client_id: "client".to_string(),
+            }
+        }
+
+        /// Decision Q1 (M1′): Claude Code and grok on a held login run a
+        /// shim on a Linux host, unsandboxed or in the Linux namespace
+        /// sandbox, rooted at the directory the launch wrote their
+        /// placeholder into (Claude Code's secure-storage directory, grok's
+        /// `GROK_HOME`), for their measured versions.
+        #[test]
+        #[serial_test::parallel(env)]
+        fn claude_code_and_grok_run_a_shim_for_m1_prime_on_linux() {
+            for (agent, descriptor, version, layout) in [
+                (
+                    AgentSoftware::Claude,
+                    claude(),
+                    "2.1.300",
+                    ConfigRoot::ClaudeSecureStorage,
+                ),
+                (
+                    AgentSoftware::Claude,
+                    claude(),
+                    "2.1.140",
+                    ConfigRoot::ClaudeSecureStorage,
+                ),
+                (AgentSoftware::Grok, grok(), "1.0.52", ConfigRoot::GrokHome),
+                (AgentSoftware::Grok, grok(), "0.2.82", ConfigRoot::GrokHome),
+            ] {
+                let home = held_placeholder::PlaceholderHome {
+                    dir: PathBuf::from("/session/held-login"),
+                    vars: Vec::new(),
+                };
+                let delivered =
+                    shim_login(agent, Some(&descriptor), Some(&home), None).expect("a login");
+                assert_eq!(delivered.delivery, LoginDelivery::NativeFile);
+                assert_eq!(
+                    delivered.root,
+                    Some((PathBuf::from("/session/held-login"), layout))
+                );
+                for placement in [RelayPlacement::Host, RelayPlacement::LinuxNamespaceSandbox] {
+                    let delivered =
+                        shim_login(agent, Some(&descriptor), Some(&home), None).expect("a login");
+                    let launch = plan_credential_shim_on(
+                        agent,
+                        Some(version),
+                        placement,
+                        Some(delivered),
+                        true,
+                    )
+                    .unwrap_or_else(|reason| panic!("{agent:?} {version}: {reason}"));
+                    assert_eq!(launch.agent, agent);
+                    assert_eq!(launch.version, version);
+                    assert_eq!(launch.layout, layout);
+                    assert_eq!(launch.root, PathBuf::from("/session/held-login"));
+                }
+                // Without the session directory there is no root.
+                let rootless = shim_login(agent, Some(&descriptor), None, None).expect("a login");
+                assert_eq!(
+                    plan_credential_shim_on(
+                        agent,
+                        Some(version),
+                        RelayPlacement::Host,
+                        Some(rootless),
+                        true
+                    )
+                    .unwrap_err(),
+                    "no_configuration_root"
+                );
+            }
+        }
+
+        /// M1′ stays off on macOS and Windows (Claude Code reads its
+        /// Keychain item first on macOS; Q2 of the shim spec is open), in a
+        /// sandbox whose shim placement is not settled, and for versions
+        /// outside the measured ranges: those sessions are substituted.
+        #[test]
+        #[serial_test::parallel(env)]
+        fn m1_prime_is_substituted_off_linux_and_outside_the_measured_versions() {
+            for (agent, descriptor, version, layout) in [
+                (
+                    AgentSoftware::Claude,
+                    claude(),
+                    "2.1.300",
+                    ConfigRoot::ClaudeSecureStorage,
+                ),
+                (AgentSoftware::Grok, grok(), "1.0.52", ConfigRoot::GrokHome),
+            ] {
+                let file = || login(&descriptor, LoginDelivery::NativeFile, layout);
+                assert_eq!(
+                    plan_credential_shim_on(
+                        agent,
+                        Some(version),
+                        RelayPlacement::Host,
+                        Some(file()),
+                        false
+                    )
+                    .unwrap_err(),
+                    "credential_error_platform_unsupported",
+                    "{agent:?} off Linux"
+                );
+                assert_eq!(
+                    plan_credential_shim_on(
+                        agent,
+                        Some(version),
+                        RelayPlacement::WindowsHost,
+                        Some(file()),
+                        false
+                    )
+                    .unwrap_err(),
+                    "windows_placement_unsupported"
+                );
+                assert_eq!(
+                    plan_credential_shim_on(
+                        agent,
+                        Some(version),
+                        RelayPlacement::OtherSandbox,
+                        Some(file()),
+                        true
+                    )
+                    .unwrap_err(),
+                    "sandbox_placement_unsupported"
+                );
+            }
+            for (agent, descriptor, version, layout) in [
+                (
+                    AgentSoftware::Claude,
+                    claude(),
+                    "2.1.317",
+                    ConfigRoot::ClaudeSecureStorage,
+                ),
+                (AgentSoftware::Grok, grok(), "1.0.70", ConfigRoot::GrokHome),
+            ] {
+                assert_eq!(
+                    plan_credential_shim_on(
+                        agent,
+                        Some(version),
+                        RelayPlacement::Host,
+                        Some(login(&descriptor, LoginDelivery::NativeFile, layout)),
+                        true
+                    )
+                    .unwrap_err(),
+                    "unmeasured_version",
+                    "{agent:?} {version}"
+                );
+            }
+            // This host's own answer.
+            assert_eq!(M1_PRIME_ON_THIS_HOST, cfg!(target_os = "linux"));
+        }
+
+        /// Goose's login lives in the session `GOOSE_PATH_ROOT` the launch
+        /// wrote; without one there is no root to write.
+        #[test]
+        #[serial_test::parallel(env)]
+        fn goose_is_rooted_at_its_session_path_root() {
+            let descriptor = chatgpt();
+            let home = held_placeholder::PlaceholderHome {
+                dir: PathBuf::from("/session/goose-root"),
+                vars: Vec::new(),
+            };
+            let goose = shim_login(AgentSoftware::Goose, Some(&descriptor), Some(&home), None)
+                .expect("a login");
+            assert_eq!(goose.delivery, LoginDelivery::NativeFile);
+            assert_eq!(
+                goose.root,
+                Some((
+                    PathBuf::from("/session/goose-root"),
+                    ConfigRoot::GoosePathRoot
+                ))
+            );
+            let rootless =
+                shim_login(AgentSoftware::Goose, Some(&descriptor), None, None).expect("a login");
+            assert_eq!(
+                plan_credential_shim(
+                    AgentSoftware::Goose,
+                    Some("1.50.1"),
+                    RelayPlacement::Host,
+                    Some(rootless),
+                )
+                .unwrap_err(),
+                "no_configuration_root"
+            );
+            assert!(shim_login(AgentSoftware::Goose, None, Some(&home), None).is_none());
+        }
     }
 }

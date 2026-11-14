@@ -164,8 +164,11 @@ if [[ "${AH_VM_SKIP_PREP:-0}" != "1" ]]; then
       cargo build --tests --workspace --jobs 2 -q
     # Stop any prior daemon + cleanup orphan FUSE mounts before recreating
     # the test filesystems (mirrors clean-restart-ah-fs-snapshots-daemon).
-    bash scripts/stop-ah-fs-snapshots-daemon.sh 2>/dev/null || true
-    sudo killall agentharborfs-daemon ah-fs-snapshots-daemon 2>/dev/null || true
+    # Only the daemon and children this worktree recorded are stopped; the
+    # sweep fails (and so does the prep) if an unrecorded daemon for this
+    # worktree is still running, instead of killing it by name.
+    bash scripts/stop-ah-fs-snapshots-daemon.sh || true
+    bash scripts/kill-worktree-ah-fs-snapshots-daemons.sh
     bash scripts/cleanup-test-filesystems.sh 2>/dev/null || true
     bash scripts/create-test-filesystems.sh
     bash scripts/start-ah-fs-snapshots-daemon.sh --no-build

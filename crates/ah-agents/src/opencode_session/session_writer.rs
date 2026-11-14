@@ -68,6 +68,7 @@
 //!
 //! - OpenCode project: https://github.com/sst/opencode
 
+use crate::session_writer_registry::WriterLoss;
 use ah_core::{
     AgentSessionWriter, AgentType, ObservedEventKind, ObservedEventTimeline, Result as AhResult,
     SessionFileContent, SessionMetadata,
@@ -335,6 +336,17 @@ pub struct OpenCodeSessionWriter {
 }
 
 impl OpenCodeSessionWriter {
+    /// What this writer loses of the history the model receives
+    /// ([`crate::session_writer_registry::production_writer_fidelity`]): it skips thinking and
+    /// the observed side effects that map to no part.
+    pub const HISTORY_LOSSES: &'static [WriterLoss] = &[
+        WriterLoss::Thinking,
+        WriterLoss::FileModification,
+        WriterLoss::TerminalCommand,
+        WriterLoss::SubAgentBoundary,
+        WriterLoss::LlmRequest,
+    ];
+
     /// Create a new OpenCode session writer with the minimal fallback schema.
     pub fn new() -> Self {
         Self {
@@ -1323,13 +1335,15 @@ mod tests {
             .expect("read back");
         let entries: Vec<_> = events.into_iter().map(|event| event.entry_type).collect();
 
+        // The watcher names the session first (its `SessionHeader`).
         assert!(
             matches!(
                 entries.as_slice(),
                 [
+                    SessionEntryType::SessionHeader { session_id, .. },
                     SessionEntryType::ToolUse { tool_id: Some(call), .. },
                     SessionEntryType::ToolResult { tool_id, content, is_error: true },
-                ] if tool_id == call && content == "No such file or directory"
+                ] if session_id == "ses_x" && tool_id == call && content == "No such file or directory"
             ),
             "{entries:#?}"
         );
@@ -1626,6 +1640,15 @@ mod tests {
         let mut watcher = OpenCodeSessionWatcher::new(db_path.clone());
         let mut rx = watcher.start(false).await.expect("start watcher");
 
+        // The watcher names the session first; then the seven entries.
+        let header = timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("the session's header in time")
+            .expect("the channel is open");
+        assert!(
+            matches!(&header.entry_type, SessionEntryType::SessionHeader { .. }),
+            "{header:?}"
+        );
         let mut entries = Vec::new();
         for _ in 0..7 {
             match timeout(Duration::from_secs(5), rx.recv()).await {

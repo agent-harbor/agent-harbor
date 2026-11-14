@@ -196,6 +196,9 @@ pub fn get_default_log_dir() -> String {
 pub struct DaemonClient {
     socket_path: String,
     io_timeout: Duration,
+    /// Set only by [`Self::for_fake_daemon`]: the daemon is a unit test's
+    /// in-process double, so dataset names outside the test pool are fine.
+    fake_daemon: bool,
 }
 
 const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(120);
@@ -232,6 +235,7 @@ impl DaemonClient {
         Self {
             socket_path,
             io_timeout: DEFAULT_IO_TIMEOUT,
+            fake_daemon: false,
         }
     }
 
@@ -245,6 +249,20 @@ impl DaemonClient {
         Self {
             socket_path: socket_path.as_ref().to_string_lossy().to_string(),
             io_timeout: DEFAULT_IO_TIMEOUT,
+            fake_daemon: false,
+        }
+    }
+
+    /// A client of a unit test's **in-process fake daemon** at `socket_path`.
+    ///
+    /// Under the test harness a ZFS mutation is refused unless it names a
+    /// dataset of the ZFS test pool (`ah_domain_types::test_harness`). A fake
+    /// daemon touches no dataset, so its tests may use any names; the
+    /// machine-wide socket is still refused. Never use this outside tests.
+    pub fn for_fake_daemon<P: AsRef<Path>>(socket_path: P) -> Self {
+        Self {
+            fake_daemon: true,
+            ..Self::with_socket_path(socket_path)
         }
     }
 
@@ -288,6 +306,19 @@ impl DaemonClient {
         // Captured before the payload moves into the transport, and payload-free
         // so no dataset name or launch argument is disclosed by this line.
         let kind = request.kind();
+        // A test must never reach a real dataset: refuse a ZFS mutation of a
+        // dataset outside the test pool, or through the machine-wide daemon,
+        // before connecting (`specs/FS-Snapshots/FS-Snapshots-Overview.md`
+        // § "Tests never reach a real dataset").
+        if let Some(targets) = request.zfs_mutation_targets() {
+            let targets: Vec<&str> = targets.iter().map(String::as_str).collect();
+            ah_domain_types::test_harness::check_zfs_mutation_under_test(
+                kind,
+                if self.fake_daemon { &[] } else { &targets },
+                Some(Path::new(&self.socket_path)),
+            )
+            .map_err(DaemonError::RefusedUnderTest)?;
+        }
         let started = std::time::Instant::now();
         let result = self.send_request_with_fds_inner(request, fds);
         let duration_ms = started.elapsed().as_millis() as u64;
@@ -904,8 +935,8 @@ impl DaemonClient {
         }
     }
 
-    pub fn unmount_agentharborfs_fuse(&self) -> Result<(), DaemonError> {
-        match self.send_request(Request::unmount_agentharborfs_fuse())? {
+    pub fn unmount_agentharborfs_fuse(&self, mount_point: &[u8]) -> Result<(), DaemonError> {
+        match self.send_request(Request::unmount_agentharborfs_fuse(mount_point.to_vec()))? {
             Response::Success(_) => Ok(()),
             Response::Error(msg) => Err(DaemonError::DaemonError(
                 String::from_utf8_lossy(&msg).to_string(),
@@ -916,8 +947,11 @@ impl DaemonClient {
         }
     }
 
-    pub fn status_agentharborfs_fuse(&self) -> Result<AgentHarborFsFuseStatusData, DaemonError> {
-        match self.send_request(Request::status_agentharborfs_fuse())? {
+    pub fn status_agentharborfs_fuse(
+        &self,
+        mount_point: &[u8],
+    ) -> Result<AgentHarborFsFuseStatusData, DaemonError> {
+        match self.send_request(Request::status_agentharborfs_fuse(mount_point.to_vec()))? {
             Response::AgentHarborFsFuseStatus(status) => Ok(status),
             Response::Error(msg) => Err(DaemonError::DaemonError(
                 String::from_utf8_lossy(&msg).to_string(),
@@ -1148,6 +1182,11 @@ pub enum DaemonError {
 
     #[error("Daemon error: {0}")]
     DaemonError(String),
+
+    /// A ZFS mutation a process under the test harness must not perform
+    /// (`ah_domain_types::test_harness`). Decided before anything is sent.
+    #[error("{0}")]
+    RefusedUnderTest(String),
 }
 
 #[cfg(test)]
@@ -1429,7 +1468,7 @@ mod tests {
             "pool/work-ah_branch_branch-a".to_string(),
             "pool/work@ah_snapshot_branch-a".to_string(),
         ];
-        let client = DaemonClient::with_socket_path(&socket)
+        let client = DaemonClient::for_fake_daemon(&socket)
             .with_io_timeout(std::time::Duration::from_secs(2));
         client
             .renew_zfs_lease(targets.clone(), identity.clone())
@@ -1493,7 +1532,7 @@ mod tests {
             }
         });
 
-        let client = DaemonClient::with_socket_path(&socket)
+        let client = DaemonClient::for_fake_daemon(&socket)
             .with_io_timeout(std::time::Duration::from_secs(5));
         let (answered, answered_events) = capture_debug(|| client.send_request(Request::ping()));
         let (refused, refused_events) =

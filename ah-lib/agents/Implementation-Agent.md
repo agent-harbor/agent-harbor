@@ -38,6 +38,12 @@ milestone. The milestone file follows the format described in Milestones-Files.m
 3. **Run Verification**: Execute each verification command to confirm correctness.
    If tests fail, debug and fix before proceeding.
 
+3a. **Keep the Review Record**: In the milestone, record each spec you change under
+   `*** Spec Changes` (what changes in behaviour, its commits, `approval: pending`
+   until the operator approves), every test you add under `*** Verification`, the
+   architecture under `*** Implementation Details`, and the files under
+   `*** Key Source Files`. Reviewers read this instead of your diff.
+
 4. **Update Status**: When all deliverables are checked and verification passes,
    update the milestone status to "completed".
 

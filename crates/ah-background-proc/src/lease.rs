@@ -48,7 +48,7 @@
 //!    [`TreeContainment::cgroup_dir`](crate::TreeContainment::cgroup_dir)
 //!    whenever a tree is taken over under a containment tier that created
 //!    one. The Linux tier does (Agent Notification Channel M13), where the
-//!    host delegates the session's own cgroup; macOS has no cgroups, so
+//!    host delegates the cgroup the tree's root is in; macOS has no cgroups, so
 //!    `cgroup_paths` is empty there and the kill-and-remove half below is
 //!    exercised by its own test instead.
 //! 2. **The identity-pinned tree walk.** Each `tracked_members` seed is
@@ -59,10 +59,16 @@
 //!    ([`ah_proc_contain::walk`], which re-checks the identity before every
 //!    signal).
 //! 3. **The environment tag sweep.** A descendant that double-forked and was
-//!    reparented to `launchd` / `init` has no link left to the tree, but it
+//!    reparented away from it has no link left to the tree, but it
 //!    still carries the `AH_SESSION_ID` its `execve` gave it in its **kernel**
-//!    environment, which it cannot edit away. Children of pid 1 whose kernel
-//!    environment names *this* session are terminated the same guarded way.
+//!    environment, which it cannot edit away. Every process whose kernel
+//!    environment names *this* session and whose parent's does not has left
+//!    its tree, wherever it was reparented (pid 1, or a child subreaper such
+//!    as `systemd --user`), and is terminated with its tree the same guarded
+//!    way. The lease is read again between the scan and the first signal: a
+//!    session resumed under the same id rewrites it before launching
+//!    anything, so a rewritten lease means the scan may have seen the live
+//!    incarnation, and nothing is signalled.
 //!
 //! Five properties hold throughout, and each is a test:
 //!
@@ -124,7 +130,7 @@
 //!
 //! A sweep runs inside some process tree, and after a recorder crash that
 //! tree can be the very one being reaped: the agent the recorder launched is
-//! orphaned to pid 1 and still carries the session's `AH_SESSION_ID`, so an
+//! orphaned and still carries the session's `AH_SESSION_ID`, so an
 //! `ah` command **the agent itself runs** would find its own parent in the
 //! tag sweep. Signalling it would kill the process that is waiting for this
 //! command's output.
@@ -243,7 +249,9 @@ pub const SESSION_START_REAP_BUDGET: Duration = Duration::from_secs(5);
 /// The most a sweep may overrun its budget by: the step in flight when the
 /// budget expires cannot be preempted, and the longest such step is one
 /// process-table listing plus one signal pass over one tree. Asserted by
-/// `the_reap_of_a_live_tree_stays_inside_its_wall_clock_budget`.
+/// `the_reap_of_a_live_tree_stays_inside_its_wall_clock_budget`, which adds a
+/// measurement-noise allowance on top of it -- see `MEASUREMENT_NOISE` there
+/// for why a wall-clock reading on a busy host is not the same quantity.
 pub const REAP_BUDGET_OVERRUN: Duration = Duration::from_millis(750);
 
 /// The most ancestors of this process the sweep records in its exclusion
@@ -661,8 +669,8 @@ impl LeaseJournal {
     /// tree it takes over, with whatever
     /// [`TreeContainment::cgroup_dir`](crate::TreeContainment::cgroup_dir)
     /// reports. Only a cgroup containment tier reports one: the Linux tier
-    /// where the host delegates the session's own cgroup, and nothing on
-    /// macOS.
+    /// where the host delegates the cgroup the tree's root is in, and
+    /// nothing on macOS.
     pub fn track_cgroup(&mut self, path: impl Into<PathBuf>) {
         let path = path.into();
         if !self.lease.cgroup_paths.contains(&path) {
@@ -1186,16 +1194,28 @@ fn reap_one(path: &Path, sweep: &SweepContext, report: &mut ReapReport) {
 
     // The tag sweep runs even when every seed was already gone: its whole
     // purpose is the descendant that left the tree before the crash.
+    let mut superseded = false;
     if sweep.spent() {
         report.budget_exhausted = true;
         clean = false;
     } else {
-        let outcome = reap_by_session_tag(&lease.session_id, sweep);
+        let outcome =
+            reap_by_session_tag(&lease.session_id, sweep, || lease_unchanged(path, &lease));
         terminated += outcome.terminated;
-        clean &= outcome.survivors.is_empty();
+        clean &= outcome.survivors.is_empty() && !outcome.unfinished;
+        if outcome.unfinished {
+            report.budget_exhausted = true;
+        }
+        superseded = outcome.superseded;
     }
 
     report.processes_terminated += terminated;
+    // A lease a restarted owner rewrote while this sweep ran is that owner's
+    // now, and removing it would cost the live session its crash recovery.
+    if superseded || !lease_unchanged(path, &lease) {
+        report.owners_alive += 1;
+        return;
+    }
     // A boot-independent reap has done everything it will ever be able to do
     // for this lease, so it is removed whatever the recoveries found:
     // keeping it would only reproduce the warning-every-sweep it replaced.
@@ -1212,6 +1232,14 @@ fn reap_one(path: &Path, sweep: &SweepContext, report: &mut ReapReport) {
              next sweep finishes the job"
         );
     }
+}
+
+/// Whether the lease at `path` is still exactly `lease`: only its owner ever
+/// writes it, and that owner is dead, so a change means a restarted owner
+/// (the same session, resumed) has taken it over, and a missing file means
+/// that owner released it.
+fn lease_unchanged(path: &Path, lease: &SessionLease) -> bool {
+    read_lease(path).as_ref() == Some(lease)
 }
 
 /// Read and validate one lease file.
@@ -1299,6 +1327,13 @@ pub(crate) struct TerminationOutcome {
     pub(crate) terminated: usize,
     /// Pids still alive — or not proven dead — afterwards (empty on success).
     pub(crate) survivors: Vec<u32>,
+    /// The budget ran out before the tag sweep had read every process's
+    /// tag, so a process it did not read may still be the session's: the
+    /// lease is kept for the next sweep.
+    pub(crate) unfinished: bool,
+    /// The lease was rewritten (or released) by a restarted owner while the
+    /// tag sweep ran, so nothing was signalled and the lease is that owner's.
+    pub(crate) superseded: bool,
 }
 
 /// Terminate the tree rooted at `root` — but only if `root` still names the
@@ -1472,12 +1507,37 @@ fn wait_until(budget: Duration, mut done: impl FnMut() -> bool) {
     }
 }
 
-/// The environment tag sweep: processes reparented to pid 1 whose kernel
-/// environment names `session_id`, and their trees.
-pub(crate) fn reap_by_session_tag(session_id: &str, sweep: &SweepContext) -> TerminationOutcome {
+/// The environment tag sweep: the processes of `session_id` that left their
+/// tree ([`session_roots`]), and their trees.
+///
+/// `lease_unchanged` is asked once the scan is done and before anything is
+/// signalled. A crashed session can be resumed under the same id, and a
+/// restarted owner rewrites the lease before it launches anything, so a
+/// process of the *live* incarnation that the scan saw implies a rewritten
+/// lease: when it answers `false` nothing is signalled and
+/// [`TerminationOutcome::superseded`] is set.
+pub(crate) fn reap_by_session_tag(
+    session_id: &str,
+    sweep: &SweepContext,
+    lease_unchanged: impl FnOnce() -> bool,
+) -> TerminationOutcome {
     let mut outcome = TerminationOutcome::default();
-    let orphans = reparented_pids();
+    let Some(orphans) = session_roots(session_id, sweep) else {
+        outcome.unfinished = true;
+        return outcome;
+    };
     if orphans.is_empty() {
+        return outcome;
+    }
+    if !lease_unchanged() {
+        tracing::info!(
+            component = "ah-background-proc",
+            operation = "reap_orphaned_leases",
+            session_id,
+            "the session's lease was rewritten while its processes were being looked for: a \
+             restarted owner has it, so nothing is signalled"
+        );
+        outcome.superseded = true;
         return outcome;
     }
     for pid in orphans {
@@ -1485,18 +1545,8 @@ pub(crate) fn reap_by_session_tag(session_id: &str, sweep: &SweepContext) -> Ter
             outcome.survivors.push(pid);
             break;
         }
-        // The kernel serves a process's environment only to a reader
-        // privileged for it, so another user's process answers with an error
-        // here and is skipped — never matched, never signalled.
-        let tagged = match ah_proc_inspect::process_env_var(pid, SESSION_ID_ENV) {
-            Ok(Some(value)) => value == session_id,
-            Ok(None) | Err(_) => false,
-        };
-        if !tagged {
-            continue;
-        }
         // The orphan that is this sweep's own ancestor: after a recorder
-        // crash the agent is itself a tagged child of pid 1, and the `ah` it
+        // crash the agent is itself a tagged orphan, and the `ah` it
         // runs must not kill it. Reported as a survivor so the lease is kept.
         if sweep.is_own_ancestry(pid) {
             tracing::warn!(
@@ -1518,6 +1568,22 @@ pub(crate) fn reap_by_session_tag(session_id: &str, sweep: &SweepContext) -> Ter
             outcome.survivors.push(pid);
             continue;
         };
+        // The scan read this pid's tag before every earlier root's
+        // termination, so the pid may name another process by now. Reading
+        // the tag again *after* taking the identity ties the two together:
+        // every signal re-checks that identity, and the tag read here is
+        // from the process holding it (or from a later one, whose identity
+        // then no longer matches and which is never signalled).
+        match ah_proc_inspect::process_env_var(pid, SESSION_ID_ENV) {
+            Ok(Some(value)) if value == session_id => {}
+            // Exited and recycled, or never this session's after all.
+            Ok(_) => continue,
+            // Not proven to be someone else's: not signalled, not forgotten.
+            Err(_) => {
+                outcome.survivors.push(pid);
+                continue;
+            }
+        }
         tracing::info!(
             component = "ah-background-proc",
             operation = "reap_orphaned_leases",
@@ -1536,17 +1602,86 @@ pub(crate) fn reap_by_session_tag(session_id: &str, sweep: &SweepContext) -> Ter
     outcome
 }
 
-/// Every process whose parent is pid 1 — the ones that could have left a
-/// tree. A process still inside its tree is reached by the walk instead.
-fn reparented_pids() -> Vec<u32> {
+/// The processes of `session_id` that left their tree, read from the live
+/// process table: see [`tagged_roots`]. `None` when the sweep's budget ran
+/// out before every process's tag was read.
+///
+/// Every process's environment is read, so on a busy host the scan is the
+/// sweep's longest step, and a read can wait on a process whose memory map
+/// is busy. It stops with the budget, like every other step, which keeps the
+/// startup sweep inside its wall-clock bound; the next sweep (the one at
+/// session initialization has [`SESSION_START_REAP_BUDGET`]) finishes it.
+///
+/// The kernel serves a process's environment only to a reader privileged for
+/// it, so another user's process answers with an error and reads as untagged
+/// — never matched, never signalled.
+fn session_roots(session_id: &str, sweep: &SweepContext) -> Option<Vec<u32>> {
     let mut walker = ah_proc_contain::walk::Walker::with_capacity(512);
-    walker
+    // Every process descends from pid 1 (`launchd` / `init`, or a pid
+    // namespace's init), so its descendants are the whole table.
+    let entries: Vec<(u32, u32)> = walker
         .descendants(1)
         .into_iter()
-        .filter(|entry| entry.ppid() == 1)
-        .filter_map(|entry| u32::try_from(entry.pid()).ok())
-        .filter(|pid| *pid != std::process::id())
-        .collect()
+        .filter_map(|entry| {
+            Some((
+                u32::try_from(entry.pid()).ok()?,
+                u32::try_from(entry.ppid()).ok()?,
+            ))
+        })
+        .collect();
+    tagged_roots(&entries, std::process::id(), |pid| {
+        if sweep.spent() {
+            return None;
+        }
+        Some(matches!(
+            ah_proc_inspect::process_env_var(pid, SESSION_ID_ENV),
+            Ok(Some(value)) if value == session_id
+        ))
+    })
+}
+
+/// The roots of a session's processes that left their tree: each process in
+/// `entries` (`(pid, ppid)` pairs) that `is_tagged` and whose parent is not,
+/// in pid order; `None` as soon as `is_tagged` answers `None` (it could not
+/// afford to read another tag).
+///
+/// `own_pid`, the sweeping process, is never a root. As a parent it counts
+/// like any other process, so a tagged sweeper's tagged children stay inside
+/// its tree, and a tagged child of an untagged sweeper is a root: the sweeper
+/// may be the child subreaper that adopted it. A sweeper that launched
+/// children under the session's id is that session's restarted owner, and
+/// rewrote the lease first, which stops the sweep before any signal
+/// ([`reap_by_session_tag`]).
+///
+/// A double-forked descendant is reparented to its nearest living ancestor
+/// that is a child subreaper (`prctl(PR_SET_CHILD_SUBREAPER)`: `systemd
+/// --user`, a container's init, a service manager), and to pid 1 only when
+/// there is none
+/// (<https://man7.org/linux/man-pages/man2/prctl.2.html>).
+/// Linux exposes no other process's subreaper flag, so where the orphan went
+/// cannot tell it apart. What can is the tag: every process of the session
+/// carries it from its `execve`, so a tagged process under an untagged parent
+/// is one whose tagged ancestors are gone. A tagged process under a tagged
+/// parent is reached through that parent's tree instead. Its parent's pid
+/// alone decides, so each process's environment is read once.
+fn tagged_roots(
+    entries: &[(u32, u32)],
+    own_pid: u32,
+    mut is_tagged: impl FnMut(u32) -> Option<bool>,
+) -> Option<Vec<u32>> {
+    let mut tagged = BTreeSet::new();
+    for (pid, _) in entries {
+        if is_tagged(*pid)? {
+            tagged.insert(*pid);
+        }
+    }
+    let mut roots: Vec<u32> = entries
+        .iter()
+        .filter(|(pid, ppid)| *pid != own_pid && tagged.contains(pid) && !tagged.contains(ppid))
+        .map(|(pid, _)| *pid)
+        .collect();
+    roots.sort_unstable();
+    Some(roots)
 }
 
 /// Kill and remove the Linux cgroup v2 directories a crashed session created.
@@ -1765,6 +1900,68 @@ mod tests {
             ProcessIdentity::of(pid).is_none(),
             "the process is really gone, not merely signalled"
         );
+    }
+
+    /// The tag sweep's candidates are the session's processes that left
+    /// their tree, wherever they were reparented: a tagged process whose
+    /// parent is untagged, whether that parent is pid 1 or a child subreaper
+    /// such as `systemd --user` (issue 2026-11-12, orphans adopted by a
+    /// subreaper were never swept). A tagged process under a tagged parent is
+    /// not a root, the sweeper itself never is, and its tagged children stay
+    /// inside its tree; an untagged sweeper's tagged child is a root, since
+    /// the sweeper may be the subreaper that adopted it.
+    #[test]
+    fn the_tag_sweep_takes_the_sessions_roots_wherever_they_were_reparented() {
+        const SUBREAPER: u32 = 8772;
+        const SWEEPER: u32 = 400;
+        let entries = [
+            (SUBREAPER, 1),
+            // An orphan `init` adopted, and its tagged child.
+            (100, 1),
+            (101, 100),
+            // An orphan the subreaper adopted, and its tagged child.
+            (200, SUBREAPER),
+            (201, 200),
+            // An untagged process under the subreaper, and its tagged child:
+            // the child left its tree too.
+            (300, SUBREAPER),
+            (301, 300),
+            // An `ah` that runs inside the session, and its tagged child.
+            (SWEEPER, 101),
+            (401, SWEEPER),
+            // Untagged.
+            (500, 1),
+        ];
+        let tagged = [100, 101, 200, 201, 301, SWEEPER, 401];
+        let roots = tagged_roots(&entries, SWEEPER, |pid| Some(tagged.contains(&pid)));
+        assert_eq!(roots, Some(vec![100, 200, 301]));
+
+        // The sweeper as a root is left out, and its tagged child is not a
+        // root in its place.
+        let entries = [(SWEEPER, SUBREAPER), (401, SWEEPER), (SUBREAPER, 1)];
+        let roots = tagged_roots(&entries, SWEEPER, |pid| Some([SWEEPER, 401].contains(&pid)));
+        assert_eq!(roots, Some(Vec::new()));
+
+        // An untagged sweeper's tagged child is a root: the sweeper may be
+        // the subreaper that adopted it (a session-start sweep in a process
+        // that is one). It is not spared as the sweeper's own child.
+        let roots = tagged_roots(&entries, SWEEPER, |pid| Some(pid == 401));
+        assert_eq!(roots, Some(vec![401]));
+    }
+
+    /// A tag scan the budget cut short names no roots at all: a process it
+    /// did not read could be a tagged one's parent, so any root it found
+    /// could be wrong, and the lease is kept for the next sweep instead.
+    #[test]
+    fn a_tag_scan_the_budget_cuts_short_answers_nothing() {
+        let entries = [(100, 1), (101, 100), (102, 1)];
+        let mut read = 0;
+        let roots = tagged_roots(&entries, 400, |_| {
+            read += 1;
+            (read < 2).then_some(true)
+        });
+        assert_eq!(roots, None);
+        assert_eq!(read, 2, "nothing is read after the budget runs out");
     }
 
     #[test]

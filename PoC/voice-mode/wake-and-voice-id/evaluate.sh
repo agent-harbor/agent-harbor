@@ -12,12 +12,12 @@
 #   ./evaluate.sh --synthetic                   (re)generate the synthetic set, then evaluate it
 #
 # Models are downloaded on first use to ~/.cache/agent-harbor/voice-poc/wake-and-voice-id/models/;
-# the Rust evaluator is built with the agent-harbor dev shell (direnv).
+# the Rust evaluator is built with the repository's Rust toolchain, which the
+# direnv chain of this directory layers in.
 set -euo pipefail
-if [[ -z "${VOICE_POC_IN_NIX:-}" ]]; then
-  export VOICE_POC_IN_NIX=1
-  exec nix --extra-experimental-features 'nix-command flakes' shell nixpkgs#uv nixpkgs#portaudio -c "$0" "$@"
-fi
+# ./flake.nix (uv, Python 3.11, PortAudio), entered through ../dev-shell.sh.
+source "$(dirname "${BASH_SOURCE[0]}")/../dev-shell.sh"
+voice_poc_dev_shell "$(dirname "${BASH_SOURCE[0]}")" "$0" "$@"
 source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 RECS="$HOME/.cache/agent-harbor/voice-poc/recordings"
 SYNTH="$RECS/synthetic"

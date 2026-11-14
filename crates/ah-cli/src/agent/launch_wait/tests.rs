@@ -13,6 +13,7 @@
 //! launcher-commands e2e tests exercise against a real `ah agent start`).
 
 use super::*;
+use ah_process_output::ReliableWaitWithOutput;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -221,8 +222,11 @@ async fn test_the_listener_reads_each_signal_s_origin() {
 }
 
 /// The launch's exit code is the agent's own: its code, or `128 +
-/// signal` when it died by one — never the signal the launch received —
-/// and the run ends `stopped` exactly when a stop signal ended it.
+/// signal` when it died by one — never the signal the launch received.
+/// A run a stop signal ended reads as that signal: `stopped` for a
+/// `SIGINT`, `interrupted` for a `SIGTERM` or a `SIGHUP`; one nobody
+/// stopped is `completed` when it succeeded and `interrupted` otherwise
+/// (a signal death, NI-OD5, or a non-zero exit, NI-M7 (2)).
 ///
 /// @tag inbox-prioritization
 /// @tag unit
@@ -247,11 +251,36 @@ fn test_waited_agent_exit_code_is_the_agents_own() {
     assert_eq!(killed_by_int.exit_code(), 128 + libc::SIGINT);
     let exited_0_after_term = waited(0, Some(libc::SIGTERM));
     assert_eq!(exited_0_after_term.exit_code(), 0);
-    assert_eq!(exited_0_after_term.end(), AdoptedRunEnd::Stopped);
+    // NI-M7 (1): a `SIGTERM` (a reboot, a logout) is not a stop anybody
+    // decided either.
+    assert_eq!(exited_0_after_term.end(), AdoptedRunEnd::Interrupted);
+    assert_eq!(killed_by_term.end(), AdoptedRunEnd::Interrupted);
     assert_eq!(waited(0, None).end(), AdoptedRunEnd::Succeeded);
     assert_eq!(waited(0, None).exit_code(), 0);
-    assert_eq!(waited(7 << 8, None).end(), AdoptedRunEnd::Failed);
+    // NI-OD5: a hangup (the launch lost its terminal) is not a stop anybody
+    // decided, whatever the agent then did.
+    assert_eq!(
+        waited(0, Some(libc::SIGHUP)).end(),
+        AdoptedRunEnd::Interrupted
+    );
+    assert_eq!(
+        waited(libc::SIGHUP, Some(libc::SIGHUP)).end(),
+        AdoptedRunEnd::Interrupted
+    );
+    // NI-M7 (2): a non-zero exit no stop explains is a crash, `interrupted`.
+    assert_eq!(waited(7 << 8, None).end(), AdoptedRunEnd::Interrupted);
     assert_eq!(waited(7 << 8, None).exit_code(), 7);
+    // NI-OD5 (S5): an agent that died by a signal this launch did not send
+    // (the OOM killer's SIGKILL, a SIGSEGV) lost its execution, as the
+    // recorder reads the same death: `interrupted`, not `failed`.
+    assert_eq!(
+        waited(libc::SIGKILL, None).end(),
+        AdoptedRunEnd::Interrupted
+    );
+    assert_eq!(
+        waited(libc::SIGSEGV | 0x80, None).end(),
+        AdoptedRunEnd::Interrupted
+    );
 }
 
 /// A real child that notes each signal it receives in `<dir>/signals`
@@ -336,10 +365,13 @@ fn read_lines(path: &Path) -> Vec<String> {
 }
 
 /// A settle callback that counts its calls.
-fn counting_settle() -> (Arc<AtomicUsize>, impl FnOnce() -> std::future::Ready<()>) {
+fn counting_settle() -> (
+    Arc<AtomicUsize>,
+    impl FnOnce(crate::session_priority::AdoptedRunEnd) -> std::future::Ready<()>,
+) {
     let calls = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&calls);
-    (calls, move || {
+    (calls, move |_end| {
         counted.fetch_add(1, Ordering::SeqCst);
         std::future::ready(())
     })
@@ -357,7 +389,7 @@ fn log_path(name: &str) -> PathBuf {
 /// A `SIGTERM` sent to the launch alone (`kill(2)`) is forwarded to the
 /// agent exactly once; the agent's own status
 /// (here `exit 143` from its trap) is the launch's; the row is settled
-/// `stopped` once.
+/// once.
 ///
 /// @tag inbox-prioritization
 /// @tag unit
@@ -411,14 +443,14 @@ async fn test_wait_does_not_forward_a_tree_wide_sigterm() {
     assert_eq!(waited.exit_code(), 143);
     assert_eq!(
         waited.end(),
-        crate::session_priority::AdoptedRunEnd::Stopped
+        crate::session_priority::AdoptedRunEnd::Interrupted
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
-/// An agent that ignores a stop signal is settled `stopped` after the
-/// settle grace while it still runs, then killed after the exit grace;
-/// the launch exits `128 + SIGKILL`, as the agent's own status says.
+/// An agent that ignores a stop signal is settled after the settle grace
+/// while it still runs, then killed after the exit grace; the launch exits
+/// `128 + SIGKILL`, as the agent's own status says.
 ///
 /// @tag inbox-prioritization
 /// @tag unit
@@ -434,8 +466,8 @@ async fn test_wait_settles_then_kills_an_agent_that_outlives_the_grace() {
     let settled_after = Arc::new(std::sync::Mutex::new(None));
     let observed = Arc::clone(&settled_after);
     let started = std::time::Instant::now();
-    let waited = wait_for_adopted_agent(&mut agent.child, &mut rx, FAST, here(), move || {
-        *observed.lock().expect("lock") = Some(started.elapsed());
+    let waited = wait_for_adopted_agent(&mut agent.child, &mut rx, FAST, here(), move |end| {
+        *observed.lock().expect("lock") = Some((started.elapsed(), end));
         std::future::ready(())
     })
     .await
@@ -451,7 +483,14 @@ async fn test_wait_settles_then_kills_an_agent_that_outlives_the_grace() {
     )
     .ok();
     assert_eq!(agent.signals(), vec!["HUP"], "see {}", log.display());
-    let settled_after = settled_after.lock().expect("lock").expect("settled");
+    let (settled_after, settled_as) = settled_after.lock().expect("lock").expect("settled");
+    // NI-OD5: a hangup is a lost terminal, which nobody decided.
+    assert_eq!(
+        settled_as,
+        crate::session_priority::AdoptedRunEnd::Interrupted,
+        "see {}",
+        log.display()
+    );
     assert!(
         settled_after >= FAST.settle && settled_after < FAST.exit,
         "settled while the agent ran, after the settle grace: {settled_after:?}; see {}",
@@ -541,7 +580,10 @@ async fn test_wait_without_a_signal_returns_the_agents_status() {
         .await
         .expect("wait");
     assert_eq!(waited.exit_code(), 5);
-    assert_eq!(waited.end(), crate::session_priority::AdoptedRunEnd::Failed);
+    assert_eq!(
+        waited.end(),
+        crate::session_priority::AdoptedRunEnd::Interrupted
+    );
     assert!(!waited.settled);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
@@ -639,7 +681,7 @@ fn test_a_launch_ends_as_its_agent_did() {
             "test_a_launch_ends_as_its_agent_did",
             &[(EXIT_LIKE_ENV, raw.to_string())],
         )
-        .wait_with_output()
+        .reliable_wait_with_output()
         .expect("wait for the re-run");
         std::fs::write(
             &log,
@@ -717,7 +759,7 @@ fn test_a_launch_whose_agent_crashed_dies_by_its_signal_without_a_core() {
             "test_a_launch_whose_agent_crashed_dies_by_its_signal_without_a_core",
             &[(CRASHED_AGENT_ENV, format!("{name}:{}", noted.display()))],
         )
-        .wait_with_output()
+        .reliable_wait_with_output()
         .expect("wait for the re-run");
         let log = log_path("test_a_launch_whose_agent_crashed_dies_by_its_signal_without_a_core");
         let seen = std::fs::read_to_string(&noted).unwrap_or_default();
@@ -886,10 +928,16 @@ fn test_an_agent_whose_launch_died_before_its_prctl_kills_itself() {
 /// function, so each case here holds for all three. Real SQLite rows,
 /// registered as a launch registers them and read back through a second
 /// connection: a re-run that exits 0 is `completed`; one that exits
-/// non-zero, **dies by a signal** (the relaunched copy killed outright), or
-/// dumps core is `failed`; one this launch was told to stop is `stopped`,
-/// whatever code its agent then chose — except a `SIGINT` after which the run
-/// succeeded anyway, which is `completed`. Without a row nothing is written.
+/// non-zero with no stop crashed and is `interrupted` (NI-M7 (2)); one that
+/// **dies by a signal** this launch did not
+/// send (the relaunched copy killed outright) or dumps core lost its
+/// execution and is `interrupted`, as the recorder reads the same death
+/// (NI-OD5); one this launch was told to stop (`SIGINT`, the sandbox's
+/// `SIGQUIT`) is `stopped`, whatever code its agent then chose — except a
+/// `SIGINT` after which the run succeeded anyway, which is `completed` — and
+/// one that ended on a `SIGHUP` (the launch lost its terminal, NI-OD5) or a
+/// `SIGTERM` (a reboot or a logout, NI-M7 (1)) is `interrupted`. Without a
+/// row nothing is written.
 ///
 /// @tag inbox-prioritization
 /// @tag unit
@@ -901,13 +949,14 @@ async fn test_a_rerun_settles_the_row_from_how_it_ended() {
     let died = ExitStatus::from_raw;
     let cases = [
         (code(0), None, "completed"),
-        (code(3), None, "failed"),
-        (died(libc::SIGKILL), None, "failed"),
-        (died(libc::SIGTERM), None, "failed"),
-        (died(libc::SIGSEGV | 0x80), None, "failed"),
-        (code(7), Some(libc::SIGTERM), "stopped"),
-        (died(libc::SIGTERM), Some(libc::SIGTERM), "stopped"),
-        (code(0), Some(libc::SIGHUP), "stopped"),
+        (code(3), None, "interrupted"),
+        (died(libc::SIGKILL), None, "interrupted"),
+        (died(libc::SIGTERM), None, "interrupted"),
+        (died(libc::SIGSEGV | 0x80), None, "interrupted"),
+        (code(7), Some(libc::SIGTERM), "interrupted"),
+        (died(libc::SIGTERM), Some(libc::SIGTERM), "interrupted"),
+        (code(0), Some(libc::SIGHUP), "interrupted"),
+        (died(libc::SIGHUP), Some(libc::SIGHUP), "interrupted"),
         (died(libc::SIGQUIT), Some(libc::SIGQUIT), "stopped"),
         (code(130), Some(libc::SIGINT), "stopped"),
         (code(0), Some(libc::SIGINT), "completed"),
@@ -916,23 +965,7 @@ async fn test_a_rerun_settles_the_row_from_how_it_ended() {
     let path = directory.path().join("daemon.sqlite");
     for (index, (status, stop_signal, expected)) in cases.into_iter().enumerate() {
         let session_id = format!("6f1e5b0e-0000-4000-8000-0000000001{index:02}");
-        let sessions = crate::run_sessions::RunSessions::with_database_path(&path, &session_id)
-            .await
-            .expect("open the daemon database");
-        sessions
-            .register_launch(&crate::run_sessions::LaunchRunDescriptor {
-                unit: "agent start",
-                role: crate::detach::FOREGROUND_LAUNCH_ROLE,
-                worker_noun: "workers",
-                prompt: "a re-run launch".to_string(),
-                workspace_path: directory.path(),
-                workspace_provider: None,
-                agent: None,
-                workers: &[],
-                priority: ah_domain_types::SessionPriority::High,
-            })
-            .await;
-        let row = crate::session_priority::AdoptedRowLocation::for_tests(&session_id, &path);
+        let row = register_launch_row(&path, directory.path(), &session_id).await;
         let outcome = RerunOutcome {
             status,
             stop_signal,
@@ -950,6 +983,123 @@ async fn test_a_rerun_settles_the_row_from_how_it_ended() {
             "a re-run that ended {status:?} after stop signal {stop_signal:?}"
         );
     }
+}
+
+/// Register `session_id`'s row in the daemon database at `path`, as a
+/// foreground launch registers it, and name it for a settlement.
+async fn register_launch_row(
+    path: &Path,
+    workspace: &Path,
+    session_id: &str,
+) -> crate::session_priority::AdoptedRowLocation {
+    let sessions = crate::run_sessions::RunSessions::with_database_path(path, session_id)
+        .await
+        .expect("open the daemon database");
+    sessions
+        .register_launch(&crate::run_sessions::LaunchRunDescriptor {
+            unit: "agent start",
+            role: crate::detach::FOREGROUND_LAUNCH_ROLE,
+            worker_noun: "workers",
+            prompt: "a re-run launch".to_string(),
+            workspace_path: workspace,
+            workspace_provider: None,
+            agent: None,
+            workers: &[],
+            priority: ah_domain_types::SessionPriority::High,
+            description: None,
+            name: None,
+        })
+        .await;
+    crate::session_priority::AdoptedRowLocation::for_tests(session_id, path)
+}
+
+/// NI-M7 (2): an agent a launch runs without a recorder that exits with a
+/// non-zero code, was not killed by a signal and was not stopped crashed:
+/// its execution is lost, and the row reads `interrupted`, not `failed`,
+/// exactly as the recorder reads the same exit. A real `/bin/sh` child that
+/// exits 5 is waited for as a launch waits for its agent; the launch still
+/// ends with the agent's own code. Its row, and a re-run's that exited 3
+/// (the sandbox relaunch and the branch-view re-runs), are settled into real
+/// SQLite and read back through a second connection. A zero exit stays
+/// `completed`, and a failure the launch observed itself (its run returned an
+/// error) stays `failed`.
+///
+/// A re-run that fails on its own before its agent starts exits 1 as a
+/// crashing agent does, and the waiting launch has no record that tells the
+/// two apart (the re-run neither owns the row nor has a report to annotate),
+/// so the re-run's exit 3 here stands for both and reads `interrupted`: a
+/// known residual of NI-M7 (2) (`specs/CLI/server.md` § Signals and exit
+/// status, the re-run rule).
+///
+/// @tag session-lifecycle
+/// @tag unit
+/// @spec specs/Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn test_ni_m7_2_an_unrecorded_agents_non_zero_exit_settles_interrupted() {
+    use crate::session_priority::AdoptedRunEnd;
+    let directory = tempfile::tempdir().expect("tempdir");
+    let path = directory.path().join("daemon.sqlite");
+
+    let mut child = tokio::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg("exit 5")
+        .spawn()
+        .expect("spawn");
+    let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (calls, settle) = counting_settle();
+    let waited = wait_for_adopted_agent(&mut child, &mut rx, FAST, here(), settle)
+        .await
+        .expect("wait");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "no stop signal, no settlement"
+    );
+    assert_eq!(
+        waited.exit_code(),
+        5,
+        "the launch still ends with its agent's code"
+    );
+    assert_eq!(waited.end(), AdoptedRunEnd::Interrupted);
+    let row = register_launch_row(
+        &path,
+        directory.path(),
+        "6f1e5b0e-0000-4000-8000-000000000271",
+    )
+    .await;
+    waited.settle(Some(&row)).await;
+    assert_eq!(row_status(&path, &row.session_id).await, "interrupted");
+
+    for (index, (code, expected)) in [(3, "interrupted"), (0, "completed")].into_iter().enumerate()
+    {
+        let outcome = RerunOutcome {
+            status: ExitStatus::from_raw(code << 8),
+            stop_signal: None,
+        };
+        let session_id = format!("6f1e5b0e-0000-4000-8000-00000000027{}", index + 2);
+        let row = register_launch_row(&path, directory.path(), &session_id).await;
+        outcome.settle(Some(&row)).await;
+        assert_eq!(
+            row_status(&path, &session_id).await,
+            expected,
+            "a re-run that exited {code}"
+        );
+    }
+
+    // A failure the launch observed itself is not a bare exit code: a run
+    // that returns an error (an unknown `--branch`, refused before its agent
+    // started) is settled from that result by the adopted row's own
+    // settlement, the one `ah agent start` runs when its launch returns.
+    let session_id = "6f1e5b0e-0000-4000-8000-000000000279";
+    register_launch_row(&path, directory.path(), session_id).await;
+    let sessions = crate::run_sessions::RunSessions::with_database_path(&path, session_id)
+        .await
+        .expect("open the daemon database");
+    crate::session_priority::AdoptedSessionRow::for_tests(sessions, session_id)
+        .settle::<()>(&Err(anyhow::anyhow!("no such branch: no-such-branch")))
+        .await;
+    assert_eq!(row_status(&path, session_id).await, "failed");
 }
 
 /// The status of `session_id`'s row in the database at `path`.
@@ -1254,7 +1404,7 @@ async fn test_a_stop_signal_before_the_spawn_ends_the_launch() {
         "test_a_stop_signal_before_the_spawn_ends_the_launch",
         &[(EARLY_STOP_ENV, "1".to_string())],
     )
-    .wait_with_output()
+    .reliable_wait_with_output()
     .expect("wait for the re-run");
     assert_eq!(
         ended.status.signal(),
@@ -1273,4 +1423,195 @@ async fn test_a_stop_signal_before_the_spawn_ends_the_launch() {
         .expect("a record in time")
         .expect("the listener runs");
     assert_eq!(received.signal, libc::SIGTERM, "the taker has the signal");
+}
+
+/// The slot the stop path drains ([`LaunchWorktreeSlot`]), with the removal
+/// injected: nothing is removed when nothing is registered, a worktree with
+/// another token is left to its own guard, the registered one is removed
+/// exactly once and with its own token, and the other path then finds the
+/// slot empty.
+///
+/// @tag fs-snapshots
+/// @tag unit
+/// @spec specs/FS-Snapshots/Git-Based-Snapshots.md#cleanup
+#[test]
+fn the_launch_worktree_slot_removes_a_registered_worktree_once() {
+    let scratch = tempfile::tempdir().expect("scratch");
+    let path = scratch.path().join("worktree");
+    std::fs::create_dir(&path).expect("worktree dir");
+    let worktree = LaunchOwnedWorktree {
+        cleanup_token: "git:worktree:session:main".to_string(),
+        path,
+    };
+    let slot = LaunchWorktreeSlot::new();
+    let never = |_: &LaunchOwnedWorktree| -> Result<(), String> {
+        panic!("nothing to remove, so the removal must not run")
+    };
+    assert_eq!(
+        slot.remove_registered_with(None, "with nothing registered", never),
+        WorktreeRemoval::Nothing
+    );
+
+    slot.register(worktree.clone());
+    assert_eq!(
+        slot.remove_registered_with(
+            Some("git:worktree:another:main"),
+            "for another token",
+            never
+        ),
+        WorktreeRemoval::Nothing,
+        "a guard armed for another worktree leaves the registered one alone"
+    );
+
+    let removed = std::cell::RefCell::new(Vec::new());
+    assert_eq!(
+        slot.remove_registered_with(Some(&worktree.cleanup_token), "once", |worktree| {
+            removed.borrow_mut().push(worktree.clone());
+            Ok(())
+        }),
+        WorktreeRemoval::Removed
+    );
+    assert_eq!(removed.into_inner(), vec![worktree]);
+    assert_eq!(
+        slot.remove_registered_with(None, "a second time", never),
+        WorktreeRemoval::Nothing,
+        "the path that comes second has nothing to remove"
+    );
+}
+
+/// A registered worktree whose directory is already gone is not removed
+/// again, and a removal that fails is not retried by the next path: either
+/// way the slot is empty afterwards.
+///
+/// @tag fs-snapshots
+/// @tag unit
+/// @spec specs/FS-Snapshots/Git-Based-Snapshots.md#cleanup
+#[test]
+fn a_worktree_already_gone_or_failed_to_remove_is_not_removed_again() {
+    let scratch = tempfile::tempdir().expect("scratch");
+    let never =
+        |_: &LaunchOwnedWorktree| -> Result<(), String> { panic!("the removal must not run") };
+    let slot = LaunchWorktreeSlot::new();
+
+    slot.register(LaunchOwnedWorktree {
+        cleanup_token: "git:worktree:gone:main".to_string(),
+        path: scratch.path().join("gone"),
+    });
+    assert_eq!(
+        slot.remove_registered_with(None, "already gone", never),
+        WorktreeRemoval::AlreadyGone
+    );
+    assert_eq!(
+        slot.remove_registered_with(None, "after already gone", never),
+        WorktreeRemoval::Nothing
+    );
+
+    let path = scratch.path().join("stuck");
+    std::fs::create_dir(&path).expect("worktree dir");
+    slot.register(LaunchOwnedWorktree {
+        cleanup_token: "git:worktree:stuck:main".to_string(),
+        path,
+    });
+    assert_eq!(
+        slot.remove_registered_with(None, "failing", |_| Err("git refused".to_string())),
+        WorktreeRemoval::Failed("git refused".to_string())
+    );
+    assert_eq!(
+        slot.remove_registered_with(None, "after a failure", never),
+        WorktreeRemoval::Nothing
+    );
+}
+
+/// A path that removed the worktree by other means forgets it, by its token
+/// only: the stop path then has nothing to do.
+///
+/// @tag fs-snapshots
+/// @tag unit
+/// @spec specs/FS-Snapshots/Git-Based-Snapshots.md#cleanup
+#[test]
+fn a_forgotten_worktree_is_not_removed_by_the_stop_path() {
+    let scratch = tempfile::tempdir().expect("scratch");
+    let path = scratch.path().join("worktree");
+    std::fs::create_dir(&path).expect("worktree dir");
+    let slot = LaunchWorktreeSlot::new();
+    slot.register(LaunchOwnedWorktree {
+        cleanup_token: "git:worktree:session:main".to_string(),
+        path,
+    });
+    slot.forget("git:worktree:another:main");
+    let removed = std::cell::Cell::new(0);
+    assert_eq!(
+        slot.remove_registered_with(None, "still registered", |_| {
+            removed.set(removed.get() + 1);
+            Ok(())
+        }),
+        WorktreeRemoval::Removed,
+        "forgetting another token changes nothing"
+    );
+    assert_eq!(removed.get(), 1);
+
+    let path = scratch.path().join("worktree-2");
+    std::fs::create_dir(&path).expect("worktree dir");
+    slot.register(LaunchOwnedWorktree {
+        cleanup_token: "git:worktree:session-2:main".to_string(),
+        path,
+    });
+    slot.forget("git:worktree:session-2:main");
+    assert_eq!(
+        slot.remove_registered_with(None, "forgotten", |_| {
+            panic!("a forgotten worktree is not removed")
+        }),
+        WorktreeRemoval::Nothing
+    );
+}
+
+/// The removal runs under the slot's lock: a path that races with it waits,
+/// and returns — with nothing to do — only once the removal is complete, so
+/// the process never ends in the middle of a `git worktree remove`.
+///
+/// @tag fs-snapshots
+/// @tag unit
+/// @spec specs/FS-Snapshots/Git-Based-Snapshots.md#cleanup
+#[test]
+fn a_racing_path_waits_for_the_removal_in_progress() {
+    use std::sync::atomic::AtomicBool;
+
+    let scratch = tempfile::tempdir().expect("scratch");
+    let path = scratch.path().join("worktree");
+    std::fs::create_dir(&path).expect("worktree dir");
+    let slot: &'static LaunchWorktreeSlot = Box::leak(Box::new(LaunchWorktreeSlot::new()));
+    slot.register(LaunchOwnedWorktree {
+        cleanup_token: "git:worktree:session:main".to_string(),
+        path,
+    });
+    let (in_removal, removal_started) = std::sync::mpsc::channel();
+    let (let_finish, may_finish) = std::sync::mpsc::channel::<()>();
+    let finished: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+
+    let remover = std::thread::spawn(move || {
+        slot.remove_registered_with(None, "slowly", |_| {
+            in_removal.send(()).expect("the test waits for this");
+            may_finish.recv().expect("the test lets the removal finish");
+            finished.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+    });
+    removal_started.recv().expect("the removal starts");
+    let racer = std::thread::spawn(move || {
+        let outcome = slot.remove_registered_with(None, "racing", |_| {
+            panic!("the worktree is being removed by the other path")
+        });
+        (outcome, finished.load(Ordering::SeqCst))
+    });
+    // Widens the window in which the racer is blocked on the lock; the
+    // assertions below hold however the threads interleave.
+    std::thread::sleep(Duration::from_millis(50));
+    let_finish.send(()).expect("the remover waits for this");
+    assert_eq!(remover.join().expect("remover"), WorktreeRemoval::Removed);
+    let (outcome, removal_was_complete) = racer.join().expect("racer");
+    assert_eq!(outcome, WorktreeRemoval::Nothing);
+    assert!(
+        removal_was_complete,
+        "the racing path returned before the removal in progress was complete"
+    );
 }

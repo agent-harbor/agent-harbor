@@ -37,6 +37,11 @@ pub struct MigrationPlan<'m> {
     pub checksum_upgrades: Vec<ChecksumUpgrade>,
     /// Up migrations still to apply, in version order.
     pub pending: Vec<&'m Migration>,
+    /// Recorded versions above every migration this build embeds, in version
+    /// order: the database was migrated by a newer build of the same lineage
+    /// (class `ahead`, `specs/Local-State-Classes.md`). Nothing is applied for
+    /// them; the runner reports them.
+    pub newer: Vec<i64>,
 }
 
 /// Whether a recorded checksum is a raw-byte SHA-384 a retired runner wrote
@@ -71,7 +76,15 @@ fn is_transitional_raw_byte_checksum(
 /// * a row with `success = false` means a migration was interrupted midway
 ///   (SQLite and PostgreSQL both roll the DDL back, so this only happens when
 ///   the tracking row itself was written outside the runner) — refused;
-/// * a recorded version the binary does not know — refused ("missing");
+/// * a recorded version the binary does not know — refused ("missing"),
+///   unless every one it does not know is above every migration it embeds and
+///   every migration it embeds is recorded: a newer build of the same lineage
+///   migrated the database, which is class `ahead`
+///   (`specs/Local-State-Classes.md`). Those versions are listed in
+///   [`MigrationPlan::newer`] and nothing is applied. Migrations are backward
+///   compatible within a lineage (`docs/Database-Migrations.md`), so the
+///   older build may read and write it; that is what lets a daemon hand-over
+///   roll back to the previous fleet pin (`specs/Live-Upgrades.md` LU-AREQ7);
 /// * a recorded checksum that differs from [`checksum`] of the embedded file —
 ///   refused ("modified"), with one exception: a row of a version listed in
 ///   `transition` that carries the raw-byte checksum of a retired runner is
@@ -81,13 +94,18 @@ fn is_transitional_raw_byte_checksum(
 ///   change in bookkeeping;
 /// * a pending migration numbered below an applied one — refused, because the
 ///   migration policy is forward-only and a back-dated file would otherwise run
-///   against a schema newer than the one it was written for.
+///   against a schema newer than the one it was written for. The exception is a
+///   version listed in `back_dated_allowance` (see
+///   [`MigrationConfig::back_dated_allowance`]): that one is applied out of
+///   order, because it already reached released databases in that order.
 ///
 /// [`RawChecksumTransition`]: crate::RawChecksumTransition
+/// [`MigrationConfig::back_dated_allowance`]: crate::MigrationConfig::back_dated_allowance
 pub fn plan_migrations<'m>(
     migrator: &'m Migrator,
     applied: &[AppliedMigration],
     transition: &TransitionPolicy<'_>,
+    back_dated_allowance: &[i64],
 ) -> Result<MigrationPlan<'m>> {
     if let Some(dirty) = applied.iter().find(|record| !record.success) {
         return Err(Error::History(format!(
@@ -103,9 +121,25 @@ pub fn plan_migrations<'m>(
         })
     };
 
+    let newest_embedded = migrator
+        .iter()
+        .filter(|migration| migration.migration_type.is_up_migration())
+        .map(|migration| migration.version)
+        .max();
+    let every_embedded_recorded = migrator
+        .iter()
+        .filter(|migration| migration.migration_type.is_up_migration())
+        .all(|migration| applied.iter().any(|record| record.version == migration.version));
+
     let mut plan = MigrationPlan::default();
     for record in applied {
         let Some(migration) = known_up(record.version) else {
+            if every_embedded_recorded
+                && newest_embedded.is_some_and(|newest| record.version > newest)
+            {
+                plan.newer.push(record.version);
+                continue;
+            }
             return Err(Error::History(format!(
                 "migration {} was previously applied but is missing in the resolved migrations",
                 record.version
@@ -139,7 +173,8 @@ pub fn plan_migrations<'m>(
             continue;
         }
         if let Some(max_applied) = max_applied {
-            if migration.version < max_applied {
+            if migration.version < max_applied && !back_dated_allowance.contains(&migration.version)
+            {
                 return Err(Error::History(format!(
                     "migration {} is back-dated: version {} is already applied, and migrations \
                      are forward-only (see docs/Database-Migrations.md)",
@@ -204,18 +239,19 @@ mod tests {
         let first = migration(1, "SELECT 1");
         let second = migration(2, "SELECT 2");
         let set = migrator(vec![first.clone(), second.clone()]);
-        let plan = plan_migrations(&set, &[applied(&first, true)], &NONE).unwrap();
+        let plan = plan_migrations(&set, &[applied(&first, true)], &NONE, &[]).unwrap();
         assert_eq!(pending_versions(&plan), vec![2]);
         assert!(plan.checksum_upgrades.is_empty());
         let none = plan_migrations(
             &set,
             &[applied(&first, true), applied(&second, true)],
             &NONE,
+            &[],
         )
         .unwrap();
         assert!(none.pending.is_empty());
         assert!(none.checksum_upgrades.is_empty());
-        let fresh = plan_migrations(&set, &[], &NONE).unwrap();
+        let fresh = plan_migrations(&set, &[], &NONE, &[]).unwrap();
         assert_eq!(pending_versions(&fresh), vec![1, 2]);
     }
 
@@ -227,7 +263,7 @@ mod tests {
 
         let mut modified = applied(&first, true);
         modified.checksum[0] ^= 0xff;
-        let error = plan_migrations(&set, &[modified], &NONE).unwrap_err();
+        let error = plan_migrations(&set, &[modified], &NONE, &[]).unwrap_err();
         assert!(matches!(error, Error::History(_)), "{error}");
         assert!(error.to_string().contains("has been modified"), "{error}");
 
@@ -237,20 +273,121 @@ mod tests {
             success: true,
             checksum: vec![],
         };
-        let error = plan_migrations(&set, &[unknown], &NONE).unwrap_err().to_string();
+        let error = plan_migrations(&set, &[unknown], &NONE, &[]).unwrap_err().to_string();
         assert!(
             error.contains("missing in the resolved migrations"),
             "{error}"
         );
 
-        let error =
-            plan_migrations(&set, &[applied(&first, false)], &NONE).unwrap_err().to_string();
+        let error = plan_migrations(&set, &[applied(&first, false)], &NONE, &[])
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("partially applied"), "{error}");
 
         // Version 1 pending while version 2 is applied: back-dated, refused.
-        let error =
-            plan_migrations(&set, &[applied(&second, true)], &NONE).unwrap_err().to_string();
+        let error = plan_migrations(&set, &[applied(&second, true)], &NONE, &[])
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("back-dated"), "{error}");
+    }
+
+    /// The allowance applies exactly the listed back-dated versions; any other
+    /// pending version below an applied one is still refused.
+    #[test]
+    fn back_dated_allowance_admits_only_the_listed_versions() {
+        let first = migration(1, "SELECT 1");
+        let second = migration(2, "SELECT 2");
+        let third = migration(3, "SELECT 3");
+        let set = migrator(vec![first.clone(), second.clone(), third.clone()]);
+        let history = [applied(&third, true)];
+
+        let plan = plan_migrations(&set, &history, &NONE, &[1, 2]).unwrap();
+        assert_eq!(pending_versions(&plan), vec![1, 2]);
+
+        let error = plan_migrations(&set, &history, &NONE, &[1]).unwrap_err().to_string();
+        assert!(error.contains("migration 2 is back-dated"), "{error}");
+
+        let error = plan_migrations(&set, &history, &NONE, &[2]).unwrap_err().to_string();
+        assert!(error.contains("migration 1 is back-dated"), "{error}");
+    }
+
+    fn unknown(version: i64) -> AppliedMigration {
+        AppliedMigration {
+            version,
+            description: "from a newer build".into(),
+            success: true,
+            checksum: vec![0xab; CHECKSUM_LEN],
+        }
+    }
+
+    /// Class `ahead` (`specs/Local-State-Classes.md`): the previous fleet
+    /// pin's build opens the database the next pin's build migrated, so a
+    /// daemon hand-over can roll back (`specs/Live-Upgrades.md` LU-AREQ7).
+    #[test]
+    fn a_history_a_newer_build_extended_plans_nothing_and_names_the_newer_versions() {
+        let first = migration(1, "SELECT 1");
+        let second = migration(2, "SELECT 2");
+        let set = migrator(vec![first.clone(), second.clone()]);
+        let plan = plan_migrations(
+            &set,
+            &[
+                applied(&first, true),
+                applied(&second, true),
+                unknown(3),
+                unknown(4),
+            ],
+            &NONE,
+            &[],
+        )
+        .expect("a newer build's history is ahead, not refused");
+        assert!(plan.pending.is_empty());
+        assert!(plan.checksum_upgrades.is_empty());
+        assert_eq!(plan.newer, vec![3, 4]);
+    }
+
+    #[test]
+    fn a_newer_build_row_is_ahead_only_above_every_embedded_migration() {
+        let first = migration(1, "SELECT 1");
+        let third = migration(3, "SELECT 3");
+        let set = migrator(vec![first.clone(), third.clone()]);
+        // Version 2 is not this build's and is below its newest: the history
+        // diverged, whatever wrote it.
+        let error = plan_migrations(
+            &set,
+            &[applied(&first, true), unknown(2), applied(&third, true)],
+            &NONE,
+            &[],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("missing in the resolved migrations"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_newer_build_history_must_hold_every_embedded_migration() {
+        let first = migration(1, "SELECT 1");
+        let second = migration(2, "SELECT 2");
+        let set = migrator(vec![first.clone(), second]);
+        // A row above this build's newest, but this build's version 2 was
+        // never applied: not a newer build of this lineage (another consumer's
+        // history in this table, say).
+        let error = plan_migrations(&set, &[applied(&first, true), unknown(9)], &NONE, &[])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("missing in the resolved migrations"),
+            "{error}"
+        );
+        // A newer build's failed row is refused like any failed row.
+        let mut failed = unknown(3);
+        failed.success = false;
+        let error = plan_migrations(&set, &[applied(&first, true), failed], &NONE, &[])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("partially applied"), "{error}");
     }
 
     #[test]
@@ -263,13 +400,13 @@ mod tests {
         );
         assert_ne!(issued.checksum, reworded.checksum, "raw bytes differ");
         let set = migrator(vec![reworded]);
-        let plan = plan_migrations(&set, &[applied(&issued, true)], &NONE).unwrap();
+        let plan = plan_migrations(&set, &[applied(&issued, true)], &NONE, &[]).unwrap();
         assert!(plan.pending.is_empty());
         assert!(plan.checksum_upgrades.is_empty());
 
         // Changing the meat is still refused.
         let meat = migration(1, "-- original wording\nCREATE TABLE a (id INTEGER);\n");
-        let error = plan_migrations(&migrator(vec![meat]), &[applied(&issued, true)], &NONE)
+        let error = plan_migrations(&migrator(vec![meat]), &[applied(&issued, true)], &NONE, &[])
             .unwrap_err()
             .to_string();
         assert!(error.contains("has been modified"), "{error}");
@@ -295,8 +432,13 @@ mod tests {
         let set = migrator(vec![genesis.clone()]);
 
         // Raw-byte checksum of the current file bytes: accepted and rewritten.
-        let plan =
-            plan_migrations(&set, &[applied_with_raw_byte_checksum(&genesis)], &POLICY).unwrap();
+        let plan = plan_migrations(
+            &set,
+            &[applied_with_raw_byte_checksum(&genesis)],
+            &POLICY,
+            &[],
+        )
+        .unwrap();
         assert!(plan.pending.is_empty());
         assert_eq!(
             plan.checksum_upgrades,
@@ -315,7 +457,8 @@ mod tests {
                 ..applied(&genesis, true)
             };
             assert_eq!(recorded.checksum.len(), CHECKSUM_LEN);
-            let plan = plan_migrations(&set, std::slice::from_ref(&recorded), &POLICY).unwrap();
+            let plan =
+                plan_migrations(&set, std::slice::from_ref(&recorded), &POLICY, &[]).unwrap();
             assert_eq!(plan.checksum_upgrades.len(), 1);
             assert_eq!(plan.checksum_upgrades[0].from, recorded.checksum);
             assert_eq!(plan.checksum_upgrades[0].to, checksum(&genesis.sql));
@@ -324,7 +467,7 @@ mod tests {
         // Any other checksum is a modification, transition or not.
         let mut other = applied_with_raw_byte_checksum(&genesis);
         other.checksum[47] ^= 0x01;
-        let error = plan_migrations(&set, &[other], &POLICY).unwrap_err().to_string();
+        let error = plan_migrations(&set, &[other], &POLICY, &[]).unwrap_err().to_string();
         assert!(error.contains("has been modified"), "{error}");
 
         // Only listed versions are eligible: a later migration recorded with a
@@ -338,15 +481,21 @@ mod tests {
                 applied_with_raw_byte_checksum(&later),
             ],
             &POLICY,
+            &[],
         )
         .unwrap_err()
         .to_string();
         assert!(error.contains("has been modified"), "{error}");
 
         // Without a policy, even the genesis raw-byte checksum is refused.
-        let error = plan_migrations(&set, &[applied_with_raw_byte_checksum(&genesis)], &NONE)
-            .unwrap_err()
-            .to_string();
+        let error = plan_migrations(
+            &set,
+            &[applied_with_raw_byte_checksum(&genesis)],
+            &NONE,
+            &[],
+        )
+        .unwrap_err()
+        .to_string();
         assert!(error.contains("has been modified"), "{error}");
     }
 }

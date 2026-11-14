@@ -700,6 +700,32 @@ The reconciliation in `issues/2026-10-27-needs-decision-reconcile-m17-enrollment
 - **Reachability.** The M7 driver is reachable only from code. The M5 device-code path is reachable and operator-approved. The M6 seed storage is reachable and operator-supplied.
 - **Tests.** `crates/ah-credentials/tests/openai_enrollment_gate_m17.rs` (4 cases, no mocks), and `chatgpt_advertises_no_automated_enrolment` in `crates/ah-rest-server/src/handlers/login.rs`.
 
+### Re-login route policy (`credentials.codex.reauth-policy`)
+
+Adopted as the default for the native re-login review (see
+`issues/2026-10-27-...` and the review in the runbook, section 4).
+
+- **Setting.** `credentials.codex.reauth-policy`, one of:
+  - `custody-preserving` (default). An account in custody on this host re-logs in only through
+    `--method codex-device`. Native `codex login` is refused for it. An account not yet in custody
+    may use the native path, and is adopted into custody on its next refresh.
+  - `device-only`. Every Codex re-login goes through `--method codex-device`. Native is refused for
+    all Codex accounts.
+  - Any other value is refused. It is never guessed.
+- **Not expressible, on purpose.** Native re-login of an account already in custody. That login would
+  create a second live refresh family beside the custody record, and concurrent families can revoke each
+  other under refresh-token rotation. No value of this setting turns it on.
+- **Scope.** The guard applies to `ah credentials reauth` with the native method, which is also the
+  default when `--method` is omitted. Passing `--method native` explicitly takes the same path and the
+  same refusal. `--method web` remains refused for Codex under O2, and `refresh` already routes Codex to
+  the OAuth grant.
+- **Where it sits.** `guard_native_relogin` in `crates/ah-cli/src/credentials/codex_refresh.rs`, which
+  calls the pure `native_relogin_decision` in `crates/ah-credentials/src/codex_policy.rs`. The custody
+  check reads only whether the custody object exists in this host's vault, so it needs no passphrase and
+  works on a synced replica.
+- **Tests.** `crates/ah-credentials/src/codex_policy.rs` (5 unit tests) and
+  `crates/ah-cli/tests/codex_reauth_policy.rs` (5 integration tests over a real vault).
+
 ## Consolidated live steps (run once, on the high-mem server, when the branch is ready to land)
 
 1. **M2 adoption and sync.** Set `credentials.codex.host-id` on the high-mem server, run

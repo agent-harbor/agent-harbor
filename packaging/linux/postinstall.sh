@@ -146,7 +146,7 @@ main() {
 agent-harbor enrollment-daemon: groups and service user provisioned.
 
 Operators can now grant themselves admin / client privileges with:
-  sudo gpasswd -a <user> ah-enroll-admin    # to run `ah enroll {install,…}`
+  sudo gpasswd -a <user> ah-enroll-admin    # to make and manage operator enrollments
   sudo gpasswd -a <user> ah-enroll-client   # to post AHR records via the local sockets
 
 After modifying group membership, log out and back in (or run

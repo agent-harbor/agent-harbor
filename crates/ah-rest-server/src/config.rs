@@ -245,6 +245,29 @@ pub struct PlatformConfig {
     /// mean "nobody may ever enroll" — a config default that fails closed in a
     /// way no operator asked for is a worse bug than one that fails open.
     pub self_enroll_mints_per_minute: Option<u32>,
+
+    /// The maximum lifetime of a session instance, in seconds
+    /// (Executor-Enrollment §3.1.1, K2, decision D5). A per-session VM's
+    /// `session_instance` lease ends at its start plus this, its
+    /// session-scoped SVID never outlives that deadline, and the reaper
+    /// terminates the lease and revokes the session's SVIDs past it. `None` ⇒
+    /// [`ah_local_db::DEFAULT_MAX_SESSION_LIFETIME_SECS`] (24 hours). TOML
+    /// `max_session_lifetime_secs`, environment `AH_MAX_SESSION_LIFETIME_SECS`
+    /// (the NixOS fleet-hub module's `maxSessionLifetime`).
+    ///
+    /// An `Option` for the reason [`Self::self_enroll_mints_per_minute`] is
+    /// one: a derived `0` would end every session at its start. A setting
+    /// above [`ah_local_db::MAX_SESSION_LIFETIME_CEILING_SECS`] (366 days) is
+    /// capped there ([`Self::max_session_lifetime_secs()`]).
+    pub max_session_lifetime_secs: Option<u64>,
+
+    /// How long an executor SVID lives, in seconds. `None` (the default):
+    /// SVIDs do not expire, and revocation ends an identity
+    /// (`specs/Identity-Lifetimes.md`, operator decision 2026-11-10). TOML
+    /// `executor_svid_lifetime_secs`, environment
+    /// `AH_EXECUTOR_SVID_LIFETIME_SECS`. A configured `0` is not a lifetime
+    /// and reads as none ([`Self::executor_svid_lifetime_secs()`]).
+    pub executor_svid_lifetime_secs: Option<u64>,
 }
 
 /// Whether an environment flag spells "on".
@@ -305,6 +328,33 @@ impl PlatformConfig {
         {
             self.self_enroll_mints_per_minute = Some(budget);
         }
+        if let Ok(value) = std::env::var(EXECUTOR_SVID_LIFETIME_ENV) {
+            match value.trim().parse::<u64>() {
+                Ok(secs) => self.executor_svid_lifetime_secs = Some(secs),
+                Err(_) => tracing::warn!(
+                    value = %value,
+                    "{EXECUTOR_SVID_LIFETIME_ENV} is not a number of seconds; ignoring it"
+                ),
+            }
+        }
+        if let Ok(value) = std::env::var(MAX_SESSION_LIFETIME_ENV) {
+            match parse_max_session_lifetime(&value) {
+                Some(secs) => {
+                    if secs > ah_local_db::MAX_SESSION_LIFETIME_CEILING_SECS {
+                        tracing::warn!(
+                            value = secs,
+                            ceiling = ah_local_db::MAX_SESSION_LIFETIME_CEILING_SECS,
+                            "{MAX_SESSION_LIFETIME_ENV} is above the ceiling; capping it there"
+                        );
+                    }
+                    self.max_session_lifetime_secs = Some(secs);
+                }
+                None => tracing::warn!(
+                    value = %value,
+                    "{MAX_SESSION_LIFETIME_ENV} is not a positive number of seconds; ignoring it"
+                ),
+            }
+        }
     }
 
     /// The effective per-user self-enrollment mint budget.
@@ -312,6 +362,40 @@ impl PlatformConfig {
         self.self_enroll_mints_per_minute
             .unwrap_or(DEFAULT_SELF_ENROLL_MINTS_PER_MINUTE)
     }
+
+    /// The executor SVID lifetime the enrollment service issues with
+    /// ([`Self::executor_svid_lifetime_secs`]), or `None` for SVIDs that do
+    /// not expire. A configured `0` reads as none.
+    pub fn executor_svid_lifetime_secs(&self) -> Option<i64> {
+        self.executor_svid_lifetime_secs
+            .filter(|secs| *secs > 0)
+            .map(|secs| i64::try_from(secs).unwrap_or(i64::MAX))
+    }
+
+    /// The effective maximum session lifetime in seconds
+    /// ([`Self::max_session_lifetime_secs`]; 24 hours by default). A
+    /// configured `0` is not a lifetime and reads as the default, and a
+    /// setting above [`ah_local_db::MAX_SESSION_LIFETIME_CEILING_SECS`] (366
+    /// days) is capped there, so no setting turns the deadline off or pushes
+    /// it past what the reaper can read back.
+    pub fn max_session_lifetime_secs(&self) -> u64 {
+        self.max_session_lifetime_secs
+            .filter(|secs| *secs > 0)
+            .map(|secs| secs.min(ah_local_db::MAX_SESSION_LIFETIME_CEILING_SECS))
+            .unwrap_or(ah_local_db::DEFAULT_MAX_SESSION_LIFETIME_SECS)
+    }
+}
+
+/// The environment override of [`PlatformConfig::max_session_lifetime_secs`].
+pub const MAX_SESSION_LIFETIME_ENV: &str = "AH_MAX_SESSION_LIFETIME_SECS";
+
+/// The environment variable setting
+/// [`PlatformConfig::executor_svid_lifetime_secs`].
+pub const EXECUTOR_SVID_LIFETIME_ENV: &str = "AH_EXECUTOR_SVID_LIFETIME_SECS";
+
+/// Parse a maximum session lifetime: a positive whole number of seconds.
+pub fn parse_max_session_lifetime(value: &str) -> Option<u64> {
+    value.trim().parse::<u64>().ok().filter(|secs| *secs > 0)
 }
 
 /// Environment keys that can carry a legacy migration/owner credential and are
@@ -506,6 +590,28 @@ pub struct ServerConfig {
     /// memory only (`crate::data_access::step_up::StepUpFactorStore`).
     pub step_up_factors_path: Option<PathBuf>,
 
+    /// The owner-only file that holds the hash of the WebUI sign-in password
+    /// (Self-Hosted-Fleet §3.9, step 2a; `crate::webui_password`). `None`: no
+    /// password can be set, so password sign-in is refused.
+    pub webui_password_path: Option<PathBuf>,
+
+    /// The connector proposal directory, holding the approver credential the
+    /// local owner presents to decide a write-gated tool proposal
+    /// (`specs/Department-SaaS-Connectors.md` §"Approval Proposals", milestone
+    /// M3; `ah_extensions::proposal::ApproverCredentialDir`). The proposals
+    /// themselves are in the server's database. `None` uses
+    /// `connector-proposals/` beside the daemon database or under the Agent
+    /// Harbor home (`$AH_HOME`).
+    pub connector_proposals_dir: Option<PathBuf>,
+
+    /// The WebUI sign-in mode, relying party and passkey file (Self-Hosted-Fleet
+    /// §3.9, step 2b; `crate::webui_passkey`). The default is the password alone.
+    pub webui_sign_in: crate::webui_passkey::WebuiSignInConfig,
+
+    /// The WebUI web session lifetimes and trusted proxies (WebUI-PRD
+    /// WSIGN-AREQ4, WSIGN-AREQ5; `crate::webui_session`).
+    pub webui_session: crate::webui_session::WebuiSessionConfig,
+
     /// SDS10: where the endpoint brokers resolve an endpoint's credential
     /// reference (`vault:<name>`). `None` uses the vault beside
     /// [`ServerConfig::credential_registry`], unlocked with
@@ -513,6 +619,15 @@ pub struct ServerConfig {
     /// (`crate::endpoint_brokers::VaultEndpointCredentials`); without either,
     /// a launch granted an endpoint fails.
     pub endpoint_credentials: Option<crate::endpoint_brokers::SharedEndpointCredentials>,
+    /// Where each session's configured LLM credential is kept at rest
+    /// ([`crate::session_credentials`]). `None` uses the vault of the
+    /// daemon's credential registry (`credential_registry`), when it has one.
+    pub session_credentials: Option<crate::session_credentials::SharedSessionCredentials>,
+    /// Where the payment methods Agent Harbor fills from are kept
+    /// ([`crate::payment_methods`], APR-AREQ5). `None` uses the vault of the
+    /// daemon's credential registry (`credential_registry`), when it has one;
+    /// without either, no payment is ever filled.
+    pub payment_methods: Option<crate::payment_methods::SharedPaymentMethods>,
 
     /// SDS9: the helper process that reads the Apple Messages store for its
     /// history adapter (`ah history read-apple-messages`; the daemon never
@@ -537,6 +652,29 @@ pub struct ServerConfig {
     /// containing `recording.ahr` (PTY output) and `events.ahr` (session events).
     /// When `None`, AHR event writing is disabled.
     pub recordings_dir: Option<PathBuf>,
+
+    /// Where this server's own sessions' recorders write their
+    /// `{session_id}/recording.ahr`
+    /// ([`ah_core::AgentExecutor::get_recordings_dir`]): `AH_HOME/recordings`,
+    /// else the platform state directory. It is resolved separately from
+    /// [`Self::recordings_dir`] (whose default is the platform *data*
+    /// directory), so the two differ on a daemon without `AH_HOME`; readers of
+    /// a session's terminal recording look in `recordings_dir` first, then
+    /// here ([`crate::handlers::recording_rpc::session_recording_on`]). `None`
+    /// on a server that launches no sessions of its own.
+    pub local_recordings_dir: Option<PathBuf>,
+
+    /// Index recordings into the session index as they are uploaded
+    /// (`specs/Fleet-Session-Archive.md` §4): each append of a live session
+    /// adds its events, and each finalize rebuilds the session's entry. The
+    /// index is sealed under the chat history master key, so this is on only
+    /// where the server's key storage is configured: the daemon (`ah server
+    /// start`) and the standalone `ah-rest-server` turn it on, and a server
+    /// built from [`ServerConfig::default`] (tests, embeds) does not, so an
+    /// upload never provisions a key in an OS credential store as a side
+    /// effect. Without it the index still covers every recorded session: a
+    /// search first indexes the sessions whose entry is missing or stale.
+    pub index_recordings_on_upload: bool,
 
     /// The credential registry whose accounts `/api/v1/account-limits` lists
     /// (`specs/Account-Limits-Dashboard.md` § REST API). Only its account
@@ -568,6 +706,49 @@ pub struct ServerConfig {
     /// [`Self::account_limits_manual_refresh`]. Empty by default: a server
     /// synchronizes with no one and serves no `sync_status`.
     pub account_limits_sync: crate::account_limits::sync::SyncStatusHandle,
+
+    /// The device daemon's read-through relay of the account limits reads to
+    /// its hub (milestone AL40, [`crate::account_limits::relay`]): with it,
+    /// `GET /api/v1/account-limits*` answer the hub's view, or the marked
+    /// local copy, `local_only` while no `sync-server` is configured. `None`
+    /// by default: a server (the hub itself) serves its own store, marked
+    /// `hub`.
+    pub account_limits_hub: Option<crate::account_limits::relay::HubRelaySetup>,
+
+    /// The device daemon's connections to its `[servers.<name>]` entries
+    /// (Self-Hosted-Fleet M14): `GET /api/v1/fleet/servers`,
+    /// `GET /api/v1/fleet/servers/{name}/executors`, and a task labelled
+    /// `agentHarbor.server` created on that server, are served through what
+    /// the daemon runtime installs here once its connection pool runs. A
+    /// shared handle, like [`Self::account_limits_manual_refresh`]. Empty by
+    /// default: a server connected to no other lists none and refuses a task
+    /// that names one.
+    pub fleet_upstream: crate::fleet_upstream::FleetUpstreamSlot,
+
+    /// The Manager LLM and schedule the evaluation scheduler runs with
+    /// (`specs/Manager-Agent.md` § The evaluation scheduler). A shared
+    /// handle, like [`Self::fleet_upstream`], read when the server starts.
+    /// Empty by default: a server with no Manager LLM evaluates nothing.
+    pub manager_evaluation: crate::evaluation_scheduler::ManagerEvaluationSlot,
+
+    /// What the server's configuration resolved `manager.agent` and
+    /// `manager.model` to (`specs/Configuration.md` → `[manager]` Section),
+    /// or why it has no Manager agent. `None` when the server resolved none:
+    /// the standalone server and tests. Reported by
+    /// `GET /api/v1/manager/status` while no Manager is installed
+    /// ([`crate::evaluation_scheduler::evaluation_status`]).
+    pub manager_agent: Option<
+        Result<
+            ah_core::agent_selection::ManagerAgentChoice,
+            crate::evaluation_scheduler::ManagerAgentUnresolved,
+        >,
+    >,
+
+    /// The Managers' claims on inbox items (`specs/Manager-Agent.md` § The
+    /// evaluation scheduler, "No double decisions"): taken through
+    /// `POST /api/v1/inbox/items/{itemId}/claim` and by the evaluation
+    /// scheduler. A shared handle, empty when the server starts.
+    pub inbox_claims: crate::inbox_claims::InboxClaims,
 
     /// The device daemon's breakage-report outbox (milestone BI5b,
     /// `specs/Breakage-Ingestion-API.md` § Architecture): the routes
@@ -989,6 +1170,15 @@ pub struct ServerConfig {
     pub operation_dispatch_probe:
         Option<std::sync::Arc<dyn crate::task_operations::OperationDispatchProbe>>,
 
+    /// Test-support seam into a workflow run's step
+    /// ([`crate::workflow_run::WorkflowRunProbe`]): between a step's decision
+    /// and its commit, between the commit and its effects, and after an
+    /// effect before the next step folds it. `None` outside the tests of the
+    /// races a run's steps must survive.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub workflow_run_probe: Option<std::sync::Arc<dyn crate::workflow_run::WorkflowRunProbe>>,
+
     /// Test-support seam into a feedback answer's window between the
     /// handler's checks and the store's write
     /// ([`crate::handlers::feedback::FeedbackRespondProbe`]). `None` outside
@@ -997,6 +1187,22 @@ pub struct ServerConfig {
     #[doc(hidden)]
     pub feedback_respond_probe:
         Option<std::sync::Arc<dyn crate::handlers::feedback::FeedbackRespondProbe>>,
+
+    /// The `[inbox]` options the next-item selector orders with
+    /// (`specs/Inbox-Prioritization.md` § "Configuration"); the embedding
+    /// daemon resolves them from its configuration layers.
+    pub inbox: crate::inbox::InboxSettings,
+
+    /// The environment the OpenTelemetry health endpoints read
+    /// (`GET /api/v1/telemetry/otel/status`, `POST
+    /// /api/v1/telemetry/otel/test-export`): the server's own
+    /// `AH_TELEMETRY_OTEL` table (which the embedding daemon exports from the
+    /// host's layers at startup), the status directory
+    /// (`AH_TELEMETRY_STATUS_DIR`, `XDG_STATE_HOME`, `HOME`) and the
+    /// variables its credential references name. `None` (the default): the
+    /// process environment. Embedders and tests set it to read another
+    /// environment without mutating the process's.
+    pub telemetry_environment: Option<std::collections::BTreeMap<String, String>>,
 }
 
 impl ServerConfig {
@@ -1166,15 +1372,28 @@ impl Default for ServerConfig {
             chat_history_key_storage: ah_local_db::ChatHistoryKeyStorage::default(),
             data_access_policy: Default::default(),
             endpoint_credentials: None,
+            session_credentials: None,
+            payment_methods: None,
             history_store_reader: None,
             endpoint_approval_timeout: crate::endpoint_brokers::DEFAULT_APPROVAL_TIMEOUT,
             step_up_factors_path: None,
+            webui_password_path: None,
+            connector_proposals_dir: None,
+            webui_sign_in: Default::default(),
+            webui_session: Default::default(),
             event_storage_policy: EventStoragePolicy::default(),
             recordings_dir: None,
+            local_recordings_dir: None,
+            index_recordings_on_upload: false,
             credential_registry: None,
             account_limits_device_id: None,
             account_limits_manual_refresh: Default::default(),
             account_limits_sync: Default::default(),
+            account_limits_hub: None,
+            fleet_upstream: Default::default(),
+            manager_evaluation: Default::default(),
+            manager_agent: None,
+            inbox_claims: Default::default(),
             breakage_reports: None,
             rendezvous_url: None,
             workspace_root: None,
@@ -1253,7 +1472,11 @@ impl Default for ServerConfig {
             #[cfg(feature = "test-support")]
             operation_dispatch_probe: None,
             #[cfg(feature = "test-support")]
+            workflow_run_probe: None,
+            #[cfg(feature = "test-support")]
             feedback_respond_probe: None,
+            inbox: crate::inbox::InboxSettings::default(),
+            telemetry_environment: None,
         }
     }
 }
@@ -1479,6 +1702,18 @@ pub async fn resolve_database_configuration_with(
     selectors: &DbLayerSelectors<'_>,
     extra: Vec<InjectedLayer>,
 ) -> anyhow::Result<config_core::Resolved> {
+    let mut injected = assemble_db_injected_layers(db, selectors)
+        .await
+        .map_err(|e| anyhow::anyhow!("failed to assemble database config layers: {e}"))?;
+    injected.extend(extra);
+    merge_database_layers(&injected)
+}
+
+/// Merge already-assembled database layers (and caller-built ones) the way
+/// [`resolve_database_configuration_with`] does: the server has no client
+/// files, so the file layers point at paths that do not exist. Synchronous,
+/// so a caller can run it off the async workers.
+pub fn merge_database_layers(injected: &[InjectedLayer]) -> anyhow::Result<config_core::Resolved> {
     let paths = config_core::paths::Paths {
         system: std::path::PathBuf::from("/nonexistent/ah-server-db-only-system.toml"),
         user: std::path::PathBuf::from("/nonexistent/ah-server-db-only-user.toml"),
@@ -1486,11 +1721,7 @@ pub async fn resolve_database_configuration_with(
         repo_user: None,
         cli_config: None,
     };
-    let mut injected = assemble_db_injected_layers(db, selectors)
-        .await
-        .map_err(|e| anyhow::anyhow!("failed to assemble database config layers: {e}"))?;
-    injected.extend(extra);
-    config_core::load_all_with_injected(&paths, None, &injected)
+    config_core::load_all_with_injected(&paths, None, injected)
 }
 
 /// The part of `resolved` the database layers set: every leaf value whose
@@ -1729,6 +1960,7 @@ mod tests {
             conflicts: Vec::new(),
             layer_errors: Vec::new(),
             layers: Vec::new(),
+            otel_floor: Vec::new(),
         };
         assert_eq!(
             database_values(&resolved),
@@ -2093,6 +2325,12 @@ pub struct TomlPlatformConfig {
 
     /// Per-user self-enrollment mint budget (Fleet Connect M1).
     pub self_enroll_mints_per_minute: Option<u32>,
+
+    /// Maximum session-instance lifetime in seconds (K2, decision D5).
+    pub max_session_lifetime_secs: Option<u64>,
+
+    /// Executor SVID lifetime in seconds; absent, SVIDs do not expire.
+    pub executor_svid_lifetime_secs: Option<u64>,
 }
 
 /// Rendezvous section of TOML config
@@ -2441,6 +2679,21 @@ impl ServerConfig {
             config.platform.self_enroll_mints_per_minute = Some(budget);
         }
 
+        if let Some(secs) = toml.platform.executor_svid_lifetime_secs {
+            config.platform.executor_svid_lifetime_secs = Some(secs);
+        }
+
+        if let Some(secs) = toml.platform.max_session_lifetime_secs {
+            if secs > ah_local_db::MAX_SESSION_LIFETIME_CEILING_SECS {
+                tracing::warn!(
+                    value = secs,
+                    ceiling = ah_local_db::MAX_SESSION_LIFETIME_CEILING_SECS,
+                    "platform.max_session_lifetime_secs is above the ceiling; capping it there"
+                );
+            }
+            config.platform.max_session_lifetime_secs = Some(secs);
+        }
+
         if let Some(enabled) = toml.platform.managed_executor_enabled {
             config.platform.managed_executor_enabled = enabled;
         }
@@ -2484,6 +2737,61 @@ pub enum ConfigError {
 #[cfg(test)]
 mod toml_tests {
     use super::*;
+
+    /// Executor-Enrollment §3.1.1, K2, decision D5 (K2b review): no
+    /// configured maximum session lifetime switches the deadline off. A
+    /// setting above the ceiling is capped at it, so the deadline a launch
+    /// derives from it still renders as a lease timestamp the reaper parses
+    /// back to the same instant; a lifetime within the ceiling, and the
+    /// default, are kept as they are.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_huge_max_session_lifetime_is_capped_and_its_deadline_stays_readable() {
+        let mut log = super::tests::TestLog::new(
+            "a_huge_max_session_lifetime_is_capped_and_its_deadline_stays_readable",
+        );
+        let now = chrono::Utc::now().timestamp();
+        for configured in [u64::MAX, i64::MAX as u64, 10_000 * 365 * 24 * 60 * 60] {
+            let config = PlatformConfig {
+                max_session_lifetime_secs: Some(configured),
+                ..Default::default()
+            };
+            let lifetime = config.max_session_lifetime_secs();
+            assert_eq!(
+                lifetime,
+                ah_local_db::MAX_SESSION_LIFETIME_CEILING_SECS,
+                "a configured {configured} s is capped"
+            );
+            let deadline = crate::handlers::vm_sessions::session_deadline_from(now, lifetime);
+            let stamp = ah_local_db::unix_to_lease_timestamp(deadline);
+            let parsed = chrono::DateTime::parse_from_rfc3339(&stamp)
+                .unwrap_or_else(|error| panic!("the reaper cannot read {stamp:?}: {error}"));
+            assert_eq!(parsed.timestamp(), deadline, "{stamp}");
+            log.record(&format!(
+                "configured {configured} s -> {lifetime} s, deadline {stamp}"
+            ));
+        }
+        for (configured, effective) in [
+            (Some(3_600), 3_600),
+            (
+                Some(ah_local_db::MAX_SESSION_LIFETIME_CEILING_SECS),
+                ah_local_db::MAX_SESSION_LIFETIME_CEILING_SECS,
+            ),
+            (Some(0), ah_local_db::DEFAULT_MAX_SESSION_LIFETIME_SECS),
+            (None, ah_local_db::DEFAULT_MAX_SESSION_LIFETIME_SECS),
+        ] {
+            let config = PlatformConfig {
+                max_session_lifetime_secs: configured,
+                ..Default::default()
+            };
+            assert_eq!(
+                config.max_session_lifetime_secs(),
+                effective,
+                "{configured:?}"
+            );
+        }
+        log.record("in-range, ceiling, zero and unset lifetimes read as expected");
+    }
 
     #[test]
     #[serial_test::parallel(env)]

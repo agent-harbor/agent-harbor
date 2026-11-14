@@ -30,6 +30,7 @@
 //! `ah` run gets its own fixture home. Every workspace, address, message and
 //! token is invented.
 
+use ah_process_output::ReliableOutput;
 use std::process::{Command, Output};
 use std::sync::Arc;
 use std::time::Duration;
@@ -542,7 +543,9 @@ fn e2e_one_search_spans_slack_email_and_llm_chat_sources() {
     let home = tempfile::tempdir().expect("home");
     let token = daemon.token(&[LLM_CHAT_HISTORY_SOURCE, MESSAGES_SOURCE, EMAIL_SOURCE]);
     let session = |token: &str, args: &[&str]| {
-        ah(home.path(), token, &daemon.session_url, args).output().expect("run ah")
+        ah(home.path(), token, &daemon.session_url, args)
+            .reliable_output()
+            .expect("run ah")
     };
     let results: HistorySearchResults = json_of(
         &session(&token, &["history", "search", SHARED, "--json"]),
@@ -711,5 +714,6 @@ fn task_request() -> ah_rest_api_contract::CreateTaskRequest {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        allowed_tools: None,
     }
 }

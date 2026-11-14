@@ -13,6 +13,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::path::Path;
 use std::process::Command;
 
@@ -21,7 +22,7 @@ fn git(root: &Path, args: &[&str]) {
         .arg("-C")
         .arg(root)
         .args(args)
-        .output()
+        .reliable_output()
         .unwrap_or_else(|error| panic!("spawn git {args:?}: {error}"));
     assert!(
         output.status.success(),
@@ -54,7 +55,7 @@ fn a_review_in_a_checkout_whose_git_dir_dangles_is_refused_not_run_on_the_enclos
         .env("AH_HOME", home.path())
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
-        .output()
+        .reliable_output()
         .expect("run ah review");
     let report = format!(
         "status {:?}\nstdout:\n{}\nstderr:\n{}",
@@ -101,7 +102,7 @@ fn a_milestone_review_in_a_checkout_whose_git_dir_dangles_is_refused() {
         .env("AH_HOME", home.path())
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
-        .output()
+        .reliable_output()
         .expect("run ah review milestone");
     let report = format!(
         "status {:?}\nstdout:\n{}\nstderr:\n{}",

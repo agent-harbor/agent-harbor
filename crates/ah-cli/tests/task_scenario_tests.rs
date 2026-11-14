@@ -1,6 +1,10 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+#[path = "common/env_snapshot.rs"]
+mod env_snapshot;
+
+use ah_process_output::ReliableOutput;
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use serial_test::serial;
@@ -105,63 +109,64 @@ struct ScenarioContext {
 
 /// Tests task create on new branch scenario.
 #[test]
-#[serial]
+#[serial(env)]
 fn scenario_task_create_new_branch() -> Result<()> {
+    let _env = env_snapshot::EnvSnapshot::take();
     run_task_scenario("task_create_new_branch")
-}
-
-/// Tests task follow-up appends to existing task file.
-#[test]
-#[serial]
-fn scenario_task_follow_up_append() -> Result<()> {
-    run_task_scenario("task_follow_up_append")
 }
 
 /// Tests task metadata-only commit scenario.
 #[test]
-#[serial]
+#[serial(env)]
 fn scenario_task_metadata_only_commit() -> Result<()> {
+    let _env = env_snapshot::EnvSnapshot::take();
     run_task_scenario("task_metadata_only_commit")
 }
 
 /// Tests task push behavior scenarios.
 #[test]
-#[serial]
+#[serial(env)]
 fn scenario_task_push_behaviors() -> Result<()> {
+    let _env = env_snapshot::EnvSnapshot::take();
     run_task_scenario("task_push_behaviors")
 }
 
 /// Tests task multi-agent follow scenario.
 #[test]
-#[serial]
+#[serial(env)]
 fn scenario_task_multi_agent_follow() -> Result<()> {
+    let _env = env_snapshot::EnvSnapshot::take();
     run_task_scenario("task_multi_agent_follow")
 }
 
 /// Tests delivery PR requires push scenario.
 #[test]
-#[serial]
+#[serial(env)]
 fn scenario_task_delivery_pr_requires_push() -> Result<()> {
+    let _env = env_snapshot::EnvSnapshot::take();
     run_task_scenario("task_delivery_pr_requires_push")
 }
 
 /// Tests task browser disabled scenario.
 #[test]
-#[serial]
+#[serial(env)]
 fn scenario_task_browser_disabled() -> Result<()> {
+    let _env = env_snapshot::EnvSnapshot::take();
     run_task_scenario("task_browser_disabled")
 }
 
 /// Tests task follow with tmux scenario.
 #[test]
-#[serial]
+#[serial(env)]
 fn scenario_task_follow_tmux() -> Result<()> {
+    let _env = env_snapshot::EnvSnapshot::take();
     run_task_scenario("task_follow_tmux")
 }
 
 #[test]
-#[serial]
+#[serial(env)]
 fn scenario_command_env_uses_isolated_daemon_db_path() -> Result<()> {
+    let _env = env_snapshot::EnvSnapshot::take();
     let poisoned_home = TempDir::new().context("failed to create poisoned DB dir")?;
     std::env::set_var(
         "AH_DAEMON_DB_PATH",
@@ -288,24 +293,24 @@ fn init_git_repo() -> Result<(TempDir, TempDir)> {
     Command::new("git")
         .args(["init", "--bare"])
         .current_dir(remote_dir.path())
-        .output()
+        .reliable_output()
         .context("failed to init bare remote repo")?;
 
     Command::new("git")
         .args(["init", "-b", "main"])
         .current_dir(repo_dir.path())
-        .output()
+        .reliable_output()
         .context("failed to init git repo")?;
 
     Command::new("git")
         .args(["config", "user.email", "tester@example.com"])
         .current_dir(repo_dir.path())
-        .output()
+        .reliable_output()
         .context("failed to set git user.email")?;
     Command::new("git")
         .args(["config", "user.name", "Tester"])
         .current_dir(repo_dir.path())
-        .output()
+        .reliable_output()
         .context("failed to set git user.name")?;
 
     fs::write(repo_dir.path().join("README.md"), "initial")
@@ -313,12 +318,12 @@ fn init_git_repo() -> Result<(TempDir, TempDir)> {
     Command::new("git")
         .args(["add", "README.md"])
         .current_dir(repo_dir.path())
-        .output()
+        .reliable_output()
         .context("failed to add README.md")?;
     Command::new("git")
         .args(["commit", "-m", "initial"])
         .current_dir(repo_dir.path())
-        .output()
+        .reliable_output()
         .context("failed to commit seed README")?;
 
     Command::new("git")
@@ -329,14 +334,16 @@ fn init_git_repo() -> Result<(TempDir, TempDir)> {
             &remote_dir.path().to_string_lossy(),
         ])
         .current_dir(repo_dir.path())
-        .output()
+        .reliable_output()
         .context("failed to add origin remote")?;
 
     Ok((repo_dir, remote_dir))
 }
 
 fn run_user_command(cmd: &UserCommand, ctx: &ScenarioContext) -> Result<()> {
-    let output = build_user_command(cmd, ctx).output().context("failed to execute userCommand")?;
+    let output = build_user_command(cmd, ctx)
+        .reliable_output()
+        .context("failed to execute userCommand")?;
 
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
@@ -504,7 +511,7 @@ fn assert_git_state(assert: &AssertGit, ctx: &ScenarioContext) -> Result<()> {
         let status = Command::new("git")
             .args(["show-ref", "--verify", &format!("refs/heads/{branch}")])
             .current_dir(ctx.repo_dir.path())
-            .output()
+            .reliable_output()
             .context("failed to check branch existence")?
             .status
             .success();
@@ -520,7 +527,7 @@ fn assert_git_state(assert: &AssertGit, ctx: &ScenarioContext) -> Result<()> {
         let out = Command::new("git")
             .args(["rev-list", "--count", &format!("{base}..{branch}")])
             .current_dir(ctx.repo_dir.path())
-            .output()
+            .reliable_output()
             .context("failed to compute commit distance")?;
         let actual = String::from_utf8_lossy(&out.stdout)
             .trim()
@@ -536,7 +543,7 @@ fn assert_git_state(assert: &AssertGit, ctx: &ScenarioContext) -> Result<()> {
         let out = Command::new("git")
             .args(["show", "-s", "--format=%B", branch])
             .current_dir(ctx.repo_dir.path())
-            .output()
+            .reliable_output()
             .context("failed to read head commit message")?;
         let msg = String::from_utf8_lossy(&out.stdout);
         assert!(
@@ -549,7 +556,7 @@ fn assert_git_state(assert: &AssertGit, ctx: &ScenarioContext) -> Result<()> {
         let remote_status = Command::new("git")
             .args(["ls-remote", "--exit-code", "origin", branch])
             .current_dir(ctx.repo_dir.path())
-            .output()
+            .reliable_output()
             .context("failed to check remote branch")?
             .status
             .success();

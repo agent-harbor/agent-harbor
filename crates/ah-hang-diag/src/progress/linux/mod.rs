@@ -13,7 +13,9 @@
 //! The module collects signals from multiple sources:
 //!
 //! - **CPU time** (`cpu.rs`): User and system CPU time from `/proc/[pid]/stat`
-//! - **I/O bytes** (`io.rs`): Read/write bytes from `/proc/[pid]/io`
+//! - **I/O bytes** (`io.rs`): Read/write bytes from `/proc/[pid]/io`, plus
+//!   writes to tmpfs files, which that file does not charge, from the
+//!   positions of the process's writable tmpfs descriptors (`tmpfs_writes.rs`)
 //! - **File changes** (`files.rs`): File create/modify/delete via inotify
 //! - **Syscall rate** (`syscall.rs`): Syscall changes from `/proc/[pid]/syscall`
 //! - **Network bytes** (`network.rs`): Socket queue sizes from `/proc/[pid]/net/tcp*`
@@ -52,6 +54,7 @@ pub mod io;
 pub mod iowait;
 pub mod network;
 pub mod syscall;
+pub mod tmpfs_writes;
 
 use crate::progress::{ProgressSample, ProgressSampler, SamplerError};
 use files::{FileWatchError, FileWatcher};
@@ -64,6 +67,7 @@ pub use io::{IoBytesSample, IoSampleError, IoSampler};
 pub use iowait::IoWaitSampler;
 pub use network::{NetworkBytesSample, NetworkSampleError, NetworkSampler};
 pub use syscall::{SyscallSample, SyscallSampleError, SyscallSampler, SyscallState};
+pub use tmpfs_writes::TmpfsWriteTracker;
 
 /// Configuration for the Linux progress sampler.
 #[derive(Debug, Clone)]
@@ -169,6 +173,8 @@ pub struct LinuxProgressSampler {
     cpu_sampler: CpuSampler,
     /// I/O bytes sampler.
     io_sampler: IoSampler,
+    /// Writes to tmpfs files, which `io_sampler`'s `write_bytes` misses.
+    tmpfs_writes: TmpfsWriteTracker,
     /// Block-I/O wait-time sampler (`delayacct_blkio_ticks`).
     io_wait_sampler: IoWaitSampler,
     /// Syscall activity sampler.
@@ -215,6 +221,7 @@ impl LinuxProgressSampler {
         Self {
             cpu_sampler: CpuSampler::new(),
             io_sampler: IoSampler::new(),
+            tmpfs_writes: TmpfsWriteTracker::new(),
             io_wait_sampler: IoWaitSampler::new(),
             syscall_sampler: SyscallSampler::new(),
             network_sampler: NetworkSampler::new(),
@@ -325,7 +332,12 @@ impl ProgressSampler for LinuxProgressSampler {
         if self.config.sample_io {
             match self.io_sampler.sample_or_zero(pid) {
                 Ok(io_sample) => {
-                    builder = builder.io_bytes(io_sample.total_bytes);
+                    // `write_bytes` is never charged for a tmpfs file, so
+                    // those writes are measured from the descriptors and
+                    // added; only file writes are, never pipes, terminals or
+                    // sockets (see `tmpfs_writes.rs`).
+                    let tmpfs = self.tmpfs_writes.sample(pid).unwrap_or(0);
+                    builder = builder.io_bytes(io_sample.total_bytes.saturating_add(tmpfs));
                 }
                 Err(io::IoSampleError::ProcessNotFound(pid)) => {
                     return Err(SamplerError::ProcessNotFound(pid));

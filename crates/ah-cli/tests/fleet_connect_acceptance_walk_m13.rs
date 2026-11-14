@@ -23,6 +23,7 @@
 
 #![allow(clippy::disallowed_methods)]
 
+use ah_process_output::ReliableOutput;
 #[path = "common/fleet_connect_harness.rs"]
 mod fleet_connect_harness;
 #[path = "common/walk_hosts.rs"]
@@ -159,7 +160,7 @@ async fn e2e_fleet_connect_acceptance_walk() -> Result<()> {
         let out = std::process::Command::new("git")
             .args(&args)
             .current_dir(&workspace)
-            .output()
+            .reliable_output()
             .with_context(|| format!("git {args:?} in the scratch workspace"))?;
         anyhow::ensure!(
             out.status.success(),
@@ -176,7 +177,7 @@ async fn e2e_fleet_connect_acceptance_walk() -> Result<()> {
         let out = std::process::Command::new("git")
             .args(&args)
             .current_dir(&workspace)
-            .output()
+            .reliable_output()
             .with_context(|| format!("git {args:?} in the scratch workspace"))?;
         anyhow::ensure!(
             out.status.success(),
@@ -264,7 +265,7 @@ async fn e2e_fleet_connect_acceptance_walk() -> Result<()> {
 
     // A's gateway is observed BEFORE B signs in, so B's identity afterwards is
     // the one that was not there before. Learning it by difference beats
-    // parsing `ah enroll status`: it needs no output format to stay stable, and
+    // parsing `ah login status`: it needs no output format to stay stable, and
     // it cannot accidentally name A.
     let a_gateways = wait_for_gateway_count(&db, 1, FLEET_TIMEOUT, &log)
         .await
@@ -338,8 +339,7 @@ async fn e2e_fleet_connect_acceptance_walk() -> Result<()> {
     );
     let b_enrolls: Vec<&String> = b_invocations
         .iter()
-        .filter(|l| l.split_whitespace().next() == Some("enroll"))
-        .filter(|l| !l.contains("status"))
+        .filter(|l| harness::is_enrollment_by_hand(l, true))
         .collect();
     step!(
         log,
@@ -513,7 +513,7 @@ async fn e2e_fleet_connect_acceptance_walk() -> Result<()> {
     );
 
     host_b.start_daemon(&mut log)?;
-    let b_restart = host_b.run_ah_against(&server_url, &["enroll", "status"], &mut log)?;
+    let b_restart = host_b.run_ah_against(&server_url, &["login", "status"], &mut log)?;
     log.record(format!("B after restart: {}", b_restart.stdout));
 
     // Back in the fleet, under the SAME executor id and a NEW lease epoch. The
@@ -627,9 +627,10 @@ async fn e2e_fleet_connect_acceptance_walk() -> Result<()> {
 fn local_machine_id() -> Result<String> {
     #[cfg(target_os = "macos")]
     {
+        use ah_process_output::ReliableOutput;
         let out = std::process::Command::new("/usr/sbin/ioreg")
             .args(["-rd1", "-c", "IOPlatformExpertDevice"])
-            .output()
+            .reliable_output()
             .context("read the platform id")?;
         let text = String::from_utf8_lossy(&out.stdout);
         for line in text.lines() {

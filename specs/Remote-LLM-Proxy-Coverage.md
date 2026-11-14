@@ -32,6 +32,8 @@
 > An agy launched with its `--app_data_dir` (as `ai --ah-lite` launches it) reads the
 > placeholder from that directory since Q58
 > ([Remote-LLM-Proxy-Google-Logins.md § What the device's agy sees](Remote-LLM-Proxy-Google-Logins.md#what-the-devices-agy-sees), E33).
+> G13 (native Windows devices) follows decision Q97 and is implemented, with its
+> Windows-only tests compiled for Windows from Linux; it awaits its run on Windows (E36).
 > Requirement ([RLP-AREQ1](Remote-LLM-Proxy.md#rlp-areq1-every-agent-ah-launches-is-covered)): credential
 > management, account selection and rollover work for **every** provider and
 > agent that `ah` launches. Every case the remote
@@ -86,11 +88,11 @@ which have not been run on a Mac yet.
 
 | Launch path                                        | Behaviour in remote mode                                                                                                                                                                                                                   | Evidence |
 | -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------- |
-| ACP client (`--agent acp`)                         | **Refused**: it bridges to another agent whose provider traffic the relay cannot attribute                                                                                                                                                 | E10      |
+| ACP client (`--agent acp`)                         | Served on Linux as the agent `--acp-agent-cmd` bridges to (Claude Code, Codex, OpenCode, grok; Q96): its capture session, account, placeholders and trust; other bridges and guests refused, naming the served set                         | E35      |
 | Devcontainer executor                              | Served on the host's network (the default): a per-session guest relay on the host's loopback, the guest key in the guest's proxy URL, placeholders only (RLP-AREQ5, Q63-Q66); bridged networks refused; claude, codex, grok, opencode, amp | E14      |
 | VM executors                                       | Served for a local QEMU guest (user-mode networking, `10.0.2.2`), as the devcontainer executor; Tart, remote and cloud VMs refused (no channel to the host's loopback)                                                                     | E14      |
 | Sessions under a repository LLM policy             | Served: the capture session carries the portable policy and the proxy host selects, switches and waits out within it; refused only when no proxy-host account satisfies it (RLP-AREQ6, Q35-Q36)                                            | E15      |
-| Native Windows devices                             | **Refused** for every agent: the device token reaches the relay on a Unix FIFO; no test                                                                                                                                                    | E16      |
+| Native Windows devices                             | Implemented, not yet run on Windows (Q97): the token reaches the relay on an owner-only named pipe `ah` serves once; per-process trust; `agy` refused; no shim; sandbox refused without `--allow-network`                                  | E16, E36 |
 | Linux namespace sandbox (the default `ah <agent>`) | Served: the relay runs inside the sandbox, its egress allowlist admits the proxy at the address `ah` resolved the proxy's host to on this host, for the proxy's port only (Q93); IPv4 only                                                 | E6, E34  |
 | macOS Seatbelt sandbox (the default `ah <agent>`)  | **Refused** without `--allow-network`, naming it and `--no-sandbox` (G16); not yet run on a Mac                                                                                                                                            | E34      |
 | Recorded launches                                  | Served: the recorder and the launch it records share one capture session (Q15)                                                                                                                                                             | E6       |
@@ -228,9 +230,16 @@ injection rule); the operator names `amp` and `cursor-cli` next. The other agent
     (`ah_credentials::held::accounts_serving`). Live load is counted per
     account across the agents' sessions, and the limit book is keyed by the
     account's own agent.
-  - The Zen, Go and Copilot accounts also send the device a placeholder
-    descriptor (`opencode-key`, naming the provider id), so the device's
-    OpenCode runs with that provider's entry; every OpenCode placeholder
+  - Every OpenCode account sends the device a placeholder descriptor
+    (`opencode-key`, naming the provider id OpenCode files the login under:
+    `opencode`, `opencode-go`, `github-copilot`, or `openai`, `anthropic` or
+    `google` for a provider API key), so the device's OpenCode runs with
+    that provider's entry alone and its model policy knows the provider
+    (decision Q106 of
+    [Remote-LLM-Proxy-Held-Logins.md](Remote-LLM-Proxy-Held-Logins.md#decisions));
+    a provider-key account got no descriptor before 2026-11-02, so the
+    device's OpenCode ran with the placeholder keys of every provider and an
+    environment-keyed model choice. Every OpenCode placeholder
     reaches it in `OPENCODE_AUTH_CONTENT`, and a remote-mode launch removes
     an `OPENCODE_AUTH_CONTENT` the operator exported. A refresh OpenCode
     runs itself (on the stored `expires`, a year ahead) writes the
@@ -472,9 +481,33 @@ rotate-ca`.
   of it, so remote mode refuses it (`agy` serves the same login; `direct-agents` launches the
   GUI directly). _Fix direction for the GUI:_ a separate application per session with its
   own `HOME`, wrapped in the relay, unverified.
-- **G10. ACP client.** Missing: refused (E10). _Fix direction:_ resolve the
-  bridged agent (`--acp-agent-cmd`) to an `AgentSoftware` and wrap that
-  agent's process in the relay as `ah <agent>` does.
+- **G10. ACP client.** 🚧 Implemented on Linux for bridges to Claude Code, Codex,
+  OpenCode and grok, verified end to end for Claude Code (a stand-in bridge) and grok
+  (the real grok) (decision Q96,
+  [Remote-LLM-Proxy-Launch.md § The ACP client](Remote-LLM-Proxy-Launch.md#the-acp-client-decision-q96),
+  E35). Before: `--agent acp` was refused, because the relay could not tell whose
+  provider traffic the bridge carried (E10). Now the bridged command
+  (`--acp-agent-cmd`) is resolved to the agent it runs, by name or path
+  (`claude-code-acp`, `claude-agent-acp`, `codex-acp`, `opencode acp`, `grok agent
+stdio`) or through a package runner (`npx`, `bunx`, `pnpx`, `pnpm dlx`, `yarn dlx`,
+  `npm exec`, `bun x`), and the launch is that agent's `ah <agent>` launch with the ACP
+  client in its place: the capture session, the proxy host's account and the
+  attribution are the bridged agent's, and the relay wraps the ACP client, whose
+  bridged agent inherits that agent's placeholders, trust variables and removals.
+  The credential shim follows the bridged agent's strategy at its version, asked only
+  of the agent's own CLI (an adapter's version is not the agent's, so behind
+  `codex-acp` and `claude-code-acp` the switches are substituted). Verified with a
+  stand-in bridge to Claude and the real grok 1.0.52 behind the ACP client on a held
+  login. _Still refused_, naming the command and the served bridges: an unknown
+  command, a nested `ah`, the agents whose remote-mode launch needs their own adapter
+  (Goose, Gemini CLI's `--experimental-acp`, Qwen Code, Copilot CLI, cursor-agent, agy),
+  and the ACP client in a devcontainer or VM guest. _Still open:_ macOS (G16 applies
+  as to every sandboxed launch); behind `claude-code-acp` a held claude.ai login needs
+  the adapter's bundled Claude Code to honour `CLAUDE_SECURESTORAGE_CONFIG_DIR`
+  (2.1.146+), and a project or local `apiKeyHelper` is not disabled (the empty
+  `--settings` of Q44 is the adapter's to pass), so its key reaches the proxy, which
+  replaces it; no real `claude-code-acp`, `codex-acp` or `opencode acp` has run through
+  the proxy.
 - **G11. Devcontainer and VM executors.** 🚧 Closed for a host-network
   devcontainer and a local QEMU VM
   ([RLP-AREQ5](Remote-LLM-Proxy.md#rlp-areq5-devcontainer-and-vm-guests-are-served-by-the-relay-on-the-host),
@@ -510,9 +543,24 @@ rotate-ca`.
   own accounts and holds selection, runtime switching, wait-out and
   auxiliary calls to it, refusing with `disjoint-repository-llm-policy`
   only when no account of its own satisfies it (E15).
-- **G13. Native Windows devices.** Missing: refused, untested (E16).
-  _Fix direction:_ a Windows hand-off of the device token to the relay (an
-  inherited handle or a named pipe with an owner-only ACL).
+- **G13. Native Windows devices.** 🚧 Implemented, not yet run on Windows
+  (decision Q97, E36). Before: every remote-mode launch was refused, because
+  the device token reached the relay only on a Unix FIFO (E16). Now `ah`
+  serves the credential (and a shim key, though none runs on Windows) once
+  on a named pipe with a random name, `FILE_FLAG_FIRST_PIPE_INSTANCE`,
+  `PIPE_REJECT_REMOTE_CLIENTS`, one instance and a protected owner-only
+  DACL; the relay is given only the name, checks the pipe's owner and DACL,
+  and reads the FIFO's payload before the agent starts. Agents trust the CA
+  per process, as on Linux; `agy` (Go, Windows certificate store only) is
+  refused naming `direct-agents`, because nothing trusts the proxy CA in the
+  Windows store yet (RLP-AREQ2 is macOS-only; a gap of its own). The default
+  Windows sandbox is refused without `--allow-network` (its `loopback_only`
+  policy cannot reach the proxy), and no credential shim runs on Windows
+  (shim Q2), so switches are substituted. A held login's session directory
+  does not link the agent's other configuration on Windows (no symbolic
+  links). The platform-neutral rules are tested on Linux; the Windows-only
+  tests compile for `x86_64-pc-windows-gnu` from Linux but have not run.
+  The gap closes when the operator's run on Windows (E36) passes.
 - **G14. `cloud-*` agents.** Refused: browser automation has no provider
   traffic on the device (E10). Not a proxy gap: their sessions belong to
   browser-profile management.
@@ -620,7 +668,7 @@ ip "localhost:PORT"))`), as the Linux sandbox admits its gateway port.
   `agy_google_login_is_served_and_refreshed_on_the_proxy_host`,
   `gemini_google_login_and_api_key_are_served_on_their_own_hosts`.
 - **E10** `ah-cli` `agent::remote_llm_proxy::unsupported_agent_reason` (agy
-  on macOS, the ACP client, `cloud-*`, the Cursor GUI since Q47, the Antigravity GUI since Q56); tests
+  on macOS, the ACP client until Q96 (E35), `cloud-*`, the Cursor GUI since Q47, the Antigravity GUI since Q56); tests
   `remote_mode_follows_q5_and_refuses_unsupported_agents` and
   `direct_agents_launch_directly_before_any_remote_refusal`.
 - **E11** Test `remote_injection_refuses_hosts_without_injection_rule`
@@ -680,8 +728,9 @@ ip "localhost:PORT"))`), as the Linux sandbox admits its gateway port.
   `a_named_account_wins_but_not_outside_the_policy`
   (`crates/llm-api-proxy/tests/remote_account_selection.rs`),
   `portable_policy_evaluates_like_the_local_resolver`.
-- **E16** `agent::remote_llm_proxy::wrap_in_relay` (`#[cfg(not(unix))]`
-  refusal). No test.
+- **E16** Before Q97: `agent::remote_llm_proxy::wrap_in_relay` (`#[cfg(not(unix))]`
+  refusal), no test. Since Q97 the refusal remains only for hosts that are
+  neither Unix nor Windows; Windows is E36.
 - **E17** `llm_api_proxy::remote::selection` (choice order, limit book),
   `RegistryCredentialSource::select`, the durable binding in
   `llm_api_proxy::remote::capture`, and `ConnectionInjection`'s replay
@@ -967,3 +1016,79 @@ ip "localhost:PORT"))`), as the Linux sandbox admits its gateway port.
   `test_egress_port_restrictions_narrow_an_admitted_address_to_its_ports` and
   `egress_port_restriction_tests` prove the port restriction itself. macOS (G16):
   `macos_seatbelt_refusal`, unit test `macos_seatbelt_refuses_only_a_sandboxed_launch_without_network`.
+- **E35** Q96 (G10, the ACP client): `ah-cli` `agent::remote_llm_proxy::acp_bridge::resolve`
+  (the bridged command to the served agent; `SERVED_BRIDGED_AGENTS`), `resolve_with` (the
+  bridge resolved once remote mode is on, `direct-agents` applied to `acp` and to the bridged
+  agent, the refusals), `RemoteLlmProxyLaunch::served_agent` (the capture session's agent
+  and the session's recorded account), `prepare_agent_command` (the bridged agent's
+  placeholders and trust variables on the relay that wraps `ah tui acp-client`, its
+  configuration located with the session home as `HOME`, `bridged_agent_view`, and its
+  version asked of its own CLI only), and `agent::start` (the socket-forwarding path not
+  taken in remote mode). Tests: unit tests `acp_bridge::tests` (every served form, package
+  runners, unknown and nested-`ah` commands, the agents refused behind the ACP client),
+  `the_acp_client_is_served_as_its_bridged_agent`,
+  `the_acp_client_without_a_served_bridge_is_refused`,
+  `direct_agents_apply_to_the_bridged_agent`, `the_acp_client_is_refused_in_a_guest`,
+  `the_bridged_agent_view_has_the_session_home`;
+  `crates/ah-cli/tests/remote_llm_proxy_e2e.rs`
+  `e2e_remote_proxy_serves_the_acp_client_as_its_bridged_agent` (the real `ah agent start
+--agent acp`, relay, `serve-remote` and server, a stand-in `claude-code-acp` that sends one
+  request and speaks ACP: the provider sees the proxy host's key, the bridged agent holds
+  only the placeholder and the verified CA, and no secret is in its environment, argv,
+  ancestors or the device's files) and
+  `e2e_remote_proxy_refuses_an_acp_client_without_a_served_bridge` (an unknown command and
+  `goose acp`: refused before any capture session or provider connection);
+  `crates/ah-cli/tests/held_login_remote_launch_e2e.rs`
+  `e2e_real_grok_behind_the_acp_client_runs_on_a_held_login` (the real grok 1.0.52 in its
+  ACP mode on the proxy host's held SuperGrok login; `AH_TEST_REQUIRE_REAL_AGENTS=1` turns a
+  missing grok into a failure).
+- **E36** Q97 (G13, native Windows devices): `llm-api-proxy`
+  `remote::credential_pipe` (the pipe's name and its validation, the owner-only security
+  descriptor `owner_only_sddl` and the relay's check of it `check_owner_only_sddl`, and
+  under `#[cfg(windows)]` `create_credential_pipe`, which `ah` serves from a thread of its
+  own, and `read_credential_pipe`, which the relay calls from `raw-tls-mitm-launch`);
+  `remote::relay::credential_payload_line` and `credential_line` (the payload and framing the
+  Unix FIFO and the Windows pipe share); `ah-cli` `agent::remote_llm_proxy::wrap_in_relay`
+  (the pipe's name in `--remote-proxy-credential-fifo`), `windows_agent_refusal` (called by
+  `resolve_for_launch` for the served agent on a Windows host), `windows_job_object_refusal`
+  (called by the Windows sandbox arm of `agent::start`) and `RelayPlacement::for_launch`
+  (`WindowsHost`: no credential shim). Tests run on Linux: `credential_pipe::tests` (5),
+  `relay::tests` `credential_payload_line_round_trips`,
+  `credential_payload_line_refuses_invalid_credentials`,
+  `credential_line_frames_the_first_line`, and in `ah-cli`
+  `windows_job_object_refuses_only_a_sandboxed_launch_without_network`,
+  `windows_refuses_only_the_agents_that_trust_only_the_system_store`,
+  `relay_placement_runs_no_shim_on_windows`, `a_windows_host_falls_back_to_substitution`.
+  Windows-only tests, `credential_pipe::windows_impl::tests` (7: a round trip with the shim
+  key after which the pipe is gone; a second server instance refused; a second client
+  refused while the first is connected; neither end inheritable and the created pipe
+  owner-only; `cmd.exe` unable to read the pipe after the relay; a pipe granting Everyone
+  refused; non-credential names refused before opening), compile for
+  `x86_64-pc-windows-gnu` from Linux (`cargo check --target x86_64-pc-windows-gnu -p
+llm-api-proxy -p ah-cli --lib --bins --profile test`, with a Rust toolchain carrying that
+  target's standard library and a MinGW-w64 C compiler) but have **not run**: no Windows
+  machine was available. Verification the operator runs on a native Windows device, in this
+  repository and then on an enrolled device whose `[llm-proxy]` names a working proxy and
+  server:
+  1. `just test-rust-package-focused llm-api-proxy credential_pipe`: 12 tests pass (5
+     platform-neutral, 7 Windows-only), and
+     `just test-rust-package-focused llm-api-proxy credential_` passes the three payload
+     tests too.
+  2. `just test-rust-package-focused ah-cli windows_` and
+     `just test-rust-package-focused ah-cli relay_placement_runs_no_shim_on_windows`: all
+     pass.
+  3. `ah claude --no-sandbox --non-interactive "say hi"`: the turn completes; the proxy host's capture log
+     records it under the launch's capture session. While it runs,
+     `Get-CimInstance Win32_Process -Filter "Name like 'llm-api-proxy%'" | Select-Object CommandLine`
+     shows `--remote-proxy-credential-fifo \\.\pipe\agent-harbor-relay-credential-` and 32
+     hex digits, and no `ahpx_` token; the agent's environment (Process Explorer,
+     Environment tab) holds `HTTPS_PROXY` at the loopback relay and no device token.
+  4. `ah claude --non-interactive hi` (the default sandbox, no `--allow-network`): fails before the agent
+     starts with `remote mode cannot run in the default Windows sandbox`, naming
+     `--allow-network` and `--no-sandbox`.
+  5. `ah claude --allow-network true --non-interactive hi`: the turn completes with the relay inside the
+     job object (the owner-only pipe admits it).
+  6. One turn each of `ah codex --no-sandbox --non-interactive hi` and `ah grok --no-sandbox --non-interactive hi`: both complete on
+     the proxy host's accounts.
+  7. `ah agy --no-sandbox --non-interactive hi`: fails before anything is opened with `` `agy` verifies TLS only against the
+Windows certificate store``, naming `llm-proxy.direct-agents`.

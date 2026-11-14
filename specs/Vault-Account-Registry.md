@@ -14,7 +14,7 @@
 > current code. Decisions Q67-Q79 continue the series indexed in
 > [Remote-LLM-Proxy.md § Decisions](Remote-LLM-Proxy.md#decisions).
 >
-> ☐ **Proposed revision** (2026-10-26, awaiting the operator):
+> ☐ **Revision approved 2026-10-27** (approved by the operator's instruction to implement VAR-AREQ1 and VAR-AREQ2):
 > [Vault-Account-Credentials.md](Vault-Account-Credentials.md) separates an
 > **account** from the **credentials** minted in it, so several devices can
 > use one account at once, each with its own credential
@@ -632,8 +632,9 @@ Serves: VAR-AREQ1.
 - **A locked vault** records the retire like a pending removal.
 - **The holder offline.** The entry is retired at once for every device that
   pulls; the holder applies it when it next syncs. Until then a proxy holder
-  still serves the login if devices can still reach it (but see Q75: device
-  tokens fail closed when the server is unreachable). An operator who needs it
+  still serves the login if devices can still reach it (devices whose tokens
+  it accepted before keep working while the server is unreachable, decision
+  Q117 of [Remote-LLM-Proxy.md](Remote-LLM-Proxy.md#decisions)). An operator who needs it
   stopped at once runs `retire` on the holder.
 
 `add` from a device that does not hold the account: `add` of a name the vault
@@ -755,6 +756,65 @@ show`.
   that has not reached the custodian (a retire) takes effect at its next
   successful sync.
 
+✓ **Implemented** (2026-10-27, phase 3 of
+[Vault-Account-Credentials.md](Vault-Account-Credentials.md)): the unlock
+step (the file `agent-harbor.vault-passphrase` in `$CREDENTIALS_DIRECTORY`,
+read with the rules of the CA key credential: opened with `O_NOFOLLOW`
+relative to the directory's descriptor, refused when it is a symlink, not a
+regular file, another user's, or readable or writable by group or others,
+except group read on a root-owned file shared through an ACL; read into
+memory only and wiped after use; a refused credential fails the unlock instead of
+falling through to another source), and the record of each run of the
+custodian's sync: `custodian-sync.json` in the store (when the sync last ran,
+last succeeded, how it unlocked the vault, the first line of the last
+failure, what it did with the limit view of Q86; no secret). The proxy reads
+the record and reports it in its registration (`custodian`: `custodian_sync`
+`ok`, `stale` (no success within 15 minutes), `failing` or `never`, and the
+limit view's state), which `ah servers proxy status` prints; `ah health`, run
+as the proxy's user on its store, reports it too and recommends a fix when
+the sync does not run. A server from before this field refuses it (the
+registration denies unknown fields), and the proxy then reports without it.
+
+The reference units, next to the Q62 unit (`serve-remote`, user
+`ah-llm-proxy`, `StateDirectory=ah-llm-proxy`); the passphrase is encrypted
+once, as root, exactly as the CA key is
+(`systemd-creds encrypt --with-key=host+tpm2 --name=agent-harbor.vault-passphrase
+<file> /etc/credstore.encrypted/agent-harbor.vault-passphrase`, then the
+plain file deleted):
+
+```ini
+# ah-credentials-sync.service
+[Service]
+Type=oneshot
+User=ah-llm-proxy
+Environment=AH_HOME=/var/lib/ah-llm-proxy/ah-home
+ExecStart=/usr/bin/ah credentials sync
+LoadCredentialEncrypted=agent-harbor.vault-passphrase:/etc/credstore.encrypted/agent-harbor.vault-passphrase
+StateDirectory=ah-llm-proxy
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+CapabilityBoundingSet=
+
+# ah-credentials-sync.timer
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=5min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+`AH_HOME` is the proxy's store (the `--credentials-dir` of `serve-remote` is
+its `credentials/` directory); the user configuration there
+(`$AH_HOME/config.toml`) names the vault's server and, for Q86, the
+account-limits sync server. No `Environment=` line carries the passphrase.
+
 ### When the vault and the secrets disagree (Q76)
 
 Serves: VAR-AREQ1.
@@ -765,6 +825,14 @@ Serves: VAR-AREQ1.
 
 The holder compares its view with its key files at every sync, and the proxy
 at every connection:
+
+✓ Implemented (2026-10-27, phase 3 of
+[Vault-Account-Credentials.md](Vault-Account-Credentials.md#implementation-notes-phase-3)):
+the proxy's refusals at every connection from the store's view, including
+`remote_proxy_held_credential_missing`, and the holder's `secret_missing`,
+listed on every device; the rows of the restored backup and the two claims
+as the phase 3 notes describe. The listing says `held by <device> · secret
+missing`, the separator of every state in Q90's listing.
 
 | Vault entry                                                     | Secret on this device                             | Outcome                                                                                                                                                                                                                                                                                                                                                                                   |
 | --------------------------------------------------------------- | ------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

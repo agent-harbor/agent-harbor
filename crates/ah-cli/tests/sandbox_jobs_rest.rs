@@ -26,6 +26,8 @@
 
 #![cfg(target_os = "linux")]
 
+use ah_process_output::ReliableOutput;
+use ah_process_output::ReliableWaitWithOutput;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -127,7 +129,7 @@ impl Harness {
         let listing = Command::new("find")
             .arg(&default_state)
             .args(["-type", "f"])
-            .output()
+            .reliable_output()
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
             .unwrap_or_default();
         let unexpected: Vec<&str> = listing
@@ -189,7 +191,7 @@ impl Harness {
             .spawn()
             .unwrap();
         child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
-        let out = child.wait_with_output().unwrap();
+        let out = child.reliable_wait_with_output().unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
         self.note(format!(
             "$ ah {}\n-- exit {:?}\n-- stdout:\n{}\n-- stderr:\n{}",
@@ -307,19 +309,10 @@ impl Drop for Harness {
 /// socket in dev mode). The machine-wide socket is refused: its daemon would
 /// snapshot the host's datasets, `/home` among them.
 fn isolated_snapshots_socket() -> String {
-    let socket = std::env::var("AH_FS_SNAPSHOTS_DAEMON_SOCKET")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| {
-            ah_domain_types::get_default_socket_path().to_string_lossy().into_owned()
-        });
-    assert!(
-        !socket.starts_with("/run/agentharborfsd"),
-        "refusing to run: the snapshot daemon socket {socket} is the machine-wide one; run in \
-         the development environment (AH_DEV_MODE=1) or set AH_FS_SNAPSHOTS_DAEMON_SOCKET to \
-         this checkout's daemon"
-    );
-    socket
+    ah_domain_types::test_harness::isolated_snapshots_socket()
+        .unwrap_or_else(|refusal| panic!("{refusal}"))
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// The host's `ah_snapshot_branch` ZFS snapshots, or `None` without `zfs`.
@@ -327,7 +320,7 @@ fn host_branch_snapshots() -> Option<Vec<String>> {
     let out = Command::new("zfs")
         .args(["list", "-H", "-t", "snapshot", "-o", "name"])
         .stderr(Stdio::null())
-        .output()
+        .reliable_output()
         .ok()?;
     out.status.success().then(|| {
         String::from_utf8_lossy(&out.stdout)

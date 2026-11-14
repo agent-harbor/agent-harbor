@@ -1061,6 +1061,7 @@ impl TestMultiplexer for KittyMultiplexer {
 #[cfg(all(test, not(windows)))]
 mod tests {
     use super::*;
+    use ah_process_output::ReliableOutput;
     use ci_skip_tracker::{record_skipped_test, skip_in_ci, skip_void};
     use std::path::Path;
     use std::sync::Mutex;
@@ -1119,7 +1120,7 @@ mod tests {
     fn worktree_test_suffix() -> String {
         if let Ok(output) = std::process::Command::new("git")
             .args(["rev-parse", "--show-toplevel"])
-            .output()
+            .reliable_output()
         {
             if output.status.success() {
                 let root = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -1205,67 +1206,58 @@ mod tests {
         }
     }
 
-    /// Kill any stale kitty instance for the current worktree's test socket.
-    ///
-    /// When nextest kills a timed-out test process, the `KittyCleanupGuard` Drop
-    /// never runs and the kitty subprocess leaks.  Since the socket path is
-    /// worktree-scoped (not PID-scoped), we can simply kill whatever is listening
-    /// on our socket and remove the stale socket file before starting fresh.
-    /// Other worktrees' sockets are left untouched.
-    fn kill_stale_test_kitty(socket_path: &str) {
-        if !std::path::Path::new(socket_path).exists() {
-            return;
-        }
-        #[cfg(target_os = "linux")]
-        {
-            for pid in linux_test_kitty_pids(std::path::Path::new("/proc"), socket_path) {
-                // SAFETY: the PID was parsed from procfs and SIGTERM is the
-                // same graceful signal previously sent by `pkill -f`.
-                unsafe {
-                    libc::kill(pid as libc::pid_t, libc::SIGTERM);
-                }
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let pattern = format!("kitty --listen-on unix:{}", socket_path);
-            let _ = std::process::Command::new("pkill").args(["-f", &pattern]).output();
-        }
-        let _ = std::fs::remove_file(socket_path);
-        tracing::debug!(socket = socket_path, "Cleaned up stale kitty test instance");
-        // Brief pause so the killed process releases the socket.
-        std::thread::sleep(Duration::from_millis(300));
+    /// The file in which a test process records the kitty it started, as
+    /// `<pid> <start time>`: the kitty leads a process group of its own, so
+    /// the PID is also the group's ID.
+    fn test_kitty_record(config_dir: &str) -> String {
+        format!("{config_dir}/kitty.pid")
     }
 
-    #[cfg(target_os = "linux")]
-    fn linux_test_kitty_pids(proc_root: &Path, socket_path: &str) -> Vec<u32> {
-        let Ok(entries) = std::fs::read_dir(proc_root) else {
-            return Vec::new();
-        };
-        let listen_address = format!("unix:{socket_path}");
+    /// `pid`'s start time as `ps -o lstart=` prints it, or `None` if no such
+    /// process runs.
+    fn process_start_time(pid: u32) -> Option<String> {
+        use ah_process_output::ReliableOutput;
+        let output = std::process::Command::new("ps")
+            .args(["-o", "lstart=", "-p", &pid.to_string()])
+            .reliable_output()
+            .ok()?;
+        let started = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        (output.status.success() && !started.is_empty()).then_some(started)
+    }
 
-        entries
-            .flatten()
-            .filter_map(|entry| {
-                let pid = entry.file_name().to_str()?.parse::<u32>().ok()?;
-                // Consult the small kernel-owned executable name before argv.
-                // A global `pkill -f` can block while reading an unrelated
-                // process stuck in uninterruptible sleep. See proc_pid_comm(5):
-                // https://man7.org/linux/man-pages/man5/proc_pid_comm.5.html
-                let comm = std::fs::read_to_string(entry.path().join("comm")).ok()?;
-                if comm.trim() != "kitty" {
-                    return None;
+    /// Stop a test kitty an earlier test process with the same socket left
+    /// behind, and remove the stale socket.
+    ///
+    /// When nextest kills a timed-out test process, the `KittyCleanupGuard`
+    /// Drop never runs and the kitty subprocess leaks. Only the kitty that
+    /// process recorded (see [`test_kitty_record`]) is stopped, and only
+    /// while its PID still has the recorded start time, so a PID reused since
+    /// is never signalled. Nothing is killed by name or command-line pattern
+    /// (this used to `pkill -f "kitty --listen-on unix:<socket>"`): a test
+    /// kills only the PIDs it started.
+    fn stop_recorded_test_kitty(config_dir: &str, socket_path: &str) {
+        let record = test_kitty_record(config_dir);
+        if let Ok(text) = std::fs::read_to_string(&record) {
+            let recorded = text
+                .trim()
+                .split_once(' ')
+                .and_then(|(pid, started)| Some((pid.parse::<u32>().ok()?, started.to_string())));
+            if let Some((pid, started)) = recorded {
+                let group = libc::pid_t::try_from(pid).unwrap_or(0);
+                if group > 1 && process_start_time(pid).as_deref() == Some(started.as_str()) {
+                    // SAFETY: plain syscall on the group the recorded kitty
+                    // leads, which was just checked to still be that kitty.
+                    unsafe {
+                        libc::kill(-group, libc::SIGTERM);
+                    }
+                    tracing::debug!(pid, "Stopped a stale kitty test instance");
+                    // Brief pause so the killed process releases the socket.
+                    std::thread::sleep(Duration::from_millis(300));
                 }
-                let cmdline = std::fs::read(entry.path().join("cmdline")).ok()?;
-                let args = cmdline
-                    .split(|byte| *byte == 0)
-                    .filter(|arg| !arg.is_empty())
-                    .collect::<Vec<_>>();
-                args.windows(2)
-                    .any(|pair| pair[0] == b"--listen-on" && pair[1] == listen_address.as_bytes())
-                    .then_some(pid)
-            })
-            .collect()
+            }
+            let _ = std::fs::remove_file(&record);
+        }
+        let _ = std::fs::remove_file(socket_path);
     }
 
     fn test_kitty_socket_ready(socket_path: &str, timeout: Duration) -> bool {
@@ -1321,10 +1313,9 @@ mod tests {
         let socket_path = format!("/tmp/kitty-ah-test-{}.sock", suffix);
         let config_dir = format!("/tmp/kitty-test-config-{}", suffix);
 
-        // Kill any stale kitty from a previous run that left this exact socket
-        // (same PID is unlikely but the path is still unique enough that we
-        // only ever match our own debris).
-        kill_stale_test_kitty(&socket_path);
+        // Stop a stale kitty a previous test process with this exact socket
+        // recorded (same PID is unlikely, but a killed run leaves its debris).
+        stop_recorded_test_kitty(&config_dir, &socket_path);
 
         // Create a temporary config directory with remote control enabled
         std::fs::create_dir_all(&config_dir)?;
@@ -1343,7 +1334,8 @@ mod tests {
         let stderr_log = format!("{config_dir}/stderr.log");
         let stdout_file = std::fs::File::create(&stdout_log)?;
         let stderr_file = std::fs::File::create(&stderr_log)?;
-        let mut child = match std::process::Command::new("kitty")
+        let mut kitty = std::process::Command::new("kitty");
+        kitty
             .args([
                 "--listen-on",
                 &format!("unix:{}", socket_path),
@@ -1351,13 +1343,21 @@ mod tests {
                 "--config",
                 &config_file,
             ])
-            .env("KITTY_CONFIG_DIRECTORY", config_dir)
+            .env("KITTY_CONFIG_DIRECTORY", &config_dir)
             .stdout(std::process::Stdio::from(stdout_file))
-            .stderr(std::process::Stdio::from(stderr_file))
-            .spawn()
-        {
+            .stderr(std::process::Stdio::from(stderr_file));
+        // A process group of its own, so the cleanup stops kitty and whatever
+        // it started, by the group this test created.
+        std::os::unix::process::CommandExt::process_group(&mut kitty, 0);
+        let mut child = match kitty.spawn() {
             Ok(child) => {
                 tracing::debug!(pid=?child.id(), "Kitty spawned successfully");
+                if let Some(started) = process_start_time(child.id()) {
+                    let _ = std::fs::write(
+                        test_kitty_record(&config_dir),
+                        format!("{} {started}", child.id()),
+                    );
+                }
                 child
             }
             Err(e) => {
@@ -1444,6 +1444,16 @@ mod tests {
 
         let mut kitty_guard = TEST_KITTY.lock().unwrap();
         if let Some(mut child) = kitty_guard.take() {
+            // The process group kitty leads (spawned with `process_group(0)`):
+            // kitty and whatever it started. Safe while `child` is unreaped,
+            // since its PID, and so the group's ID, cannot name another
+            // process yet.
+            if let Ok(group) = libc::pid_t::try_from(child.id()) {
+                // SAFETY: plain syscall on the group this test created.
+                unsafe {
+                    libc::kill(-group, libc::SIGKILL);
+                }
+            }
             let _ = child.kill();
             let deadline = std::time::Instant::now() + Duration::from_secs(2);
             loop {
@@ -1461,13 +1471,12 @@ mod tests {
             }
         }
 
-        // Clean up the per-test socket and config directory.
-        if let Some(socket_path) = socket_path {
-            kill_stale_test_kitty(&socket_path);
-            let _ = std::fs::remove_file(&socket_path);
-        }
+        // Clean up the per-test socket, kitty record and config directory.
         let suffix = format!("{}-{}", worktree_test_suffix(), std::process::id());
         let config_dir = format!("/tmp/kitty-test-config-{}", suffix);
+        if let Some(socket_path) = socket_path {
+            stop_recorded_test_kitty(&config_dir, &socket_path);
+        }
         let _ = std::fs::remove_dir_all(config_dir);
 
         std::env::remove_var("KITTY_TEST_LISTEN_ON");
@@ -2807,7 +2816,7 @@ mod tests {
         let version = mux.version();
 
         // If kitty is installed, we should get a version
-        if std::process::Command::new("kitty").arg("--version").output().is_ok() {
+        if std::process::Command::new("kitty").arg("--version").reliable_output().is_ok() {
             assert!(
                 version.is_some(),
                 "version() should return Some when kitty is available"

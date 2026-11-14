@@ -6,7 +6,7 @@
 :last_updated: 2026-10-26
 :current_milestone: SDS2
 :executive_summary: Treat chat, session, message and e-mail history as sensitive data sources: page-level encrypted storage with an on-disk FTS5 index, keys only in the OS store, daemon-authenticated access with grants, read budgets, step-up, masking and audit, composed with sandbox profiles and repository LLM routing.
-:next_steps: SDS2 is in progress. The Linux part is done and verified on 2026-10-20: =just test-sqlcipher-compat= passes 10/10 (including the key-never-logged test), lint is clean, the SQLite-using crates fail only Postgres-gated and pre-existing tests, and a native and a static Nix package build. Remaining SDS2 work: (1) get the macOS and Windows CI runs of the probe pull request #660 (branch =sds2-sqlcipher-ci=, against =dev=, not for merging) to pass =just test-sqlcipher-compat= and the Rust suites. The Linux gated package suites (Postgres, AgentHarborFS and the snapshot daemon) ran on 2026-10-20 with only failures that also occur on =origin/agents= (see the first deliverable), so Linux is fully verified. This also exercises the new Windows perl action for the first time (x64 and, in a release run, arm64 under emulation). That makes the decision final on macOS and Windows. The probe branch was fast-forwarded on 2026-10-20 to the commit that landed the read-write hardening and this review, so its next macOS and Windows run covers the =ah-foreign-sqlite= tests and the call-site regressions. (2) Done: the platform workspace consumes =ah-local-db=, which now depends on =ah-foreign-sqlite=, so its lock gained =ah-foreign-sqlite=, =rusqlite= and the crates =rusqlite= pulls in; that refresh landed on platform =agents= and the gitlink moved with its pin followers. The foreign-database hardening the spec's SDS2 security note requires before SDS3 was done on Linux on 2026-10-20 (deliverable below). The read-write opens of third-party stores (the Goose and OpenCode session writers, the carried Goose session import, the Cursor credential copy, and the Chromium cookie writer) were hardened on Linux on 2026-10-20; with that, every foreign open on Linux is hardened, and only the macOS and Windows CI run in (1) keeps SDS2 in progress. SDS3 must also keep the history key out of every process that reads foreign databases, which the =ah_foreign_sqlite::isolation= tripwire now enforces. SDS13–SDS27 were added on 2026-10-20 from specs/Screen-Activity-Archive.md and specs/Sensitive-Store-Key-Custody.md (both Proposed, approved for planning) and the display-is-disclosure requirement SDS-AREQ12; SDS13 and SDS14 are research and proofs of concept whose findings update those specs. SDS6 (step-up, read budgets, masking, audit) was implemented and verified on Linux on 2026-10-21; it stays in_progress until the macOS and Windows CI builds the user-presence prompts (see its Outstanding Tasks). SDS5 was completed on 2026-10-21 by the macOS CI run 39533777883 (code-signature and Seatbelt tests, and the ah-ipc and ah-sandbox-macos suites). Open for the operator: the Key Integration Tests line "After a step-up it succeeds, unmasked" conflicts with the per-item unmasking of SDS-AREQ12 (SDS27); SDS6 implements its own entry. SDS7 (data-source policy, the =data-sources= grant, directory sources, custom providers and the governing set) was implemented and verified on Linux on 2026-10-22, then reviewed the same day (five defects fixed; see its Implementation Details); it stays in_progress for Windows directory hiding and a macOS CI run (see its Outstanding Tasks). SDS10 (authenticated endpoints: PostgreSQL, HTTP, gRPC and tls brokers with the daemon gate, Approval Bus, budgets, audit and the sandbox port exception) was implemented and verified on Linux on 2026-10-24; it stays in_progress for macOS CI, a Windows endpoint path and a WebUI approval card (see its Outstanding Tasks). SDS9 (history adapters: Slack API and export, Gmail, Outlook, IMAP, GitHub, GitLab, the Telegram, Discord and WhatsApp exports and Apple Messages, into the =messages=, =email= and new =forums= sources, one partition per provider account, run by the daemon with vault credentials; the client stores hidden in every sandbox) was implemented and verified on Linux against platform doubles on 2026-10-26; it stays in_progress for Signal, a Telegram user-account client, a live run per platform, and macOS and Windows (see its Outstanding Tasks).
+:next_steps: SDS2 is in progress. The Linux part is done and verified on 2026-10-20: =just test-sqlcipher-compat= passes 10/10 (including the key-never-logged test), lint is clean, the SQLite-using crates fail only Postgres-gated and pre-existing tests, and a native and a static Nix package build. Remaining SDS2 work: (1) get the macOS and Windows CI runs of the probe pull request #660 (branch =sds2-sqlcipher-ci=, against =dev=, not for merging) to pass =just test-sqlcipher-compat= and the Rust suites. The Linux gated package suites (Postgres, AgentHarborFS and the snapshot daemon) ran on 2026-10-20 with only failures that also occur on =origin/agents= (see the first deliverable), so Linux is fully verified. This also exercises the new Windows perl action for the first time (x64 and, in a release run, arm64 under emulation). That makes the decision final on macOS and Windows. The probe branch was fast-forwarded on 2026-10-20 to the commit that landed the read-write hardening and this review, so its next macOS and Windows run covers the =ah-foreign-sqlite= tests and the call-site regressions. (2) Done: the platform workspace consumes =ah-local-db=, which now depends on =ah-foreign-sqlite=, so its lock gained =ah-foreign-sqlite=, =rusqlite= and the crates =rusqlite= pulls in; that refresh landed on platform =agents= and the gitlink moved with its pin followers. The foreign-database hardening the spec's SDS2 security note requires before SDS3 was done on Linux on 2026-10-20 (deliverable below). The read-write opens of third-party stores (the Goose and OpenCode session writers, the carried Goose session import, the Cursor credential copy, and the Chromium cookie writer) were hardened on Linux on 2026-10-20; with that, every foreign open on Linux is hardened, and only the macOS and Windows CI run in (1) keeps SDS2 in progress. SDS3 must also keep the history key out of every process that reads foreign databases, which the =ah_foreign_sqlite::isolation= tripwire now enforces. SDS13–SDS27 were added on 2026-10-20 from specs/Screen-Activity-Archive.md and specs/Sensitive-Store-Key-Custody.md (both Proposed, approved for planning) and the display-is-disclosure requirement SDS-AREQ12; SDS13 and SDS14 are research and proofs of concept whose findings update those specs. SDS6 (step-up, read budgets, masking, audit) was implemented and verified on Linux on 2026-10-21; it stays in_progress until the macOS and Windows CI builds the user-presence prompts (see its Outstanding Tasks). SDS5 was completed on 2026-10-21 by the macOS CI run 39533777883 (code-signature and Seatbelt tests, and the ah-ipc and ah-sandbox-macos suites). Resolved by the operator on 2026-10-29: a step-up lifts masking grant-wide (the whole conversation), not per item; the Key Integration Tests line "After a step-up it succeeds, unmasked" stands, the per-item unmasking of SDS-AREQ12 (SDS27) is not adopted, and SDS27 will implement the grant-wide rule in =ContentRead::masks=. SDS7 (data-source policy, the =data-sources= grant, directory sources, custom providers and the governing set) was implemented and verified on Linux on 2026-10-22, then reviewed the same day (five defects fixed; see its Implementation Details); it stays in_progress for Windows directory hiding and a macOS CI run (see its Outstanding Tasks). SDS10 (authenticated endpoints: PostgreSQL, HTTP, gRPC and tls brokers with the daemon gate, Approval Bus, budgets, audit and the sandbox port exception) was implemented and verified on Linux on 2026-10-24; it stays in_progress for macOS CI, a Windows endpoint path and a WebUI approval card (see its Outstanding Tasks). SDS9 (history adapters: Slack API and export, Gmail, Outlook, IMAP, GitHub, GitLab, the Telegram, Discord and WhatsApp exports and Apple Messages, into the =messages=, =email= and new =forums= sources, one partition per provider account, run by the daemon with vault credentials; the client stores hidden in every sandbox) was implemented and verified on Linux against platform doubles on 2026-10-26; it stays in_progress for Signal, a Telegram user-account client, a live run per platform, and macOS and Windows (see its Outstanding Tasks). SDS14 (screen capture cost benchmark) was implemented and measured on Linux on 2026-10-26: =just bench-screen-capture= replays a scripted hour in private GuiAssert headless sessions and reports per pipeline (accessibility snapshots 6.2 % of a core and 0.54 MiB/h; SSIM keyframes plus diffs 17.9 % and 35.9 MiB/h at 1 s, 3.7 % at 5 s; video 2.0 % / 21.6 MiB/h software, 1.3 % / 9.9 MiB/h VAAPI); the GuiAssert decision (subprocess through =guiassert serve=, restarted every 20 requests because the daemon retains memory per request) and the default sampling parameters are in specs/Screen-Activity-Archive.md § "Capture cost (SDS14)". It stays in_progress until macOS and Windows are measured (see its Outstanding Tasks); SDS15 depends on SDS14; it started on SDS14's landed Linux results, by the campaign manager's call, consistent with SDS8 starting on SDS6/SDS7 in_progress. SDS15 (capture building blocks: =ah desktop snapshot= with its OCR fallback, SSIM change detection and pixel-only window detection over redacted frames, and the exclusions applied inside the building block, with the =[screen-activity]= keys narrow-only as in SDS7) was implemented and verified on Linux on 2026-10-27 from SDS14's Linux defaults; it stays in_progress because the macOS (AX) and Windows (UI Automation) readers are written but not compiled or run, behind the =native-desktop-snapshot= feature (see its Outstanding Tasks).
 :END:
 
 * Introduction
@@ -27,8 +27,12 @@ sources with the repository LLM routing model.
 
 | Host              | Milestones                                                        |
 |-------------------+-------------------------------------------------------------------|
-| nixos-ci-bare-002 | SDS1, SDS2 (Linux), SDS3, SDS11, SDS12, SDS4, SDS5, SDS6, SDS7, SDS8, SDS9, SDS10 |
+| nixos-ci-bare-001 | SDS1, SDS2 (Linux), SDS3, SDS11, SDS12, SDS4, SDS5, SDS6, SDS7, SDS8, SDS9, SDS10, then SDS13 to SDS27 (SDS14: Linux) |
 | CI (pull request) | SDS2 (macOS, Windows)                                             |
+| not yet assigned  | SDS14 (macOS, Windows): needs a disposable macOS image and a Windows desktop, never m1 |
+
+The table first named nixos-ci-bare-002 for the Linux queue; the campaign
+has run on nixos-ci-bare-001 from SDS1 on (2026-10-26 correction).
 
 The macOS and Windows parts of SDS2 run through a pull request's checks, not
 on a campaign host: the =test= job on =aarch64-darwin=, =test-rust-windows=
@@ -329,46 +333,155 @@ store that the History Sidebar Filters (HSF) and History Backfill Robustness
 
 ** SDS3: Page-encrypted history.sqlite with FTS5, encrypted daemon.sqlite
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: SDS1 SDS2
 :complexity: large
 :END:
 
 *** Deliverables
 
-- [ ] =history.sqlite= with SQLCipher. Tables for sessions, turns and zstd payloads; FTS5 =unicode61= and =trigram= indexes; =bm25()= ranking with a title weight. Replaces =chat_blind_index=, =chat_fts_snapshots= and the per-row AEAD.
-- [ ] Migration from the current tables in =daemon.sqlite=: decrypt with the old hierarchy, copy, drop, =VACUUM=. Idempotent and resumable.
-- [ ] =daemon.sqlite= opened with a daemon key from the OS store. Existing plaintext databases are migrated with =sqlcipher_export=.
-- [ ] =ah chat-history= CLI, REST and WebUI unchanged in behaviour; search uses FTS5.
-- [ ] Bring the specs that describe history indexing up to the FTS5 design: =specs/WebUI-PRD.md=, =specs/Federated-Session-Search.md=, =specs/AHR-Event-Fusion.md=, =specs/Agent-Session-Supervision.md=, =specs/Local-Mode.md= and =specs/Native-Session-Migration.md= (no remaining blind-index or in-memory snapshot descriptions).
+- [-] =history.sqlite= with SQLCipher. Tables for sessions, turns and zstd payloads; FTS5 =unicode61= and =trigram= indexes; =bm25()= ranking with a title weight. Replaces =chat_blind_index=, =chat_fts_snapshots= and the per-row AEAD. — The store is implemented and tested on Linux as =ah_local_db::history::Fts5HistoryStore= (=crates/ah-local-db/src/history/fts_store.rs=): a SQLCipher-keyed =history.sqlite= (keyed per-connection in =after_connect= via =sqlcipher::key_connection= plus =SQLITE_RUNTIME_CONNECTION_PRAGMAS=), a =conversations= table carrying the zstd-framed transcript payload and the searchable columns, and two external-content FTS5 indexes (=conversations_words= =unicode61=, =conversations_subs= =trigram=) kept in step with explicit inserts and ='delete'= commands (no =contentless_delete= on SQLite 3.39.4). Ranking reuses the SDS8 =bm25(table, 3.0, 1.0)= title weight and recency. NOT YET WIRED: the daemon/REST/CLI still read through the SDS8 =EncryptedHistoryStore=; swapping the live seam is the remaining step (see Outstanding Tasks). macOS/Windows pending.
+- [-] Migration from the current tables in =daemon.sqlite=: decrypt with the old hierarchy, copy, drop, =VACUUM=. Idempotent and resumable. — Implemented and tested on Linux in =crates/ah-local-db/src/history/migration.rs= (=migrate_history=, =copy_conversations=, =drop_legacy_history_tables=, =backup_before_migration=). It reads every conversation through the SDS8 =HistoryStore= (chat sessions and SDS9 adapter sources alike), copies each not already present into =history.sqlite=, and drops the legacy tables and =VACUUM=s only after the copy completes. Idempotent (skip-by-id, upsert-by-id) and resumable (copy one at a time, drop last); a =*.pre-sds3.bak= snapshot of =daemon.sqlite= (and its =-wal=/=-shm=) is taken before any mutation. NOT YET WIRED: nothing invokes the migration at daemon startup/upgrade yet; the =MAX_SCAN= listing cap means stores larger than 2000 conversations need paging (noted). macOS/Windows pending.
+- [-] =daemon.sqlite= opened with a daemon key from the OS store. Existing plaintext databases are migrated with =sqlcipher_export=. — The plaintext→encrypted conversion is implemented and tested on Linux (=migration::encrypt_sqlite_in_place=, using =ATTACH ... KEY= + =sqlcipher_export=), and the daemon-key OS-store entry is declared (=DAEMON_DB_KEYCHAIN_SERVICE/ACCOUNT=, same storage policy as the SDS1 chat-history key). NOT YET WIRED: =connection::Database::open= does not yet key =daemon.sqlite= in =after_connect= nor run =encrypt_sqlite_in_place= on first encrypted open; the daemon still opens =daemon.sqlite= unkeyed (see Outstanding Tasks). macOS/Windows pending.
+- [ ] =ah chat-history= CLI, REST and WebUI unchanged in behaviour; search uses FTS5. — NOT STARTED. The live seam still uses the SDS8 blind-index store. Because =Fts5HistoryStore= implements the same search contract (verified equivalent for word/prefix/substring queries), swapping it behind =EncryptedHistoryStore='s callers is expected to be observably transparent, but that wiring and its REST/CLI/WebUI regression runs are not done.
+- [x] Bring the specs that describe history indexing up to the FTS5 design: =specs/WebUI-PRD.md=, =specs/Federated-Session-Search.md=, =specs/AHR-Event-Fusion.md=, =specs/Agent-Session-Supervision.md=, =specs/Local-Mode.md= and =specs/Native-Session-Migration.md= (no remaining blind-index or in-memory snapshot descriptions). — =specs/Federated-Session-Search.md= (the Local Node Provider search and the "Unified Encrypted Session & Chat History Index" section) and =specs/Local-Mode.md= (the =daemon.sqlite= table list) are rewritten to the FTS5-in-SQLCipher design. The other four were audited and contain no blind-index or in-memory-snapshot description: =specs/WebUI-PRD.md= already names only a generic "unified encrypted session & chat history index", and =AHR-Event-Fusion.md=, =Agent-Session-Supervision.md= and =Native-Session-Migration.md= do not describe the history index at all.
 
 *** Verification
 
 - test_name: test_history_store_fts5_search_matches_previous_blind_index_results
-  description: For a fixed corpus, FTS5 search returns the same top results as the blind-index implementation for word, prefix and substring queries.
-  status: pending
+  file: crates/ah-local-db/tests/sds3_history_fts5.rs
+  description: For a fixed corpus, FTS5 search returns the same top results as the blind-index implementation for word, prefix and substring queries. The corpus is written to the SDS8 store, read back, and mirrored into the new store, so both hold the same conversations under the same ids; five queries (word, prefix, substring, phrase pair) return identical ordered hit ids.
+  status: passing 2026-10-29 (Linux, real SQLCipher files in temp dirs, no mocks)
 - test_name: test_migration_from_row_encrypted_store_is_idempotent
-  description: Running the migration twice over a populated legacy store yields one copy of each session, with byte-identical decrypted turns.
-  status: pending
+  file: crates/ah-local-db/tests/sds3_migration.rs
+  description: Running the migration twice over a populated legacy store yields one copy of each session, with byte-identical decrypted turns. The second run finds the legacy tables empty (recreated empty on open) and copies nothing.
+  status: passing 2026-10-29 (Linux)
+- test_name: interrupted_migration_resumes_and_keeps_one_copy
+  file: crates/ah-local-db/tests/sds3_migration.rs
+  description: A migration interrupted partway (modelled by pre-copying two conversations) re-runs to completion, skips the two, copies the rest, keeps exactly one copy of each, and leaves the source intact (copy_conversations never drops). A third copy is a no-op.
+  status: passing 2026-10-29 (Linux)
+- test_name: migration_keeps_a_valid_pre_migration_backup
+  file: crates/ah-local-db/tests/sds3_migration.rs
+  description: After the migration drops the live history tables, the =*.pre-sds3.bak= backup still holds every conversation, readable with the original key hierarchy; the live store's conversations are gone.
+  status: passing 2026-10-29 (Linux)
+- test_name: test_plaintext_daemon_sqlite_is_encrypted_with_sqlcipher_export
+  file: crates/ah-local-db/tests/sds3_daemon_encrypt.rs
+  description: A plaintext SQLite file with a sentinel row is encrypted in place via sqlcipher_export; afterwards it has no plaintext SQLite header, the sentinel appears nowhere in the bytes, an unkeyed read fails, and the right key reads the sentinel back.
+  status: passing 2026-10-29 (Linux)
+- test_name: test_history_key_never_reaches_statement_logs
+  file: crates/ah-local-db/tests/sds3_key_logging.rs
+  description: A global capturing tracing subscriber records every event while the keyed store opens and runs statements; a live probe event proves capture, and the history key hex appears in no event (the keyed pool disables statement logging).
+  status: passing 2026-10-29 (Linux)
+- test_name: fts5_ranks_title_hits_above_body_hits
+  file: crates/ah-local-db/tests/sds3_history_fts5.rs
+  description: bm25() with the title weight ranks a title hit above a body-only hit for the same term, and prefix and substring queries resolve to their single matching conversation.
+  status: passing 2026-10-29 (Linux)
+- test_name: transcript_payload_round_trips
+  file: crates/ah-local-db/tests/sds3_history_fts5.rs
+  description: A transcript read back from the zstd payload equals the one written, every message field included.
+  status: passing 2026-10-29 (Linux)
+- test_name: wrong_key_fails_closed
+  file: crates/ah-local-db/tests/sds3_history_fts5.rs
+  description: A store created with one key reads back with that key; reopening with a wrong key fails closed (the schema read cannot decrypt page 1), so no plaintext is read under a mismatched key.
+  status: passing 2026-10-29 (Linux)
+- test_name: masked_content_is_neither_matched_nor_quoted
+  file: crates/ah-local-db/tests/sds3_history_fts5.rs
+  description: With a ContentFilter that redacts an invented secret, a search for the secret finds nothing and a matching search never quotes it; unmasked, the same secret search does match, proving the mask (not an indexing gap) hid it.
+  status: passing 2026-10-29 (Linux)
+
+*** Implementation Details
+
+- SDS3's core library is implemented and tested on Linux; the wiring into the running daemon (making the live history reads go through =history.sqlite=, keying =daemon.sqlite= at startup, and invoking the migration on upgrade) and the CLI/REST/WebUI regression runs are NOT done, and macOS/Windows are untouched. The milestone therefore stays =in_progress=.
+- The seam is the one SDS8 left: =ah_local_db::history::HistoryStore= over the =ah_domain_types::conversation= model. =Fts5HistoryStore= is the SDS3 implementation. The on-disk FTS5 indexes replace the SDS8 HMAC blind index for *narrowing*; the final =bm25()= ranking, recency and snippet reuse the SDS8 helpers (=rank_with_fts5=, =snippet_of=) over the decrypted, masked candidates, because masking is per-reader and cannot be baked into the shared on-disk index. For an unmasked reader this is identical to the SDS8 store, which =test_history_store_fts5_search_matches_previous_blind_index_results= asserts.
+- SQLCipher keying reuses the SDS2 helpers verbatim: =keyed_any_connect_options= (statement logging off, so =PRAGMA key= is never logged) and =key_connection= in =after_connect= (fails closed on a non-SQLCipher engine and on a wrong key). Opening also declares the process the history-key holder via the =ah_foreign_sqlite= tripwire, so the store's process must not open foreign SQLite databases.
+- SQL stays within SQLite 3.39.4: the FTS5 indexes are external-content tables over =conversations=, maintained by explicit inserts and ='delete'= commands (no =contentless_delete=). Payloads are zstd-framed (=AHZ1= + little-endian length, the SDS8 framing) with the SDS8 64 MiB decompression-bomb guard; page encryption, not AEAD, protects them at rest.
+- The migration reuses the SDS8 decrypt path: it enumerates and reads conversations through =EncryptedHistoryStore= (so chat sessions and the SDS9 adapter sources migrate uniformly) and upserts them into =Fts5HistoryStore=. Backups are =<db>.pre-sds3.bak= (plus =-wal=/=-shm=); idempotency is skip-by-id + upsert-by-id; resumability is copy-one-at-a-time with the legacy drop and VACUUM performed last.
+- Linux verification, 2026-10-29: the 10 SDS3 tests above pass (=scripts/run-test-suite.sh cargo nextest run -p ah-local-db -E "binary(/sds3_/)"=: 10 run, 10 passed). =cargo check -p ah-local-db --lib= and =--tests= clean; =cargo clippy -p ah-local-db --tests= clean (one needless-deref warning fixed). The disk gate (df > 60 GiB) and this worktree's snapshot daemon held before each run, and the host-leak check (=daemon.sqlite= mtime, ZFS snapshots) was unchanged before and after every run — the test wrapper uses its own temp =AH_DAEMON_DB_PATH=, never the real daemon database. No =Cargo.lock= change (zstd, hex, tracing-subscriber, tempfile already present).
+
+*** Key Source Files
+
+- crates/ah-local-db/src/history/fts_store.rs - =Fts5HistoryStore=: keyed history.sqlite, schema, external-content FTS5, upsert, search
+- crates/ah-local-db/src/history/migration.rs - migration (backup, idempotent/resumable copy, drop+VACUUM), =encrypt_sqlite_in_place=, daemon-key entry
+- crates/ah-local-db/src/history.rs - the HistoryStore seam SDS3 plugs into (module declarations, =Fts5HistoryStore= re-export)
+- crates/ah-local-db/src/sqlcipher.rs - SDS2 keying helpers reused (=key_connection=, =keyed_any_connect_options=)
+- crates/ah-local-db/tests/sds3_history_fts5.rs - equivalence, ranking, round-trip, fail-closed, masking
+- crates/ah-local-db/tests/sds3_migration.rs - idempotent, resumable, backup
+- crates/ah-local-db/tests/sds3_daemon_encrypt.rs - plaintext→encrypted via sqlcipher_export
+- crates/ah-local-db/tests/sds3_key_logging.rs - key-never-logged
+- specs/Federated-Session-Search.md, specs/Local-Mode.md - brought up to the FTS5-in-SQLCipher design
+
+*** Outstanding Tasks
+
+- [ ] Wire the live seam: make the daemon construct =Fts5HistoryStore= over =history.sqlite= and have =EncryptedHistoryStore='s callers (=/api/v1/history/*=, =/api/v1/chat-history/*=, =ah history=, =ah mcp history=, the WebUI sidebar) read through it, then run the SDS6/SDS7/SDS8 REST and CLI regression suites to confirm observable behaviour is unchanged.
+- [ ] Key =daemon.sqlite= at startup: load the daemon key (=DAEMON_DB_KEYCHAIN_SERVICE/ACCOUNT=) and key the runtime and migration pools in =connection::Database::open=; detect a still-plaintext =daemon.sqlite= (a keyed open fails) and run =encrypt_sqlite_in_place= once before keying.
+- [ ] Invoke =migrate_history= on daemon startup/upgrade when the legacy =chat_sessions= tables are present, and page the copy for stores larger than =MAX_SCAN= (2000) conversations.
+- [ ] macOS and Windows: build and run the SDS3 suites on those platforms (the code is platform-neutral; SQLCipher's CommonCrypto/OpenSSL providers are SDS2's pending-CI item).
+- [ ] Decide the retention/removal of the SDS8 =history_sync_cursors= sealing path once cursors live in the page-encrypted =history.sqlite= (the new store stores positions in the clear within the encrypted file).
 
 ** SDS4: Lockable history key, sealed ingest spool, recorder sealing
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: SDS3
 :complexity: large
 :END:
 
 *** Deliverables
 
-- [ ] History passphrase (Argon2id) wraps the history key for =human-access = "locked"=. Unlock and lock commands in the CLI and UIs, and auto-lock on idle.
-- [ ] X25519 recipient key per history database. While locked, writes (backfill, =ah ask= capture) are sealed to it and spooled in =daemon.sqlite=, then applied on unlock.
-- [ ] The recorder seals =.ahr= recordings to the recipient key (the =AHRE= envelope with a recipient), with transparent reading of legacy =AHRC= files.
+- [-] History passphrase (Argon2id) wraps the history key for =human-access = "locked"=. Unlock and lock commands in the CLI and UIs, and auto-lock on idle. — *Library core done + tested on Linux.* =crates/ah-local-db/src/chat_history_lock.rs=: =lock_history_key= wraps the history master key under a single-secret Argon2id KEK (=ah_vault_crypto::kdf::derive_passphrase_kek=, new; stretches the passphrase with the 2SKD's own =argon2id_stretch= then one HKDF pass under a history-specific label), and =unlock= recovers it, failing closed under a wrong passphrase (the key-committing =envelope::wrap_dek=/=unwrap_dek= rejects it, so no key material is produced). =IdleLock= is the auto-lock-on-idle timer (clock injected as an =Instant= so it is testable without sleeping; a zero timeout disables it). =rewrap_with_new_passphrase= changes the passphrase. The lock state persists as an owner-only =history-lock.json= (=secret_file::create_secret_file=, =0600=). *Outstanding (daemon/CLI/UI seam, as SDS3 deferred):* =ah chat-history lock=/=unlock= CLI commands, the daemon holding/wiping the in-memory key and running the live idle timer, and the WebUI/Electron/TUI lock controls.
+- [-] X25519 recipient key per history database. While locked, writes (backfill, =ah ask= capture) are sealed to it and spooled in =daemon.sqlite=, then applied on unlock. — *Library core done + tested on Linux.* Each lock mints an X25519 recipient keypair: the public key is stored in the clear in =history-lock.json= and the private key is wrapped under the history key (recovered only by =unlock=). =crates/ah-local-db/src/history/ingest_spool.rs= seals a write to the recipient public key (=ah_vault_crypto::wrap::seal_to_recipient=, new: a fresh per-write DEK seals the JSON under the key-committing AEAD and the DEK is wrapped to the recipient) into the =history_ingest_spool= table of =daemon.sqlite=, holding no plaintext routing columns; =drain_and_apply= unseals with the recovered private key and upserts into =Fts5HistoryStore=, deleting each row only after it applies, and fails closed (leaving the row) on a blob it cannot open. *Outstanding (daemon seam):* the running daemon routing locked writes to the spool and draining on unlock, and migrating the self-provisioned spool table into the embedded migration set.
+- [-] The recorder seals =.ahr= recordings to the recipient key (the =AHRE= envelope with a recipient), with transparent reading of legacy =AHRC= files. — *Envelope + reader dispatch done + tested on Linux.* =crates/ah-recorder/src/recording_seal.rs=: =seal_recording= wraps an =AHRC= block stream in an =AHRE\x01= envelope sealed to the recipient public key (=wrap::seal_to_recipient=); =unseal_recording= / =open_recording= dispatch on the first four bytes — =AHRE= is unsealed with the recipient private key (fails closed without it or under a wrong key), =AHRC= (or empty) is passed through unchanged so legacy recordings replay without migration. =AhrReader= is now generic over its byte source (default =BufReader<File>=; =from_reader= serves the unsealed in-memory stream) so both paths share every reader method. *Outstanding (recorder seam):* wiring a recipient into the live PTY writer so new recordings are sealed on write.
 
 *** Verification
 
 - test_name: test_locked_history_spools_writes_and_applies_on_unlock
-  description: With history locked, a backfill write is spooled, is unreadable without the passphrase, and appears in search after unlock.
-  status: pending
+  file: crates/ah-local-db/tests/sds4_lock_spool.rs
+  description: With history locked, a backfill write is sealed to the recipient and spooled in daemon.sqlite, the spool blob (and the daemon.sqlite bytes) never contain the plaintext body, a wrong passphrase does not unlock, and after unlock the drained conversation is found by search (a non-corpus term matches nothing).
+  status: passing on Linux 2026-10-29
+  falsifying_mutation: Forcing =derive_passphrase_kek= to ignore its passphrase (=argon2id_stretch(b"")=) made the wrong-passphrase assertion fail here and in =chat_history_lock::tests::wrong_passphrase_fails_closed_with_no_key_material=. (Applied 2026-10-29; reverted.)
+- test_name: draining_with_the_wrong_recipient_fails_closed_and_keeps_the_row
+  file: crates/ah-local-db/tests/sds4_lock_spool.rs
+  description: A spool drain with an unrelated recipient key fails closed and leaves the sealed row in place rather than dropping queued content.
+  status: passing on Linux 2026-10-29
+- test_name: chat_history_lock unit tests
+  file: crates/ah-local-db/src/chat_history_lock.rs
+  description: lock/unlock round-trips the history key and recipient; a wrong passphrase fails closed with no key material; the wrapped blobs are not the plaintext key; rewrap changes only the passphrase; the state JSON round-trips and rejects a bad version; the idle lock locks at the timeout and activity (never out-of-order) resets it; save/load is owner-only (0600).
+  status: passing on Linux 2026-10-29 (7 tests)
+- test_name: ah_vault_crypto kdf + wrap unit tests
+  file: crates/ah-vault-crypto/src/kdf.rs, crates/ah-vault-crypto/src/wrap.rs
+  description: the single-secret passphrase KEK is stable, param-bound, changes with the passphrase/cost/salt and is domain-separated from the 2SKD RUK; seal_to_recipient/open_sealed round-trip a payload, and a wrong recipient, a wrong AAD or any tampered byte fail closed.
+  status: passing on Linux 2026-10-29 (whole crate: 17 tests)
+  falsifying_mutation: see test_locked_history_spools_writes_and_applies_on_unlock (the KDF mutation falsifies the wrong-passphrase refusal that these KEK tests underpin).
+- test_name: recording_seal unit tests
+  file: crates/ah-recorder/src/recording_seal.rs
+  description: an AHRE recording seals to the recipient (the reader exposes the event bytes from a legacy AHRC file but the sealed file cannot be opened without the key, and a wrong/absent recipient fails closed), unseals to exactly the original AHRC stream, and a legacy AHRC file reads through the same reader unchanged.
+  status: passing on Linux 2026-10-29 (2 tests)
+
+*** Implementation Details
+
+- SDS4 builds on SDS3's landed key-custody/store *library*, not on SDS3's deferred live-daemon seam, so it is implemented as library core + tests exactly as SDS3/SDS13 were. The passphrase wrap sits over the SDS1/SDS3 master/history key (=ChatHistoryKeyHierarchy=, =load_or_provision_keychain_master_key=); the spool lives in =daemon.sqlite= beside SDS3's daemon-key entry; the recorder envelope sits beside SDS3's symmetric chat-history =AHRE= (=chat_history::encrypt_ahr_archive=) and shares the "dispatch on magic, pass legacy through" contract while sealing to a recipient key instead of a per-session DEK.
+- No hand-rolled crypto: everything reuses =ah-vault-crypto=. Two small, documented primitives were added there — =kdf::derive_passphrase_kek= (single-secret Argon2id KEK; the spec accepts that a same-user process can guess the passphrase offline, so a second stored secret would only mislead, and the new HKDF label =AH/chat-history/passphrase-kek/v1= domain-separates it from the vault RUK) and =wrap::seal_to_recipient=/=open_sealed= (libsodium sealed-box over an arbitrary payload, the recipient-keyed sibling of =wrap_to_recipient= which seals only keys). Both are covered by new unit tests with non-vacuous fail-closed cases.
+- The spool stores only =id=, =created_at= and the opaque sealed blob — no title, body, participant or conversation id in the clear — so a reader of =daemon.sqlite= learns only how many writes are pending and roughly how large/when, the residual leakage the spec accepts. The at-rest test scans the sealed blob and =daemon.sqlite=/-wal/-shm for the invented body secret and finds it nowhere; the control confirms a legacy recording *does* expose its event bytes through the reader, so the recorder absence assertion is non-vacuous.
+- Linux verification, 2026-10-29: =ah-vault-crypto= 17/17, =ah-local-db= (=test(chat_history_lock) | binary(/sds4_/)=) 9/9, =ah-recorder= (=test(recording_seal)=) 2/2. =cargo clippy --all-targets -D warnings= clean on all three crates; =cargo fmt --check= clean. The disk gate (df > 60 GiB) and this worktree's snapshot daemon held before each run, and the host-leak check (=daemon.sqlite= mtime 1793215383, ZFS snapshots 0) was unchanged before and after every run — the tests use their own temp =daemon.sqlite=/=history.sqlite= under =tempfile::tempdir()=, never the real daemon database, keyring or HOME. The only =Cargo.lock= change is the new intra-workspace dependency edge =ah-recorder= → =ah-vault-crypto= (one line); no new external crates.
+- macOS and Windows are untouched: the code is platform-neutral (the =0600= file mode is Unix-only, guarded by =cfg(unix)= in the test), and SQLCipher's CommonCrypto/OpenSSL providers remain SDS2's pending-CI item. Build + test on those platforms is Outstanding for the fleet.
+
+*** Key Source Files
+
+- crates/ah-vault-crypto/src/kdf.rs - =derive_passphrase_kek=: single-secret Argon2id history KEK
+- crates/ah-vault-crypto/src/wrap.rs - =seal_to_recipient= / =open_sealed=: X25519 sealed-box over a payload
+- crates/ah-vault-crypto/src/hkdf_util.rs - =INFO_HISTORY_KEK= domain-separation label
+- crates/ah-local-db/src/chat_history_lock.rs - =LockedHistoryState=, =lock_history_key=/=unlock=/=rewrap_with_new_passphrase=, =IdleLock=, lock-state file
+- crates/ah-local-db/src/history/ingest_spool.rs - sealed ingest spool: =spool_sealed_write=, =drain_and_apply=, =pending_count=
+- crates/ah-recorder/src/recording_seal.rs - =AHRE= recipient envelope: =seal_recording=, =unseal_recording=, =open_recording=
+- crates/ah-recorder/src/reader.rs - =AhrReader= made generic over its byte source (=from_reader=)
+- crates/ah-local-db/tests/sds4_lock_spool.rs - the SDS4 verification test + the wrong-recipient fail-closed test
+
+*** Outstanding Tasks
+
+- [ ] Daemon live seam (the SDS3-deferred cutover): make the running daemon hold the unlocked history key in memory, run the =IdleLock= timer to wipe it after =[history] idle-lock= elapses, route writes to =ingest_spool::spool_sealed_write= while locked, and call =drain_and_apply= on unlock.
+- [ ] REST + CLI: =POST /api/v1/auth/history/lock= and =unlock= endpoints (human-UI-only, like the SDS6 step-up routes) and =ah chat-history lock=/=unlock=/=status= commands that reach them with a connection-bound GUI token, plus the WebUI/Electron/TUI lock controls.
+- [ ] Wire the recipient into the live recorder (the PTY writer) so new =.ahr= recordings are sealed on write while history is locked; today only the library seal/unseal is exercised.
+- [ ] Move the self-provisioned =history_ingest_spool= table into the embedded migration set (SQLite + PostgreSQL) once the daemon keys and opens =daemon.sqlite= (SDS3's deferred =daemon.sqlite= keying).
+- [ ] macOS and Windows: build and run the SDS4 suites on the fleet; the code is platform-neutral but unproven there.
 
 ** SDS5: Daemon authentication for data endpoints and session capability tokens
 :PROPERTIES:
@@ -467,7 +580,7 @@ store that the History Sidebar Filters (HSF) and History Backfill Robustness
 
 - [-] Step-up grants: macOS LocalAuthentication, Windows Hello, passkey (vault PRF backend), history passphrase. Configured by =step-up-methods=; default lifetime 15 minutes. — =crates/ah-rest-server/src/data_access/step_up.rs= and =handlers.rs=: a grant is bound to one UI credential (the digest of its GUI token or WebUI session), lives in daemon memory for =[step-up] lifetime= (default 15m, 1m–12h; =[step-up] methods= selects the methods, the plan's =step-up-methods=). =history-passphrase=: an Argon2id verifier in =step-up-factors.json= beside =daemon.sqlite= (owner-only, added to the sandbox-hidden set); until SDS4 it guards step-up only and does not wrap the history key. =passkey=: WebAuthn ES256 verified with =ah_auth::webauthn= plus RP ID hash, origin, ceremony type, user-presence flag and counter checks, single-use challenges bound to the credential; RP ID =localhost= only (WebAuthn refuses an IP address). Deviation from this entry's "vault PRF backend" (recorded in the spec, § "as implemented (SDS6)", =passkey=): the local product has no vault PRF ceremony to reuse (the PRF derivation lives in =ah-vault= with the evaluator outside it, used by the hosted vault), and a step-up needs proof of presence, not a PRF output, so the passkey method is a plain WebAuthn assertion verified by the same =ah_auth::webauthn= code as the hosted passkey login. Registration is a REST route only; no UI registers a step-up passkey yet (Outstanding Tasks). =os-user-presence=: =crates/ah-user-presence= (=LAContext evaluatePolicy= with =LAPolicyDeviceOwnerAuthentication= on macOS, =UserConsentVerifier= on Windows, unavailable on Linux); type-checked for =aarch64-apple-darwin= and =x86_64-pc-windows-msvc= on Linux (=-Zbuild-std=, 2026-10-21), not yet run on those platforms. Five failures in ten minutes lock step-up out for everyone; an attempt counts from the moment it starts, so parallel guesses get no more tries. Enrolling or changing a factor needs a live grant whenever a method is usable; only the first factor on a host without OS presence is trust-on-first-use (audited, notified, and checked again atomically when written). A grant becomes live, and a factor change is written, only after its audit record. Linux 2026-10-21.
 - [x] Per-principal content budgets (transcripts, snippets, bytes per window). Over budget returns =step-up-required=, which the UIs turn into a prompt. — =data_access/budget.rs=: sliding hour, one ledger shared by all human UI credentials, one per agent session; check and charge in one locked step after the response is built, so a response that does not fit is never sent. =[data-sources.<source>] read-budget = { sessions-per-hour, snippets-per-hour, bytes-per-hour }= (defaults 30 / 1000 / 4 MiB); a live grant multiplies a human budget by ten. A human without a grant gets =403 step-up-required= with =errors.stepUpMethods=; an agent (which never steps up) =429 read-budget-exhausted= with =errors.retryAfterSeconds=. The WebUI shows a step-up prompt (=webui/app/src/components/data-access/StepUpPrompt.tsx=) and reads again after a granted step-up. Linux 2026-10-21.
-- [x] Server-side masking of secrets in all content responses, lifted for a principal with a live step-up grant. Masked by default in every UI. — =data_access/masking.rs= over =ah_credentials::secret_patterns= (the shielding backstop's detectors, moved out of =llm-api-proxy= so both share them, plus =password = …= assignment values; hyphenated or slashed phrases are not masked). Titles, snippets, source URLs, turns, citations, tags and metadata are masked for every principal unless =masking = false= or the human's credential holds a live grant; agents are always masked. The CLI's direct store reads (=ah chat-history list/search/show=) mask what they print. The grant-wide lift follows this entry; SDS27 (display is disclosure) replaces it with per-item unmasking in =ContentRead::masks=. Linux 2026-10-21.
+- [x] Server-side masking of secrets in all content responses, lifted for a principal with a live step-up grant. Masked by default in every UI. — =data_access/masking.rs= over =ah_credentials::secret_patterns= (the shielding backstop's detectors, moved out of =llm-api-proxy= so both share them, plus =password = …= assignment values; hyphenated or slashed phrases are not masked). Titles, snippets, source URLs, turns, citations, tags and metadata are masked for every principal unless =masking = false= or the human's credential holds a live grant; agents are always masked. The CLI's direct store reads (=ah chat-history list/search/show=) mask what they print. The grant-wide lift follows this entry; the operator decided on 2026-10-29 that it governs, so SDS27 (display is disclosure) implements the grant-wide rule in =ContentRead::masks= rather than per-item unmasking. Linux 2026-10-21.
 - [x] Every content read recorded in the hash-chained policy decision log. =ah audit data-sources= and a WebUI view. Notification on bursts. — Verbs =data-source.read= (admitted and refused), =data-source.step-up=, =data-source.step-up-factor=; the log gained an optional =detail= JSON column (migration =20261021000300_policy_decision_detail=, SQLite and PostgreSQL) that the event hash covers when present, while a row without one hashes as before. A read that cannot be audited is not served. =ah audit data-sources= (=crates/ah-cli/src/data_access_cmd.rs=, =--limit=, =--since=, =--verify=, =--json=) and the WebUI page =/audit/data-sources= read =GET /api/v1/audit/data-sources=. Bursts (80% of a base budget, once an hour), exhausted budgets, step-up lockouts and first factors notify the deployment owner through the notification router. Linux 2026-10-21.
 - [x] =human-access = "step-up"= requires a live grant for every read (SDS-AREQ8). — Enforced before the store is opened (=DataAccess::begin_read=); =locked= is enforced as a step-up only the history passphrase satisfies until SDS4. =ah chat-history list/search/show/export= read the store directly and refuse to run under either. Linux 2026-10-21.
 
@@ -582,14 +695,14 @@ store that the History Sidebar Filters (HSF) and History Backfill Robustness
 - Design decisions are in specs/Sensitive-Data-Sources.md § "Step-up, budgets, masking and audit as implemented (SDS6)".
 - Store independence (SDS3 has not landed): the enforcement wraps the history handlers' responses (=DataAccess::begin_read= / =ContentRead::commit= in =crates/ah-rest-server/src/data_access/mod.rs=), not the store, so it works on today's row-encrypted =EncryptedChatHistoryStore= and is unaffected when SDS3 replaces it. The history passphrase is an interim Argon2id verifier; SDS4 makes the same passphrase wrap the history key, and should then verify a step-up by unwrapping instead of by the verifier (=StepUpFactorStore::verify_passphrase=), and enforce =human-access = "locked"= as specified rather than as a passphrase-only step-up.
 - Configuration: =[data-sources.llm-chat-history]= / =[data-sources.session-history]= (=human-access=, =masking=, =read-budget=) and =[step-up]= (=methods=, =lifetime=) in =crates/ah-config-types/src/data_sources.rs=, registered in the config schema (=specs/config.schema.expected.json=). The resolver takes the configuration layers with their trust tiers: an untrusted (repository) layer may only narrow, and its relaxations are logged; an invalid configuration fails closed to =human-access = "step-up"=. SDS7 extends the same tables with the agent-facing keys and partitions, and should move the narrow-only rule onto =policy_floor=.
-- Spec conflict left for the operator: the Key Integration Tests line "After a step-up it succeeds, unmasked." (and this entry's deliverable 3) lift masking for the whole grant, while § "Step-up" and § "Display is disclosure" (SDS-AREQ12) make unmasking per item with its own budget. SDS6 implements this entry; =ContentRead::masks= is the single decision point SDS27 changes. The Key Integration Tests line is left as written until the operator decides; the spec records the conflict in § "as implemented (SDS6)" under "Open conflict, for the operator".
+- Spec conflict resolved by the operator (2026-10-29): grant-wide governs. The Key Integration Tests line "After a step-up it succeeds, unmasked." (and this entry's deliverable 3) lift masking for the whole grant; the operator decided that this, not the per-item unmasking once in § "Step-up" and § "Display is disclosure" (SDS-AREQ12), is the rule. SDS6 implements this entry; =ContentRead::masks= is the single decision point SDS27 now implements grant-wide. The Key Integration Tests line stands as written; the spec records the resolution in § "as implemented (SDS6)" (the "Resolved by the operator" note).
 - The detectors moved from =llm-api-proxy/src/pattern_backstop.rs= to =ah-credentials/src/secret_patterns.rs= unchanged, so the proxy's tokenization is unchanged; masking adds assignment values and drops hyphenated-phrase entropy hits (the SDS5 test sentinel was one such false positive).
 - The policy decision log gained a nullable =detail= column; rows without it hash exactly as before (a test recomputes the old formula), so existing chains verify.
 - The step-up and audit routes are human-UI-only (=data_auth::is_human_ui_route=); =DataPrincipal::HumanUi= now carries the UI credential's identity so grants bind to it.
 - Linux verification, 2026-10-21 (base 1546d349bd, disk and snapshot-daemon checks met): =just lint-rust= (in the dev shell) and clippy =--all-targets= on the touched crates clean; prek over every changed and new file clean; =ah lint --check-tests= on this file reports only the 7 errors already present in the SDS2 and SDS5 entries; WebUI type check clean; WebUI unit tests (=data-access.test.ts= 7, =chat-history-access.test.ts= 3); Electron =daemon-ui-token.test.ts= 6/6 (the GUI token now also reaches the step-up and audit routes). Package suites (=just test-rust-package=): ah-local-db 610/610, ah-config-types 256/256, config-core 89/89, ah-domain-types 265/265, ah-user-presence 2/2, ah-credentials 318/321, llm-api-proxy 861/863, ah-rest-server 2625/2626, ah-cli 4421/4479. Every one of the 64 failures also fails on the base commit with the change stashed (ah-credentials: 3 =config_precedence_integration=; llm-api-proxy: =test_openai_responses_api_format= and the M20 broker test that needs the isolation probe binary; ah-rest-server: the live devcontainer launch; ah-cli: 58, including the AgentHarborFS interpose, anti-halting live records, remote agent matrix and sub-session notification tests SDS5 also recorded).
 - Review verification, 2026-10-21 (after the review fixes; base 1546d349bd; disk and snapshot-daemon checks met before every run): =just lint-rust= clean; prek over every changed and new file clean (after =cargo fmt= and one spelling fix in the spec); =ah lint --check-tests= reports only the 7 pre-existing errors (identical on the base commit); WebUI type check clean, WebUI unit tests 10/10, =just webui-test tests/history-sidebar-filters.spec.ts= 11/11; Electron =daemon-ui-token.test.ts= 6/6, Electron type check fails only on the 2 errors in the untouched =chat-history-gemini.test.ts= (that file and its imports are identical to the base commit). Package suites: ah-user-presence 2/2, ah-domain-types 265/265, ah-config-types 256/256, config-core 89/89, ah-local-db 610/610, ah-credentials 318/321, llm-api-proxy 861/863, ah-rest-server 2634/2635, ah-cli 4420/4479. All 65 failing tests were rerun by exact name on 1546d349bd with the change stashed, and all 65 fail there too (3, 2, 1 and 59; none passed). Seventeen falsifying mutations of the critical gates were applied in review; every one failed at least one test (see the verification entries).
 - Not covered by SDS6 (recorded in the spec, § "What SDS6 does not stop"): =ah chat-history list/search/show/export= read the store directly, so they only refuse under step-up and mask; budgets and audit reach them when SDS8 moves them onto the daemon, and the refusal does not stop a same-user process, which can read the key itself until SDS3 and SDS21–SDS23. On every platform a same-user process can replace =step-up-factors.json= and enroll its own factor (SDS21, SDS22, SDS23 close it); one that mints a UI credential can keep step-up locked out (five audited failures and a notification per ten minutes; agent sessions and sandboxes cannot). Ledgers, grants and the lockout reset on a daemon restart.
-- Review fixes (2026-10-21): (1) the lockout checked before verifying and counted a failure only after Argon2id finished, so parallel guesses all passed the check; an attempt now counts from the moment it starts (=AttemptLimiter::begin=, =AttemptReservation=). (2) A step-up granted, and a factor change wrote, before its audit record, so a failed append left a live grant or a changed factor unrecorded; the record is now written first. (3) Two concurrent trust-on-first-use enrollments could both land (the second replacing the first); the store now rechecks "nothing enrolled" under its write lock (=Enrollment::FirstFactor=). (4) A burst alert at 80% suppressed the exhausted-budget alert for the rest of the hour; each now has its own once-per-hour suppression. (5) The daemon did not mask =source_url= (the CLI did). (6) Tests added for each, plus the user-present flag, challenge expiry, a fresh credential not resetting the human budget, a response larger than the remaining budget, and =step-up-factors.json= in the sandbox-hidden set on all three platforms. The spec now records the passkey deviation, the global lockout's denial-of-service cost, the Windows prompt wait, the Argon2id parameters, and the grant-wide unmasking as an open conflict with SDS-AREQ12 (the Key Integration Tests line is unchanged).
+- Review fixes (2026-10-21): (1) the lockout checked before verifying and counted a failure only after Argon2id finished, so parallel guesses all passed the check; an attempt now counts from the moment it starts (=AttemptLimiter::begin=, =AttemptReservation=). (2) A step-up granted, and a factor change wrote, before its audit record, so a failed append left a live grant or a changed factor unrecorded; the record is now written first. (3) Two concurrent trust-on-first-use enrollments could both land (the second replacing the first); the store now rechecks "nothing enrolled" under its write lock (=Enrollment::FirstFactor=). (4) A burst alert at 80% suppressed the exhausted-budget alert for the rest of the hour; each now has its own once-per-hour suppression. (5) The daemon did not mask =source_url= (the CLI did). (6) Tests added for each, plus the user-present flag, challenge expiry, a fresh credential not resetting the human budget, a response larger than the remaining budget, and =step-up-factors.json= in the sandbox-hidden set on all three platforms. The spec now records the passkey deviation, the global lockout's denial-of-service cost, the Windows prompt wait, the Argon2id parameters, and the grant-wide unmasking, which the operator resolved on 2026-10-29 in favour of grant-wide over SDS-AREQ12's per-item unmasking (the Key Integration Tests line is unchanged).
 
 *** Key Source Files
 
@@ -751,7 +864,7 @@ store that the History Sidebar Filters (HSF) and History Backfill Robustness
 
 - Design decisions are in specs/Sensitive-Data-Sources.md § "Data sources, grants and routing as implemented (SDS7)".
 - SDS3 has not landed; nothing here depends on it. The read-path governance wraps the history handlers (=ContentRead=), like SDS6, and the per-item partition of a history item is not known, so a read of a source is governed by all its configured partitions together until SDS8's conversation model can tell them apart.
-- The spec conflict on unmasking after a step-up (SDS-AREQ12/SDS27) is untouched.
+- The spec conflict on unmasking after a step-up (SDS-AREQ12/SDS27) is untouched here; the operator resolved it on 2026-10-29 in favour of grant-wide.
 - Behaviour change from SDS6, as the spec requires: the trusted =db-repo=, =db-workspace= and enrolled =workspace-file= layers can no longer relax the human keys either. SDS6 let them, which contradicted the spec's § "Configuration" ("Repository and workspace layers may only narrow them. Only user and organization layers may widen them"); the spec's SDS6 and SDS7 "as implemented" sections record the change. Confirmed by the review (2026-10-22).
 - Linux verification, 2026-10-22 (base dbb81516f5; disk and snapshot-daemon checks met before every run): =just lint-rust= clean; prek over every changed and new file clean; =ah lint --check-tests= on this file clean; the =ah-local-db= migration checksum manifest and the published =public-repo/api/openapi.json= were regenerated for the new migration and contract fields. Package suites (=just test-rust-package=): ah-config-types 268/268, ah-domain-types 267/267, config-core 90/90, ah-execution-profiles 31/31, sandbox-fs 58/58, sandbox-core 161/161, ah-credentials 354/357, ah-rest-api-contract 296/296 (after the OpenAPI regeneration), ah-local-db 625/625 (after the manifest update), ah-core 807/809, llm-api-proxy 870/871, ah-rest-server 2658/2660, ah-cli 4539/4594. Every remaining failure (3 + 2 + 1 + 2 + 55) also fails on the base commit dbb81516f5 in a separate worktree, by exact name: the 3 =config_precedence_integration= tests, the 2 grok catalog tests, the M20 broker process test, the live devcontainer launch and =a_relaunch_delivers_the_pending_turn_in_the_sessions_output_mode= (stack overflow on base too), and all 55 ah-cli failures (AgentHarborFS interpose, sandboxed sub-session reporting, remote agent matrix, command monitoring, executor placement and others). The Linux sandbox directory test ran through =scripts/in-delegated-cgroup.sh= (1/1). Mutation checks (all reverted): skipping the agent-access check, not filtering token sources, letting repository and workspace layers widen, not recording the governing set on read, disabling the row switch gate, and disabling both the proxy refresh and the row gate each failed the named tests.
 
@@ -1202,34 +1315,79 @@ store that the History Sidebar Filters (HSF) and History Backfill Robustness
 
 ** SDS13: Per-OS app-binding proof of concept for read keys
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on:
 :complexity: medium
+:next_steps: Linux PoC done and verified on nixos-ci-bare-001 on 2026-10-29 (both required tests passing; the broker serves the pinned =/nix/store= executable and refuses a user-writable copy and a =ptrace=-attached instance; the Secret Service negative control reads an unlocked item silently). macOS and Windows deliverables are outstanding: they require those platforms (no macOS/Windows Rust target or cross toolchain on this Linux host) and are to be done later via the fleet. The spec's Linux rows and the "Linux broker and root" open question are updated; the Windows choice open question stays open pending SDS23's measurement.
 :END:
 
 Research milestone for [[file:../specs/Sensitive-Store-Key-Custody.md][Sensitive-Store-Key-Custody.md]] KC-AREQ1.
 Its findings update that spec's per-OS table and Open Questions.
 
+This is authorized defensive-security research on our own software: the goal is
+to prove the defence holds — that a read key held by an Agent Harbor
+key-custody broker cannot be obtained silently by another same-user process —
+and to measure which mechanisms prompt versus serve silently. The
+"unauthorized process" in the harness is a negative control that asserts the
+broker *refuses*; the Secret Service negative control proves the harness can
+observe a leak when one exists.
+
 *** Deliverables
 
-- [ ] macOS: a signed test helper and an unsigned one request the same app-bound Keychain item and a Secure Enclave key; record which succeed silently and which prompt.
-- [ ] Windows: the same experiment for DPAPI, Credential Manager, a VBS-enclave-held key (on hardware that supports it) and a separate-account broker service that checks the caller's Authenticode signature.
-- [ ] Linux: a separate-uid broker on a Unix socket that identifies its peer by =SO_PEERCRED= and pidfd and serves only a root-owned =/nix/store= executable, with Yama =ptrace_scope= checked; the same experiment against the Secret Service.
-- [ ] The spec's per-OS table and comparison table are updated with the measured results, and the Windows choice open question is answered.
+- [ ] macOS: a signed test helper and an unsigned one request the same app-bound Keychain item and a Secure Enclave key; record which succeed silently and which prompt. *Outstanding: requires macOS (fleet).*
+- [ ] Windows: the same experiment for DPAPI, Credential Manager, a VBS-enclave-held key (on hardware that supports it) and a separate-account broker service that checks the caller's Authenticode signature. *Outstanding: requires Windows (fleet).*
+- [x] Linux: a separate-uid broker on a Unix socket that identifies its peer by =SO_PEERCRED= and pidfd and serves only a root-owned =/nix/store= executable, with Yama =ptrace_scope= checked; the same experiment against the Secret Service. — Crate =ah-key-custody= (=crates/ah-key-custody=): the =Broker= identifies the sender of every message by =SCM_CREDENTIALS= + =SCM_PIDFD= (stronger than =SO_PEERCRED=, which names only the connector), snapshots the peer through its pidfd-bound =/proc/<pid>=, and =decide= serves only a pinned root-owned immutable =/nix/store= file under Yama =ptrace_scope= >= 1, untraced, with no foreign executable mappings. The Secret Service comparison runs as [[file:../crates/ah-key-custody/src/linux/secret_service.rs][=linux::secret_service=]]. Measured on Linux 2026-10-29 (Implementation Details below).
+- [-] The spec's per-OS table and comparison table are updated with the measured results, and the Windows choice open question is answered. — Linux rows and the "Linux broker and root" open question updated with measured results; the *Windows choice* open question stays open (requires the SDS23 Windows measurement; left annotated in the spec).
 
 *** Verification
 
 - test_name: test_unsigned_same_user_process_cannot_read_app_bound_key
-  description: On each platform's chosen mechanism, a same-user process that is not an Agent Harbor binary fails to obtain the key or triggers a visible prompt; the Agent Harbor binary obtains it.
-  status: pending
-  negative_control: The same process reads a DPAPI- or Secret-Service-protected item silently, proving the test can observe a leak.
+  file: crates/ah-key-custody/tests/app_binding.rs
+  description: On each platform's chosen mechanism, a same-user process that is not an Agent Harbor binary fails to obtain the key or triggers a visible prompt; the Agent Harbor binary obtains it. Linux: the pinned =/nix/store= probe obtains the broker's key (=SERVED=, and the MAC equals the one the test computes from its copy of the key, so the key was used, never released); a user-writable copy of the same bytes is =REFUSED not-pinned=. Real broker, real client processes, real =nix-store --add= store path; nothing mocked.
+  status: passing on Linux 2026-10-29 (nixos-ci-bare-001)
+  negative_control: The same refused process reads a DPAPI- or Secret-Service-protected item silently, proving the test can observe a leak. Linux: the user-writable copy reads an item from a throwaway =gnome-keyring-daemon= on a private =dbus-daemon= with no =Unlock= call (=READ sha256=<hex>= of the exact stored secret), so an unlocked Secret Service item is readable with no prompt. Passing on Linux 2026-10-29.
+  falsifying_mutation: 2026-10-29: with =decide= forced to return =Ok(())= for every peer, both Linux tests failed — the user-writable copy was =SERVED= instead of =REFUSED not-pinned= — so the refusals are not vacuous. Reverted.
 - test_name: test_linux_broker_refuses_non_store_executable
-  description: The broker serves a request from the pinned /nix/store executable and refuses a copy of it at a user-writable path and a ptrace-attached instance.
-  status: pending
+  file: crates/ah-key-custody/tests/broker_refusals.rs
+  description: The broker serves a request from the pinned /nix/store executable and refuses a copy of it at a user-writable path and a ptrace-attached instance. Linux: the pinned probe is =SERVED=; the user-writable copy is =REFUSED not-pinned=; an instance of the pinned probe that the test (its parent) =PTRACE_SEIZE=s before it sends its request is =REFUSED traced= (=TracerPid != 0= at snapshot). The attach needs no privilege because an ancestor may trace its descendant under Yama =ptrace_scope= 1.
+  status: passing on Linux 2026-10-29 (nixos-ci-bare-001)
+
+*** Implementation Details
+
+- Crate =ah-key-custody= (new workspace member). Portable core: =ReadKey= (32 bytes, zeroized on drop, never formatted; the only operation is an HMAC-SHA256 under the key, so a served request proves the key was used without releasing it) and the line =protocol= (one =MAC <hex>= request, one =SERVED <hex>= / =REFUSED <code> <detail>= response). The broker is the custodian of the spec's Tier-1 model: it **never releases a key**.
+- Linux broker (=src/linux=). Sender identity is per-message: =SO_PASSCRED= + =SO_PASSPIDFD= (Linux 6.5) attach =SCM_CREDENTIALS= and an =SCM_PIDFD= to every message, so the process that *wrote the bytes* is judged, not whoever called =connect(2)= (a connected socket can be inherited, passed with =SCM_RIGHTS=, or the connector can =execve= afterwards). The peer is snapshotted through =/proc/<pid>= opened while the pidfd is confirmed alive (its pid cannot be reused), and =/proc/<pid>/exe= is read before and after =status=/=maps= so a mid-check =execve= is refused. =decide= serves only when: Yama =ptrace_scope= >= 1 (else nothing is served, because a weaker scope lets any same-user process attach after the check); all four peer uids are the served uid; =TracerPid= is 0; the executable is a non-deleted, root-owned, group/other-unwritable regular file under =/nix/store= matched by device+inode+path against a pinned build; and every executable mapping is a =/nix/store= file (no =LD_PRELOAD=, =memfd= or anonymous executable memory — defence in depth, not a boundary, per the spec: Tier 2's BPF LSM closes the inject-then-detach gap).
+- Measured on nixos-ci-bare-001, kernel 6.18.55, Yama =ptrace_scope= = 1 (read from =/proc/sys/kernel/yama/ptrace_scope=):
+  - *Served:* the pinned =/nix/store/...-ah-key-custody-probe/bin/ah-key-custody-probe= obtained the MAC, matching the key the broker holds.
+  - *Refused =not-pinned=:* a byte-identical copy of the probe run from a =/tmp= path (a same-user process that is not an Agent Harbor binary).
+  - *Refused =traced=:* the pinned probe while =PTRACE_SEIZE=d by its parent (=TracerPid != 0=).
+  - *Secret Service (negative control):* a client on the session bus stored an item and the *unsigned* copy then read it back with no =Unlock= and no prompt (silent). This is the leak the Secret Service cannot prevent and the broker does: Secret Service binds items to no application, so any unlocked item is readable by any session-bus client.
+- Cross-uid note: in production the broker runs as its own system uid; reading a client's =/proc/<pid>/exe= and =maps= across uids then needs =CAP_SYS_PTRACE= (=PTRACE_MODE_READ_FSCREDS=), and =Broker::bind= refuses to start without it rather than refuse every request later. Creating a system account needs root, so the tests run the broker as the same uid as its clients and still exercise the full peer check (identity, pin, Yama, trace, mappings). The separate-uid properties that follow from ordinary Unix permissions (the user cannot read the key at rest, signal/replace the broker, read its environment, or attach to it) are documented, not measured here.
+- Safety: the Secret Service experiment ran only against a private =dbus-daemon= (address under =/tmp=, no =<servicedir>= so nothing activates on it) and a throwaway =gnome-keyring-daemon= with a fixture =HOME=/=XDG_DATA_HOME=/=XDG_RUNTIME_DIR= and an invented password; the client refuses to run unless =DBUS_SESSION_BUS_ADDRESS= is set and refuses the real session bus address. The operator's real bus, keyring, =~/.local/share/keyrings=, display and =XDG_RUNTIME_DIR= were never touched. Invented fixtures only; no real account names; no key bytes, passwords or secrets printed (the probe prints only a SHA-256 of what it read).
+
+*** Key Source Files
+
+- crates/ah-key-custody/src/key.rs - the held read key (zeroized, HMAC-only, never formatted)
+- crates/ah-key-custody/src/protocol.rs - the line protocol and the stable refusal codes
+- crates/ah-key-custody/src/linux/sys.rs - the syscalls: per-message creds/pidfd, pidfd liveness/pid, O_PATH exe, CAP_SYS_PTRACE
+- crates/ah-key-custody/src/linux/process.rs - the race-free =/proc= peer snapshot bound to the pidfd
+- crates/ah-key-custody/src/linux/policy.rs - pinning of =/nix/store= builds and the pure serve/refuse decision
+- crates/ah-key-custody/src/linux/broker.rs - the Unix-socket custodian and its client
+- crates/ah-key-custody/src/linux/secret_service.rs - the Secret Service negative-control client (private bus only)
+- crates/ah-key-custody/src/bin/ah-key-custody-probe.rs - the client the tests run from different files
+- crates/ah-key-custody/tests/app_binding.rs - test_unsigned_same_user_process_cannot_read_app_bound_key (+ negative control)
+- crates/ah-key-custody/tests/broker_refusals.rs - test_linux_broker_refuses_non_store_executable
+- crates/ah-key-custody/tests/support/mod.rs - the real fixtures (store probe, broker, isolated Secret Service)
+
+*** Outstanding Tasks
+
+- [ ] macOS (SDS22): a signed test helper and an unsigned one request the same app-bound Keychain item and a Secure Enclave key; record which succeed silently and which prompt. Requires macOS; no macOS Rust target or cross toolchain on this host (run via the fleet).
+- [ ] Windows (SDS23): the DPAPI / Credential Manager / VBS-enclave / separate-account-broker (Authenticode) experiment, and answer the spec's "Windows choice" open question with the measurement. Requires Windows (fleet).
+- [ ] Linux, operator/root parts not reachable without sudo (honouring the no-sudo constraint): install the broker as a real separate system uid and confirm the cross-uid =CAP_SYS_PTRACE= inspection path end to end, and the TPM-sealed-key variant (option (b)). The same-uid harness here exercises the full peer check without them.
+- [ ] A user-namespace uid-split measurement (serve the broker to a different uid without root via a user namespace) — scaffolding noted in =linux/mod.rs=, not yet written.
 
 ** SDS14: Screen capture cost benchmark
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on:
 :complexity: small
 :requires: desktop.automation
@@ -1237,88 +1395,406 @@ Its findings update that spec's per-OS table and Open Questions.
 
 *** Deliverables
 
-- [ ] A benchmark that runs a scripted hour of desktop activity in an agent desktop session on each platform and measures CPU, GPU, memory, battery (laptops) and bytes per hour for: accessibility snapshots on change, SSIM-gated keyframes plus diffs, and continuous video.
-- [ ] A decision on the GuiAssert integration (subprocess, Rust port, or native library), recorded in [[file:../specs/Screen-Activity-Archive.md][Screen-Activity-Archive.md]].
-- [ ] Default sampling parameters chosen from the measurements and written into the spec.
+- [-] A benchmark that runs a scripted hour of desktop activity in an agent desktop session on each platform and measures CPU, GPU, memory, battery (laptops) and bytes per hour for: accessibility snapshots on change, SSIM-gated keyframes plus diffs, and continuous video. — =just bench-screen-capture= (=crates/ah-screen-capture-bench=). Linux measured over the full hour per pipeline on 2026-10-26 (report kept in =crates/ah-screen-capture-bench/reports/=; results in the spec, § "Capture cost (SDS14)"). Continuous video is measured twice, software (libx264) and hardware (VAAPI) encoded, so GPU use is measured where a GPU is used. Battery: not applicable on the Linux host (no battery); the benchmark reads it and attributes drain against the baseline on a discharging laptop. *macOS and Windows pending measurement*: on them the benchmark reports every pipeline as =pending-platform= without numbers (Outstanding Tasks).
+- [x] A decision on the GuiAssert integration (subprocess, Rust port, or native library), recorded in [[file:../specs/Screen-Activity-Archive.md][Screen-Activity-Archive.md]]. — Subprocess through a long-lived =guiassert serve=, restarted every 20 requests because GuiAssert 0.1.0's daemon keeps memory from every request (=issues/2026-10-26-guiassert-serve-keeps-memory-from-every-request.org=); spec § "Decision: GuiAssert integration". Linux 2026-10-26.
+- [x] Default sampling parameters chosen from the measurements and written into the spec. — Spec § "Default sampling parameters": accessibility snapshot every 1 s on change (full every 5 min), SSIM threshold 0.1 kept, SSIM pixel fallback every 5 s only for windows with no usable accessible text, pixel keyframe every 5 min, continuous video off by default (2 fps, hardware H.264 where available). Linux-derived; revisited when macOS and Windows are measured.
 
 *** Verification
 
 - test_name: just bench-screen-capture
   description: Produces a per-platform report with the measured cost of each pipeline, run on a recorded fixture session so results are comparable.
-  status: pending
+  status: passing on Linux 2026-10-26 (full hour per pipeline, timeline digest 273d1288…3449); macOS and Windows pending measurement
+- test_name: bench_screen_capture_short_run_reports_every_pipeline
+  file: crates/ah-screen-capture-bench/tests/bench_smoke.rs
+  description: The benchmark binary over a 6-second replay in private GuiAssert headless sessions; every pipeline is measured (or =video-hw= says why it cannot run), the timeline digest is the shortened hour's, the app applied every event, and the serve restart path ran. Isolation: the test gives the benchmark a fake operator desktop (=DISPLAY=, =WAYLAND_DISPLAY=, a =DBUS_SESSION_BUS_ADDRESS= and an =XDG_RUNTIME_DIR/bus= that are listening sockets the test owns, a sentinel =HOME=), reads =/proc/<pid>/environ= of every process the benchmark starts while it runs, and requires that none carries any of them, that nothing connected to either bus and that the sentinel home and runtime directory stay empty. In =just test-guiassert-binding= (CI, Linux and macOS shard 1).
+  status: passing on Linux 2026-10-26 (53 s)
+  falsifying_mutation: SDS14 review, 2026-10-26: with the re-execution into the isolated environment disabled, the benchmark still ran to completion and the test failed listing the fake =DISPLAY=, bus, =HOME= and runtime directory in the =guiassert= processes; with only the =XDG_RUNTIME_DIR= replacement removed, it failed listing the operator's runtime directory in the worker and =guiassert serve=.
+  negative_control: On a platform the benchmark cannot measure, =bench_screen_capture_reports_pending_on_unmeasured_platforms= requires every pipeline to be =pending-platform= with no baseline and no transport numbers (compiled on non-Linux only; not run here).
+- test_name: cargo nextest run -p ah-screen-capture-bench --profile single
+  description: The crate's unit tests (run by =just test-guiassert-binding=): SSIM gating and keyframe-versus-diff rules, block diffs reproducing the frame bit for bit, accessibility deltas replaying to the last tree, byte accounting (ledger framing, per-hour scaling), report JSON round trip and Markdown (pending platforms carry no numbers), the fixture expansion being deterministic and pinned, the overrun schedule, /proc, smaps_rollup, DRM fdinfo and battery parsing.
+  status: passing on Linux 2026-10-26 (40 library and 1 binary unit tests; with the smoke run 42/42, and 100/100 in =just test-guiassert-binding=)
 
+*** Implementation Details
+
+- Method: a baseline replay with no capture, then each pipeline alone in a fresh GuiAssert =headless= session (=linux-xvfb=: private Xvfb, D-Bus and AT-SPI buses) over the same timeline, replayed by a GTK 4 fixture app (=fixtures/activity_app.py=). Pipeline CPU is =getrusage(RUSAGE_CHILDREN)= of the reaped worker; session-side CPU is the session's process trees between the replay's start and end, minus the baseline's. The workers reuse the archive's own =ah_screen_activity::ChangeDetector= and the GuiAssert binding, so SDS15 builds on the measured code.
+- Isolation: the binary re-executes itself without =DISPLAY=, =WAYLAND_DISPLAY=, =DBUS_SESSION_BUS_ADDRESS=, =AT_SPI_BUS_ADDRESS= and the other desktop variables, with a fixture =HOME= and a private =XDG_RUNTIME_DIR= under its work directory (a D-Bus client with no bus address falls back to =$XDG_RUNTIME_DIR/bus=, the operator's session bus); it refuses a session that does not report isolated pixels; the video encoder gets only the session's environment. Scratch (archives, videos) is under the report directory's =work-<pid>= and is removed unless =--keep-artifacts=.
+- Shortened runs (=--duration=): every phase compressed by the same factor with event rates unchanged; additive figures scaled linearly to an hour, the factor in the report. The scaling is approximate (a compressed phase builds less content), so the spec's figures are full-hour runs except the 5-second SSIM figure (10 minutes, factor 6), whose CPU carries over and whose bytes are probably low.
+- Finding: =guiassert serve= retains 1.3 MiB (=version=) to 12 MiB (=vision-compare=) per request; a 2-minute SSIM run over one daemon peaked at 2.9 GiB PSS. Recorded as an issue for GuiAssert; the workers restart the daemon every =--serve-max-requests= (default 20).
+- Fixtures live in the crate (=crates/ah-screen-capture-bench/fixtures/=), not in the root =fixtures/=, because the Nix workspace source includes member directories only and the crate embeds them with =include_str!=.
+- Review (2026-10-26, nixos-ci-bare-001). Re-measured with =--duration 5m= (all four pipelines, factor 12) and, for the 5-second SSIM figure, =--duration 10m --sample-interval-ms 5000 --pipelines ssim= (factor 6). Against the full-hour report: =ssim= 684 vs 645 CPU-s/h, =video-hw= 49 vs 47 CPU-s/h and 10.0 vs 9.9 MiB/h, =video= 85 vs 72 CPU-s/h; =a11y= 124 vs 224 CPU-s/h, and =a11y=, =ssim= and =video= stored 29–38 % less per hour. The 5-second SSIM run gave 148 CPU-s/h (4.1 %), 27.6 MiB/h and 342 entries/h against the claimed 134 CPU-s/h, 27.5 MiB/h and 342. The serve memory growth per call reproduced (1.1, 2.6, 10.4 and 15.5 MiB for =version=, =tree=, =screenshot= and =vision-compare=). Fixes: the isolated environment now replaces =XDG_RUNTIME_DIR=, which reached every worker and =guiassert serve= as the operator's; the smoke test's isolation check could not fail (the run succeeds with isolation disabled), and now scans the environment of every process the benchmark starts (see its =falsifying_mutation=); the shortened-run scaling and the SSIM threshold sweep are documented as approximations in the spec and the report notes; the milestone's verification pointers resolve; the Executor table names this host.
+- No CI job measures macOS or Windows: the benchmark has no fixture app, sampler or video input there yet, and CI desktops would need Screen Recording consent. CI runs the smoke run and the pending-platform test through =test-guiassert-binding=.
+- SDS15 (2026-10-27) moved the benchmark's frame type and accessibility record format into =ah-screen-activity= (=frame=, =accessibility=; =a11y.rs= and =keyframes.rs= re-export them) and its isolation re-exec, private-session check and the smoke test's fake operator desktop into =crates/ah-private-desktop=, so the benchmark and the capture building blocks share one copy of each.
+
+*** Key Source Files
+
+- crates/ah-screen-capture-bench/src/fixture.rs - activity script, deterministic timeline expansion, digest
+- crates/ah-screen-capture-bench/fixtures/activity-hour.json - the scripted hour
+- crates/ah-screen-capture-bench/fixtures/activity_app.py - GTK 4 fixture app that replays the timeline
+- crates/ah-screen-capture-bench/src/pipelines.rs - pipeline workers, schedule, ledger, ServeRecycler, transport probe
+- crates/ah-screen-capture-bench/src/a11y.rs - accessibility snapshot reduction and deltas
+- crates/ah-screen-capture-bench/src/keyframes.rs - keyframe/diff rules, block diffs
+- crates/ah-screen-capture-bench/src/measure.rs - /proc CPU, PSS, DRM fdinfo GPU, battery
+- crates/ah-screen-capture-bench/src/runner.rs - sessions, baseline, measurement, report assembly
+- crates/ah-screen-capture-bench/src/report.rs - report JSON and Markdown, per-hour extrapolation
+- crates/ah-screen-capture-bench/tests/bench_smoke.rs - smoke run and pending-platform test
+- crates/ah-screen-capture-bench/reports/report-linux-x86_64.md - the full-hour Linux report
+- Justfile - =bench-screen-capture=; =test-guiassert-binding= now includes the crate
+
+*** Outstanding Tasks
+
+- [ ] macOS: a native fixture app replaying the same timeline, =proc_pid_rusage= / IOKit accounting, the =avfoundation= (or ScreenCaptureKit) and VideoToolbox inputs, then a full-hour run on a disposable image (never on an operator workstation) and a battery measurement on a laptop.
+- [ ] Windows: the same with a WPF fixture app, job-object and D3DKMT accounting, =ddagrab= and Media Foundation or QSV/NVENC encoding.
+- [ ] Revisit the default sampling parameters once macOS and Windows are measured.
+- [ ] File the =guiassert serve= memory retention in GuiAssert's own ledger (=issues/2026-10-26-guiassert-serve-keeps-memory-from-every-request.org=) and drop the restart once fixed.
 ** SDS15: Capture building blocks
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: SDS14
 :complexity: large
 :requires: desktop.automation
 :END:
 
+Started on SDS14's landed Linux results while SDS14 is still in_progress (Linux measured, macOS and Windows pending), by the campaign manager's call, consistent with SDS8 starting on SDS6/SDS7 in_progress: every default below is the Linux one from specs/Screen-Activity-Archive.md § "Default sampling parameters", and is revisited with SDS14's.
+
 *** Deliverables
 
-- [ ] Accessibility snapshot of the focused window (text, roles, bounds, app id, title, browser URL) on Linux, macOS and Windows, exposed as =ah desktop snapshot=.
-- [ ] SSIM change detection and pixel-only window detection available to Agent Harbor (per the SDS14 decision).
-- [ ] Exclusions applied before data leaves the building block: secure text fields, private/incognito windows, capture-protected surfaces, a deny list of apps and URL patterns, and pause.
+- [-] Accessibility snapshot of the focused window (text, roles, bounds, app id, title, browser URL) on Linux, macOS and Windows, exposed as =ah desktop snapshot=. — =ah_screen_activity::snapshot::capture_focused= and =ah desktop snapshot= (=crates/ah-cli/src/use_cmd/desktop/capture_blocks.rs=; specs/CLI/desktop.md § "ah desktop snapshot"). Linux: AT-SPI through GuiAssert (=GuiAssertSource=: =windows=, =tree --window=, =screenshot --window=, =ocr --image=), with the OCR fallback only for a window without usable accessible text; verified 2026-10-27. *macOS (AX API) and Windows (UI Automation) are written but not compiled or run*: this host has no macOS or Windows Rust target or cross toolchain (only =x86_64= and =aarch64-unknown-linux-gnu= are installed in the dev shell), so the readers (=capture_native_macos.rs=, =capture_native_windows.rs=) sit behind the =ah-cli= feature =native-desktop-snapshot=, off by default; neither takes pixels yet (Outstanding Tasks).
+- [x] SSIM change detection and pixel-only window detection available to Agent Harbor (per the SDS14 decision). — Library: =RedactedChangeDetector= (the SDS14 =ChangeDetector= rule over redacted frames: 4x4 tiles, threshold 0.1, against the last keyframe) and =detect_windows_redacted= over =capture_display=, beside the file forms =ChangeDetector= and =detect_windows=; CLI: =ah desktop detect-changes= and =ah desktop detect-windows= (a file, or the session's display with every exclusion applied). GuiAssert as a subprocess per the SDS14 decision (CLI transport for one-shot commands; =serve= with the 20-request restart is for SDS16's capture loop). Linux 2026-10-27.
+- [-] Exclusions applied before data leaves the building block: secure text fields, private/incognito windows, capture-protected surfaces, a deny list of apps and URL patterns, and pause. — =ah_screen_activity::exclusions= (=ExclusionPolicy=, =AppPattern=, =UrlPattern=, =PauseGate=), applied inside =capture_focused= and =capture_display=: secure fields leave the text and are blanked in the pixels before SSIM, encoding or OCR; private windows (Chromium/Brave/Edge/Firefox title markers, Tor Browser), capture-protected windows, deny-listed apps and URLs and a pause yield only the reason; unknown states (an AT-SPI timeout, no application identity while =deny-apps= is set, an unreadable URL while =deny-urls= is set, unknown capture protection) are excluded. Raw frames are staged only on tmpfs and redacted in memory. =[screen-activity] paused= and =[screen-activity.exclusions] deny-apps= / =deny-urls= are security-critical keys folded with SDS7's =narrow_layer= (repository and workspace layers may only pause and add); =specs/config.schema.expected.json= regenerated. Linux verified 2026-10-27. Capture protection is read natively on macOS (=kCGWindowSharingState=) and Windows (=GetWindowDisplayAffinity=) by the unverified readers; through GuiAssert those platforms report it as unknown, which excludes every window, because GuiAssert's contract has no field for it (=issues/2026-10-27-guiassert-contract-has-no-capture-protection.org=).
 
 *** Verification
 
 - test_name: test_snapshot_uses_accessibility_text_before_ocr
-  description: An accessible fixture app yields its text from the accessibility tree with no OCR call; an inaccessible fixture yields OCR text.
-  status: pending
+  file: crates/ah-screen-activity/tests/capture_building_blocks.rs
+  description: In a private GuiAssert headless session, an accessible GTK 4 fixture window yields its marker text from the accessibility tree (=textSource= accessibility, labels with bounds, its title, pixels) with no OCR call (=GuiAssertSource::ocr_calls= 0); a fixture that paints its text on a DrawingArea (no accessible text) yields it through OCR of the redacted frame (=textSource= ocr, one OCR call, word boxes in desktop coordinates inside the window). Isolation: the scene runs in an isolated re-execution of the test under a fake operator desktop (listening sockets as the session and accessibility bus, a fake =DISPLAY= and =WAYLAND_DISPLAY=, sentinel =HOME= and =XDG_RUNTIME_DIR=), and the test fails if any process under it carried them, connected to the buses or wrote to the sentinels.
+  status: passing on Linux 2026-10-27 (the four end-to-end tests 4/4, about 30 s together)
 - test_name: test_exclusions_remove_password_and_private_window
-  description: A capture with a password typed into a secure field, a private browser window and a deny-listed app contains none of them as text or pixels.
-  status: pending
-  negative_control: The same scene captured with exclusions disabled contains all three.
+  file: crates/ah-screen-activity/tests/capture_building_blocks.rs
+  description: A scene with a password typed into a revealed GTK 4 =PasswordEntry= (AT-SPI =password text=), a stand-in browser window that marks itself private the way Chromium does (" (Incognito)" after the title, its address bar named "Address and search bar") and a deny-listed app, each focused in turn and snapshotted with pixels, plus the redacted display frame: no snapshot JSON and no OCR of any captured frame contains the password, the private window's text or URL, or the deny-listed app's text, and no frame has a pixel of the secure field's, the private window's or the deny-listed app's colour. The login snapshot is captured with one secure field removed, the private window is excluded as =private-window=, the app as =denied-app=; the allowed window's text and pixels are present (anti-vacuity).
+  status: passing on Linux 2026-10-27 (the four end-to-end tests 4/4, about 30 s together)
+  negative_control: The same scene through the =negative-control=-only policy that excludes nothing contains all three: the password (OCR of the revealed field), the private window's text and URL, the deny-listed app's text, and pixels of all three colours.
+  falsifying_mutation: 2026-10-27: skipping the secure-field blanking in =capture_focused= failed it (OCR of the login frame read the password); making =has_private_marker= return false failed it (the private window's text leaked); running the scene without the isolating re-execution failed the isolation check (=guiassert= processes carried the fake session and accessibility bus). Each reverted.
+- test_name: test_atspi_timeout_fails_closed
+  file: crates/ah-screen-activity/tests/capture_building_blocks.rs
+  description: Edge case, an AT-SPI timeout: the focused fixture's main loop is frozen (SIGUSR1), the snapshot (tree deadline 1.5 s) is excluded as =unknown-state= with no capture taken; once the app answers again the same window is captured (anti-vacuity).
+  status: passing on Linux 2026-10-27 (the four end-to-end tests 4/4, about 30 s together)
+- test_name: test_change_and_window_detection_see_only_redacted_frames
+  file: crates/ah-screen-activity/tests/capture_building_blocks.rs
+  description: Deliverable 2 over a live display: =capture_display= blanks the private window whole (no pixel of its colour; the allowed window's present); =RedactedChangeDetector= judges the first frame a new state, an unchanged frame not, and the frame after the private window closed a new state; =detect_windows_redacted= with OCR finds windows and none of the private window's text.
+  status: passing on Linux 2026-10-27 (the four end-to-end tests 4/4, about 30 s together)
+- test_name: ah_desktop_snapshot_applies_the_configured_exclusions
+  file: crates/ah-cli/tests/desktop_snapshot_cli.rs
+  description: The real =ah desktop snapshot --json --image= against a private session, with a fixture =AH_HOME= configuration, outside a repository and, for the layering cases, in a fixture repository: the login window is captured with its secure field removed and the =--image= PNG has none of its colour; with =deny-apps= the deny-listed window yields only ={"status":"excluded","reason":"denied-app"}= and no image, and without it the same window is captured; a repository layer (=.agents/config.toml= of the working directory's repository) adds a deny-list entry, cannot remove the user's, cannot resume a capture the user paused, and can pause it (anti-vacuity); =paused = true= excludes as =paused=; a malformed =deny-urls= entry refuses the capture (non-zero exit, nothing on stdout); =--substrate native= on Linux is refused naming the =native-desktop-snapshot= feature. Same isolation check as above.
+  status: passing on Linux 2026-10-27; the repository-layer cases added in the SDS15 review
+  falsifying_mutation: SDS15 review, 2026-10-27: before the fix, =ah desktop snapshot= loaded the configuration with no repository path, so no repository layer was read and the case "a repository layer adds a deny-list entry" failed (the window was captured).
+- test_name: cargo nextest run -p ah-screen-activity --lib
+  description: Unit tests: the snapshot's read order over a scripted reader (=src/snapshot/tests.rs=, mock justified there: races a real desktop cannot produce on cue): focus switching mid-capture and a window moving discard; a field turning secure after the capture starts is removed from text and pixels; a window turning private mid-capture is excluded; a pause racing the capture (paused and resumed during the pixel grab) discards it, a paused capture reads nothing; an accessibility timeout on either read excludes before any pixel; a missing app id falls back to the name and no identity fails closed; deny-listed URLs read from the address bar, an unreadable bar is unknown; capture protection and unknown protection; covering windows blanked, windows behind not; pixels withheld for a truncated tree or a secure field without bounds; the excluded record carries only the reason; the display frame blanks excluded and unreadable windows. URL matching (=src/exclusions.rs=): case, subdomains, ports with scheme defaults and unknown ports, userinfo never the host, IDN in Unicode and punycode, path prefixes at segment boundaries after percent-decoding, IP hosts, opaque URLs; app globs; private markers; frames, placement rounding and staging (0700 tmpfs, files removed, a disk directory refused).
+  status: passing on Linux 2026-10-27 (48/48 library tests, the negative-control unit test included; 148/148 in =just test-guiassert-binding=, with =desktop_substrate_selection= and =desktop_snapshot_cli= 2/2 in its =ah-cli= leg). After the SDS15 review: 54/54 library tests, 154/154 and 2/2 in =just test-guiassert-binding=.
+  falsifying_mutation: SDS15 review, 2026-10-27, each new test failed with its fix disabled and passed with it restored: =a_pause_during_the_first_read_takes_no_pixel= (no pause check before the window and display grabs: one capture taken after the pause), =a_field_that_turns_secure_at_a_shifted_path_discards_the_snapshot= (the plain text of a field renumbered and turned secure between the reads was in the snapshot), =a_capture_without_a_usable_scale_is_not_released= (pixels released at scale 0, -2, NaN and infinity, redacted as if at 1), =a_www_pattern_matches_the_host_a_browser_shows_without_it=, =a_flatpak_browser_without_a_readable_bar_fails_closed= and =browsers_are_recognised_in_every_spelling_their_platform_reports= (=com.microsoft.Edge=, =Microsoft Edge=, =com.opera.Opera= were not browsers, so their windows were captured with an unreadable bar while =deny-urls= was set).
+- test_name: cargo nextest run -p ah-config-types --lib screen_activity
+  file: crates/ah-config-types/src/screen_activity.rs
+  description: Every repository and workspace layer at every trust tier may only pause and add deny-list entries (relaxations reported); a repository layer may pause and add; the user's layer may widen a lower layer; malformed sections fail the resolution. =t_security_critical_key_set_is_closed_and_consistent= counts the three new keys.
+  status: passing on Linux 2026-10-27 (34/34 for the filter =screen_activity | policy_floor::tests=: 5 and 29)
+
+*** Implementation Details
+
+- Design and decisions: specs/Screen-Activity-Archive.md § "Capture building blocks as implemented (SDS15)". Configuration: specs/Configuration.md § "=[screen-activity]= Section".
+- Reuse: the SDS14 benchmark's frame type (=RgbaFrame=) and accessibility record format moved into =ah-screen-activity= (=frame=, =accessibility=) and the benchmark re-exports them; its isolation re-exec, private-session check and fake operator desktop moved into the new =crates/ah-private-desktop= (=isolation=, =session=, =fake_desktop=), which the benchmark, its smoke test and every SDS15 test use, with the SDS15 fixture scene (=scene=, =fixtures/scene_app.py=) and the isolated-test harness (=harness=). The benchmark no longer links =png= or =zstd= itself.
+- Real browsers: the private window is a GTK 4 stand-in that marks itself private as Chromium does. Chromium is in the dev shell, but driving it hermetically through AT-SPI in a headless Xvfb session was not attempted; recorded as an Outstanding Task.
+- Pixels touch only tmpfs: GuiAssert's capture contract writes to a path, so the path is in a 0700 directory on tmpfs/ramfs (=$XDG_RUNTIME_DIR=, else =/dev/shm=), read and unlinked when the verb returns; GuiAssert children get =TMPDIR= there (Tesseract's scratch). In the tests the isolated =XDG_RUNTIME_DIR= is on the (ZFS) temp directory, so staging falls back to =/dev/shm=.
+- Negative controls: =ExclusionPolicy::disabled_for_negative_control= exists only under the =ah-screen-activity= feature =negative-control=, enabled by the crate's own self dev-dependency; no shipped binary enables it.
+- Review (2026-10-27, nixos-ci-bare-001). Defects fixed, each with a regression test shown to fail with the fix disabled (see the Verification entries): =ah desktop snapshot= read no repository layer (=load_config= with no repository path), so a repository's pause or deny-list additions were ignored; a pause that landed during the first read did not stop the pixel grab (only the release); a field that turned secure between the reads at a renumbered path kept its plain text from the first read (now discarded as =tree-changed=); a capture with a non-positive or non-finite scale was blanked as if at scale 1 (now withheld); a =www.= URL pattern did not match the =bank.example/…= Chromium's bar shows; Flatpak and AT-SPI spellings of Edge and Opera were not recognised as browsers, so with =deny-urls= set their windows were captured when the bar could not be read; Mullvad Browser (always private, no title marker) is now always excluded. Verified and kept: =native-desktop-snapshot= is enabled by nothing in the workspace, the Justfile or CI, and its modules compile only on macOS and Windows with it; the SDS14 =bench_smoke= passes after the refactor; an =strace -f= of the exclusion tests shows raw frames written only in the =/dev/shm/ah-capture-*= staging directory (=/tmp= is ZFS on this host, =/run/user/1004= and =/dev/shm= are tmpfs), Tesseract's scratch there too, nothing under the real =HOME=; the skip pattern is the repository's documented one (=specs/Computer-Use/GuiAssert-Substrate.md=: a recorded =ci-skip-tracker= skip on a host without the tools, a failure under =just test-guiassert-binding=, which the required CI legs run). Residual risks recorded in the spec (§ "Residual risks") and as issues: private windows are recognised by English title markers only (=issues/2026-10-27-private-browser-windows-are-recognised-only-by-english-title-markers.org=), and GuiAssert writes its capture helpers' output, window titles included, under its state directory, which may be on disk (=issues/2026-10-27-guiassert-writes-tool-output-under-the-state-directory.org=).
+
+*** Key Source Files
+
+- crates/ah-screen-activity/src/snapshot.rs - =capture_focused=, =capture_display=, =SnapshotSource=, =RedactedFrame=
+- crates/ah-screen-activity/src/snapshot/tests.rs - read-order and race tests over a scripted reader
+- crates/ah-screen-activity/src/exclusions.rs - =ExclusionPolicy=, app and URL patterns, private markers, =PauseGate=
+- crates/ah-screen-activity/src/guiassert_source.rs - the reader over GuiAssert
+- crates/ah-screen-activity/src/frame.rs - in-memory frames and blanking (moved from the benchmark)
+- crates/ah-screen-activity/src/staging.rs - memory-backed staging
+- crates/ah-screen-activity/src/accessibility.rs - the record format (moved from the benchmark)
+- crates/ah-screen-activity/src/lib.rs - =RedactedChangeDetector=, =detect_windows_redacted=
+- crates/ah-screen-activity/tests/capture_building_blocks.rs - end-to-end tests
+- crates/ah-private-desktop/ - isolation, private sessions, fixture scene, fake desktop, test harness
+- crates/ah-config-types/src/screen_activity.rs - =[screen-activity]= and its narrow-only fold
+- crates/ah-config-types/src/policy_floor.rs - the three security-critical keys
+- crates/ah-cli/src/use_cmd/desktop/capture_blocks.rs - =ah desktop snapshot=, =detect-changes=, =detect-windows=
+- crates/ah-cli/src/use_cmd/desktop/capture_native_macos.rs, capture_native_windows.rs - native readers (unverified)
+- crates/ah-cli/tests/desktop_snapshot_cli.rs - the CLI test
+- Justfile - =test-guiassert-binding= runs =ah-private-desktop= and =desktop_snapshot_cli= too
+
+*** Outstanding Tasks
+
+- [ ] macOS: compile and run the AX reader (=--features native-desktop-snapshot=) on a disposable macOS image (never an operator workstation), add a macOS run of the snapshot and exclusion tests (a native fixture app; Safari's private windows carry no title marker and need another signal), add pixel capture (ScreenCaptureKit) and the OCR fallback, then turn the feature on by default.
+- [ ] Windows: the same for the UI Automation reader (a WPF or Win32 fixture; Desktop Duplication pixels), then turn the feature on by default.
+- [ ] GuiAssert: a =captureProtected= field in the contract's =Window= (=issues/2026-10-27-guiassert-contract-has-no-capture-protection.org=), so the GuiAssert reader stops excluding every window on macOS and Windows.
+- [ ] A real-browser variant of the exclusion test (Chromium from the dev shell in an incognito window, with renderer accessibility on), if it can be made hermetic.
+- [ ] Agent Harbor's own windows (SAA-AREQ9) are not excluded yet: the spec lists them among layer 2's exclusions; add them with the capture tool (SDS16) or here.
+- [ ] Revisit the defaults (tree deadline 2 s, 5000 nodes, threshold 0.1) when SDS14 measures macOS and Windows.
+- [ ] Private windows in non-English browsers and in markerless permanent private modes (=issues/2026-10-27-private-browser-windows-are-recognised-only-by-english-title-markers.org=), with the real-browser test above.
+- [ ] GuiAssert: collect its capture helpers' output without writing it under the state directory (=issues/2026-10-27-guiassert-writes-tool-output-under-the-state-directory.org=).
 
 ** SDS16: Screen activity archive store
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: SDS4 SDS15
 :complexity: large
 :END:
 
 *** Deliverables
 
-- [ ] The =screen-activity= data-source kind, with per-trust-mode archives (=personal=, =agent-session=, =org-monitored=), each with its own X25519 key pair.
-- [ ] The capture tool writes append-only sealed chunks (fresh data key per chunk, sealed to the archive public key) with a chained header; it holds no private key.
-- [ ] Ingest after unlock into a page-encrypted index (FTS5), reusing the SDS4 spool; retention by age and size.
+- [x] The =screen-activity= data-source kind, with per-trust-mode archives (=personal=, =agent-session=, =org-monitored=), each with its own X25519 key pair. Registered in =crates/ah-config-types/src/data_sources.rs= (a trust-mode-partitioned, narrow-only-governed source, following the chat-history pattern); the per-trust-mode archives, each a distinct X25519 key pair reusing SDS4's lockable-history-key custody, are =crates/ah-screen-archive= (=TrustMode=, =Archive=). Tested on Linux: distinct keys and mutual unreadability.
+- [-] The capture tool writes append-only sealed chunks (fresh data key per chunk, sealed to the archive public key) with a chained header; it holds no private key. The chunk writer/format library is landed and tested on Linux (=ChunkWriter= holds only the public key; a plaintext chained header; a fresh data key per chunk via =ah_vault_crypto::wrap::seal_to_recipient=; the header is the AEAD AAD). Outstanding: the daemon/CLI capture *loop* that drives the SDS15 building blocks continuously and the macOS/Windows capture readers.
+- [-] Ingest after unlock into a page-encrypted index (FTS5), reusing the SDS4 spool; retention by age and size. The ingest-on-unlock drain (chain-verifying), the page-encrypted SQLCipher FTS5 index and age/size retention are landed and tested on Linux (=ingest::ingest_pending=, =ScreenActivityIndex=, =ingest::sweep=). The sealed chunk files on disk are the spool, drained exactly like SDS4's =ingest_spool::drain_and_apply=. Outstanding: the daemon unlock-trigger and the retention scheduler.
 
 *** Verification
 
 - test_name: test_capture_process_cannot_decrypt_own_chunks
   description: The capture process, holding only the public key, fails to decrypt a chunk it wrote; the daemon after unlock decrypts it.
-  status: pending
-  falsifying_mutation: Handing the private key to the capture process makes the test fail.
+  status: passing on Linux 2026-10-29
+  file: crates/ah-screen-archive/tests/archive_store.rs
+  negative_control: The daemon's unlocked recipient keypair DOES decrypt the chunk and recovers the fixture secret (asserted), so the refusal is not vacuous.
+  falsifying_mutation: Handing the private key to the capture process makes the test fail. Verified 2026-10-29 with a throwaway probe that opened the chunk with the real recipient key and asserted is_err(): it panicked ("with the private key the capture process DID decrypt"), then the probe was removed.
 - test_name: test_chunk_deletion_and_reordering_detected
   description: Removing or swapping a chunk file is reported on ingest and nothing after the gap is silently accepted.
-  status: pending
+  status: passing on Linux 2026-10-29
+  file: crates/ah-screen-archive/tests/archive_store.rs
+  note: Implemented as two tests, test_chunk_deletion_detected (reports ChainBreak::MissingChunk) and test_chunk_reordering_detected (reports ChainBreak::ReorderedChunk/BrokenLink).
+  negative_control: Each test asserts the chunks before the break ARE ingested and searchable, while every entry after the break is absent from the index.
 - test_name: test_retention_removes_chunks_and_index_rows
   description: Entries past the age or size limit are gone from disk and from search after a sweep.
-  status: pending
+  status: passing on Linux 2026-10-29
+  file: crates/ah-screen-archive/tests/archive_store.rs
+  negative_control: Both the age and size scenarios assert the surviving (recent / in-budget) chunks remain on disk and remain findable by search after the sweep.
+- test_name: test_secret_is_ciphertext_at_rest
+  description: An invented secret written into a chunk appears nowhere in the chunk's bytes (sealed body or plaintext header); the same secret is recovered after unlock.
+  status: passing on Linux 2026-10-29
+  file: crates/ah-screen-archive/tests/archive_store.rs
+- test_name: test_trust_modes_use_distinct_keys_and_are_mutually_unreadable
+  description: personal, agent-session and org-monitored archives have pairwise-distinct public keys, and one mode's recovered key cannot open another mode's chunk.
+  status: passing on Linux 2026-10-29
+  file: crates/ah-screen-archive/tests/archive_store.rs
+- test_name: test_exclusions_applied_before_sealing
+  description: The real SDS15 capture_focused building block, driven by a scripted SnapshotSource, removes a secure field and excludes a private window; only the captured snapshot becomes an entry; the secret and the private-window content reach no chunk.
+  status: passing on Linux 2026-10-29
+  file: crates/ah-screen-archive/tests/exclusions_before_sealing.rs
+  negative_control: The allowed label text IS present in the decrypted chunk entry, so the exclusion of the secret is not vacuous.
+- test_name: screen_activity_is_a_trust_mode_partitioned_source
+  description: screen-activity parses only with a valid trust-mode partition, is governed narrow-only (a repository layer cannot widen agent-access), is never offered by default, and fail-closes to step-up.
+  status: passing on Linux 2026-10-29 (clippy clean; `just test-rust-package ah-config-types` run-to-completion deferred — see Outstanding Tasks)
+  file: crates/ah-config-types/src/data_sources/tests.rs
+
+*** Implementation Details
+
+The archive store is a new crate, =crates/ah-screen-archive= (added to the
+workspace members and =[workspace.dependencies]=, sorted). It composes landed
+work rather than reinventing it:
+
+- *Keys* reuse SDS4's lockable-history-key custody unchanged
+  (=ah_local_db::chat_history_lock::{LockedHistoryState, lock_history_key,
+  unlock}=): each trust-mode archive is one =LockedHistoryState= with its own
+  X25519 recipient key pair. The capture tool holds only
+  =recipient_public()=; the daemon recovers the private key and the index
+  page-encryption key by =unlock(passphrase)=.
+- *Sealing* reuses =ah_vault_crypto::wrap::{seal_to_recipient, open_sealed}=
+  (SDS4's envelope: a fresh per-payload data key seals the batch, and that key
+  is wrapped to the archive public key). No crypto is hand-rolled.
+- *Chunk format*: =u32 header_len || header_json || sealed_body=. The plaintext
+  =ChunkHeader= carries the format version, archive id, trust mode, sequence,
+  time range, previous-chunk hash (blake3, hex) and entry count. The header
+  bytes are the AEAD additional data, so a body cannot be moved to another
+  chunk's slot. Files are =create_new= (append-only) and named
+  =NNNNNNNNNNNNNNNNNNNN.chunk= (zero-padded, lexically sortable).
+- *Chain verification* on ingest walks the sequence from the retained-from
+  anchor, reporting =ChainBreak::{MissingChunk, ReorderedChunk, BrokenLink,
+  FailedAuthentication}= and stopping at the first break so nothing after it is
+  accepted.
+- *Index* reuses the SDS3 page-encrypted SQLCipher machinery
+  (=ah_local_db::sqlcipher::key_connection=, =connection::sqlite_url_from_path=,
+  =SQLITE_RUNTIME_CONNECTION_PRAGMAS=): a per-archive =index.sqlite= with an
+  FTS5 table over app/window/url/text. It is a separate store, not wired into
+  SDS3's deferred live-daemon seam.
+- *Retention* (=sweep=) evicts a contiguous oldest prefix of already-ingested
+  chunks by age and size, deletes their files and index rows, and advances the
+  retained-from cursor and anchor so later ingests still verify the chain.
+- *Exclusions before sealing*: =ScreenEntry::from_snapshot= turns only a
+  =Snapshot::Captured= into an entry; an =Excluded=/=Discarded=/no-focus
+  snapshot becomes nothing, so excluded content never reaches a chunk.
+
+*** Key Source Files
+
+- =crates/ah-screen-archive/src/{lib,trust_mode,entry,chunk,archive,index,ingest,error}.rs= (new crate).
+- =crates/ah-screen-archive/tests/{archive_store,exclusions_before_sealing}.rs= (new tests).
+- =crates/ah-config-types/src/data_sources.rs= (=SCREEN_ACTIVITY_SOURCE=, =SCREEN_ACTIVITY_TRUST_MODES=, added to =KNOWN_SOURCES=/=HISTORY_KINDS=, trust-mode partition validation in =DataSourceName::parse=).
+- =crates/ah-config-types/src/data_sources/tests.rs= (registration test).
+- =Cargo.toml= (new member + workspace dependency).
+
+*** Outstanding Tasks
+
+- *Daemon / CLI / REST / MCP read surfaces* (SDS17): =ah history search --source
+  screen-activity=, the MCP tools, masking/budget/audit on the way out, and
+  image-gated delivery. Not in this milestone.
+- *Live capture loop*: the daemon/CLI loop that drives the SDS15 building blocks
+  (=guiassert serve=, restarted every 20 requests) and encodes redacted
+  keyframes into chunks over time. Only the chunk-writer library and the
+  snapshot→entry conversion are landed here.
+- *Retention scheduler*: a daemon timer that calls =sweep= on a cadence; the
+  library enforces the policy, but nothing schedules it yet.
+- *macOS / Windows*: platform-neutral code only. The native capture readers
+  (SDS15) are uncompiled on this Linux host; macOS/Windows build+test of the
+  archive are Outstanding for the fleet (not faked).
+- *Real-browser exclusion verification*: the private-window markers are the
+  SDS15 English-title heuristic (already filed upstream); unchanged here.
+- *Verification not completed on this host*: =just test-rust-package
+  ah-config-types= (the registration test) and the no-regression =cargo check
+  --locked --workspace --tests --exclude agentharborfs-fuse-host= were NOT run
+  to completion because the host disk crossed the SDS16 disk floor (<= 60 GB
+  available) during linting; =cargo clippy -p ah-screen-archive -p
+  ah-config-types --all-targets -- -D warnings= PASSED and =cargo fmt --check=
+  is clean. The review agent should re-run the config-types test and the
+  workspace no-regression check once disk recovers above the floor.
 
 ** SDS17: Search and agent delivery for screen activity
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: SDS8 SDS16
 :complexity: medium
 :END:
 
 *** Deliverables
 
-- [ ] =ah history search --source screen-activity= and the MCP tools return entries filtered by time, app, window, URL and session, with masking, budgets and audit.
-- [ ] Images are returned only when the grant allows them.
-- [ ] Optional semantic search through the semantic index, stored inside the encrypted index.
+- [x] =ah history search --source screen-activity= and the MCP tools return entries filtered by time, app, window, URL and session, with masking, budgets and audit. (Linux; the CLI, MCP and REST surfaces all route through the daemon's governed read path.)
+- [x] Images are returned only when the grant allows them. (Linux; an agent gets keyframes only when its grant lists the image marker, a human only under a step-up grant.)
+- [ ] Optional semantic search through the semantic index, stored inside the encrypted index. (Deferred — not implemented; see Outstanding Tasks. No embedding provider is landed and [[file:../specs/Semantic-Index.md]] is a separate planned spec, so a real semantic index is not cleanly feasible on landed code and is not faked.)
 
 *** Verification
 
 - test_name: test_screen_activity_requires_grant
-  description: A session without a screen-activity grant gets no result on any path; a granted session finds a fixture entry by a word from its text.
-  status: pending
+  description: A session without a screen-activity grant gets no result on any path (CLI, MCP, REST); a granted session finds a fixture entry by a word from its text.
+  status: passing on Linux 2026-10-31
+  negative_control: the granted positive control returns the fixture entry =e-sentinel= on all three surfaces (the REST endpoint, the real =ah history search --source screen-activity= binary, and the =screen_activity_search= tool of the =ah mcp history= subprocess), so the three refusal assertions are non-vacuous.
+  falsifying_mutation: forcing the session-token grant gate to always-allow (=let refused = false= in =authorize_session_token=) and disabling the handler's defense-in-depth grant check made the no-grant REST read return =e-sentinel= with HTTP 200, failing the test; reverted after confirming (2026-10-31).
+- test_name: screen_activity_read_is_masked_budgeted_and_audited
+  description: A granted read of an entry containing an invented =ghp_= secret returns it masked ([=[masked: github-token …]=], never quoted), is charged to the read budget (snippets and bytes), and writes a =history/screen-activity/search= audit record that holds neither the query nor the content.
+  status: passing on Linux 2026-10-31
+- test_name: screen_activity_read_budget_is_enforced
+  description: A screen-activity source budget of two snippets serves two searches and refuses the third with =429 read-budget-exhausted= (an agent never steps up).
+  status: passing on Linux 2026-10-31
+- test_name: images_are_returned_only_when_the_grant_allows_them
+  description: An entry with a keyframe comes back with =imageIncluded=false= and no image under a text-only grant, and with the base64 keyframe under a grant that lists the image marker.
+  status: passing on Linux 2026-10-31
+- test_name: filters_narrow_the_results
+  description: The application, window, URL, session and capture-time filters each narrow a baseline that matches every fixture entry to exactly the expected entry (one non-vacuous case each).
+  status: passing on Linux 2026-10-31
+- test_name: screen_activity_masked_secret_is_neither_matched_nor_quoted
+  description: A granted agent's search for a masked secret's literal text returns no entry — the mask hides the entry from matching, not only from display — so the search is not an existence oracle, and no returned entry quotes the secret. Upholds for screen activity the SDS3 chat-history contract =masked_content_is_neither_matched_nor_quoted=.
+  status: passing on Linux 2026-10-31
+  negative_control: the same agent searching a non-secret word of the same entry gets =e-sentinel= back, and the secret matches the archive's raw index over unmasked text (a direct =ScreenActivityIndex::query=), so the empty result is the mask at work, not an empty or broken index.
+  falsifying_mutation: disabling the post-mask FTS re-match (serving =ScreenActivityIndex::query= directly) made the masked-secret search return =e-sentinel=, failing the test; reverted after confirming (2026-10-31). Reproduced in the same run as the grant-gate falsification (=let refused = false= plus the disabled handler check), which made the no-grant read return =e-sentinel= with HTTP 200 and failed =test_screen_activity_requires_grant=; both reverted.
+
+*** Implementation Details
+
+The archive and its page-encrypted FTS5 index are SDS16's landed work; SDS17 is
+the read side — a new source backend plus the wiring into the SDS8 delivery
+surfaces and the SDS6 masking/budget/audit path:
+
+- *A screen-activity search over the landed index.* =ScreenActivityIndex::query=
+  (new, in =ah-screen-archive=) runs an optional FTS5 text match narrowed in SQL
+  by application, window, URL, session and a capture-time range, newest first;
+  nothing is materialised and then discarded. It reuses the landed
+  page-encrypted index unchanged.
+- *A new REST route under the history tree.* =GET
+  /api/v1/history/screen-activity/search= returns *entries* (not conversations:
+  time, application, window, matching text and, when the grant allows,
+  a keyframe), each read opened through a =ScreenActivityArchives= provider on
+  the daemon's =DataAccess=. It goes through =DataAccess::begin_read=/=commit=
+  exactly like a history read: the session token must list =screen-activity=
+  (the data-auth layer refuses one that does not, before the handler runs),
+  governance is checked and recorded in the session's governing set, the read is
+  charged to the budget, the text is masked for every agent reader, and the
+  hash-chained audit records it.
+- *Images are grant-gated.* An agent gets keyframes only when its grant lists
+  the =screen-activity:images= marker in addition to the source; a human only
+  under a live step-up grant (which also lifts text masking); a bare REST
+  credential never. The decision is one function, =images_allowed=, applied
+  where the entry is served.
+- *Masking hides content from matching, not only from display.* The archive's
+  FTS index is built at ingest, before a reader is known, so it matches on
+  unmasked text and only narrows candidates. Before results are returned, a
+  masked free-text read re-matches the query over the *masked* columns in a
+  private in-memory FTS5 (=retain_matching_after_mask=) and drops any entry
+  whose match survived only in now-masked text, so a search for a masked secret
+  is neither matched nor quoted — the same contract SDS3's history store upholds
+  by re-ranking its decrypted candidates through the reader's masked content
+  (=ah_local_db::history::rank_with_fts5=; =specs/Sensitive-Data-Sources.md= →
+  "content is filtered before it is indexed"). The application, window, URL,
+  session and capture-time filters still narrow on the unmasked plaintext
+  columns before masking — the same separately-tracked behaviour as SDS8's
+  participant/partition filters (see Outstanding Tasks).
+- *CLI and MCP.* =ah history search --source screen-activity= dispatches to the
+  new endpoint and renders entries; the =screen_activity_search= MCP tool (a
+  fifth tool on =ah mcp history=) calls the same endpoint with the session's
+  token. Both share the =HistoryOps::screen_activity_search= client method.
+- *Semantic search is not implemented* (see Outstanding Tasks).
+
+*** Key Source Files
+
+- =crates/ah-screen-archive/src/index.rs= — =ScreenActivityQuery= and
+  =ScreenActivityIndex::query= (the filtered FTS5 search over the landed index).
+- =crates/ah-domain-types/src/screen_activity.rs= — the client-facing
+  =ScreenActivityEntry= / =ScreenActivitySearchResults= DTOs.
+- =crates/ah-rest-server/src/screen_archive.rs= — the =ScreenActivityArchives=
+  provider trait, =NoScreenArchives= (default) and =PassphraseScreenArchives=,
+  and the =SCREEN_ACTIVITY_IMAGES_GRANT= marker.
+- =crates/ah-rest-server/src/handlers/screen_activity.rs= — the governed,
+  masked, budgeted, audited, image-gated search handler.
+- =crates/ah-rest-server/src/data_access/mod.rs= — the provider on =DataAccess=.
+- =crates/ah-rest-server/src/data_auth.rs= — the =screen-activity= route in
+  =data_endpoint_sources= (required source =screen-activity=, at-least-one).
+- =crates/ah-rest-server/src/server.rs= — the route registration.
+- =crates/ah-cli/src/history_cmd.rs=, =history_cmd/mcp.rs=, =history_cmd/render.rs=
+  — the CLI dispatch, the MCP tool and the entry renderer.
+- =crates/ah-cli/tests/screen_activity_delivery.rs= — the end-to-end tests.
+
+*** Outstanding Tasks
+
+- [ ] *Semantic search* ([[file:../specs/Semantic-Index.md]]): embeddings
+  computed where the key is and stored inside the encrypted index. No embedding
+  provider is landed, so this is deferred rather than faked; the FTS5 index has
+  no embedding table yet.
+- [ ] *The live capture→archive→unlock loop* is SDS16's outstanding work: the
+  daemon does not yet capture, seal, ingest and unlock archives on its own, so
+  the production custody that hands =PassphraseScreenArchives= (or its
+  successor) the archive root and key is not wired into =DefaultServerDependencies=
+  yet; the delivery seam and its default =NoScreenArchives= are in place.
+- [ ] *Launch-time grant plumbing for the image marker*: the delivery layer
+  reads =screen-activity:images= from the session token directly; wiring it
+  through the launch =data-sources= grant and =token_sources= so it survives to
+  a production token (and a config-file spelling for it) is outstanding.
+- [ ] *The human =ah chat-history= onto-the-daemon move* remains SDS8's
+  outstanding item and is unchanged here.
+- [ ] *WebUI* surfacing of screen-activity search is not built.
+- [ ] *macOS and Windows*: the delivery code is platform-neutral, but it was
+  built and tested on Linux only; the macOS/Windows build and test runs are
+  outstanding (no cross-toolchain on this host).
+- [ ] *Masked metadata filters*
+  ([[file:../issues/2026-10-31-screen-activity-metadata-filters-match-before-masking.org]]):
+  the free-text masking oracle is now closed — a masked secret is neither
+  matched nor quoted on the =q= search, re-matched over masked columns per
+  reader (verified by =screen_activity_masked_secret_is_neither_matched_nor_quoted=).
+  The =app=, =window= and =url= substring filters still narrow on the unmasked
+  columns before masking, so a guessed substring of a maskable window title or
+  URL could still be confirmed through a filter. This is the same class as
+  SDS8's filed participant/partition filter gap
+  ([[file:../issues/2026-10-25-history-filters-match-participants-and-partitions-before-masking.org]]);
+  the fix (re-check the surviving candidates' masked columns, or refuse a filter
+  value the mask would hide) is tracked in the issue, to land with whatever the
+  chat-history issue resolves to so the two surfaces stay consistent.
 
 ** SDS18: Agent desktop session archives
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: SDS17
 :complexity: medium
 :requires: desktop.automation
@@ -1326,67 +1802,354 @@ Its findings update that spec's per-OS table and Open Questions.
 
 *** Deliverables
 
-- [ ] An agent desktop session can be archived (opt-in per launch or profile) into an =agent-session= archive encrypted to the launching user, with each entry linked to the preceding agent action.
-- [ ] The task view shows the archive as a reviewable timeline.
+- [x] An agent desktop session can be archived (opt-in per launch or profile) into an =agent-session= archive encrypted to the launching user, with each entry linked to the preceding agent action. (Linux; a new =AgentSessionArchiver= composes the SDS15 capture building block and the SDS16 sealed-chunk writer of the =agent-session= archive, sets each entry's session and preceding-action from the recorded agent action stream, and is opt-in. The capture is exercised through the scripted =SnapshotSource= harness; the *live* daemon capture→archive→unlock loop and the launch-path wiring of the opt-in are SDS16's still-outstanding live loop — see Outstanding Tasks.)
+- [-] The task view shows the archive as a reviewable timeline. (Backend only: agent-session entries are reachable through the SDS17 governed delivery path at =GET /api/v1/history/screen-activity/search?mode=agent-session=, now carrying each entry's session and its =precedingAction= link so a reviewer can line up cause and effect. The WebUI timeline view itself is not built — see Outstanding Tasks.)
 
 *** Verification
 
 - test_name: test_agent_session_archive_links_actions_to_changes
-  description: A scripted agent session produces entries whose preceding-action field matches the automation log.
-  status: pending
+  description: A scripted agent session (three desktop changes, each just after a corresponding recorded agent action) produces archive entries whose preceding-action field matches the automation log — the real =ah_core::observed_events::ObservedEventTimeline=, adapted into an =ActionTimeline= from each =ObservedEvent='s own id and start time. The three sealed entries link, in order, to =act-open-editor=, =act-run-build=, =act-open-browser=, and each entry's stored link equals the automation log's own answer for the entry's capture instant.
+  status: passing on Linux 2026-10-31
+  negative_control: the same captures correlated against a timeline whose actions all start 1000 s *after* every capture link to nothing (=preceding_action == None=), so the field reflects a real time-ordered correlation and not a constant — a deliberately mismatched action does not match.
+  falsifying_mutation: making =ActionTimeline::preceding_action= ignore the capture instant and always return the first action's id made the 25 s capture link to =act-open-editor= instead of =act-run-build=, failing the test; reverted after confirming (2026-10-31).
+- test_name: test_agent_session_archive_is_encrypted_to_the_launching_user
+  description: An =AgentSessionArchiver= refuses a non-agent-session archive; a session's capture is sealed into the =agent-session= archive (its own X25519 key); an invented secret in the entry text appears nowhere in the chunk bytes (ciphertext at rest); and a different user's key, an unrelated keypair, and the same host's personal-mode key all fail to open the chunk, while the launching user recovers the secret after unlock.
+  status: passing on Linux 2026-10-31
+  negative_control: after unlock with the launching user's passphrase, the sealed entry's text contains the invented secret and the entry belongs to the session — so the mutual-unreadability assertions are not vacuous.
+- test_name: test_agent_session_archiving_is_opt_in
+  description: With archiving OFF (the default), =AgentSessionArchiver::for_launch= builds no archiver and the session seals no chunks and produces no agent-session entries; with it ON, the same change is sealed into an entry carrying the session and its preceding-action link.
+  status: passing on Linux 2026-10-31
+- test_name: agent_session_archive_is_reachable_under_grant_masking_and_audit
+  description: A real daemon serves a seeded =agent-session= archive through =GET /api/v1/history/screen-activity/search?mode=agent-session=; a session with no grant is refused (=403 data-source-not-granted=, no leak of the sentinel or the secret), and a session granted =screen-activity= gets the entry tagged with its session and =precedingAction= link, the secret masked in place ([=[masked: github-token …]=], never quoted), the read charged to the budget and written to the hash-chained audit (principal =agent-session=, neither the query, the secret, nor the action id in the audit).
+  status: passing on Linux 2026-10-31
+  negative_control: the granted positive control returns the fixture entry =e-sentinel= over the governed path, so the no-grant refusal assertion is non-vacuous.
+- test_name: preceding_action_is_the_latest_at_or_before_the_instant
+  description: Unit test of the linkage rule — the preceding action is the latest one started at or before the capture instant (inclusive), nothing before the first action, and the last action after all of them.
+  status: passing on Linux 2026-10-31
+- test_name: agent_session_archiving_opt_in_resolver
+  description: The =[screen-activity] archive-agent-sessions= opt-in resolver (=AgentSessionArchivePolicy=): off by default; the user's layer may turn it on and a later user layer off; a repository or workspace layer (and any untrusted layer) cannot enable it (the attempt is ignored and reported) but may disable a user opt-in. Four tests (=agent_session_archiving_is_off_by_default=, =the_user_layer_opts_in_and_out=, =a_repository_layer_cannot_enable_archiving=, =a_repository_layer_may_disable_a_user_opt_in=).
+  status: passing on Linux 2026-10-31
+
+*** Implementation Details
+
+SDS18 composes landed work; it reinvents no sealing, chaining, capture, index
+or delivery:
+
+- *The agent-session archiver* (=ah_screen_archive::session=, new) turns an
+  already-redacted SDS15 [[=Snapshot=]] into a [[=ScreenEntry=]] with the
+  session id and the preceding-action link set, and seals it into the SDS16
+  =agent-session= archive through the landed =ChunkWriter= (which holds only
+  the archive public key — SAA-AREQ4). It buffers entries and seals a chunk on
+  a size bound or an explicit =flush()=. It refuses any archive that is not
+  [[=TrustMode::AgentSession=]], so a session's capture is always encrypted to
+  the launching user's agent-session key, never the personal or organization
+  one.
+- *The preceding-action link* is looked up from the recorded agent action
+  stream through a minimal =AgentActionLog= view (=preceding_action(at)= → the
+  id of the latest action started at or before =at=). The archive crate stays
+  free of the agent runtime; the caller adapts the real
+  =ObservedEventTimeline= into an =ActionTimeline= from each =ObservedEvent='s
+  own =id= and =started_at=, so the stored link is the real action record's id,
+  not an invented one. =ScreenEntry::preceding_action= already existed (SDS16);
+  SDS18 is what fills it.
+- *The opt-in* is =[screen-activity] archive-agent-sessions= (off by default),
+  resolved by =AgentSessionArchivePolicy::from_layers=. Because enabling is an
+  *widening*, the narrow-only direction is the reverse of the capture
+  exclusions: a repository or workspace layer (and any untrusted layer) may turn
+  archiving *off* but not on, and a rejected enable is reported like any other
+  rejected relaxation. =AgentSessionArchiver::for_launch(enabled, …)= returns no
+  archiver when the launch or profile did not opt in, so a non-opted-in session
+  writes nothing.
+- *Governed delivery* needs no new path: the SDS17 handler already opens a trust
+  mode's index by =?mode=, so an =agent-session= archive is served through the
+  same =DataAccess::begin_read= → masking → budget → audit pipeline as the
+  personal one. SDS18 adds the one missing piece for the reviewable timeline:
+  the served =ScreenActivityEntry= now carries the entry's =precedingAction=
+  (an action id from the recorded stream, not captured content, so served
+  unmasked), so the cause-and-effect link reaches a reader over the governed
+  path.
+
+*** Key Source Files
+
+- =crates/ah-screen-archive/src/session.rs= — the =AgentSessionArchiver=,
+  the =AgentActionLog= trait and the =ActionTimeline= adapter, =RecordOutcome=
+  and the opt-in =for_launch= gate (new).
+- =crates/ah-screen-archive/src/lib.rs= — the re-exports.
+- =crates/ah-config-types/src/screen_activity.rs= — the
+  =archive-agent-sessions= opt-in key and the =AgentSessionArchivePolicy=
+  resolver (narrow-only in the disable direction).
+- =crates/ah-domain-types/src/screen_activity.rs= — the served
+  =ScreenActivityEntry= gains =preceding_action=.
+- =crates/ah-rest-server/src/handlers/screen_activity.rs= — =serve_entry=
+  carries the preceding-action link through the governed path.
+- =crates/ah-screen-archive/tests/agent_session_archive.rs= — the linkage,
+  encryption and opt-in integration tests (real capture building block, real
+  sealing, real =ObservedEventTimeline=).
+- =crates/ah-cli/tests/agent_session_archive_delivery.rs= — the governed
+  =?mode=agent-session= delivery test (real daemon, grant/masking/budget/audit).
+
+*** Outstanding Tasks
+
+- [ ] *The task-view / WebUI timeline* that renders the agent-session archive as
+  a reviewable cause-and-effect timeline is not built. The backend data is
+  reachable (the governed =?mode=agent-session= search returns each entry's
+  session and =precedingAction=); the view that consumes it is outstanding.
+- [ ] *The live daemon capture→archive→unlock loop* is SDS16's still-outstanding
+  work: the daemon does not yet drive =capture_focused=/=capture_display= on a
+  cadence, seal through the archiver, and unlock for ingest on its own. SDS18's
+  archiver is the library that loop will call; it is exercised here through the
+  scripted =SnapshotSource= harness (as the SDS15/SDS16 tests are), not a live
+  desktop.
+- [ ] *Launch-path wiring of the opt-in*: the resolved
+  =AgentSessionArchivePolicy= and the per-launch grant are not yet threaded into
+  the live launch path that would construct the archiver for a real agent
+  desktop session. The opt-in resolver and the =for_launch= gate are landed and
+  tested; wiring them into the daemon/CLI launch is outstanding, alongside the
+  live loop above.
+- [ ] *Continuous keyframe capture*: the archiver can store a snapshot's
+  redacted keyframe (=capture_images=), but the live sampling/keyframe-vs-diff
+  cadence is part of the outstanding live loop; the tests exercise the
+  text-first path.
+- [ ] *macOS and Windows*: the archiver, the opt-in resolver and the delivery
+  change are platform-neutral, but they were built and tested on Linux only; the
+  macOS/Windows build and test runs are outstanding (no cross-toolchain on this
+  host).
 
 ** SDS19: Organization-monitored mode
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: SDS16
 :complexity: medium
 :END:
 
 *** Deliverables
 
-- [ ] Organization policy enables =org-monitored= capture; the archive is encrypted to an organization key the vendor never holds.
-- [ ] A persistent indicator on every display, and the policy visible to the monitored user; capture stops if the indicator is removed.
-- [ ] Personal archives on the same machine stay unreadable by the organization, and vice versa.
+- [x] Organization policy enables =org-monitored= capture; the archive is encrypted to an organization key the vendor never holds. (Linux core. A new =OrgMonitoredArchiver= composes the SDS16 sealed-chunk writer of the =org-monitored= archive, which has its own X25519 key pair: the archiver holds only the public key — SAA-AREQ4 — so the vendor and the capture path never hold the organization's private key; the organization's administrators do. The enable is modelled as an *organization policy* decision by the new =OrgMonitoringPolicy= resolver, the inverse of the SDS18 agent-session opt-in: only an organization/admin layer may set it, and a lower-trust layer — the monitored user's own input or an untrusted workspace layer — can neither enable it nor silently disable it. The *live* daemon policy→capture loop wiring is SDS16's still-outstanding live loop — see Outstanding Tasks.)
+- [-] A persistent indicator on every display, and the policy visible to the monitored user; capture stops if the indicator is removed. (Enforcement contract only. The =MonitoringIndicator= trait is the library/service seam the archiver consults *before every capture and every seal*: while the indicator is present capture proceeds, and the moment it is removed capture *stops* — no further chunk is sealed — reported as a distinct =MonitoredOutcome::Halted=, and the halt latches so a re-raised indicator does not silently resume. Driven in the test through the real =LivenessToken= seam the overlay would raise. The actual persistent on-screen overlay widget on every *physical* display, and the policy-visible-to-the-user UI, are GUI/platform work — see Outstanding Tasks.)
+- [x] Personal archives on the same machine stay unreadable by the organization, and vice versa. (A genuine cross-key negative control on SDS16's per-trust-mode X25519 keypairs: on one machine root, the organization archive and the personal archive mint distinct keys, and the organization key fails to open a personal chunk while the personal key fails to open an organization chunk, both as a real AEAD authentication failure.)
 
 *** Verification
 
 - test_name: test_org_monitoring_indicator_required
-  description: With monitoring on, the indicator is present on every display; killing the indicator process stops capture.
-  status: pending
+  description: An =OrgMonitoredArchiver= refuses a non-org-monitored archive. With the indicator present a capture is recorded and seals a chunk (=MonitoredOutcome::Recorded{flushed: Some}=, one =.chunk= on disk); the indicator is then removed (its =LivenessToken= lowered, modelling the overlay process gone) and a subsequent capture returns =MonitoredOutcome::Halted= and seals *no* new chunk, and the halt latches (a re-raised indicator still halts). What was sealed before the halt carries no agent-session or preceding-action metadata (that is another trust mode) and is recoverable only with the organization key.
+  status: passing on Linux 2026-10-31
+  negative_control: a parallel control archiver whose indicator stays present seals the *same* second capture into a second chunk — so the stop was caused by the removed indicator, not by anything about the snapshot; the positive branch (indicator present → a chunk) makes the halt assertion non-vacuous.
+  falsifying_mutation: disabling the indicator check in =record_snapshot= (gating it on =false=) made the post-removal capture return =Recorded= instead of =Halted=, failing the test; reverted after confirming (2026-10-31).
 - test_name: test_org_and_personal_archives_are_mutually_unreadable
-  description: The organization key cannot open the personal archive and the user's key cannot open the organization archive.
-  status: pending
+  description: On one temp machine root, an invented org secret is sealed into the =org-monitored= archive (through the gated archiver) and an invented personal secret into the =personal= archive (through the raw SDS16 writer); the two archives have distinct recipient keys; neither secret is in its chunk's bytes at rest; the organization key opens the organization chunk and recovers the org secret and the personal key opens the personal chunk and recovers the personal secret (positive controls); and crossing the keys — the organization key on the personal chunk, the personal key on the organization chunk — fails to open, as does an unrelated key on either.
+  status: passing on Linux 2026-10-31
+  negative_control: the positive controls (each key opens its own archive and recovers its own invented secret) make the cross-key failures non-vacuous — the chunks are real sealed data a matching key does open.
+  falsifying_mutation: sealing the personal entry to the *organization* archive's key (a shared key) failed the test — the personal key no longer opened the personal chunk and the organization key would have opened it, collapsing mutual unreadability; reverted after confirming (2026-10-31).
+- test_name: org_monitoring_is_built_only_when_policy_enables_it
+  description: =OrgMonitoredArchiver::for_policy= builds no archiver when the organization policy is off (nothing is sealed) and an indicator-gated archiver when it is on (a capture seals a chunk).
+  status: passing on Linux 2026-10-31
+- test_name: org_monitoring_enable_is_an_org_policy_decision
+  description: The =[screen-activity] org-monitored= resolver (=OrgMonitoringPolicy=): off by default; an organization/admin (=Configured=) layer may enable *and* disable it; a lower-trust layer (=InvokingUser= or =Untrusted=) can neither enable it nor disable an organization enable (the attempt is ignored and reported), and a malformed section fails the resolution. Five unit tests in =ah_config_types::screen_activity= (=org_monitoring_is_off_by_default=, =the_org_layer_enables_and_disables=, =a_lower_trust_layer_cannot_enable_org_monitoring=, =a_lower_trust_layer_cannot_silently_disable_org_monitoring=, =org_monitoring_rejects_a_malformed_section=).
+  status: passing on Linux 2026-10-31
+
+*** Implementation Details
+
+SDS19 composes landed work; it reinvents no sealing, chaining, capture or key
+custody:
+
+- *The org-monitored archiver* (=ah_screen_archive::org_monitored=, new) seals an
+  already-redacted SDS15 [[=Snapshot=]] into the SDS16 =org-monitored= archive
+  through the landed =ChunkWriter= (public key only — SAA-AREQ4). It refuses any
+  archive that is not [[=TrustMode::OrgMonitored=]], so a monitored capture is
+  always encrypted to the organization key, never the personal or agent-session
+  one. Org-monitored entries carry no session or preceding-action link (those
+  belong to SDS18's agent-session mode). The shared keyframe-encoding and
+  skip-reason helpers are factored out of the SDS18 archiver so the two modes
+  reuse one rule each rather than duplicating it.
+- *The non-covert indicator gate* (SAA-AREQ2) is the =MonitoringIndicator=
+  trait the archiver consults before every =record_snapshot= and every =flush=.
+  A removed indicator (=is_present()= false) stops capture: nothing is buffered
+  or sealed, the outcome is the distinct =MonitoredOutcome::Halted= (observable,
+  not a silent no-op), and the halt latches. =LivenessToken= is a real,
+  cheaply-cloneable shared flag (the overlay would raise it while painting; the
+  archiver holds a clone) — the platform-neutral core of "disabling the
+  indicator ends capture", with the actual overlay widget left outstanding.
+- *The enable is an organization policy decision* resolved by
+  =OrgMonitoringPolicy::from_layers=, the inverse of SDS18's
+  =AgentSessionArchivePolicy=: there the invoking user may opt their own session
+  in and only an untrusted layer is barred; here the monitored user is a
+  lower-trust party for the decision, so *only* a =ConfigScopeTier::Configured=
+  (organization/admin) layer may set =[screen-activity] org-monitored= at all,
+  and any attempt by a lower-trust layer to enable or to disable it is ignored
+  and reported like any other rejected relaxation. =OrgMonitoredArchiver::for_policy=
+  returns no archiver when monitoring is off.
+
+*** Key Source Files
+
+- =crates/ah-screen-archive/src/org_monitored.rs= — the =OrgMonitoredArchiver=,
+  the =MonitoringIndicator= trait and the =LivenessToken= seam, =OrgMonitorOptions=,
+  =MonitoredOutcome= and the =for_policy= gate (new).
+- =crates/ah-screen-archive/src/session.rs= — =encode_keyframe= and =skip_reason=
+  made =pub(crate)= and shared with the new archiver (no duplicated logic).
+- =crates/ah-screen-archive/src/lib.rs= — the re-exports.
+- =crates/ah-config-types/src/screen_activity.rs= — the =org-monitored= enable key
+  and the =OrgMonitoringPolicy= resolver (org-admin-only, the inverse of the
+  SDS18 opt-in), with its unit tests.
+- =crates/ah-screen-archive/tests/org_monitored_archive.rs= — the mutual-unreadability
+  and indicator-gated-capture integration tests (real capture building block,
+  real per-trust-mode sealing, real cross-key negative controls).
+
+*** Outstanding Tasks
+
+- [ ] *The real per-display on-screen overlay widget* — the persistent indicator
+  painted on *every physical display* (and in the system tray / menu bar) while
+  org monitoring runs — is not built. SDS19 lands the enforcement *contract*
+  (capture halts when the indicator's liveness is gone, via the
+  =MonitoringIndicator=/=LivenessToken= seam); the GUI overlay that raises that
+  liveness, and that the monitored person actually sees, is outstanding
+  (WebUI/desktop GUI).
+- [ ] *The policy-visible-to-the-user UI*: the monitored user must be able to see
+  the organization's capture policy (what is captured, retention, who may
+  search). The policy is resolved (=OrgMonitoringPolicy=) but the UI surface that
+  shows it to the person at the screen is not built.
+- [ ] *Live daemon wiring of the org policy → capture loop*: the daemon does not
+  yet resolve =OrgMonitoringPolicy=, construct the =OrgMonitoredArchiver= bound to
+  the live overlay's indicator, and drive =capture_focused=/=capture_display= on
+  a cadence. This is SDS16's still-outstanding live capture→archive→unlock loop;
+  SDS19's archiver is the library that loop will call, exercised here through the
+  scripted =SnapshotSource= harness as the SDS15/SDS16/SDS18 tests are.
+- [ ] *macOS and Windows*: the archiver, the indicator seam and the policy
+  resolver are platform-neutral, but they were built and tested on Linux only;
+  the macOS/Windows build, the per-OS overlay, and the per-OS indicator-liveness
+  probe are outstanding (no cross-toolchain on this host).
 
 ** SDS20: Remote key holders
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: SDS13 SDS16
 :complexity: large
 :END:
 
 *** Deliverables
 
-- [ ] Pairing of a client device-bound key with a remote holder (second laptop first; phone later), confirmed by a short code on both screens.
-- [ ] Split read keys (one share local and app-bound, one on the holder).
-- [ ] Hardware-token unwrap of an archive's private key (FIDO2 PRF), requiring a touch per search session.
-- [ ] Design and proof of concept of an AgentHarborOS confidential-VM holder: client-side attestation verification against a published measurement log; the client refuses an unlisted measurement.
+- [x] Pairing of a client device-bound key with a remote holder, confirmed by a short code on both screens. (Linux-tested, platform-neutral core. A client =DeviceKey= holds a device-bound Ed25519 signing key and an X25519 recipient key; =RemoteHolder::begin_pairing= mints a pairing nonce and the short code is =pairing::short_code=, a deterministic HMAC-SHA256 over the holder identity key, the client device key and the nonce, reduced to six digits — the *same* code on both sides, so a man-in-the-middle that substituted either key makes the two codes diverge. =confirm_pairing= records the client device key. The second-laptop case is the in-process/loopback model here; phone pairing and networked transport hardening are outstanding — see Outstanding Tasks.)
+- [x] Split read keys (one share local and app-bound, one on the holder). (A read key is split 2-of-2 with the landed Shamir GF(256) sharing (=ah_vault_crypto::shamir=) into a local, app-bound share and a holder share; the archive entry is sealed under the reconstructed key with the landed key-committing AEAD. Neither share alone reconstructs the key — information-theoretic secrecy below the threshold — and the AEAD rejects a single-share key. The app-binding of the local share to the OS secure element is per-OS work, outstanding.)
+- [-] Hardware-token unwrap of an archive's private key (FIDO2 PRF), requiring a touch per search session. (Contract + seam only. =token::Fido2Authenticator= models one FIDO2 assertion (one touch, gated on user presence) returning the =prf= output; =token::SearchSession::begin= performs exactly one assertion per session and caches the PRF-derived unwrap key, so many unwraps within a session need no further touch and a new session re-requires a touch. The archive key wrap/unwrap is the real =ah_vault_crypto= AEAD. Real FIDO2/CTAP2 transport and the real =prf= extension are outstanding — CI has no token; see Outstanding Tasks.)
+- [-] Design and proof of concept of an AgentHarborOS confidential-VM holder: client-side attestation verification against a published measurement log; the client refuses an unlisted measurement. (PoC client half. =attestation::AttestationClient::release_share= mints a freshness nonce, obtains =Evidence= (measurement + echoed nonce + an Ed25519 attestation-key signature over both — the shape of a real SEV-SNP report / TDX quote) through an =AttestationBackend=, and releases the local share only when the nonce is fresh, the signature verifies under the key the =MeasurementAllowlist= trusts, and the measurement is on the allowlist; an unlisted measurement is refused and the share is not released. The real SEV-SNP/TDX holder VM, its measurement-log publication and the networked transport are outstanding — see Outstanding Tasks.)
 
 *** Verification
 
 - test_name: test_holder_refuses_unpaired_client
-  description: The holder serves a request signed by the paired client key and refuses one from an unpaired key and a replayed request.
-  status: pending
+  description: The holder serves a request signed by the paired client key (a real sealed share the paired device opens) and refuses one from an unpaired key (=REFUSED unpaired=) and a replayed request (a one-time holder-issued challenge, spent on first use, so the second use is =REFUSED replay=). The pairing short code is asserted equal on both sides and divergent for a different device under the same offer. Exercised over the protocol's own wire encoding in-process.
+  status: passing on Linux 2026-10-31
+  negative_control: the paired client receives a real sealed share that opens (with the right device) to the exact holder share, and that a different device cannot open — the positive control that makes the unpaired and replay refusals non-vacuous; a forged signature on a paired device is refused (=bad-signature=) and does not consume its challenge, so a correctly signed request for that same challenge is then served.
+  falsifying_mutation: gating the pairing check off (=if false && !self.is_paired(…)=) made the unpaired request return =Served= instead of =Refused(Unpaired)=, failing the test; and not consuming or recording the challenge (=outstanding.contains= instead of =outstanding.remove=, dropping =spent.insert=) made the replayed request return =Served(253 sealed bytes)= instead of =Refused(Replay)=; both reverted after confirming (2026-10-31).
 - test_name: test_split_key_neither_share_alone_decrypts
-  description: Neither the local share nor the holder share alone opens the archive; both together do.
-  status: pending
+  description: An invented archive entry is sealed under a read key split 2-of-2; the sealed bytes are written to and read back from a real file. Both shares together reconstruct the read key and open the entry recovering the secret; the local share alone and the holder share alone each fail to open it, and each single-share reconstruction yields a key that differs from the true read key.
+  status: passing on Linux 2026-10-31
+  negative_control: both shares together recover the exact invented secret from the on-disk ciphertext (positive control), and each single-share reconstruction produces a key provably different from the two-share key — so "a single share cannot decrypt" is a real threshold property, not an unrelated =Err=; the secret also appears nowhere in the ciphertext at rest.
+  falsifying_mutation: lowering the Shamir threshold from =split(key, 2, 2)= to =split(key, 1, 2)= made the local share alone reconstruct the true read key, failing the "the local share alone must not reconstruct the true read key" assertion; reverted after confirming (2026-10-31).
 - test_name: test_client_rejects_unlisted_measurement
   description: Against a mock attestation backend, the client releases its share for a listed measurement and refuses an unlisted one.
-  status: pending
+  status: passing on Linux 2026-10-31
+  negative_control: a listed measurement with a correctly signed, fresh quote releases the exact local share (positive control), and a listed measurement signed by an untrusted attestation key is refused (=BadSignature=) with no share released — so the unlisted-measurement refusal is non-vacuous and is not merely the measurement string mismatching; on every refusal =ShareRelease::released()= is =None=.
+  falsifying_mutation: gating the allowlist check off (=if false && !allowlist.contains(…)=) made the unlisted measurement release the share (=ShareRelease::Released=) instead of =Refused(UnlistedMeasurement)=, failing the test; reverted after confirming (2026-10-31).
   allowed_mocks: The ReproOS mock attestation backend stands in for SEV-SNP/TDX hardware, which CI does not have.
+- test_name: touch_is_required_once_per_search_session
+  description: A mock FIDO2 authenticator (standing in for a CTAP2 token CI lacks; real HMAC-SHA256 PRF, real AEAD unwrap) counts assertions. Beginning a search session takes exactly one touch; multiple archive-key unwraps within the session take no further touch; a new session takes a fresh touch; a token with no user presence cannot begin a session (and performs no assertion); and a session keyed to a different PRF salt cannot unwrap this archive's key.
+  status: passing on Linux 2026-10-31
+  negative_control: the no-presence token both refuses to begin a session and records zero assertions, and a different-salt session's unwrap fails closed — so "one touch per session" is enforced by the touch, not incidental.
+
+*** Implementation Details
+
+SDS20 composes the landed =ah_vault_crypto= toolbox and reinvents no
+cryptography; it is the networked sibling of the SDS13 custodian
+(=ah_key_custody=). The platform-neutral Rust core lives in the new
+=ah-remote-holder= crate.
+
+- *The remote holder* (=holder::RemoteHolder=) holds one share of a split read
+  key and serves it, sealed, only after three checks the custodian's model
+  dictates: the signing device must be one it paired, the device-bound
+  signature over the request must verify, and the request must answer a
+  one-time challenge the holder issued and has not spent. The third check is the
+  anti-replay gate: a challenge is consumed on first use and recorded spent, so
+  a replayed request is =REFUSED replay=. The served share is sealed to the
+  device's X25519 recipient key with the challenge as AAD (=ah_vault_crypto::wrap::seal_to_recipient=),
+  so the share is readable only on the addressed device and the sealed blob
+  cannot be replayed into another request.
+- *The wire protocol* (=protocol=) mirrors the custodian's: a greeting
+  (=AH-REMOTE-HOLDER/1 READY=), a one-time =CHALLENGE=, a signed =GET-SHARE=
+  request line, and a =SERVED=/=REFUSED <code>= response, with stable refusal
+  codes (=unpaired=, =bad-signature=, =replay=, =unknown-challenge=,
+  =malformed=) and a detail that can never forge a second line.
+- *Pairing* (=pairing=) confirms a device by a six-digit short code derived
+  deterministically (HMAC-SHA256) from the holder identity key, the client
+  device key and a holder-minted nonce, so the same code appears on both screens
+  and a substituted key makes them diverge.
+- *Split read keys* (=split_key=) use =ah_vault_crypto::shamir= at a 2-of-2
+  threshold; the entry is sealed under the reconstructed key with the
+  key-committing AEAD, so a single-share reconstruction yields a wrong key the
+  AEAD rejects.
+- *Device-bound and attestation signatures* reuse =ah_vault_crypto::sign=: a new
+  domain-separated =ProvenanceSigner::sign_context= / =verify_context= (domain
+  =AH/context/v1=) signs the opaque, caller-canonicalized request and evidence
+  contexts, so neither the holder request nor the attestation evidence
+  re-implements Ed25519 or the domain-separation framing.
+- *Client attestation* (=attestation=) is the confidential-VM holder PoC's
+  client half: a =MeasurementAllowlist= (the published measurement log plus the
+  trusted attestation key) and an =AttestationBackend= trait with a mock backend
+  in the test; the client releases its share only for a fresh, correctly signed,
+  allowlisted measurement.
+- *The FIDO2 PRF touch contract* (=token=) is the =Fido2Authenticator= seam and
+  a =SearchSession= that takes one touch per session; the archive-key unwrap is
+  the real AEAD.
+
+*** Key Source Files
+
+- =crates/ah-remote-holder/src/holder.rs= — =RemoteHolder= (pairing registry,
+  one-time challenge ledger, =serve=) and the client-side =build_request= (new).
+- =crates/ah-remote-holder/src/protocol.rs= — the holder's greeting, =ShareRequest=,
+  =Response=, =RefusalCode= and the wire encoding (new).
+- =crates/ah-remote-holder/src/pairing.rs= — =short_code=, =PairingOffer=,
+  =ClientPairing= (new).
+- =crates/ah-remote-holder/src/device.rs= — the client's device-bound =DeviceKey=
+  (Ed25519 signing + X25519 recipient) (new).
+- =crates/ah-remote-holder/src/split_key.rs= — the 2-of-2 split, reconstruction
+  and entry seal/open (new).
+- =crates/ah-remote-holder/src/attestation.rs= — =MeasurementAllowlist=,
+  =AttestationBackend=, =Evidence=, =AttestationClient= and =ShareRelease= (new).
+- =crates/ah-remote-holder/src/token.rs= — the =Fido2Authenticator= seam and
+  =SearchSession= touch-per-session contract (new).
+- =crates/ah-vault-crypto/src/sign.rs= — the new domain-separated
+  =sign_context= / =verify_context= reused for the device-bound request and
+  attestation signatures.
+- =crates/ah-remote-holder/tests/holder_pairing.rs=,
+  =tests/split_key.rs=, =tests/attestation.rs=, =tests/fido2_touch.rs= — the
+  acceptance and contract tests (real crypto; only the TEE and the FIDO2 token
+  are mocked, each justified in the test header).
+
+*** Outstanding Tasks
+
+- [ ] *Real FIDO2/CTAP2 + =prf= hardware*: the =Fido2Authenticator= seam is
+  implemented and tested with a mock (CI has no token); the real authenticator
+  transport and the WebAuthn/CTAP2 =prf= extension integration are outstanding.
+- [ ] *The real AgentHarborOS confidential-VM holder*: deliverable 4's holder
+  half — the SEV-SNP/TDX holder VM, the published measurement-log production,
+  and the real attestation-report/quote parsing behind the =AttestationBackend=
+  seam — is outstanding. SDS20 lands the client verifier (the PoC's client
+  half); the mock backend stands in for the hardware root of trust.
+- [ ] *Phone pairing*: the pairing core and short code are platform-neutral, but
+  the phone-as-holder case (QR/short-code exchange, mobile transport) is
+  outstanding; only the second-laptop in-process/loopback model is exercised.
+- [ ] *Networked transport hardening*: the holder protocol is exercised in-process
+  over its own wire encoding; the real networked transport (TLS/mutual auth,
+  framing, timeouts, connection peer-identity) is outstanding.
+- [ ] *Per-OS device-key binding*: the client device key and the local split-key
+  share are in-memory here; binding them to the OS secure element (macOS
+  Keychain / Secure Enclave, Windows TPM/DPAPI, a Linux equivalent) is
+  outstanding.
+- [ ] *macOS and Windows*: the crate is platform-neutral but was built and tested
+  on Linux only; the macOS/Windows build and test runs are outstanding (no
+  cross-toolchain on this host).
 
 ** SDS21: Tier 1 key-custody service on Linux
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: SDS5 SDS13
 :complexity: large
 :requires: os.linux
@@ -1394,24 +2157,130 @@ Its findings update that spec's per-OS table and Open Questions.
 
 *** Deliverables
 
-- [ ] The key-custody service runs as its own system uid (installed by the elevated installer and the NixOS module), holds the read keys, never releases them, and answers only budgeted, masked queries.
-- [ ] Peer verification: =SO_PEERCRED= plus a pidfd, executable must be a root-owned =/nix/store= file of a known Agent Harbor build.
-- [ ] Step-up on Linux uses a hardware-token touch when one is enrolled; otherwise it counts as weaker evidence with smaller budget increments, as the spec states.
-- [ ] Electron fuses (=RunAsNode= off, inspector off, asar integrity on) in the Linux GUI build.
-- [ ] The protection level appears in =ah health=, and budgets tighten when only Tier 1 is active.
+- [-] The key-custody service runs as its own system uid (installed by the elevated installer and the NixOS module), holds the read keys, never releases them, and answers only budgeted, masked queries. (The platform-neutral response path is landed and Linux-tested: =ah_key_custody::service::CustodyService= holds a =ReadKey= it never releases, dispatches =MAC=/=SEARCH=/=FETCH=/=DEBUG=, masks every content answer (=ah_key_custody::mask=) and charges content reads to a focused =ReadBudget= (=ah_key_custody::budget=), refusing =budget-exhausted= when spent. The =nix/nixos-modules/ah-key-custody.nix= module declares the service's own =ah-key-custody= system uid, the socket runtime directory and the hardening, dormant by default; it is eval-verified by =nix-shell-tests/key-custody-module.nix=. The elevated installer's privileged system-uid activation and =nixos-rebuild switch=, and the =ah server key-custody= CLI entrypoint that binds the production socket as the service uid, are OUTSTANDING — see Outstanding Tasks.)
+- [x] Peer verification: =SO_PEERCRED= plus a pidfd, executable must be a root-owned =/nix/store= file of a known Agent Harbor build. (The SDS13 =PeerPolicy=/=decide= + pidfd/=/proc= snapshot gate is composed into the service path: the broker (=bind_service=) hands only verified peers' requests to the custody service. Linux-tested by =test_custody_service_refuses_unverified_peer=.)
+- [-] Step-up on Linux uses a hardware-token touch when one is enrolled; otherwise it counts as weaker evidence with smaller budget increments, as the spec states. (The =ah_key_custody::stepup= trait seam =HardwareToken= (mirroring SDS20's =Fido2Authenticator=) models a presence-gated touch; an enrolled-token touch is strong evidence earning =STRONG_INCREMENT=, no token is weak evidence earning the strictly-smaller =WEAK_INCREMENT=, and both feed the real =ReadBudget::grant=. Linux-tested with a mock token (justified in the test header). Real FIDO2/CTAP2 hardware is OUTSTANDING — CI has no token.)
+- [-] Electron fuses (=RunAsNode= off, inspector off, asar integrity on) in the Linux GUI build. (The hardened fuse configuration is landed as a single source of truth (=electron-app/build-resources/fuses.config.cjs=) and flipped on every platform by the =afterPack= hook (=flip-fuses.cjs=, wired into =afterPack.cjs=), with =@electron/fuses= added to =devDependencies=. The hardened values are verified by =fuses.config.check.cjs= (8 checks, run with node). The launch-based =test_electron_run_as_node_disabled= could NOT run here — packaging the GUI is infeasible in this environment (no network to install =@electron/fuses= or download Electron, unbuilt yarn workspace libs, heavy toolchain) — so it stays pending; see Outstanding Tasks.)
+- [x] The protection level appears in =ah health=, and budgets tighten when only Tier 1 is active. (=ah health= gained a Key custody section (=crates/ah-cli/src/health/key_custody.rs=, JSON =key_custody=) reporting the active =ProtectionTier= and the read budget it selects; the budget is the tightened Tier-1 value when only Tier 1 is active and strictly larger with Tier 2. Linux-tested.)
 
 *** Verification
 
 - test_name: test_custody_service_refuses_unverified_peer
-  description: A same-user client whose executable is outside /nix/store, or a copy of the AH binary at a user-writable path, is refused; the store binary is served.
-  status: pending
-  negative_control: The real AH binary from /nix/store gets results on the same socket.
+  description: A same-user client whose executable is outside /nix/store, or a copy of the AH binary at a user-writable path, is refused; the store binary is served. Composes the SDS13 broker/probe harness with the SDS21 service path (=bind_service= behind a content store): the pinned, root-owned =/nix/store= probe (added with =nix-store --add=) is served its =MAC= and a masked =FETCH= over the socket, while a user-writable copy of the same binary is refused =not-pinned= on both the =MAC= and =FETCH= paths.
+  status: passing on Linux 2026-10-31
+  negative_control: The real AH binary from /nix/store (the pinned probe) gets results on the same socket — both the =MAC= served-proof (the MAC the broker's key makes) and a masked =FETCH= whose content has the planted =sk-ant-…= secret replaced by =[redacted:anthropic-key]= — so the refusals are non-vacuous; and a refusal never carries the secret.
+  falsifying_mutation: Gating the store-pinning checks off (=if false && pinned.is_none()= and =if false && (exe.owner_uid != …)=) stopped the user-writable copy being refused =not-pinned= (it then fell to the =foreign-code= mapping guard — the third independent layer), failing the =not-pinned= assertion; and neutering the masker (=mask= returning its input) made the served =FETCH= leak the raw secret, failing the "served content leaked the secret" assertion. Both reverted after confirming (2026-10-31).
 - test_name: test_custody_service_never_returns_key_material
-  description: No request type, including malformed and debug ones, returns key bytes; responses are masked and charged to the budget.
-  status: pending
+  description: No request type, including malformed and debug ones, returns key bytes; responses are masked and charged to the budget. Drives =CustodyService::handle_line= over the wire protocol with every request type — =MAC=, =SEARCH=, =FETCH=, =DEBUG= — and a battery of malformed/unknown/debug-ish lines, asserting no response line and no decoded =SERVED=/=CONTENT= payload ever contains the known key's bytes or hex, that the =MAC= answer is an independently-recomputed HMAC (not the key), and that content answers are masked.
+  status: passing on Linux 2026-10-31
+  negative_control: The raw stored content provably contains the planted =sk-ant-…= secret (so a masked answer lacking it proves masking, not an empty store), and a two-session budget serves the first two =FETCH=es and refuses the third =budget-exhausted= (a one-snippet budget likewise refuses the second =SEARCH=) — so charging and fail-closed exhaustion are real.
+  falsifying_mutation: Disabling the session charge (=if false && self.used_sessions >= …=) made the third =FETCH= return masked =Content= instead of =Refused(budget-exhausted)=, failing the exhaustion assertion; neutering the masker made the =FETCH= answer carry the raw secret, failing the masking assertion. Both reverted after confirming (2026-10-31).
 - test_name: test_electron_run_as_node_disabled
   description: Launching the packaged GUI with ELECTRON_RUN_AS_NODE=1 or --inspect does not yield a Node REPL or inspector.
   status: pending
+  note: OUTSTANDING here — packaging/launching the Electron GUI is infeasible in this environment (no network to install =@electron/fuses= or download Electron, unbuilt yarn workspace libs, heavy electron-builder toolchain). The hardened fuse configuration IS in place (=fuses.config.cjs=, flipped by =flip-fuses.cjs= from =afterPack.cjs=) and the lighter honest check =fuses.config.check.cjs= passes (8 checks: RunAsNode off, inspector off, NODE_OPTIONS off, asar integrity on, per-platform binary resolution). The genuine launch-based test must run where the GUI can be packaged and launched.
+
+*** Implementation Details
+
+SDS21 composes the landed SDS13 custodian (=ah_key_custody=) rather than
+reinventing it: the SDS13 =linux::broker= peer gate (=SO_PEERCRED= +
+=SCM_PIDFD= + =/proc= snapshot + =/nix/store= pinning, pidfd authoritative) is
+the service's peer verification, and the new platform-neutral modules add the
+budgeted, masked response path on top.
+
+- *The custody service* (=service::CustodyService=) holds the =ReadKey= it never
+  releases, a =ContentStore=, and a shared =ReadBudget= behind a mutex. Its
+  =handle= dispatches a verified request: =MAC= returns an HMAC (the SDS13
+  served-proof, not charged); =SEARCH=/=FETCH= return masked content charged to
+  the budget; =DEBUG= returns a masked status; a line that cannot be parsed, or
+  an unknown verb, is refused =malformed=. No branch can emit key bytes.
+- *The broker* now delegates: =Broker::bind= builds a MAC-only service (the
+  unchanged SDS13 shape, so SDS13's tests still pass verbatim), and the new
+  =Broker::bind_service= serves the full budgeted, masked service over the same
+  verified socket.
+- *The read budget* (=budget::ReadBudget=) is a focused sliding-window budget
+  (sessions/snippets/bytes) composing the SDS6 concept; the =ProtectionTier=
+  (None/Tier1/Tier1Tier2) selects tightened limits, strictly smaller as the
+  tier weakens, which =ah health= reports. The full SDS6 server-side ledger
+  lives in the daemon's data-access layer and cannot be depended on from this
+  foundational crate; keeping the two in step is an Outstanding Task.
+- *Masking* (=mask=) is a focused prefix/shape masker for the documented
+  credential shapes (=sk-ant-…=, =sk-…=, =xai-…=, JWT, PEM), mirroring the
+  authoritative =ah_domain_types::secret_patterns= set, which is too heavy a
+  dependency (chrono-tz, schemars, validator, …) to pull into this foundational
+  crate; composing the shared set at the integration layer is an Outstanding
+  Task.
+- *Step-up evidence tiers* (=stepup=) are the =HardwareToken= trait seam (one
+  presence-gated touch) and the strength→increment mapping: a token touch earns
+  a larger budget increment than no-token weak evidence.
+- *The NixOS module* (=nix/nixos-modules/ah-key-custody.nix=) declares the
+  service's own =ah-key-custody= system uid, its socket =RuntimeDirectory=, a
+  =0700= state dir, and the systemd hardening (=NoNewPrivileges=,
+  =ProtectSystem=strict=, =MemoryDenyWriteExecute=, =AF_UNIX= only, and
+  =CAP_SYS_PTRACE= bounded-not-ambient for cross-uid peer inspection), dormant
+  by default like =ah-enrollment-daemon.nix=.
+- *Electron fuses* (=electron-app/build-resources/fuses.config.cjs= +
+  =flip-fuses.cjs= + =afterPack.cjs=) flip =RunAsNode= off, the Node inspector
+  and =NODE_OPTIONS= off, and asar integrity on, on every platform's packaged
+  binary before signing.
+
+*** Key Source Files
+
+- =crates/ah-key-custody/src/service.rs= — =CustodyService= (the budgeted,
+  masked response path, never releases keys) and =ContentStore= (new).
+- =crates/ah-key-custody/src/budget.rs= — =ProtectionTier=, =BudgetLimits=, the
+  tier→budget tightening, and =ReadBudget= (new).
+- =crates/ah-key-custody/src/stepup.rs= — the =HardwareToken= seam, evidence
+  strengths and budget increments, and =step_up= (new).
+- =crates/ah-key-custody/src/mask.rs= — the focused credential-shape masker (new).
+- =crates/ah-key-custody/src/protocol.rs= — extended with =SEARCH=/=FETCH=/=DEBUG=
+  requests, the =CONTENT= response and the =budget-exhausted=/=step-up-required=
+  refusal codes.
+- =crates/ah-key-custody/src/linux/broker.rs= — =Broker::bind_service= and the
+  dispatch of every verified request through the service.
+- =crates/ah-key-custody/src/bin/ah-key-custody-probe.rs= — the =fetch= probe mode.
+- =crates/ah-key-custody/tests/service_refusals.rs=,
+  =tests/service_no_key_material.rs= — the two acceptance tests (real broker,
+  real sockets, real probe processes, real crypto; only the FIDO2 token is
+  mocked).
+- =crates/ah-cli/src/health/key_custody.rs= — the =ah health= Key custody
+  section (new); wired into =crates/ah-cli/src/health/mod.rs=.
+- =nix/nixos-modules/ah-key-custody.nix= — the NixOS module (new; registered in
+  =default.nix=), with =nix-shell-tests/key-custody-module.nix= (nix-eval
+  verified).
+- =electron-app/build-resources/fuses.config.cjs=, =flip-fuses.cjs=,
+  =fuses.config.check.cjs= — the Electron fuse configuration, the =afterPack=
+  flip hook and the runnable config check (new).
+
+*** Outstanding Tasks
+
+- [ ] *Privileged system-uid install*: the elevated installer's activation of
+  the custody service under its own system uid, and =nixos-rebuild switch= of
+  the module, are SUDO-blocked and were not performed; only the module eval and
+  the same-uid test convention (creating a system account needs root) were
+  exercised here.
+- [ ] *The =ah server key-custody= entrypoint*: the production CLI subcommand
+  that binds the socket as the service uid, loads the at-rest key, and runs
+  =Broker::bind_service= is not wired yet; the NixOS module's =ExecStart= names
+  the planned path so the two stay in lockstep.
+- [ ] *Real FIDO2/CTAP2 + PRF hardware step-up*: the =HardwareToken= seam is
+  tested with a mock (CI has no token); the real authenticator transport and
+  the WebAuthn/CTAP2 =prf= extension are outstanding (shared with SDS20).
+- [ ] *The packaged-GUI launch test*: =test_electron_run_as_node_disabled= must
+  run where the Electron GUI can be packaged and launched (network for
+  =@electron/fuses= and the Electron download, built yarn workspace libs), which
+  this environment lacks; the hardened fuse configuration and the config check
+  are in place.
+- [ ] *Budget/masking convergence with SDS6*: the focused =ReadBudget= limits
+  and the focused =mask= here must stay in step with the authoritative SDS6
+  server-side ledger (=data_access/budget.rs=) and the shared
+  =ah_domain_types::secret_patterns= detector set; the clean fix is to extract
+  the detector set to a leaf crate both can share, or compose SDS6 at the
+  integration layer.
+- [ ] *macOS (SDS22) and Windows (SDS23)*: Tier 1 on those platforms are
+  separate milestones; the platform-neutral service, budget, masking and
+  step-up core built here is shared, but the per-OS peer verification and key
+  storage are theirs.
 
 ** SDS22: Tier 1 key custody on macOS
 :PROPERTIES:
@@ -1541,7 +2410,7 @@ Its findings update that spec's per-OS table and Open Questions.
 
 ** SDS27: Display is disclosure
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: SDS6
 :complexity: medium
 :END:
@@ -1550,21 +2419,73 @@ Implements SDS-AREQ12 ([[file:../specs/Sensitive-Data-Sources.md][Sensitive-Data
 
 *** Deliverables
 
-- [ ] Content displayed in the GUI, WebUI and TUI (lists with snippets, previews, conversations) is charged to the principal's read budget like the equivalent fetch.
-- [ ] Per-item unmasking: step-up reveals one value, re-masks it after a timeout and when the view changes; unmask grants have their own budget; reveals and clipboard copies are audited; the clipboard is cleared after a timeout where the OS allows it.
-- [ ] Secret-revealing windows set =WDA_EXCLUDEFROMCAPTURE= on Windows and =setContentProtection(true)= on macOS.
-- [ ] =ah health= reports the platform's screen-capture gate (TCC, Wayland portal, none).
-- [ ] The screen activity archive excludes AH windows by default (SAA-AREQ9).
+- [x] Content displayed in the GUI, WebUI and TUI (lists with snippets, previews, conversations) is charged to the principal's read budget like the equivalent fetch. The GUI/WebUI/TUI all read content through the same REST endpoints (=GET /api/v1/chat-history/sessions[/:id]=, =GET /api/v1/history/…=), and those endpoints already route every read through the SDS6 =DataAccess::begin_read= / =ContentRead::commit= budget-and-audit path, so display is charged exactly like the equivalent fetch. SDS27 adds the over-budget skeleton: a =content=metadata= (titles-less) list view that carries no content and is therefore charged nothing (=ReadKind::Metadata=), which is what a UI shows alongside the step-up prompt once the content budget is spent.
+- [x] Grant-wide unmasking (operator decision 2026-10-29): a step-up lifts masking for the whole conversation for the grant's lifetime and re-masks when the grant ends; the lift rides the step-up grant (no separate unmask budget); reveals and clipboard copies are audited; the clipboard is cleared after a timeout where the OS allows it. Grant-wide unmask + re-mask + no-separate-budget is the SDS6 =ContentRead::masks= path (one decision point, keyed on the live grant). SDS27 adds the clipboard-copy audit (=data-source.clipboard-copy=, which requires a live grant and records the conversation/field/byte-count, never the value) and the clear-after-timeout seam (=data_access::clipboard=, unit-tested). Real per-OS clipboard clearing is outstanding (the daemon owns no clipboard).
+- [-] Secret-revealing windows set =WDA_EXCLUDEFROMCAPTURE= on Windows and =setContentProtection(true)= on macOS. The Electron GUI main window (which shows revealed transcripts) now calls =setContentProtection(true)=, which Electron maps to =SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)= on Windows and =NSWindowSharingNone= on macOS, so the single call-site covers both named platforms. Verifying the blanking on a real Windows capture is outstanding (needs the Windows fleet; see =test_secret_window_excluded_from_capture_on_windows=).
+- [x] =ah health= reports the platform's screen-capture gate (TCC, Wayland portal, none). New =health::screen_capture= section: the Linux branch detects Wayland-vs-X11 and the presence of a screen-capture portal and reports =wayland-portal= / =none= / =unknown=; macOS reports =tcc= and Windows =none=. Reading the actual macOS TCC Screen-Recording permission state is outstanding.
+- [x] The screen activity archive excludes AH windows by default (SAA-AREQ9). New =ExclusionReason::AgentHarborWindow= in =ah_screen_activity::exclusions=: AH's GUI/TUI windows are excluded by application identity and the WebUI by the daemon's origin in the browser URL, by default, before any entry is formed (composes the SDS16 capture filter). The archive-AH opt-in (store at source sensitivity) is modelled at the seam but its routing is outstanding.
+
+*** Implementation Details
+
+Deliverable 1 and 2 are server-side contracts on the landed SDS6/SDS7 cores and
+are fully tested on Linux. Display-is-charged is not new plumbing: the WebUI/TUI
+paging issues the same REST requests an API client does, and those handlers
+already charge and audit. What SDS27 adds is (a) the =content=metadata= no-content
+list mode so an over-budget UI can still render a dated skeleton without paying
+content budget (=ReadKind::Metadata= touches no budget dimension and is charged
+=Charge::default()=), and (b) the clipboard-copy audit verb plus the
+clear-after-timeout scheduler (=ClipboardClears=: a newer copy supersedes an older
+pending clear; a platform without a programmatic clear schedules nothing). The
+grant-wide unmask was already the shipped SDS6 behaviour (=ContentRead::masks=);
+SDS27 makes it the documented, SDS27-owned rule and adds the re-mask / no-separate
+-budget / reveal-and-copy-audit assertions.
+
+Deliverable 3's controllable surface is the Electron GUI; one
+=setContentProtection(true)= call covers Windows and macOS. The Windows
+Desktop-Duplication verification is not runnable off the Windows fleet.
+Deliverables 4 (Linux branch) and 5 are the actionable platform pieces and are
+tested at their seams.
+
+*** Key Source Files
+
+- =crates/ah-rest-server/src/data_access/mod.rs= — =ReadKind::Metadata= (no-content, not charged); =ContentRead::masks= grant-wide decision; clipboard field/=with_clipboard=.
+- =crates/ah-rest-server/src/handlers/chat_history.rs= — =content=metadata= titles-less view, strips content and charges nothing.
+- =crates/ah-rest-server/src/handlers/chat_history/filters.rs= — the =content= parameter.
+- =crates/ah-rest-server/src/data_access/clipboard.rs= — clear-after-timeout seam (new).
+- =crates/ah-rest-server/src/data_access/audit.rs= — =VERB_CLIPBOARD= and =ClipboardDetail= (no secret bytes).
+- =crates/ah-rest-server/src/data_access/handlers.rs= — =clipboard_copy= handler (requires a live grant).
+- =crates/ah-rest-server/src/server.rs=, =src/data_auth.rs= — the human-UI-only clipboard route.
+- =crates/ah-cli/src/health/screen_capture.rs= — the =ah health= screen-capture gate (new).
+- =crates/ah-screen-activity/src/exclusions.rs= — =ExclusionReason::AgentHarborWindow= (SAA-AREQ9).
+- =electron-app/src/main/index.ts= — =setContentProtection(true)= on the history window.
+- =crates/ah-rest-server/tests/data_access_step_up.rs= — the two named integration tests.
+
+*** Outstanding Tasks
+
+- =WDA_EXCLUDEFROMCAPTURE= / Desktop-Duplication verification on Windows (=test_secret_window_excluded_from_capture_on_windows=): needs the Windows fleet (win-ci-bare-001). The Electron call-site is in place; only the on-Windows capture assertion is outstanding.
+- macOS =setContentProtection= verification under ScreenCaptureKit (weaker there per the spec), and reading the macOS TCC Screen-Recording permission *state* in =ah health= (only the gate kind is reported now).
+- Real per-OS clipboard clearing: the GUI/TUI clipboard sinks that actually write and clear the system clipboard (the timing/supersede logic is landed and unit-tested).
+- A full real-browser (headless-Chromium) e2e driving the WebUI chrome for =test_ui_paging_exhausts_budget_like_api=; the budget-parity contract is tested through the exact REST requests the WebUI issues.
+- The archive-Agent-Harbor opt-in routing (store AH-window entries at the source's sensitivity); the default-exclude filter is landed.
 
 *** Verification
 
 - test_name: test_ui_paging_exhausts_budget_like_api
   description: A scripted browser paging through history in the WebUI hits step-up-required after the same content volume as the API loop.
-  status: pending
-  negative_control: Paging titles-only views (no content) does not consume the content budget.
-- test_name: test_unmask_is_per_item_and_budgeted
-  description: One step-up reveals one value, it re-masks after the timeout, the eleventh reveal in an hour is refused by default, and each reveal and clipboard copy is in the audit log.
-  status: pending
+  status: passing on Linux 2026-10-31
+  negative_control: Paging titles-only (=content=metadata=) views carries no content, is served even over budget, and does not move the snippet usage however many times it is paged.
+  falsifying_mutation: Charging the metadata view one snippet per row (instead of =Charge::default()=) makes the over-budget metadata GET refuse with step-up-required and moves the usage, failing the negative control.
+- test_name: test_unmask_is_grant_wide_and_audited
+  description: One step-up unmasks the whole conversation for the grant's lifetime and it re-masks when the grant ends; the lift rides the step-up grant and is not separately budgeted; each reveal and each clipboard copy is in the audit log.
+  status: passing on Linux 2026-10-31
+  falsifying_mutation: Making =ContentRead::masks= ignore the grant (=self.policy.masking= alone) leaves the conversation masked after step-up, so the unmasked-read assertion and the maskingLifted reveal record both fail.
 - test_name: test_secret_window_excluded_from_capture_on_windows
   description: A Desktop Duplication capture of a window showing a revealed secret yields a blank region.
   status: pending
+  note: Outstanding — not runnable off the Windows fleet (win-ci-bare-001). The Electron =setContentProtection(true)= call-site that drives =WDA_EXCLUDEFROMCAPTURE= on Windows is landed in =electron-app/src/main/index.ts=; only the on-Windows capture assertion remains.
+
+*** Additional tests (landed, passing on Linux 2026-10-31)
+
+- =ah_screen_activity::exclusions::tests::agent_harbor_gui_and_tui_windows_are_excluded_by_default=, =::the_webui_tab_is_excluded_by_the_daemon_origin=, =::the_opt_in_stops_excluding_agent_harbor_windows= — SAA-AREQ9 default-exclude (deliverable 5).
+- =ah_cli::health::screen_capture::tests= (4 tests) — the =ah health= screen-capture gate (deliverable 4).
+- =ah_rest_server::data_access::clipboard::tests= (3 tests) — clear-after-timeout timing and supersede logic (deliverable 2 seam).

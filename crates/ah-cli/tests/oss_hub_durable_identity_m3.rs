@@ -12,12 +12,12 @@
 //! Nothing is faked: the hub is a real `ah server start` **process** (REST +
 //! fleet QUIC over one SVID CA, API-key authenticated, file-backed SQLite), the
 //! executor a real `ah server enrollment-agent` **process** enrolled through
-//! the real `ah enroll install --bootstrap-token-file`. The hub is stopped and
+//! the real `ah login --bootstrap-token-file`. The hub is stopped and
 //! started three times on the same database and identity paths:
 //!
 //! 1. **Pre-M3 durable configuration** — `--server-identity files` with an
 //!    operator-provisioned CA pair (`--server-ca-cert/--server-ca-key`), the
-//!    shared `AH_API_KEY`, no token key. An operator mints a token, the
+//!    shared `AH_API_KEY`, no `--server-token-key`. An operator mints a token, the
 //!    executor redeems it and connects over mTLS.
 //! 2. **Upgrade to the M3 configuration** — the pre-M3 hub is stopped the way
 //!    systemd stops it (SIGTERM) and restarted in the default identity mode
@@ -118,7 +118,7 @@ fn mode(path: &Path) -> u32 {
     std::fs::metadata(path).map(|m| m.permissions().mode() & 0o777).unwrap_or(0)
 }
 
-/// Run `ah enroll install` for the executor from a token file.
+/// Run `ah login --bootstrap-token-file` for the executor from a token file.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 async fn test_oss_hub_restart_keeps_enrollments() -> Result<()> {
@@ -148,7 +148,9 @@ async fn test_oss_hub_restart_keeps_enrollments() -> Result<()> {
     ));
 
     // ------------------------------------------------------------------
-    // (1) Pre-M3 durable configuration: files mode, operator CA, no token key.
+    // (1) Pre-M3 durable configuration: files mode, operator CA, no
+    //     --server-token-key (the API-key hub provisions its default key under
+    //     its state directory, Self-Hosted-Fleet.md §3.3).
     // ------------------------------------------------------------------
     provision_operator_ca(&ca_cert, &ca_key)?;
     let (ca_cert_bytes, ca_key_bytes) = (std::fs::read(&ca_cert)?, std::fs::read(&ca_key)?);
@@ -201,8 +203,9 @@ async fn test_oss_hub_restart_keeps_enrollments() -> Result<()> {
     // (2) Upgrade to the M3 configuration: default mode, same CA paths, a
     //     token key generated on this first start.
     // ------------------------------------------------------------------
-    // An orderly stop (what systemd does on upgrade). The pre-M3 hub has a
-    // per-process QUIC stateless-reset key, so its successor cannot reset the
+    // An orderly stop (what systemd does on upgrade). The successor derives its
+    // QUIC stateless-reset key from a token key the pre-M3 hub never used (the
+    // default key of phase 1 is a different file), so it cannot reset the
     // executor's connection; only the application close this hub sends on
     // shutdown tells the executor (otherwise it waits out the hours-long QUIC
     // idle timeout). The enrollment daemon is NOT restarted: the same process

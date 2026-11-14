@@ -436,6 +436,41 @@ returned promise blocks the script until the user responds or
 `expires_in_secs` elapses; the automation session's idle TTL is
 paused while awaiting.
 
+**`ah browser` (implemented, AQ6).** The API is the `ah` global of a
+`run-script` script
+([Browser-Command § The injected `ah` global](Browser-Command.md#the-injected-ah-global-handing-the-page-to-a-person)).
+The Electron host serves the page's CDP-screencast remote view (below) and
+asks the `ah browser` process, over their JSON-RPC stdio link, to raise the
+request; `ah browser` publishes it into the local daemon's notification
+store with the bridge, pauses the instance's idle reaper, and waits for the
+response there. Only the person's answer resumes the script: the request is
+published person-answered, and is answered only with the view's own
+Done/Decline or through the daemon's `/respond` with the person's UI
+credential (the desktop app or the signed-in WebUI); every other answer is
+refused, and the view's URL, the secret the answer is bound to, is kept from
+everyone else
+([Browser-Command § Who can answer](Browser-Command.md#handing-the-page-to-a-person)). The handoff waits for the person even when `expect_response` is
+false: the notification is always published response-required, and
+`expect_response` only decides whether the script receives the payload. The
+promise rejects with `HANDOFF_DECLINED`, `HANDOFF_TIMEOUT`,
+`HANDOFF_CANCELLED` or `HANDOFF_UNAVAILABLE`. A second call,
+`ah.reportHandoffOutcome(completed, detail?)`, records whether the flow
+completed afterwards. Each handoff's timings and outcome are kept in the
+request (`payload.extras.handoff`) and exported with
+`ah browser handoffs export`
+([Browser-Command § Handing the page to a person](Browser-Command.md#handing-the-page-to-a-person)).
+
+The remote view is a control page served by the Electron host on
+`127.0.0.1` at an ephemeral port, its path carrying a random 256-bit token;
+its WebSocket refuses a foreign `Origin` and the page is served with a
+strict Content-Security-Policy. Frames come from `Page.startScreencast`
+through Electron's `webContents.debugger`, with Electron's own capture as
+the fallback when no screencast frame arrives; clicks, keys and pasted
+text go back through `Input.dispatchMouseEvent`, `Input.dispatchKeyEvent`
+and `Input.insertText`. The view lives exactly as long as the handoff.
+Reaching it from another machine (through the daemon's same-origin proxy)
+is not implemented yet.
+
 The same API exists on `ah desktop`; see
 [Computer-Use.md](../Computer-Use/Computer-Use.md) § Human-attention
 handoff.

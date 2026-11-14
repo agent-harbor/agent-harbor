@@ -105,6 +105,105 @@ pub struct ScheduledTask {
     pub notify_on_failure: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// The workspace the task is instantiated for (its `ws_<ULID>`
+    /// identity), filtered on by the list endpoint's `workspace_id`. Set on
+    /// a practice-owned task from its instantiation scope; `None` for a task
+    /// that names no workspace.
+    #[serde(default)]
+    pub workspace_uid: Option<String>,
+    /// The catalog repository (`repos.id`) the task is instantiated for: set
+    /// on a practice-owned task of repository scope.
+    #[serde(default)]
+    pub repository_id: Option<i64>,
+    /// The Extension part that owns the task, or `None` for a manual task,
+    /// which reconciliation never modifies or removes
+    /// (`specs/Scheduled-Tasks.md` § "Planned Changes: Extension-Owned
+    /// Schedules").
+    #[serde(default)]
+    pub owner: Option<ScheduledTaskOwner>,
+    /// When reconciliation retired this owned task because its owner stopped
+    /// being effective. A retired task never fires and keeps its run
+    /// history; it is revived — same id — when the owner becomes effective
+    /// again. Distinct from the `Disabled` soft-delete status.
+    #[serde(default)]
+    pub retired_at: Option<DateTime<Utc>>,
+}
+
+/// What happens to an in-flight run when its owned schedule is retired
+/// (`on_retire` of the `[[schedules]]` part).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnRetire {
+    /// The in-flight run is allowed to finish.
+    #[default]
+    Finish,
+    /// The in-flight run is cancelled, with its task.
+    Cancel,
+}
+
+/// The owner of a practice-owned scheduled task: its owner key and what the
+/// surfaces show and enforce about it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduledTaskOwner {
+    /// The owner key `(extension, part kind, part id, instantiation scope)`;
+    /// the tenant is the task's `org_id`.
+    #[serde(flatten)]
+    pub key: crate::practice_owner::PracticeOwnerKey,
+    /// The owning Extension's display title, shown as "managed by practice
+    /// <title>"; `None` when the manifest declares none (the name is shown).
+    #[serde(default)]
+    pub extension_title: Option<String>,
+    /// The part's `on_retire`.
+    #[serde(default)]
+    pub on_retire: OnRetire,
+    /// For each field the part sets from an option, the option's key: the
+    /// field (`recurrence`, `target`, `concurrency_policy`) to the
+    /// `${options.<key>}` it interpolates. A refused edit names it.
+    #[serde(default)]
+    pub controls: std::collections::BTreeMap<String, String>,
+    /// The latest reconciliation failure of the part for this scope (an
+    /// option value the part cannot materialize), naming the part and the
+    /// option. The task keeps its last materialized form meanwhile.
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+impl ScheduledTaskOwner {
+    /// The owning Extension as the surfaces name it: its title, else its
+    /// name.
+    pub fn display_name(&self) -> &str {
+        self.extension_title.as_deref().unwrap_or(&self.key.extension)
+    }
+
+    /// Why an edit of `field` (`recurrence`, `target`, `concurrency_policy`,
+    /// `owner`, `scope`, or `delete`) is refused: names the owning Extension
+    /// and, when the field comes from an option, that option's configuration
+    /// key.
+    pub fn refusal(&self, field: &str) -> String {
+        let extension = &self.key.extension;
+        let managed = format!(
+            "this scheduled task is managed by practice {} (Extension '{extension}', part \
+             '{}')",
+            self.display_name(),
+            self.key.part_id
+        );
+        match self.controls.get(field) {
+            Some(option) => format!(
+                "{managed}: its {} comes from option '{option}'; change \
+                 extensions.{extension}.options.{option} instead",
+                field.replace('_', " ")
+            ),
+            None if field == "delete" => format!(
+                "{managed}: it cannot be deleted; disable the Extension \
+                 (extensions.{extension}.enabled = false) to retire it, or pause it"
+            ),
+            None => format!(
+                "{managed}: its {} comes from the Extension's manifest; it changes only with \
+                 the Extension or its configuration (extensions.{extension})",
+                field.replace('_', " ")
+            ),
+        }
+    }
 }
 
 /// Lifecycle status for a scheduled task.
@@ -384,10 +483,15 @@ pub struct ScheduledTaskRunExtras {
 /// * `Pending`      -- claimed, not yet started.
 /// * `Provisioning` -- dispatcher accepted the fire and is preparing
 ///   the downstream task (S.5; populated by the FireDispatcher).
-/// * `Running`      -- dispatcher is processing the fire.
-/// * `Succeeded`    -- terminal success.
-/// * `Failed`       -- terminal failure.
-/// * `Cancelled`    -- operator-initiated termination.
+/// * `Running`      -- dispatched: the dispatcher is processing the fire,
+///   or (a `task` target) the task it created is still running; the run
+///   takes that task's outcome when it ends.
+/// * `Succeeded`    -- terminal success: the task completed, the inbound
+///   was accepted, the system task ran.
+/// * `Failed`       -- terminal failure: the dispatch or the task failed,
+///   or the run exceeded `timeout_secs`.
+/// * `Cancelled`    -- operator-initiated termination, or the task was
+///   cancelled or stopped.
 /// * `Skipped`      -- never dispatched (concurrency-forbid, misfire
 ///   window exceeded).
 /// * `Replaced`     -- terminal entry-state: a more recent fire

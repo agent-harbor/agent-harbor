@@ -39,6 +39,8 @@ test-mocks = []
 agentharborfs-import-fuse = ["dep:fuser"]
 
 [dependencies]
+ah-agent-activity = { workspace = true }
+ah-process-output = { workspace = true }
 
 # ACP runtime (vendored)
 agent-client-protocol = { workspace = true }
@@ -62,10 +64,16 @@ ah-bot-manager = { workspace = true }
 
 # Core functionality
 ah-account-limits = { workspace = true }
+# The hub-view reader the device daemon relays its account limits reads
+# through (milestone AL40).
+ah-account-limits-hub = { workspace = true }
 ah-agents = { workspace = true }
 # Session-Analytics rollups (M5 Analytics screen endpoint): derives the
 # session/project/global metric records the Analytics screen renders.
 ah-analytics = { workspace = true }
+# APR-AREQ3 / APR-AREQ5: the guard in front of an approval request's prepared
+# surface, and the payment method Agent Harbor fills from the vault.
+ah-approval-surface = { workspace = true }
 # Breakage Ingestion BI5b: the daemon's outbox route validates events with the
 # shared validator and holds the client runtime's outbox
 # (`handlers::breakage_reports`).
@@ -101,14 +109,27 @@ ah-executor-control-proto = { workspace = true }
 # service + the layered-defaults policy floor (one definition with the CLI).
 ah-extensions = { workspace = true }
 ah-fs-snapshots = { workspace = true }
+# The privileged daemon's client: a dormant resume re-adopts a surviving but
+# unmounted ZFS clone through `clone_zfs_owned` so the daemon re-mounts it
+# (`resume_machinery::ProductionZfsCloneRemounter`).
+ah-fs-snapshots-daemon = { workspace = true }
 ah-fs-snapshots-traits = { workspace = true }
 # SDS9: the history adapters the daemon runs (`history_sync`).
 ah-history-adapters = { workspace = true }
+# The next-item selector that orders `GET /api/v1/inbox`.
+ah-inbox = { workspace = true }
 ah-ipc = { workspace = true }
+# Base and role prompts resolve through the ah-lib chain; prompt programs run
+# under the workflow-command contract (EP2).
+ah-lib-loader = { workspace = true }
 # EP14: `usd` budgets are priced from the versioned price table.
 ah-llm-cost = { workspace = true }
 # Project materializers: the closure a profile preview plans (WA2/WA4).
 ah-project-materializer = { workspace = true }
+# Session prompt assembly shared with the CLI launchers (Enabled-Practices EP2).
+ah-prompt-assembly = { workspace = true }
+ah-recovery-capability = { workspace = true }
+ah-subscriptions = { workspace = true }
 # Configurable Sudo Broker (Sudo-Broker M6 — REST integration). Provides the
 # in-broker PendingRegistry seam (list_pending/resolve) and the Decision /
 # PolicyScope vocabulary the sudo-approval endpoints bridge to.
@@ -116,11 +137,17 @@ ah-sudo-broker = { workspace = true }
 ah-user-presence = { workspace = true }
 # SDS10: endpoint credentials are vault service credentials (`vault:<name>`).
 ah-vault = { workspace = true }
+ah-workflows = { workspace = true }
+ah-workspace-template = { workspace = true }
 config-core = { workspace = true }
 
 # Database
 ah-auth = { path = "../../platform/crates/ah-auth" }
+ah-badge-attribution = { workspace = true }
 ah-device-id = { workspace = true }
+# The LLM traffic visualizer's model behind `/sessions/{id}/llm-traffic`
+# (`specs/LLM-Traffic-Visualizer.md`).
+ah-llm-traffic = { workspace = true, features = ["utoipa"] }
 ah-local-db = { workspace = true }
 ah-logging = { workspace = true }
 # Manager-Decision-Making M1: the delivery layer that carries out a Manager
@@ -134,6 +161,7 @@ ah-notification-routing = { workspace = true }
 # signed-in principal to their request-category grants + mint-authority role.
 # Consumed by the server-side `GranteeResolver` that replaces the header seam.
 ah-org-context = { workspace = true }
+ah-otel = { workspace = true }
 # Experimental Plugin Framework: relay plugin WebUI frames over the SSE/WS
 # fan-out (behind experimental.plugins). See specs/Plugin-Framework.md.
 ah-passthrough-protocol = { workspace = true }
@@ -161,9 +189,21 @@ ah-scheduled-tasks-parser = { workspace = true }
 # server's `bind()` spawns one instance and stashes its wake-up channel
 # on `AppState` so PATCH handlers can signal "the schedule changed".
 ah-scheduled-tasks-runtime = { workspace = true }
+# SDS17: the screen-activity archive index (`ScreenActivityIndex`) the history
+# delivery surface searches, and its trust modes.
+ah-screen-archive = { workspace = true }
 ah-semantic-index = { path = "../ah-semantic-index", default-features = false }
+# Agent Session Supervision M1: the REST executor commits a launch's capsule and
+# start fence through the coordinator before it spawns an agent.
+ah-session-supervision = { workspace = true }
 ah-snapshot-service = { workspace = true }
 ah-starting-point = { workspace = true }
+# TPWI M29 unit D2: `ahr_events::session_event_to_record` builds every AHR
+# event-stream payload through `ah_third_party_sinks::ahr_event_stream`, so a
+# session under a third-party grant records the event's tag, index, correlation
+# digest, length and SHA-256 instead of the serialized event. A trusted-local
+# session's payload is unchanged, byte for byte.
+ah-third-party-sinks = { workspace = true }
 ah-vm = { workspace = true }
 ah-voice = { workspace = true, default-features = false }
 ah-workspace-delta = { workspace = true, features = ["remote"] }
@@ -238,6 +278,7 @@ libc = { workspace = true }
 # sha2 + x509-parser power the IID verifier and SAN parsing; time
 # is rcgen's transitive — surfaced here so we can set NotBefore/After
 # windows on minted leaf certs.
+ciborium = "0.2"
 ed25519-dalek = { version = "2.2", default-features = false, features = [
   "std",
   "rand_core",
@@ -254,7 +295,8 @@ rcgen = { workspace = true }
 rustls-pemfile = { workspace = true }
 sha2 = { workspace = true }
 time = "0.3"
-x509-parser = "0.16"
+whoami = { workspace = true }
+x509-parser = { version = "0.16", features = ["verify"] }
 # Inbound message API adapter keys are wiped from memory on drop.
 zeroize = "1.6"
 
@@ -368,11 +410,21 @@ sqlx = { version = "0.8", default-features = false, features = [
 ] }
 
 [dev-dependencies]
+# Login-First Onboarding M3: the onboarding vault-sync tests build the managed
+# browser profile another device seals (its metadata here, its Chromium cookies
+# through browser-credentials-migration) and push it with the real sync client.
+agent-browser-profiles = { workspace = true }
 agent-client-protocol-schema = { workspace = true }
 ah-access-pointd = { workspace = true }
+# Agent Session Supervision M1: the REST launch tests read the live references
+# an open obligation holds on its runtime payload.
+ah-activation-store = { workspace = true }
 # Phase E.2 integration test for the placement-info REST endpoint
 # constructs a fake adapter manifest via ah-ampa-manifest.
 ah-ampa-manifest = { workspace = true }
+ah-approval-surface = { workspace = true, features = ["test-support"] }
+# Step 2b tests: the repo's software ES256 authenticator (a real signer, no mock).
+ah-authenticator = { path = "../ah-authenticator" }
 ah-cli = { workspace = true }
 # The agent-process cancellation barrier regression test needs a real
 # contained process owner (`AgentProcessHandle::spawn_contained_command_for_test`)
@@ -394,6 +446,9 @@ ah-endpoint-broker = { workspace = true, features = ["test-support"] }
 ah-enroll-config = { workspace = true }
 # M15 integration tests construct mock pull-RPC responses.
 ah-executor-control-proto = { workspace = true }
+# Connector Tool Gateway M3: the local stub MCP server and connector manifests the
+# proposal tests drive the handlers against (`ah_extensions::test_support`).
+ah-extensions = { workspace = true, features = ["test-support"] }
 ah-followerd = { workspace = true }
 # Manager-Decision-Making M1 delivery tests drive the real M0 decision
 # framework, whose prompt assembler loads templates through ah-lib-loader.
@@ -404,16 +459,24 @@ ah-migrate = { path = "../ah-migrate" }
 # handlers run (the rest-server can't impersonate a second tenant via
 # HTTP in single-user mode).
 ah-notification-routing = { workspace = true }
+# OpenTelemetry M4: an in-process OTLP collector, so the executor's telemetry
+# tests can show what a launched session does (and does not) export.
+ah-otel = { workspace = true, features = ["test-support"] }
+# NI-M1: the session-state scenario files, replayed through the shipped inbox fold.
+ah-scenario-format = { workspace = true }
+ah-screen-activity = { workspace = true }
 ah-starting-point = { workspace = true, features = ["test-support"] }
 ah-test-paths = { workspace = true }
 # Stand-in executables the tests write and then run are written without the
 # ETXTBSY race (`write_executable`).
 ah-test-process-tree = { workspace = true }
+ah-vault-sync-client = { workspace = true }
 # Email-Channel M1: anyhow for the fixture's Result type.
 anyhow = { workspace = true }
 # M16: the task-graph tests install a stub AdmissionFunding, whose trait is
 # declared with #[async_trait] and must be implemented with the same macro.
 async-trait = { workspace = true }
+browser-credentials-migration = { workspace = true }
 # Email-Channel M1: DKIM signing in the integration test fixture
 # (the test builds a fresh signed `.eml` per scenario so the
 # Message-ID is deterministic per test).
@@ -462,12 +525,6 @@ tracing-test = "0.2"
 which = "6"
 wiremock = "0.6"
 
-# The file identity (volume serial and file index) by which a cached AHR events
-# writer notices that its file was removed or replaced (`ahr_events::FileIdentity`;
-# Unix uses the device and inode from `stat` instead).
-[target.'cfg(not(unix))'.dependencies]
-same-file = { workspace = true }
-
 [target.'cfg(target_os = "linux")'.dependencies]
 fuser = { workspace = true, features = ["abi-7-40"] }
 
@@ -492,6 +549,9 @@ windows-sys = { version = "0.60", features = [
   # `GetFileInformationByHandle` for the hard-link count in
   # `durable_session_inspection`. The `std` spelling of that query,
   # `MetadataExt::number_of_links`, is nightly-only (`windows_by_handle`).
+  # `GetFileInformationByHandleEx` (`FileIdInfo`) for the file identity by which
+  # a cached AHR events writer notices that its file was removed or replaced
+  # (`ahr_events::FileIdentity`).
   "Win32_Storage_FileSystem",
   "Win32_System_Threading",
 ] }

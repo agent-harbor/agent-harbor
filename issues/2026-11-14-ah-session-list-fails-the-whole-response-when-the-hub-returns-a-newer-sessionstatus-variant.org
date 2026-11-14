@@ -1,0 +1,41 @@
+#+TITLE: ah session list fails the whole response when the hub returns a SessionStatus variant newer than the client binary
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor-cli 0.6.17-dev (channel release, /nix/store/0vrfzrsyddm8wj1dvsjz3i69c4lcvb47-agent-harbor-cli-0.6.17/bin/ah) on m1-mini against macbook-2012; SessionStatus deserialisation unchanged on origin/agents 77d1abce5
+  :area: crates/ah-rest-api-contract/src/types.rs (=SessionStatus= serde deserialisation on REST responses) and =fleet-campaign harvest --hub= (C7)
+  :END:
+
+* Observed
+
+  During a C7 multi-channel check-in on =m1-mini= (=rpi2-addon-mgr=, 2026-11-14T07:56Z),
+  =~/dotfiles/bin/fleet-campaign harvest --hub --manager rpi2-addon-mgr= failed completely
+  with:
+
+  #+begin_example
+  fleet-campaign: harvest --hub: ah session list --server macbook-2012 failed: Error: JSON serialization error: unknown variant `interrupted`, expected one of `queued`, `provisioning`, `running`, `pausing`, `paused`, `resuming`, `stopping`, `stopped`, `completed`, `failed`, `cancelled`, `finished`, `reclaimed` at line 1 column 19329
+  #+end_example
+
+  Meanwhile the tmux channel (=fleet-campaign census= / =status=) reported all 66 fleet
+  sessions normally. Because a single session on =macbook-2012= carries the newly added
+  =interrupted= status (NI-OD5), the workstation's =ah= 0.6.17 client rejects the entire
+  =/sessions= JSON array instead of tolerating an unknown future status string during a
+  rolling fleet upgrade.
+
+* Cause (code, origin/agents 77d1abce5)
+
+  =SessionStatus= in =crates/ah-rest-api-contract/src/types.rs:215-272= derives strict
+  =serde::Deserialize= over a closed variant list with no =#[serde(other)]= or unknown-string
+  fallback on REST list/read responses. Whenever the hub rolls forward to a revision that
+  appends a new =SessionStatus= variant (such as =Interrupted= after =Reclaimed=) before
+  every workstation/host CLI pin has rolled forward, any single row in that new state makes
+  =ah session list --server <hub>= fail for every session on the hub.
+
+* Expected
+
+  During rolling upgrades between the hub and fleet CLI binaries (C7/C8), =ah session list=
+  must not fail the entire session listing when one session on the hub carries a
+  =SessionStatus= string unknown to an older client (and =m1-mini='s installed =ah= pin
+  should also include =Interrupted=).

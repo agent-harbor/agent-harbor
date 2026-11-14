@@ -14,6 +14,7 @@ subsystem account-limits provider xai
 subsystem account-limits provider openrouter
 subsystem account-limits provider deepseek
 subsystem account-limits provider moonshot
+subsystem account-limits provider kimi-code
 subsystem account-limits provider zai
 subsystem account-limits provider qwen
 subsystem account-limits collection_path proxy_header
@@ -25,6 +26,7 @@ subsystem account-limits surface anthropic.oauth_usage provider anthropic
 subsystem account-limits surface anthropic.oauth_usage collection_path proxy_body
 subsystem account-limits surface anthropic.oauth_usage collection_path provider_api
 subsystem account-limits surface anthropic.oauth_usage variant v1
+subsystem account-limits surface anthropic.oauth_usage variant v2
 subsystem account-limits surface openai_chatgpt.wham_usage provider openai-chatgpt
 subsystem account-limits surface openai_chatgpt.wham_usage collection_path proxy_body
 subsystem account-limits surface openai_chatgpt.wham_usage collection_path provider_api
@@ -65,6 +67,7 @@ subsystem account-limits surface google_code_assist.retrieve_user_quota variant 
 subsystem account-limits surface anthropic.claude_ai_usage_page provider anthropic
 subsystem account-limits surface anthropic.claude_ai_usage_page collection_path browser_page
 subsystem account-limits surface anthropic.claude_ai_usage_page variant claude_json_v1
+subsystem account-limits surface anthropic.claude_ai_usage_page variant claude_json_v2
 subsystem account-limits surface anthropic.claude_ai_usage_page variant claude_dom_meters_v1
 subsystem account-limits surface openai_chatgpt.usage_page provider openai-chatgpt
 subsystem account-limits surface openai_chatgpt.usage_page collection_path browser_page
@@ -108,3 +111,8 @@ subsystem account-limits surface zai.quota_limit provider zai
 subsystem account-limits surface zai.quota_limit collection_path proxy_body
 subsystem account-limits surface zai.quota_limit collection_path provider_api
 subsystem account-limits surface zai.quota_limit variant v1
+subsystem account-limits provider minimax
+subsystem account-limits surface minimax.remains provider minimax
+subsystem account-limits surface minimax.remains collection_path proxy_body
+subsystem account-limits surface minimax.remains collection_path provider_api
+subsystem account-limits surface minimax.remains variant v1

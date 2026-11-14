@@ -13,6 +13,7 @@
 //! record an escalation if one happened, and the packaging test **executes** the
 //! maintainer scripts against an isolated profile rather than grepping them.
 
+use ah_process_output::ReliableOutput;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write as _;
@@ -322,7 +323,7 @@ fn test_resident_mode_toggles_never_elevate() {
             .env_remove("AH_REMOTE_SERVER")
             .env_remove("AH_REST_BASE_URL")
             .stdin(std::process::Stdio::null())
-            .output()
+            .reliable_output()
             .expect("run ah")
     };
 
@@ -379,7 +380,10 @@ fn test_resident_mode_toggles_never_elevate() {
     let registration_dir = if cfg!(target_os = "macos") {
         home.join("Library").join("LaunchAgents")
     } else {
-        root.join("config").join("systemd").join("user")
+        // Under `_AH_TEST_HOME` the unit follows the test home; the
+        // `XDG_CONFIG_HOME` exported above is the kind of inherited value the
+        // engine must ignore there.
+        home.join(".config").join("systemd").join("user")
     };
     log.record(format!(
         "registration dir after enable+disable: {:?}",
@@ -488,7 +492,7 @@ fn test_package_postinstall_activates_no_resident_mode() {
         let real_rm = String::from_utf8(
             Command::new("sh")
                 .args(["-c", "command -v rm"])
-                .output()
+                .reliable_output()
                 .expect("locate rm")
                 .stdout,
         )
@@ -527,7 +531,7 @@ fn test_package_postinstall_activates_no_resident_mode() {
         .env("AH_NFPM_SYSTEMD_RUNTIME_DIR", &systemd_runtime)
         .env("AH_NFPM_SYSTEMD_SERVICE_FILE", &systemd_unit)
         .env_remove("SUDO_USER")
-        .output()
+        .reliable_output()
         .expect("run postinstall.sh");
     log.record(format!(
         "postinstall status={:?}\n--- stdout ---\n{}\n--- stderr ---\n{}",
@@ -641,7 +645,7 @@ fn test_package_postinstall_activates_no_resident_mode() {
         .env("AH_NFPM_SYSTEMD_RUNTIME_DIR", &systemd_runtime)
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("SUDO_USER")
-        .output()
+        .reliable_output()
         .expect("run preremove.sh");
     log.record(format!(
         "preremove status={:?}\n--- stdout ---\n{}\n--- stderr ---\n{}",
@@ -735,7 +739,7 @@ fn test_package_postinstall_activates_no_resident_mode() {
         .env("AH_UNINSTALL_HOME", &uninstall_home)
         .env("AH_NFPM_SYSTEMD_RUNTIME_DIR", &systemd_runtime)
         .env_remove("SUDO_USER")
-        .output()
+        .reliable_output()
         .expect("run preremove.sh upgrade");
     assert!(
         upgrade.status.success(),
@@ -762,8 +766,10 @@ fn test_package_postinstall_activates_no_resident_mode() {
         r"CurrentVersion\Run",
         "CurrentVersion\\\\Run",
         ".config/autostart",
-        "ah enroll install",
+        // Every enrollment form (signing in, the unattended operator form),
+        // and the retired command that made operator enrollments.
         "ah login",
+        "ah enroll install",
         // Both spellings: `ah server autostart` is the documented surface and
         // `ah daemon autostart` the legacy alias, and a package activating a
         // mode behind the user's back is equally forbidden through either.

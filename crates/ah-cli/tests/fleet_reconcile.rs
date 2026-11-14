@@ -9,7 +9,7 @@
 //!
 //! These drive `ah_cli::fleet`'s reconciliation pass directly — the layer where
 //! the §2.4.4 ownership rule and the `daemon.accept-remote-tasks` mode are
-//! actually decided — plus the real `ah enroll install` binary for the
+//! actually decided — plus the real `ah login --bootstrap-token-file` binary for the
 //! concurrency entry.
 //!
 //! * `test_reconcile_leaves_operator_rows_untouched`
@@ -19,6 +19,7 @@
 //! The end-to-end entries (real server, real daemon, real QUIC) live in
 //! `fleet_connect_m2_e2e.rs`.
 
+use ah_process_output::ReliableOutput;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -476,6 +477,209 @@ async fn test_accept_remote_tasks_off_suppresses_auto_rows() -> Result<()> {
 }
 
 // =============================================================================
+// test_an_expired_svid_is_retired_when_its_replacement_is_minted
+// =============================================================================
+
+/// Write a real SVID for `name` with the given `notAfter`, where the production
+/// connector keeps it, and the `bootstrap.json` the connector leaves behind
+/// after a redeem: the authoritative tenant persisted and the token scrubbed.
+///
+/// A real certificate rather than placeholder bytes, because the reconciler
+/// reads `notAfter` from it; placeholder bytes would be "unparseable", which
+/// the reconciler also treats as unusable, and the test would then pass without
+/// ever exercising expiry.
+fn stage_redeemed_identity(host: &Host, name: &str, not_after: (i32, u8, u8)) {
+    use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair};
+
+    let dir = host.paths.per_enrollment_dir(name).join(name);
+    std::fs::create_dir_all(&dir).expect("create identity dir");
+    let (year, month, day) = not_after;
+    let mut params = CertificateParams::new(Vec::<String>::new()).expect("leaf params");
+    params.distinguished_name = DistinguishedName::new();
+    params.distinguished_name.push(DnType::CommonName, name);
+    params.not_before = rcgen::date_time_ymd(2020, 1, 1);
+    params.not_after = rcgen::date_time_ymd(year, month, day);
+    let key = KeyPair::generate().expect("leaf key");
+    let cert = params.self_signed(&key).expect("self-signed leaf");
+    std::fs::write(dir.join("cert.pem"), cert.pem()).expect("write cert.pem");
+    std::fs::write(dir.join("key.pem"), key.serialize_pem()).expect("write key.pem");
+    std::fs::write(dir.join("ca.pem"), cert.pem()).expect("write ca.pem");
+    std::fs::write(
+        host.paths.per_enrollment_dir(name).join("bootstrap.json"),
+        json!({ "vm_id": format!("exec-{name}"), "org_id": "org-fleet-reconcile-test" })
+            .to_string(),
+    )
+    .expect("write redeemed bootstrap");
+}
+
+/// Executor-Enrollment.md §2.4.1 ("A service daemon renews its SVID") and
+/// §2.4.2 step 3.
+///
+/// A daemon that was down longer than an SVID lifetime comes back to an
+/// expired certificate. The reconciler must re-run the mint, and the
+/// enrollment it leaves must be one the connector redeems: the connector
+/// redeems a staged token only when no certificate is on disk, and otherwise
+/// treats the stored identity as already redeemed. A fresh capability staged
+/// beside the expired certificate is therefore never redeemed, and the
+/// connector's token scrub then fails on every attempt for want of the tenant
+/// only a redeem writes. That is the wedge observed on a real host
+/// (issues/2026-11-02-an-auto-enrollment-whose-svid-expired-never-reconnects.org).
+///
+/// The positive control is the other half of §2.4.2 step 4: a certificate that
+/// is still valid is reconnected with, so the pass neither mints nor touches it.
+#[tokio::test]
+async fn test_an_expired_svid_is_retired_when_its_replacement_is_minted() -> Result<()> {
+    let log = TestLog::create("test_an_expired_svid_is_retired_when_its_replacement_is_minted");
+    let host = Host::new();
+    let (addr, counter, server) = start_mint_counter().await;
+    let platform = format!("http://{addr}");
+    host.write_sessions(&[&platform]);
+    let name = url::Url::parse(&platform)?.host_str().expect("host").to_string();
+    let identity = host.paths.per_enrollment_dir(&name).join(&name);
+    let bootstrap = host.paths.per_enrollment_dir(&name).join("bootstrap.json");
+
+    let mut registry = EnrollmentRegistry::default();
+    registry.upsert(auto_row(&host.paths, &name, &platform));
+    host.save_registry(&registry);
+
+    // --- Positive control: a live SVID is kept and nothing is minted ------
+    stage_redeemed_identity(&host, &name, (2400, 1, 1));
+    let live_cert = host.identity_bytes(&name).expect("live certificate staged");
+    let (summary, _registry) = reconcile_once(&host.context(true)).await.context("reconcile")?;
+    log.record(format!("live-SVID summary={}", summary.to_json()));
+    assert_eq!(
+        counter.mints.load(Ordering::SeqCst),
+        0,
+        "a still-valid SVID must be reconnected with, not minted over; {}",
+        log.context()
+    );
+    assert_eq!(
+        host.identity_bytes(&name).as_ref(),
+        Some(&live_cert),
+        "a still-valid SVID must be left exactly as it was; {}",
+        log.context()
+    );
+
+    // --- An expired SVID: a mint, and nothing left that blocks its redeem --
+    stage_redeemed_identity(&host, &name, (2021, 1, 1));
+    let (summary, _registry) = reconcile_once(&host.context(true)).await.context("reconcile")?;
+    log.record(format!("expired-SVID summary={}", summary.to_json()));
+    assert_eq!(
+        counter.mints.load(Ordering::SeqCst),
+        1,
+        "an expired SVID must make the pass re-run the self-enroll mint; summary={}; {}",
+        summary.to_json(),
+        log.context()
+    );
+    let staged: serde_json::Value = serde_json::from_slice(&std::fs::read(&bootstrap)?)?;
+    log.record(format!(
+        "bootstrap keys after the pass: {:?}",
+        staged.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>())
+    ));
+    assert!(
+        staged
+            .pointer("/enrollment/token")
+            .and_then(serde_json::Value::as_str)
+            .is_some(),
+        "the replacement capability must be staged for the connector to redeem; {}",
+        log.context()
+    );
+    assert!(
+        !identity.join("cert.pem").exists(),
+        "the expired certificate is still at {} beside the freshly staged capability, \
+         so the connector will take it for an already-redeemed identity, skip the \
+         redeem and never reconnect; {}",
+        identity.display(),
+        log.context()
+    );
+    assert!(
+        !identity.join("key.pem").exists(),
+        "the expired SVID's key must go with its certificate; {}",
+        log.context()
+    );
+    let row = host.load_registry().get(&name).cloned().expect("auto row kept");
+    assert_eq!(
+        row.bootstrap_source.as_deref(),
+        Some(bootstrap.as_path()),
+        "the row must point the connector at the staged capability; {}",
+        log.context()
+    );
+
+    // --- A redeemable capability already staged beside an expired SVID -----
+    //
+    // The state an earlier pass (or an older build) leaves when it minted over
+    // an expired SVID without retiring it, and the daemon restarts while the
+    // capability is still redeemable. The pass must not mint again (the staged
+    // capability is good), and must not leave the SVID that blocks its redeem.
+    stage_redeemed_identity(&host, &name, (2021, 1, 1));
+    let exp = chrono::Utc::now().timestamp() + 600;
+    let payload = base64::Engine::encode(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        json!({ "exp": exp }).to_string(),
+    );
+    let staged_token = format!("e30.{payload}.sig");
+    std::fs::write(
+        &bootstrap,
+        json!({ "vm_id": format!("exec-{name}"), "enrollment": { "token": staged_token } })
+            .to_string(),
+    )?;
+    let (summary, _registry) = reconcile_once(&host.context(true)).await.context("reconcile")?;
+    log.record(format!(
+        "staged-beside-expired summary={}",
+        summary.to_json()
+    ));
+    assert_eq!(
+        counter.mints.load(Ordering::SeqCst),
+        1,
+        "a still-redeemable staged capability must be used, not minted over; {}",
+        log.context()
+    );
+    assert!(
+        !identity.join("cert.pem").exists(),
+        "the expired certificate is still beside the staged capability at {}, so the \
+         connector will skip its redeem; {}",
+        identity.display(),
+        log.context()
+    );
+    let kept: serde_json::Value = serde_json::from_slice(&std::fs::read(&bootstrap)?)?;
+    assert_eq!(
+        kept.pointer("/enrollment/token").and_then(serde_json::Value::as_str),
+        Some(staged_token.as_str()),
+        "the staged capability itself must be left for the connector to redeem; {}",
+        log.context()
+    );
+
+    // --- The connector mid-redeem: a half-written SVID beside the token ----
+    //
+    // While the connector redeems, the identity directory holds temp files and
+    // then the certificate before the key. The token is still staged. A pass
+    // landing here must not delete anything: the server has already spent the
+    // single-use token, so a destroyed SVID could not be redeemed again.
+    std::fs::create_dir_all(&identity)?;
+    std::fs::write(
+        identity.join("cert.pem"),
+        b"a certificate renamed into place\n",
+    )?;
+    std::fs::write(identity.join("key.pem.tmp"), b"a key not yet renamed\n")?;
+    let (summary, _registry) = reconcile_once(&host.context(true)).await.context("reconcile")?;
+    log.record(format!("mid-redeem summary={}", summary.to_json()));
+    assert!(
+        identity.join("cert.pem").exists() && identity.join("key.pem.tmp").exists(),
+        "a pass deleted the identity directory the connector is writing; {}",
+        log.context()
+    );
+    assert_eq!(
+        counter.mints.load(Ordering::SeqCst),
+        1,
+        "a pass during the connector's redeem must not mint; {}",
+        log.context()
+    );
+
+    server.abort();
+    Ok(())
+}
+
+// =============================================================================
 // test_reconcile_and_enroll_install_do_not_tear_registry
 // =============================================================================
 
@@ -485,7 +689,7 @@ fn ah_bin() -> PathBuf {
 
 /// Fleet Connect M2 verification entry.
 ///
-/// A concurrent reconciliation and `ah enroll install` leave a well-formed
+/// A concurrent reconciliation and `ah login --bootstrap-token-file` leave a well-formed
 /// registry containing both rows, under the atomic lock-guarded upsert.
 ///
 /// Both writers perform a read-modify-write of the whole file, so without the
@@ -497,7 +701,7 @@ fn ah_bin() -> PathBuf {
 /// **Why the opportunistic race is not the whole test.** Running the two writers
 /// concurrently and checking the result is necessary but not sufficient: a
 /// reconciliation that takes no lock at all still passes it, because
-/// `reconcile_once` finishes in milliseconds while `ah enroll install` is a
+/// `reconcile_once` finishes in milliseconds while `ah login --bootstrap-token-file` is a
 /// process spawn, so the two read-modify-write windows never actually overlap.
 /// (Measured: with the reconciler's lock deleted, twelve rounds still passed.)
 /// The first phase below is therefore a *deterministic* serialization check —
@@ -517,7 +721,10 @@ async fn test_reconcile_and_enroll_install_do_not_tear_registry() -> Result<()> 
     // enrollments.toml lock" a measured fact rather than an inspected one.
     const GRACE: Duration = Duration::from_millis(750);
 
-    for (who, blocked) in [("reconcile_once", true), ("ah enroll install", true)] {
+    for (who, blocked) in [
+        ("reconcile_once", true),
+        ("ah login --bootstrap-token-file", true),
+    ] {
         let host = Host::new();
         let (addr, _counter, server) = start_mint_counter().await;
         let platform = format!("http://{addr}");
@@ -537,17 +744,17 @@ async fn test_reconcile_and_enroll_install_do_not_tear_registry() -> Result<()> 
             } else {
                 tokio::task::spawn_blocking(move || {
                     std::process::Command::new(ah_bin())
-                        .arg("enroll")
+                        .arg("login")
                         .arg("--state-dir")
                         .arg(&state_dir)
                         .arg("--control-socket")
                         .arg(&control_socket)
-                        .arg("install")
-                        .arg("--remote-server")
+                        .arg("--server")
                         .arg("https://operator.example")
-                        .arg("--name")
+                        .arg("--enrollment")
                         .arg("phase1-operator")
-                        .output()
+                        .args(["--identity-provider", "spiffe"])
+                        .reliable_output()
                         .map(|_| ())
                         .map_err(|err| err.to_string())
                 })
@@ -600,17 +807,17 @@ async fn test_reconcile_and_enroll_install_do_not_tear_registry() -> Result<()> 
         let operator_for_child = operator_name.clone();
         let install = tokio::task::spawn_blocking(move || {
             std::process::Command::new(ah_bin())
-                .arg("enroll")
+                .arg("login")
                 .arg("--state-dir")
                 .arg(&state_dir)
                 .arg("--control-socket")
                 .arg(&control_socket)
-                .arg("install")
-                .arg("--remote-server")
+                .arg("--server")
                 .arg("https://operator.example")
-                .arg("--name")
+                .arg("--enrollment")
                 .arg(&operator_for_child)
-                .output()
+                .args(["--identity-provider", "spiffe"])
+                .reliable_output()
         });
 
         let reconcile_summary = reconcile.await.context("join reconcile task")??;
@@ -623,7 +830,7 @@ async fn test_reconcile_and_enroll_install_do_not_tear_registry() -> Result<()> 
         ));
         assert!(
             install_output.status.success(),
-            "round {round}: ah enroll install must succeed; {}",
+            "round {round}: ah login --bootstrap-token-file must succeed; {}",
             log.context()
         );
 
@@ -639,7 +846,7 @@ async fn test_reconcile_and_enroll_install_do_not_tear_registry() -> Result<()> 
 
         let operator = after.get(&operator_name).unwrap_or_else(|| {
             panic!(
-                "round {round}: the operator row `ah enroll install` wrote must survive the \
+                "round {round}: the operator row `ah login --bootstrap-token-file` wrote must survive the \
                  concurrent reconciliation; rows={:?}; {}",
                 after.enrollments.iter().map(|r| &r.name).collect::<Vec<_>>(),
                 log.context()
@@ -655,7 +862,7 @@ async fn test_reconcile_and_enroll_install_do_not_tear_registry() -> Result<()> 
         let auto = after.get(&auto_name).unwrap_or_else(|| {
             panic!(
                 "round {round}: the auto row reconciliation wrote must survive the concurrent \
-                 `ah enroll install`; rows={:?}; {}",
+                 `ah login --bootstrap-token-file`; rows={:?}; {}",
                 after.enrollments.iter().map(|r| &r.name).collect::<Vec<_>>(),
                 log.context()
             )

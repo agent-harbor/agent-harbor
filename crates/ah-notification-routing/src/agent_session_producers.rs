@@ -66,6 +66,7 @@ use std::time::Duration;
 use crate::agent_admission::{AdmissionAllowlist, AdmissionClass};
 use crate::agent_event::{EventKind, EventSeverity, NewEvent, NotificationEvent};
 use crate::agent_event_queue::{AgentEventQueue, QueueError, Retraction};
+use crate::model::Trust;
 
 /// `session.finished` — the session, or the run, reached a terminal state.
 pub const SESSION_FINISHED: &str = "session.finished";
@@ -113,6 +114,36 @@ pub fn register_m3_producers(allowlist: &mut AdmissionAllowlist) {
         AdmissionClass::SpawnedSessionProgress,
     );
     allowlist.register(session_slow_kind(), AdmissionClass::SpawnedSessionProgress);
+}
+
+/// `source` of the `session.finished` Agent Harbor's server publishes when a
+/// sub-session is deleted: composed by its own request handling from the
+/// session record it holds, not observed on an executor.
+///
+/// The queue keeps an entry from this source against a later same-correlation
+/// append from any other source ([`AgentEventQueue::append`]): the deleted
+/// sub-session's own launch settling afterwards must not overwrite it.
+pub const OPERATOR_DELETION_SOURCE: &str = crate::agent_event_queue::SESSION_DELETION_SOURCE;
+
+/// A publisher of `session.finished`, and of nothing else, over `store`'s
+/// database — the queue the parent's `ah agent monitor` reads — for the
+/// server's deletion of a sub-session (`specs/Session-Activity-States.md` §
+/// "Abandoning a session is deleting it"). Only that kind is armed: the
+/// deletion is this publisher's one detector, and `session.slow` has none
+/// here.
+#[must_use]
+pub fn operator_deletion_publisher(
+    store: &crate::store::NotificationStore,
+) -> AgentSessionProgress {
+    let mut allowlist = AdmissionAllowlist::new();
+    allowlist.register(
+        session_finished_kind(),
+        AdmissionClass::SpawnedSessionProgress,
+    );
+    AgentSessionProgress::new(
+        AgentEventQueue::new(store.pool().clone(), allowlist),
+        OPERATOR_DELETION_SOURCE,
+    )
 }
 
 /// `issue.confirmed` — a durable issue artifact appeared, attributable to a
@@ -170,8 +201,18 @@ pub enum TerminalOutcome {
     Succeeded,
     /// It ran and did not succeed.
     Failed,
-    /// It was stopped before it could decide either way.
+    /// It was stopped before it could decide either way, for good: a
+    /// cancelled session, a run called off, or one whose end nobody recorded.
     Cancelled,
+    /// An operator (or the session's own launch, asked to) stopped it before
+    /// it could decide either way. Dormant: `ah session resume` continues it
+    /// with its context (`specs/Session-Activity-States.md` § How an
+    /// execution ends, decision 3).
+    Stopped,
+    /// Its execution was lost before it could decide either way (a crash, a
+    /// reboot, a lost terminal), and nobody decided it stops. Dormant like
+    /// [`Self::Stopped`], and resumable the same way.
+    Interrupted,
 }
 
 impl TerminalOutcome {
@@ -182,6 +223,38 @@ impl TerminalOutcome {
             Self::Succeeded => "succeeded",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
+            Self::Stopped => "stopped",
+            Self::Interrupted => "interrupted",
+        }
+    }
+
+    /// The session's `SessionStatus` word for this outcome, as a
+    /// `session.finished` event's `status` field carries it: `completed` for
+    /// a success, and the outcome's own word otherwise.
+    #[must_use]
+    pub fn status_word(&self) -> &'static str {
+        match self {
+            Self::Succeeded => "completed",
+            other => other.as_str(),
+        }
+    }
+
+    /// Whether a session that ended this way can be resumed: `true` exactly
+    /// for [`Self::Stopped`] and [`Self::Interrupted`], the dormant statuses
+    /// (`specs/Agent-Notification-Channel.md` § Event shape, `resumable`).
+    #[must_use]
+    pub fn resumable(&self) -> bool {
+        matches!(self, Self::Stopped | Self::Interrupted)
+    }
+
+    /// The outcome a roll-up counts this one as: a run, a fan-out's tally or
+    /// a parent's outcome folds a stopped or interrupted part as it folds a
+    /// cancelled one (decision 3), because the part reached no verdict.
+    #[must_use]
+    pub fn folded(self) -> Self {
+        match self {
+            Self::Stopped | Self::Interrupted => Self::Cancelled,
+            other => other,
         }
     }
 
@@ -220,7 +293,12 @@ impl TerminalOutcome {
         match status.trim().to_ascii_lowercase().as_str() {
             "completed" | "succeeded" => Some(Self::Succeeded),
             "failed" => Some(Self::Failed),
-            "cancelled" | "stopped" => Some(Self::Cancelled),
+            "cancelled" => Some(Self::Cancelled),
+            // Dormant ends keep their own word, so a parent learns the
+            // session can be resumed instead of reading it called off
+            // (decision 3; NI-OD5 had folded both into `cancelled`).
+            "stopped" => Some(Self::Stopped),
+            "interrupted" => Some(Self::Interrupted),
             _ => None,
         }
     }
@@ -230,11 +308,20 @@ impl TerminalOutcome {
     /// A failure is a `Warning`, not an `Error`: the thing that broke is the
     /// work the parent delegated, not the parent's own machinery, and the
     /// parent's next action is to read the report either way.
+    ///
+    /// A cancellation is `Info`, like a success: nothing broke. The session
+    /// was stopped on purpose (`ah session stop`, a cancelled run), and a
+    /// reader keying on severity must be able to tell an intended stop from
+    /// a crash — the outcome word in the summary says *which* terminal state
+    /// was reached, the severity says only whether something went wrong.
+    /// A stop is `Info` for the same reason. An interrupted session is a
+    /// `Warning`: its execution was lost, which is something going wrong,
+    /// even though it can be resumed (decision 3).
     #[must_use]
     pub fn severity(&self) -> EventSeverity {
         match self {
-            Self::Succeeded => EventSeverity::Info,
-            Self::Failed | Self::Cancelled => EventSeverity::Warning,
+            Self::Succeeded | Self::Cancelled | Self::Stopped => EventSeverity::Info,
+            Self::Failed | Self::Interrupted => EventSeverity::Warning,
         }
     }
 }
@@ -329,13 +416,24 @@ impl RunStep {
 /// The worse of two outcomes, used to roll a run up from parts that can each
 /// fail independently. A failure dominates a cancellation, which dominates a
 /// success: the run reports the strongest reason a reader has to look at it.
+///
+/// A stopped or interrupted part ranks as a cancellation (decision 3), but
+/// the side that wins keeps its own word: a session that ended `interrupted`
+/// and whose run steps all succeeded is still `interrupted`, and resumable.
 fn worse_outcome(left: TerminalOutcome, right: TerminalOutcome) -> TerminalOutcome {
-    match (left, right) {
+    let worse = match (left.folded(), right.folded()) {
         (TerminalOutcome::Failed, _) | (_, TerminalOutcome::Failed) => TerminalOutcome::Failed,
         (TerminalOutcome::Cancelled, _) | (_, TerminalOutcome::Cancelled) => {
             TerminalOutcome::Cancelled
         }
         _ => TerminalOutcome::Succeeded,
+    };
+    if left.folded() == worse {
+        left
+    } else if right.folded() == worse {
+        right
+    } else {
+        worse
     }
 }
 
@@ -362,10 +460,12 @@ impl RunTally {
             ..Self::default()
         };
         for verdict in verdicts {
-            match verdict.outcome {
+            match verdict.outcome.folded() {
                 TerminalOutcome::Succeeded => tally.succeeded += 1,
                 TerminalOutcome::Failed => tally.failed += 1,
-                TerminalOutcome::Cancelled => tally.cancelled += 1,
+                TerminalOutcome::Cancelled
+                | TerminalOutcome::Stopped
+                | TerminalOutcome::Interrupted => tally.cancelled += 1,
             }
         }
         tally
@@ -426,6 +526,23 @@ pub struct FinishedRun {
     /// as short substrate-authored labels ("3 uncommitted files in /repo").
     /// Never the agent's words.
     pub annotations: Vec<String>,
+    /// Set when the session was deleted
+    /// ([`FinishedRun::with_operator_deletion`]), with the reason given.
+    pub operator_deletion: Option<OperatorDeletion>,
+}
+
+/// The session was deleted (`DELETE /api/v1/sessions/{id}`,
+/// `ah session cancel`): `specs/Session-Activity-States.md` § "Abandoning a
+/// session is deleting it".
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OperatorDeletion {
+    /// The reason given with the deletion, bounded to one line of
+    /// [`CAUSE_MAX_CHARS`] characters, or `None` when none was given.
+    /// **Unverified**: the server does not check who sent it (any caller that
+    /// may delete the session may give one, an agent included), so it is
+    /// quoted and labelled as unverified text wherever it is shown, never
+    /// attributed to the operator nor stated as Agent Harbor's own account.
+    pub reason: Option<String>,
 }
 
 /// The triage word a session's report opens with —
@@ -534,6 +651,14 @@ pub fn one_bounded_line(text: &str, max: usize) -> String {
 }
 
 impl FinishedRun {
+    /// Whether the session this run finished can be resumed: it ended
+    /// dormant ([`TerminalOutcome::resumable`]) and was not deleted, since a
+    /// deleted session is gone (decision 3).
+    #[must_use]
+    pub fn resumable(&self) -> bool {
+        self.outcome.resumable() && self.operator_deletion.is_none()
+    }
+
     /// A single session that reached a terminal state: no fan-out, so the
     /// summary states the outcome and no counts.
     pub fn session(
@@ -554,6 +679,7 @@ impl FinishedRun {
             agent_harbor_cause: false,
             reported_outcome: None,
             annotations: Vec::new(),
+            operator_deletion: None,
         }
     }
 
@@ -578,6 +704,7 @@ impl FinishedRun {
             agent_harbor_cause: false,
             reported_outcome: None,
             annotations: Vec::new(),
+            operator_deletion: None,
         }
     }
 
@@ -607,6 +734,24 @@ impl FinishedRun {
         self.cause = cause
             .map(|cause| one_bounded_line(cause, CAUSE_MAX_CHARS))
             .filter(|cause| !cause.is_empty());
+        self
+    }
+
+    /// The session was deleted, with `reason` (bounded to one line of
+    /// [`CAUSE_MAX_CHARS`] characters, as a failure cause is; an empty reason
+    /// is none). The outcome stays the one the run is constructed with: the
+    /// caller passes the session's own final outcome when it had one, and
+    /// `cancelled` when the deletion ended it. [`finished_summary`] says it was
+    /// deleted and quotes the reason as unverified text, and
+    /// [`AgentSessionProgress::publish_finished`] publishes it with no
+    /// follow-up command (a deleted session has no report to read).
+    #[must_use]
+    pub fn with_operator_deletion(mut self, reason: Option<&str>) -> Self {
+        self.operator_deletion = Some(OperatorDeletion {
+            reason: reason
+                .map(|reason| one_bounded_line(reason, CAUSE_MAX_CHARS))
+                .filter(|reason| !reason.is_empty()),
+        });
         self
     }
 
@@ -685,9 +830,14 @@ pub fn finished_summary(run: &FinishedRun) -> String {
     // The cause, for a run that failed: "failed after 1h32m" alone sends the
     // reader to the log for the one fact they need — that a provider limit
     // ended it and when it resets (`specs/Sub-Session-Reporting.md` § "How the
-    // result reaches the parent"). A cancelled run was stopped, not failed, and
-    // the error its signalled tree ended with is not a cause.
-    if run.outcome == TerminalOutcome::Failed {
+    // result reaches the parent"). An interrupted run carries its cause too: a
+    // crash at a usage limit is interrupted (decision 2) and the reader needs
+    // the reset time just the same. A cancelled or stopped run was stopped on
+    // purpose, and the error its signalled tree ended with is not a cause.
+    if matches!(
+        run.outcome,
+        TerminalOutcome::Failed | TerminalOutcome::Interrupted
+    ) {
         if let Some(cause) = &run.cause {
             summary.push_str(&format!(
                 "; {}: {cause:?}",
@@ -698,6 +848,30 @@ pub fn finished_summary(run: &FinishedRun) -> String {
                 }
             ));
         }
+    }
+    // That the session was deleted, and the reason given with the deletion:
+    // quoted and labelled unverified, like the agent's failure text above. It
+    // is not attributed to anyone — the server does not check who sends a
+    // deletion, so "the operator's" would be a claim it cannot make — and a
+    // reader never takes it for Agent Harbor's account
+    // (`specs/Session-Activity-States.md` § "Abandoning a session is deleting
+    // it").
+    if let Some(deletion) = &run.operator_deletion {
+        summary.push_str("; deleted");
+        if let Some(reason) = &deletion.reason {
+            summary.push_str(&format!(
+                "; reason given with the deletion (unverified): {reason:?}"
+            ));
+        }
+    }
+    // A dormant session says it can be continued, and with which command, so a
+    // reader that does not know the event's `resumable` field loses nothing
+    // (decision 3). A deleted session is never resumable.
+    if run.resumable() {
+        summary.push_str(&format!(
+            "; it can be resumed: ah session resume {}",
+            run.subject_id
+        ));
     }
     // Triage without opening the report: the agent's own `outcome:` word, in
     // Agent Harbor's spelling of a closed vocabulary (see `ReportedOutcome`),
@@ -712,6 +886,48 @@ pub fn finished_summary(run: &FinishedRun) -> String {
         ));
     }
     summary
+}
+
+/// How the session a `session.finished` event announces ended, and whether it
+/// can be resumed: the event's `status` and `resumable` fields
+/// (`specs/Agent-Notification-Channel.md` § Event shape; decision 3).
+///
+/// Read from the event's own summary, which [`finished_summary`] composes as
+/// `<unit> <subject id> <outcome> …`, with the subject id as its correlation
+/// id. They are derived rather than stored: the queue's table is validated
+/// column for column by every build that opens it, so a new column would make
+/// a build one pin older refuse the whole store, and this reading needs none.
+/// The summary is substrate-composed, so only a substrate `session.finished`
+/// is read; anything else (another kind, an external line, a retraction, a
+/// summary that does not name a known outcome after its subject) has neither
+/// field. A line written before decision 3 reads as what it said: `cancelled`
+/// for a stop, not resumable. A deletion notice is never resumable.
+#[must_use]
+pub fn session_end_of(event: &NotificationEvent) -> Option<(&'static str, bool)> {
+    if event.kind.as_str() != SESSION_FINISHED
+        || event.trust != Trust::Substrate
+        || event.source == crate::agent_event_queue::RETRACTION_SOURCE
+    {
+        return None;
+    }
+    let subject = event.correlation_id.as_deref()?;
+    let after_subject = event
+        .summary
+        .split_once(&format!(" {subject} "))
+        .map(|(_, rest)| rest)
+        .or_else(|| event.summary.strip_prefix(&format!("{subject} ")))?;
+    let word: String = after_subject.chars().take_while(char::is_ascii_lowercase).collect();
+    let outcome = [
+        TerminalOutcome::Succeeded,
+        TerminalOutcome::Failed,
+        TerminalOutcome::Cancelled,
+        TerminalOutcome::Stopped,
+        TerminalOutcome::Interrupted,
+    ]
+    .into_iter()
+    .find(|outcome| outcome.as_str() == word)?;
+    let deleted = event.source == crate::agent_event_queue::SESSION_DELETION_SOURCE;
+    Some((outcome.status_word(), outcome.resumable() && !deleted))
 }
 
 /// Compose the `summary` of a `session.slow` event.
@@ -861,11 +1077,24 @@ impl AgentSessionProgress {
             // `finished_summary`.
             finished_summary(run),
         )
-        // The single advertised retrieval command, not a list of artifact
-        // paths and not `ah session logs`.
-        .with_follow_up(report_command(&run.subject_id))
         .with_correlation_id(&run.subject_id);
-        let finished = self.queue.append(org_id, recipient_session, event).await?;
+        let finished = if run.operator_deletion.is_some() {
+            // A deleted session has no report: `ah session report` answers
+            // `404` for it, so no follow-up command is advertised.
+            self.publish_deletion(org_id, recipient_session, &run.subject_id, event).await?
+        } else {
+            // The single advertised retrieval command, not a list of artifact
+            // paths and not `ah session logs`.
+            let event = event.with_follow_up(report_command(&run.subject_id));
+            self.publish_after_dormant_end(
+                org_id,
+                recipient_session,
+                &run.subject_id,
+                run.outcome.status_word(),
+                event,
+            )
+            .await?
+        };
 
         // A parent that reads late must not be sent to investigate a completed
         // run. Retraction is not just a flag: `AgentEventQueue::retract`
@@ -885,6 +1114,108 @@ impl AgentSessionProgress {
         }
 
         Ok(finished)
+    }
+
+    /// Publish a deleted sub-session's `session.finished`, `event`, so that
+    /// it reaches the parent wherever its cursor is.
+    ///
+    /// The parent may already have read a `session.finished` for the same
+    /// sub-session (a stopped one's `cancelled`). An append under the same
+    /// correlation refreshes that entry **in place, under its old id**
+    /// ([`AgentEventQueue`] module docs, "Monotonic ids"), which a reader past
+    /// that id never reads. A deletion is a material change, not a cosmetic
+    /// refresh, so the standing entry is **replaced** instead
+    /// ([`AgentEventQueue::supersede`], module docs "Replacement"): the notice
+    /// is appended at a new id carrying `supersedes`, and a reader that has
+    /// not reached the old entry reads only the notice. With no standing
+    /// entry it is an ordinary append.
+    /// Publish a `session.finished` for `subject_id`, as a new line when the
+    /// standing one said the session can be resumed.
+    ///
+    /// An append under the same correlation refreshes the standing line in
+    /// place and keeps its id, which suits a cosmetic refresh. But a line
+    /// that said "stopped" or "interrupted, it can be resumed" invites the
+    /// parent to resume the session (decision 3); a parent that did, and has
+    /// read past that line, would never learn how the resumed run ended. So a
+    /// later end replaces it ([`AgentEventQueue::supersede`]), which lands at
+    /// the tail of the queue, as a deletion notice does. The same end
+    /// published again (a retried settlement) refreshes the line in place,
+    /// and any other standing line (an outcome, a deletion notice, none) is
+    /// appended over as before.
+    async fn publish_after_dormant_end(
+        &self,
+        org_id: &str,
+        recipient_session: &str,
+        subject_id: &str,
+        status: &str,
+        event: NewEvent,
+    ) -> Result<NotificationEvent, QueueError> {
+        let standing = self
+            .queue
+            .find_live_correlated(
+                org_id,
+                recipient_session,
+                &session_finished_kind(),
+                subject_id,
+            )
+            .await?;
+        match standing {
+            Some(prior)
+                if session_end_of(&prior)
+                    .is_some_and(|(standing, resumable)| resumable && standing != status) =>
+            {
+                match self.queue.supersede(org_id, recipient_session, prior.id, event.clone()).await
+                {
+                    Ok(replaced) => Ok(replaced.replacement),
+                    // The line stopped standing between the lookup and the
+                    // replacement: append, as `publish_deletion` does.
+                    Err(QueueError::CannotSupersede { .. } | QueueError::UnknownEvent { .. }) => {
+                        self.queue.append(org_id, recipient_session, event).await
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            _ => self.queue.append(org_id, recipient_session, event).await,
+        }
+    }
+
+    async fn publish_deletion(
+        &self,
+        org_id: &str,
+        recipient_session: &str,
+        subject_id: &str,
+        event: NewEvent,
+    ) -> Result<NotificationEvent, QueueError> {
+        let standing = self
+            .queue
+            .find_live_correlated(
+                org_id,
+                recipient_session,
+                &session_finished_kind(),
+                subject_id,
+            )
+            .await?;
+        match standing {
+            // Already the deletion notice (a retried deletion): leave it.
+            Some(prior) if prior.source == self.source => {
+                self.queue.append(org_id, recipient_session, event).await
+            }
+            Some(prior) => {
+                match self.queue.supersede(org_id, recipient_session, prior.id, event.clone()).await
+                {
+                    Ok(replaced) => Ok(replaced.replacement),
+                    // The entry stopped standing between the lookup and the
+                    // replacement (another writer replaced or withdrew it):
+                    // append, which lands at a new id or refreshes whatever
+                    // now holds the correlation.
+                    Err(QueueError::CannotSupersede { .. } | QueueError::UnknownEvent { .. }) => {
+                        self.queue.append(org_id, recipient_session, event).await
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            None => self.queue.append(org_id, recipient_session, event).await,
+        }
     }
 
     /// Publish `session.finished` for a single session **only if** `status` is
@@ -1990,11 +2321,17 @@ mod tests {
             TerminalOutcome::from_status("FAILED"),
             Some(TerminalOutcome::Failed)
         );
-        for cancelled in ["cancelled", "stopped"] {
+        // Each ending keeps its own word: a dormant end is not a
+        // cancellation (decision 3).
+        for (status, outcome) in [
+            ("cancelled", TerminalOutcome::Cancelled),
+            ("stopped", TerminalOutcome::Stopped),
+            ("interrupted", TerminalOutcome::Interrupted),
+        ] {
             assert_eq!(
-                TerminalOutcome::from_status(cancelled),
-                Some(TerminalOutcome::Cancelled),
-                "{cancelled}"
+                TerminalOutcome::from_status(status),
+                Some(outcome),
+                "{status}"
             );
         }
         for running in ["queued", "provisioning", "running", "paused", "resuming"] {
@@ -2004,6 +2341,20 @@ mod tests {
                 "{running} is not terminal, so it publishes nothing",
             );
         }
+    }
+
+    /// Only a failure asks to be looked at. A deliberately stopped session
+    /// must not stream with the same severity as a crashed one, or a reader
+    /// watching `ah agent monitor` cannot tell the two apart by severity.
+    #[test]
+    fn only_a_failure_is_a_warning() {
+        assert_eq!(TerminalOutcome::Succeeded.severity(), EventSeverity::Info);
+        assert_eq!(TerminalOutcome::Failed.severity(), EventSeverity::Warning);
+        assert_eq!(
+            TerminalOutcome::Cancelled.severity(),
+            EventSeverity::Info,
+            "an intended stop is not an error",
+        );
     }
 
     #[test]
@@ -2123,6 +2474,63 @@ mod tests {
         assert!(!summary.chars().any(char::is_control), "{summary:?}");
         assert!(summary.contains("first second [2J x"), "{summary}");
         assert!(summary.ends_with("…\"") && summary.len() < 500, "{summary}");
+    }
+
+    /// NI-OD6 (`specs/Session-Activity-States.md` § Abandoning a session is
+    /// deleting it): a deleted sub-session's summary says it was deleted and
+    /// quotes the reason given with the deletion, labelled as unverified text
+    /// the server did not author and does not attribute (whoever could reach
+    /// the deletion endpoint sent it), bounded like a failure cause. A
+    /// deletion without a reason states none. The outcome is the run's own:
+    /// a session that had completed or failed keeps it, and `cancelled` is
+    /// only for a session the deletion itself ended.
+    #[test]
+    fn a_deleted_session_s_summary_keeps_its_outcome_and_quotes_the_reason_unverified() {
+        let run = FinishedRun::session(
+            "ses_child",
+            "session",
+            TerminalOutcome::Succeeded,
+            Duration::from_secs(185),
+        )
+        .with_operator_deletion(Some("the \"other\" attempt won"));
+        assert_eq!(run.outcome, TerminalOutcome::Succeeded);
+        let summary = finished_summary(&run);
+        assert_eq!(
+            summary,
+            "session ses_child succeeded after 3m5s; deleted; \
+             reason given with the deletion (unverified): \"the \\\"other\\\" attempt won\""
+        );
+        assert!(!summary.contains("operator-authored"), "{summary}");
+        assert!(!summary.contains("by the operator"), "{summary}");
+
+        for none in [None, Some(""), Some(" \n\t ")] {
+            let run = FinishedRun::session(
+                "ses_child",
+                "session",
+                TerminalOutcome::Cancelled,
+                Duration::from_secs(5),
+            )
+            .with_operator_deletion(none);
+            assert_eq!(
+                finished_summary(&run),
+                "session ses_child cancelled after 5s; deleted",
+                "{none:?}"
+            );
+        }
+
+        // One bounded line, whatever the reason held.
+        let long = format!("first\nsecond\u{1b}[2J\u{7} {}", "x".repeat(1000));
+        let run = FinishedRun::session("s", "session", TerminalOutcome::Cancelled, Duration::ZERO)
+            .with_operator_deletion(Some(&long));
+        let summary = finished_summary(&run);
+        assert!(!summary.chars().any(char::is_control), "{summary:?}");
+        let (_, quoted) = summary
+            .split_once("reason given with the deletion (unverified): \"")
+            .expect("labelled reason");
+        let quoted = quoted.strip_suffix('"').expect("closing quote");
+        assert!(quoted.starts_with("first second [2J x"), "{summary}");
+        assert_eq!(quoted.chars().count(), CAUSE_MAX_CHARS, "{summary}");
+        assert!(quoted.ends_with('…'), "{summary}");
     }
 
     /// Triage without opening the report: the agent's `outcome:` word and

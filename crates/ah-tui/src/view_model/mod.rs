@@ -55,6 +55,7 @@
 //! - **Testability**: Fully headless testing with mocked external APIs
 //!   and simulated time
 
+pub mod account_picker;
 pub mod agent_session_model;
 pub mod agents_selector_model;
 pub mod analytics_model;
@@ -63,7 +64,11 @@ pub mod autocomplete;
 pub mod branch_creation_model;
 pub mod branch_selector_model;
 pub mod changes_modal;
+pub mod context_breakdown;
+pub mod contributed_widgets;
+pub mod cost_popup;
 pub mod credentials_model;
+pub mod dashboard_inbox;
 pub mod dashboard_model;
 pub mod domain_approval_model;
 pub mod extras_defaults;
@@ -71,6 +76,7 @@ pub mod fleet_status;
 pub mod hydration;
 pub mod input;
 pub mod moment_source;
+pub mod picker;
 pub mod plan_modal;
 pub mod repository_selector_model;
 pub mod session_indicators;
@@ -85,6 +91,11 @@ pub mod team_management;
 pub mod token_usage;
 
 // Re-export the main types
+pub use account_picker::{
+    AccountPickerApi, AccountPickerSource, AccountPickerState, AgentAccountChoice, SystemWallClock,
+    WallClock, account_picker_items, account_picker_options, account_rows_for,
+    apply_account_choices, choice_of_item_id, item_id_of_choice,
+};
 pub use agent_session_model::AGENT_ACTIVITY_RETAIN_MAX;
 pub use agent_session_model::{AgentSessionMsg, AgentSessionViewModel};
 pub use agents_selector_model::{
@@ -98,7 +109,9 @@ pub use branch_creation_model::{
     BranchCreationFocus, BranchCreationParams, BranchCreationViewModel, BranchNameValidation,
 };
 pub use branch_selector_model::{
-    BranchDisplayItem, BranchIcon, BranchSelectorViewModel, BranchSortOrder, BranchState,
+    BranchDisplayItem, BranchIcon, BranchRestriction, BranchSortOrder, BranchState,
+    IN_PLACE_REASON, branch_picker, branch_picker_from_domain_branches, determine_icon_for_branch,
+    display_item_from_domain_branch, format_relative_time,
 };
 pub use changes_modal::{ChangesModalRow, ChangesModalViewModel};
 pub use domain_approval_model::{DomainApprovalAction, DomainApprovalViewModel};
@@ -108,6 +121,13 @@ pub use fleet_status::{
 };
 pub use hydration::{
     hydrate_activity_rows, hydrate_activity_rows_system_clock, hydrate_agent_session_view_model,
+    recorded_usage_events,
+};
+pub use picker::{
+    CONSECUTIVE_BONUS, DEFAULT_PAGE_SIZE, FuzzyMatch, MATCHED_CHAR_SCORE, MatchKind, MatchRank,
+    PickerFocus, PickerHit, PickerInput, PickerItem, PickerLoad, PickerOptions, PickerOutcome,
+    PickerRow, PickerSegment, PickerStyle, PickerTone, PickerViewModel, SUBSTRING_SCORE,
+    fuzzy_match, visible_window,
 };
 pub use plan_modal::{
     PLAN_EDITOR_TEMPLATE, PlanIterationPicker, PlanModalFocus, PlanModalViewModel,
@@ -115,12 +135,13 @@ pub use plan_modal::{
     strip_template_comments,
 };
 pub use repository_selector_model::{
-    RepositoryDisplayItem, RepositoryIcon, RepositorySelectorViewModel, RepositorySortOrder,
+    RepositoryDisplayItem, RepositoryIcon, RepositorySortOrder, repository_picker,
+    repository_picker_from_repositories,
 };
-pub use session_indicators::{DockEdge, ScrollIndicator, SessionIndicatorsViewModel};
+pub use session_indicators::{FsSnapshotMode, SessionIndicatorsViewModel};
 pub use session_viewer_model::{
-    DisplayItem, GutterConfig, GutterPosition, SessionViewerFocusState as RecorderFocusState,
-    SessionViewerMode, SessionViewerMouseAction, SessionViewerMsg as RecorderMsg,
+    DisplayItem, SessionViewerFocusState as RecorderFocusState, SessionViewerMode,
+    SessionViewerMouseAction, SessionViewerMsg as RecorderMsg,
     SessionViewerViewModel as RecorderViewModel, StatusBarViewModel as RecorderStatusBarViewModel,
 };
 pub use settings_dialog::{

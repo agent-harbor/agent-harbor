@@ -4,6 +4,56 @@
 
 When an agent executes a command that doesn't complete within a configurable timeout, the Anti-Halting Monitor analyzes all launched sub-processes to diagnose the issue and provide actionable feedback. The system uses a **diagnostic escalation ladder** with time budgets to balance responsiveness with diagnostic depth, and produces a **standardized evidence bundle** that agents and review tooling can reliably consume.
 
+### Authoritative Requirements
+
+#### AAH-AREQ1: Commands run through SIP-protected shells are observed through stackable-hooks' drop-in replacements `[status:approved]`
+
+Operator requirement (2026-11-11), verbatim: "This is already a known problem and one addressed
+at the stackable hooks level through a set of binaries that are shipped by stackable hooks which
+act as drop in replacement for the SIP-protected system binaries".
+
+Stated as an outcome: on macOS the live Anti-Halting Monitor observes what an agent runs through
+`/bin/sh` and `/bin/bash` — a helper or MCP server the agent starts through a shell, and an agent
+a wrapper launches through `/bin/sh -c 'exec …'` — because those protected system binaries are
+executed as the drop-in replacements `stackable-hooks` ships, which keep the command-trace shim
+([Command-Execution-Tracing.md](Command-Execution-Tracing.md) CET-AREQ1, § 7). The monitor does
+not fall back to "unobservable" for them, and the SIP state of the host does not matter.
+Rationale: a server the monitor cannot see speak is concluded as a stall, and an agent the
+monitor cannot see has no stall detected at all. Observed:
+`test_executor_launch_shape_monitors_the_agents_commands_only` and
+`test_an_acp_agent_s_commands_are_monitored_in_the_rest_shape`
+(`crates/ah-cli/tests/live_anti_halting_record.rs`) pass on macOS 26.5.1 with SIP enabled.
+
+#### AAH-AREQ2: A stalled command is reported through `ah agent monitor`, and interrupted only as a last resort `[status:approved]`
+
+Operator requirement (2026-11-13), verbatim: "If the agent has installed a native timeout, but
+can't process monitor events during foreground command execution, we deliver the monitor event
+and wait for the native timeout to kick in. If it doesn't kick in (a bug in the third-party agent
+that I think I've seen every now and then, we can have a late timer that terminates the command
+like we do in the fallback). if the third party agent delivers monitor events while waiting for
+foreground commands, there is no need to interrupt. If there is no monitor support, we use our
+fallback method".
+
+Stated as an outcome: a stall is delivered through `ah agent monitor` whenever the session has
+one. A foreground command is taken over only when the session has no monitor, or when the agent's
+own foreground timeout should have fired and did not. Rationale: a takeover replaces the tool
+result the agent waits for, and cuts off a misclassified healthy command. Observed (☐ not yet):
+a Claude Code session whose foreground command stalls gets the stall on its monitor, and the
+command is backgrounded by Claude Code's own timeout, not by Agent Harbor. Design:
+§ "Interrupt only as a last resort".
+
+#### AAH-AREQ3: A process tree that is working is never concluded hung `[status:approved]`
+
+Operator requirement (2026-11-13), choosing to specify the fix of the misclassification of a
+`cargo` build with eight compilers running as `deadlock`.
+
+Stated as an outcome: while any process of a command's tree gains CPU time or writes file bytes,
+the command is not concluded stalled, and in particular not `deadlock`, whatever its own threads
+wait on and however large the tree. Observed (☐ not yet): a `nix develop -c just …` build with
+output redirected to files runs to completion without an `[AH-ANTI-HALT]` takeover. Design:
+§ "A parent waiting on working descendants is never the hang"; the defect is recorded in
+`issues/2026-11-03-anti-halt-treats-long-silent-builds-and-recordings-as-hung-and-kills-them.org`.
+
 ### Safety Invariants
 
 The anti-halting system is critical infrastructure. A bug in hang detection or recovery must never cause the system itself to hang or crash. All implementations MUST adhere to these invariants:
@@ -35,6 +85,12 @@ match file.write_all(&data) {
 ```
 
 **Lint rule:** Anti-halting modules should use `#![deny(clippy::unwrap_used, clippy::expect_used)]`.
+
+**Text is UTF-8, not bytes.** The OutputGuard analyses arbitrary agent output. Slicing a `&str` at a byte offset (`&s[..n]`, `split_at`, `truncate`, an offset computed on one string applied to another) panics when the offset lands inside a multi-byte character — an em dash in a Claude session did exactly that and aborted the session (2026-10-31). Work in `char`s, split on `char` patterns, or use `str::get`. `ah-output-guard` enforces this outside its tests with `#![deny(clippy::string_slice, clippy::indexing_slicing)]`.
+
+**Containment on the live path.** A panic that escapes the OutputGuard must still not end the session. The live monitor (`AntiHaltingMonitor`) runs every guard operation under `catch_unwind`; when one panics it logs the panic once, retires that command's guard, and keeps monitoring the command without it (a command's stop then reports only its byte count). The next command gets a fresh guard.
+
+Containment only works where panics unwind. The workspace's release profile sets `panic = "abort"`, under which a panic aborts the process before anything can catch it, so in shipped builds the no-panic rule and its lints above are the protection; containment covers unwinding builds (development and tests) and any future change of the profile.
 
 #### 2. Bounded Loops with Wall-Clock Deadlines
 
@@ -252,12 +308,23 @@ From then on the spawned container's guarantee holds again: anything those proce
 born inside the cgroup — `setsid()` and a double fork included — and `cgroup.kill` ends all of
 them atomically.
 
-- **Where the cgroup goes**: into the caller's **own** cgroup, read from `/proc/self/cgroup`'s
-  unified (`0::`) line. That is the only directory an unprivileged Agent Harbor is guaranteed
-  to be able to create a child of (under systemd, the session's delegated scope); the
-  `/sys/fs/cgroup/ah` root of `[anti_halting.process_grouping]` needs root. Moving a process
-  between cgroups also needs write access to the **common ancestor**'s `cgroup.procs`, which
-  holds because the target is a descendant of this process and so already inside that scope.
+- **Where the cgroup goes**: under the cgroup the tree's **root** is in, read from its
+  `/proc/<pid>/cgroup` unified (`0::`) line, and only the processes in that same cgroup are
+  moved. cgroup limits are hierarchical, so a child directory keeps every limit of the cgroup
+  the command was started in: caps an agent put around a command
+  (`systemd-run --user --scope -p TasksMax=… -p MemoryMax=…`) still apply after the takeover.
+  A member in a cgroup of its own (the scope's command, under a shell that is the tree's root)
+  stays there and is reached by the walk alone, and a root whose cgroup cannot be given
+  children gets no cgroup tier. Neither does a root already inside an earlier takeover's
+  cgroup: that cgroup covers it, and a directory nested in it would keep the earlier takeover
+  from removing its own. The cgroup never goes anywhere else, since that would lift
+  the command's caps (issue #684). An agent's commands run in the session's cgroup unless it
+  moved them, so that is usually where it goes, and it is a directory an unprivileged Agent
+  Harbor can create a child of (under systemd, the session's delegated scope; a scope the
+  agent made is its user's too); the `/sys/fs/cgroup/ah` root of
+  `[anti_halting.process_grouping]` needs root. Moving a process between cgroups also needs
+  write access to the **common ancestor**'s `cgroup.procs`, which is the root's cgroup: the
+  one a child was just created in.
 - **The gap adoption cannot close**: a descendant that forked and was already gone from the
   walk's view when the tree was listed is never moved. The adoption therefore re-lists and
   re-admits until a pass finds nothing new, and the identity-pinned PPID walk
@@ -265,7 +332,7 @@ them atomically.
   for the rest. This tier **adds** a cgroup to the walk rather than replacing it: the cgroup
   reaches what reparented away from the walk, the walk reaches what was outside the cgroup
   when it was made.
-- **Best effort**: a host with no cgroup v2, no delegation of the session's own cgroup, or a
+- **Best effort**: a host with no cgroup v2, no delegation of the root's cgroup, or a
   read-only `/sys/fs/cgroup` gets no cgroup tier and is contained by the walk alone. That is
   reported at `DEBUG`, never silently treated as containment.
 - **A name that is already taken by a cgroup holding processes is refused**, because
@@ -606,6 +673,34 @@ stacks, `sock_diag`), and on other platforms one that answers `UnsupportedPlatfo
     (`sleep 600`'s `wchan` alone reads as a confident `WaitingForEvent` on Linux, and so does
     any command between two pieces of work). L1 is where the second sample is taken — the
     level the table above calls the one "a progressing command ends at".
+  - **The second sample is taken no earlier than the progress window after the first**
+    (`EngineConfig::progress_window`, 400 ms — macOS's L1 snapshot interval), clamped to L1's
+    budget. A rate over a window shorter than the command's own rhythm of work reads zero for a
+    command that is working: a download writing a chunk every 50 ms shows no growth in a 20 ms
+    slice between two chunks, and on Linux, where L1 is a single `/proc` read and L2 returns at
+    once when kernel stacks are unreadable, the levels alone spanned 25–45 ms. When the budget
+    cannot fit the window the bundle is marked degraded with how long the observation was, and
+    for the reason a progress-aware diagnosis never stops at L0 it does not stop at L1 on
+    confidence either: it goes on to L2, whose sample spans more, unless the incident's hard cap
+    is spent.
+- ☐ **A parent waiting on working descendants is never the hang** (`AAH-AREQ3`,
+  operator decision, 2026-11-13; the defect is
+  [`issues/2026-11-03-anti-halt-treats-long-silent-builds-and-recordings-as-hung-and-kills-them.org`](../issues/2026-11-03-anti-halt-treats-long-silent-builds-and-recordings-as-hung-and-kills-them.org)).
+  A process whose threads are blocked while its own descendants work, such as a shell in
+  `wait4`, `make`, `just`, or `cargo` with its worker threads parked in `futex` waits for
+  compilers it started, reads like `DeadlockOrContention` on its own. Three rules keep it from
+  being concluded one:
+  - **Progress counts every process of the tree.** The progress sample covers the whole tree,
+    not only the processes L0's quick classification read (at most 16), and a descendant's
+    CPU time and its writes to regular files are progress like the root's.
+  - **Working leaves are classified first.** When the tree has more processes than L0
+    classifies, it takes those with the largest CPU-time rise since the command started first,
+    so a busy leaf is never left out in favour of idle ancestors. A blocked process with a live
+    descendant that is consuming CPU or writing files is not a focus candidate.
+  - **A deadlock needs a quiescent tree.** `DeadlockOrContention` (and `deadlock` in a
+    takeover's `CLASSIFICATION`) is concluded only when no process of the tree gained CPU time
+    or wrote file bytes across the progress window. Otherwise the verdict is
+    `Verdict::Progressing`, as for any progressing command.
 - **Progress**: the engine samples the **whole tree's** CPU time, system calls and file I/O
   (accumulated per pid, so an exiting child is not negative progress) plus the command's
   output byte counter, and feeds them to the EWMA scorer (§ "Progress-Aware Timeouts"). Those
@@ -618,6 +713,28 @@ stacks, `sock_diag`), and on other platforms one that answers `UnsupportedPlatfo
   the request is progress-aware and the scorer says the command is progressing — or L1/L2 see
   it executing (CPU with system calls; varying stacks at high CPU) — the verdict is
   `Verdict::Progressing` and the monitor extends the deadline instead of concluding.
+- **File I/O is file-system I/O only.** Bytes a process moves through pipes, terminals and
+  sockets are not file I/O and must not be counted as it: terminal output is the `output_bytes`
+  signal, weak on purpose so that a spinner alone does not pass for work, and network traffic
+  has no counter (above). macOS's `ri_logical_writes` already measures exactly this — it rises
+  for a regular file and stays at 0 for writes to a pipe, a socket, a pty or `/dev/null`
+  (measured) — so the macOS signal is disk reads (`ri_diskio_bytesread`) plus logical writes.
+  Linux matches it rather than using `wchar`/`rchar`, which count every `write(2)` and `read(2)`
+  whatever the descriptor: the signal is the `read_bytes` and `write_bytes` of `/proc/<pid>/io`,
+  plus the writes `write_bytes` misses. The kernel charges `write_bytes` when a page-cache page
+  is dirtied in a file system that accounts writeback, which tmpfs and ramfs do not, so a
+  command writing into `/dev/shm` or a tmpfs `/tmp` would show no file I/O however much it
+  wrote. For every descriptor open for writing on a regular file on tmpfs or ramfs, the sampler
+  therefore adds how far the descriptor's position (`/proc/<pid>/fdinfo/<fd>`) advanced since
+  the last sample (`progress::linux::TmpfsWriteTracker`). That sees a command writing steadily
+  into a file it holds open; it misses a tmpfs file opened, written and closed between two
+  samples, and `pwrite(2)` and shared-mapping writes, which leave the position where it was. A
+  descriptor counts from where it is first seen, never from 0: a position is where the open file
+  is, not what this process wrote, and a child inheriting `> /tmp/build.log` at 10 MB must not
+  pass for 10 MB of work each time a stuck loop spawns one. The file system is identified from
+  the descriptor's `mnt_id` and `/proc/<pid>/mountinfo`, never by `stat` or `statfs` on the file,
+  which on a FUSE or NFS file wait for its server and would hang the sampler on the very hang it
+  is diagnosing.
 - **Prompts**: an interactive reading is corroborated (+0.05) when the command's last output
   matches an interactive prompt pattern.
 - **Runtime probes** run at L2 only when they apply to a process of the tree **and** are
@@ -1676,9 +1793,43 @@ show_alternatives = true
 
 ### Process Timeout Delivery and Periodic Backoff
 
-Agent Harbor bootstraps `ah agent monitor` at session start via the proxy's first-response synthetic tool call (see [Agent-Notification-Channel.md § Proxy first-response monitor bootstrap](Agent-Notification-Channel.md#proxy-first-response-monitor-bootstrap)) whenever the session's traffic passes the LLM API proxy and the third-party agent's capability record verifies a background stream-watching tool (Claude Code's `Monitor`, claude-code 2.1.140–2.1.300). Because `ah agent monitor` is the general-purpose session notification bus, it is started in every such session whose agent actually offers that tool — declared, or announced as deferred behind tool search — on its first main-loop request (the provider can withhold Claude Code's `Monitor`); elsewhere the agent starts it itself.
+Agent Harbor bootstraps `ah agent monitor` at session start via the proxy's first-response synthetic tool call (see [Agent-Notification-Channel.md § Proxy first-response monitor bootstrap](Agent-Notification-Channel.md#proxy-first-response-monitor-bootstrap)) whenever the session's traffic passes the LLM API proxy and the third-party agent's capability record verifies a background stream-watching tool (Claude Code's `Monitor`, claude-code 2.1.140–2.1.312). Because `ah agent monitor` is the general-purpose session notification bus, it is started in every such session whose agent actually offers that tool — declared, or announced as deferred behind tool search — on its first main-loop request (the provider can withhold Claude Code's `Monitor`); elsewhere the agent starts it itself.
 
-The same capability record (`NotificationCapability::acts_during_foreground_command`, `crates/ah-agents/src/notification_capability/capability.rs`) states whether the agent can receive and act on `ah agent monitor` output **while a foreground command is in flight**. For Claude Code it cannot: monitor events wait until the running tool batch returns. So `mode = "auto"` resolves a hung foreground command in a Claude Code session to `auto_background`. An agent with no verified stream tool is treated the same way.
+The same capability record (`NotificationCapability::acts_during_foreground_command`, `crates/ah-agents/src/notification_capability/capability.rs`) states whether the agent can receive and act on `ah agent monitor` output **while a foreground command is in flight**. For Claude Code it cannot: monitor events wait until the running tool batch returns. How `mode = "auto"` uses that fact is the next section.
+
+#### Interrupt only as a last resort (operator decision, 2026-11-13)
+
+_Serves: `AAH-AREQ2`._
+
+☐ Not yet implemented. Taking a foreground command over (`auto_background`) replaces the
+agent's tool result and interrupts work the agent is waiting for. A misclassified, healthy
+command is then cut off: on 2026-11-13 a `cargo` build with eight compilers running was
+reported as `deadlock` and taken over. So under `mode = "auto"` a stall is **reported through
+`ah agent monitor` whenever the session has one**, and the command is taken over only when the
+agent cannot be reached any other way. The capability record gains one fact per agent version,
+**`native_foreground_timeout`**: whether the agent's own tool bounds a foreground command, and
+the longest that bound can be. For Claude Code's Bash tool that is a timeout of 2 minutes by
+default and 10 minutes at most, after which Claude Code moves the command to the background and
+returns the tool call ("Output is being written to: `<path>`").
+
+For a stalled foreground command, `mode = "auto"` resolves as follows:
+
+1. **The agent acts on monitor events during a foreground command**
+   (`acts_during_foreground_command`): the stall goes to `ah agent monitor`, and the command is
+   never taken over. The agent decides what to do with it.
+2. **The agent cannot act on them, but bounds its foreground commands itself**
+   (`native_foreground_timeout`): the stall goes to `ah agent monitor` at once, and Agent
+   Harbor **waits for the agent's own timeout**. When that timeout fires, the agent reports the
+   command as backgrounded (§ "Foreground or background" below), its tool call returns, and the
+   agent reads the queued event. A **late timer** guards against the agent's timeout never
+   firing, which third-party agents have been seen to do: if the command is still a foreground
+   command `native_timeout_grace` (default 2 minutes) after the longest bound the record states,
+   counted from the command's start, Agent Harbor takes it over as `auto_background` does.
+3. **The session has no `ah agent monitor`, or the agent has no verified stream tool, or its
+   version is not verified**: the fallback, `auto_background`, as before.
+
+A command already in the background, and `mode = "monitor"` or `mode = "auto_background"` set
+explicitly, resolve as they did before this decision.
 
 What is configurable under `[anti_halting.process_timeouts]`—and gated by the third-party agent's version-pinned capability model—is **how a non-terminating or stalled process timeout notification is delivered** to the agent:
 
@@ -1691,7 +1842,7 @@ What is configurable under `[anti_halting.process_timeouts]`—and gated by the 
 
 2. **`auto_background` mode (Auto-Backgrounding + Synthetic Tool Completion)**:
    - The command shim / passthrough recorder moves the non-terminating foreground command into `BackgroundProcessManager`, detaches the foreground stdout/stderr pipe, returns a synthetic exit code (`130`), and writes the `[AH-ANTI-HALT]` diagnostic block directly into the command's `tool_result` output.
-   - **When used**: Selected when `process_timeouts.mode = "auto_background"`, or under `mode = "auto"` for foreground commands in agent harnesses whose capability record indicates that a running foreground tool call blocks the agent from taking a turn or reading `ah agent monitor` output until the foreground command exits. Once backgrounded, subsequent periodic reminders while that background process remains alive follow the exponential-backoff `monitor` schedule above.
+   - **When used**: Selected when `process_timeouts.mode = "auto_background"`, or under `mode = "auto"` only as the fallback of § "Interrupt only as a last resort": for a foreground command in a session with no `ah agent monitor` or an unverified agent, or by the late timer when the agent's own foreground timeout did not fire. Once backgrounded, subsequent periodic reminders while that background process remains alive follow the exponential-backoff `monitor` schedule above.
 
 ```toml
 [anti_halting.process_timeouts]
@@ -1712,6 +1863,11 @@ backoff_multiplier = 2.0
 
 # Cap on the interval between periodic process timeout notifications
 max_notification_interval = "30m"
+
+# ☐ (2026-11-13) How long after the agent's own longest foreground-command
+# timeout (capability record `native_foreground_timeout`) the late timer waits
+# before taking a still-blocking command over (§ "Interrupt only as a last resort")
+native_timeout_grace = "2m"
 ```
 
 #### How the table is resolved, and what a reminder is
@@ -1764,9 +1920,11 @@ runs with (`crates/ah-command-trace-server/src/anti_halting/process_timeouts.rs`
   command launched in the background → `monitor`, whatever the mode — no tool call waits on it,
   so there is no tool result to carry `[AH-ANTI-HALT]` and the agent's turn is free to read the
   queue; (2) `mode = "monitor"` → `monitor`; (3) `mode = "auto_background"` → in-band; (4)
-  `mode = "auto"` → `monitor` when the capability record says the agent acts on
-  `ah agent monitor` output during a foreground command, in-band otherwise — Claude Code, and
-  every agent with no verified stream tool, an unverified version, or that is not known.
+  `mode = "auto"` → as § "Interrupt only as a last resort" (`AAH-AREQ2`) says: `monitor`
+  whenever the session has `ah agent monitor` and the agent either acts on it during a
+  foreground command or bounds its foreground commands itself (`native_foreground_timeout`),
+  with the late timer as the only in-band takeover for the latter; in-band for every other
+  agent, one with no verified stream tool, an unverified version, or that is not known.
 - **Which agent, which version.** The record is looked up for the agent and version the
   **command itself** reports — Claude Code tags every shell of its Bash tool
   `AI_AGENT=claude-code_<version>_agent` (the version's dots as dashes), the exact version of
@@ -1786,7 +1944,8 @@ runs with (`crates/ah-command-trace-server/src/anti_halting/process_timeouts.rs`
   concluded. The signal is therefore what the agent reports in its native session file when a
   tool call returns while its command keeps running (`AgentBackgroundLaunches`, fed by the
   recorder's session watcher): Claude Code's "Output is being written to: `<path>`" (on every
-  way a Bash command reaches the background, 2.1.140–2.1.300) names the command whose standard
+  way a Bash command reaches the background, 2.1.140–2.1.312; 2.1.311 added one more, a
+  background sub-agent's foreground command moved there at its cap) names the command whose standard
   output is that file; Gemini CLI's "Command is running in background. PID: `<pid>`." / "moved
   to background (PID: `<pid>`)" names its process; Codex's "Process running with session ID
   `<n>`" in a result's header (not in the command's own output after `Output:`) names its
@@ -1795,7 +1954,9 @@ runs with (`crates/ah-command-trace-server/src/anti_halting/process_timeouts.rs`
   another's tool output names nothing, and an agent whose wording was not read (every other
   agent, Gemini CLI forks included) reports nothing. Like a capability record, a wording is
   pinned to the versions it was verified for where the command reports one: Claude Code's
-  output file names only a command whose `AI_AGENT` tag reports 2.1.140–2.1.300. Gemini CLI
+  output file names only a command whose `AI_AGENT` tag reports 2.1.140–2.1.312 (the real
+  2.1.300 and 2.1.312 were observed reporting a `run_in_background` command and a timed-out one
+  this way, the file being the command's standard output). Gemini CLI
   and Codex report no version to the recorder and none is probed, so theirs are pinned to the
   agent alone — a changed wording matches nothing and the command stays foreground; before
   the in-band takeover (M11 phase 2) relies on them, they need a version to be pinned to. A
@@ -1833,6 +1994,24 @@ Each conclusion records its delivery (`StallDelivery::Monitor` or `InBand`), the
 `[anti_halting.process_timeouts]` mode the live monitor resolved for the command (above), so the
 conclusion goes to the queue or rides the `[AH-ANTI-HALT]` tool result instead. While the
 concluded command keeps running, its reminders follow on the backoff schedule.
+
+**Evidence bundles are kept out of Git.** The default evidence directory is in the session's
+working tree on purpose — the bundle path is what the `follow_up` hands the agent, which reads
+it from inside its sandbox — but a bundle is session diagnostics, never part of the user's
+work: it must not appear in `git status`, and `git add -A` must not stage it. Before
+persisting a bundle the monitor writes a `.gitignore` containing `*` at the evidence
+directory's root (`ArtifactStore::keep_out_of_git`), which ignores the bundles and the file
+itself. A self-ignoring file is used rather than an entry in the repository's `info/exclude`
+because it runs no `git` process and writes nothing outside the evidence directory: it applies
+to whichever repository the directory is in — a linked worktree, a `GIT_DIR` layout or a nested
+repository alike, where `info/exclude` lives in a Git directory that may be shared with other
+worktrees or lie outside the sandbox — it keeps working if the repository is initialised later,
+it ignores nothing else under `.ah/` (which holds tracked repository configuration such as
+`.ah/config.toml`), and in an evidence directory outside any working tree it is a harmless extra
+file. An evidence directory that already has a `.gitignore` (an earlier bundle's, or the
+user's own) is left as it is, and one that is itself a working tree's root (holds `.git`) is
+never given `*`. Failing to write the file is logged and does not stop the bundle from being
+persisted (Safety Invariant 3).
 
 What calls it is `AntiHaltingMonitor::check_hang_conditions`
 (`crates/ah-command-trace-server/src/anti_halting/monitor.rs`), which the owner of the monitor
@@ -1877,6 +2056,9 @@ relays every trace notification to it, so no bridge shadows another.
   **started by the agent** (an agent-side process, below), and not inside an already-monitored
   command's tree. Every traced process started inside a command joins its tree (its output is
   the command's output); the diagnosis inspects the whole tree regardless.
+  The recorder's command-trace snapshot trigger and its `ah.command_exec` spans select their
+  commands by this same rule and implementation (`specs/AHR-Event-Fusion.md` § "How the shim
+  identifies top-level executions"), whether or not the session runs the monitor.
 - **Who the agent is.** _Agent-side_ processes — the agent's own runtime and the plumbing that
   launches it — are never commands:
   - the recorded command (started by the recorder, or by the command supervisor it starts);
@@ -2001,21 +2183,32 @@ relays every trace notification to it, so no bridge shadows another.
 - **Configuration.** The `[anti_halting]` table (§ "Configuration", resolved through the standard
   chain). `enabled = false`, or `--no-monitoring`, starts no monitor (the bridge still traces). A
   relative evidence directory (`.ah/diagnostics`) is placed in the session's working tree
-  (`--repo`). The session's queue is resolved the way `ah agent monitor` resolves it —
-  `AH_DAEMON_DB_PATH` / `AH_HOME`, `AH_TENANT_ID` — and the REST executor hands each session's
-  recorder its database and the session's organization in those variables, replacing any operator
-  override of them (with a warning). A server whose database is not a SQLite file (PostgreSQL, or in
-  memory) keeps no agent notification queue at all — the queue is a SQLite store — so the executor
-  tells the recorder (`AH_NOTIFICATION_QUEUE_UNAVAILABLE`), which then persists and records
-  conclusions but publishes them nowhere, saying so once, rather than into a default database the
-  session's readers never open.
+  (`--repo`), and ignores itself there so its bundles never show in `git status` (§ "The
+  conclusion, and what reaches the agent's queue"). The session's queue is resolved the way
+  `ah agent monitor` resolves it — `AH_DAEMON_DB_PATH` / `AH_HOME`, `AH_TENANT_ID` — and the
+  REST executor hands each session's recorder its database and the session's organization in
+  those variables, replacing any operator override of them (with a warning). A server whose
+  database is not a SQLite file (PostgreSQL, or in memory) keeps no agent notification queue at
+  all — the queue is a SQLite store — so the executor tells the recorder
+  (`AH_NOTIFICATION_QUEUE_UNAVAILABLE`), which then persists and records conclusions but
+  publishes them nowhere, saying so once, rather than into a default database the session's
+  readers never open.
 - **Shim safety.** The shim is never injected into an image that cannot take it — neither by
   the recorder into the recorded command, nor by the ACP client into its agent, nor by
   `stackable-hooks` into anything the agent's processes execute (`exec_image_compat`;
   [Command-Execution-Tracing.md](Command-Execution-Tracing.md) § 7): an `arm64e` image the kernel
-  runs with pointer authentication enabled (`/usr/bin/env`, `git`, `/bin/ls`, `/bin/dash`, …; the
-  shells and plugin hosts run with it disabled and are traced), an `arm64e` image whose decision
-  could not be observed, a foreign-architecture image, a Node.js single executable application.
+  runs with pointer authentication enabled (`/usr/bin/env`, `git`, `/bin/ls`, `/bin/dash`, …;
+  on macOS 26.5.1 `/bin/sh`, `/bin/bash`, `/bin/zsh` and `perl` as well), an `arm64e` image whose
+  decision could not be observed, a foreign-architecture image, a Node.js single executable
+  application. A protected system binary that Agent Harbor ships a drop-in replacement for
+  (`/bin/sh`, `/bin/bash`, the coreutils, …: the `sandbox-tools` package) is not withheld from
+  but **replaced**: the propagation hooks execute the replacement, which keeps the shim, and the
+  recorder and the ACP client start the replacement when the recorded command or the agent is
+  such a binary (AAH-AREQ1; [Command-Execution-Tracing.md](Command-Execution-Tracing.md) § 7,
+  "Drop-in replacements for the protected system binaries"). So an MCP server the agent starts
+  with `/bin/bash -c 'exec …'` is released at its first JSON-RPC message, and an agent a wrapper
+  starts with `/bin/sh -c 'exec "$0" "$@"' agent` has its commands monitored, on any Mac. A
+  protected binary with no replacement (`/bin/zsh`, `/bin/dash`) runs untraced.
   Such a process runs untraced instead of being killed; its start and end still come from its
   parent's spawn and wait hooks. The decision is observed on the image started suspended, inside
   the process about to execute it, so it never blocks that process: the kill is re-sent and the
@@ -2882,7 +3075,11 @@ On macOS the per-process signals are `PROC_PIDTASKALLINFO` CPU time and system-c
 (real counts, not sampled) and `proc_pid_rusage` disk-read plus logical-write bytes
 (`MacosProgressSampler`); there is no public per-process network byte counter, so network
 progress shows only when the data is written somewhere, and file changes are measured through
-the writes themselves rather than a directory watcher. The engine sums the signals over the
+the writes themselves rather than a directory watcher. On Linux the I/O signal is the
+`read_bytes` and `write_bytes` of `/proc/<pid>/io` plus the position growth of writable tmpfs
+file descriptors, which `write_bytes` does not charge (`LinuxProgressSampler`); on both
+platforms it is file-system I/O only, never pipe, terminal or socket traffic (§
+"Implementation: `HangDiagnosticEngine`", "Progress"). The engine sums the signals over the
 command's whole process tree.
 
 **Negative Progress Signals (Stuck Indicators):**
@@ -3637,18 +3834,19 @@ The progress scoring model MUST be calibrated against **known hang fixtures** be
 
 Implement small binaries that deterministically reproduce each stuck state:
 
-| Fixture                | Behavior                                 | Expected Classification       | Expected Confidence |
-| ---------------------- | ---------------------------------------- | ----------------------------- | ------------------- |
-| `hang_stdin_block`     | Block on `read(0, ...)` with TTY stdin   | `Interactive`                 | ≥0.9                |
-| `hang_deadlock`        | Two threads mutex deadlock               | `DeadlockOrContention`        | ≥0.85               |
-| `hang_busyloop_cpu`    | `while(true) {}` with high CPU           | `BusyLoop`                    | ≥0.9                |
-| `hang_busyloop_sleep`  | `while(true) { sleep(1ms) }`             | `BusyLoop` (lower confidence) | ≥0.7                |
-| `hang_network_connect` | `connect()` to non-routable IP           | `Network`                     | ≥0.85               |
-| `hang_network_recv`    | `recv()` on established socket, no data  | `Network`                     | ≥0.8                |
-| `hang_pipe_read`       | `read()` on pipe with no writer          | `WaitingForEvent`             | ≥0.8                |
-| `hang_futex_wait`      | `futex_wait` on never-signaled futex     | `DeadlockOrContention`        | ≥0.85               |
-| `progress_compile`     | Long-running compile with file output    | Timeout extended              | -                   |
-| `progress_download`    | Network transfer with bytes/sec progress | Timeout extended              | -                   |
+| Fixture                | Behavior                                                              | Expected Classification                 | Expected Confidence |
+| ---------------------- | --------------------------------------------------------------------- | --------------------------------------- | ------------------- |
+| `hang_stdin_block`     | Block on `read(0, ...)` with TTY stdin                                | `Interactive`                           | ≥0.9                |
+| `hang_deadlock`        | Two threads mutex deadlock                                            | `DeadlockOrContention`                  | ≥0.85               |
+| `hang_busyloop_cpu`    | `while(true) {}` with high CPU                                        | `BusyLoop`                              | ≥0.9                |
+| `hang_busyloop_sleep`  | `while(true) { sleep(1ms) }`                                          | `BusyLoop` (lower confidence)           | ≥0.7                |
+| `hang_network_connect` | `connect()` to non-routable IP                                        | `Network`                               | ≥0.85               |
+| `hang_network_recv`    | `recv()` on established socket, no data                               | `Network`                               | ≥0.8                |
+| `hang_pipe_read`       | `read()` on pipe with no writer                                       | `WaitingForEvent`                       | ≥0.8                |
+| `hang_futex_wait`      | `futex_wait` on never-signaled futex                                  | `DeadlockOrContention`                  | ≥0.85               |
+| `progress_compile`     | Long-running compile with file output                                 | Timeout extended                        | -                   |
+| `progress_download`    | Network transfer with bytes/sec progress                              | Timeout extended                        | -                   |
+| `progress_tmpfs_write` | 4 KiB every 50 ms into an open `/dev/shm` file; `--pipe`: into a pipe | Timeout extended; `--pipe`: no file I/O | -                   |
 
 #### Calibration Test Protocol
 
@@ -3751,12 +3949,12 @@ A backgrounded process:
 
 3. **Crash-resilient orphan reaping (persistent lease journal + OS-level process association)**:
    Even if Agent Harbor (the recorder, supervisor, or daemon) crashes or is killed with `SIGKILL`, taken-over and session-spawned processes MUST still be recognized and reaped — either immediately by the kernel or by a restarted Agent Harbor instance:
-   - **Immediate kernel backstop (Windows & Linux cgroup)**: On Windows, Job Objects configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` terminate all contained processes immediately when the crashed owner's handle closes. On Linux with cgroup v2, all descendants remain trapped inside the cgroup the takeover adopted the tree into — a child of the Agent Harbor process's **own** cgroup, named in the lease — even after the owner dies.
+   - **Immediate kernel backstop (Windows & Linux cgroup)**: On Windows, Job Objects configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` terminate all contained processes immediately when the crashed owner's handle closes. On Linux with cgroup v2, all descendants remain trapped inside the cgroup the takeover adopted the tree into — a child of the cgroup the tree's root was in, named in the lease — even after the owner dies.
    - **Persistent lease record (`<state base>/run/leases/<session_id>.json`)**: Whenever a session starts or `BackgroundProcessManager` takes over a process (and whenever `ProcessTreeContainedProcess` / `walk::Walker` observes new descendant members), Agent Harbor atomically persists a lease record containing:
      - `session_id: Uuid`
      - `owner: ProcessIdentity` — `(pid, start_time)` of the owning Agent Harbor process
      - `boot_id: Option<String>` — the boot the lease was written in, so a `(pid, start_time)` pair cannot be read across a reboot (see below)
-     - `cgroup_paths: Vec<PathBuf>` — Linux cgroup v2 directories created for the session/processes, recorded from the containment handle at the moment a tree is taken over (`TreeContainment::cgroup_dir`). Only a cgroup containment tier creates one: the Linux tier does (see "Adopting an already-running tree" above), on a host that delegates the session's own cgroup; macOS has none, so the field is empty there.
+     - `cgroup_paths: Vec<PathBuf>` — Linux cgroup v2 directories created for the session/processes, recorded from the containment handle at the moment a tree is taken over (`TreeContainment::cgroup_dir`). Only a cgroup containment tier creates one: the Linux tier does (see "Adopting an already-running tree" above), on a host that delegates the cgroup the tree's root is in; macOS has none, so the field is empty there.
      - `tracked_members: Vec<ProcessIdentity>` — `(pid, start_time)` of every taken-over root and remembered descendant member
        The lease file, and the `<session_id>.lock` beside it, are deleted only after `BackgroundProcessManager::terminate_all()` confirms the tree is dead (or a sweep proves it).
 
@@ -3764,17 +3962,17 @@ A backgrounded process:
 
      **Leases do not outlive a boot.** On Linux a process's start time is clock ticks **since boot**, so a `(pid, start_time)` pair written before a reboot can name a completely different process afterwards — while the lease, which lives under the state root, survives that reboot. Every lease therefore records `boot_id` (`/proc/sys/kernel/random/boot_id`), and a sweep **deletes a lease from another boot unread**: nothing it names can still be running, and probing its owner would describe whatever process holds that pid now. macOS start times are absolute microseconds since the epoch and need no boot id, so a macOS lease records none; a lease whose boot id and the host's disagree about even _existing_ is refused rather than guessed at.
 
-   - **OS-level process association (`AH_SESSION_ID`)**: Every process spawned in an Agent Harbor session inherits `AH_SESSION_ID=<session_id>` in its kernel environment block — the recorder exports it into everything it launches, whatever launched the recording. Even if a descendant on macOS or Linux (`ProcessGroupOnly`) double-forks between snapshots and is reparented to PID 1 (`launchd` / `init`), its **initial** kernel environment remains inspectable by same-UID processes via `sysctl([CTL_KERN, KERN_PROCARGS2, pid])` on macOS and `/proc/<pid>/environ` on Linux, and a process cannot shed the tag by editing its own copy of it. Only the one named variable is ever read back (`ah_proc_inspect::process_env_var`) and none of the block is logged: a process's environment routinely carries credentials. An earlier draft of this item also gave taken-over commands a per-command `AH_PROCESS_COOKIE`; it is deliberately **not** implemented, because nothing in the sweep below needs it — the session tag is what finds a process that left its tree, and the lease's identity seeds are what name the trees themselves, so a per-command cookie would be a second secret in every command's environment buying nothing.
+   - **OS-level process association (`AH_SESSION_ID`)**: Every process spawned in an Agent Harbor session inherits `AH_SESSION_ID=<session_id>` in its kernel environment block — the recorder exports it into everything it launches, whatever launched the recording. Even if a descendant on macOS or Linux (`ProcessGroupOnly`) double-forks between snapshots and is reparented away from its tree (to PID 1, `launchd` / `init`, or to the nearest child subreaper above it), its **initial** kernel environment remains inspectable by same-UID processes via `sysctl([CTL_KERN, KERN_PROCARGS2, pid])` on macOS and `/proc/<pid>/environ` on Linux, and a process cannot shed the tag by editing its own copy of it. Only the one named variable is ever read back (`ah_proc_inspect::process_env_var`) and none of the block is logged: a process's environment routinely carries credentials. An earlier draft of this item also gave taken-over commands a per-command `AH_PROCESS_COOKIE`; it is deliberately **not** implemented, because nothing in the sweep below needs it — the session tag is what finds a process that left its tree, and the lease's identity seeds are what name the trees themselves, so a per-command cookie would be a second secret in every command's environment buying nothing.
    - **Restart / periodic recovery sweep (`reap_orphaned_leases`)**: On daemon startup, `ah` CLI invocation, or new session initialization, Agent Harbor scans `<state base>/run/leases/*.json`. For any lease whose `owner: (pid, start_time)` is **provably** no longer alive (see "Failing closed" below):
      1. **Linux cgroup reap**: Freeze/kill any surviving processes in `cgroup_paths` (`cgroup.kill`) and remove the cgroup directories.
      2. **Identity-pinned `(pid, start_time)` tree walk**: Seed `ProcessTable::descendants_of_all` / `walk::Guard` with `tracked_members`. Every surviving seed whose `(pid, start_time)` still matches (preventing PID-reuse mis-targeting) — plus any new children it spawned after the crash — is terminated via the two-pass `SIGSTOP` $\to$ `SIGTERM` $\to$ `SIGKILL` sequence. The whole tree is **frozen and remembered before anything is asked to exit**: a parent that dies first orphans its children, after which no PPID walk can attribute them to the tree, and the remembered set — each member re-checked by identity before every signal — is what still reaches the stopped `setsid()` grandchild that ignores `SIGTERM`.
-     3. **OS environment tag sweep**: Scan same-UID processes reparented to PID 1 (`launchd` / `init`) whose kernel environment (`KERN_PROCARGS2` / `/proc/<pid>/environ`) matches `AH_SESSION_ID=<session_id>`, and terminate them and their PPID descendants via the identity-checked walker. Another user's process answers the environment read with a permission error rather than data, so it reads as "no tag" and is never a match.
+     3. **OS environment tag sweep**: Scan same-UID processes whose kernel environment (`KERN_PROCARGS2` / `/proc/<pid>/environ`) matches `AH_SESSION_ID=<session_id>` and whose parent's does not, and terminate them and their PPID descendants via the identity-checked walker. Such a process has left its tree, wherever it was reparented: an orphan goes to its nearest living ancestor that is a child subreaper (`prctl(PR_SET_CHILD_SUBREAPER)`: `systemd --user`, a container's init, a service manager) and to PID 1 only when there is none ([prctl(2)](https://man7.org/linux/man-pages/man2/prctl.2.html)), and Linux exposes no other process's subreaper flag, so the new parent cannot identify an orphan and the tag does. A tagged process under a tagged parent is reached through that parent's tree. The sweeping process itself is never a root, and its tagged children stay inside its tree (an untagged sweeper's tagged child is a root: the sweeper may be the subreaper that adopted it). Every process of a live session is safe because a lease with a live owner is never reaped, and a session's lease is written when the session starts, before anything is launched. A session resumed under the same id rewrites its lease before it launches anything, so the lease is read again after the scan and before the first signal, and a rewritten (or released) lease stops the sweep: it signals nothing and leaves the lease to its new owner. Each root's tag is also read again after its `(pid, start_time)` identity is taken, so a pid recycled since the scan is never signalled. The scan reads every process's tag, so it stops with the sweep's wall-clock budget like every other step, and a scan the budget cut short finds no roots and keeps the lease for the next sweep (a process it did not read could be a tagged process's parent). Another user's process answers the environment read with a permission error rather than data, so it reads as "no tag" and is never a match.
      4. Remove `<session_id>.json` **and the `<session_id>.lock` beside it** once termination is verified, so a finished session leaves nothing in the lease directory. A tree that could not be proven dead keeps its lease, so the next sweep finishes the job; a lease deleted early would lose the tree for ever.
    - **Failing closed**: reading a process's state can fail without the process being gone — the kernel may refuse the read (`hidepid`, an LSM, a MAC policy) or the read may fail for a reason that says nothing at all (a shortage of descriptors or memory, a torn record). Treating either as "not running" would make the owner of a **live** session read as dead and the sweep terminate a running session's trees, so every liveness decision in the sweep fails closed, exactly as `ah_proc_contain::walk` does ("Unknown state is never taken for an exit"). Concretely: "may this lease be reaped", "is this tree dead" and "did anything survive" answer _not proven dead_ — an unreadable probe counts as alive — while "may this pid be signalled" answers _proven to be this process_ — an unreadable probe is never signalled. An unreadable pid is therefore neither reaped nor forgotten.
 
      A pid whose state cannot be read is not the same as a pid that is not ours, so an unreadable probe is resolved further with `kill(pid, 0)`, which needs no read access: `ESRCH` proves the pid names nothing and `EPERM` proves it names a **different user's** process, in which case the Agent Harbor process of this user that the lease recorded is gone either way. Only "the pid exists, belongs to this user, and its state cannot be read" is genuinely unknown; that is transient by nature, so the owner probe retries it a bounded number of times within the sweep. A lease whose owner stays unreadable is kept, counted, and logged at `WARN` on every sweep naming the lease file and the owner pid — the resolution is a human's (confirm no Agent Harbor process holds that pid and delete the file), and it is also cleared by the reboot that invalidates the lease.
 
-   - **Never the sweep's own ancestry**: a sweep runs inside some process tree, and after a recorder crash that tree can be the one being reaped — the agent the recorder launched is orphaned to PID 1 and still carries the session's `AH_SESSION_ID`, so an `ah` command **the agent itself runs** would otherwise find and kill its own parent, the process waiting for that command's output. The sweep therefore never signals this process or any process it descends from: the guarantee `walk::Guard` already gives for tree members (`Refusal::Ancestor`), extended to the two places that address a PID outside the guard — the seed roots and the tag sweep's orphans. A lease skipped for this reason is **kept** and reaped by the next `ah` that does not descend from it.
+   - **Never the sweep's own ancestry**: a sweep runs inside some process tree, and after a recorder crash that tree can be the one being reaped — the agent the recorder launched is orphaned and still carries the session's `AH_SESSION_ID`, so an `ah` command **the agent itself runs** would otherwise find and kill its own parent, the process waiting for that command's output. The sweep therefore never signals this process or any process it descends from: the guarantee `walk::Guard` already gives for tree members (`Refusal::Ancestor`), extended to the two places that address a PID outside the guard — the seed roots and the tag sweep's orphans. A lease skipped for this reason is **kept** and reaped by the next `ah` that does not descend from it.
 
    - **Concurrency and cost**: Several `ah` processes may sweep at once, so each lease is reaped while its `<session_id>.lock` is held under a non-blocking exclusive `flock`; a sweep that finds the lock held leaves that lease to whoever holds it rather than signalling the same tree twice or waiting. The sweep also takes a time budget, and the budget is a **wall-clock bound**, not a start-work one: every wait inside it — the `SIGTERM` grace period, the post-`SIGKILL` drain, the cgroup removal poll — is clamped to what is left of it, and no new seed or orphan is started once it is spent. The budgets are 250 ms at `ah` startup and 5 s at session initialization.
 

@@ -195,6 +195,12 @@ impl PersistentTransport {
 pub struct RestClient {
     http_client: HttpClient,
     base_url: Url,
+    /// Further base URLs of the same server (a `[servers.<name>]` entry's
+    /// `fallback_urls`, Self-Hosted-Fleet.md §3.10): the other origins
+    /// [`Self::get_response_via`] and [`Self::request_json_with_headers_via`]
+    /// may address. Each shares the base URL's scheme, port and path
+    /// ([`Self::with_alternate_bases`]).
+    alternate_bases: Arc<Vec<Url>>,
     auth: AuthConfig,
     /// Renews the credential after a `401` ([`Self::with_credential_renewal`]).
     renewal: Option<RenewalHook>,
@@ -233,9 +239,82 @@ impl RestClient {
         Self {
             http_client,
             base_url,
+            alternate_bases: Arc::new(Vec::new()),
             auth,
             renewal: None,
         }
+    }
+
+    /// Name further addresses of the same server, tried by a caller that
+    /// walks them in order (Self-Hosted-Fleet.md §3.10, "Server address
+    /// resolution and fallback"): `alternates` are a catalog entry's
+    /// `fallback_urls`. Each must share the base URL's scheme, port and path,
+    /// so the client's credential is never presented over another scheme or
+    /// to another route; one that does not is refused, and the error names no
+    /// address (it may reach a log). The client's identity becomes the set of
+    /// origins: [`Self::get_response_via`] addresses any of them and nothing
+    /// else.
+    pub fn with_alternate_bases(mut self, alternates: &[String]) -> RestClientResult<Self> {
+        let shape = |url: &Url| {
+            (
+                url.scheme().to_string(),
+                url.port_or_known_default(),
+                url.path().trim_end_matches('/').to_string(),
+            )
+        };
+        let primary = shape(&self.base_url);
+        let mut parsed = Vec::with_capacity(alternates.len());
+        for alternate in alternates {
+            let mut url = Url::parse(alternate.trim()).map_err(|_| {
+                RestClientError::UnexpectedResponse(
+                    "a fallback address of the server is not a URL".to_string(),
+                )
+            })?;
+            if url.host_str().is_none_or(str::is_empty) || shape(&url) != primary {
+                return Err(RestClientError::UnexpectedResponse(
+                    "a fallback address of the server does not share the scheme, port and path of its url"
+                        .to_string(),
+                ));
+            }
+            // The same path as the base URL's, trailing `/` included, so a
+            // relative request path resolves to the same route at every
+            // address.
+            url.set_path(self.base_url.path());
+            url.set_query(None);
+            url.set_fragment(None);
+            parsed.push(url);
+        }
+        self.alternate_bases = Arc::new(parsed);
+        Ok(self)
+    }
+
+    /// Every address of this server, the base URL first, then the
+    /// alternates in order ([`Self::with_alternate_bases`]). The strings are
+    /// the ones [`Self::get_response_via`] accepts.
+    pub fn addresses(&self) -> Vec<String> {
+        std::iter::once(&self.base_url)
+            .chain(self.alternate_bases.iter())
+            .map(|url| url.as_str().to_string())
+            .collect()
+    }
+
+    /// The base URL `address` names, when it is one of this client's
+    /// addresses ([`Self::addresses`]); every other address is refused, so a
+    /// request can go only to one of the server's validated origins.
+    fn base_for(&self, address: &str) -> RestClientResult<&Url> {
+        let wanted = Url::parse(address).map_err(|_| {
+            RestClientError::UnexpectedResponse(
+                "the address is not one of this server's".to_string(),
+            )
+        })?;
+        std::iter::once(&self.base_url)
+            .chain(self.alternate_bases.iter())
+            .find(|base| base.origin() == wanted.origin() && base.path() == wanted.path())
+            .ok_or_else(|| {
+                RestClientError::UnexpectedResponse(
+                    "the address is not one of this server's".to_string(),
+                )
+            })
     }
 
     /// Renew the credential through `renewal` when the server answers `401`,
@@ -432,10 +511,106 @@ impl RestClient {
         Ok(EventStream::from_response(response))
     }
 
+    /// GET `path` with this client's credential (renewed after a `401`, like
+    /// every other request) and return the response **whatever its status**,
+    /// with its body unread, for a caller that maps the status itself and
+    /// bounds or streams the body (the account limits hub-view reader,
+    /// milestone AL40). `accept` is the `Accept` header.
+    ///
+    /// `path` is resolved against the base URL and must stay on its origin
+    /// and under its path: an absolute or scheme-relative URL naming another
+    /// server, and a path that holds a dot segment or leaves the base path,
+    /// are refused before anything is sent, so a path built from request
+    /// input can never send this client's credential elsewhere, nor to
+    /// another route of the same server.
+    pub async fn get_response(&self, path: &str, accept: &str) -> RestClientResult<Response> {
+        let url = confined_url_on(&self.base_url, path)?;
+        let request = self.http_client.get(url).header(reqwest::header::ACCEPT, accept);
+        self.send_authenticated(request).await
+    }
+
+    /// [`Self::get_response`] at `address`, one of this client's addresses
+    /// ([`Self::addresses`], Self-Hosted-Fleet.md §3.10), with the same
+    /// credential (and the same renewal). An address outside the set is
+    /// refused, and `path` is confined to `address`'s origin and path exactly
+    /// as [`Self::get_response`] confines it to the base URL's, before
+    /// anything is sent.
+    pub async fn get_response_via(
+        &self,
+        address: &str,
+        path: &str,
+        accept: &str,
+    ) -> RestClientResult<Response> {
+        let url = confined_url_on(self.base_for(address)?, path)?;
+        let request = self.http_client.get(url).header(reqwest::header::ACCEPT, accept);
+        self.send_authenticated(request).await
+    }
+
+    /// Send an authenticated request (a JSON `body` for `POST`/`PUT`, `None`
+    /// for `GET`) carrying `headers` besides the credential to `address`, one
+    /// of this client's addresses (Self-Hosted-Fleet.md §3.10), and return
+    /// the response **whatever its status**, its body unread, once its
+    /// headers arrived: a caller that walks the addresses classifies the
+    /// status itself (a `421` moves on) and decodes the answer with
+    /// [`Self::json_from_response`]. An address outside the set is refused,
+    /// and `path` (absolute, `/api/v1/...`, or relative) must stay on
+    /// `address`'s origin: an absolute URL naming another server is refused
+    /// before anything is sent. The credential is renewed as for every other
+    /// call.
+    pub async fn send_with_headers_via<B>(
+        &self,
+        address: &str,
+        method: Method,
+        path: &str,
+        headers: reqwest::header::HeaderMap,
+        body: Option<&B>,
+    ) -> RestClientResult<Response>
+    where
+        B: serde::Serialize,
+    {
+        let base = self.base_for(address)?;
+        let url = base.join(path)?;
+        if url.origin() != base.origin() {
+            return Err(RestClientError::UnexpectedResponse(
+                "the request path names another server".to_string(),
+            ));
+        }
+        let mut request = self.http_client.request(method, url).headers(headers);
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+        self.send_authenticated(request).await
+    }
+
+    /// The JSON answer of `response`, or the server's error for a status
+    /// other than `2xx`, as every typed call of this client reads it.
+    pub async fn json_from_response<T: DeserializeOwned>(
+        &self,
+        response: Response,
+    ) -> RestClientResult<T> {
+        self.handle_response(response).await
+    }
+
+    #[cfg(test)]
+    fn confined_url(&self, path: &str) -> RestClientResult<Url> {
+        confined_url_on(&self.base_url, path)
+    }
+
     /// Create a client from a base URL string
     pub fn from_url(base_url: &str, auth: AuthConfig) -> RestClientResult<Self> {
         let base_url = Url::parse(base_url)?;
         Ok(Self::new(base_url, auth))
+    }
+
+    /// This client aimed at `base_url`, another address of the same server
+    /// (Self-Hosted-Fleet.md §3.10). The credential, its renewal hook and the
+    /// HTTP settings carry over, so one renewal serves every address. The
+    /// caller is responsible for `base_url` naming the same server.
+    pub fn with_base_url(&self, base_url: &str) -> RestClientResult<Self> {
+        Ok(Self {
+            base_url: Url::parse(base_url)?,
+            ..self.clone()
+        })
     }
 
     /// Get the base URL
@@ -1686,6 +1861,56 @@ impl RestClient {
         self.get(url.as_ref()).await
     }
 
+    /// Search the sessions of the caller's tenant
+    /// (`GET /api/v1/search/sessions`, `specs/Federated-Session-Search.md`
+    /// §3.3): `limit` hits at most, of `agent` only when given.
+    pub async fn search_sessions(
+        &self,
+        query: &str,
+        limit: Option<usize>,
+        agent: Option<&str>,
+    ) -> RestClientResult<ah_rest_api_contract::SessionSearchResponse> {
+        let mut url = self.base_url.join("/api/v1/search/sessions")?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("q", query);
+            if let Some(limit) = limit {
+                pairs.append_pair("limit", &limit.to_string());
+            }
+            if let Some(agent) = agent {
+                pairs.append_pair("agent", agent);
+            }
+        }
+        self.get(url.as_ref()).await
+    }
+
+    /// The turns of a session around the turns that match `around`
+    /// (`GET /api/v1/sessions/{id}/excerpt`), with `context` turns on each
+    /// side, for at most `max` matches.
+    pub async fn session_excerpt(
+        &self,
+        session_id: &str,
+        around: &str,
+        context: Option<usize>,
+        max: Option<usize>,
+    ) -> RestClientResult<ah_rest_api_contract::SessionExcerptResponse> {
+        let mut url = self.base_url.join(&format!(
+            "/api/v1/sessions/{}/excerpt",
+            encode_path_segment(session_id)
+        ))?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("around", around);
+            if let Some(context) = context {
+                pairs.append_pair("context", &context.to_string());
+            }
+            if let Some(max) = max {
+                pairs.append_pair("max", &max.to_string());
+            }
+        }
+        self.get(url.as_ref()).await
+    }
+
     /// List a task's feedback requests (`GET /api/v1/tasks/{id}/feedback`).
     pub async fn list_task_feedback(
         &self,
@@ -1755,6 +1980,134 @@ impl RestClient {
         self.get(&url).await
     }
 
+    /// The items waiting for the operator, in the server's next-item
+    /// selector order (`GET /api/v1/inbox`).
+    pub async fn get_inbox(&self) -> RestClientResult<ah_rest_api_contract::InboxResponse> {
+        self.get("/api/v1/inbox").await
+    }
+
+    /// Hold a write-gated connector tool call as an approval proposal
+    /// (`POST /api/v1/proposals`): the Connector Tool Gateway's entry point.
+    pub async fn create_proposal(
+        &self,
+        request: &ah_rest_api_contract::CreateProposalRequest,
+    ) -> RestClientResult<ah_rest_api_contract::CreateProposalResponse> {
+        self.post("/api/v1/proposals", request).await
+    }
+
+    /// List write-gated tool proposals (`GET /api/v1/proposals`), optionally
+    /// of one department and/or one status (`pending`, `approved`, `rejected`).
+    pub async fn list_proposals(
+        &self,
+        department: Option<&str>,
+        status: Option<&str>,
+    ) -> RestClientResult<ah_rest_api_contract::ProposalListResponse> {
+        let mut query: Vec<String> = Vec::new();
+        if let Some(department) = department {
+            query.push(format!("department={}", path_component(department)));
+        }
+        if let Some(status) = status {
+            query.push(format!("status={}", path_component(status)));
+        }
+        let path = if query.is_empty() {
+            "/api/v1/proposals".to_string()
+        } else {
+            format!("/api/v1/proposals?{}", query.join("&"))
+        };
+        self.get(&path).await
+    }
+
+    /// One proposal (`GET /api/v1/proposals/{id}`).
+    pub async fn get_proposal(
+        &self,
+        proposal_id: &str,
+    ) -> RestClientResult<ah_rest_api_contract::Proposal> {
+        self.get(&format!(
+            "/api/v1/proposals/{}",
+            path_component(proposal_id)
+        ))
+        .await
+    }
+
+    /// Approve a proposal and execute its held call
+    /// (`POST /api/v1/proposals/{id}/approve`). `approver_token` is the local
+    /// approver credential an unauthenticated owner presents
+    /// (`X-AH-Proposal-Approver`); a signed-in caller passes `None`.
+    pub async fn approve_proposal(
+        &self,
+        proposal_id: &str,
+        note: Option<&str>,
+        approver_token: Option<&str>,
+    ) -> RestClientResult<ah_rest_api_contract::Proposal> {
+        self.decide_proposal(proposal_id, "approve", note, approver_token).await
+    }
+
+    /// Reject a proposal (`POST /api/v1/proposals/{id}/reject`); see
+    /// [`Self::approve_proposal`] for `approver_token`.
+    pub async fn reject_proposal(
+        &self,
+        proposal_id: &str,
+        note: Option<&str>,
+        approver_token: Option<&str>,
+    ) -> RestClientResult<ah_rest_api_contract::Proposal> {
+        self.decide_proposal(proposal_id, "reject", note, approver_token).await
+    }
+
+    async fn decide_proposal(
+        &self,
+        proposal_id: &str,
+        verb: &str,
+        note: Option<&str>,
+        approver_token: Option<&str>,
+    ) -> RestClientResult<ah_rest_api_contract::Proposal> {
+        let body = ah_rest_api_contract::DecideProposalRequest {
+            note: note.map(str::to_string),
+        };
+        let mut headers = reqwest::header::HeaderMap::new();
+        if let Some(token) = approver_token {
+            let mut value = reqwest::header::HeaderValue::from_str(token).map_err(|_| {
+                RestClientError::Auth("the approver credential is not a header value".to_string())
+            })?;
+            value.set_sensitive(true);
+            headers.insert("x-ah-proposal-approver", value);
+        }
+        self.request_json_with_headers(
+            Method::POST,
+            &format!("/api/v1/proposals/{}/{verb}", path_component(proposal_id)),
+            headers,
+            Some(&body),
+        )
+        .await
+    }
+
+    /// What the account picker lists for `agent`
+    /// (`GET /api/v1/account-picker?agent=…[&sessionId=…][&repo=…]`,
+    /// `specs/REST-Service/API.md` § "Account Picker Items"). `session_id` is
+    /// the session being switched, `repo` the repository of a launch with no
+    /// session yet; the query is built with escaping, so a repository URL
+    /// travels intact.
+    pub async fn get_account_picker(
+        &self,
+        agent: &str,
+        session_id: Option<&str>,
+        repo: Option<&str>,
+    ) -> RestClientResult<ah_rest_api_contract::AccountPickerItems> {
+        let mut path =
+            url::Url::parse("http://localhost/api/v1/account-picker").expect("static path parses");
+        {
+            let mut pairs = path.query_pairs_mut();
+            pairs.append_pair("agent", agent);
+            if let Some(session_id) = session_id {
+                pairs.append_pair("sessionId", session_id);
+            }
+            if let Some(repo) = repo {
+                pairs.append_pair("repo", repo);
+            }
+        }
+        let path = format!("{}?{}", path.path(), path.query().unwrap_or_default());
+        self.get(&path).await
+    }
+
     /// Change a session's priority (`PATCH /api/v1/sessions/{id}`).
     ///
     /// The server records a `priority_changed` timeline event when the level
@@ -1771,6 +2124,15 @@ impl RestClient {
         self.patch(&url, &request).await
     }
 
+    /// Tell the server the operator is looking at the session now
+    /// (`PUT /api/v1/sessions/{id}/viewing`, no body, `204`): the Manager's
+    /// evaluation scheduler holds the session's waiting item until 60 s after
+    /// the last one. See `ah_cli::viewing_heartbeat` for the cadence.
+    pub async fn put_session_viewing(&self, session_id: &str) -> RestClientResult<()> {
+        let url = format!("/api/v1/sessions/{}/viewing", session_id);
+        self.request(Method::PUT, &url, None::<&()>).await
+    }
+
     /// Stop a session
     pub async fn stop_session(
         &self,
@@ -1784,10 +2146,31 @@ impl RestClient {
         self.post(&url, &body).await
     }
 
-    /// Cancel a session (force terminate)
+    /// Cancel a session (force terminate) and delete it.
     pub async fn cancel_session(&self, session_id: &str) -> RestClientResult<()> {
+        self.cancel_session_with_reason(session_id, None).await
+    }
+
+    /// Cancel and delete a session, saying why: the reason travels as the
+    /// `DELETE`'s `{ "reason": "..." }` body, and for a sub-session it is
+    /// delivered to the agent that launched it
+    /// (`specs/Session-Activity-States.md` § "Abandoning a session is
+    /// deleting it"). `None` sends no body.
+    pub async fn cancel_session_with_reason(
+        &self,
+        session_id: &str,
+        reason: Option<&str>,
+    ) -> RestClientResult<()> {
         let url = format!("/api/v1/sessions/{}", session_id);
-        self.delete(&url).await
+        match reason {
+            Some(reason) => {
+                let body = DeleteSessionRequest {
+                    reason: Some(reason.to_string()),
+                };
+                self.request(Method::DELETE, &url, Some(&body)).await
+            }
+            None => self.delete(&url).await,
+        }
     }
 
     /// Pause a session
@@ -2101,7 +2484,7 @@ impl RestClient {
         body: &RecordingAppendRequest,
     ) -> RestClientResult<RecordingAppendResponse> {
         let url = format!("/api/v1/sessions/{}/recording/append", session_id);
-        match self.recording_append_binary(&url, body).await {
+        match self.recording_append_binary(&url, body, None).await {
             Err(RestClientError::ServerError { status, .. })
                 if status == StatusCode::UNSUPPORTED_MEDIA_TYPE =>
             {
@@ -2109,6 +2492,97 @@ impl RestClient {
             }
             result => result,
         }
+    }
+
+    /// [`Self::recording_append`] carrying `headers` besides the credential:
+    /// a local daemon names its device id (`X-AH-Device-Id`), the origin of
+    /// the direct session it uploads (Self-Hosted-Fleet M20). Binary upload
+    /// only.
+    pub async fn recording_append_with_headers(
+        &self,
+        session_id: &str,
+        body: &RecordingAppendRequest,
+        headers: reqwest::header::HeaderMap,
+    ) -> RestClientResult<RecordingAppendResponse> {
+        let url = self.base_url.join(&format!("/api/v1/sessions/{session_id}/recording/append"))?;
+        let mut request = self
+            .http_client
+            .post(url)
+            .headers(headers)
+            .header(CONTENT_TYPE, AHR_FRAMES_CONTENT_TYPE)
+            .header(HEADER_LAST_EVENT_SEQ, body.last_event_seq.to_string())
+            .body(body.frames.clone());
+        if let Some(frame_count) = count_length_prefixed_frames(&body.frames) {
+            request = request.header(HEADER_FRAME_COUNT, frame_count.to_string());
+        }
+        let response = self.send_authenticated(request).await?;
+        self.handle_response(response).await
+    }
+
+    /// [`Self::recording_finalize`] carrying `headers` besides the credential.
+    pub async fn recording_finalize_with_headers(
+        &self,
+        session_id: &str,
+        body: &RecordingFinalizeRequest,
+        headers: reqwest::header::HeaderMap,
+    ) -> RestClientResult<RecordingFinalizeResponse> {
+        self.request_json_with_headers(
+            Method::POST,
+            &format!("/api/v1/sessions/{session_id}/recording/finalize"),
+            headers,
+            Some(body),
+        )
+        .await
+    }
+
+    /// [`Self::open_event_stream`] carrying `headers` besides the credential.
+    pub async fn open_event_stream_with_headers(
+        &self,
+        path: &str,
+        headers: reqwest::header::HeaderMap,
+    ) -> RestClientResult<EventStream> {
+        let url = self.base_url.join(path)?;
+        let request = self
+            .http_client
+            .get(url)
+            .headers(headers)
+            .header(reqwest::header::ACCEPT, "text/event-stream");
+        let response = self.send_authenticated(request).await?;
+        if !response.status().is_success() {
+            return Err(response_to_client_error(response).await);
+        }
+        Ok(EventStream::from_response(response))
+    }
+
+    /// POST a streamed body of `content_type` to `path`, carrying `headers`
+    /// besides the credential, and wait for the answer, which the server sends
+    /// once the stream ends (or it stops reading it). The body cannot be
+    /// replayed, so a refused credential is renewed before the request rather
+    /// than after it. A non-`2xx` answer is the server's error.
+    pub async fn post_byte_stream<S>(
+        &self,
+        path: &str,
+        headers: reqwest::header::HeaderMap,
+        content_type: &str,
+        body: S,
+    ) -> RestClientResult<StatusCode>
+    where
+        S: futures::Stream<Item = Result<Vec<u8>, std::io::Error>> + Send + 'static,
+    {
+        self.ensure_fresh_credential().await?;
+        let url = self.base_url.join(path)?;
+        let request = self
+            .http_client
+            .post(url)
+            .headers(headers)
+            .header(CONTENT_TYPE, content_type)
+            .body(reqwest::Body::wrap_stream(body));
+        let (response, _) = self.send_with_current_credential(request).await?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(response_to_client_error(response).await);
+        }
+        Ok(status)
     }
 
     /// Finalize the upstream session recording (M10).
@@ -2119,6 +2593,57 @@ impl RestClient {
     ) -> RestClientResult<RecordingFinalizeResponse> {
         let url = format!("/api/v1/sessions/{}/recording/finalize", session_id);
         self.post(&url, body).await
+    }
+
+    /// Register an agent-native session converted on this host as an
+    /// imported session (`POST /api/v1/sessions/import`,
+    /// Fleet-Session-Archive.md §3 "Registration").
+    pub async fn import_session(
+        &self,
+        body: &SessionImportRequest,
+    ) -> RestClientResult<SessionImportResponse> {
+        self.post("/api/v1/sessions/import", body).await
+    }
+
+    /// [`Self::recording_append`] for an imported session: the request names
+    /// the recording generation of the registration it uploads for
+    /// ([`RECORDING_GENERATION_HEADER`]), which the server requires for an
+    /// imported session and refuses with `409` when a later registration
+    /// superseded it (Fleet-Session-Archive.md §3 "Recording generation").
+    /// Sent in the binary frame encoding only; the server that has the import
+    /// route has it.
+    pub async fn imported_recording_append(
+        &self,
+        session_id: &str,
+        body: &RecordingAppendRequest,
+        recording_generation: u64,
+    ) -> RestClientResult<RecordingAppendResponse> {
+        let url = format!("/api/v1/sessions/{}/recording/append", session_id);
+        self.recording_append_binary(&url, body, Some(recording_generation)).await
+    }
+
+    /// [`Self::recording_finalize`] for an imported session, naming its
+    /// recording generation (see [`Self::imported_recording_append`]).
+    pub async fn imported_recording_finalize(
+        &self,
+        session_id: &str,
+        body: &RecordingFinalizeRequest,
+        recording_generation: u64,
+    ) -> RestClientResult<RecordingFinalizeResponse> {
+        let url = self.base_url.join(&format!(
+            "/api/v1/sessions/{}/recording/finalize",
+            session_id
+        ))?;
+        let request = self
+            .http_client
+            .post(url)
+            .header(
+                RECORDING_GENERATION_HEADER,
+                recording_generation.to_string(),
+            )
+            .json(body);
+        let response = self.send_authenticated(request).await?;
+        self.handle_response(response).await
     }
 
     /// Get session info (fleet and endpoints)
@@ -2213,6 +2738,17 @@ impl RestClient {
         executor_id: &str,
     ) -> RestClientResult<serde_json::Value> {
         self.get(&format!("/api/v1/executors/{executor_id}/features")).await
+    }
+
+    /// The server's own executor summary, without the executors of servers
+    /// it is connected to (`GET /api/v1/executors/summary?scope=local`):
+    /// what a daemon adds to its own badge (DAPP-AREQ3). Asking for the local
+    /// scope keeps two daemons connected to each other from asking each
+    /// other in a loop.
+    pub async fn get_executor_summary(
+        &self,
+    ) -> RestClientResult<ah_rest_api_contract::ExecutorSummaryResponse> {
+        self.get("/api/v1/executors/summary?scope=local").await
     }
 
     /// `GET /api/v1/executors` — the full discovery envelope.
@@ -2370,6 +2906,15 @@ impl RestClient {
         workspace_id: &str,
     ) -> RestClientResult<ah_rest_api_contract::WorkspaceConfiguration> {
         self.get(&format!("/api/v1/workspaces/{workspace_id}/configuration")).await
+    }
+
+    /// Read the Org-Chart & Heartbeat projection of workspace `workspace_id`
+    /// (`GET /api/v1/workspaces/{id}/org-chart`).
+    pub async fn get_workspace_org_chart(
+        &self,
+        workspace_id: &str,
+    ) -> RestClientResult<ah_rest_api_contract::org::WorkspaceOrgChartResponse> {
+        self.get(&format!("/api/v1/workspaces/{workspace_id}/org-chart")).await
     }
 
     /// Preview a launch's execution contract
@@ -2566,6 +3111,7 @@ impl RestClient {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            allowed_tools: None,
         };
 
         // If draft_id is "draft-123" (placeholder), this is a new draft, so POST to create
@@ -2661,6 +3207,7 @@ impl RestClient {
         &self,
         path: &str,
         body: &RecordingAppendRequest,
+        recording_generation: Option<u64>,
     ) -> RestClientResult<RecordingAppendResponse> {
         let url = if path.starts_with("http") {
             path.to_string()
@@ -2676,6 +3223,9 @@ impl RestClient {
             .body(body.frames.clone());
         if let Some(frame_count) = count_length_prefixed_frames(&body.frames) {
             request = request.header(HEADER_FRAME_COUNT, frame_count.to_string());
+        }
+        if let Some(generation) = recording_generation {
+            request = request.header(RECORDING_GENERATION_HEADER, generation.to_string());
         }
         // The uploader's credential is renewed the same way as every other
         // request's: once, then the server's answer stands.
@@ -2977,6 +3527,53 @@ fn count_length_prefixed_frames(buf: &[u8]) -> Option<usize> {
     Some(count)
 }
 
+/// `path` resolved against `base_url` (a client's base URL or one of its
+/// alternates), refused unless the result stays
+/// on the base URL's origin **and under its path**. A dot segment (`..`,
+/// `.`, and their percent-encoded spellings `%2e%2e`, `.%2E`, …, which the
+/// URL standard resolves exactly like `..` and `.`) is refused outright:
+/// it would move a request built from a value such as an account id onto
+/// another route of the same server
+/// (<https://url.spec.whatwg.org/#double-dot-path-segment>).
+fn confined_url_on(base_url: &Url, path: &str) -> RestClientResult<Url> {
+    let refuse = |why: &str| Err(RestClientError::UnexpectedResponse(why.to_string()));
+    let path_part = path.split(['?', '#']).next().unwrap_or_default();
+    let is_dot_segment = |segment: &str| {
+        let decoded = segment.to_ascii_lowercase().replace("%2e", ".");
+        decoded == "." || decoded == ".."
+    };
+    if path_part.split(['/', '\\']).any(is_dot_segment) {
+        return refuse("the request path holds a dot segment");
+    }
+    let url = base_url.join(path)?;
+    if url.origin() != base_url.origin() {
+        return refuse("the request path names another server");
+    }
+    // The base's directory: everything up to its last `/`, which is what
+    // a relative path resolves under.
+    let base_path = base_url.path();
+    let base_dir = &base_path[..base_path.rfind('/').map_or(0, |at| at + 1)];
+    if !url.path().starts_with(base_dir) {
+        return refuse("the request path leaves the base URL");
+    }
+    Ok(url)
+}
+
+/// Percent-encode one URL path segment or query value: every byte outside the
+/// RFC 3986 unreserved set becomes `%XX`, so an id or filter cannot add path
+/// segments or query parameters.
+fn path_component(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3005,6 +3602,182 @@ mod tests {
         assert_eq!(client.base_url().to_string(), format!("{}/", base_url));
     }
 
+    /// `get_response` never leaves the base URL's origin (milestone AL40):
+    /// an absolute or scheme-relative path is refused before anything is
+    /// sent, so the client's credential cannot be presented elsewhere.
+    #[tokio::test]
+    async fn get_response_stays_on_the_base_origin() {
+        let client =
+            RestClient::from_url("http://127.0.0.1:9", AuthConfig::with_api_key("k")).unwrap();
+        for path in [
+            "http://other.invalid/api",
+            "//other.invalid/api",
+            "https://127.0.0.1:9/a",
+        ] {
+            let error = client.get_response(path, "application/json").await.expect_err(path);
+            assert!(
+                matches!(error, RestClientError::UnexpectedResponse(_)),
+                "{path}: {error}"
+            );
+        }
+    }
+
+    /// `get_response` never leaves the base URL's path either (milestone
+    /// AL40): a dot segment, literal or percent-encoded (which the URL
+    /// standard resolves as `..`), or an absolute path above a base with a
+    /// path prefix, is refused before anything is sent; a path under the base
+    /// resolves there.
+    #[test]
+    fn get_response_stays_under_the_base_path() {
+        let client =
+            RestClient::from_url("http://127.0.0.1:9/hub/", AuthConfig::with_api_key("k")).unwrap();
+        for path in [
+            "api/v1/account-limits/%2E%2E",
+            "api/v1/account-limits/%2e%2E/history?window_kind=rolling_5h",
+            "api/v1/account-limits/.%2e/history",
+            "api/v1/account-limits/%2e",
+            "api/v1/account-limits/../../admin",
+            "api/v1/account-limits/./x",
+            "api/v1\\..\\x",
+            "/api/v1/account-limits",
+        ] {
+            let error = client.confined_url(path).expect_err(path);
+            assert!(
+                matches!(error, RestClientError::UnexpectedResponse(_)),
+                "{path}: {error}"
+            );
+        }
+        let url = client
+            .confined_url("api/v1/account-limits/claude%3Awork-a%2E%2E?provider=..")
+            .expect("a path under the base");
+        assert_eq!(
+            url.as_str(),
+            "http://127.0.0.1:9/hub/api/v1/account-limits/claude%3Awork-a%2E%2E?provider=.."
+        );
+    }
+
+    /// A client's alternate addresses (a catalog entry's `fallback_urls`,
+    /// Self-Hosted-Fleet.md §3.10, milestone AL49) must share its scheme,
+    /// port and path; the refusal names no address.
+    #[test]
+    fn alternate_bases_share_the_scheme_port_and_path() {
+        let base = || {
+            RestClient::from_url("http://127.0.0.1:9/hub/", AuthConfig::with_api_key("k")).unwrap()
+        };
+        for other in [
+            "https://127.0.0.2:9/hub/",
+            "http://127.0.0.2:10/hub/",
+            "http://127.0.0.2:9/other/",
+            "http://127.0.0.2:9/",
+            "not a url",
+        ] {
+            let error =
+                base().with_alternate_bases(&[other.to_string()]).expect_err(other).to_string();
+            assert!(!error.contains("127.0.0.2"), "{error}");
+        }
+        let client = base()
+            .with_alternate_bases(&["http://127.0.0.2:9/hub".to_string()])
+            .expect("the same scheme, port and path");
+        assert_eq!(
+            client.addresses(),
+            ["http://127.0.0.1:9/hub/", "http://127.0.0.2:9/hub/"]
+        );
+    }
+
+    /// Origin confinement by set (milestone AL49): a request through
+    /// `get_response_via` or `send_with_headers_via` goes only to one of the
+    /// client's addresses, and its path is confined at that address as
+    /// `get_response` confines it at the base. A request naming another
+    /// origin is refused before anything is sent: a real listener at that
+    /// origin sees no connection.
+    #[tokio::test]
+    async fn requests_via_an_address_stay_within_the_entrys_origins() {
+        // A loopback origin outside the set, on a port of its own, whose
+        // listener counts what reaches it.
+        //
+        // 127.0.0.1, not 127.0.0.3: an origin is scheme, host *and* port, and
+        // the set here is 127.0.0.1:9 and 127.0.0.2:9, so an ephemeral port on
+        // 127.0.0.1 is outside it just as surely as another host would be --
+        // and it binds everywhere. Linux puts the whole of 127.0.0.0/8 on the
+        // loopback interface, so 127.0.0.3 binds there; macOS configures only
+        // 127.0.0.1 and needs `ifconfig lo0 alias` for the rest, so this test
+        // failed on every aarch64-darwin run with
+        // `bind: Os { code: 49, kind: AddrNotAvailable }`. The addresses in
+        // the set above are never bound -- port 9 is discard, they are only
+        // origin strings -- so this listener was the only part that needed a
+        // real address.
+        let outside = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let outside_url = format!("http://{}/hub/", outside.local_addr().unwrap());
+        let reached = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&reached);
+        let accepting = tokio::spawn(async move {
+            while let Ok((_socket, _)) = outside.accept().await {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let client = RestClient::from_url("http://127.0.0.1:9/hub/", AuthConfig::with_api_key("k"))
+            .unwrap()
+            .with_alternate_bases(&["http://127.0.0.2:9/hub/".to_string()])
+            .unwrap();
+        let refused = client
+            .get_response_via(&outside_url, "api/v1/account-limits", "application/json")
+            .await
+            .expect_err("an origin outside the set");
+        assert!(
+            matches!(refused, RestClientError::UnexpectedResponse(_)),
+            "{refused}"
+        );
+        let refused = client
+            .send_with_headers_via::<()>(
+                &outside_url,
+                Method::GET,
+                "/api/v1/account-limits",
+                reqwest::header::HeaderMap::new(),
+                None,
+            )
+            .await
+            .expect_err("an origin outside the set");
+        assert!(
+            matches!(refused, RestClientError::UnexpectedResponse(_)),
+            "{refused}"
+        );
+        // An address of the set with a path naming another server, or a dot
+        // segment: refused there too.
+        let refused = client
+            .send_with_headers_via::<()>(
+                "http://127.0.0.2:9/hub/",
+                Method::GET,
+                &format!("{outside_url}api"),
+                reqwest::header::HeaderMap::new(),
+                None,
+            )
+            .await
+            .expect_err("a path naming another server");
+        assert!(
+            matches!(refused, RestClientError::UnexpectedResponse(_)),
+            "{refused}"
+        );
+        let refused = client
+            .get_response_via(
+                "http://127.0.0.2:9/hub/",
+                "api/v1/account-limits/%2E%2E",
+                "application/json",
+            )
+            .await
+            .expect_err("a dot segment at an alternate");
+        assert!(
+            matches!(refused, RestClientError::UnexpectedResponse(_)),
+            "{refused}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(
+            reached.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "nothing reached the origin outside the set"
+        );
+        accepting.abort();
+    }
+
     /// Verifies that FilterQuery structs are correctly serialized into URL query parameters,
     /// including only non-null fields.
     #[test]
@@ -3019,6 +3792,7 @@ mod tests {
             task_id: None,
             page: Some(2),
             per_page: Some(25),
+            offset: None,
         };
 
         let params = client.build_query_params(&filters);

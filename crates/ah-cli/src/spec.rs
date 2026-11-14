@@ -23,6 +23,7 @@ use crate::parallel_query::{self, QueryConfig};
 use crate::provider_discovery::{self, SelectionMode};
 use ah_config_types::ask::ThinkingLevel;
 use ah_config_types::bundles::BundlesConfig;
+use ah_process_output::ReliableOutput;
 // The convergence floors have ONE home. This module is the gate that WRITES
 // `:status: completed` into the git-tracked ledger `ah plan`'s admission gate
 // reads, so a floor restated here — as a literal `2`, or as a streak rule with
@@ -1276,6 +1277,8 @@ impl SpecNewArgs {
             final_message: None,
             // This command takes no `--priority`; its session starts at normal.
             priority: None,
+            description: None,
+            name: None,
         };
         crate::detach::run_detachable(work, self.run_in_this_process(config, ah_lib)).await
     }
@@ -4321,7 +4324,7 @@ fn infer_refinement_repo_root(project_dir: &Path) -> Result<PathBuf> {
     let output = std::process::Command::new("git")
         .args(["rev-parse", "--show-toplevel"])
         .current_dir(project_dir)
-        .output()
+        .reliable_output()
         .with_context(|| {
             format!(
                 "failed to locate git repository root for refinement project {}",
@@ -5733,7 +5736,7 @@ fn default_git_commit(repo: &Path, message: &str, paths: &[&Path]) -> Result<Str
     let output = Command::new("git")
         .args(["rev-parse", "HEAD"])
         .current_dir(repo)
-        .output()
+        .reliable_output()
         .context("failed to run git rev-parse HEAD")?;
     if !output.status.success() {
         anyhow::bail!("git rev-parse HEAD failed in {}", repo.display());
@@ -5929,6 +5932,7 @@ fn launch_apply_agent(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_process_output::ReliableOutput;
     use std::sync::{Arc, Mutex};
 
     fn write_spec_test_log(test_name: &str, contents: &str) -> PathBuf {
@@ -7192,8 +7196,9 @@ mod tests {
 
     /// The rigid `--dry-run` output includes the `Delivery:` line.
     #[tokio::test]
-    #[serial_test::parallel(env)]
+    #[serial_test::serial(env)]
     async fn test_rigid_dry_run_shows_delivery() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let tmp = tempfile::tempdir().unwrap();
         init_git_repo(tmp.path());
         let project_dir = seed_refine_project(tmp.path());
@@ -7210,7 +7215,9 @@ mod tests {
             .expect("empty CLI config should deserialize");
         // Capture stdout by re-rendering the delivery line directly (the dry-run
         // path prints it via `delivery_dry_run_line`); the run itself must not
-        // dispatch or commit.
+        // dispatch or commit. Its reviewer discovery runs every agent CLI on
+        // `PATH` (see `test_rigid_dry_run_no_dispatch`).
+        let _profile = crate::test_env::TestUserProfile::enter_with_home();
         args.run_rigid_round(&empty_config, &project_dir, &ledger_path).await.unwrap();
         assert_eq!(args.delivery_dry_run_line(), "Delivery: no-commit");
     }
@@ -7887,8 +7894,9 @@ write-off transition.\n";
     // any reviewer. A query closure that panics if ever called proves no
     // browser/agent work happened; the ledger stays empty (no rounds recorded).
     #[tokio::test]
-    #[serial_test::parallel(env)]
+    #[serial_test::serial(env)]
     async fn test_rigid_dry_run_no_dispatch() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let tmp = tempfile::tempdir().unwrap();
         init_git_repo(tmp.path());
         let project_dir = seed_refine_project(tmp.path());
@@ -7908,6 +7916,9 @@ write-off transition.\n";
             .expect("empty CLI config should deserialize");
         // Rigid dry-run must return Ok WITHOUT dispatching. `run_rigid_round`
         // takes the dry-run branch before any query/commit is constructed.
+        // Its reviewer discovery runs every agent CLI on `PATH`, and each keeps
+        // state under the home and per-user directories: this test's own.
+        let _profile = crate::test_env::TestUserProfile::enter_with_home();
         args.run_rigid_round(&empty_config, &project_dir, &ledger_path).await.unwrap();
 
         // No round was recorded: the ledger is byte-identical to bootstrap.
@@ -9493,7 +9504,7 @@ write-off transition.\n";
     fn git_output(repo: &Path, args: &[&str]) -> String {
         use std::process::Command;
 
-        let output = Command::new("git").args(args).current_dir(repo).output().unwrap();
+        let output = Command::new("git").args(args).current_dir(repo).reliable_output().unwrap();
         assert!(output.status.success(), "git {:?} failed", args);
         String::from_utf8(output.stdout).unwrap().trim().to_string()
     }

@@ -1,0 +1,88 @@
+#+TITLE: No specification defines what =ah session logs --json= prints, so =--follow --json= was refused and the two live streams differed in machine readability
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-29
+  :observed_in: agent-harbor @ f318d8ae43d
+  :area: crates/ah-cli/src/session_cmd.rs, specs/CLI/session.md
+  :END:
+
+* Observed
+
+  The two live-streaming commands disagreed on machine readability at
+  =f318d8ae43d=:
+
+  - =ah agent monitor= prints only NDJSON ("one JSON object per line",
+    =specs/CLI/server.md= § "ah agent monitor"); it has no text renderer.
+  - =ah session logs --follow= printed only text. Given the global =--json=
+    it refused, in =follow_session_logs= (=session_cmd.rs=):
+    #+begin_example
+    Error: --json cannot be combined with ah session logs --follow
+    #+end_example
+  - =ah session logs= without =--follow= honoured =--json=:
+    =print_session_logs_response= printed the whole =SessionLogsResponse=
+    (={"items": [{"level", "message", "ts"}, …], "nextPage"?}=) as one
+    pretty-printed document.
+
+  So a tool wanting structured log lines as they arrive had no option:
+  =monitor= carries notifications, not log lines, and =logs --follow= was
+  text-only.
+
+* Expected
+
+  Not specified. =specs/CLI/session.md= § "ah session logs" lists only
+  =-f, --follow= and =--tail <N>=; it does not say what =--json= prints for
+  the batch form, nor whether =--follow= may combine with it, nor what a
+  streamed record would be. The one place the spec settles the same
+  question for a sibling command is =specs/CLI/credentials.md=
+  § "ah credentials status": "=--json= Machine-readable output: the REST
+  list shape … With =--watch=, one JSON object per line (NDJSON)".
+
+  Proposed: add to =specs/CLI/session.md= § "ah session logs" an OPTIONS
+  entry for the global =--json= stating that (1) without =--follow= it
+  prints the =GET /api/v1/sessions/{id}/logs= response document
+  (=SessionLogsResponse=: =items= of =LogEntry={=level=, =message=, =ts=},
+  optional =nextPage=); and (2) with =--follow= it prints one =LogEntry=
+  object per line (NDJSON), each being exactly an element of the batch
+  form's =items=, compact-encoded so one entry is one line, flushed per
+  line, de-duplicated across polls exactly as the text form is. This
+  mirrors the =credentials status --watch= clause and introduces no new
+  record shape.
+
+* Evidence
+
+  Code read at =f318d8ae43d=: =follow_session_logs= began with
+  =if json { bail!("--json cannot be combined with ah session logs
+  --follow"); }=; =print_session_logs_response= called =print_json= on the
+  =SessionLogsResponse=. Spec read the same day:
+  #+begin_example
+  $ grep -n -- '--json\|--follow' specs/CLI/session.md | sed -n '/ah session logs/,/ah session watch/p'
+  (the "ah session logs" block lists -f/--follow and --tail only)
+  #+end_example
+  Found by a CLI-surface audit on 2026-10-29. The code half is fixed on
+  =fix/ah-logs-follow-json= (commit "feat(cli): let =ah session logs
+  --follow= stream NDJSON under =--json="): the refusal is gone,
+  =write_followed_log_entries= emits one =LogEntry= object per line under
+  =--json=, and =follow_session_logs_json_streams_one_items_record_per_line=
+  pins that each line equals an element of the batch =items=. This file
+  records the spec gap that let the refusal exist, not the fix.
+
+* Suggested direction
+
+  Write the clause above into =specs/CLI/session.md=; it costs one OPTIONS
+  entry and matches what the code now does. The alternative — an envelope
+  per line such as ={"event": "log", "data": <LogEntry>}=, as
+  =credentials status --watch= uses — would let the stream later carry
+  non-log records (a "session ended" terminator, say), at the price of a
+  second shape for the same =LogEntry= and a change to the stream just
+  shipped. If a terminator is wanted, decide it before the clause is
+  written.
+
+* Related
+
+  - [[file:2026-10-20-the-session-logs-route-answers-executor-unreachable-for-a-hosted-session.org]]
+    — the same route failing to answer at all for a hosted session; this
+    file is about the shape of the answer once it arrives.
+  - =specs/CLI/credentials.md= § "ah credentials status" (the NDJSON
+    precedent); =specs/CLI/server.md= § "ah agent monitor".

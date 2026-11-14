@@ -3,7 +3,7 @@
 
 //! M12 — OS-service integration for the per-host enrollment daemon.
 //!
-//! `ah enroll daemon enable|disable|status|restart` used to be four
+//! `ah login service enable|disable|status|restart` used to be four
 //! `TODO(M9)` print statements on *every* platform. This module is the
 //! real glue behind them:
 //!
@@ -18,7 +18,7 @@
 //!
 //! The three back-ends share one [`ServiceSpec`] — the platform-native
 //! service identity plus the exact argv the supervisor must run — and
-//! one [`ServiceState`] vocabulary, so `ah enroll daemon status` prints
+//! one [`ServiceState`] vocabulary, so `ah login service status` prints
 //! the same words everywhere.
 //!
 //! ## Why the enrollment daemon and not `ah daemon serve`
@@ -30,6 +30,8 @@
 //! [`crate::server::service_activator::WindowsScmActivator`] wakes up
 //! when a dispatch would otherwise return `503 executor_unreachable`.
 
+#[cfg(unix)]
+use ah_process_output::ReliableOutput;
 use std::path::PathBuf;
 
 use anyhow::Result;
@@ -49,7 +51,7 @@ pub const ENROLLMENT_DAEMON_SERVICE_NAME: &str = "ah-enrollment-daemon";
 
 /// launchd label. Matches the plist shipped in
 /// `scripts/dev-vm/install-ah-enrollment-daemon.plist` so an
-/// `ah enroll daemon enable` on a dev-image host manages the same unit
+/// `ah login service enable` on a dev-image host manages the same unit
 /// the image already ships rather than a second, competing one.
 pub const ENROLLMENT_DAEMON_LAUNCHD_LABEL: &str = "com.agent-harbor.enrollment-daemon";
 
@@ -62,7 +64,7 @@ pub const ENROLLMENT_DAEMON_DESCRIPTION: &str = "Maintains the Agent Harbor exec
 
 /// Basename of the PID file the service writes inside the enrollment
 /// state directory. Written on start and removed on a clean stop, so
-/// `ah enroll daemon status` and the M12 E2E can both tell a drained
+/// `ah login service status` and the M12 E2E can both tell a drained
 /// daemon from a killed one.
 pub const ENROLLMENT_DAEMON_PID_FILE: &str = "enrollment-daemon.pid";
 
@@ -96,7 +98,7 @@ impl ServiceState {
         matches!(self, ServiceState::Running | ServiceState::StartPending)
     }
 
-    /// Lowercase, stable, machine-greppable tag. `ah enroll daemon
+    /// Lowercase, stable, machine-greppable tag. `ah login service
     /// status` prints this, and the M12 E2E asserts on it, so it must
     /// not drift with display formatting changes.
     pub fn tag(&self) -> &str {
@@ -234,11 +236,11 @@ pub fn strip_extended_length_prefix(path: &str) -> String {
 /// the already-resolved [`EnrollmentPaths`]: a service does not inherit
 /// the enabling user's `XDG_STATE_HOME` / `XDG_RUNTIME_DIR`, so leaving
 /// them to default would silently point the service at a different
-/// registry than the one `ah enroll install` just wrote.
+/// registry than the one `ah login --bootstrap-token-file` just wrote.
 ///
 /// `--idle-shutdown` is deliberately *not* passed: LR1's precedence
 /// chain makes the CLI flag win over the persistent `config.toml`, and
-/// `ah enroll daemon set --idle-shutdown` must keep working on a
+/// `ah login service set --idle-shutdown` must keep working on a
 /// service-hosted daemon.
 pub fn enrollment_daemon_spec(paths: &EnrollmentPaths) -> Result<ServiceSpec> {
     build_spec(platform_service_name(), paths)
@@ -411,7 +413,7 @@ pub(crate) fn running_as_root() -> bool {
 pub(crate) fn run_tool(program: &str, args: &[String]) -> Result<(bool, String, String)> {
     let out = std::process::Command::new(program)
         .args(args)
-        .output()
+        .reliable_output()
         .map_err(|e| anyhow::anyhow!("spawn `{program}`: {e}"))?;
     Ok((
         out.status.success(),

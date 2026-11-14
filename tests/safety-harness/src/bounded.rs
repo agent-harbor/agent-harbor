@@ -762,8 +762,31 @@ fn harness_pid_of_case(name: &str) -> Option<u32> {
 /// Read from `/proc` rather than with `kill(pid, 0)`: the question asked is
 /// "is the harness that created this cgroup gone", and a `kill` probe cannot
 /// distinguish a live process this user may not signal from a dead one.
+/// Whether the kernel still has this PID.
+///
+/// `kill(pid, 0)` rather than a `/proc/<pid>` directory test: a `/proc`
+/// mounted with `hidepid` does not show another user's process directory at
+/// all, so the path test read PID 1 as dead on a runner whose `/proc` is
+/// restricted, and the sweeps below read every other user's live owner as a
+/// stale one. Signal 0 delivers nothing and performs only the existence and
+/// permission check, so `EPERM` -- a process this user may not signal -- is
+/// still a process, and `ESRCH` alone means the kernel has no such PID.
+///
+/// `pid` 0 is refused rather than asked: `kill(0, 0)` addresses the caller's
+/// whole process group.
 fn process_is_alive(pid: u32) -> bool {
-    Path::new("/proc").join(pid.to_string()).is_dir()
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
+    if pid <= 0 {
+        return false;
+    }
+    // SAFETY: signal 0 checks for existence and permission and delivers no
+    // signal.
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
 fn own_cgroup_path() -> Result<PathBuf, String> {
@@ -918,9 +941,14 @@ mod tests {
             return;
         };
         let case = containment.open("adopt", Duration::from_secs(30)).expect("open");
+        // Every case process in these tests blocks reading a pipe only this
+        // test process writes (`child.stdin`, held until the case is
+        // reaped): only the case ends it while the test runs, and if the test
+        // dies first the pipe closes and it ends by itself, where a busy loop
+        // would spin a core until someone noticed.
         let mut child = std::process::Command::new("/bin/sh")
-            .args(["-c", "while :; do :; done"])
-            .stdin(std::process::Stdio::null())
+            .args(["-c", "read _"])
+            .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
@@ -946,8 +974,8 @@ mod tests {
         };
         let case = containment.open("clock", Duration::from_millis(300)).expect("open");
         let mut child = std::process::Command::new("/bin/sh")
-            .args(["-c", "while :; do :; done"])
-            .stdin(std::process::Stdio::null())
+            .args(["-c", "read _"])
+            .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
@@ -991,8 +1019,8 @@ mod tests {
         );
         let case = containment.open("subreaper", Duration::from_secs(30)).expect("open");
         let mut child = std::process::Command::new("/bin/sh")
-            .args(["-c", "while :; do :; done"])
-            .stdin(std::process::Stdio::null())
+            .args(["-c", "read _"])
+            .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
@@ -1024,8 +1052,8 @@ mod tests {
         };
         let first = containment.open("first", Duration::from_secs(30)).expect("open");
         let mut child = std::process::Command::new("/bin/sh")
-            .args(["-c", "while :; do :; done"])
-            .stdin(std::process::Stdio::null())
+            .args(["-c", "read _"])
+            .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()

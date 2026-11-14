@@ -37,6 +37,8 @@
 
 #![allow(clippy::too_many_lines)]
 
+use ah_process_output::ReliableOutput;
+use ah_process_output::ReliableWaitWithOutput;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write as _;
@@ -321,6 +323,9 @@ struct AgentRun {
     session_id: String,
     cwd: Option<String>,
     prompt: Option<String>,
+    /// The assembled prompt the command carried (`ExecuteAgent`'s
+    /// `prompt_snapshot`), as the executor received it.
+    prompt_snapshot: Option<String>,
 }
 
 /// The agent runs a test ends itself ([`Cell::finish_run`]), by session id:
@@ -337,6 +342,8 @@ struct MachineServices {
     disk: PathBuf,
     runs: Arc<Mutex<Vec<AgentRun>>>,
     exits: RunExits,
+    /// The sessions the server said ended (`EndSession`).
+    ended: Arc<Mutex<Vec<String>>>,
 }
 
 impl MachineServices {
@@ -389,6 +396,7 @@ impl LocalServices for MachineServices {
             session_id,
             cwd: request.cwd.map(|cwd| self.on_disk(cwd)),
             prompt: request.prompt.map(str::to_string),
+            prompt_snapshot: request.prompt_snapshot.map(str::to_string),
         });
         // The agent keeps running until the test ends it, or for the rest of
         // the test.
@@ -411,6 +419,11 @@ impl LocalServices for MachineServices {
     ) -> Result<WorkspaceResult, PullRpcError> {
         self.inner.workspace(session_id, &self.on_disk(root), op).await
     }
+
+    async fn end_session(&self, session_id: &str) -> Result<(), PullRpcError> {
+        self.ended.lock().await.push(session_id.to_string());
+        self.inner.end_session(session_id).await
+    }
 }
 
 /// One organization: its owner (the bearer's subject), its active team, and
@@ -425,6 +438,8 @@ struct Tenant {
     disk: tempfile::TempDir,
     runs: Arc<Mutex<Vec<AgentRun>>>,
     exits: RunExits,
+    /// The sessions the server told this executor ended (`EndSession`).
+    ended: Arc<Mutex<Vec<String>>>,
     /// The features this executor advertises on `Hello`.
     features: Vec<&'static str>,
 }
@@ -562,18 +577,37 @@ struct Cell {
 /// sub-session requiring it is placed there and nowhere else.
 const SECOND_EXECUTOR_FEATURE: &str = "gpu.metal";
 
+/// The capability an executor that delivers `ExecuteAgent`'s assembled prompt
+/// advertises (Enabled-Practices EP2), which placing a session the server
+/// assembles a prompt for requires.
+const PROMPT_SNAPSHOT_FEATURE: &str = ah_executor_control_proto::PROMPT_SNAPSHOT_FEATURE;
+
+/// The capability an executor that understands `EndSession` advertises
+/// (Executor-Enrollment §6.3, §6.8; Batch K2c-1).
+const SESSION_END_FEATURE: &str = ah_executor_control_proto::SESSION_END_FEATURE;
+
 impl Cell {
     async fn new(name: &str) -> Self {
-        Self::build(name, false).await
+        Self::build(name, None).await
     }
 
     /// A cell whose organization A has a second connected executor
     /// ([`Cell::a2`]).
     async fn with_second_executor(name: &str) -> Self {
-        Self::build(name, true).await
+        Self::build(
+            name,
+            Some(vec![SECOND_EXECUTOR_FEATURE, PROMPT_SNAPSHOT_FEATURE]),
+        )
+        .await
     }
 
-    async fn build(name: &str, second_executor: bool) -> Self {
+    /// A cell whose organization A has a second connected executor that
+    /// advertises exactly `features`.
+    async fn with_second_executor_advertising(name: &str, features: Vec<&'static str>) -> Self {
+        Self::build(name, Some(features)).await
+    }
+
+    async fn build(name: &str, second_executor: Option<Vec<&'static str>>) -> Self {
         let log = TestLog::new(name);
         let ca = generate_test_ca();
         let admin_url = postgres_url();
@@ -630,10 +664,9 @@ impl Cell {
 
         let a = Self::seed_tenant(&admin, &ca, "a").await;
         let b = Self::seed_tenant(&admin, &ca, "b").await;
-        let a2 = if second_executor {
-            Some(Self::seed_executor(&admin, &ca, &a, "a2", vec![SECOND_EXECUTOR_FEATURE]).await)
-        } else {
-            None
+        let a2 = match second_executor {
+            Some(features) => Some(Self::seed_executor(&admin, &ca, &a, "a2", features).await),
+            None => None,
         };
 
         // The gateway: the production connection handler behind one endpoint,
@@ -733,6 +766,8 @@ impl Cell {
                 executor_credential_key: ah_local_db::ExecutorCredentialKey::from_bytes(
                     &[0x6eu8; 32],
                 ),
+                max_session_lifetime_secs: None,
+                executor_svid_lifetime_secs: None,
             },
             hosted_pg_names: Some(names.clone()),
             ..Default::default()
@@ -861,6 +896,8 @@ impl Cell {
                 issued_at: now - 1,
                 expires_at: now + 3_600,
                 revoked_at: None,
+                session: None,
+                managed: None,
             })
             .await
             .expect("record the second executor's SVID");
@@ -874,6 +911,7 @@ impl Cell {
             disk: tempfile::tempdir().expect("the second executor's disk"),
             runs: Arc::new(Mutex::new(Vec::new())),
             exits: Arc::new(Mutex::new(HashMap::new())),
+            ended: Arc::new(Mutex::new(Vec::new())),
             features,
         }
     }
@@ -971,6 +1009,8 @@ impl Cell {
                 issued_at: now - 1,
                 expires_at: now + 3_600,
                 revoked_at: None,
+                session: None,
+                managed: None,
             })
             .await
             .expect("record the executor's SVID");
@@ -984,7 +1024,11 @@ impl Cell {
             disk: tempfile::tempdir().expect("the executor's disk"),
             runs: Arc::new(Mutex::new(Vec::new())),
             exits: Arc::new(Mutex::new(HashMap::new())),
-            features: Vec::new(),
+            ended: Arc::new(Mutex::new(Vec::new())),
+            // An executor of this build delivers an assembled prompt
+            // (Enabled-Practices EP2) and understands `EndSession`
+            // (Executor-Enrollment §6.3), and says so.
+            features: vec![PROMPT_SNAPSHOT_FEATURE, SESSION_END_FEATURE],
         }
     }
 
@@ -1034,6 +1078,7 @@ impl Cell {
             disk,
             runs: tenant.runs.clone(),
             exits: tenant.exits.clone(),
+            ended: tenant.ended.clone(),
         });
         let fence_db = Database::open_in_memory().await.expect("executor-local epoch store");
         let fence = ExecutorEpochFence::new(fence_db.pool().clone());
@@ -1798,7 +1843,7 @@ fn git(directory: &Path, args: &[&str]) {
         .env("GIT_AUTHOR_EMAIL", "e1@example.test")
         .env("GIT_COMMITTER_NAME", "E1")
         .env("GIT_COMMITTER_EMAIL", "e1@example.test")
-        .output()
+        .reliable_output()
         .expect("run git");
     assert!(
         output.status.success(),
@@ -1927,6 +1972,105 @@ async fn hosted_workspace_inspection_runs_on_the_executor() {
         "milestones",
     );
     cell.assert_server_disk_untouched(&[&workspace], "e1-secret");
+    cell.finish().await;
+}
+
+/// Review of Batch K2c-1, owner decision D8 (Executor-Enrollment §3.1.1,
+/// §6.3): a hosted session ends when it is deleted, not when its agent run
+/// does. After its run completed (its placement `succeeded`) the server sends
+/// no `EndSession`, and its post-run surfaces are still served from its
+/// executor. `DELETE /api/v1/sessions/{id}` (the request path, in the
+/// organization's signed transaction under forced row-level security)
+/// enqueues exactly one `EndSession` with the delete, and the gateway delivers
+/// it to the session's executor, fenced like the session's other commands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_hosted_session_ends_on_its_executor_when_deleted_not_when_its_run_ends() {
+    let cell = Cell::new("end-session").await;
+    let a = &cell.a;
+    let workspace = shared_workspace_path("end-session");
+    let a_workspace = a.on_disk(&workspace);
+    std::fs::create_dir_all(&a_workspace).unwrap();
+    git(&a_workspace, &["init", "-q"]);
+    std::fs::write(a_workspace.join("notes.txt"), "base\n").unwrap();
+    git(&a_workspace, &["add", "."]);
+    git(&a_workspace, &["commit", "-q", "-m", "base"]);
+    std::fs::write(a_workspace.join("notes.txt"), "base\nk2c-post-run-edit\n").unwrap();
+    let (task, session) = cell.create_task(a, &workspace, json!({})).await;
+    let command_id = ah_local_db::end_session_command_id(&session);
+    let end_commands = || async {
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT executor_id, state FROM public.commands WHERE command_id = $1",
+        )
+        .bind(&command_id)
+        .fetch_all(&cell.admin)
+        .await
+        .expect("read the session's EndSession")
+    };
+
+    // The run completes: the placement is finished, the session is not.
+    cell.finish_run(a, &session, 0).await;
+    cell.wait_assignment(&session, "succeeded").await;
+    let diff = cell.get(&format!("/api/v1/tasks/{task}/diff"), Auth::Member(a)).await;
+    cell.record(format!("post-run diff: {} {}", diff.status, diff.text));
+    assert_eq!(diff.status, StatusCode::OK, "{}", diff.text);
+    assert!(diff.text.contains("k2c-post-run-edit"), "{}", diff.text);
+    // Give a wrongly emitted EndSession time to be enqueued and delivered.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        end_commands().await.is_empty(),
+        "a completed run does not end its session"
+    );
+    assert!(a.ended.lock().await.is_empty());
+    let diff = cell.get(&format!("/api/v1/tasks/{task}/diff"), Auth::Member(a)).await;
+    assert_eq!(diff.status, StatusCode::OK, "{}", diff.text);
+
+    // Deleting the session ends it on its executor, once.
+    let deleted = cell
+        .send(
+            reqwest::Method::DELETE,
+            &format!("/api/v1/sessions/{session}"),
+            Auth::Member(a),
+            None,
+            &[],
+        )
+        .await;
+    cell.record(format!("delete: {} {}", deleted.status, deleted.text));
+    assert!(deleted.status.is_success(), "{}", deleted.text);
+    assert_eq!(
+        cell.placement(&session).await,
+        None,
+        "the placement went with the row"
+    );
+    let ended = a.ended.clone();
+    let session_for_check = session.clone();
+    timeout(STEP_TIMEOUT, async {
+        loop {
+            if ended.lock().await.contains(&session_for_check) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the executor is told the deleted session ended");
+    timeout(STEP_TIMEOUT, async {
+        loop {
+            if end_commands().await.iter().any(|(_, state)| state == "succeeded") {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the EndSession completes");
+    let rows = end_commands().await;
+    cell.record(format!("EndSession commands: {rows:?}"));
+    assert_eq!(
+        rows,
+        vec![(a.executor_id.clone(), "succeeded".to_string())],
+        "exactly one, addressed to the session's executor"
+    );
+    assert_eq!(*a.ended.lock().await, vec![session.clone()]);
     cell.finish().await;
 }
 
@@ -2343,11 +2487,12 @@ fn link_directory(target: &Path, link: &Path) {
     std::os::unix::fs::symlink(target, link).expect("dir link");
     #[cfg(windows)]
     {
+        use ah_process_output::ReliableOutput;
         let made = std::process::Command::new("cmd")
             .args(["/C", "mklink", "/J"])
             .arg(link)
             .arg(target)
-            .output()
+            .reliable_output()
             .expect("run mklink");
         assert!(
             made.status.success(),
@@ -2472,7 +2617,7 @@ async fn workspace_operations_run_in_the_helper_under_the_same_rules() {
         .expect("helper stdin")
         .write_all(&serde_json::to_vec(&request).unwrap())
         .expect("send the request");
-    let output = helper.wait_with_output().expect("helper output");
+    let output = helper.reliable_wait_with_output().expect("helper output");
     let reply = String::from_utf8_lossy(&output.stdout);
     let reply: WorkspaceOpReply = serde_json::from_str(
         reply.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or_default(),
@@ -3539,5 +3684,441 @@ async fn the_generic_snapshot_routes_serve_executor_held_snapshots() {
         "an unreachable executor's snapshot keeps its entry"
     );
     cell.assert_server_disk_untouched(&[&workspace], "e2-secret");
+    cell.finish().await;
+}
+
+/// The first line of an ah-lib prompt asset: a heading no agent's own system
+/// prompt carries, so its presence is attributable to assembly.
+fn ah_lib_heading(relative: &str) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ah-lib").join(relative);
+    std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
+        .lines()
+        .next()
+        .expect("a heading")
+        .trim()
+        .to_string()
+}
+
+/// Enabled-Practices EP2, hosted placements (`specs/Enabled-Practices.md`
+/// § "Prompt assembly"; `specs/Hosted-Tenant-Isolation.md` § "Assembled
+/// prompts"): an SDK spawn placed on an organization's executor carries the
+/// prompt the server assembled for its role, in `ExecuteAgent`'s
+/// `prompt_snapshot`, recorded under forced row-level security in
+/// `session_prompt_snapshots`.
+///
+/// * A sub-session whose work only an executor built before the field could
+///   take (it advertises the work's requirement but not
+///   `sessions.prompt_snapshot`) is refused before anything is placed, the
+///   refusal naming the capability.
+/// * A sub-session of role `implementation` is placed on the executor that
+///   advertises it, and the command it receives carries a snapshot that
+///   verifies, whose system text is the base prompt followed by the role's
+///   prompt; the organization's `session_prompt_snapshots` row holds exactly
+///   what was sent. The task's own session names no role and gets none.
+/// * A sub-session of that one, of role `reviewer`, inherits its parent's
+///   configuration snapshot (read back in the organization's signed
+///   transaction) and assembles its own role's prompt. The organization's
+///   configuration changes between the two spawns — a practice the parent
+///   ran with (`figma-wireframing`, enabled at the organization scope) is
+///   disabled — and the child still carries the parent's configuration and
+///   Extension versions, the disabled practice included; a parentless spawn
+///   made after the change (the control) is assembled afresh and has neither.
+///
+/// The executor is the production pull-RPC dispatcher with a recording
+/// `execute_agent` ([`MachineServices`], justified in the module
+/// documentation): what is under test is what the server places and sends;
+/// the executor's delivery of the snapshot to a real agent is the
+/// executor-placement leg of `e2e_practices_prompt_reaches_agent_per_launch_path`
+/// (`tests/e2e-tests/loop-modes/tests/enabled_practices_ep2.rs`).
+///
+/// Postgres-gated: it needs the ephemeral PostgreSQL `DATABASE_URL` names
+/// (`scripts/with-ephemeral-postgres.sh`), like every test of this file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn hosted_sdk_spawn_carries_the_assembled_prompt_to_its_executor() {
+    // Organization A's second executor advertises the second-executor feature
+    // but not `sessions.prompt_snapshot`: an executor built before the field.
+    let cell =
+        Cell::with_second_executor_advertising("prompt-snapshot", vec![SECOND_EXECUTOR_FEATURE])
+            .await;
+    let a = &cell.a;
+    // A practice the organization enables before the task starts: every
+    // fresh assembly from now on records it in its task Extension set.
+    let enabled = cell
+        .put(
+            "/api/v1/extras/defaults",
+            Auth::Member(a),
+            json!({"scope": "org", "add": [{"name": PRACTICE}]}),
+        )
+        .await;
+    assert!(
+        enabled.status.is_success(),
+        "enable {PRACTICE} for organization A: {}",
+        enabled.text
+    );
+    let workspace = shared_workspace_path("prompt");
+    std::fs::create_dir_all(a.on_disk(&workspace)).expect("A's workspace on its executor");
+    let (task, root) = cell.create_task(a, &workspace, json!({})).await;
+    let root_run = cell.wait_run(a, &root).await;
+    assert!(
+        root_run.prompt_snapshot.is_none(),
+        "a session that names no role gets no assembled prompt"
+    );
+    let sdk = cell.sdk_token(a, &task);
+    let spawn = |role: &'static str, prompt: &'static str, extra: Value| {
+        let mut body = json!({
+            "role": role,
+            "prompt": prompt,
+            "agent": {
+                "agent": {"software": "Codex", "version": "latest"},
+                "model": "ep2-model",
+                "count": 1,
+                "settings": {}
+            },
+        });
+        if let (Some(body), Some(extra)) = (body.as_object_mut(), extra.as_object()) {
+            for (key, value) in extra {
+                body.insert(key.clone(), value.clone());
+            }
+        }
+        body
+    };
+
+    let refused = cell
+        .post(
+            &format!("/api/v1/tasks/{task}/sub-sessions"),
+            Auth::Sdk(&sdk),
+            spawn(
+                "implementation",
+                "EP2 hosted: only an old executor qualifies",
+                json!({"requires": [{"feature": SECOND_EXECUTOR_FEATURE}]}),
+            ),
+        )
+        .await;
+    cell.record(format!(
+        "spawn on an old executor: {} {}",
+        refused.status, refused.text
+    ));
+    assert_eq!(
+        refused.status,
+        StatusCode::CONFLICT,
+        "a session the server assembles a prompt for is not placed on an executor that cannot \
+         deliver it: {}",
+        refused.text
+    );
+    assert!(
+        refused.text.contains(PROMPT_SNAPSHOT_FEATURE),
+        "the refusal names the missing capability: {}",
+        refused.text
+    );
+    assert!(
+        cell.a2().runs.lock().await.is_empty(),
+        "nothing ran on the old executor"
+    );
+
+    let spawned = cell
+        .post(
+            &format!("/api/v1/tasks/{task}/sub-sessions"),
+            Auth::Sdk(&sdk),
+            spawn("implementation", "EP2 hosted: implement", json!({})),
+        )
+        .await;
+    assert_eq!(
+        spawned.status,
+        StatusCode::CREATED,
+        "spawn: {}",
+        spawned.text
+    );
+    let sub = spawned.body["id"].as_str().expect("the sub-session's id").to_string();
+    assert_eq!(
+        cell.placement(&sub).await.as_deref(),
+        Some(a.executor_id.as_str()),
+        "the sub-session is placed on the executor that delivers its prompt"
+    );
+    let run = cell.wait_run(a, &sub).await;
+    let delivered = run
+        .prompt_snapshot
+        .clone()
+        .unwrap_or_else(|| panic!("the command carried no assembled prompt; run={run:?}"));
+    let snapshot = ah_prompt_assembly::PromptSnapshot::from_json(&delivered)
+        .expect("the delivered snapshot verifies");
+    assert_eq!(snapshot.role, "implementation");
+    let base = ah_lib_heading("AH-lite-system-prompt.md");
+    let role = ah_lib_heading("roles/implementation/lite-prompt.md");
+    assert!(
+        snapshot.system_text.starts_with(&base),
+        "the system text starts with the base prompt"
+    );
+    assert!(
+        snapshot.system_text.find(&role).is_some_and(|at| at > 0),
+        "the role prompt follows the base prompt"
+    );
+    let recorded: (String, String) = sqlx::query_as(
+        "SELECT org_id, snapshot FROM public.session_prompt_snapshots WHERE session_id = $1",
+    )
+    .bind(&sub)
+    .fetch_one(&cell.admin)
+    .await
+    .expect("the snapshot is recorded");
+    assert_eq!(
+        recorded.0, a.org_id,
+        "recorded under the session's organization"
+    );
+    assert_eq!(
+        recorded.1, delivered,
+        "the executor received exactly the recorded snapshot"
+    );
+    let names = |snapshot: &ah_prompt_assembly::PromptSnapshot| {
+        snapshot
+            .task_extensions
+            .iter()
+            .map(|version| version.name.clone())
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        names(&snapshot).iter().any(|name| name == PRACTICE),
+        "the parent ran with the organization's {PRACTICE}: {:?}",
+        snapshot.task_extensions
+    );
+
+    // The organization's configuration changes after the parent started.
+    let disabled = cell
+        .put(
+            "/api/v1/extras/defaults",
+            Auth::Member(a),
+            json!({"scope": "org", "remove": [PRACTICE]}),
+        )
+        .await;
+    assert!(
+        disabled.status.is_success(),
+        "disable {PRACTICE} for organization A: {}",
+        disabled.text
+    );
+    // The control: a parentless spawn now is assembled afresh, from the
+    // changed configuration, so what the child carries below is inherited,
+    // not what a fresh assembly would give it.
+    let fresh = cell
+        .post(
+            &format!("/api/v1/tasks/{task}/sub-sessions"),
+            Auth::Sdk(&sdk),
+            spawn("reviewer", "EP2 hosted: a fresh review", json!({})),
+        )
+        .await;
+    assert_eq!(fresh.status, StatusCode::CREATED, "spawn: {}", fresh.text);
+    let fresh = fresh.body["id"].as_str().expect("the fresh spawn's id").to_string();
+    let fresh_snapshot = ah_prompt_assembly::PromptSnapshot::from_json(
+        cell.wait_run(a, &fresh)
+            .await
+            .prompt_snapshot
+            .as_deref()
+            .expect("the fresh spawn's assembled prompt"),
+    )
+    .expect("the fresh spawn's snapshot verifies");
+    assert!(
+        !names(&fresh_snapshot).iter().any(|name| name == PRACTICE),
+        "a fresh assembly no longer has the disabled {PRACTICE}: {:?}",
+        fresh_snapshot.task_extensions
+    );
+    assert_ne!(
+        fresh_snapshot.config, snapshot.config,
+        "a fresh assembly reads the changed configuration"
+    );
+
+    let child = cell
+        .post(
+            &format!("/api/v1/tasks/{task}/sub-sessions"),
+            Auth::Sdk(&sdk),
+            spawn(
+                "reviewer",
+                "EP2 hosted: review",
+                json!({"parentSessionIds": [sub]}),
+            ),
+        )
+        .await;
+    assert_eq!(child.status, StatusCode::CREATED, "spawn: {}", child.text);
+    let child = child.body["id"].as_str().expect("the child's id").to_string();
+    let child_run = cell.wait_run(a, &child).await;
+    let child_snapshot = ah_prompt_assembly::PromptSnapshot::from_json(
+        child_run.prompt_snapshot.as_deref().expect("the child's assembled prompt"),
+    )
+    .expect("the child's snapshot verifies");
+    assert_eq!(child_snapshot.role, "reviewer");
+    assert!(
+        child_snapshot
+            .system_text
+            .contains(&ah_lib_heading("roles/reviewer/lite-prompt.md")),
+        "the child assembled its own role's prompt"
+    );
+    assert_eq!(
+        child_snapshot.config, snapshot.config,
+        "the child inherited its parent's configuration snapshot, not the changed one"
+    );
+    assert_eq!(
+        child_snapshot.task_extensions, snapshot.task_extensions,
+        "the child carries its parent's Extension versions, the practice disabled since \
+         included"
+    );
+    cell.finish().await;
+}
+
+/// The practice the organization enables, then disables, in
+/// [`hosted_sdk_spawn_carries_the_assembled_prompt_to_its_executor`]: a
+/// built-in Extension (`ah-lib/extensions/`), so every server resolves it.
+const PRACTICE: &str = "figma-wireframing";
+
+/// The marker a fixture practice's prompt program prints, which only a
+/// session whose task request selected that practice for its role carries.
+const SELECTED_MARKER: &str = "EP2-SELECTED-FOR-IMPLEMENTATION";
+
+/// How long that program takes: long enough that a prompt assembled when the
+/// session is dispatched, after the creating request returned, could not be
+/// recorded yet when the request returns.
+const PROGRAM_SECONDS: u64 = 2;
+
+/// Install, in the Extension store under `ah_home`, a practice whose role
+/// fragment is a prompt program that takes [`PROGRAM_SECONDS`] and prints
+/// [`SELECTED_MARKER`]. Nothing enables it: only a task request's per-role
+/// selection brings it into a session.
+fn install_selected_practice(ah_home: &Path) {
+    let dir = ah_home.join("extensions/selected-guidance");
+    std::fs::create_dir_all(dir.join("prompts")).expect("create the fixture practice");
+    std::fs::write(
+        dir.join("extension.toml"),
+        "name = \"selected-guidance\"\nversion = \"1.0.0\"\n\
+         description = \"EP2 fixture: a practice only a task request selects\"\n\
+         categories = [\"practice\"]\n\n\
+         [[prompt_fragments]]\nid = \"selected\"\ntarget = \"role\"\norder = 70\n\
+         program = \"prompts/selected.sh\"\n",
+    )
+    .expect("write the fixture manifest");
+    let program = dir.join("prompts/selected.sh");
+    std::fs::write(
+        &program,
+        format!(
+            "#!/bin/sh\ncat >/dev/null\nsleep {PROGRAM_SECONDS}\n\
+             printf '## Selected guidance ({SELECTED_MARKER})\\n'\n"
+        ),
+    )
+    .expect("write the fixture program");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+            .expect("make the fixture program executable");
+    }
+}
+
+/// Enabled-Practices EP2, hosted placements (`specs/Enabled-Practices.md`
+/// § "Prompt assembly": assembly happens once per session, at creation;
+/// `specs/Hosted-Tenant-Isolation.md` § "Assembled prompts"): a task
+/// session's prompt is assembled from the task request — its per-role
+/// Extension selection (`extras.roles.implementation.with`) included — and
+/// recorded in the transaction that places the session, so a dispatch the
+/// server recovers after a restart, which has no request in hand, sends what
+/// was assembled from it.
+///
+/// * When `POST /api/v1/tasks` answers, the session's
+///   `session_prompt_snapshots` row already exists (its prompt program takes
+///   [`PROGRAM_SECONDS`], so a prompt assembled at dispatch could not have
+///   been recorded yet), its system text carries the fragment of the practice
+///   only the request selected, and it records that selection.
+/// * After a restart, the server recovers the placement (its agent is still
+///   running) and dispatches it again; the session is not failed, the
+///   executor's command carries exactly the recorded snapshot, and the run
+///   then completes.
+///
+/// The executor is the production pull-RPC dispatcher with a recording
+/// `execute_agent` ([`MachineServices`], justified in the module
+/// documentation). The fixture practice is installed in an Extension store
+/// of the test's own (`AH_HOME`), which the in-process server reads.
+///
+/// Postgres-gated: it needs the ephemeral PostgreSQL `DATABASE_URL` names
+/// (`scripts/with-ephemeral-postgres.sh`), like every test of this file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn hosted_task_prompt_is_recorded_when_placed_and_survives_a_restart() {
+    let ah_home = tempfile::tempdir().expect("the server's AH_HOME");
+    install_selected_practice(ah_home.path());
+    // SAFETY: set once, before the server (the only reader) starts; nextest
+    // runs each test in its own process.
+    unsafe { std::env::set_var("AH_HOME", ah_home.path()) };
+    let mut cell = Cell::new("prompt-restart").await;
+    let workspace = shared_workspace_path("prompt-restart");
+    std::fs::create_dir_all(cell.a.on_disk(&workspace)).expect("A's workspace on its executor");
+    let body = json!({
+        "prompt": "EP2 hosted: implement",
+        "repo": {"mode": "none"},
+        "runtime": {"type": "local"},
+        "workspace_path": workspace,
+        "working_copy_mode": "in_place",
+        "output": {"format": "text", "flavor": "native"},
+        "agents": [{
+            "agent": {"software": "Codex", "version": "latest"},
+            "model": "ep2-model",
+            "count": 1,
+            "settings": {}
+        }],
+        "taskExecutor": {"engine": "native"},
+        "labels": {"agentHarbor.executorId": cell.a.executor_id, "role": "implementation"},
+        "extras": {"roles": {"implementation": {"with": [{"name": "selected-guidance"}]}}}
+    });
+    let started = std::time::Instant::now();
+    let created = cell.post("/api/v1/tasks", Auth::Member(&cell.a), body).await;
+    assert_eq!(
+        created.status,
+        StatusCode::CREATED,
+        "create the task: {}",
+        created.text
+    );
+    cell.record(format!("POST /api/v1/tasks took {:?}", started.elapsed()));
+    let session = created.body["session_ids"][0].as_str().expect("the session").to_string();
+
+    let recorded: Option<String> = sqlx::query_scalar(
+        "SELECT snapshot FROM public.session_prompt_snapshots WHERE session_id = $1",
+    )
+    .bind(&session)
+    .fetch_optional(&cell.admin)
+    .await
+    .expect("read the session's snapshot");
+    let recorded =
+        recorded.expect("the session's prompt is recorded when the creating request answers");
+    let snapshot = ah_prompt_assembly::PromptSnapshot::from_json(&recorded)
+        .expect("the recorded snapshot verifies");
+    assert_eq!(snapshot.role, "implementation");
+    assert!(
+        snapshot.system_text.contains(SELECTED_MARKER),
+        "the request's per-role selection shaped the prompt: {}",
+        snapshot.system_text
+    );
+    assert!(
+        snapshot.role_selections.get("implementation").is_some_and(|selection| selection
+            .with
+            .iter()
+            .any(|reference| reference.contains("selected-guidance"))),
+        "the snapshot records the request's per-role selection: {:?}",
+        snapshot.role_selections
+    );
+    cell.restart_server().await;
+    // The recovered dispatch has run once the placement is `running` under
+    // the new instance and the session has not been failed for its prompt.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        cell.assignment_status(&session).await.as_deref(),
+        Some("running"),
+        "the recovered dispatch keeps the placement running"
+    );
+    let run = cell.wait_run(&cell.a, &session).await;
+    assert_eq!(
+        run.prompt_snapshot.as_deref(),
+        Some(recorded.as_str()),
+        "the executor received exactly the snapshot recorded at placement"
+    );
+    cell.finish_run(&cell.a, &session, 0).await;
+    cell.wait_assignment(&session, "succeeded").await;
+    let status: String = sqlx::query_scalar("SELECT status FROM public.sessions WHERE id = $1")
+        .bind(&session)
+        .fetch_one(&cell.admin)
+        .await
+        .expect("the session's status");
+    assert_eq!(status, "completed", "the recovered session completed");
     cell.finish().await;
 }

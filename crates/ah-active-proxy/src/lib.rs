@@ -36,9 +36,18 @@
 //! * [`CancelSignal`] — upstream cancellation and downstream disconnect
 //!   propagated through every in-flight item transaction (M2c), with the
 //!   `item/cancel` notification [`CorrectionPlugin::cancel`].
+//! * [`shield`] — the department shield pattern registry (`iban`, `routing_number`,
+//!   `tax_id_ein_ssn`, `stripe_live_key`, `crm_contact_pii`,
+//!   `contract_signatory_pii`) and its reversible, trust-class-gated tokenizer
+//!   (Department SaaS Connectors M2).
 //!
-//! The crate is a leaf library with no I/O and no clock; the proxy constructs
-//! an assembler only for a session that opted into a non-`off` Active Proxy
+//! * [`telemetry`] (feature `otel`) — the `ah.active_proxy.transaction`
+//!   OpenTelemetry span of each item transaction, a child of the exchange's
+//!   LLM generation span (`specs/OpenTelemetry-Observability-Export.md`).
+//!
+//! The crate is a leaf library with no I/O and no clock (the `otel` feature's
+//! span timestamps are read through `ah_otel`); the proxy constructs an
+//! assembler only for a session that opted into a non-`off` Active Proxy
 //! mode, so the `off` path neither links nor runs any of it.
 
 mod assembler;
@@ -54,7 +63,11 @@ mod pipeline;
 mod plain_json;
 mod release;
 mod rewriter;
+mod settlement;
+pub mod shield;
 mod sse;
+#[cfg(feature = "otel")]
+pub mod telemetry;
 #[cfg(test)]
 mod test_log;
 mod transaction;
@@ -85,6 +98,7 @@ pub use pipeline::{
 };
 pub use release::ReleaseGate;
 pub use rewriter::{ReleasedFrame, ResponseRewriter};
+pub use settlement::{DeliveredTurn, TurnSettlement, deliver_settled_turn, settle_turn_usage};
 pub use transaction::{
     AppliedRule, CandidateRevision, CandidateSnapshot, CommittedCorrection, ItemTransaction,
     Proposal, ProposalRejection, Replacement, RuleRevision, StageOrdinal,

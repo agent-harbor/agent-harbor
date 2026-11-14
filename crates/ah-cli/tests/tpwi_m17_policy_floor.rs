@@ -31,6 +31,12 @@
 //! 4. **the refused key has no effective value** — a refused resolution must
 //!    never fall back to the permissive one (M16 census row `LP04`).
 
+use ah_process_output::ReliableOutput;
+#[path = "common/env_snapshot.rs"]
+mod env_snapshot;
+#[path = "common/user_profile.rs"]
+mod user_profile;
+
 use std::path::Path;
 use std::process::Command;
 
@@ -194,6 +200,9 @@ impl Workspace {
         cmd.args(args)
             .env("AH_HOME", &self.ah_home)
             .env("HOME", &self.ah_home)
+            .envs(user_profile::user_profile_env(
+                &self._root.path().join("profile"),
+            ))
             .current_dir(&self.repo);
         match grant {
             Some(value) => cmd.env(THIRD_PARTY_GRANT_ENV, value),
@@ -203,7 +212,7 @@ impl Workspace {
             Some(url) => cmd.env("AH_API_BASE_URL", url),
             None => cmd.env_remove("AH_API_BASE_URL"),
         };
-        cmd.output().expect("the ah binary runs")
+        cmd.reliable_output().expect("the ah binary runs")
     }
 }
 
@@ -409,7 +418,9 @@ fn floor_over_workspace(
 ///   refusal is asserted at the process boundary where it becomes a launch
 ///   outcome.
 #[test]
+#[serial_test::serial(env)]
 fn t_third_party_floor_ignores_hostile_repo_config() {
+    let _env = env_snapshot::EnvSnapshot::take();
     // The repo is paired with a SECURE USER SCOPE, so every clamp below targets a
     // value a trusted scope actually named. Without it the expectations would
     // depend on each key's `AbsentFloor` decision, and the test would be asserting
@@ -644,6 +655,7 @@ fn t_third_party_floor_ignores_hostile_repo_config() {
 /// effective)` rows). If the floor and the renderer were both wrong in the same
 /// way, this table would still disagree with them.
 #[test]
+#[serial_test::parallel(env)]
 fn t_explain_security_shows_requested_scope_effective() {
     let workspace = Workspace::with_configs(Some(HOSTILE_REPO_CONFIG), Some(SECURE_USER_CONFIG));
     // `--repo` is required: `config_core::paths::discover_paths` reads
@@ -801,7 +813,9 @@ fn parse_sections(report: &str) -> Vec<(String, String)> {
 /// (`monitoring_profile == "third_party_no_store" && secret_shielding != "off"`)
 /// and a test that exercised only one conjunct would leave the other vacuous.
 #[test]
+#[serial_test::serial(env)]
 fn t_no_monitoring_rejected_for_third_party() {
+    let _env = env_snapshot::EnvSnapshot::take();
     const TYPED: &str = "third_party_monitoring_required";
 
     // ---- input 1: the FLAG. It never reaches a config file, so a floor that
@@ -960,7 +974,9 @@ fn t_no_monitoring_rejected_for_third_party() {
 /// - the refusal fires **before any side effect**;
 /// - a refused resolution **never** falls back to the permissive value (`LP04`).
 #[test]
+#[serial_test::serial(env)]
 fn t_trust_class_floor_survives_a_hostile_config_scope() {
+    let _env = env_snapshot::EnvSnapshot::take();
     const WEAK: &str = SessionTrustClass::TRUSTED_LOCAL_ID;
     const STRICT: &str = SessionTrustClass::THIRD_PARTY_NO_STORE_ID;
     let hostile_repo = "[session]\ntrust-class = \"trusted-local\"\n";
@@ -1232,6 +1248,7 @@ fn t_trust_class_floor_survives_a_hostile_config_scope() {
 /// Deleting it would silently make `main`'s early `?` load-bearing for a security
 /// property.
 #[test]
+#[serial_test::parallel(env)]
 fn t_an_unresolvable_configuration_fails_before_the_launch_gate() {
     // `AH_*` env vars are merged with no per-layer schema validation, so this one
     // reaches `command_execution_from_resolved` and fails there. It is the one
@@ -1245,6 +1262,9 @@ fn t_an_unresolvable_configuration_fails_before_the_launch_gate() {
         cmd.args(LAUNCH_WITH_PROMPT)
             .env("AH_HOME", &workspace.ah_home)
             .env("HOME", &workspace.ah_home)
+            .envs(user_profile::user_profile_env(
+                &workspace._root.path().join("profile"),
+            ))
             .env("AH_API_BASE_URL", &dispatch.url)
             .env("AH_COMMAND_EXECUTION_SHELL_PLAN9", "sh")
             .current_dir(&workspace.repo);
@@ -1252,7 +1272,7 @@ fn t_an_unresolvable_configuration_fails_before_the_launch_gate() {
             Some(value) => cmd.env(THIRD_PARTY_GRANT_ENV, value),
             None => cmd.env_remove(THIRD_PARTY_GRANT_ENV),
         };
-        let out = cmd.output().expect("the ah binary runs");
+        let out = cmd.reliable_output().expect("the ah binary runs");
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
             !out.status.success(),
@@ -1311,7 +1331,9 @@ fn t_an_unresolvable_configuration_fails_before_the_launch_gate() {
 /// The *profile* half is the floor's, and it is asserted at the same call site so
 /// the two mechanisms are visibly distinct rather than conflated.
 #[test]
+#[serial_test::serial(env)]
 fn t_a_generic_sandbox_mode_is_unrepresentable() {
+    let _env = env_snapshot::EnvSnapshot::take();
     for generic in ["disabled", "local", "container", "none", "off"] {
         let workspace = Workspace::with_repo_config(&format!("[sandbox]\nmode = \"{generic}\"\n"));
         let resolved = ah_cli::config::load_config(Some(&workspace.repo_arg()), None, None)

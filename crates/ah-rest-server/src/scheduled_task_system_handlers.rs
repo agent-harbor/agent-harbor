@@ -111,14 +111,37 @@ pub async fn ensure_audit_log_reap_seeded_for_tenant(
     // migrator must have prepared this relation before serving starts, so a
     // permission or relation error is a startup failure rather than "not found".
     match store.get_task(org_id, AUDIT_LOG_REAP_TASK_ID).await {
-        Ok(Some(_)) => return Ok(false),
+        Ok(Some(existing)) => {
+            if let Some(repaired) = repaired_audit_log_reap_task(existing, Utc::now())? {
+                store
+                    .update_task(&repaired)
+                    .await
+                    .map_err(|e| format!("audit-log reaper seed repair failed: {e}"))?;
+            }
+            return Ok(false);
+        }
         Ok(None) => {}
         Err(err) => {
             return Err(format!("audit-log reaper seed lookup failed: {err}"));
         }
     }
-    let now = Utc::now();
-    let task = ScheduledTask {
+    let task = audit_log_reap_task(org_id, retention_days, Utc::now())?;
+    store
+        .create_task(&task)
+        .await
+        .map_err(|e| format!("audit-log reaper seed: create_task failed: {e}"))?;
+    Ok(true)
+}
+
+/// The canonical audit-log reaper task for `org_id`, created enabled at `now`
+/// with its first fire. Built outside the async seeding function so the
+/// server's boot poll frames stay small.
+fn audit_log_reap_task(
+    org_id: &str,
+    retention_days: u32,
+    now: chrono::DateTime<Utc>,
+) -> Result<ScheduledTask, String> {
+    let mut task = ScheduledTask {
         id: AUDIT_LOG_REAP_TASK_ID.to_string(),
         org_id: org_id.to_string(),
         name: AUDIT_LOG_REAP_TASK_NAME.to_string(),
@@ -153,12 +176,32 @@ pub async fn ensure_audit_log_reap_seeded_for_tenant(
         notify_on_failure: true,
         created_at: now,
         updated_at: now,
+        workspace_uid: None,
+        repository_id: None,
+        owner: None,
+        retired_at: None,
     };
-    store
-        .create_task(&task)
-        .await
-        .map_err(|e| format!("audit-log reaper seed: create_task failed: {e}"))?;
-    Ok(true)
+    // Its first fire, like any task created enabled.
+    task.next_fire_at = ah_scheduled_tasks_parser::scheduled_next_fire_at(&task, now)
+        .map_err(|e| format!("audit-log reaper schedule: {e}"))?;
+    Ok(task)
+}
+
+/// `existing` with its next fire when it is enabled and has none: a row
+/// seeded before `next_fire_at` was computed never fires (issue
+/// `2026-10-11-rest-created-scheduled-tasks-never-fire`). `None` when it
+/// needs no repair.
+fn repaired_audit_log_reap_task(
+    mut existing: ScheduledTask,
+    now: chrono::DateTime<Utc>,
+) -> Result<Option<ScheduledTask>, String> {
+    if existing.status != ScheduledTaskStatus::Enabled || existing.next_fire_at.is_some() {
+        return Ok(None);
+    }
+    existing.next_fire_at = ah_scheduled_tasks_parser::scheduled_next_fire_at(&existing, now)
+        .map_err(|e| format!("audit-log reaper schedule: {e}"))?;
+    existing.updated_at = now;
+    Ok(Some(existing))
 }
 
 /// Default retention window applied to the seeded row when the caller
@@ -219,6 +262,37 @@ mod tests {
         assert_eq!(reaper_rows.len(), 1);
     }
 
+    /// The seeded reaper fires (issue
+    /// `2026-10-11-rest-created-scheduled-tasks-never-fire`: it was seeded
+    /// with no `next_fire_at`), and a row an older server seeded that way is
+    /// given its next fire on restart.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn audit_log_reaper_seed_has_a_next_fire_and_repairs_an_old_seed() {
+        let (pool, _td) = setup_pool().await;
+        assert!(ensure_audit_log_reap_seeded(&pool, 90).await.expect("seed"));
+        let store = ScheduledTasksStore::new(&pool);
+        let mut row = store
+            .get_task(DEFAULT_TENANT_ID, AUDIT_LOG_REAP_TASK_ID)
+            .await
+            .expect("get")
+            .expect("row");
+        assert!(row.next_fire_at.is_some_and(|next| next > row.created_at));
+        // An old seed: no next fire.
+        row.next_fire_at = None;
+        store.update_task(&row).await.expect("strip next_fire_at");
+        assert!(!ensure_audit_log_reap_seeded(&pool, 90).await.expect("reseed"));
+        let repaired = store
+            .get_task(DEFAULT_TENANT_ID, AUDIT_LOG_REAP_TASK_ID)
+            .await
+            .expect("get")
+            .expect("row");
+        assert!(
+            repaired.next_fire_at.is_some(),
+            "the old seed was not repaired"
+        );
+    }
+
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn audit_log_reaper_handler_recognises_sentinel_payload() {
@@ -253,6 +327,10 @@ mod tests {
             notify_on_failure: false,
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            workspace_uid: None,
+            repository_id: None,
+            owner: None,
+            retired_at: None,
         };
         let run = ScheduledTaskRun {
             id: "run".into(),
@@ -318,6 +396,10 @@ mod tests {
             notify_on_failure: false,
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            workspace_uid: None,
+            repository_id: None,
+            owner: None,
+            retired_at: None,
         };
         let run = ScheduledTaskRun {
             id: "run".into(),

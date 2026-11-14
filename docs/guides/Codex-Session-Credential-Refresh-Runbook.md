@@ -43,6 +43,7 @@ Put this in the credentials section of the host's configuration:
 [credentials.codex]
 host-id = "high-mem-server"   # this executor's identity; the authorised refresher
 form-automation = false       # keep false: browser form login for Codex stays off (O2)
+reauth-policy = "custody-preserving"  # or "device-only"; see section 4
 
 [credentials.entitlement]
 mode = "advise"               # off | advise | enforce; see section 6 before changing
@@ -140,8 +141,11 @@ Notes:
 
 - `refresh --mode codex-device` is refused by design. Recovery goes through `reauth`.
 - `reauth --method web` is refused for Codex, because it is a browser form login.
-- `reauth` run without `--method` on a Codex account takes the pre-existing native path. That path was
-  **not reviewed under this campaign**. For recovery, use `--method codex-device`.
+- `reauth` run without `--method` (or with `--method native`) on a Codex account is governed by
+  `credentials.codex.reauth-policy`. The default, `custody-preserving`, refuses the native `codex login`
+  path for any account in custody on this host, and tells you to use `--method codex-device`. This keeps
+  an adopted account to one token family. `device-only` refuses native for every Codex account. Setting
+  `device-only` is the stricter choice if you do not want native re-login at all.
 - Replicas refuse. Run this on the authorised refresher host.
 
 ## 5. TOTP factor sealing (M6)
@@ -265,7 +269,7 @@ codex-device`. Open the printed URL, enter the code, approve. Confirm the record
 - A rejected token is not yet surfaced on the dashboard or as a durable notification.
 - Encrypted registry accounts cannot be mirrored by the daemon.
 - The seed prompt echoes on a terminal.
-- The native `reauth` path for Codex was not reviewed under this campaign.
+- The native `reauth` path for Codex is governed by `credentials.codex.reauth-policy` (default `custody-preserving`). The native `codex login` itself is the Codex CLI's own operator-approved flow.
 - The plan-label rule disagrees between account-limits and the entitlement gate (issue
   `issues/2026-10-27-the-account-limits-plan-label-check-accepts-labels-the-entitlement-contract-rejects.org`).
 - The Codex plan catalog is unverified.

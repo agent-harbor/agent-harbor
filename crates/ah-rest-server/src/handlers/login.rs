@@ -44,6 +44,12 @@ use tracing::warn;
 /// (spawn / liveness / reap) — Login-Surface-Lifecycle.
 mod surface_process;
 
+/// The `onboardingMethods` catalog (specs/Account-Onboarding.md).
+mod onboarding;
+pub use onboarding::{
+    RedactedToken, SubmissionError, SubmissionPlan, key_submission, submission_plan,
+};
+
 // =============================================================================
 // Type conversions between ah_rest_api_contract and ah_local_db
 // =============================================================================
@@ -313,13 +319,94 @@ fn pick_free_novnc_endpoint() -> String {
 /// the request — it holds the surface until the login completes, then tears it
 /// down itself. Every failure is logged and swallowed.
 fn maybe_auto_provision_login_surface(record: &LoginRequestRecord, owner: &str) {
-    if std::env::var("AH_LOGIN_AUTO_PROVISION").ok().as_deref() != Some("1") {
+    if !auto_provision_enabled() {
         return;
     }
-    let browser = std::env::var("AH_LOGIN_AUTO_PROVISION_BROWSER")
+    let login_id = record.id.0.to_string();
+    let args = build_login_session_args(
+        &login_id,
+        owner,
+        &record.provider,
+        &auto_provision_browser(),
+        &pick_free_novnc_endpoint(),
+    );
+    launch_surface_session(&login_id, &args);
+}
+
+/// The `ah desktop login-session` argument vector that hosts the surface of an
+/// **approval request** (APR-AREQ3): the same provider as a login surface (a
+/// real Chromium under a nested compositor reached through the request-scoped
+/// `/novnc/{request_id}/…` proxy), opened on the page the request prepared, as
+/// an approval surface (its window is never captured, its DevTools port is
+/// recorded for the server's guarded driver alone).
+pub(crate) fn build_approval_surface_args(
+    request_id: &str,
+    owner: &str,
+    url: &str,
+    browser: &str,
+    novnc: &str,
+) -> Vec<String> {
+    // No `--service`: a URL surface has no provider, and the option is a closed
+    // list of login providers.
+    [
+        "desktop",
+        "login-session",
+        "--request-id",
+        request_id,
+        "--owner",
+        owner,
+        "--browser",
+        browser,
+        // A per-request loopback noVNC bind, as for a login surface.
+        "--novnc",
+        novnc,
+        "--url",
+        url,
+        "--approval-surface",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
+}
+
+/// Best-effort, opt-in provisioning of an approval request's surface, gated
+/// like [`maybe_auto_provision_login_surface`] on `AH_LOGIN_AUTO_PROVISION=1`.
+/// Every failure is logged and swallowed: the request stands without a live
+/// surface, and the person can still decide it.
+pub(crate) fn maybe_auto_provision_approval_surface(request_id: &str, owner: &str, url: &str) {
+    if !auto_provision_enabled() {
+        return;
+    }
+    let args = build_approval_surface_args(
+        request_id,
+        owner,
+        url,
+        &auto_provision_browser(),
+        &pick_free_novnc_endpoint(),
+    );
+    launch_surface_session(request_id, &args);
+}
+
+/// Whether surfaces are provisioned automatically (`AH_LOGIN_AUTO_PROVISION=1`).
+fn auto_provision_enabled() -> bool {
+    std::env::var("AH_LOGIN_AUTO_PROVISION").ok().as_deref() == Some("1")
+}
+
+/// The browser engine of an auto-provisioned surface: `real-chromium` unless
+/// `AH_LOGIN_AUTO_PROVISION_BROWSER` says otherwise, since an interactive
+/// session needs a real, non-Electron Chromium.
+fn auto_provision_browser() -> String {
+    std::env::var("AH_LOGIN_AUTO_PROVISION_BROWSER")
         .ok()
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "real-chromium".to_string());
+        .unwrap_or_else(|| "real-chromium".to_string())
+}
+
+/// Spawn `ah desktop login-session` with `args` for `request_id`, detached to
+/// outlive the request: the child is the same `ah` binary running this server
+/// (`current_exe`), and it holds the surface until the request ends, then tears
+/// it down itself. Every failure is logged and swallowed.
+fn launch_surface_session(request_id: &str, args: &[String]) {
     let exe = match std::env::current_exe() {
         Ok(path) => path,
         Err(err) => {
@@ -327,27 +414,18 @@ fn maybe_auto_provision_login_surface(record: &LoginRequestRecord, owner: &str) 
             return;
         }
     };
-    let login_id = record.id.0;
-    let novnc = pick_free_novnc_endpoint();
-    let args = build_login_session_args(
-        &login_id.to_string(),
-        owner,
-        &record.provider,
-        &browser,
-        &novnc,
-    );
 
     // Capture the login-session's stdout+stderr to a durable, per-request log
     // file rather than letting it inherit the daemon's fds (ephemeral, shared,
     // and lost on every daemon restart). This is the record of each desktop /
     // surface launch attempt — including the wayvnc compositor-attach errors —
     // so a failed launch is diagnosable after the fact.
-    let log_path = login_session_log_path(&login_id.to_string());
+    let log_path = login_session_log_path(request_id);
     // A `std` command so the platform launcher in `surface_process` can
     // take it as-is: Unix converts it to a reaped tokio child, Windows hands it
     // to the Job Object launcher, which only accepts `std::process::Command`.
     let mut command = std::process::Command::new(&exe);
-    command.args(&args);
+    command.args(args);
     // Force a DEDICATED nested compositor for the login surface. The daemon
     // usually runs inside the operator's graphical session, so it inherits a
     // `WAYLAND_DISPLAY`/`DISPLAY`; if the login-session inherits those too, its
@@ -370,16 +448,16 @@ fn maybe_auto_provision_login_surface(record: &LoginRequestRecord, owner: &str) 
             }
         }
     }
-    match start_login_surface(&login_id.to_string(), command) {
+    match start_login_surface(request_id, command) {
         Ok(()) => {
             tracing::info!(
-                login_id = %login_id,
+                login_id = %request_id,
                 log = ?log_path,
-                "auto-provisioned interactive login surface via `ah desktop login-session`"
+                "auto-provisioned interactive surface via `ah desktop login-session`"
             );
         }
         Err(err) => {
-            warn!(login_id = %login_id, error = %err, "auto-provision: failed to spawn `ah desktop login-session`");
+            warn!(login_id = %request_id, error = %err, "auto-provision: failed to spawn `ah desktop login-session`");
         }
     }
 }
@@ -463,7 +541,7 @@ fn read_login_session_pid(request_id: &str) -> Option<u32> {
 }
 
 /// Stamp `last_seen = now` for a request's surface (viewer liveness).
-fn touch_surface_heartbeat(request_id: &str) {
+pub(crate) fn touch_surface_heartbeat(request_id: &str) {
     if let Some(path) = surface_sidecar_path("heartbeat", request_id) {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -478,7 +556,8 @@ fn read_surface_heartbeat_ms(request_id: &str) -> Option<u64> {
 }
 
 fn clear_surface_sidecars(request_id: &str) {
-    for kind in ["pid", "heartbeat"] {
+    // `approval` is the DevTools port entry of an approval request's surface.
+    for kind in ["pid", "heartbeat", "approval"] {
         if let Some(path) = surface_sidecar_path(kind, request_id) {
             let _ = std::fs::remove_file(&path);
         }
@@ -500,14 +579,14 @@ fn start_login_surface(request_id: &str, command: std::process::Command) -> std:
 
 /// Whether the request's login-session is still running — the respawn-on-view
 /// decision in [`post_login_surface_heartbeat`].
-fn login_session_alive(request_id: &str) -> bool {
+pub(crate) fn login_session_alive(request_id: &str) -> bool {
     surface_process::is_alive(request_id)
 }
 
 /// Reap a request's surface: stop the login-session's whole process tree (see
 /// [`surface_process::terminate_tree`] for the per-platform mechanism),
 /// then remove the registry entry and the sidecars. Idempotent and best-effort.
-async fn reap_login_surface(request_id: &str) {
+pub(crate) async fn reap_login_surface(request_id: &str) {
     surface_process::terminate_tree(request_id).await;
     // Remove the registry entry (if the login-session didn't) + sidecars.
     if let Some(path) = ah_domain_types::login_surface::entry_path(request_id) {
@@ -577,6 +656,7 @@ pub async fn run_login_request_expiry_sweep_at(state: &AppState, now: String) ->
     let tenant = TenantContext::default();
     let store = LoginRequestStore::new(state.db.as_ref(), &tenant);
     let filter = LoginRequestFilter {
+        kind: None,
         task_id: None,
         session_id: None,
         provider: None,
@@ -601,6 +681,14 @@ pub async fn run_login_request_expiry_sweep_at(state: &AppState, now: String) ->
             continue;
         }
         let id_str = rec.id.0.to_string();
+        // An approval request or standing approval expires through its own
+        // path: audited, and (for a request) its parked session released.
+        if rec.kind != ah_local_db::RequestKind::Login {
+            if super::approvals::expire_record(state, &tenant, &rec).await.is_some() {
+                expired.push(id_str);
+            }
+            continue;
+        }
         match store.transition(rec.id, DbLoginStatus::Expired).await {
             Ok(_) => {
                 reap_login_surface(&id_str).await;
@@ -629,6 +717,13 @@ pub fn spawn_login_request_expiry_sweeper(state: AppState) -> tokio::task::JoinH
         loop {
             ticker.tick().await;
             let _ = run_login_request_expiry_sweep(&state).await;
+            // A granted step whose cancel window ran out runs on this tick too
+            // (a read of the request settles it sooner).
+            let _ = crate::handlers::approvals::run_granted_step_sweep_at(
+                &state,
+                chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
+            )
+            .await;
         }
     })
 }
@@ -648,7 +743,7 @@ pub async fn post_login_surface_heartbeat(
     let id = parse_login_id(&login_id)?;
     let store = LoginRequestStore::new(state.db.as_ref(), &tenant_ctx);
     let record = store
-        .get(id)
+        .get_login(id)
         .await?
         .ok_or_else(|| ServerError::LoginNotFound(login_id.clone()))?;
 
@@ -702,16 +797,31 @@ async fn deliver_login_completion_to_session(state: &AppState, record: &LoginReq
         "Login to {} completed; the automation profile is authenticated. Retry the provider call.",
         record.provider
     );
+    deliver_system_message_to_session(state, &session_id, &message, &record.id.0.to_string()).await;
+}
 
+/// Deliver `message` into `session_id` through the unified
+/// [`Session::deliver`](ah_running_agent::Session::deliver) entry point with
+/// [`SessionDeliverer::System`](ah_running_agent::SessionDeliverer), resuming a
+/// session parked on a durable request (a login, an approval). `request_id`
+/// only names the request in the log. Best-effort: a session that is gone or a
+/// delivery that cannot reach a backend is logged and ignored, because the
+/// request's row stays authoritative for a requester that polls it.
+pub(crate) async fn deliver_system_message_to_session(
+    state: &AppState,
+    session_id: &str,
+    message: &str,
+    request_id: &str,
+) {
     // Resolve the session's authoritative persisted status to route push-vs-resume.
-    let status = match state.session_store.get_session(&session_id).await {
+    let status = match state.session_store.get_session(session_id).await {
         Ok(Some(internal)) => internal.session.status,
         Ok(None) => {
-            warn!(session_id = %session_id, "login-request session not found; skipping delivery");
+            warn!(session_id = %session_id, "request session not found; skipping delivery");
             return;
         }
         Err(err) => {
-            warn!(session_id = %session_id, error = %err, "failed to load login-request session for delivery");
+            warn!(session_id = %session_id, error = %err, "failed to load request session for delivery");
             return;
         }
     };
@@ -720,18 +830,18 @@ async fn deliver_login_completion_to_session(state: &AppState, record: &LoginReq
         state.session_store.clone(),
         state.task_controller.clone(),
         None,
-        &session_id,
+        session_id,
         status,
-        &message,
+        message,
         ah_running_agent::SessionDeliverer::System,
     )
     .await
     {
         warn!(
             session_id = %session_id,
-            login_id = %record.id.0,
+            request_id = %request_id,
             error = %err,
-            "failed to deliver login completion through Session::deliver"
+            "failed to deliver a request's outcome through Session::deliver"
         );
     }
 }
@@ -784,6 +894,7 @@ pub async fn list_login_requests(
     let status_filter = filters.status.as_ref().and_then(|s| s.parse::<DbLoginStatus>().ok());
 
     let filter = LoginRequestFilter {
+        kind: Some(ah_local_db::RequestKind::Login),
         task_id: filters.task_id.clone(),
         session_id: filters.session_id.clone(),
         provider: filters.provider.clone(),
@@ -811,7 +922,7 @@ pub async fn get_login_request(
     let store = LoginRequestStore::new(state.db.as_ref(), &tenant_ctx);
 
     let record = store
-        .get(id)
+        .get_login(id)
         .await?
         .ok_or_else(|| ServerError::LoginNotFound(login_id.clone()))?;
 
@@ -846,7 +957,7 @@ pub async fn get_login_enrollment(
     let id = parse_login_id(&login_id)?;
     let store = LoginRequestStore::new(state.db.as_ref(), &tenant_ctx);
     store
-        .get(id)
+        .get_login(id)
         .await?
         .ok_or_else(|| ServerError::LoginNotFound(login_id.clone()))?;
     let canonical_id = id.0.to_string();
@@ -937,7 +1048,7 @@ pub async fn get_login_surface(
     // Tenant-scoped fetch: a request belonging to another tenant is invisible
     // (404), so a surface is never resolvable across tenants.
     let record = store
-        .get(id)
+        .get_login(id)
         .await?
         .ok_or_else(|| ServerError::LoginNotFound(login_id.clone()))?;
 
@@ -967,6 +1078,19 @@ fn canonical_provider(provider: &str) -> &'static str {
         "gemini" | "google" => "gemini",
         "cursor" => "cursor",
         "grok" | "xai" => "grok",
+        // Coding-plan providers (specs/Account-Onboarding.md §"Provider
+        // catalog"); `moonshotai` and `zai-coding-plan` are models.dev ids.
+        //
+        // Moonshot's two products are two providers: `kimi` is the Kimi Code
+        // membership (keys from the Kimi Code console, used against
+        // `api.kimi.ai/coding`) and `kimi-platform` is the pay-as-you-go
+        // Kimi API Platform (keys from `platform.moonshot.ai`). `moonshot`
+        // and the models.dev id `moonshotai` name the platform, which is
+        // what they have always meant here.
+        "kimi" | "kimi-code" | "kimicode" => "kimi",
+        "kimi-platform" | "moonshot" | "moonshotai" | "kimi-api" => "kimi-platform",
+        "zai" | "z.ai" | "glm" | "zai-coding-plan" => "zai",
+        "minimax" => "minimax",
         _ => "unknown",
     }
 }
@@ -980,7 +1104,7 @@ fn canonical_provider(provider: &str) -> &'static str {
 pub fn login_capabilities_for(provider: &str) -> LoginCapabilitiesResponse {
     let key = canonical_provider(provider);
     let bullets = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-    match key {
+    let mut caps = match key {
         "chatgpt" => LoginCapabilitiesResponse {
             provider: "chatgpt".into(),
             display_name: "ChatGPT".into(),
@@ -1009,6 +1133,7 @@ pub fn login_capabilities_for(provider: &str) -> LoginCapabilitiesResponse {
                     .into(),
             ),
             default_autonomy: LoginAutonomy::HumanAlways,
+            onboarding_methods: Vec::new(),
         },
         "claude" => LoginCapabilitiesResponse {
             provider: "claude".into(),
@@ -1031,6 +1156,7 @@ pub fn login_capabilities_for(provider: &str) -> LoginCapabilitiesResponse {
             },
             notice: None,
             default_autonomy: LoginAutonomy::PlusEmail,
+            onboarding_methods: Vec::new(),
         },
         "cursor" => LoginCapabilitiesResponse {
             provider: "cursor".into(),
@@ -1049,6 +1175,7 @@ pub fn login_capabilities_for(provider: &str) -> LoginCapabilitiesResponse {
             },
             notice: None,
             default_autonomy: LoginAutonomy::StoredFactors,
+            onboarding_methods: Vec::new(),
         },
         "grok" => LoginCapabilitiesResponse {
             provider: "grok".into(),
@@ -1067,6 +1194,7 @@ pub fn login_capabilities_for(provider: &str) -> LoginCapabilitiesResponse {
             },
             notice: None,
             default_autonomy: LoginAutonomy::StoredFactors,
+            onboarding_methods: Vec::new(),
         },
         "gemini" => LoginCapabilitiesResponse {
             provider: "gemini".into(),
@@ -1089,6 +1217,44 @@ pub fn login_capabilities_for(provider: &str) -> LoginCapabilitiesResponse {
                     .into(),
             ),
             default_autonomy: LoginAutonomy::HumanAlways,
+            onboarding_methods: Vec::new(),
+        },
+        // Coding plans are key-first (specs/Subscription-Model.md §"Coding-plan
+        // providers"): the account was created through a Google sign-in this
+        // product never automates, so there is no sign-in grant to offer.
+        "kimi" | "kimi-platform" | "zai" | "minimax" => LoginCapabilitiesResponse {
+            provider: key.into(),
+            display_name: match key {
+                "kimi" => "Kimi Code",
+                "kimi-platform" => "Kimi API Platform",
+                "zai" => "Z.ai GLM",
+                _ => "MiniMax",
+            }
+            .into(),
+            benefits: bullets(&[match key {
+                "kimi" => "Kimi Code membership",
+                "kimi-platform" => "Kimi API pay-as-you-go",
+                "zai" => "GLM Coding Plan",
+                _ => "MiniMax Token Plan",
+            }]),
+            keep_signed_in: KeepSignedInCapability {
+                available: false,
+                methods: vec![],
+                default: None,
+            },
+            issued_token: IssuedTokenCapability {
+                available: false,
+                label: None,
+                lifetime: None,
+                recommended: false,
+            },
+            notice: Some(
+                "Add this plan with an API key from its dashboard. Agent Harbor never automates \
+                 the sign-in you used to create the account."
+                    .into(),
+            ),
+            default_autonomy: LoginAutonomy::HumanAlways,
+            onboarding_methods: Vec::new(),
         },
         _ => LoginCapabilitiesResponse {
             provider: provider.to_string(),
@@ -1110,8 +1276,53 @@ pub fn login_capabilities_for(provider: &str) -> LoginCapabilitiesResponse {
                     .into(),
             ),
             default_autonomy: LoginAutonomy::HumanAlways,
+            onboarding_methods: Vec::new(),
         },
+    };
+    caps.onboarding_methods = onboarding::onboarding_methods_for(key);
+    caps
+}
+
+/// The providers the Add-account picker lists, in display order: every
+/// canonical key `login_capabilities_for` serves a method for
+/// (specs/Account-Onboarding.md §"Provider catalog").
+pub const CATALOG_PROVIDERS: &[&str] = &[
+    "claude",
+    "chatgpt",
+    "gemini",
+    "cursor",
+    "grok",
+    "kimi",
+    "kimi-platform",
+    "zai",
+    "minimax",
+];
+
+/// The provider listing (`GET /api/v1/login-capabilities`), from the same
+/// descriptors the per-provider route serves.
+pub fn login_providers() -> ah_rest_api_contract::LoginProvidersResponse {
+    ah_rest_api_contract::LoginProvidersResponse {
+        providers: CATALOG_PROVIDERS
+            .iter()
+            .map(|provider| {
+                let caps = login_capabilities_for(provider);
+                ah_rest_api_contract::LoginProviderSummary {
+                    preferred_method: caps.onboarding_method(None).map(|method| method.kind),
+                    provider: caps.provider,
+                    display_name: caps.display_name,
+                }
+            })
+            .collect(),
     }
+}
+
+/// GET /api/v1/login-capabilities
+///
+/// Every provider an account can be added for, so the WebUI picker is data,
+/// not a hard-coded list (OB6). Pure/read-only; no tenant state.
+pub async fn get_login_providers()
+-> ServerResult<Json<ah_rest_api_contract::LoginProvidersResponse>> {
+    Ok(Json(login_providers()))
 }
 
 /// GET /api/v1/login-capabilities/{provider}
@@ -1189,6 +1400,68 @@ mod login_capabilities_tests {
         assert_eq!(login_capabilities_for("anthropic").provider, "claude");
         assert_eq!(login_capabilities_for("google").provider, "gemini");
         assert_eq!(login_capabilities_for("xai").provider, "grok");
+        // `moonshot` and the models.dev `moonshotai` name the pay-as-you-go
+        // platform; `kimi` is the Kimi Code membership.
+        assert_eq!(
+            login_capabilities_for("moonshotai").provider,
+            "kimi-platform"
+        );
+        assert_eq!(login_capabilities_for("Moonshot").provider, "kimi-platform");
+        assert_eq!(login_capabilities_for("kimi").provider, "kimi");
+        assert_eq!(login_capabilities_for("kimi-code").provider, "kimi");
+        assert_eq!(login_capabilities_for("glm").provider, "zai");
+        assert_eq!(login_capabilities_for("zai-coding-plan").provider, "zai");
+        assert_eq!(login_capabilities_for("MiniMax").provider, "minimax");
+    }
+
+    /// specs/Account-Onboarding.md OB1: every catalogued provider's descriptor
+    /// carries its onboarding methods; the coding plans offer no sign-in grant
+    /// and say why.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn descriptors_carry_onboarding_methods() {
+        for p in [
+            "chatgpt",
+            "claude",
+            "cursor",
+            "grok",
+            "gemini",
+            "kimi",
+            "kimi-platform",
+            "zai",
+            "minimax",
+        ] {
+            assert!(
+                !login_capabilities_for(p).onboarding_methods.is_empty(),
+                "{p} descriptor has no onboarding methods"
+            );
+        }
+        for p in ["kimi", "kimi-platform", "zai", "minimax"] {
+            let caps = login_capabilities_for(p);
+            assert!(!caps.keep_signed_in.available);
+            assert!(caps.notice.is_some());
+            assert_eq!(caps.default_autonomy, LoginAutonomy::HumanAlways);
+        }
+    }
+
+    /// OB6: the listing names every catalogued provider once, canonically,
+    /// each with the preferred method its descriptor serves.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_provider_listing_is_the_catalog() {
+        let listing = login_providers();
+        let keys: Vec<&str> = listing.providers.iter().map(|p| p.provider.as_str()).collect();
+        assert_eq!(keys, CATALOG_PROVIDERS);
+        for provider in &listing.providers {
+            assert_eq!(canonical_provider(&provider.provider), provider.provider);
+            assert!(provider.preferred_method.is_some(), "{}", provider.provider);
+        }
+        let minimax = listing.providers.iter().find(|p| p.provider == "minimax").expect("listed");
+        assert_eq!(minimax.display_name, "MiniMax");
+        assert_eq!(
+            minimax.preferred_method,
+            Some(ah_rest_api_contract::OnboardingMethodKind::ApiKey)
+        );
     }
 
     #[test]
@@ -1196,6 +1469,7 @@ mod login_capabilities_tests {
     fn unknown_provider_is_human_always() {
         let caps = login_capabilities_for("some-new-service");
         assert!(!caps.keep_signed_in.available);
+        assert!(caps.onboarding_methods.is_empty());
         assert_eq!(caps.default_autonomy, LoginAutonomy::HumanAlways);
     }
 }
@@ -1218,7 +1492,7 @@ pub async fn transition_login_request(
     let store = LoginRequestStore::new(state.db.as_ref(), &tenant_ctx);
 
     let existing = store
-        .get(id)
+        .get_login(id)
         .await?
         .ok_or_else(|| ServerError::LoginNotFound(login_id.clone()))?;
 
@@ -1307,6 +1581,29 @@ mod auto_provision_tests {
     /// stands up the request-scoped `/novnc/{id}/` RemoteView — keyed by the
     /// request id and scoped to the request's authenticated `--owner` (the tenant
     /// the `/novnc/` proxy later enforces), driving a real Chromium.
+    #[test]
+    fn approval_surface_args_open_the_prepared_page_as_an_approval_surface() {
+        let args = super::build_approval_surface_args(
+            "4711",
+            "owner-1",
+            "https://shop.example.test/checkout",
+            "real-chromium",
+            "127.0.0.1:6081",
+        );
+        let value_of = |flag: &str| {
+            let at = args.iter().position(|a| a == flag).unwrap_or_else(|| panic!("no {flag}"));
+            args[at + 1].clone()
+        };
+        assert_eq!(&args[..2], ["desktop", "login-session"]);
+        assert_eq!(value_of("--request-id"), "4711");
+        assert_eq!(value_of("--owner"), "owner-1");
+        assert_eq!(value_of("--url"), "https://shop.example.test/checkout");
+        assert_eq!(value_of("--novnc"), "127.0.0.1:6081");
+        assert!(args.contains(&"--approval-surface".to_string()));
+        // A URL surface names no login provider.
+        assert!(!args.contains(&"--service".to_string()), "{args:?}");
+    }
+
     #[test]
     #[serial_test::parallel(env)]
     fn login_session_args_are_keyed_by_request_id_owner_and_provider() {

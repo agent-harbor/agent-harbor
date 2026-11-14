@@ -307,7 +307,9 @@ pub fn find_text(buffer: &Buffer, needle: &str) -> Option<(u16, u16)> {
             line.push(symbol.chars().next().unwrap_or(' '));
         }
         if let Some(idx) = line.find(needle) {
-            return Some((idx as u16, y));
+            // One char per cell: the column is the char count before the
+            // match, not its byte offset (the row has multi-byte glyphs).
+            return Some((line[..idx].chars().count() as u16, y));
         }
     }
     None

@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: EP1, EP8, EP10, EP14, EP16 and EP17 are complete (live legs opt-in and not yet run: EP8 needs AH_FORGE_LIVE_REPO/AH_FORGE_LIVE_TOKEN; EP10 live_agent_fork_cache_read needs AH_LIVE_AGENT_FORK=1; EP14 live_cost_predicted_hit_billed_as_hit needs AH_LIVE_COST=1 and a provider key). Next are EP2 (prompt assembly) and EP5 (owned schedules), both unblocked by EP1, then EP3, EP4, EP6 and EP7; EP11 (persistent-agent type) then waits on EP1, EP5, EP10 and Agent-Session-Supervision M1 and M5; EP12 (the Coordinator) then needs EP11 besides EP14, EP16 and EP17; EP15 can start once EP11 lands. The sweep plans with the built-in plain Git materializer; the Reprobuild adapter's tracked branches reach it once WA2b makes the server plan through the materializer a workspace names. A multi-tenant sweep fetches public repositories only, without the server's Git credentials; private ones need the scoped repository credentials WA5 releases. Review Enabled-Practices.md, Persistent-Agents.md, Coordinator-Agent.md and Spec-Index-Agent.md.
-  :last_updated: 2026-10-18
-  :current_milestone: EP2
-  :executive_summary: EP1, EP8, EP10, EP14, EP16 and EP17 done: practices are Extensions with categories, exclusive slots, depends_on/conflicts checks explained by origin, duration options, default-enabled built-ins and per-scope enable/disable over the renamed extensions fragment; the workspace event feed (log, checkpoints, producers) is swept by the server over each enrolled workspace's tracked branches; prompt assembly (EP2) next.
+  :next_steps: EP1, EP2, EP3, EP8, EP10, EP14, EP16 and EP17 are complete (live legs opt-in and not yet run: EP8 needs AH_FORGE_LIVE_REPO/AH_FORGE_LIVE_TOKEN; EP10 live_agent_fork_cache_read needs AH_LIVE_AGENT_FORK=1; EP14 live_cost_predicted_hit_billed_as_hit needs AH_LIVE_COST=1 and a provider key). Next is EP5 (owned schedules), then EP4, EP6 and EP7 (EP7 now has EP3's standard practices to enable); EP11 (persistent-agent type) then waits on EP1, EP5, EP10 and Agent-Session-Supervision M1 and M5; EP12 (the Coordinator) is superseded by the fleet manager (specs/Manager-Agent.md), which consumes the EP17 feed; EP15 can start once EP11 lands. The sweep plans with the built-in plain Git materializer; the Reprobuild adapter's tracked branches reach it once WA2b makes the server plan through the materializer a workspace names. A multi-tenant sweep fetches public repositories only, without the server's Git credentials; private ones need the scoped repository credentials WA5 releases. Review Enabled-Practices.md, Persistent-Agents.md, Coordinator-Agent.md and Spec-Index-Agent.md.
+  :last_updated: 2026-11-05
+  :current_milestone: EP5
+  :executive_summary: EP1, EP8, EP10, EP14, EP16 and EP17 done: practices are Extensions with categories, exclusive slots, depends_on/conflicts checks explained by origin, duration options, default-enabled built-ins and per-scope enable/disable over the renamed extensions fragment; the workspace event feed (log, checkpoints, producers) is swept by the server over each enrolled workspace's tracked branches. EP2 (prompt assembly) is done: one assembly function, fragments (including admin =ah-db://= ones), prompt programs and per-session snapshots on every launch path, sessions placed on organization executors (assembled and recorded when they are placed, so a dispatch recovered after a restart sends the same prompt) and =ah acp client= launches included; resumes reuse the snapshot, continuations of archived sessions on enrolled executors included. EP3 (standard practice content) is done: the spec-driven guidance moved out of the base and role prompts into the default-enabled =spec-driven-development= built-in (the closure gate stays in the base prompts), and =feature-branches=, =agents-branch-workflow= and =reprobuild= ship opt-in, the branching rules tested against a pinned snapshot of the Metacraft policy.
   :END:
 
 * Introduction
@@ -147,90 +147,213 @@
 
 ** EP2: Shared prompt assembly and prompt fragments
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: EP1
    :complexity: large
    :END:
 
 *** Deliverables
-    - [ ] Add the =prompts.base-lite-prompt= and =prompts.base-full-prompt= keys (defaults =ah-lib://AH-lite-system-prompt.md= and =ah-lib://AH-full-system-prompt.md=) and load the tier's base prompt before the role prompt, expanding include markers in it; no launch path loads the base prompts today. =prompts.lite-prompt= and =prompts.full-prompt= keep their current meaning, the role-prompt fallback in =resolve_role=. A missing or empty base refuses the launch, and no Extension can set the base keys.
-    - [ ] Add the =[[prompt_fragments]]= part (file and program forms; target, roles, tiers, order) with install-time validation. Assemble base, =target = "base"= fragments, role prompt, =target = "role"= fragments into the system text, and put =target = "task"= fragments in the task turn. Reject a fragment file containing an =<!-- ah-lib:include= marker, which stays an =ah-lib= asset mechanism (=expand_includes=).
-    - [ ] Extend =ExtraManifest::affects_sessions()= (=crates/ah-extensions/src/schema.rs=) to derive =true= for an Extension with a fragment, and reject a declared =affects_sessions = false= beside one, so a fragment-only Extension is selectable per role.
-    - [ ] Build the system text from resolved configuration, Extension set and asset versions only; the assembly API takes no task input for it. Milestone status, diffs and progress stay in the task turn.
-    - [ ] Implement prompt programs on the workflow-command contract: overlay-chain resolution, JSON on stdin, no =@agents-setup=. Run them in an empty temporary directory with only =PATH=, =LANG= (=C.UTF-8=) and =TZ= (=UTC=) in the environment.
-    - [ ] Move role-prompt resolution and assembly out of =ah-cli= into a library crate the CLI and the REST server both depend on; =ah-rest-server= takes =ah-cli= only as a dev-dependency, so the server's spawn paths cannot call =role_prompt.rs= today.
-    - [ ] Route every launch path through one assembly function: role launchers, SDK/workflow spawns and sub-sessions, and =ah review= and milestone-loop reviewers, which are SDK spawns whose prompt =composeReviewerPrompt= builds in TypeScript today. Delegated Agent Layer sessions are not a launch path for practices: =SystemPromptAssembler= keeps its locked template and gets no base, role or fragment text.
-    - [ ] Snapshot the expanded prompt (or a content-addressed reference), Extension versions and origins per session. Resume and fork reuse the expanded prompt. A sub-session inherits the parent's configuration snapshot, task Extension set and versions, and assembles its own role's prompt from them.
+    - [X] Add the =prompts.base-lite-prompt= and =prompts.base-full-prompt= keys (defaults =ah-lib://AH-lite-system-prompt.md= and =ah-lib://AH-full-system-prompt.md=) and load the tier's base prompt before the role prompt, expanding include markers in it; no launch path loads the base prompts today. =prompts.lite-prompt= and =prompts.full-prompt= keep their current meaning, the role-prompt fallback in =resolve_role=. A missing or empty base refuses the launch, and no Extension can set the base keys.
+    - [X] Add the =[[prompt_fragments]]= part (file and program forms; target, roles, tiers, order) with install-time validation. Assemble base, =target = "base"= fragments, role prompt, =target = "role"= fragments into the system text, and put =target = "task"= fragments in the task turn. Reject a fragment file containing an =<!-- ah-lib:include= marker, which stays an =ah-lib= asset mechanism (=expand_includes=).
+    - [X] Extend =ExtraManifest::affects_sessions()= (=crates/ah-extensions/src/schema.rs=) to derive =true= for an Extension with a fragment, and reject a declared =affects_sessions = false= beside one, so a fragment-only Extension is selectable per role.
+    - [X] Build the system text from resolved configuration, Extension set and asset versions only; the assembly API takes no task input for it. Milestone status, diffs and progress stay in the task turn.
+    - [X] Implement prompt programs on the workflow-command contract: overlay-chain resolution, JSON on stdin, no =@agents-setup=. Run them in an empty temporary directory with only =PATH=, =LANG= (=C.UTF-8=) and =TZ= (=UTC=) in the environment.
+    - [X] Move role-prompt resolution and assembly out of =ah-cli= into a library crate the CLI and the REST server both depend on; =ah-rest-server= takes =ah-cli= only as a dev-dependency, so the server's spawn paths cannot call =role_prompt.rs= today.
+    - [X] Route every launch path through one assembly function: role launchers, SDK/workflow spawns and sub-sessions, and =ah review= and milestone-loop reviewers, which are SDK spawns whose prompt =composeReviewerPrompt= builds in TypeScript today. Delegated Agent Layer sessions are not a launch path for practices: =SystemPromptAssembler= keeps its locked template and gets no base, role or fragment text.
+    - [X] Snapshot the expanded prompt (or a content-addressed reference), Extension versions and origins per session. Resume and fork reuse the expanded prompt. A sub-session inherits the parent's configuration snapshot, task Extension set and versions, and assembles its own role's prompt from them.
 
 *** Verification
     - test_name: e2e_practices_prompt_golden_per_combination
+      file: crates/ah-cli/tests/enabled_practices_ep2.rs
       description: Golden files of the assembled full and lite prompts for each role and representative Extension sets; any drift shows in review.
-      status: pending
+      status: passing
     - test_name: e2e_practices_prompt_reaches_agent_per_launch_path
-      description: For each launch path, a real agent run against the scenario LLM mock sends the assembled prompt, read from the proxy request log.
-      status: pending
+      file: tests/e2e-tests/loop-modes/tests/enabled_practices_ep2.rs
+      description: For each launch path, a real agent run against the scenario LLM mock sends the assembled prompt, read from the proxy request log; the paths include =ah acp client --role= and a server session whose agent is an external ACP agent (Zed's =claude-agent-acp=, which gets the prompt in its first user turn), and a session a self-hosted hub places on a real enrolled executor (=ah server enrollment-agent=), whose agent receives exactly the snapshot the hub recorded.
+      status: passing
     - test_name: e2e_practices_disabled_practice_absent_from_new_sessions
+      file: tests/e2e-tests/loop-modes/tests/enabled_practices_ep2.rs
       description: Disabling a practice removes its text from new sessions while a running and a resumed session keep their snapshot.
-      status: pending
+      status: passing
     - test_name: e2e_practices_prompt_program_is_pure
+      file: crates/ah-cli/tests/enabled_practices_ep2.rs
       description: A fixture prompt program that prints its stdin, environment and working-directory listing gives identical output under a varied clock, working directory and parent environment, so the runner passes no time-, cwd- or environment-derived input; each built-in practice's programs give byte-identical output across two runs.
-      status: pending
+      status: passing
     - test_name: e2e_practices_base_prompt_mandatory
+      file: crates/ah-cli/tests/enabled_practices_ep2.rs
       description: For every built-in role and tier, with all built-ins enabled and with all disabled, the assembled system text starts with the resolved base prompt and keeps the milestone closure-gate rule; a missing or empty =prompts.base-lite-prompt= asset refuses the launch; a role prompt set through =prompts.lite-prompt= still follows the base rather than replacing it.
-      status: pending
+      status: passing
     - test_name: e2e_practices_system_prefix_excludes_task_context
+      file: tests/e2e-tests/loop-modes/tests/enabled_practices_ep2.rs
       description: Two sessions with the same role and Extension set but different milestones and task text send byte-identical system text in the proxy request log; a =target = "task"= fragment appears only in the first user turn.
-      status: pending
+      status: passing
     - test_name: e2e_practices_fragment_extension_selectable_per_role
-      description: A fragment-only Extension is accepted in a role's =with= set and its fragment reaches only that role's sessions; a manifest with a fragment and =affects_sessions = false=, and a fragment file containing an include marker, are rejected at install.
-      status: pending
+      file: tests/e2e-tests/loop-modes/tests/enabled_practices_ep2.rs
+      description: A fragment-only Extension is accepted in a role's =with= set and its fragment reaches only that role's sessions; a manifest with a fragment and =affects_sessions = false=, and a fragment file containing an include marker, are rejected at install. Both surfaces: =[roles.reviewer]= on local launches, and a REST task request's =extras.roles= on server sessions (the task's own reviewer and implementation sessions, and SDK reviewer and implementation sub-sessions of the latter): =roles.reviewer.with= adds the fragment-only Extension and overrides a task option for the reviewer only, and =roles.implementation.without= removes a task-level fragment Extension from implementation sessions only, each read from the agent's request to the mock provider.
+      status: passing
     - test_name: e2e_practices_sub_session_inherits_parent_snapshot
-      description: A session spawns an SDK sub-session of another role after a practice is disabled; the sub-session's prompt carries that practice's fragment for its own role and records the parent's Extension versions.
-      status: pending
+      file: tests/e2e-tests/loop-modes/tests/enabled_practices_ep2.rs
+      description: A session spawns an SDK sub-session of another role after a practice is disabled; the sub-session's prompt carries that practice's fragment for its own role and records the parent's Extension versions. A per-task option override the parent was started with reaches the sub-session's fragment text.
+      status: passing
     - test_name: e2e_practices_delegated_agent_prompt_unaffected
+      file: crates/ah-delegated-agent-session/tests/enabled_practices_ep2.rs
       description: A Delegated Agent Layer session bootstrapped with every built-in practice enabled records the same =system_hash= as with none, and its prompt contains no base, role or fragment text.
-      status: pending
+      status: passing
     - test_name: e2e_practices_prompt_assembly_refuses_missing_assets
-      description: A missing fragment file, failing program or unresolved option fails assembly before launch.
-      status: pending
+      file: crates/ah-cli/tests/enabled_practices_ep2.rs
+      description: A missing fragment file, failing program or unresolved option fails assembly before launch; an admin =ah-db://= fragment refuses a local launch when no local database holds the file (naming it) and when the launch is configured to use a remote server (naming =--server=), and passes assembly once the local deployment's database holds it.
+      status: passing
+    - test_name: e2e_practices_db_fragment_resolved_by_server
+      file: tests/e2e-tests/loop-modes/tests/enabled_practices_ep2.rs
+      description: A fragment naming an admin =ah-db://= virtual file installs, reaches a server session's prompt from the organization's =config_files=, and is recorded in its snapshot; after the file is edited a sub-session keeps its parent's content and a new session reads the edit; a local launch with no server configured reads the file from the local deployment's database, and one configured to use a remote server refuses the fragment naming =--server= before it starts an agent.
+      status: passing
+    - test_name: test_ah_db_fragments_resolve_at_the_session_scope_and_refuse_without_one
+      file: crates/ah-prompt-assembly/tests/virtual_file_fragments.rs
+      description: Org and team virtual files are read at the session's scope from a real SQLite virtual-files store and assembled in fragment order; no organization context, and a scope holding no such file, refuse assembly naming the file.
+      status: passing
+    - test_name: test_prompt_program_deadline_kills_a_backgrounded_grandchild_holding_stdout
+      file: crates/ah-workflows/src/prompt_program.rs
+      description: A program that exits but leaves =sleep 600= holding its stdout fails as timed out within the deadline and the grandchild does not survive; a backgrounded process that does not hold the output is killed after a successful run.
+      status: passing
+    - test_name: hosted_sdk_spawn_carries_the_assembled_prompt_to_its_executor
+      file: crates/ah-cli/tests/hosted_executor_workspace.rs
+      description: Postgres-gated (the ephemeral PostgreSQL =DATABASE_URL=). On a real-hosted server (forced-RLS PostgreSQL, the restricted logins, a production executor gateway), an SDK spawn of role =implementation= whose work only an executor without =sessions.prompt_snapshot= could take is refused naming the capability; one placed on an executor that advertises it receives an =ExecuteAgent= whose =prompt_snapshot= verifies (base prompt, then the role prompt) and equals the organization's =session_prompt_snapshots= row; the task's role-less session gets none. The organization then disables a practice its parent ran with (=figma-wireframing=, enabled at the organization scope): a reviewer sub-session of it still carries the parent's configuration snapshot and Extension versions, the disabled practice included, while a parentless spawn made after the change (the control) is assembled afresh without it.
+      status: passing
+    - test_name: hosted_task_prompt_is_recorded_when_placed_and_survives_a_restart
+      file: crates/ah-cli/tests/hosted_executor_workspace.rs
+      description: Postgres-gated (the ephemeral PostgreSQL =DATABASE_URL=). On the same real-hosted server, a =POST /api/v1/tasks= session of role =implementation= whose request selects a fixture practice for that role only (=extras.roles.implementation.with=; its prompt program takes 2 s) has its =session_prompt_snapshots= row when the request answers, carrying that practice's fragment and the selection; nothing of the request is kept in the server's memory; after a server restart the recovered placement keeps running, the executor's command carries exactly the recorded snapshot, and the session completes.
+      status: passing
+    - test_name: continuation_launch_carries_the_sources_recorded_prompt_snapshot
+      file: crates/ah-rest-server/tests/session_continuation_api.rs
+      description: On a single-user hub with BYO executors (the one deployment the route places in: a hosted deployment answers =503=, and a single-user server on PostgreSQL has no org-context provider for its tenant transactions, so this runs on the hub's SQLite database), =POST /api/v1/sessions/{id}/continuations/launch= of a source with a recorded snapshot is refused (=409=, naming =sessions.prompt_snapshot=) on an executor that resumes archived sessions but does not advertise it, and nothing is recorded; on one that does, the continuation records the source's snapshot byte for byte, its stored placement request carries none, and the =ResumeAgent= command its dispatch enqueues carries exactly the recorded snapshot.
+      status: passing
+    - test_name: resume_agent_delivers_the_continuations_system_text
+      file: crates/ah-cli/src/server/archived_resume_executor.rs
+      description: The executor's resume of an archived session re-applies the continuation's snapshot: Claude Code's resume command carries the system text on =--append-system-prompt= (=--system-prompt= for a =replace= snapshot) and the caller's turn without the task fragment; an =assembly= snapshot adds nothing (its text is in the transcript); a Claude Code snapshot resumed in Codex puts the system text in front of the turn; a snapshot whose hash does not verify, and any snapshot on a native resume, are refused with =prompt_snapshot_refused=.
+      status: passing
+    - test_name: execute_agent_delivers_the_prompt_snapshot_unchanged
+      file: crates/ah-cli/src/server/in_vm_local_services.rs
+      description: The executor delivers a snapshot as =--prompt-snapshot= does: Claude Code gets the system text on =--append-system-prompt= (or =--system-prompt=) and the task fragment in front of its stdin first turn; an external ACP agent gets both in front of its first turn; no snapshot leaves the prompt as given.
+      status: passing
+    - test_name: execute_agent_refuses_a_prompt_snapshot_it_cannot_deliver
+      file: crates/ah-cli/src/server/in_vm_local_services.rs
+      description: A snapshot whose system text does not match its hash, one for an agent whose channel is unknown, and one with a task fragment for a run with no first user turn are refused with =prompt_snapshot_refused=.
+      status: passing
+
+*** Implementation Details
+    - The assembly function is =ah_prompt_assembly::assemble= (new library crate =crates/ah-prompt-assembly=): role resolution and include expansion moved there from =ah-cli= (=role.rs=, =includes.rs=; =crates/ah-cli/src/role_prompt.rs= is gone, and the registry's verification cells moved with the code, so the other milestone files point at =role.rs= and =includes.rs=), the base-prompt keys (=base.rs=), Extension loading and per-role sets (=extensions.rs=), configuration origins and the "no Extension sets the base keys" guard (=origins.rs=), and the snapshot (=snapshot.rs=). =AssemblyRequest= has no task field. The system text is base, =target = "base"= fragments, role prompt, =target = "role"= fragments, each trimmed and joined by one blank line; =target = "task"= fragments form =task_text=, put in front of the first user turn.
+    - =[[prompt_fragments]]=: =PromptFragment= (=id=, =target=, =roles=, =tiers=, =order=, =path= | =program=) in =crates/ah-extensions/src/schema.rs=; payload capture (=payload.rs=) captures fragment files and programs into the content address, refuses a non-UTF-8 fragment file and one carrying an =<!-- ah-lib:include= marker, and records programs as executables. =affects_sessions()= derives =true= for a fragment and a declared =false= beside one is refused. A =program=-form fragment makes the Extension privileged (code the launching host runs). Fragment file text interpolates =${options.<key>}=; an unresolved option, a missing or empty fragment and an include marker in a program's output fail assembly. An admin =ah-db://= fragment is read by the launch path that has the organization's virtual files (=ah_prompt_assembly::resolve_virtual_fragments=, through the shared =ah-file-ref= resolver at the session's organization, team, workspace and repository scope) and handed to =assemble=, which touches no database; a missing virtual file fails assembly. The reads run in the organization's signed tenant transaction (=FileRefResolver::for_database=), which hosted PostgreSQL's forced row-level security on =config_files= requires. A local CLI launch with no server configured reads the local deployment's (tenant zero's) virtual files from this machine's database (=local_virtual_files= in =crates/ah-cli/src/agent/prompt_assembly.rs=: =$org=, and =$workspace= keyed by the enrolled workspace of the launch's DB workspace layer); a local launch configured to use a remote server cannot read that server's files and refuses the fragment naming =--server=.
+    - Prompt programs: =ah_workflows::prompt_program::run_prompt_program= starts the program by the workflow-command rule (=ah_workflows::script=, now shared with task workflow scripts), with stdin =JSON {options, slots, role, tier}=, an empty temporary working directory, =env_clear()= plus =PATH= (the running Agent Harbor process's), =LANG=C.UTF-8=, =TZ=UTC=, a 30 s deadline and a 1 MiB output limit; a non-zero exit fails assembly with the program's stderr. On Unix the program leads its own process group, the group is killed at the deadline and after every run, and the output is received against the same deadline rather than joined, so a backgrounded process holding the output pipe fails the run as timed out instead of hanging it (on Windows only the program itself is killed; the deadline still bounds the run).
+    - CLI: =AgentStartArgs::resolve_prompt_snapshot= (=crates/ah-cli/src/agent/prompt_assembly.rs=) assembles a =--role= launch from the launch's configuration, task set (=resolve_effective_extras=) and the role's set (=[roles.<role>]=, =[[review_agents]]=, =--role-with/--role-without=), once per launch: =validate_args= resolves it before any side effect and keeps the result (=ResolvedPrompt=, an =#[arg(skip)]= field), and delivery (=build_agent_config=), an empty start's first follow-up and the local snapshot record read that one resolution. A relaunch of the same launch (the delegated cgroup scope, the branch view) receives it through the private =AH_PRIVATE_PROMPT_SNAPSHOT_HANDOFF= file, which the re-run consumes before it starts anything. The hidden =--prompt-snapshot <PATH>= flag (on =ah agent start= and every launcher) delivers a server-assembled snapshot verbatim. A continuation (=--resume-session-file=) re-applies only the system text. A Direct API launch (=--api-base-url=/=--server=) sends the role as the task's =role= label and the remote server assembles. =ah acp client= is a launcher like the others (=--role=, =--prompt-snapshot=); an external ACP agent has no system-prompt channel, so the system text and the task fragments ride its first user turn.
+    - Server: =crate::session_prompt::session_prompt_snapshot= (=crates/ah-rest-server/src/session_prompt.rs=), called by the task executor's =start_task_inner= after Extension consumption, assembles for every session whose labels name a role the registry knows (=sdk.role=, else =role=): task sessions, SDK and workflow sub-sessions, =ah review= and milestone-loop reviewers. A recorded snapshot is reused (relaunch); a fork (=forked_from=) copies its parent's snapshot byte for byte; a sub-session inherits from the first parent in =parent_session_ids= with a snapshot (its configuration sections, task Extension set, and Extension versions pinned by content hash) and assembles its own role; otherwise the session's own database layers and task set (=extras_consume::resolve_prompt_task_set=, sharing =resolve_session_set= with materialization). A task request's per-role selections (=extras.roles.<role>.with/without=, EX14) apply on top of the configuration's =[roles.<role>]= and =[[review_agents]]=, with the role's =with= options layered over the task's by =RoleSelection::options_over= — the same selection (=extras_consume::role_selection=) and layering materialization uses for the role's skills. A sub-session also applies the parent's recorded per-task option selections, the parent's request's selection for the sub-session's role, and the virtual files the parent read. Loading Extensions and assembling (prompt programs) run under =tokio::task::spawn_blocking=; the =ah-db://= virtual files are read on the async side between the two. An assembly failure refuses the launch and is recorded as the session's error event. The snapshot file goes to the session's private launch directory and the launcher gets =--prompt-snapshot=; =resumed_launch_inputs= re-applies the recorded snapshot on resume. Every launcher gets it, =ah acp client= included; a session whose agent is an ACP launch command is assembled for the ACP bridge (=session_prompt::launched_agent=), so its snapshot records the =assembly= delivery.
+    - Hosted placements: a session placed on an organization's executor (=hosted_placement=; a hosted deployment's sessions and a single-user hub's sessions naming an enrolled executor) is assembled when it is placed, before its row exists (=place_session= → =placement_prompt= → =session_prompt::placement_prompt_snapshot=, the same resolution as =session_prompt_snapshot= at the scope the session will have: its organization, team, the workspace its creator names or its task's, and repository), from the request that creates it: =PlacedSession= carries the task request's =extras= (only =POST /api/v1/tasks= has one; it is no longer parked in =extras_consume='s in-memory registry for a placed session). The snapshot is recorded (=PromptSnapshotStore::record_on=) in the signed transaction that writes the session's row, launch parameters and placement, so no placement exists without its prompt; an assembly failure refuses the creating request (=422=) and nothing is placed. Every dispatch, the first or one recovered after a restart, reads the recorded row (=dispatch_request= → =placed_prompt_snapshot=) and assembles nothing; the JSON snapshot travels in =ExecuteAgent='s new optional =prompt_snapshot= field (=crates/ah-executor-control-proto=), never in the stored request. The continuation of an archived session (=session_continuation::launch_continuation=) records its source's snapshot byte for byte when it is placed, requires =sessions.prompt_snapshot= when its source has one, and its =ResumeAgent= carries it in its new optional =prompt_snapshot=; the executor re-applies the system text on the agent's own channel (=archived_resume_executor::resume_launch=). A native resume (FSA7b) has no hub snapshot and carries none; the executor refuses one that does. Placement of a session whose role is built in requires the new canonical capability =sessions.prompt_snapshot= (=prompt_snapshot_requirements=, on =POST /tasks= native, =POST /sessions= and SDK sub-sessions); a deployment's own role is checked when it is placed (=409=) and again at every dispatch against the executor's advertised inventory (=require_prompt_snapshot_delivery=). The enrollment daemon advertises the capability (=in_vm_local_services::prompt_snapshot_feature=, added before the manifest merge). The executor verifies the snapshot and delivers it unchanged (=deliver_prompt_snapshot=, =with_system_prompt=: Claude Code's =--append-system-prompt=/=--system-prompt=, else the first turn; =ah tui acp-client= gets the composed first turn); an undeliverable one is refused with the terminal =prompt_snapshot_refused=. An assembly failure fails the session with the reason in its log.
+    - Snapshots: table =session_prompt_snapshots= (=20261027000100_session_prompt_snapshots=, SQLite and PostgreSQL; =ah_local_db::PromptSnapshotStore=, insert-once). The JSON document records role, tier, delivery, system and task text, the system text's SHA-256, base and role references, the role set with versions, origins and contributing fragment ids, the task set with versions, the configuration sections a sub-session inherits (=extensions=, =prompts=, =review_agents=, =roles=), the per-task option selections by Extension (=extension_options=, which no configuration section holds), the task request's per-role selections (=role_selections=, every role the request named, so a sub-session of another role applies its own), the =ah-db://= virtual files read (=virtual_files=) and the origins of the keys that shaped the prompt. PostgreSQL: a request-signed tenant relation (=REQUEST_SIGNED_TENANT_TABLES= / =REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES=: forced RLS keyed by =org_id=, SELECT and INSERT for the request login, nothing for either worker), written and read through =PromptSnapshotStore::for_database= in the organization's signed transaction. A CLI-assembled launch records its snapshot in the local daemon database when its session has a row there.
+    - Delegated Agent Layer sessions are untouched: =SystemPromptAssembler= is not called with any assembly input.
+    - Reviewers: =composeReviewerPrompt= keeps building the reviewer's task turn; its system text now comes from the server's assembly of the SDK spawn's =reviewer= role.
+    - Tests: the golden, purity, base-prompt and refusal cells (=crates/ah-cli/tests/enabled_practices_ep2.rs=) run assembly over real ah-lib assets and fixture Extensions, and the launch refusals through the real =ah= binary (goldens under =crates/ah-cli/tests/golden/enabled-practices-ep2/=, regenerated with =AH_UPDATE_GOLDEN=1=). The real-agent cells (=tests/e2e-tests/loop-modes/tests/enabled_practices_ep2.rs=, =just test-loop-modes=) run the private daemon and real =claude= against the scenario LLM mock; the resumed-session leg runs its session on the shared ZFS test dataset (=just create-test-filesystems=) through this checkout's snapshots daemon, because resuming forks the workspace copy-on-write and the git provider of an ordinary directory refuses that. The cell asserts that the server's resume cleanup removes the resume branch's clone and origin snapshot once the resumed session ends, and a drop guard removes them (a server stop, then the snapshots daemon's exact-identity delete) if the cell fails first. The per-launch-path cell counts prompt-program runs to prove one assembly per launch. Its executor-placement leg starts a self-hosted hub (=ah server start= with its fleet listener) and a real enrollment daemon serving the test's workspace (=AH_EXECUTOR_WORKSPACE_ROOTS=) with the test's provider pinning (=LoopModeTest::agent_process_env=); its =ah acp client= legs pin a model =claude-agent-acp= offers (=issues/2026-10-27-an-acp-launch-of-claude-agent-acp-fails-on-the-implicit-model-alias.org=). The hosted SDK spawn and restart cells (=hosted_executor_workspace.rs=) run on the ephemeral PostgreSQL with the production gateway and a recording executor; the restart cell installs its fixture practice in an Extension store of its own (=AH_HOME=). The continuation cell (=session_continuation_api.rs=) runs a single-user hub on SQLite and enrolls its executors by writing what a =Hello= writes, since the continuation route places only on a single-user hub; the executor's delivery is the =archived_resume_executor= unit cell.
+    - Spec updates: Enabled-Practices.md (implemented; hosted placements, =ah acp client=, local =ah-db://= resolution; the runner's =PATH= and deadline, privileged program fragments), Extensions.md (=[[prompt_fragments]]= details, =ah-db://= fragments on server and local launches), Hosted-Tenant-Isolation.md ("Assembled prompts": assembly at placement, continuations, native resumes), Executor-Enrollment.md (=ExecuteAgent='s and =ResumeAgent='s =prompt_snapshot=, the =sessions.prompt_snapshot= capability), Configuration.md (base-prompt keys implemented; the role-prompt resolver's new home), Workflows.md (prompt programs implemented).
 
 *** Key Source Files
-    - crates/ah-cli/src/role_prompt.rs - Role-prompt resolution and includes (in =ah-cli=)
-    - crates/ah-cli/src/agent/start.rs - The only caller of =resolve_role=
+    - crates/ah-prompt-assembly/Cargo.toml - The prompt-assembly library crate the CLI and the REST server share
+    - crates/ah-prompt-assembly/src/lib.rs - Its module layout and re-exports
+    - crates/ah-prompt-assembly/src/assembly.rs - The one assembly function (=assemble=, =AssemblyRequest=)
+    - crates/ah-prompt-assembly/src/role.rs - Role registry and delivery channel (moved from =ah-cli=)
+    - crates/ah-prompt-assembly/src/includes.rs - Prompt references and =ah-lib:include= expansion (moved from =ah-cli=)
+    - crates/ah-prompt-assembly/src/base.rs - =prompts.base-lite-prompt= / =prompts.base-full-prompt=
+    - crates/ah-prompt-assembly/src/extensions.rs - Loading a role's Extension set for assembly
+    - crates/ah-prompt-assembly/src/origins.rs - Key origins; no Extension sets the base keys
+    - crates/ah-prompt-assembly/src/snapshot.rs - =PromptSnapshot= and its per-agent delivery; =RoleSelection= (a task request's per-role selection)
+    - crates/ah-extensions/src/schema.rs - =PromptFragment=, validation, =affects_sessions()=, privileged program fragments
+    - crates/ah-extensions/src/payload.rs - Fragment and program capture; include-marker refusal at install
+    - crates/ah-extensions/src/role.rs - =configured_role_extras= shared by the CLI, the server and assembly
+    - crates/ah-workflows/src/prompt_program.rs - Prompt-program runner
+    - crates/ah-workflows/src/script.rs - Per-platform script invocation shared with task workflow commands
+    - crates/ah-workflows/src/lib.rs - Exports =prompt_program= and =script=; task workflow scripts use the shared =script= rule
+    - crates/ah-prompt-assembly/src/virtual_files.rs - =ah-db://= fragment virtual files read for assembly
+    - crates/ah-prompt-assembly/tests/virtual_file_fragments.rs - =ah-db://= fragments over a real SQLite virtual-files store
+    - crates/ah-cli/src/agent/prompt_assembly.rs - CLI assembly, =--prompt-snapshot=, local snapshot record, local =ah-db://= reads (=local_virtual_files=)
+    - crates/ah-cli/src/agent/start.rs - Validation-time assembly and delivery (=build_agent_config=); the =ResolvedPrompt= field
+    - crates/ah-cli/src/common_agent_flags.rs - =--prompt-snapshot= on every launcher
+    - crates/ah-cli/src/sandbox.rs - Hands the assembled prompt to the delegated-scope relaunch
+    - crates/ah-rest-server/src/session_prompt.rs - Server assembly: reuse, fork, sub-session inheritance, fresh; =placement_prompt_snapshot= (before a placed session's row exists)
+    - crates/ah-rest-server/src/executor.rs - Assembly at task start and on resume (=--prompt-snapshot=, =ah acp client= included)
+    - crates/ah-rest-server/src/extras_consume.rs - =resolve_session_set= / =resolve_prompt_task_set=; =role_selection= / =with_options=, shared by role materialization and prompt assembly
+    - crates/ah-rest-server/src/dependencies.rs - =session_prompt_snapshots= in =REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES= (the real-hosted boot posture)
+    - crates/ah-rest-server/src/hosted_placement.rs - Assembly at placement (=placement_prompt=, recorded in the placement's transaction), dispatch of the recorded snapshot (=placed_prompt_snapshot=), the =sessions.prompt_snapshot= placement requirement and its checks
+    - crates/ah-rest-server/src/handlers/sdk.rs - The capability requirement on hosted SDK sub-sessions
+    - crates/ah-rest-server/src/handlers/tasks.rs - The capability requirement on hosted =POST /tasks= sessions
+    - crates/ah-rest-server/src/handlers/sessions.rs - The capability requirement on hosted =POST /sessions= sessions
+    - crates/ah-rest-server/src/extras_entitlement.rs - =platform_entitlement_source=, shared by the task executor and the hosted dispatch
+    - crates/ah-executor-control-proto/src/lib.rs - =ExecuteAgent.prompt_snapshot=, =ResumeAgentRequest.prompt_snapshot=, =PROMPT_SNAPSHOT_FEATURE=, =PROMPT_SNAPSHOT_REFUSED_CODE=
+    - crates/ah-domain-types/src/executor_features.rs - Canonical =sessions.prompt_snapshot=
+    - crates/ah-cli/src/server/in_vm_local_services.rs - Executor-side delivery (=deliver_prompt_snapshot=, =with_system_prompt=) and =prompt_snapshot_feature=
+    - crates/ah-cli/src/server/pull_rpc_dispatcher.rs - =ExecuteAgentRequest.prompt_snapshot=
+    - crates/ah-cli/src/server/enrollment_pool.rs - Advertises =sessions.prompt_snapshot= at =Hello=
+    - crates/ah-cli/src/agent/command_dispatch_worker.rs - =prompt_snapshot_refused= is terminal
+    - crates/ah-file-ref/src/lib.rs - =FileRefResolver::for_database= (signed virtual-file reads)
+    - crates/ah-cli/tests/hosted_executor_workspace.rs - Hosted SDK spawn and restart cells (Postgres-gated)
+    - crates/ah-rest-server/src/handlers/session_continuation.rs - The continuation's =sessions.prompt_snapshot= requirement; =ResumeAgent.prompt_snapshot=
+    - crates/ah-rest-server/tests/session_continuation_api.rs - Continuation prompt cell
+    - crates/ah-cli/src/server/archived_resume_executor.rs - Re-applying a continuation's system text (=resume_launch=)
+    - crates/ah-cli/src/server/native_resume_executor.rs - A native resume refuses a snapshot
+    - crates/ah-local-db/src/workspace_references.rs - =task_workspace_uid= (a placed sub-session's workspace scope)
+    - tests/e2e-tests/loop-modes/src/lib.rs - =LoopModeTest::agent_process_env=, =provider_url=, =ah_binary_path= for the executor leg
+    - crates/ah-local-db/src/prompt_snapshots.rs - =PromptSnapshotStore= (=for_database=: signed tenant transactions; =record_on=: inside a caller's transaction)
+    - crates/ah-local-db/migrations/20261027000100_session_prompt_snapshots.up.sql - Snapshot table (and its PostgreSQL twin)
+    - crates/ah-migrate/src/lib.rs - =session_prompt_snapshots= in =REQUEST_SIGNED_TENANT_TABLES= on hosted PostgreSQL
+    - ah-lib/loops/review-prompts.ts - =composeReviewerPrompt= (the reviewer's task turn)
+    - crates/ah-cli/tests/enabled_practices_ep2.rs - Golden, purity, base-prompt and refusal cells (real =ah= binary)
+    - crates/ah-cli/tests/golden/enabled-practices-ep2/ - Golden assembled prompts
+    - crates/ah-cli/tests/fixtures/enabled-practices-ep2/extensions/ - Fixture practices
+    - tests/e2e-tests/loop-modes/tests/enabled_practices_ep2.rs - Real-agent cells (daemon, real =claude=, scenario LLM mock)
+    - tests/e2e-tests/loop-modes/scenarios/enabled-practices-ep2.yaml - Their scenario
+    - crates/ah-delegated-agent-session/tests/enabled_practices_ep2.rs - Delegated sessions unaffected
     - crates/ah-delegated-agent-session/src/system_prompt.rs - Locked delegated template that assembly leaves unchanged
-    - crates/ah-extensions/src/schema.rs - =affects_sessions()= derivation
-    - ah-lib/roles/fragments/ - Include-marker fragments, distinct from =[[prompt_fragments]]=
-    - crates/ah-rest-server/src/handlers/sdk.rs - SDK spawn path that carries a role but no prompt
-    - ah-lib/loops/review-prompts.ts - Reviewer prompt composition (=composeReviewerPrompt=)
-    - ah-lib/loops/review-isolation.ts - Reviewer launch through the SDK (=launchReviewerSession=)
-    - crates/ah-lib-loader/src/lib.rs - Overlay resolution
-    - crates/ah-workflows/src/lib.rs - Workflow-command execution
 
 ** EP3: Standard practice content
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: EP2
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Extract spec-driven-development guidance from the base and role prompts into the =spec-driven-development= built-in, enabled by default: spec authority and spec-first changes, specs as target reality, spec and milestone separation, greppable milestone IDs, the research → spec → plan workflow, and the =Spec-Driven-Development.md= reference. The milestone closure gate (=ah milestone check= / =complete=, never hand-edit =:status:=) is a workflow protocol rule and stays in the base prompts. In the same change, update =specs/ah-lib/ah-lib-file-inventory.md=: its rows for =AH-full-system-prompt.md= and =roles/implementation/= describe those prompts as enforcing or following Spec-Driven Development, which stops being true when the guidance moves into the practice.
-    - [ ] Author =feature-branches= and =agents-branch-workflow= (options, including =promotion-check-interval= as EP1's =duration= type with default =30m=, fragments, landing-branch defaults) and =reprobuild=. The promotion schedule declaration is added in EP9, with the workflow it runs, because =[[schedules]]= parsing arrives in EP5.
-    - [ ] Commit a pinned snapshot of =policies/branching-policy.md= and =policies/how-to-promote-agents-to-dev.md= from metacraft-dev-guidelines =latest= under =fixtures/metacraft-branching-policy/=, with a =SOURCE.toml= recording repository URL, branch, commit and a SHA-256 per file. Add a =just refresh-branching-policy-snapshot [<checkout>]= recipe (default =../metacraft-dev-guidelines=) that refuses a dirty or non-=latest= checkout, copies both files and rewrites =SOURCE.toml=. The agents-branch-workflow rules are hand-written and tested against the snapshot, which needs no sibling checkout in CI.
+    - [X] Extract spec-driven-development guidance from the base and role prompts into the =spec-driven-development= built-in, enabled by default: spec authority and spec-first changes, specs as target reality, spec and milestone separation, greppable milestone IDs, the research → spec → plan workflow, and the =Spec-Driven-Development.md= reference. The milestone closure gate (=ah milestone check= / =complete=, never hand-edit =:status:=) is a workflow protocol rule and stays in the base prompts. In the same change, update =specs/ah-lib/ah-lib-file-inventory.md=: its rows for =AH-full-system-prompt.md= and =roles/implementation/= describe those prompts as enforcing or following Spec-Driven Development, which stops being true when the guidance moves into the practice.
+    - [X] Author =feature-branches= and =agents-branch-workflow= (options, including =promotion-check-interval= as EP1's =duration= type with default =30m=, fragments, landing-branch defaults) and =reprobuild=. The promotion schedule declaration is added in EP9, with the workflow it runs, because =[[schedules]]= parsing arrives in EP5.
+    - [X] Commit a pinned snapshot of =policies/branching-policy.md= and =policies/how-to-promote-agents-to-dev.md= from metacraft-dev-guidelines =latest= under =fixtures/metacraft-branching-policy/=, with a =SOURCE.toml= recording repository URL, branch, commit and a SHA-256 per file. Add a =just refresh-branching-policy-snapshot [<checkout>]= recipe (default =../metacraft-dev-guidelines=) that refuses a dirty or non-=latest= checkout, copies both files and rewrites =SOURCE.toml=. The agents-branch-workflow rules are hand-written and tested against the snapshot, which needs no sibling checkout in CI.
 
 *** Verification
     - test_name: e2e_practices_default_guidance_preserved
+      file: crates/ah-cli/tests/enabled_practices_ep3.rs
       description: With default enablement, every role's assembled prompt contains the spec-driven guidance it carried before extraction.
-      status: pending
+      status: passing
     - test_name: e2e_practices_branching_policy_agreement
+      file: crates/ah-cli/tests/enabled_practices_ep3.rs
       description: For each =repository-class=, the rendered agents-branch-workflow fragment states the mainline the snapshot's mainline table gives that class, the =agents-to-dev-<YYYY-MM-DD>= promotion name and the merge-commit-only rule; a copy of the snapshot with one mainline changed makes the check fail; the hashes in =SOURCE.toml= match the committed files.
-      status: pending
+      status: passing
     - test_name: e2e_practices_spec_driven_disabled_keeps_protocol_rules
+      file: crates/ah-cli/tests/enabled_practices_ep3.rs
       description: With =spec-driven-development= disabled at user scope, every role's assembled prompt lacks the spec-first guidance and still contains the milestone closure-gate rule.
-      status: pending
+      status: passing
     - test_name: e2e_practices_branching_and_build_independent
+      file: crates/ah-cli/tests/enabled_practices_ep3.rs
       description: Branching and build practices appear only when selected and in any combination; users selecting neither see no change.
-      status: pending
+      status: passing
+    - test_name: refresh_branching_policy_snapshot_refuses_dirty_or_non_latest_checkouts
+      file: crates/ah-cli/tests/enabled_practices_ep3.rs
+      description: The snapshot refresh script refuses a checkout on another branch, a detached HEAD, uncommitted and untracked changes, writing nothing, and from a clean =latest= copies both documents and writes a =SOURCE.toml= the provenance check accepts.
+      status: passing
+
+*** Implementation Details
+    - =spec-driven-development= (=ah-lib/extensions/spec-driven-development/=, =default_enabled = true=) carries the moved guidance as file fragments at the position it had: =target = "base"= per tier for the base prompts' text, =target = "role"= for the =implementation= and =planning= role prompts' text, each at =order = 100=. Lines were moved verbatim; five mixed lines were split, the guidance part moving into the practice and the rest staying (for example the full base prompt's "Note the greppable milestone ID" step keeps "Note the milestone ID"). The closure-gate lines stay in both base prompts. The =research=, =reviewer=, =supervisor= and =auditor= prompts carried no methodology and are unchanged.
+    - =feature-branches= and =agents-branch-workflow= provide =branching-model= with its contract options (=publish-landing-branch-on-start= default =false=); =agents-branch-workflow= adds =repository-class= (required enum) and =promotion-check-interval= (=duration=, default =30m=), and defaults =landing-branch= to =agents= (a product repository's agent landing branch; other classes set it), while =feature-branches= has no =landing-branch= default. =reprobuild= provides =build-tool= and has no options. The branching fragments go to =implementation= and =reviewer=, the build fragment also to =auditor=, all =target = "base"=. File fragments only (no prompt programs), so none of the practices is privileged and a repository scope may enable them.
+    - The branching fragment states the class through =${options.repository-class}= and a table of every class's mainline and agent landing branch; =e2e_practices_branching_policy_agreement= parses the snapshot's "Mainline Branch" and "Agent Landing Branch" tables and the promotion and merge-commit rules and compares them with the fragment rendered for each class.
+    - Snapshot: =fixtures/metacraft-branching-policy/= at metacraft-dev-guidelines =latest= ce6dab1901a; =just refresh-branching-policy-snapshot [<checkout>]= runs =scripts/refresh-branching-policy-snapshot.sh=. The snapshot is excluded from prettier, markdownlint and cspell, which would otherwise rewrite the bytes its hashes cover.
+    - Oracle: =crates/ah-cli/tests/fixtures/enabled-practices-ep3/pre-extraction/= holds =git show 856566ebe4c:ah-lib/<path>= for both base prompts and every built-in role prompt; the cells recompute each file's git blob id from its bytes, so no repository history is needed in CI. Every old line must reach the default prompt verbatim (indentation, heading and list markers aside) except the five split lines, listed in the test with the guidance span that must reach the prompt and the line the current prompt keeps in their place, both checked. The launch cells run the real =ah claude --role= with a stand-in =claude= (=AH_CLAUDE_BINARY=) that records the delivered system text.
+    - Workspace templates (=crates/ah-cli/src/workspace_template.rs=): now that =agents-branch-workflow= resolves as a built-in, a template practice whose required option has no value is recorded and hinted, not enabled (it would fail prompt assembly in every launch it contributes to); =--set agents-branch-workflow.repository-class=<class>= enables it. Specified in Workspace-Templates.md.
+    - Revert checks (each run through the real build, then restored): removing a moved line from the lite base fragment fails =e2e_practices_default_guidance_preserved= naming that line for every lite role; changing the fragment's product mainline to =main= fails =e2e_practices_branching_policy_agreement= ("the fragment's mainline is `main`, the policy's is dev"); leaving the lite base prompt's spec-driven line in place fails =e2e_practices_spec_driven_disabled_keeps_protocol_rules= ("spec-first guidance reached a session with the practice disabled"); declaring =reprobuild= enabled by default fails =e2e_practices_branching_and_build_independent= ("a user selecting neither sees the default prompt").
+    - Default enablement in a read-only home (found by the full suite: =test_agent_start_in_a_static_sandbox_delivers_through_the_launchers_endpoint=): the first default-enabled built-in made every launch need its embedded copy written under =$AH_HOME/cache/builtin-extensions=, which =ah agent start= inside =ah sandbox --mode static= cannot write, so such launches were refused for =spec-driven-development=. =ah sandbox= now writes the embedded built-ins' copies before it starts its workload (=extras_resolve::prewarm_builtin_extensions=, =BuiltinCatalog::materialize_embedded=), and =BuiltinCatalog::materialized_dir= falls back to the user's private =ah-builtin-extensions-<uid>= directory of the temporary directory when the cache cannot be written (test =test_unwritable_cache_root_falls_back_to_the_private_temporary_root=). Specified in Extensions.md §"Built-in Extensions".
+    - Downstream: EP2's golden cell gains a =default= set (base, the default-enabled practice, role) beside =none= (base and role alone), and its goldens are regenerated; its base-prompt cell gives required built-in options a value.
 
 *** Key Source Files
     - ah-lib/AH-full-system-prompt.md - Spec-driven text to extract
@@ -240,6 +363,18 @@
     - specs/ah-lib/ah-lib-file-inventory.md - Inventory rows describing the spec-driven text, updated with the extraction
     - fixtures/ - Parent of the new =metacraft-branching-policy/= snapshot and its =SOURCE.toml=
     - Justfile - Home of the new =refresh-branching-policy-snapshot= recipe
+    - ah-lib/extensions/spec-driven-development/ - The default-enabled practice and its fragments
+    - ah-lib/extensions/feature-branches/ - Feature-branch branching practice
+    - ah-lib/extensions/agents-branch-workflow/ - Agents branch workflow practice
+    - ah-lib/extensions/reprobuild/ - Reprobuild build-tool practice
+    - fixtures/metacraft-branching-policy/ - Pinned policy snapshot and its =SOURCE.toml=
+    - scripts/refresh-branching-policy-snapshot.sh - The refresh recipe's script
+    - crates/ah-cli/tests/enabled_practices_ep3.rs - EP3 verification
+    - crates/ah-cli/tests/fixtures/enabled-practices-ep3/pre-extraction/ - The pre-extraction oracle
+    - crates/ah-cli/src/workspace_template.rs - Required practice options gate template enablement
+    - crates/ah-extensions/src/builtin.rs - Built-in copies: the private temporary fallback and =materialize_embedded=
+    - crates/ah-cli/src/sandbox.rs - =ah sandbox= writes the built-ins' copies before its workload
+    - crates/ah-cli/src/extras_resolve.rs - =prewarm_builtin_extensions=
 
 ** EP5: Extension-owned schedules and reconciliation
    :PROPERTIES:
@@ -250,48 +385,59 @@
    :END:
 
 *** Deliverables
-    - [ ] Scheduler: nullable owner key =(tenant, extension, part kind, part id, instantiation scope)= (part kind =schedule=), workspace and repository scope, upsert by owner, retirement with revival (=retired_at=, distinct from the =Disabled= soft-delete status), fire-time effectiveness check, =on_retire=.
-    - [ ] Add the =[[schedules]]= part with =${options.*}= interpolation and an optional =when= guard. =every= takes a duration in EP1's =duration= syntax, converted at materialization to the scheduler's interval trigger in seconds (=every_secs=); a value that is not a whole number of minutes, at least one, fails reconciliation for that part.
+    - [X] Scheduler: nullable owner key =(tenant, extension, part kind, part id, instantiation scope)= (part kind =schedule=), workspace and repository scope, upsert by owner, retirement with revival (=retired_at=, distinct from the =Disabled= soft-delete status), fire-time effectiveness check, =on_retire=.
+    - [X] Add the =[[schedules]]= part with =${options.*}= interpolation and an optional =when= guard. =every= takes a duration in EP1's =duration= syntax, converted at materialization to the scheduler's interval trigger in seconds (=every_secs=); a value that is not a whole number of minutes, at least one, fails reconciliation for that part.
     - [ ] Add the =workflow= variant to =ScheduledTaskSpec= (today =Task= and =DelegatedAgentInbound=) and its dispatch: a fire creates one workflow task, labelled with the workflow and the owner key, that runs the referenced ah-lib workflow on the Generalized Workflow Engine in a server-managed working copy of the scope's repository, with the owner key, scope and resolved options as JSON input. No server-side runner for the engine exists (=ah exec= runs it only in the client, editing the caller's checkout in place), so this milestone adds one that reuses the engine and =workflow_task_request='s task shape with a server-managed working copy instead of =in_place=. Map a template's =workflow= target to it and a task template to =Task= with the scope's workspace and repository; resolve the reference through the overlay chain at materialization and fail reconciliation for that part, visibly, when it does not resolve.
     - [ ] Fire owned schedules as the Extension's execution principal =extension:<name>= (Server-Initiated-Workflows.md, Authority): no organization role, launches confined to the owned resource's workspace and repository, acting in the team that owns that workspace, the Extension's effective capability envelope, the default task profile and budget. The dispatcher's host bearer token is not the task's identity; the task records the principal, owner key and enablement origin.
-    - [ ] Reconciler as a pure desired-set function plus an applier per part kind, keyed by the full owner key and generic over part kind so EP11 adds the persistent-agent applier without changing it; run on fragment writes and reloads, Extension install/update/removal, server deletion of a workspace (WA1), startup and a periodic sweep. Owned rows whose workspace no longer exists are retired.
-    - [ ] Show owned schedules as managed by the practice in WebUI, TUI and =ah scheduled-task list|show=. REST refuses deletion and edits of recurrence, target, concurrency policy, owner and scope of an owned row, naming the Extension and the controlling option; the CLI, WebUI and TUI relay that refusal; pause and resume stay allowed.
-    - [ ] Fix the scheduler defects EP5 builds on, each with the regression test its issue names, and resolve each issue by deleting it in the fixing commit: [[file:../issues/2026-10-11-rest-created-scheduled-tasks-never-fire.org][REST-created tasks never fire]], [[file:../issues/2026-10-11-a-manual-scheduled-task-trigger-is-never-dispatched.org][triggers never dispatched]], [[file:../issues/2026-10-11-a-scheduled-trigger-ignores-its-override-prompt-and-labels.org][trigger overrides ignored]], [[file:../issues/2026-10-11-the-cli-sends-rrule-schedules-under-a-tag-the-server-rejects.org][CLI RRULE tag]], [[file:../issues/2026-10-11-ah-task-schedule-stores-a-payload-the-task-endpoint-rejects.org][ah task --schedule payload]], [[file:../issues/2026-10-11-scheduled-task-jitter-is-never-applied.org][jitter]], [[file:../issues/2026-10-11-cron-and-rrule-schedules-fire-on-different-days-than-specified.org][cron and RRULE evaluation]], [[file:../issues/2026-10-11-scheduled-task-run-history-is-never-reaped.org][history reaper]], [[file:../issues/2026-10-11-a-scheduled-run-leaves-the-in-flight-states-at-dispatch.org][runs leave in-flight states at dispatch]], [[file:../issues/2026-10-11-a-scheduled-runs-downstream-task-id-is-never-recorded.org][downstream task ID]], downstream cancel (issue =2026-10-11-cancelling-a-scheduled-runs-downstream-task-does-nothing=, fixed in =5d3f6de9de=, retired; the agent process a cancel left running was issue =2026-10-17-a-cancelled-sessions-acp-agent-keeps-running=, fixed in =77196a6b3a=, retired too), [[file:../issues/2026-10-11-a-scheduled-runs-started-at-is-never-saved.org][started_at]], [[file:../issues/2026-10-11-scheduled-run-failures-are-neither-classified-nor-notified.org][failure classification and notification]], [[file:../issues/2026-10-11-a-paused-scheduled-task-never-resumes-at-paused-until.org][paused_until]]. A promotion schedule needs fires that happen, =Forbid= that holds while a run's task is still running, and cancellation that stops it.
+    - [X] Reconciler as a pure desired-set function plus an applier per part kind, keyed by the full owner key and generic over part kind so EP11 adds the persistent-agent applier without changing it; run on fragment writes and reloads, Extension install/update/removal, server deletion of a workspace (WA1), startup and a periodic sweep. Owned rows whose workspace no longer exists are retired.
+    - [X] Show owned schedules as managed by the practice in WebUI, TUI and =ah scheduled-task list|show=. REST refuses deletion and edits of recurrence, target, concurrency policy, owner and scope of an owned row, naming the Extension and the controlling option; the CLI, WebUI and TUI relay that refusal; pause and resume stay allowed.
+    - [X] Fix the scheduler defects EP5 builds on, each with the regression test its issue names, and resolve each issue by deleting it in the fixing commit (all thirteen were still open; each is resolved by this deliverable and retired): REST-created tasks never fire (issue =2026-10-11-rest-created-scheduled-tasks-never-fire=), triggers never dispatched (=2026-10-11-a-manual-scheduled-task-trigger-is-never-dispatched=), trigger overrides ignored (=2026-10-11-a-scheduled-trigger-ignores-its-override-prompt-and-labels=), CLI RRULE tag (=2026-10-11-the-cli-sends-rrule-schedules-under-a-tag-the-server-rejects=), =ah task --schedule= payload (=2026-10-11-ah-task-schedule-stores-a-payload-the-task-endpoint-rejects=), jitter (=2026-10-11-scheduled-task-jitter-is-never-applied=), cron and RRULE evaluation (=2026-10-11-cron-and-rrule-schedules-fire-on-different-days-than-specified=), history reaper (=2026-10-11-scheduled-task-run-history-is-never-reaped=), runs leave in-flight states at dispatch (=2026-10-11-a-scheduled-run-leaves-the-in-flight-states-at-dispatch=), downstream task ID (=2026-10-11-a-scheduled-runs-downstream-task-id-is-never-recorded=), downstream cancel (issue =2026-10-11-cancelling-a-scheduled-runs-downstream-task-does-nothing=, fixed in =5d3f6de9de=, retired; the agent process a cancel left running was issue =2026-10-17-a-cancelled-sessions-acp-agent-keeps-running=, fixed in =77196a6b3a=, retired too), started_at (=2026-10-11-a-scheduled-runs-started-at-is-never-saved=), failure classification and notification (=2026-10-11-scheduled-run-failures-are-neither-classified-nor-notified=), paused_until (=2026-10-11-a-paused-scheduled-task-never-resumes-at-paused-until=). A promotion schedule needs fires that happen, =Forbid= that holds while a run's task is still running, and cancellation that stops it.
 
 *** Verification
     - test_name: e2e_practices_schedule_retired_on_toggle_off
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/practice_schedules_e2e.rs
       description: Enabling materialises the schedule; toggling off retires it and an injected clock past the next fire creates no run.
-      status: pending
+      status: passing
     - test_name: e2e_practices_schedule_retired_on_pin_false
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/practice_schedules_e2e.rs
       description: An org pin to false retires a repository-enabled practice's schedule.
-      status: pending
+      status: passing
     - test_name: e2e_practices_schedule_retired_on_repo_config_commit
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/practice_schedules_e2e.rs
       description: A commit removing the enablement from .agents/config.toml retires the schedule at the next sweep.
-      status: pending
+      status: passing
     - test_name: e2e_practices_schedule_retired_on_uninstall_disable_state_and_update
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/practice_schedules_e2e.rs
       description: Uninstall, the admin disabled state, lapsed entitlement, and an update that drops the part each retire the schedule.
-      status: pending
+      status: passing
     - test_name: e2e_practices_schedule_option_change_updates_in_place
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/practice_schedules_e2e.rs
       description: Changing the interval option updates the same row; no duplicate is created.
-      status: pending
+      status: passing
     - test_name: e2e_practices_schedule_manual_untouched
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/practice_schedules_e2e.rs
       description: A manual schedule with similar name and target survives every reconciliation.
-      status: pending
+      status: passing
     - test_name: e2e_practices_schedule_startup_sweep_after_offline_disable
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/practice_schedules_e2e.rs
       description: A practice disabled while the server is down is retired by the startup sweep before any fire.
-      status: pending
+      status: passing
     - test_name: e2e_practices_schedule_fire_races_disable
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/practice_schedules_e2e.rs
       description: A fire that races a disable creates no task, through the fire-time check, with reconciliation deliberately delayed.
-      status: pending
+      status: passing
     - test_name: e2e_practices_schedule_reenable_revives_identity
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/practice_schedules_e2e.rs
       description: Re-enabling revives the same schedule id with its run history.
-      status: pending
+      status: passing
     - test_name: e2e_practices_schedule_two_servers_no_duplicates
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/practice_schedules_e2e.rs
       description: Postgres-gated; two servers reconciling concurrently produce exactly one owned row per key.
-      status: pending
+      status: passing
     - test_name: e2e_practices_schedule_every_from_duration_option
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/practice_schedules_e2e.rs
       description: A fixture schedule with =every = "${options.interval}"= materializes as an interval trigger with =every_secs = 1800= for =30m=; setting the option to =2h= updates the same row to =every_secs = 7200=; =90s= fails reconciliation for that part with a visible error naming the part and the option.
-      status: pending
+      status: passing
     - test_name: e2e_practices_schedule_workflow_target_runs_workflow
       description: A fixture Extension in an ah-lib overlay declares a schedule whose =workflow= names a fixture workflow that writes its JSON input to a file. With an injected clock past the fire and no =ah exec= client running, the real server creates one workflow task labelled with the workflow and owner key, and the file holds the owner key, the repository scope and the resolved option values. Setting an option so the =when= guard is false retires the row; a reference that does not resolve leaves no row and reports the part's error.
       status: pending
@@ -299,17 +445,39 @@
       description: Real server with a non-owner human token as the dispatcher's credential. The fired task records =extension:<name>= and the owner key as its creator, not the token's user; the workflow's attempt to read an organization-level resource is refused; a repository-scope =.agents/config.toml= that names a broader capability does not widen the task's envelope.
       status: pending
     - test_name: e2e_practices_schedule_retired_on_workspace_deletion
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/practice_schedules_e2e.rs
       description: Deleting the workspace from the server retires its workspace- and repository-scope owned rows before their next fire; run history remains readable and no task is created afterwards.
-      status: pending
+      status: passing
     - test_name: e2e_practices_schedule_owned_edit_refusals
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/practice_schedules_e2e.rs
       description: Through REST, =ah scheduled-task= and the TUI view model, deleting an owned schedule and editing its recurrence, target or scope are refused with the owning Extension and controlling option named, and the row is unchanged; pause and resume succeed; the same edits on a manual schedule succeed.
-      status: pending
+      status: passing
     - test_name: e2e_scheduler_defects_fixed
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/scheduler_defects_e2e.rs
       description: Through the real server and CLI, with an injected clock: an every-minute task created over REST and one created with =ah task --schedule= each fire and record the created task's ID and =started_at=; a PATCHed schedule moves =next_fire_at=; a trigger with an override prompt creates a task with that prompt; an RRULE schedule from the CLI is accepted; a Forbid task whose task is still running skips the next fire, and a Replace or =timeout_secs= expiry stops that task; two tasks with equal cron and =jitter_secs= get distinct in-range fire times; a reaper pass trims runs to =max_runs=; a task paused until a past instant resumes without a catch-up run; =0 9 1 * MON= fires on a Monday that is not the 1st.
-      status: pending
+      status: passing
     - test_name: e2e_practices_reconciler_owner_key_includes_part_kind
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/practice_schedules_e2e.rs
       description: A test-only second part kind, registered through the applier interface EP11 uses, shares a part id with a schedule in one Extension and scope. Reconciliation keeps two owned resources, and disabling the second part's =when= guard retires only it. The test-only kind is justified in the test header: the persistent-agent applier arrives in EP11.
-      status: pending
+      status: passing
+
+*** Implementation Details
+    - Part A (the scheduler-defects deliverable) is done. Part B1 is done: the owner key, scopes, upsert, retirement and revival, the fire-time check and =on_retire=; the =[[schedules]]= part (task templates); the reconciler and its triggers; the managed display and refusals. Part B2 remains — the =workflow= target with its server-side runner and firing as the =extension:<name>= principal (=e2e_practices_schedule_workflow_target_runs_workflow=, =e2e_practices_schedule_fires_as_extension_principal=) — so EP5 stays open.
+    - B1 owner key: =scheduled_tasks.owner_extension/owner_part_kind/owner_part_id/owner_scope= + =owner_json= (title, =on_retire=, the option each managed field comes from, the part's latest error), =repository_id=, =retired_at= (migration =20261112000200_practice_owned_schedules=, SQLite and PostgreSQL, nullable columns and a non-unique partial index). Uniqueness without a new unique index: an owned task's name is =practice:<ext>/<kind>/<part>@<scope>=, created with =INSERT … ON CONFLICT DO NOTHING= then updated by key; manual names may not use the =practice:= prefix. =ScheduledTasksStore::update_task= keeps an owned row's name, schedule, target, concurrency and scope; =delete_task= refuses owned rows; =due_now= and the resume paths skip retired rows; =record_fire= never re-arms one.
+    - B1 part and reconciler: =crates/ah-extensions/src/owned_parts.rs= (=SchedulePart=, the =when= grammar =WhenExpr=, =every= → =every_secs= whole minutes, the pure =desired_set= over =PartKind=s); =crates/ah-rest-server/src/practice_resources/= (=scopes.rs= instantiation scopes — enrolled workspaces, and catalog repositories whose detected workspace is one of them, with the committed =.agents/config.toml= at the default branch; =schedules.rs= the schedule applier; =mod.rs= the =PartApplier= registry, worker and =owner_is_effective=). Triggers: =PUT /api/v1/extras/defaults=, =POST /api/v1/config/reload=, the server's =/extras= install/remove, the workspace-deleted event, a startup sweep, run first by the reconciler worker, which the Runner awaits before its first poll, and a 5-minute sweep. A failing part keeps its row and records =owner.error=; an unresolvable scope changes nothing it owns. The Runner asks =FireDispatcher::owner_is_effective= before dispatching any run of an owned task and records =Skipped(OwnerNotEffective)=; for a scheduled fire it asks before the concurrency policy acts, and a REST =trigger= of an owned task that is retired or not effective is recorded the same way before its policy acts, so a skipped fire or trigger never replaces the run =on_retire= lets finish.
+    - B1 surfaces: REST =409 scheduled_task_managed= (field, Extension, option, detail) for delete and edits of recurrence, target, concurrency policy, name/owner and scope; =include_retired= and the =workspace_id= filter on the list; =ah scheduled-task list|show= print =managed_by= and relay refusals; TUI =ScheduledTaskRow::managed_by=, =RestScheduledTasksApi=, the view model's refusal notice (the view itself is not yet wired into the dashboard, as =specs/TUI-PRD.md= records); WebUI list badge, detail panel and refusal banner.
+    - B1 tests: =tests/e2e-tests/acp-client-runs-scenario/tests/practice_schedules_e2e.rs= (the 14 B1 cells, and =e2e_practices_schedule_on_retire_cancels_or_finishes=, which covers =on_retire= and the fire-time check's precedence over =Replace=; the scheduler harness is shared with part A's =scheduler_defects_e2e.rs= through =src/scheduler_harness.rs=, which now gives each test its own =AH_HOME=); unit tests in =owned_parts.rs=, the TUI's =tui_scheduled_tasks_view_relays_a_refusal_and_marks_managed_rows=, the CLI's =managed_tasks_are_annotated_and_refusals_relayed= and the WebUI's =scheduled-tasks-managed.test.tsx=. Recorded, not fixed: a =DELETE /api/v1/workspaces/{id}= racing another SQLite writer answers 500 =database is locked= (=issues/2026-11-09-a-workspace-delete-racing-another-sqlite-writer-answers-500-database-is-locked.org=).
+    - B1 spec status: the behaviour decided where the specs were silent (instantiation scopes and the committed-file rule, the reserved name, the refusal body, =include_retired=, manual =workspace_uid=/=repository_id=, the skip reasons, failing-part handling, the sweep cadence and startup ordering, the task-template and =when= grammar) awaits operator approval before it is written into =specs/Scheduled-Tasks.md=, =specs/Enabled-Practices.md=, =specs/Extensions.md=, =specs/CLI/task.md= and =specs/TUI-PRD.md=.
+    - One helper computes every =next_fire_at=: =ah_scheduled_tasks_parser::scheduled_next_fire_at= / =next_fire_for_task= (anchored at the task's =created_at= for RRULE =DTSTART=, rounded up to the next minute; jittered per task ID and base instant, the next fire being the first base whose jittered instant is after the cursor). REST create, =PATCH= of =schedule=, =status= or =paused_until=, =pause= (clears it), =resume=, the seeded audit-log reaper (repaired on restart when it has none), the manager-agent tools and the Runner all use it. Create and =PATCH= refuse a schedule that does not evaluate and a =jitter_secs= above 3600 with =400 scheduled_task_schedule_invalid=.
+    - Cron is evaluated on the wall clock of its timezone: a day-of-month and day-of-week pair that are both restricted is the union of two single-field schedules (Vixie rule: a field starting with =*= or =?= does not restrict); a time inside a spring-forward gap fires once at the first valid minute after it; a repeated fall-back time fires at its first instant. RRULE occurrences are generated the same way, with a UTC =UNTIL= converted to that wall clock.
+    - The REST handlers and the Runner read one clock, =AppState::scheduled_tasks_clock= (=SystemClock= in production), which is how =e2e_scheduler_defects_fixed= injects =StubClock=.
+    - Runner: a run leaves =Pending= only through =claim_pending_run= (sets =Running= and =started_at= in one conditional statement); a dispatch that started a task (=DispatchOutcome::in_flight=) leaves the run =Running= with =target_task_id=, and each iteration ends such runs with their task's outcome (=FireDispatcher::task_outcome=, from the task's sessions: any failed → =Failed=, any cancelled or stopped → =Cancelled=, else =Succeeded=). Each iteration also resumes tasks whose =paused_until= passed (as =resume= does, no catch-up), dispatches due =Pending= runs (REST triggers, with =apply_run_extras=; a stale one older than the lateness threshold is =Skipped(Misfire)=), and, at start and every 24 h of its clock, runs =reap_history= over every tenant. Fire bookkeeping writes only =last_fire_at=, =last_run_state= and (while the schedule is unchanged and the task enabled) =next_fire_at=, so a concurrent pause or =PATCH= is not overwritten.
+    - Failures: =DispatchError::NoMatchingExecutor= (from =ServerError::NoMatchingExecutor= or a single-user server's =ExecutorPlacementRefused=, or the HTTP 409 bodies) records =failure_reason = "NoMatchingExecutor"=; a failed run of a task with =notify_on_failure= (a failed dispatch, a failed downstream task or a =timeout_secs= expiry) publishes one =ScheduledTaskFailed= (new =NotificationKind=) to the organization's owners through =BasicNotificationRouter=, idempotency key =scheduled-task-failed:<run>=, trust =External= (its title quotes the task's free-form name). A REST =trigger= under =Replace= cancels the replaced runs' tasks. =RestFireDispatcher= decodes =CreateTaskResponse= for =target_task_id=.
+    - A =trigger='s =Pending= run and its extras row are inserted in one transaction (=ScheduledTasksStore::create_run_with_extras=, used by REST and the manager-agent tool): the Runner dispatches a =Pending= run as soon as it sees it, and with separate writes it raced the extras and dispatched the stored prompt (found by =e2e_scheduler_defects_fixed=).
+    - CLI: schedules are built from the typed =ScheduleSpec= (=r_rule= tag); =ah task --schedule= stores the request an immediate server launch posts (=TaskCreateArgs::server_launch_request=, shared with that path) and names an unnamed schedule =scheduled-<prompt words>-<8 hex>=.
+    - Spec status: the specs record only the =ah task create --schedule= doc corrections. The behaviour these fixes settle where the specs were silent or contradictory (RRULE =DTSTART= at =created_at= rounded up to the next minute, the Vixie day-field rule and the gap rule's minute, =pause= clearing =next_fire_at=, =paused_until= resuming as =resume= does, =trigger= dispatch by the Runner without moving =next_fire_at= and the stale =Pending= → =Skipped(Misfire)= rule, run states following the task's sessions, =started_at= as the =timeout_secs= origin, =400= for a schedule that does not evaluate, the 3600 s jitter cap, the =ScheduledTaskFailed= kind and its owner routing, the reaper cadence, the =ah task create --schedule= stored payload and default name) awaits operator approval before it is written into =specs/Scheduled-Tasks.md=, =specs/CLI/task.md= and =specs/Notification-Routing.md=.
+    - Recorded, not fixed by part A: a manager-tool =trigger= under =Replace= does not cancel the replaced run's task (=issues/2026-11-08-a-manager-tool-trigger-under-replace-leaves-the-replaced-runs-task-running.org=; the tools are not registered in any server yet, and the Runner's and REST's =Replace= do cancel), the manager tools skip the jitter cap and schedule validation (=issues/2026-11-08-the-manager-scheduled-task-tools-accept-schedules-the-rest-surface-refuses.org=), a run left =Running= with no task ID by a crash blocks =Forbid= (=issues/2026-11-08-a-scheduled-run-orphaned-between-its-claim-and-its-dispatch-record-blocks-forbid-for-ever.org=), rows created before the fix keep no =next_fire_at= (=issues/2026-11-08-scheduled-tasks-created-before-the-next-fire-fix-never-fire-after-an-upgrade.org=), and the planned =--schedule= spec forms (=issues/2026-11-08-ah-task-create-schedule-accepts-no-iso-duration-bare-rrule-or-natural-language-spec.org=).
+    - Tests: =e2e_scheduler_defects_fixed= plus =scheduled_run_that_cannot_be_placed_is_classified_and_notified= and =rest_fire_dispatcher_records_the_created_task= (=tests/e2e-tests/acp-client-runs-scenario/tests/scheduler_defects_e2e.rs=), Runner-level =crates/ah-scheduled-tasks-runtime/tests/scheduler_defects_integration.rs= (including a =Forbid= trigger followed by a dispatched fire, and the timeout notification), and parser unit tests for the OR rule, the Berlin gap, RRULE =COUNT= / =INTERVAL= anchoring and jitter.
 
 *** Key Source Files
     - crates/ah-domain-types/src/scheduled_task.rs - =ScheduledTask= model and the =ScheduledTaskSpec= target union that gains =Workflow=
@@ -525,7 +693,7 @@
    :END:
 
 *** Deliverables
-    - [ ] Declare the promotion schedule in =agents-branch-workflow= (=[[schedules]]=, every =promotion-check-interval=, =product= repositories only), and its =[[landing_branch_rules]]= (EP6): =product= allows =agents= and =dev=, =specification= =latest=, =infrastructure= =live=, =third-party-fork= its =landing-branch= option; every class denies =stable= and =agents-to-dev-*=.
+    - [ ] Declare the promotion schedule in =agents-branch-workflow= (=[[schedules]]=, every =promotion-check-interval=, =product= repositories only), and its =[[landing_branch_rules]]= (EP6): =product= allows =agents= and =dev=, =specification= =latest=, =infrastructure= =live=, =third-party-fork= its =landing-branch= option; every class denies =stable= and =agents-to-dev-*=, and every class but =product= denies =agents= (EP3's =landing-branch= default, which a class that has not set the option must not land on).
     - [ ] Promotion workflow run by the agents-branch-workflow schedule with =Forbid= concurrency, returning immediately when there is nothing to do.
     - [ ] Discover unlanded =agents-to-dev-*= branches through EP8's prefix listing and pull-request lookup; adopt exactly one, or contribute to the newest and report the rest by name, tip and pull request when several are unlanded.
     - [ ] Before creating a branch, finish a predecessor: when =agents= does not contain =dev=, complete the predecessor's back-merge first.
@@ -539,7 +707,7 @@
 
 *** Verification
     - test_name: e2e_practices_agents_branch_landing_rules_follow_snapshot
-      description: For each =repository-class=, the built-in's landing-branch rules accept the landing branch the pinned branching-policy snapshot gives that class and refuse =stable= and an =agents-to-dev-<date>= name, through the EP6 validation path.
+      description: For each =repository-class=, the built-in's landing-branch rules accept the landing branch the pinned branching-policy snapshot gives that class and refuse =stable= and an =agents-to-dev-<date>= name, and outside =product= refuse =agents=, the =landing-branch= default, through the EP6 validation path.
       status: pending
     - test_name: e2e_practices_promotion_fixpoint_with_arrivals
       description: Real Git remotes and the fake forge; features arrive during promotion and dev moves; the sequence ends at zero divergence with fixed cuts.
@@ -1007,7 +1175,8 @@
 
 ** EP12: The Coordinator
    :PROPERTIES:
-   :status: planned
+   :status: superseded
+   :superseded_by: specs/Manager-Agent.md "The fleet manager"; [[file:2026-10-28-Fleet-and-Campaign-Manager.milestones.org][2026-10-28-Fleet-and-Campaign-Manager.milestones.org]]#FM3
    :depends_on: EP11 EP14 EP16 EP17
    :complexity: large
    :END:
@@ -1058,7 +1227,7 @@
     - specs/Coordinator-Agent.md - Coordinator instance
     - crates/ah-running-agent/src/session.rs - =Session::deliver=
     - crates/ah-rest-server/src/session_delivery.rs - REST wiring of delivery
-    - crates/ah-cli/src/role_prompt.rs - =BUILT_IN_ROLES=
+    - crates/ah-prompt-assembly/src/role.rs - =BUILT_IN_ROLES=
     - crates/ah-rest-server/src/handlers/sdk.rs - =validate_sub_session_role= accepts =coordinator=
     - js-libs/sdk/src/index.ts - =SubSessionRole= includes =coordinator=
     - ah-lib/loops/milestone-execution.ts - Coordination phase launched as =coordinator=
@@ -1075,6 +1244,14 @@
    :depends_on: EP11 EP14
    :complexity: large
    :END:
+
+   Note (2026-10-28): Under =FM-AREQ22= (=specs/Manager-Agent.md=,
+   [[file:2026-10-28-Fleet-and-Campaign-Manager.milestones.org][2026-10-28-Fleet-and-Campaign-Manager.milestones.org]]#FM2),
+   the Workspace Index (=.ah/workspace-index.md= in the workspace root repository)
+   is held directly inside the Manager Agent's cached prefix and kept current via
+   =ah agent monitor= (=workspace_index.delta= diff hunks), eliminating the need
+   for a separate =@spec-index= oracle session for Manager decisions while keeping
+   =ah spec ask= and the maintainer below as general workspace capabilities.
 
 *** Deliverables
     - [ ] Maintainer task: index within =index-token-budget=, weighted entries, deterministic layout, line-range edit tool, one revision of the =spec-index= workspace artifact (EP11) per successful run and none for a failed one; run by a practice-owned periodic schedule (EP5) that first finds spec commits since the commits the current revision was built from, so no event feed is required.

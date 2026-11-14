@@ -1,14 +1,16 @@
 # Graph Workflows and `--loop=custom`
 
-<!-- cspell:words fixpoint preorder -->
+<!-- cspell:words fixpoint preorder Kleene -->
 
 > **Status:** ◐ Versioned contracts and the shared durable operation API are
 > implemented (GW1, `session` operations), and so are `script`, `workflow`,
 > `integration` and `wait` operations with their receipts, reconciliation and
-> wait-event buffer (GW2), and the typed graph builders of both SDKs with the
-> server-authoritative graph validator and canonical serialization (GW3);
-> graph execution, authoring workspaces, the registry and the WebUI are
-> proposed.
+> wait-event buffer (GW2), the typed graph builders of both SDKs with the
+> server-authoritative graph validator and canonical serialization (GW3), and
+> durable graph execution — runs lowered round by round into the task graph
+> scheduler's versioned node union over those operations, with run-time
+> budgets, completion gates and a nested-workflow depth bound (GW4);
+> authoring workspaces, the registry and the WebUI are proposed.
 
 ## Overview
 
@@ -50,13 +52,13 @@ Code anchors: [program driver](../ah-lib/loops/program/implement.ts),
 
 ### Loop modes and shipped graphs
 
-| Mode      | Control flow and visualization                                                                                                 |
-| --------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| `rigid`   | Shipped graph with deterministic transitions, gates, and loop limits.                                                          |
-| `smart`   | Shipped graph with explicit Manager decision/heartbeat nodes at the existing decision points.                                  |
-| `custom`  | Manager authors a graph the WebUI can render using the SDK and prepared workspace.                                             |
-| `program` | Manager authors general orchestration code using the same operation API; unstructured portions appear as opaque program nodes. |
-| `agentic` | A live agent drives orchestration; show its session and observed operations without inventing a static control graph.          |
+| Mode      | Control flow and visualization                                                                                                    |
+| --------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `rigid`   | Shipped graph with deterministic transitions, gates, and loop limits.                                                             |
+| `smart`   | Shipped graph with explicit Manager decision/heartbeat nodes that **fork the canonical Manager session to decide** (`FM-AREQ25`). |
+| `custom`  | Manager authors a graph the WebUI can render using the SDK and prepared workspace.                                                |
+| `program` | Manager authors general orchestration code using the same operation API; unstructured portions appear as opaque program nodes.    |
+| `agentic` | A live agent drives orchestration; show its session and observed operations without inventing a static control graph.             |
 
 Represent existing rigid/smart phase order, default review strategy, consent,
 completion gates, and isolation behavior as versioned shipped graph templates.
@@ -112,7 +114,9 @@ const result = await sdk.waitOperation(operation);
   the same operation; different input under that key is a conflict. The
   operation id is derived from task, `scope.runId`, `scope.definitionRevision`
   and key, and the input digest is SHA-256 over canonical JSON of the
-  normalized request minus `contractVersion`. [status:implemented]
+  normalized request minus `contractVersion`. A `scope.runId` that is a
+  workflow run's id is reserved to that run's own node operations (GW4,
+  [Workflow runs](#workflow-runs)). [status:implemented]
 - Persist intent, dispatch, attempts, execution ownership, outputs, and external
   receipts. Expose read/wait/cancel/resume with the same task capability checks.
   Intent is recorded exclusively before any effect; each dispatch attempt is
@@ -166,7 +170,11 @@ const result = await sdk.waitOperation(operation);
   execution. The executor plans from the operation's
   durable record, never from the workspace; runs the program contained in the
   task's workspace with an environment built from nothing (no provider key,
-  SDK token or server variable), sandboxed through `ah sandbox` whenever the
+  SDK token or server variable — except that a registered workflow command's
+  execution gets the SDK token bound to its own operation, GW4, so a graph it
+  starts — directly or through operations it creates, which inherit its
+  nested-workflow path — is bounded by the run that invoked it; what that
+  token can do is in [Workflow runs](#workflow-runs)), sandboxed through `ah sandbox` whenever the
   task's sessions are and refused when that is impossible; passes input as
   `AH_OPERATION_INPUT` and takes the result only from the JSON file
   `AH_OPERATION_OUTPUT` names; and enforces `timeoutSeconds`. Exiting 0 is not
@@ -213,6 +221,22 @@ const result = await sdk.waitOperation(operation);
   zero-knowledge ([Platform Login and Credential Sync](Platform-Login-and-Credential-Sync.md)),
   so the server cannot read an organization's secrets to send them.
   [status:implemented]
+
+  The same effect path performs the **approved write-gated tool calls** of the
+  Department SaaS connectors ([Department-SaaS-Connectors.md](Department-SaaS-Connectors.md#approval-proposals),
+  `crates/ah-rest-server/src/handlers/proposals.rs`): approving a proposal sends
+  its held call (an MCP `tools/call`) with `operation_effects::send` to the
+  action registered under the tool's name, with the proposal id as its idempotency
+  key, and recovers a lost answer by exactly the rules above (re-send to an
+  `idempotent` receiver, `reconcile-url` lookup, otherwise ambiguous and never
+  re-sent); for a proposal a `502`, `503` or `504` answer is also treated as a
+  lost answer, because a gateway in front of the connector may have forwarded
+  the call. A proposal is not a task `integration` operation, because a direct
+  launch has no task; its durable record, and its effect's, is the proposal
+  store (`connector_proposals` and the effect log `connector_proposal_effects`,
+  [Department-SaaS-Connectors.md](Department-SaaS-Connectors.md#approval-proposals)),
+  where each claim and each outcome is a compare-and-swap as `task_operations`
+  dispatch claims are.
 
 - A `wait` operation suspends on a deadline, a wait event, another
   operation of the task (which must already exist, so waits form no cycle), or
@@ -350,9 +374,10 @@ SDKs negotiate against it before sending a request. Errors are typed
 `operation_not_found`, `precondition_failed`, `invalid_lifecycle_transition`,
 `session_not_adoptable`, `placement_unsatisfied`, `budget_exhausted`,
 `dispatch_failed`, `execution_failed`, `cancelled`, `operation_limit_exceeded`,
-`effect_ambiguous`, `wait_timed_out`, `event_buffer_full`, `not_registered`)
-and carry `field`, `supported`, `violations`, `unmet`, `budget`, or the
-conflicting digests as data. [status:implemented]
+`effect_ambiguous`, `wait_timed_out`, `event_buffer_full`, `not_registered`,
+and for workflow runs (GW4) `run_not_found`, `condition_unknown` and
+`completion_gate_unmet`) and carry `field`, `supported`, `violations`,
+`unmet`, `budget`, or the conflicting digests as data. [status:implemented]
 
 Add a versioned workflow registry with validate/publish/read revisions and
 invoke operations; invocation pins a revision, input, and resolved
@@ -378,8 +403,12 @@ the same containment, lease and ambiguity rules as a server's own executor.
   ([Executor Enrollment §6.8](Executor-Enrollment.md#68-capability-advertisement)).
   Its attributes carry the workflow commands the executor's own configuration
   registers (`workflowCommands`: per name the program's `sha256:` digest, its
-  interpreter, `idempotent`, `timeoutSeconds` and schemas) and one
-  `workflowPins` entry `<name>@<digest>` per command. An executor that does
+  interpreter, `idempotent`, `timeoutSeconds` and schemas), one
+  `workflowPins` entry `<name>@<digest>` per command, and the script
+  interpreters on the `PATH` its executions run with (`interpreters`, GW4;
+  `[operations] execution-path` of its `operations-config`, else its own
+  `PATH`): a `script` execution is placed only on an executor listing its
+  pinned interpreter. An executor that does
   not advertise the feature is never handed an execution: placement requires
   it, so a fleet mixing old and new executors places executions only on the
   new ones. `GET /sdk` offers `script` and `workflow` for a task only while
@@ -409,7 +438,15 @@ the same containment, lease and ambiguity rules as a server's own executor.
   bytes with its interpreter and pinned digest, or a registered command's name,
   pinned digest and request arguments — the input, the task workspace as the
   working directory, the timeout and the sandbox the task's sessions run under.
-  It carries no credential. The executor re-verifies the pin (script bytes
+  A script's execution carries no credential. A registered command's carries
+  the SDK token bound to its operation (GW4, [Workflow runs](#workflow-runs),
+  which also says what that token can do and how what it creates inherits
+  its path):
+  the dispatching replica mints it, the router seals it into the command's
+  credential grant exactly as an `ExecuteAgent`'s credentials, so the durable
+  command holds only the grant's single-use reference, and the executor
+  redeems it over its own connection when the run starts and puts it in the
+  program's environment. The executor re-verifies the pin (script bytes
   against the digest; its own registration's program against the pinned
   digest), and runs the program exactly as a server's executor does: a fresh
   environment, a private home and run directory, `AH_OPERATION_INPUT` and
@@ -580,20 +617,21 @@ Everything a definition alone decides is checked at definition time, by all
 three validators, with the diagnostics below; what depends on the registry or
 on a running execution is checked there, by the milestone named:
 
-| Requirement           | At definition time (GW3: server and both SDKs)                                                                                                                               | With the registry or at run time                                                                                                                                                                                                                                                                                                                                 |
-| --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Unique IDs            | `duplicate_id`; `invalid_identifier` for the alphabet, reserved roots and shadowing loop variables or carried names.                                                         | —                                                                                                                                                                                                                                                                                                                                                                |
-| Reachable nodes       | The definition is a tree from `body`, so every node is reachable unless a constant closes the way: a literal test or a for-each over a literal empty list (`constant_test`). | —                                                                                                                                                                                                                                                                                                                                                                |
-| Typed references      | `unknown_reference`, `reference_out_of_scope`, `dependency_cycle`, `unknown_port`, `type_mismatch`, `unknown_coerced` (phase 2).                                             | —                                                                                                                                                                                                                                                                                                                                                                |
-| Scoped loop variables | A loop variable or carried value is visible only inside its loop (`reference_out_of_scope`) and may not shadow a node or an enclosing one (`invalid_identifier`).            | —                                                                                                                                                                                                                                                                                                                                                                |
-| Asset availability    | `asset_invalid`/`asset_unavailable`: every `script` names a listed asset with a runnable interpreter, and — given the bundle — the bytes match the pinned digest.            | Placement on an executor that runs the pinned interpreter and has the asset's `requiredCapabilities` (GW4).                                                                                                                                                                                                                                                      |
-| Recursion limits      | Nodes nest at most `graphDepth` deep (narrowed by `maxDepth`), expressions at most 32 (`limit_exceeded`).                                                                    | A `workflow` node names a registry revision, so only the registry knows what it invokes: validate/publish resolves pinned references transitively and refuses an unknown revision, an invocation cycle, or a chain deeper than `graphDepth` (GW7); the runtime bounds a run's nested-workflow path, including graphs started through commands and routers (GW4). |
-| Depth limits          | As above, and at most `graphNodes` nodes (`limit_exceeded`).                                                                                                                 | —                                                                                                                                                                                                                                                                                                                                                                |
-| Concurrency limits    | A parallel's branch count and a for-each's `maxConcurrency` at most the definition's `maxConcurrency` (`limit_exceeded`).                                                    | The run-wide number of concurrently running operations across nested fan-outs and items (GW4).                                                                                                                                                                                                                                                                   |
-| Resource policies     | Shape and ranges of `policies`; a repeat's `maxIterations` at most the definition's; `maxDepth` narrows nesting.                                                             | `maxDurationSeconds`, `maxCostTokens` and the run's iteration and concurrency budgets at admission and execution; exhaustion pauses or blocks and is never convergence (GW4).                                                                                                                                                                                    |
+| Requirement           | At definition time (GW3: server and both SDKs)                                                                                                                               | With the registry or at run time                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Unique IDs            | `duplicate_id`; `invalid_identifier` for the alphabet, reserved roots and shadowing loop variables or carried names.                                                         | —                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| Reachable nodes       | The definition is a tree from `body`, so every node is reachable unless a constant closes the way: a literal test or a for-each over a literal empty list (`constant_test`). | —                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| Typed references      | `unknown_reference`, `reference_out_of_scope`, `dependency_cycle`, `unknown_port`, `type_mismatch`, `unknown_coerced` (phase 2).                                             | —                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| Scoped loop variables | A loop variable or carried value is visible only inside its loop (`reference_out_of_scope`) and may not shadow a node or an enclosing one (`invalid_identifier`).            | —                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| Asset availability    | `asset_invalid`/`asset_unavailable`: every `script` names a listed asset with a runnable interpreter, and — given the bundle — the bytes match the pinned digest.            | Placement on an executor that runs the pinned interpreter (its advertised `interpreters` — what is on the `PATH` its executions run with, `operations.execution-path` — or, locally, this server's) and has the asset's `requiredCapabilities` — GW4, implemented: the run's bundle is validated against the digests at admission and pinned with the run.                                                                                                                                                                                                                                                                    |
+| Recursion limits      | Nodes nest at most `graphDepth` deep (narrowed by `maxDepth`), expressions at most 32 (`limit_exceeded`).                                                                    | A `workflow` node names a registry revision, so only the registry knows what it invokes: validate/publish resolves pinned references transitively and refuses an unknown revision, an invocation cycle, or a chain deeper than `graphDepth` (GW7); the runtime bounds a run's nested-workflow path, including graphs started through commands and routers — GW4, implemented: derived from the authenticated originator (the operation-bound SDK token of the command's or router's execution, whose operation records the path, as does every operation that token creates), refused past `graphDepth` (`policy_violation`). |
+| Depth limits          | As above, and at most `graphNodes` nodes (`limit_exceeded`).                                                                                                                 | —                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| Concurrency limits    | A parallel's branch count and a for-each's `maxConcurrency` at most the definition's `maxConcurrency` (`limit_exceeded`).                                                    | The run-wide number of concurrently running operations across nested fan-outs and items — GW4, implemented: the scheduler's in-flight limit (blocked and deferred operations keep their slots), further admissions pause at `maxConcurrency`; concurrent workspace writers need isolation or a serial for-each.                                                                                                                                                                                                                                                                                                               |
+| Resource policies     | Shape and ranges of `policies`; a repeat's `maxIterations` at most the definition's; `maxDepth` narrows nesting.                                                             | `maxDurationSeconds`, `maxCostTokens` and the run's iteration and concurrency budgets at admission and execution; exhaustion pauses or blocks and is never convergence — GW4, implemented (`budget_exhausted` blockers naming their unit).                                                                                                                                                                                                                                                                                                                                                                                    |
 
 Unknown condition results wait or block; they never select the false branch
-(statically, `unknown_coerced` below; at run time, GW4).
+(statically, `unknown_coerced` below; at run time, GW4: three-valued
+evaluation, an unknown test blocks with `condition_unknown`).
 
 A diagnostic is `{code, field, node, message}`: `field` is a path into the
 document (`body.steps[1].input.repository`, `""` for the document), `node` the
@@ -696,16 +734,82 @@ operation kinds through the same scheduler. Advertise support through SDK
 capabilities and reject unsupported kinds before launch. `readGraph` preserves
 its legacy shape for legacy graphs; extended projections declare their schema version.
 
+[status:implemented] (GW4) The task graph's scheduler (`crate::task_graph`,
+the one that schedules `putGraph`) carries the versioned node union: graph
+schema version 1 is the legacy session node, the only kind `putGraph`
+accepts (a submitted node naming `extended` is refused before anything
+launches, `graph_unsupported_node_kind`), so `readGraph` of a submitted graph
+keeps its legacy shape; version 2 adds `operation` nodes (a durable
+`session`, `script`, `workflow`, `integration` or `wait` operation of the
+task, admitted by recording its derived operation id before the operation
+exists and settled by what that operation reports), `router` nodes (decide
+when admitted; an unknown input BLOCKS them) and `join` nodes (`all`, `any`,
+`quorum`, each with `onFailed: fail | exclude`). One `reconcile` decides for
+both versions which node is ready (its `dependsOn`, a router guard, and the
+document's in-flight limit), how a join resolves, what a resolved join or a
+stopped run no longer needs (cancelled: a live operation through its
+lifecycle, one admitted but never seen preempted, one never admitted
+skipped), and what is owed to the operations; a node behind a dependency that
+did not succeed never runs (skipped), and only a join decides what a failed
+or skipped branch means.
+
+A workflow RUN ([Workflow runs](#workflow-runs), below) is the
+durable controller state: it pins its definition and LOWERS it into a version
+2 document of that scheduler (`crate::workflow_run`) — a sequence chains its
+steps under an `all` join, a condition is a router whose decision guards its
+branches (the branch not taken is skipped, never run), a parallel is its
+branches under its own join, a for-each is a router recording its items and a
+join the run fills with one body per item (each item's body after the body
+`maxConcurrency` places before it), and a repeat-until is a router fixing the
+carried state and a join the run fills ROUND by round: an iteration's body
+and an `until` router deciding the predicate and the next carried state, the
+next round materialized only once that router decided to go on. Iteration is a
+new round of new nodes depending on the previous one, never a cycle; the run
+layer only materializes rounds and keeps run-level records (rounds, budgets,
+depth, completion), and admits, joins and cancels nothing itself. A run's
+projection (`readWorkflowRun`, its start and wait) declares
+`graphSchemaVersion: 2`, and `GET /sdk` advertises `contracts.workflowRuns`;
+an operation kind the server cannot execute for the task now is refused
+before the run is recorded (`unsupported_operation_kind`, naming the node).
+
 Record logical node ID, graph revision, run ID, loop or nested workflow path, item key,
 attempt, operation/session IDs, inputs, results, and events. Instance identities
 remain stable across restart; new iterations and items create new instances.
 Preserve completed rounds and their evidence when submitting the next round.
 
+[status:implemented] (GW4) Every scheduler node of a run is a row of
+`workflow_node_instances` holding the node, its scheduler state and the run's
+record of it (logical node, loop frames, readable path, parent, round,
+iteration, item key, evaluated input; attempt, operation and session ids,
+result, typed error and decision in the state), its identity a digest of (run,
+node, frames); the run is a row of `workflow_runs` (status, rounds, budgets,
+blockers, completion evidence, lineage and a bounded event log) in the server
+database ([State Persistence](State-Persistence.md)). A STEP reads the run and
+its instances, rebuilds the document, lets the scheduler decide, and commits
+by compare-and-swap on the run's revision together with every instance it
+wrote — one transaction, so a step that loses the swap writes nothing — and
+only then performs the effects the scheduler owes (create or replay,
+cancel, preempt), each idempotent: a replica that stops anywhere leaves a run
+any replica finishes with no effect started twice. Every replica's progress
+driver advances running and blocked runs nobody reads (a read-only scan on the
+background database; on hosted, a SELECT-only policy over the scan columns,
+and every step signed for the run's organization).
+
 - Pin graph and asset revisions for each run. Edits create a draft/new revision;
   a running execution keeps its revision. Explicit migration at a safe checkpoint
   records changed mappings and invalidates affected results.
+  [status:implemented] for pinning (GW4): a run stores its definition's
+  canonical JSON (re-verified against its digest on every read) and its asset
+  bundle, and a `workflow` node runs the registered command at the program
+  digest it pins; drafts and migration are GW11.
 - Parallelism does not imply filesystem independence. Require isolation or
   declared serial/resource constraints for conflicting writes.
+  [status:implemented] (GW4): two nodes that run in the task's workspace and
+  may run at once — branches of a parallel, a for-each body with more than one
+  item in flight — are refused at admission (`policy_violation`) unless the
+  run or the for-each is declared serial, or (for sessions) the task's
+  sessions are isolated; scripts and registered commands always run in the
+  task's workspace.
 - Default outward actions to no automatic retry. Declare idempotency or a
   reconciliation operation for safe recovery; ambiguous effects block pending
   reconciliation. Script exit alone cannot certify an external effect.
@@ -714,16 +818,119 @@ Preserve completed rounds and their evidence when submitting the next round.
   integrity checks; review gates count only successful distinct reviewers.
   General automations complete on their declared validated output predicate;
   they do not inherit a software-review gate merely by using the scheduler.
+  [status:implemented] (GW4): when the body completes, its output is checked
+  against `outputSchema` and the completion policy decides — an
+  `outputPredicate` (false is `completion_gate_unmet`, unknown blocks), the
+  built-in `review` gate (the scheduler's own review count over the reviewer
+  sessions of the final reviewed round: two distinct reviewers that
+  SUCCEEDED clean and none with findings; a skipped, failed, cancelled,
+  blocked or deferred review is uncounted), or a command gate, a registered
+  workflow command (milestone integrity, for one) run as one more operation
+  node after the body, whose `{passed}` decides. The evidence is recorded on
+  the run.
 - Enforce iteration, time, cost, and concurrency limits at admission/execution.
   Exhaustion pauses/blocks unfinished obligations and records the reason;
   repeat nodes never claim convergence because their budget ran out.
+  [status:implemented] (GW4): `maxConcurrency` is the scheduler's in-flight
+  limit across nested fan-outs and items (an operation that is blocked or
+  deferred keeps its slot, since it can resume; further admissions PAUSE);
+  `maxIterations` spans every repeat of the run and a repeat's own budget
+  blocks it; `maxDurationSeconds` and `maxCostTokens` — the tokens the run's
+  sessions spent (or, live, reserved), checked before each session is
+  admitted and on every step while work runs — FREEZE the run when they run
+  out: a `budget_exhausted` blocker names the unit, nothing more is admitted
+  or decided, in-flight work only reports, and the run never converges.
+  An unknown test, `until`, item list, carried value, deadline, correlation
+  or input blocks (`condition_unknown`) and never selects the false branch.
 - Script stdout is data/log output. Engine directives are interpreted only on
   explicitly trusted router channels, not arbitrary node output or trigger data.
   [status:implemented] for operations: an execution's stdout and stderr are
   recorded as session log events, its result is the schema-checked JSON of its
   output file, and integration answers and event payloads are results — all
   reach callers only as typed data over the operation API, never on a
-  directive channel.
+  directive channel. A run reads node results only as expression values.
+
+#### Workflow runs
+
+[status:implemented] (GW4) A run executes one pinned definition on a task:
+`POST /api/v1/tasks/{taskId}/workflow-runs` (`contractVersion`, a stable
+`key`, the `definition`, the `assets` bundle — path → UTF-8 bytes of every
+asset the definition lists — and `input`); `GET` lists a task's runs,
+`GET /{runId}` reads one with every node instance it materialized (in
+materialization order), `GET /{runId}/wait?timeoutMs=` holds until it
+settles, and `POST /{runId}/cancel` (`If-Match` its ETag) cancels it.
+Starting and cancelling are role-gated to `{manager, supervisor}`; reading is
+open to every session of the task. `GET /sdk` advertises
+`contracts.workflowRuns` (versions, lifecycle, the built-in gates) and
+`limits.workflowRuns`, `workflowRunInstances` and `workflowRunWaitMs`; both
+SDKs negotiate it (`startWorkflowRun`, `readWorkflowRun`, `listWorkflowRuns`,
+`waitWorkflowRun`/`waitWorkflowRunView`, `cancelWorkflowRun`; Python
+`start_workflow_run`, …) and validate a definition with their port of the
+validator before sending it.
+
+A run's id is derived from its task and key (`workflow_run_id`): the same key
+with the same request (definition digest, bundle and input) is a replay
+(`200`, `existing`), a different request a `409 operation_key_conflict`. The
+definition is admitted only through the server's validator
+(`compile_definition`, GW3) against the bundle, then held to what the
+definition alone cannot decide; nothing is recorded for a run that fails any
+of these:
+
+- every node runs as an operation kind the server can execute for the task
+  NOW (`unsupported_operation_kind`, naming the node and field): `observe`
+  nodes are refused until observation workflows arrive (GW9), an `extension`
+  whose implementation the server lacks is refused (editors preserve it, the
+  runtime never executes it), an `action` where the server performs no
+  integrations, a `script` or `workflow` where no executor can run operation
+  programs;
+- every `workflow` node invokes a registered workflow command AT the revision
+  it pins — the command's program digest (`sha256:…`) — else
+  `asset_unavailable` (or `not_registered`); a registry revision of a graph is
+  resolved through the registry (GW7);
+- a `commandGate` other than the built-in `review` names a registered workflow
+  command (`not_registered`);
+- workspace isolation of nodes that may run at once (above);
+- the input satisfies the definition's `inputSchema`;
+- the **nested-workflow path**, derived from the AUTHENTICATED ORIGINATOR of
+  the start, never from the request. A registered workflow command or router
+  runs as a `workflow` operation, and its execution — on the server's own
+  executor or on an organization's — is given an SDK token bound to that
+  operation (`AH_SDK_TOKEN`, with `AH_SDK_BASE_URL`; the signed `origin`
+  claim names the operation; on hosted it is minted at dispatch and sealed
+  into the command's credential grant like an `ExecuteAgent`'s). Every
+  operation records, when the server creates it, the path its execution acts
+  within: a run's node, the run's own path plus that node; an operation an
+  execution's token creates, that execution's path; any other, none. A run
+  an execution's token starts is nested one level below the path of the
+  token's operation — for a run's node, under that run — and a caller
+  holding no execution's token (the task's Manager, a REST caller) starts a
+  top-level run. Everything an execution creates therefore inherits its
+  path, through any number of intermediate operations, and nothing it starts
+  is shallower than itself. The request carries nothing that could shorten
+  the path (a run request naming a parent is malformed, and an operation
+  scoped to a workflow run — `scope.runId` naming one — is the run's own:
+  `policy_violation` for any SDK caller), the claim is signed, and an SDK
+  token cannot mint another or create a task; a run nested deeper than
+  `graphDepth` is `policy_violation`. The run records its `lineage`
+  (outermost first) and `depth`. A `script` execution is given no SDK
+  credential: a script asset is a definition's content, a registered command
+  a program the executor's operator registered.
+- **what an execution's token can do.** It is scoped to the task and carries
+  the role its operation was created under — the run's starter's for a run's
+  node, the creating caller's otherwise — so it acts with no more authority
+  than whoever started the work. Within that role it reaches what a node's
+  program needs: it reads the task (its record, sessions, graph, loop state,
+  budget, operations, events and runs, memory, context files, milestones),
+  creates, cancels, resumes and reconciles operations, delivers wait events,
+  and starts and cancels runs — each of which inherits its path (above) — and
+  it uses the task's data routes as any token of its role does. Nothing
+  else: spawning or branching a session directly, a session's lifecycle
+  (`pause`, `resume`, `stop`, delete) and `submitResult`, `putGraph` and
+  `writeLoopState` are refused to it (`403`, in the SDK route allowlist
+  before any handler runs). A session the program needs is a `session`
+  operation it creates, or a `session` node of a run it starts — an
+  operation, which records its path like any other; the task's plan and loop
+  state are the Manager's, not a node's.
 
 ### Graph authoring lifecycle
 
@@ -983,7 +1190,170 @@ GW3 (typed graph builders, validation and canonical serialization):
 - The typed constructors: [graph.ts](../packages/workflow-sdk/src/graph.ts)
   and [graph.py](../python-libs/agent-harbor-sdk/agent_harbor/graph.py).
 
+GW4 (durable graph lowering and execution):
+
+- Wire contract — `StartWorkflowRunRequest`, `WorkflowRunRecord`,
+  `NodeInstanceRecord`, `WorkflowRunView`, `InstanceFrame`, run and instance
+  statuses, rounds, budgets, blockers, completion evidence, run events,
+  `workflow_run_id`/`node_instance_id`, `contracts.workflowRuns`:
+  [workflow_run.rs](../crates/ah-rest-api-contract/src/workflow_run.rs);
+  the error codes `run_not_found`, `condition_unknown`,
+  `completion_gate_unmet` in
+  [workflow.rs](../crates/ah-rest-api-contract/src/workflow.rs).
+- The scheduler — the versioned node union (`ExtendedNode`: operation,
+  router and join nodes, `EXTENDED_GRAPH_SCHEMA_VERSION`), `reconcile_with`
+  over legacy and extended nodes (settling operations, guards, skips, joins,
+  `cancel_region`/`cancel_all`, the in-flight limit, owed effects), `putGraph`'s
+  refusal of extended nodes, and the one review count both gates use
+  (`count_reviews`, `verdict_of_result`):
+  [task_graph.rs](../crates/ah-rest-server/src/task_graph.rs).
+- The run layer — admission checks (kinds, isolation), lowering into the
+  scheduler's document and materializing rounds (for-each items, repeat
+  iterations), the binder rendering operation requests and router decisions,
+  three-valued expressions and scoping, budgets (duration and token freezes,
+  iterations), the completion policies, the stored run and instance
+  documents, and the test-support `WorkflowRunProbe`:
+  [workflow_run.rs](../crates/ah-rest-server/src/workflow_run.rs).
+- Routes, admission (validation through `compile_definition`, registered
+  command pins, the lineage of the authenticated originator — `caller_nesting`
+  over the path every operation records, `StoredOperation::nesting`), committed steps
+  and their effects, and the progress driver's run pass
+  (`drive_unsettled_runs`, run by `spawn_progress_driver`):
+  [handlers/workflow_runs.rs](../crates/ah-rest-server/src/handlers/workflow_runs.rs);
+  the one operation admission runs and programs share
+  (`start_operation_in`, `cancel_operation_in`, `TaskOperations` with
+  `preempt` and `pin_command`) and the local interpreter check of a script's
+  dispatch: [handlers/operations.rs](../crates/ah-rest-server/src/handlers/operations.rs);
+  discovery (`contracts.workflowRuns`, the run limits, role-filtered
+  capabilities) and durable session results (`persist_session_labels`):
+  [handlers/sdk.rs](../crates/ah-rest-server/src/handlers/sdk.rs); the SDK
+  route allowlist (`authorize_workflow_run_tail`, and
+  `refuse_outside_execution_scope` for an execution's token) and the
+  operation-bound token (`SdkOrigin`, `mint_operation_token`):
+  [sdk_auth.rs](../crates/ah-rest-server/src/sdk_auth.rs).
+- Execution credentials — `ExecutionSdk` and `execution_sdk_environment` in
+  [operation_execution.rs](../crates/ah-rest-server/src/operation_execution.rs)
+  (local executions, wired in [dependencies.rs](../crates/ah-rest-server/src/dependencies.rs));
+  `dispatched_credentials` in
+  [hosted_placement.rs](../crates/ah-rest-server/src/hosted_placement.rs),
+  sealed by `seal_execute_agent_credentials` in
+  [executor_routing.rs](../crates/ah-rest-server/src/executor_routing.rs),
+  redeemed in [pull_rpc_dispatcher.rs](../crates/ah-cli/src/server/pull_rpc_dispatcher.rs)
+  and handed to the program by [operation_runner.rs](../crates/ah-cli/src/server/operation_runner.rs);
+  `OperationExecutionRequest::credential_env`/`credential_reference` in
+  [ah-executor-control-proto](../crates/ah-executor-control-proto/src/lib.rs).
+- Asset placement — the executor's `interpreters` attribute over the PATH
+  its executions run with (`OperationsConfig::execution_path`;
+  `available_interpreters`, `interpreter_available` in
+  [operation_execution.rs](../crates/ah-rest-server/src/operation_execution.rs),
+  advertised by [operation_registry.rs](../crates/ah-rest-server/src/operation_registry.rs),
+  `INTERPRETERS_ATTRIBUTE` in
+  [ah-executor-control-proto](../crates/ah-executor-control-proto/src/lib.rs))
+  and the placement requirement (`operation_program_requirement` in
+  [hosted_placement.rs](../crates/ah-rest-server/src/hosted_placement.rs)).
+- Storage — migration `20261030000300_gw4_workflow_runs` (SQLite and
+  PostgreSQL): `workflow_runs` and `workflow_node_instances`
+  ([workflow_runs.rs](../crates/ah-local-db/src/workflow_runs.rs):
+  `WorkflowRunStore` with its exclusive insert and `commit_step`, the
+  background `WorkflowRunSweepReader`); a session's labels made durable by
+  `TaskLaunchParamsStore::set_labels` ([models.rs](../crates/ah-local-db/src/models.rs)).
+  Hosted posture converged by [ah-migrate](../crates/ah-migrate/src/lib.rs)
+  (`WORKFLOW_RUNS_REQUEST_PRIVILEGES`,
+  `WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES`) and checked at the
+  real-hosted boot (`validate_real_hosted_workflow_runs_posture`,
+  `validate_real_hosted_workflow_node_instances_posture` in
+  [dependencies.rs](../crates/ah-rest-server/src/dependencies.rs)).
+- SDKs: [workflow-contract.ts](../js-libs/sdk/src/workflow-contract.ts),
+  [index.ts](../js-libs/sdk/src/index.ts) (`startWorkflowRun`,
+  `readWorkflowRun`, `listWorkflowRuns`, `waitWorkflowRun`,
+  `waitWorkflowRunView`, `cancelWorkflowRun`, `negotiateWorkflowRuns`) and
+  [sdk.py](../python-libs/agent-harbor-sdk/agent_harbor/sdk.py).
+
 ## Key Integration Tests
+
+- [`e2e_gw_structured_execution_restart_and_gates`](../crates/ah-rest-server/tests/gw_structured_execution.rs)
+  (GW4) runs real server and executor replicas over one database, real task
+  executors running each script node's pinned program in the task
+  workspace, registered workflow commands (a `workflow` node pinned at its
+  revision, and a command completion gate), real wait events and the real
+  session/result path for reviewer sessions. One campaign run lowers a
+  sequence, a for-each over a script's output, an all-join of two waits, a
+  repeat-until whose carried state flows between rounds, a workflow node and
+  an exclude-join of three reviewers under the `review` gate, and the
+  scenario stops the replica mid-step and starts a fresh one at dispatch
+  (after the admission's commit, before its operation exists), at the join
+  (one wait satisfied), at the repeat (before round 2 is committed) and at
+  completion (before the outcome is committed, for the review gate and for a
+  command gate). Instances keep their identities and operations across every
+  restart, each operation is created once (11 for 11 operation instances),
+  every script effect happens exactly once, the review gate leaves a failed
+  review uncounted, a run whose join excluded a failed and a cancelled
+  reviewer completes its body and fails `completion_gate_unmet`, the
+  `milestone-integrity` command gate passes a closed milestone and — with
+  nobody reading, the progress driver deciding — refuses an open one.
+  [`a_runs_nested_workflow_path_is_bounded_by_graph_depth`](../crates/ah-rest-server/tests/gw_structured_execution.rs)
+  chains runs whose node executes a real registered command (Python) or
+  router (Node.js), alternately, each starting the next level's run through
+  the SDK with the token the server issued to its execution, and refuses the
+  run nested `graphDepth + 1` deep with nothing recorded;
+  [`a_nested_run_cannot_shorten_its_path_by_omitting_or_forging_its_parent`](../crates/ah-rest-server/tests/gw_structured_execution.rs)
+  runs the chain by the command alone, which also names its own parent, mints
+  a token, creates a task, spawns a supervisor sub-session, replaces the task
+  graph and writes the loop state to escape — each refused — and is bounded
+  the same way, including through an intermediate `workflow` operation it
+  creates at every level, whose execution's run is nested exactly where the
+  command's own next level is and refused at the bound;
+  [`concurrent_steps_of_one_run_commit_once_and_start_each_operation_once`](../crates/ah-rest-server/tests/gw_structured_execution.rs)
+  holds one replica between a step's decision and commit, and between a
+  commit and its effect, while another advances the run;
+  [`a_run_blocks_when_its_sessions_recorded_spend_exhausts_its_token_budget`](../crates/ah-rest-server/tests/gw_structured_execution.rs)
+  measures a run's spend from its sessions' recorded LLM requests and blocks
+  it (`budget_exhausted`, tokens) while work runs, never succeeding over
+  budget;
+  [`an_unknown_condition_blocks_a_run_and_never_selects_the_false_branch`](../crates/ah-rest-server/tests/gw_structured_execution.rs);
+  [`a_script_whose_interpreter_this_server_lacks_is_blocked_not_run`](../crates/ah-rest-server/tests/gw_structured_execution.rs)
+  blocks a script for placement through the local dispatch path when its
+  interpreter is not on the PATH the server's executions run with. The
+  scheduler's tests ([task_graph.rs](../crates/ah-rest-server/src/task_graph.rs))
+  cover the versioned node union — `putGraph` refusing extended nodes, joins,
+  guards, cancellation regions, the in-flight slots of blocked and deferred
+  operations, owed effects and the shared review count; the run layer's
+  ([workflow_run_tests.rs](../crates/ah-rest-server/src/workflow_run_tests.rs))
+  cover the lowering of every structured node, rounds and carried state,
+  unknown items, `until` and carried values, exhausted repeats and run-wide
+  iteration, concurrency, duration and token budgets (at admission and during
+  execution), the gates, waits on nodes, refusals, preemption, admission
+  (kinds and isolation), stored-row integrity and three-valued expressions;
+  the store's in [workflow_runs.rs](../crates/ah-local-db/src/workflow_runs.rs).
+- [`hosted_script_nodes_run_only_on_executors_with_their_interpreter`](../crates/ah-rest-server/tests/hosted_boot_pg.rs)
+  (GW4) connects two real organization executors whose executions run with
+  different interpreters on their `PATH`; a run's Python and shell script
+  nodes are each dispatched to and run on the executor with their
+  interpreter, a Node.js script node no executor can run is blocked for
+  placement, and a registered command's execution there is given its
+  operation-bound SDK token at dispatch (never in the durable command), with
+  which a run is nested under the run that invoked it — as is a run started
+  by the execution of an operation that token creates.
+- [`hosted_workflow_run_progress_driver_acts_under_rls`](../crates/ah-rest-server/tests/hosted_boot_pg.rs)
+  (GW4) boots the real hosted server over the converged forced-RLS catalog:
+  runs of two organizations (a deadline wait then an event wait, and an event
+  wait) reach `succeeded` with no run read — the background login's run scan
+  and per-organization signed steps — every instance and operation stays in
+  its organization, and one organization's token gets `run_not_found` for the
+  other's run. [`test_workflow_runs_signed_request_role_pg`](../crates/ah-rest-server/tests/support/workflow_runs_signed_request.rs)
+  drives `WorkflowRunStore` through the real hosted request login: racing
+  inserts of one key yield one run, racing `commit_step`s of one revision one
+  winner (and only its instances), the run limit holds under 16 concurrent
+  starts, another organization reads, steps and plants nothing, and the
+  background reader lists only running and blocked runs' scan columns.
+  `migrator_forces_tenant_isolation_on_workflow_runs` and
+  `migrator_forces_tenant_isolation_on_workflow_node_instances`
+  ([platform ah-migrate-hosted migration_pg.rs](../platform/crates/ah-migrate-hosted/tests/migration_pg.rs))
+  pin the converged posture and repair drift;
+  `hosted_server_refuses_drifted_workflow_runs` and
+  `hosted_server_refuses_drifted_workflow_node_instances`
+  ([hosted_rls_boot.rs](../crates/ah-rest-server/tests/hosted_rls_boot.rs))
+  prove the real-hosted boot refuses each drift.
 
 - [`e2e_gw_builder_validation_and_roundtrip`](../crates/ah-rest-server/tests/gw_builder.rs)
   (GW3) boots a real server and runs a TypeScript builder program
@@ -1182,6 +1552,7 @@ GW3 (typed graph builders, validation and canonical serialization):
 ## Related Specifications
 
 - [Trigger Bindings](Trigger-Bindings.md)
+- [Scheduled Tasks](Scheduled-Tasks.md#planned-changes-visually-defined-graph-workflows-and-executive--ceo-trajectory-reviews) — executing visually defined graph workflows with arbitrary gates on a schedule (including the CEO / Executive trajectory review workflow)
 - [Task-Orchestration SDK](Task-Orchestration-SDK.md)
 - [Workflow commands](Workflows.md)
 - [Server-Initiated Workflows](Server-Initiated-Workflows.md)

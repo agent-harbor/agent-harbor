@@ -1,6 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use ah_process_output::ReliableWaitWithOutput;
 use std::{
     collections::BTreeSet,
     error::Error,
@@ -1010,10 +1011,11 @@ fn assert_recorded_children_reaped(
         )?;
         #[cfg(target_os = "windows")]
         {
+            use ah_process_output::ReliableOutput;
             let filter = format!("PID eq {pid}");
             let output = Command::new("tasklist.exe")
                 .args(["/FI", &filter, "/FO", "CSV", "/NH"])
-                .output()?;
+                .reliable_output()?;
             writeln!(
                 log,
                 "tasklist_pid={pid} status={} stdout={} stderr={}",
@@ -1161,12 +1163,12 @@ fn wait_child_bounded(mut child: Child, deadline: Duration) -> Result<Output, Bo
     let started = Instant::now();
     loop {
         if child.try_wait()?.is_some() {
-            return Ok(child.wait_with_output()?);
+            return Ok(child.reliable_wait_with_output()?);
         }
         if started.elapsed() >= deadline {
             let pid = child.id();
             let kill_error = child.kill().err();
-            let output = child.wait_with_output()?;
+            let output = child.reliable_wait_with_output()?;
             return Err(format!(
                 "command child {pid} exceeded {deadline:?}; kill_error={kill_error:?}; stdout={}; stderr={}",
                 String::from_utf8_lossy(&output.stdout),

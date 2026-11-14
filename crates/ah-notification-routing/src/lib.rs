@@ -44,11 +44,14 @@ pub mod drain_endpoint;
 pub mod fan_out_parent;
 pub mod handlers;
 pub mod model;
+pub mod person_answer;
 pub mod publish_await;
+pub mod queue_forward;
 pub mod reaper;
 pub mod request_attention;
 pub mod resolver;
 pub mod router;
+pub mod session_handoff;
 pub mod sink;
 pub mod sinks;
 pub mod state_machine;
@@ -64,19 +67,22 @@ pub use agent_event_pointer::{
 };
 pub use agent_event_queue::{
     AgentEventQueue, BatchClaim, ClaimOutcome, Drained, QueueError, RETRACTED_REPLACED,
-    RETRACTION_SOURCE, ReaderPeek, Retraction, Supersession,
+    RETRACTION_SOURCE, ReaderPeek, Retraction, SESSION_DELETION_SOURCE, Supersession,
 };
 pub use agent_injection::{
     InjectionClaim, InjectionClaimer, InjectionReader, InjectionRoute, PeekFailure, PeekedBatch,
     SessionQueueError, SessionQueueLookup, open_session_queue,
 };
 pub use agent_session_anti_halting::{
-    AntiHaltingChannel, BehaviourOutcome, EVIDENCE_SHOW_COMMAND, LOOP_DETECTED, LadderOutcome,
-    PROCESS_TIMEOUT, ReminderPublished, STALL_CONCLUDED, THINKING_STALL, behaviour_correlation_id,
-    behaviour_event, behaviour_summary, evidence_follow_up, loop_detected_kind,
-    process_timeout_event, process_timeout_kind, process_timeout_summary,
-    register_anti_halting_producer, stall_concluded_event, stall_concluded_kind,
-    stall_concluded_summary, stall_correlation_id, thinking_stall_kind,
+    AntiHaltingChannel, BehaviourOutcome, EVIDENCE_SHOW_COMMAND, InvestigationVerdict,
+    LOOP_DETECTED, LadderOutcome, PROCESS_TIMEOUT, PROXY_SILENCE, ProductionProxySilenceNotifier,
+    ProxySilence, ProxySilenceNotifier, ReminderPublished, STALL_CONCLUDED, SilencePublished,
+    THINKING_STALL, behaviour_correlation_id, behaviour_event, behaviour_summary,
+    evidence_follow_up, investigation_verdict_event, investigation_verdict_summary,
+    loop_detected_kind, process_timeout_event, process_timeout_kind, process_timeout_summary,
+    proxy_silence_correlation_id, proxy_silence_event, proxy_silence_kind, proxy_silence_summary,
+    register_anti_halting_producer, register_proxy_silence_producer, stall_concluded_event,
+    stall_concluded_kind, stall_concluded_summary, stall_correlation_id, thinking_stall_kind,
 };
 pub use agent_session_inbound::{
     AnsweredFeedback, AnsweredNotification, FEEDBACK_RESPONDED, INBOUND_MESSAGE_SOURCE,
@@ -94,13 +100,14 @@ pub use agent_session_presence::{
 pub use agent_session_producers::{
     AgentSessionProgress, ArtifactName, ArtifactNameError, ConfirmationClaim, ConfirmationRefusal,
     ConfirmationWorkspace, ConfirmedArtifact, DEFAULT_SLOW_THRESHOLD, FinishedRun, ISSUE_CONFIRMED,
-    ISSUES_DIR, MILESTONES_DIR, RateLimitWaitGate, ReportedOutcome, ResolvedSlowThreshold, RunStep,
-    RunTally, SESSION_FINISHED, SESSION_SLOW, SLOW_THRESHOLD_ENV, SLOW_THRESHOLD_KEY,
-    SLOW_THRESHOLD_PER_COMMAND_KEY, SlowThresholdInputs, TerminalOutcome, ThresholdError,
-    ThresholdSource, VerifiedConfirmation, VerifiedWithdrawal, WithdrawalRefusal, WorkerVerdict,
-    artifact_path, confirmation_follow_up, confirmation_summary, executive_summary_of,
-    finished_summary, human_duration, issue_confirmed_event, issue_confirmed_kind,
-    one_bounded_line, register_issue_confirmed_producer, register_m3_producers, report_command,
+    ISSUES_DIR, MILESTONES_DIR, OPERATOR_DELETION_SOURCE, OperatorDeletion, RateLimitWaitGate,
+    ReportedOutcome, ResolvedSlowThreshold, RunStep, RunTally, SESSION_FINISHED, SESSION_SLOW,
+    SLOW_THRESHOLD_ENV, SLOW_THRESHOLD_KEY, SLOW_THRESHOLD_PER_COMMAND_KEY, SlowThresholdInputs,
+    TerminalOutcome, ThresholdError, ThresholdSource, VerifiedConfirmation, VerifiedWithdrawal,
+    WithdrawalRefusal, WorkerVerdict, artifact_path, confirmation_follow_up, confirmation_summary,
+    executive_summary_of, finished_summary, human_duration, issue_confirmed_event,
+    issue_confirmed_kind, one_bounded_line, operator_deletion_publisher,
+    register_issue_confirmed_producer, register_m3_producers, report_command,
     resolve_slow_threshold, session_finished_kind, session_slow_kind, slow_summary,
     spawn_announcement, verify_confirmation, verify_withdrawal,
 };
@@ -135,19 +142,31 @@ pub use model::{
     RecipientMatcher, ResponsePayload, RouteId, SinkCapabilities, SinkKind, SourcePatternMatcher,
     TimeWindow, Trust, Urgency,
 };
+pub use person_answer::{
+    ANSWER_BY_EXTRAS_KEY, ANSWER_BY_PERSON, PERSON_ANSWER_EXTRAS_KEY, PersonAnswerError,
+    PersonAnswerVia, PersonCredential, VISUAL_HANDOFF_URL_EXTRAS_KEY, notification_for_sink,
+    person_answer_proof, record_person_answer, redact_person_only_extras, requires_person_answer,
+    scrub_person_answer_secret, verify_person_answer,
+};
 pub use publish_await::{AwaitCancellation, AwaitOutcome, PendingAwaitRegistry};
+pub use queue_forward::{
+    DAEMON_WRITE_BUDGET, ForwardUnavailable, QUEUE_WRITE_PROTOCOL_VERSION, QueueWrite,
+    QueueWriteForwarder, QueueWriteReply, QueueWriteRequest, RefusalKind, execute_queue_write,
+};
 pub use reaper::{DEFAULT_REAPER_INTERVAL, TtlReaper};
 pub use request_attention::{
     AmpaAttentionOpts, AmpaRateLimitOpts, AttentionKind, DesktopAttentionOpts,
     DesktopHandoffUrlResolver, RequestHumanAttentionOpts, SessionTtlGuard, ampa_publish_rate_limit,
     ampa_request_human_attention, build_ampa_new_notification, build_ampa_rate_limit_notification,
     build_new_notification, desktop_request_human_attention, request_human_attention,
+    request_human_attention_via_store,
 };
 pub use resolver::{ResolverError, RouteResolver, match_filter};
 pub use router::{
-    BasicNotificationRouter, DEFAULT_AWAIT_TIMEOUT, LevelTriggeredOutcome, NotificationRouter,
-    ResolvedNotification, RouterError, publish_with, record_level_triggered_response,
-    record_response, retract_siblings,
+    BasicNotificationRouter, DEFAULT_AWAIT_TIMEOUT, DEFAULT_STORE_POLL_INTERVAL,
+    LevelTriggeredOutcome, NotificationRouter, ResolvedNotification, RouterError,
+    await_response_in_store, publish_with, record_level_triggered_response, record_response,
+    retract_open_notification, retract_siblings,
 };
 pub use sink::{Sink, SinkError, SinkRegistry};
 pub use sinks::{

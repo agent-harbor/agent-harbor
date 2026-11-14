@@ -9,6 +9,7 @@
 //! used by operators: session list/show/logs/files/diff/timeline/recording plus
 //! AHR export where the generated recording is available.
 
+use ah_process_output::ReliableOutput;
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -168,7 +169,7 @@ fn run_git(log: &TestLog, cwd: &Path, args: &[&str]) -> Result<String> {
     let output = std::process::Command::new("git")
         .args(args)
         .current_dir(cwd)
-        .output()
+        .reliable_output()
         .with_context(|| format!("run git {}", args.join(" ")))?;
     log_command_output(log, &format!("git {}", args.join(" ")), &output)?;
     if !output.status.success() {
@@ -287,6 +288,7 @@ async fn create_live_review_task(
         origin: None,
         sub_session_launch: None,
         priority: None,
+        allowed_tools: None,
     };
 
     let response = client.create_task(&request).await.context("create live review task")?;

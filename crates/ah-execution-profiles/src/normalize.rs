@@ -134,6 +134,14 @@ pub struct TaskLaunchInput {
     /// fields. Neither a profile field nor launch input proper; carried so a
     /// rebuilt request names what the original named.
     pub execution_profile: Option<LaunchExecutionProfile>,
+    /// The per-task tool allow-list (`CreateTaskRequest::allowed_tools`).
+    ///
+    /// Launch input rather than a profile field, like `llm_provider`: it is
+    /// the dispatcher's statement of what this one launch may do, sent with
+    /// every launch, and a profile cannot widen it. Carried here so a request
+    /// rebuilt from its contract keeps it; dropping it would hand the agent
+    /// every tool of its CLI while the caller believed it had bounded them.
+    pub allowed_tools: Option<Vec<String>>,
 }
 
 /// A launch split into its anonymous profile and caller-owned input.
@@ -233,6 +241,7 @@ pub fn normalize_create_task_request(
         parent_session_id,
         execution_profile,
         priority,
+        allowed_tools,
     } = request;
 
     let mut diagnostics = Vec::new();
@@ -421,6 +430,7 @@ pub fn normalize_create_task_request(
             priority: *priority,
             sub_session_supervisor: supervisor,
             execution_profile: execution_profile.clone(),
+            allowed_tools: allowed_tools.clone(),
         },
     })
 }
@@ -566,6 +576,8 @@ pub fn launch_request(
                 )
             })
             .collect(),
+        question_automation: None,
+        auto_answer_timing: None,
     });
     let extras = profile
         .extras
@@ -644,6 +656,7 @@ pub fn launch_request(
         parent_session_id: input.parent_session_id.clone(),
         execution_profile: input.execution_profile.clone(),
         priority: input.priority,
+        allowed_tools: input.allowed_tools.clone(),
     };
     if diagnostics.is_empty() {
         Ok(request)

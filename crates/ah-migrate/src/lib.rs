@@ -399,12 +399,35 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 4] =
 ///   org's signed tenant transaction. Nothing deletes a row but the cascade
 ///   of its session's deletion, so the request role gets no DELETE. Its text
 ///   key has no sequence.
+/// * `session_prompt_snapshots`: each session's assembled prompt
+///   (Enabled-Practices.md "Prompt assembly"; migration
+///   `20261027000100_session_prompt_snapshots`). `PromptSnapshotStore`
+///   records a snapshot once (`INSERT … ON CONFLICT DO NOTHING`) and reads a
+///   session's, a fork's parent's or a sub-session's parent's back, each in
+///   the owning org's signed tenant transaction: on a hosted server the
+///   dispatch of a session placed on an organization's executor, which runs
+///   on the request login like the operation progress driver's writes. A
+///   snapshot is never rewritten and goes only with its organization, so the
+///   request role gets SELECT and INSERT only. Its text key has no sequence.
+/// * `chat_sessions`, `chat_blind_index`: the session index, the encrypted
+///   entry of every recorded session and its keyed blind-index tokens
+///   (Fleet-Session-Archive.md §4; migration
+///   `20261028000100_chat_history_session_index`). The session index writes
+///   an entry when a recording is appended or finalized and when a search
+///   finds it stale (INSERT, UPDATE; a rebuilt entry first deletes its
+///   tokens), reads entries and tokens to search and excerpt (SELECT), and a
+///   re-import deletes the session's entry with its truncated recording
+///   (DELETE), each in the owning org's signed tenant transaction. The tokens
+///   are inserted and deleted, never updated. Neither text key has a
+///   sequence.
 ///
 /// No worker principal has a consumer, so neither receives authority.
 /// Maintenance keeps its gated SELECT. The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same privileges.
-const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 16] = [
+const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 19] = [
     ("binding_budgets", "SELECT, INSERT, UPDATE, DELETE"),
+    ("chat_blind_index", "SELECT, INSERT, DELETE"),
+    ("chat_sessions", "SELECT, INSERT, UPDATE, DELETE"),
     ("cloud_image_intents", "SELECT"),
     ("conversation_dispatches", "SELECT, INSERT, UPDATE"),
     ("drafts", "SELECT, INSERT, UPDATE, DELETE"),
@@ -423,6 +446,7 @@ const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 16] = [
     ("login_requests", "SELECT, INSERT, UPDATE"),
     ("org_executor_policies", "SELECT"),
     ("policy_decision_log", "SELECT, INSERT"),
+    ("session_prompt_snapshots", "SELECT, INSERT"),
 ];
 
 /// `task_operations`: the durable operations of a task (Graph-Workflows.md,
@@ -505,6 +529,41 @@ const WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT";
 /// (`validate_real_hosted_task_wait_events_posture`) asserts the same.
 const TASK_WAIT_EVENTS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE, DELETE";
 
+/// `workflow_runs`: the durable workflow-graph runs of a task
+/// (Graph-Workflows.md, "Lowering and durable execution"; GW4).
+/// `WorkflowRunStore` (the REST workflow-run handlers, and the operation
+/// progress driver's run pass acting for one organization) inserts a run
+/// exclusively, reads and lists a task's runs, and commits each controller
+/// step by compare-and-swap on the run's revision, each statement in the
+/// owning org's signed tenant transaction. Nothing hosted deletes a run (rows
+/// go with their task through the foreign key's cascade), so the request role
+/// gets no DELETE; the text key has no sequence.
+///
+/// The product background login (`ah_session_delivery_worker`) has one
+/// consumer across organizations, the progress driver's run scan, which only
+/// READS: one SELECT-only policy scoped to that login
+/// ([`ah_local_db::HOSTED_RUN_PROGRESS_POLICY`],
+/// [`ah_local_db::HOSTED_RUN_PROGRESS_POLICY_PREDICATE`]: runs that are
+/// running or blocked) and a column-level SELECT of exactly
+/// [`ah_local_db::HOSTED_BACKGROUND_RUN_COLUMNS`], never the pinned
+/// definition, the asset bundle or the run document. Every write the driver
+/// then makes runs on the request login, signed for the run's organization.
+/// The platform worker gets nothing; maintenance keeps its gated SELECT. The
+/// real-hosted boot check (`validate_real_hosted_workflow_runs_posture`)
+/// asserts the same.
+const WORKFLOW_RUNS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE";
+
+/// `workflow_node_instances`: the node instances a run's controller
+/// materialized (GW4). They are written only in the transaction that commits
+/// their run's step — inserted when materialized, updated as they advance —
+/// in the owning org's signed tenant transaction; nothing hosted deletes one
+/// (rows go with their run through the cascade). No worker principal has a
+/// consumer: the progress driver reads a run's instances with request
+/// authority signed for the run's organization. Maintenance keeps its gated
+/// SELECT. The real-hosted boot check
+/// (`validate_real_hosted_workflow_node_instances_posture`) asserts the same.
+const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE";
+
 /// Product genesis tenant relations that no hosted serving path reads or
 /// writes, so no serving principal gets any authority on them. Each takes the
 /// forced tenant floor (the signed-org `ah_tenant_isolation` policy and the
@@ -562,7 +621,10 @@ const TASK_WAIT_EVENTS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE, DELET
 ///   windows and their history;
 /// * `account_credential_facts`: per-device credential expiry facts;
 /// * `account_limit_collector_state`, `account_limit_sync_cursors`,
-///   `account_limit_sync_devices`: refresh and synchronization bookkeeping.
+///   `account_limit_sync_devices`: refresh and synchronization bookkeeping;
+/// * `account_limit_device_rosters`, `account_limit_device_status`: what a hub
+///   keeps of each device's registry and collector state (migration
+///   `20261031000100_account_limit_hub_view`, milestone AL39).
 ///
 /// Learned prompt-cache lifetime samples (Inbox-Prioritization.md "Sources, in
 /// order of precedence"; migration `20261024000600_cache_gap_samples`), which
@@ -571,6 +633,62 @@ const TASK_WAIT_EVENTS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE, DELET
 ///
 /// * `cache_gap_samples`: (idle gap, hit) pairs per surface and model.
 ///
+/// Direct sessions' origins (Auto-Daemonization.md § AHR streaming upstream;
+/// migration `20261029000100_direct_sessions`), whose registration route is
+/// served by single-user servers only:
+///
+/// * `direct_sessions`: the device each direct session was registered from.
+/// * `session_handles`: the name bindings of sessions (Session-Handles.md);
+///   only SQLite stores claim them until milestone M7 serves them hosted.
+///
+/// The spend ledger (Spend-Circuit-Breakers.md "Database Tables"; migration
+/// `20261107000500_spend_ledger`), which the turn settlement and pre-turn
+/// gate of that plan read and write in the local daemon and on the open
+/// server only:
+///
+/// * `spend_ledger_entries`: one row per settled LLM turn;
+/// * `spend_window_rollups`: per-scope, per-window running totals;
+/// * `spend_budget_overrides`: the audit log of approved top-ups.
+///
+/// Recording summaries (Session-Activity-States.md § "Recording summaries
+/// are kept as recordings are written"; migration
+/// `20261111000100_recording_summaries`), which only a single-user server,
+/// listing sessions from their recordings, keeps:
+///
+/// * `recording_summaries`: each recording's fold and where it stopped.
+///
+/// The Manager's evaluation records (Manager-Agent.md § The evaluation
+/// scheduler, "Across a restart"; migration
+/// `20261112000100_manager_item_evaluations`), which only a server with a
+/// Manager installed keeps, and no real-hosted server installs one yet:
+///
+/// * `manager_item_evaluations`: each waiting item's evaluation record.
+///
+/// The messages agents sent from an agent mailbox (Communication-Channels.md
+/// EML-AREQ1; migration `20261113000100_email_agent_messages`), which only a
+/// server polling a mailbox of its own keeps:
+///
+/// * `email_agent_messages`: each sent message's `Message-ID`, thread and
+///   owner.
+///
+/// The first messages an agent sends to a new address and the addresses a
+/// bounce or complaint suppressed (Communication-Channels.md EML-AREQ2;
+/// migration `20261113000400_email_first_messages`), kept by the same server
+/// and no other:
+///
+/// * `email_outbound_messages`: each first message, waiting on or sent after
+///   its approval request.
+/// * `email_suppressions`: the addresses an organization no longer writes to.
+///
+/// Write-gated connector proposals (Department-SaaS-Connectors.md § Approval
+/// Proposals, "The proposal store is what runs"; migration
+/// `20261113000900_connector_proposals`), a single-operator feature: a
+/// multi-tenant server answers `404` on every proposal route, so no hosted
+/// path reads or writes them:
+///
+/// * `connector_proposals`: each held call, its decision and its effect state;
+/// * `connector_proposal_effects`: the effect log, one row per execution claim.
+///
 /// The feed log itself, `workspace_feed_events`, has hosted writers and is
 /// converged separately (see [`WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES`]),
 /// as are the commit sweep's own tables (see
@@ -578,7 +696,7 @@ const TASK_WAIT_EVENTS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE, DELET
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 18] = [
+const UNSERVED_TENANT_TABLES: [&str; 32] = [
     "agents",
     "runtimes",
     "operations",
@@ -596,7 +714,21 @@ const UNSERVED_TENANT_TABLES: [&str; 18] = [
     "account_limit_collector_state",
     "account_limit_sync_cursors",
     "account_limit_sync_devices",
+    "account_limit_device_rosters",
+    "account_limit_device_status",
     "cache_gap_samples",
+    "direct_sessions",
+    "spend_ledger_entries",
+    "spend_window_rollups",
+    "spend_budget_overrides",
+    "session_handles",
+    "recording_summaries",
+    "manager_item_evaluations",
+    "email_agent_messages",
+    "email_outbound_messages",
+    "email_suppressions",
+    "connector_proposals",
+    "connector_proposal_effects",
 ];
 
 /// The workspace feed's commit sweep (Coordinator-Agent.md "What it is fed";
@@ -637,8 +769,11 @@ const WORKSPACE_FEED_SWEEP_PRIVILEGES: [(&str, &str); 2] = [
 /// The [`UNSERVED_TENANT_TABLES`] whose `id` is drawn from an owned serial
 /// sequence. Nothing hosted inserts into them, so convergence strips every
 /// non-owner grantee from the sequence, including the request USAGE/SELECT
-/// the platform's schema-wide pass grants.
-const UNSERVED_TENANT_ID_SEQUENCE_TABLES: [&str; 2] = ["agents", "runtimes"];
+/// the platform's schema-wide pass grants. `session_handles` (a `bigserial`
+/// id, migration `20261107000300_session_handles`) is one of them: without it
+/// the request role kept USAGE on `session_handles_id_seq` and the hosted
+/// boot check refused every hosted server.
+const UNSERVED_TENANT_ID_SEQUENCE_TABLES: [&str; 3] = ["agents", "runtimes", "session_handles"];
 
 /// Request-role privileges on `share_grants` (Session-Sharing permalink
 /// capability grants). `ShareGrantStore` mints (INSERT), lists and checks
@@ -1021,6 +1156,130 @@ fn product_login_role_sql(
     )
 }
 
+/// SQL converging the hosted badge service role
+/// (`specs/Hosted-Tenant-Isolation.md`, class B;
+/// [`ah_local_db::hosted_badge_service_role`]).
+///
+/// The role is NOLOGIN and NOINHERIT with every privileged attribute
+/// disabled, and its memberships are owned completely: it has no parent
+/// role, and its only member is the request role, through an edge with SET
+/// but neither INHERIT nor ADMIN. So the request login holds none of the
+/// badge role's privileges until a statement path assumes it explicitly with
+/// `SET ROLE` (the badge service's own pool,
+/// [`ah_local_db::connect_badge_service_pool`]); every other request
+/// statement gets "permission denied" on the badge relations. As for the
+/// product logins ([`product_login_role_sql`]), an existing role with a
+/// privileged bit is refused before any membership changes, and PostgreSQL
+/// 16's implicit creator edge (ADMIN only, granted by a bootstrap superuser)
+/// is the one other member edge left in place.
+///
+/// `role_name` is the bare name; `role` and `request` are quoted identifiers.
+fn badge_service_role_sql(role_name: &str, role: &str, request: &str) -> String {
+    format!(
+        "DO $ah_badge_role$ \
+         DECLARE related_role name; role_is_safe boolean; \
+         BEGIN \
+           IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles \
+                          WHERE rolname = '{role_name}') THEN \
+             CREATE ROLE {role} NOLOGIN NOSUPERUSER NOCREATEDB \
+               NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS; \
+           END IF; \
+           SELECT NOT rolsuper AND NOT rolcreatedb AND NOT rolcreaterole \
+                    AND NOT rolreplication AND NOT rolbypassrls \
+             INTO role_is_safe \
+             FROM pg_catalog.pg_roles \
+             WHERE rolname = '{role_name}'; \
+           IF role_is_safe IS DISTINCT FROM TRUE THEN \
+             RAISE EXCEPTION 'unsafe badge service role' \
+               USING ERRCODE = '42501'; \
+           END IF; \
+           FOR related_role IN \
+             SELECT parent.rolname FROM pg_catalog.pg_auth_members membership \
+             JOIN pg_catalog.pg_roles parent ON parent.oid = membership.roleid \
+             WHERE membership.member = '{role}'::regrole \
+           LOOP \
+             EXECUTE pg_catalog.format( \
+               'REVOKE %I FROM {role}', related_role); \
+           END LOOP; \
+           FOR related_role IN \
+             SELECT member.rolname FROM pg_catalog.pg_auth_members membership \
+             JOIN pg_catalog.pg_roles member ON member.oid = membership.member \
+             JOIN pg_catalog.pg_roles grantor ON grantor.oid = membership.grantor \
+             WHERE membership.roleid = '{role}'::regrole \
+               AND NOT (membership.admin_option \
+                        AND NOT membership.inherit_option \
+                        AND NOT membership.set_option \
+                        AND grantor.rolsuper) \
+           LOOP \
+             EXECUTE pg_catalog.format( \
+               'REVOKE {role} FROM %I', related_role); \
+           END LOOP; \
+         END $ah_badge_role$; \
+         ALTER ROLE {role} NOLOGIN NOINHERIT; \
+         GRANT {role} TO {request} WITH ADMIN FALSE, INHERIT FALSE, SET TRUE"
+    )
+}
+
+/// Converge the badge relations ([`ah_local_db::HOSTED_BADGE_RELATIONS`],
+/// `specs/Hosted-Tenant-Isolation.md` class B): user-scoped data that crosses
+/// tenants (one user's badge spans every organization they work in) and that
+/// only the badge service reads or writes.
+///
+/// Each relation takes the forced floor of its scope (the tenant floor on
+/// `org_id` for the ledger and the organization opt-out, the user floor for
+/// the settings and the materialized rollups), which revokes every grant the
+/// platform's schema-wide request grant gave, so the request role holds
+/// nothing at all. The badge service role then gets one constant-`true`
+/// policy scoped to it, `ah_badge_service`, and exactly its table
+/// privileges; maintenance keeps its gated SELECT. As for the executor
+/// gateway, the badge role has no EXECUTE on `current_org_id()` or
+/// `current_user_id()`: PostgreSQL folds `floor_predicate OR true` before
+/// execution, so the PUBLIC floor's call is never initialised for it, and a
+/// non-constant badge policy would fail every badge statement.
+///
+/// `schema`, `security_schema`, `maintenance` and `badge` must already be
+/// quoted identifiers.
+async fn converge_badge_service(
+    connection: &mut sqlx::PgConnection,
+    schema: &str,
+    security_schema: &str,
+    maintenance: &str,
+    badge: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(&format!("GRANT USAGE ON SCHEMA {schema} TO {badge}"))
+        .execute(&mut *connection)
+        .await?;
+    for relation in ah_local_db::HOSTED_BADGE_RELATIONS {
+        let table = format!("{schema}.\"{}\"", relation.table);
+        match relation.scope {
+            ah_local_db::HostedBadgeScope::Org => {
+                converge_forced_tenant_isolation(
+                    connection,
+                    &table,
+                    "org_id",
+                    security_schema,
+                    maintenance,
+                )
+                .await?;
+            }
+            ah_local_db::HostedBadgeScope::User => {
+                converge_forced_user_isolation(connection, &table, security_schema, maintenance)
+                    .await?;
+            }
+        }
+        sqlx::raw_sql(&format!(
+            "CREATE POLICY {policy} ON {table} TO {badge} USING (true) WITH CHECK (true); \
+             GRANT {privileges} ON TABLE {table} TO {badge}; \
+             GRANT SELECT ON TABLE {table} TO {maintenance}",
+            policy = ah_local_db::HOSTED_BADGE_SERVICE_POLICY,
+            privileges = relation.service_privileges,
+        ))
+        .execute(&mut *connection)
+        .await?;
+    }
+    Ok(())
+}
+
 /// Converge one product-owned tenant relation to the common hosted tenant
 /// floor: the complete direct ACL revoked, RLS enabled and FORCED, every
 /// existing policy dropped, then exactly the signed-org `ah_tenant_isolation`
@@ -1325,7 +1584,11 @@ struct RequestDefiner<'a> {
 /// VOLATILE PL/pgSQL resource-ledger clearing function) with a pinned
 /// `search_path`, owned by the NOLOGIN schema owner,
 /// EXECUTE revoked from PUBLIC and every other grantee and granted only to the
-/// request role. This mirrors the platform's `invitation_by_token` resolver.
+/// `request` role passed in: the request role for every product resolver but
+/// the gateway's session-placement predicate
+/// ([`ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_FUNCTION`]), which only the
+/// executor-gateway login executes. This mirrors the platform's
+/// `invitation_by_token` resolver.
 ///
 /// Convergence owns every routine of that name in `schema`: it drops them all
 /// (a stale overload, a non-definer variant, a changed body or search path)
@@ -1605,6 +1868,14 @@ async fn converge_org_resource_ledger_clear(
 /// * the presence resolver
 ///   [`ah_local_db::HOSTED_EXECUTOR_GATEWAY_PRESENCE_FUNCTION`], through
 ///   which a signed request reads its own organization's gateway rows.
+/// * the session-placement predicate
+///   [`ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_FUNCTION`], executable
+///   by the gateway alone, through which it learns whether a session is live
+///   on the executor asking for its recording-upload token. Its owner reads
+///   the platform-registered `hosted_executor_assignments` through the
+///   owner-only [`ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_POLICY`],
+///   which this convergence owns beside the platform's policies there; the
+///   gateway holds nothing on that relation.
 ///
 /// Every gateway policy is `USING (true)` (and `WITH CHECK (true)` where it
 /// applies to writes), and must stay constant. The gateway is deliberately
@@ -1751,6 +2022,39 @@ async fn converge_executor_gateway_control_plane(
             volatility: "STABLE",
         },
     )
+    .await?;
+
+    // The gateway's session-placement predicate (recording-upload tokens):
+    // its owner reads `hosted_executor_assignments`, a platform-registered
+    // relation, through an owner-only SELECT policy of its own, which this
+    // convergence owns; the gateway gets EXECUTE on the predicate and nothing
+    // on the relation.
+    let assignments = format!("{schema}.\"hosted_executor_assignments\"");
+    sqlx::raw_sql(&format!(
+        "DROP POLICY IF EXISTS {placement_policy} ON {assignments}; \
+         CREATE POLICY {placement_policy} ON {assignments} \
+           FOR SELECT TO {owner} USING (true); \
+         GRANT SELECT ON TABLE {assignments} TO {owner}",
+        placement_policy = ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_POLICY,
+    ))
+    .execute(&mut *connection)
+    .await?;
+    converge_request_definer(
+        connection,
+        schema,
+        owner,
+        gateway,
+        &RequestDefiner {
+            name: ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_FUNCTION,
+            parameters: ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_ARGUMENTS,
+            argument_types: ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_ARGUMENT_TYPES,
+            result: ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_RESULT,
+            search_path: ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_SEARCH_PATH,
+            body: ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_BODY,
+            language: "sql",
+            volatility: "STABLE",
+        },
+    )
     .await
 }
 
@@ -1786,6 +2090,10 @@ async fn converge_session_delivery_policy(
         .map_err(|error| platform_migration_failure(IDENTIFIERS, error))?;
     let maintenance = quote_ident(&names.maintenance)
         .map_err(|error| platform_migration_failure(IDENTIFIERS, error))?;
+    let badge_name = ah_local_db::hosted_badge_service_role(&names.request)
+        .map_err(|error| platform_migration_failure(IDENTIFIERS, error))?;
+    let badge =
+        quote_ident(&badge_name).map_err(|error| platform_migration_failure(IDENTIFIERS, error))?;
     let table = format!("{schema}.\"session_delivery_operations\"");
 
     let connect_options = PgConnectOptions::from_str(migration_database_url)
@@ -1900,6 +2208,12 @@ async fn converge_session_delivery_policy(
                 ))
                 .execute(transaction.as_mut())
                 .await?;
+                // The badge service role (class B): NOLOGIN, assumed by the
+                // request login only through an explicit SET ROLE. Its
+                // privileges are converged below by `converge_badge_service`.
+                sqlx::raw_sql(&badge_service_role_sql(&badge_name, &badge, &request))
+                    .execute(transaction.as_mut())
+                    .await?;
 
                 // PostgreSQL policy expressions require schema USAGE when they
                 // are parsed. The platform deliberately revoked it from the
@@ -2027,6 +2341,55 @@ async fn converge_session_delivery_policy(
                     "GRANT {TASK_WAIT_EVENTS_REQUEST_PRIVILEGES} ON TABLE {task_wait_events} \
                        TO {request}; \
                      GRANT SELECT ON TABLE {task_wait_events} TO {maintenance}"
+                ))
+                .execute(transaction.as_mut())
+                .await?;
+
+                // Workflow runs: request traffic owns them in signed org
+                // transactions — the progress driver's run steps included —
+                // and the background login only lists the runs with work left,
+                // SELECT only, through one named policy and a column-level
+                // grant. See `WORKFLOW_RUNS_REQUEST_PRIVILEGES`.
+                let workflow_runs = format!("{schema}.\"workflow_runs\"");
+                converge_forced_tenant_isolation(
+                    transaction.as_mut(),
+                    &workflow_runs,
+                    "org_id",
+                    &security_schema,
+                    &maintenance,
+                )
+                .await?;
+                sqlx::raw_sql(&format!(
+                    "CREATE POLICY {run_policy} ON {workflow_runs} \
+                       FOR SELECT TO {delivery_worker} USING ({run_predicate}); \
+                     GRANT {WORKFLOW_RUNS_REQUEST_PRIVILEGES} ON TABLE {workflow_runs} \
+                       TO {request}; \
+                     GRANT SELECT ({run_columns}) ON TABLE {workflow_runs} \
+                       TO {delivery_worker}; \
+                     GRANT SELECT ON TABLE {workflow_runs} TO {maintenance}",
+                    run_columns = ah_local_db::HOSTED_BACKGROUND_RUN_COLUMNS.join(", "),
+                    run_policy = ah_local_db::HOSTED_RUN_PROGRESS_POLICY,
+                    run_predicate = ah_local_db::HOSTED_RUN_PROGRESS_POLICY_PREDICATE,
+                ))
+                .execute(transaction.as_mut())
+                .await?;
+
+                // Node instances: written only with their run's step, in
+                // signed org transactions; no worker reaches them. See
+                // `WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES`.
+                let node_instances = format!("{schema}.\"workflow_node_instances\"");
+                converge_forced_tenant_isolation(
+                    transaction.as_mut(),
+                    &node_instances,
+                    "org_id",
+                    &security_schema,
+                    &maintenance,
+                )
+                .await?;
+                sqlx::raw_sql(&format!(
+                    "GRANT {WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES} ON TABLE {node_instances} \
+                       TO {request}; \
+                     GRANT SELECT ON TABLE {node_instances} TO {maintenance}"
                 ))
                 .execute(transaction.as_mut())
                 .await?;
@@ -2330,6 +2693,17 @@ async fn converge_session_delivery_policy(
                     &security_schema,
                     &request,
                     &maintenance,
+                )
+                .await?;
+
+                // The public telemetry badge relations (class B): only the
+                // badge service role reaches them.
+                converge_badge_service(
+                    transaction.as_mut(),
+                    &schema,
+                    &security_schema,
+                    &maintenance,
+                    &badge,
                 )
                 .await?;
 

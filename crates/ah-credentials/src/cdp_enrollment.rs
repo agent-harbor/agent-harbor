@@ -152,6 +152,7 @@ impl ChromiumLaunch {
         })
     }
 
+    #[cfg(any(unix, test))]
     fn args(&self) -> Vec<String> {
         let mut args = vec![
             "--remote-debugging-pipe".to_string(),
@@ -347,6 +348,7 @@ impl CdpBrowser {
         ))
     }
 
+    #[cfg(unix)]
     fn attach_to_page(&self) -> Result<String> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -776,6 +778,7 @@ impl Drop for CdpBrowser {
 }
 
 /// Split the browser's output into NUL-delimited messages until EOF.
+#[cfg(unix)]
 fn read_messages(mut reader: std::io::PipeReader, tx: std::sync::mpsc::Sender<RawMessage>) {
     use std::io::Read;
 
@@ -1202,6 +1205,12 @@ mod tests {
         assert!(args.contains(&"--remote-debugging-pipe".to_string()));
         assert!(args.contains(&"--headless=new".to_string()));
         assert!(args.contains(&"--password-store=basic".to_string()));
+        // On macOS the enrollment browser reads its Safe Storage key from the
+        // login Keychain like any Chromium, so it can read the cookies of a
+        // profile a real Chromium signed in there. A mock keychain would
+        // leave it signed out of such a profile; tests that must keep the
+        // Keychain out add the switch through `extra_args`.
+        assert!(!args.contains(&"--use-mock-keychain".to_string()));
         assert!(!args.iter().any(|a| a.starts_with("--remote-debugging-port")));
         let headed = ChromiumLaunch::new("/bin/chromium", "/tmp/profile", BrowserWindow::Headed);
         assert!(!headed.args().iter().any(|a| a.starts_with("--headless")));

@@ -11,7 +11,7 @@ Agent Harbor connects executors (workstations, build servers, and cloud VMs) to 
 
 <Callout type="info">
   **Workstations & Personal Machines Use `ah login`:** For laptops, desktops, and developer VMs, you
-  do **not** need to configure certificates or run `ah enroll` manually. On first use, launching
+  do **not** need to configure certificates or enroll the machine by hand. On first use, launching
   `ah` (or the Desktop App) runs the onboarding wizard, which executes `ah login`, pulls down your
   existing synced credentials, and **automatically enlists your machine as an executor in your
   account**.
@@ -35,17 +35,25 @@ Once logged in, your machine immediately appears in `ah executors list`, the Web
 
 ---
 
-## 2. Headless Server Enrolment (`ah executors mint-token` & `ah enroll`)
+## 2. Headless Server Enrolment (`ah executors mint-token` & unattended `ah login`)
 
-For unattended build servers or CI runners that are shared across a team and do not use an interactive user login, mint a single-use bootstrap token from any logged-in workstation:
+For unattended build servers or CI runners that are shared across a team and do not use an interactive user login, mint a single-use bootstrap token from any logged-in workstation, then enroll the server with the **unattended form** of `ah login`. That form signs nobody in: it writes an operator enrollment, which stays connected whoever is or is not signed in on the host.
 
 ```bash
-# On your workstation: mint a short-lived token with capability labels
-ah executors mint-token --name build-linux-01 --labels os=linux,arch=x86_64,gpu=rtx4090
+# On your workstation: mint a short-lived, single-use token for the server.
+# It prints the token, the fleet URL and the executor id.
+ah executors mint-token --server <server-name> --executor-id build-linux-01
 
-# On the headless server: enroll and install the system service
-sudo ah enroll install --token <enrolment-token> --server https://agent-harbor.com
+# On the headless server: start the enrollment service, then enroll with the
+# token, read from a file so it never appears in a process listing
+sudo ah login service enable
+sudo ah login --server https://agent-harbor.com --fleet-url <fleet-url> \
+  --bootstrap-token-file /run/secrets/ah-bootstrap-token --enrollment build-linux-01
 ```
+
+Add `--unless-enrolled` to run the same command at every boot: once the host holds an identity, later runs leave it untouched.
+
+Manage the host's enrollments with `ah login list`, `ah login status`, `ah login pause <name>`, `ah login resume <name>` and `ah login set-default <name>`. `ah logout --enrollment <name>` removes one and wipes its identity.
 
 ---
 
@@ -65,12 +73,11 @@ For self-hosted enterprise clusters that manage machine identities through exist
 Use existing X.509 certificates from your organization's PKI:
 
 ```bash
-ah agent enroll \
-  --remote-server https://access-point.example.com:4433 \
-  --identity files \
-  --cert /etc/ah/executor.pem \
-  --key /etc/ah/executor-key.pem \
-  --ca /etc/ah/ca.pem
+sudo ah login \
+  --server https://access-point.example.com \
+  --identity-provider files \
+  --identity-cert /etc/ah/executor.pem \
+  --identity-key /etc/ah/executor-key.pem
 ```
 
 See [Files Provider Guide](./enrollment-files) for certificate generation instructions.
@@ -80,11 +87,10 @@ See [Files Provider Guide](./enrollment-files) for certificate generation instru
 Use SPIRE for automatic SVID provisioning and rotation:
 
 ```bash
-ah agent enroll \
-  --remote-server https://access-point.example.com:4433 \
-  --identity spiffe \
-  --spiffe-socket /run/spire/agent.sock \
-  --expected-server-id spiffe://example.org/ah/serve
+sudo ah login \
+  --server https://access-point.example.com \
+  --identity-provider spiffe \
+  --identity-spiffe-socket /run/spire/agent.sock
 ```
 
 See [SPIFFE Deployment Guide](./enrollment-spiffe) for SPIRE setup.
@@ -94,11 +100,13 @@ See [SPIFFE Deployment Guide](./enrollment-spiffe) for SPIRE setup.
 Use HashiCorp Vault PKI secrets engine:
 
 ```bash
-ah agent enroll \
-  --remote-server https://access-point.example.com:4433 \
-  --identity vault \
-  --vault-addr https://vault.example.com:8200 \
-  --vault-pki-path pki_int/issue/executor
+sudo ah login \
+  --server https://access-point.example.com \
+  --identity-provider vault \
+  --identity-vault-addr https://vault.example.com:8200 \
+  --identity-vault-mount pki_int \
+  --identity-vault-role executor \
+  --identity-vault-token <vault-token>
 ```
 
 See [Vault Integration Guide](./enrollment-vault) for Vault PKI configuration.

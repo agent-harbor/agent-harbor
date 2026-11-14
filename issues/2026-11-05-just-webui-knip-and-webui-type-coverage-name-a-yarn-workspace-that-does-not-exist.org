@@ -1,0 +1,40 @@
+#+TITLE: =just webui-knip= and =just webui-type-coverage= run =yarn workspace shared=, but the workspace has been named =@agent-harbor/webui-shared= since 2026-05-14, so the shared half of both recipes always fails
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-05
+  :observed_in: agent-harbor @ origin/agents 8121f097069 (Justfile lines 4164 and 4169), yarn from the repo's nix dev shell
+  :area: Justfile (=webui-knip=, =webui-type-coverage=); webui/shared/package.json
+  :END:
+
+  =webui/shared/package.json= declares =name: "@agent-harbor/webui-shared"=
+  (renamed in a2396edbf45, 2026-05-14). The recipes still call
+  =yarn workspace shared run knip= and =yarn workspace shared run type-coverage=
+  (introduced when the workspace was still called =shared=). Yarn answers
+  =Usage Error: Workspace 'shared' not found= and lists the real names, so each
+  recipe fails after the =ah-webui-ssr-sidecar= half has run, and nobody gets
+  a knip or type-coverage result for =webui/shared=.
+
+* Observed
+
+  Both recipes fail on their =shared= half with "Workspace 'shared' not found".
+
+* Expected
+
+  Not specified. Proposed: the recipes name the workspace by its current name,
+  =yarn workspace @agent-harbor/webui-shared run knip= and
+  =... run type-coverage=. A CI or pre-commit step that runs either recipe
+  would then actually cover =webui/shared=.
+
+* Evidence
+
+  - =yarn workspace shared run knip= in the dev shell lists the workspaces
+    (=@agent-harbor/agent-harbor.com=, =@agent-harbor/embed=, ...) instead of
+    running knip. =webui/shared/package.json= has the =knip= (line 81) and
+    =type-coverage= (line 84) scripts.
+  - Found while reviewing Workspace-Templates M6; not caused by it.
+
+* Related
+
+  - milestones/2026-10-22-Workspace-Templates-and-Org-Chart.milestones.org (M6 results record the failure).

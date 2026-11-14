@@ -55,17 +55,24 @@ OPTIONS
 ah milestone check [FILE] [OPTIONS]
 
 DESCRIPTION
-  Verify milestone file integrity and completion gates. Runs three automated
+  Verify milestone file integrity and completion gates. Runs four automated
   checks in sequence:
   1. Structural lint (delegates to `ah lint`)
   2. Completed milestones have all deliverable checkboxes checked
   3. Verification criteria for completed milestones are met
+  4. Completed milestones satisfy the per-entry specification approval policy
 
   Auto-discovers the milestone file if FILE is omitted (searches for
   *.milestones.org in the repository).
 
 OPTIONS
   --run-tests           Also run tests referenced by verification criteria
+
+                        NOT IMPLEMENTED: `--diff-base <REV>` (compare the
+                        milestone's review record with `git diff <REV>..HEAD`;
+                        see Milestones-Files.md "What the gates enforce"). It
+                        is planned (☐); the per-entry approval gate does not
+                        depend on it.
 
 EXIT CODES
   0   All gates pass
@@ -76,6 +83,12 @@ EXAMPLES
   ah milestone check specs/MVP.milestones.org --run-tests
 ```
 
+The approval policy comes from the normal layered configuration, including the
+explicit global `--config` file. The per-entry contract in
+[Milestones-Files.md](../../ah-lib/specs/Milestones-Files.md#review-record)
+applies to completed milestones during `check`; pending entries in planned or
+in-progress milestones remain legal.
+
 ### ah milestone complete
 
 ```text
@@ -85,7 +98,8 @@ DESCRIPTION
   Close a milestone through the enforced integrity + completion gate. This is a
   check-then-close operation: it runs `ah lint` plus the same gates as
   `ah milestone check` (structural integrity, all deliverables `[x]`,
-  verification criteria satisfied) and ONLY if every gate passes does it flip the
+  verification criteria and per-entry specification approval satisfied) and
+  ONLY if every gate passes does it flip the
   milestone's `:status:` to `completed`. If any gate fails it exits non-zero,
   prints the failing gate, and leaves `:status:` unchanged.
 
@@ -105,6 +119,12 @@ OPTIONS
   --run-tests           Also run tests referenced by verification criteria before
                         closing (recommended in CI / autonomous runs)
 
+                        NOT IMPLEMENTED: `--diff-base <REV>` (also require the
+                        milestone's review record to match
+                        `git diff <REV>..HEAD`). It is planned (☐); every loop
+                        will pass the base recorded with `milestone_started`.
+                        Per-entry approval is enforced without it.
+
 EXIT CODES
   0   All gates passed; milestone status set to `completed`
   1   One or more gates failed; status left unchanged
@@ -114,10 +134,15 @@ EXAMPLES
   ah milestone complete M2 specs/MVP.milestones.org --run-tests
 ```
 
+Completion checks the target milestone's records, including an already completed
+target. It uses the same layered approval policy as `check` and
+`ah review milestone`; other milestones' pending entries and M0/FM0 checkboxes do
+not approve or block the target's specification changes.
+
 When the gate flips the status it also announces the milestone boundary on the agent
 notification channel: one `workflow.milestone_landed` into the queue of the session that
-launched the workflow (resolved like every producer's recipient — `AH_SUPERVISOR_SESSION_ID`,
-then `AH_SESSION_ID`, then a detached run's own session), naming the milestone id, the
+launched the workflow (resolved like every producer's recipient — `AH_NOTIFY_SESSION_ID`
+(deprecated alias `AH_SUPERVISOR_SESSION_ID`), then `AH_SESSION_ID`, then a detached run's own session), naming the milestone id, the
 plan file's name and `ah milestone status <plan>` as its `follow_up`. A refused gate, a
 milestone that was already completed, and a run with no session to tell publish nothing.
 `ah review milestone` is the same gate and announces the same way

@@ -187,10 +187,11 @@ use std::time::{Duration, Instant, SystemTime};
 use ah_command_trace_proto::{Request, UNATTRIBUTED_COMMAND_ID};
 // What a command is: the selection shared with the command-trace shim, which
 // applies it at spawn time for the takeover transport.
+use ah_command_trace_proto::command_selection::env_value;
 pub use ah_command_trace_proto::command_selection::invokes_shell_command;
-use ah_command_trace_proto::command_selection::{
-    agent_internal_shell, env_value, is_package_script, is_shell_image,
-};
+
+pub(crate) use super::command_placement::StartMarks;
+use super::command_placement::{CommandPlacement, Placement, TracedStart};
 use ah_command_trace_server::anti_halting::{
     AntiHaltingConfig, AntiHaltingEvent, AntiHaltingMonitor, BehaviourEventForwarder,
     BroadcastEventEmitter, CommandLaunch, EventEmitter, ForegroundDeliveryCapability, HangAction,
@@ -226,13 +227,6 @@ pub const TAKEOVER_VERIFIED_HARNESSES: &[&str] =
 /// are dropped (and the drop is logged once).
 const MAX_QUEUED_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 
-/// The most processes tracked as members of one command's tree.
-const MAX_TREE_MEMBERS: usize = 4096;
-
-/// The most parent links remembered from `CommandStart`s (a cache in front of
-/// inspecting the process).
-const MAX_REMEMBERED_PARENTS: usize = 4096;
-
 /// The most stall incidents open (concluded, not yet confirmed) at once.
 const MAX_OPEN_INCIDENTS: usize = 64;
 
@@ -250,14 +244,6 @@ const CHANNEL_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// would race that message and lose the exit status.
 const GONE_GRACE: Duration = Duration::from_secs(1);
 
-/// The most processes remembered as agent-side (the agent and its launch
-/// plumbing, and what agent-side shells run): a handful per session.
-const MAX_AGENT_SIDE: usize = 4096;
-
-/// How far up from a marked agent the launch chain is followed to the agent
-/// host.
-const MAX_LAUNCH_HOPS: usize = 64;
-
 /// The most standard-output bytes held while deciding whether a command
 /// speaks a protocol ([`speaks_protocol`]): its first line.
 const MAX_PROTOCOL_PROBE_BYTES: usize = 64 * 1024;
@@ -271,15 +257,6 @@ const MAX_PENDING_LAUNCHES: usize = 64;
 
 /// How long a background-launch report waits for its command's start.
 const PENDING_LAUNCH_TTL: Duration = Duration::from_secs(120);
-
-/// The argument the recorder's command supervisor is re-executed with
-/// (`ah_proc_contain::command_supervisor::ARGUMENT`): the supervisor stands
-/// between the recorder and the recorded command on Unix.
-#[cfg(unix)]
-const COMMAND_SUPERVISOR_ARGUMENT: Option<&str> =
-    Some(ah_proc_contain::command_supervisor::ARGUMENT);
-#[cfg(not(unix))]
-const COMMAND_SUPERVISOR_ARGUMENT: Option<&str> = None;
 
 /// The seam the live monitor drives to perform an `auto_background` takeover.
 ///
@@ -390,6 +367,9 @@ pub struct LiveAntiHaltingSetup {
     clock: Option<Arc<dyn MonitorClock>>,
     takeover: Option<Arc<dyn CommandTakeover>>,
     takeover_harness: Option<&'static str>,
+    /// Where the monitor publishes its open stall incidents, for a reader in
+    /// the same process ([`OpenStallIncidents`]).
+    open_incidents: OpenStallIncidents,
 }
 
 impl std::fmt::Debug for LiveAntiHaltingSetup {
@@ -409,6 +389,7 @@ impl std::fmt::Debug for LiveAntiHaltingSetup {
             .field("clock", &self.clock)
             .field("takeover", &self.takeover.is_some())
             .field("takeover_harness", &self.takeover_harness)
+            .field("open_incidents", &self.open_incidents.snapshot().len())
             .finish()
     }
 }
@@ -432,7 +413,19 @@ impl LiveAntiHaltingSetup {
             clock: None,
             takeover: None,
             takeover_harness: None,
+            open_incidents: OpenStallIncidents::default(),
         }
+    }
+
+    /// The monitor's open stall incidents, readable while it runs.
+    ///
+    /// Held by whoever owns the session (the recorder), so a session-silence
+    /// incident can link to a hang the monitor already diagnosed instead of
+    /// raising a second alarm for it (`specs/Halt-Discovery.md` § "Session
+    /// silence detection").
+    #[must_use]
+    pub fn open_incidents(&self) -> OpenStallIncidents {
+        self.open_incidents.clone()
     }
 
     /// Install the [`CommandTakeover`] transport the monitor drives for an
@@ -539,6 +532,18 @@ impl LiveAntiHaltingSetup {
     ) -> Self {
         self.session_events = Some(events);
         self
+    }
+
+    /// The session id and recorded-event sender this setup records with, for
+    /// another observer of the same session's commands that records session
+    /// events too (the bridge's badge attribution,
+    /// [`super::CommandTraceBridgeConfig::with_badge_attribution`]). `None`
+    /// when the setup records no session events.
+    #[must_use]
+    pub fn session_event_sink(
+        &self,
+    ) -> Option<(String, mpsc::UnboundedSender<RecordedSessionEvent>)> {
+        self.session_events.clone().map(|events| (self.session_id.clone(), events))
     }
 
     /// The process hosting the agent — the recorder. A shell that is the
@@ -954,7 +959,6 @@ struct LiveCommand {
     /// The process's start time when monitoring began (its identity across
     /// pid reuse), when it could be read.
     started_at: Option<SystemTime>,
-    members: Vec<u32>,
     /// When a check first found the process gone ([`GONE_GRACE`]).
     gone_since: Option<Instant>,
     /// The command tree's first standard-output bytes, until it is decided
@@ -977,62 +981,6 @@ struct LiveCommand {
     delivery: Option<ResolvedDelivery>,
 }
 
-/// A process known to be the agent: the agent's own runtime, the plumbing
-/// that launches it, and what it runs that is not a command.
-#[derive(Debug, Clone, Copy, Default)]
-struct AgentSide {
-    /// Its (latest) image is a shell.
-    shell: bool,
-    /// Agent-side only because an agent-side process started it and it is
-    /// not a command string — which a **forked** process is until it
-    /// executes its program: the shim in the forked child reports it with
-    /// its parent's own argument vector first. When it then executes a
-    /// command string, it is a command after all.
-    by_parentage: bool,
-    /// One of the agent's internal shells ([`StartMarks::internal`]: a hook,
-    /// a shell-environment snapshot, a helper's package script) or started
-    /// inside one: nothing in it is a command.
-    internal: bool,
-}
-
-impl AgentSide {
-    /// The agent itself or its launch plumbing.
-    fn launcher(shell: bool) -> Self {
-        Self {
-            shell,
-            ..Self::default()
-        }
-    }
-}
-
-/// What a process's start says about it beyond its image: read from its
-/// environment (and, for the agent's internal shells, its argument vector)
-/// when the start is reported.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct StartMarks {
-    /// An Agent Harbor launcher marked this process as the agent or its
-    /// launch wrapper (`ah_command_trace_proto::is_launched_agent`).
-    launched_agent: bool,
-    /// Why, if it is a shell the agent runs for itself rather than a command
-    /// it waits on ([`agent_internal_shell`]).
-    internal: Option<&'static str>,
-    /// A package runner's script ([`is_package_script`]): launch plumbing.
-    package_script: bool,
-    /// The agent (and its version) the process's environment says ran it.
-    reported_agent: Option<ReportedAgent>,
-}
-
-impl StartMarks {
-    fn read(args: &[Vec<u8>], env: &[Vec<u8>], ppid: u32) -> Self {
-        Self {
-            launched_agent: ah_command_trace_proto::is_launched_agent(env, ppid),
-            internal: agent_internal_shell(args, env),
-            package_script: is_package_script(args, env),
-            reported_agent: ReportedAgent::from_env(env),
-        }
-    }
-}
-
 /// The agent — and its version — a command's own environment says started it:
 /// what `[anti_halting.process_timeouts] mode = "auto"` looks the capability
 /// record up for (`specs/Agent-Anti-Halting.md` § "Process Timeout Delivery
@@ -1053,7 +1001,7 @@ pub struct ReportedAgent {
 
 impl ReportedAgent {
     /// What `env` reports, if anything.
-    fn from_env(env: &[Vec<u8>]) -> Option<Self> {
+    pub(crate) fn from_env(env: &[Vec<u8>]) -> Option<Self> {
         let tag = std::str::from_utf8(env_value(env, "AI_AGENT")?).ok()?;
         let dashed = tag.strip_prefix("claude-code_")?.rsplit_once('_')?.0;
         let mut parts = dashed.split('-');
@@ -1107,20 +1055,66 @@ impl ReportedAgent {
 /// The Claude Code versions whose Bash tool was read to report a command it
 /// left running in the background as "… Output is being written to: <path>"
 /// — every way one gets there (`run_in_background`, the timeout's
-/// auto-backgrounding, Ctrl+B, a message arriving mid-command) — with the
-/// shell's standard output pointed at that file: the 2.1.272 bundle the dev
-/// shell pins, and the wording present in the 2.1.140 and 2.1.300 builds. A
-/// command reporting another version is not matched against such a report.
-const CLAUDE_CODE_BACKGROUND_REPORTS: (&str, &str) = ("2.1.140", "2.1.300");
+/// auto-backgrounding, Ctrl+B, a message arriving mid-command, and from
+/// 2.1.311 a background sub-agent's foreground-command cap, "… after running
+/// for <n>s. Output is being written to: <path>.") — with the shell's standard
+/// output pointed at that file: the 2.1.272 bundle, the wording present in the
+/// 2.1.140 and 2.1.300 builds, and every build 2.1.300..=2.1.312 (2.1.312 is
+/// the dev shell's pin since 2d43bf72). The real 2.1.300 and 2.1.312 binaries,
+/// run offline against the llm-api-proxy scenario server, were observed to
+/// report a `run_in_background` command and one auto-backgrounded at its
+/// timeout this way, each command's descriptor 1 being the reported file and
+/// its `AI_AGENT` tag `claude-code_<version>_agent`. A command reporting
+/// another version is not matched against such a report.
+const CLAUDE_CODE_BACKGROUND_REPORTS: (&str, &str) = ("2.1.140", "2.1.312");
 
-/// Where [`LiveCommands::place_ancestry`] found a process.
-enum Placed {
-    /// Agent-side.
-    AgentSide(AgentSide),
-    /// In the tree of the monitored command with this key.
-    Tree(u64),
-    /// Not under the agent (or not placeable).
-    Unrelated,
+/// One of the Anti-Halting Monitor's currently open stall incidents, as
+/// anyone outside the monitor task sees it ([`OpenStallIncidents`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenStallIncident {
+    /// The incident's `intervention_id`, which the AHR event that eventually
+    /// confirms it carries too.
+    pub intervention_id: String,
+    /// What the stalled command was found blocked on
+    /// ([`ah_command_trace_server::anti_halting::stall_type_for`]).
+    pub stall_type: String,
+}
+
+/// The monitor's open stall incidents, readable from outside its task.
+///
+/// The registry itself lives inside the monitor task and is reachable only
+/// through its input channel, which is one-way. This is a snapshot the task
+/// republishes whenever the registry changes, so another part of the same
+/// process can ask "does an open incident explain what I am seeing?" without
+/// a round trip — which is what a session-silence incident does before it
+/// raises a second alarm for a hang the monitor already diagnosed
+/// (`specs/Halt-Discovery.md` § "Session silence detection").
+///
+/// Empty when no monitor runs at all (`[anti_halting] enabled = false`, or
+/// `--no-monitoring`), which reads as "nothing explains it".
+#[derive(Debug, Clone, Default)]
+pub struct OpenStallIncidents(Arc<std::sync::Mutex<Vec<OpenStallIncident>>>);
+
+impl OpenStallIncidents {
+    /// The incidents open right now, oldest first.
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<OpenStallIncident> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    /// The most recently opened incident, if any: the one most likely to
+    /// explain what is happening now.
+    #[must_use]
+    pub fn latest(&self) -> Option<OpenStallIncident> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).last().cloned()
+    }
+
+    /// Replace the published snapshot. The monitor task's own call; a test
+    /// that needs a reader to see an open incident without running a monitor
+    /// uses it to stand in for one.
+    pub fn publish(&self, incidents: Vec<OpenStallIncident>) {
+        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = incidents;
+    }
 }
 
 /// A concluded stall waiting for the session to show progress.
@@ -1141,22 +1135,18 @@ struct LiveCommands {
     consumer: Option<tokio::task::JoinHandle<()>>,
     conclusions: mpsc::UnboundedReceiver<StallConclusion>,
     session_events: Option<mpsc::UnboundedSender<RecordedSessionEvent>>,
-    agent_host_pid: Option<u32>,
     max_commands: usize,
     commands: HashMap<u64, LiveCommand>,
-    root_pids: HashMap<u32, u64>,
-    members: HashMap<u32, u64>,
-    /// pid → (parent, whether its latest image is a shell), from the starts.
-    parents: HashMap<u32, (u32, bool)>,
-    supervisors: HashSet<u32>,
-    agent_side: HashMap<u32, AgentSide>,
-    /// [`LiveCommands::place_ancestry`] is judging ancestors (it does not
-    /// recurse).
-    placing: bool,
+    /// Which traced processes are the agent's commands, and their trees: the
+    /// rule the recorder's snapshot trigger shares ([`CommandPlacement`]).
+    /// Every command it places is monitored, or declined.
+    placement: CommandPlacement,
     incidents: VecDeque<OpenIncident>,
+    /// The published snapshot of [`Self::incidents`], refreshed by
+    /// [`Self::publish_open_incidents`] after every change.
+    open_incidents: OpenStallIncidents,
     queued_output: Arc<AtomicUsize>,
     capacity_warned: bool,
-    agent_side_full_warned: bool,
     identity_mismatch_warned: bool,
     /// `[anti_halting.process_timeouts]`, validated.
     process_timeouts: ProcessTimeouts,
@@ -1231,6 +1221,7 @@ impl LiveCommands {
             clock,
             takeover,
             takeover_harness: _,
+            open_incidents,
         } = setup;
         let engine = engine.unwrap_or_else(|| {
             Arc::new(HangDiagnosticEngine::for_current_platform(
@@ -1315,6 +1306,7 @@ impl LiveCommands {
             behaviour.set_clock(Arc::clone(clock));
         }
         Self {
+            placement: CommandPlacement::new(agent_host_pid, session_id.clone()),
             config,
             session_id,
             engine,
@@ -1322,19 +1314,12 @@ impl LiveCommands {
             consumer,
             conclusions,
             session_events,
-            agent_host_pid,
             max_commands,
             commands: HashMap::new(),
-            root_pids: HashMap::new(),
-            members: HashMap::new(),
-            parents: HashMap::new(),
-            supervisors: HashSet::new(),
-            agent_side: HashMap::new(),
-            placing: false,
             incidents: VecDeque::new(),
+            open_incidents,
             queued_output,
             capacity_warned: false,
-            agent_side_full_warned: false,
             identity_mismatch_warned: false,
             process_timeouts,
             agent_capability,
@@ -1429,9 +1414,11 @@ impl LiveCommands {
             return Some(command_id);
         }
         let pid = u32::try_from(command_id).ok()?;
-        self.root_pids.get(&pid).or_else(|| self.members.get(&pid)).copied()
+        self.placement.tree_of(pid)
     }
 
+    /// A traced process started: place it ([`CommandPlacement`]) and act
+    /// on what that decided.
     fn started(
         &mut self,
         command_id: u64,
@@ -1441,182 +1428,88 @@ impl LiveCommands {
         args: &[String],
         marks: StartMarks,
     ) {
-        let key = if command_id == UNATTRIBUTED_COMMAND_ID {
-            u64::from(pid)
-        } else {
-            command_id
-        };
-        let shell = is_shell_image(executable, args);
-        // Not the arguments: a command line can carry credentials.
-        tracing::trace!(
-            component = "ah-agents",
-            operation = "live_anti_halting",
-            pid,
-            ppid,
-            command_id,
-            launched_agent = marks.launched_agent,
-            internal = marks.internal,
-            executable,
-            "a traced process started"
+        let placements = self.placement.started(
+            TracedStart {
+                command_id,
+                pid,
+                ppid,
+                executable,
+                args,
+                marks,
+            },
+            self.engine.inspector(),
         );
-        if self.parents.len() >= MAX_REMEMBERED_PARENTS {
-            self.parents.clear();
-            self.supervisors.clear();
-        }
-        self.parents.insert(pid, (ppid, shell));
-        if COMMAND_SUPERVISOR_ARGUMENT.is_some_and(|marker| args.iter().any(|arg| arg == marker)) {
-            self.supervisors.insert(pid);
-        }
-
-        // An Agent Harbor launcher marked it: the agent (or its launch
-        // wrapper), and everything between it and the host launches it.
-        if marks.launched_agent {
-            self.agent_launched(pid, ppid, shell);
-            return;
-        }
-
-        // The takeover transport's relay names the command it runs in its own
-        // argument vector, but it is launch plumbing between the agent and
-        // that command: the shell it starts is the command
-        // (`ah_command_trace_proto::command_relay`).
-        let command_string = invokes_shell_command(executable, args)
-            && !ah_command_trace_proto::command_relay::is_command_relay(executable, args);
-        let description = describe(executable, args);
-
-        // A later report about a monitored process (it exec'ed, or reported
-        // itself after its parent did) re-describes the same command.
-        if let Some(command) = self.commands.get_mut(&key) {
-            if is_agent_harbor_monitor(executable, args) {
-                self.release(
+        for placement in placements {
+            match placement {
+                Placement::Command {
                     key,
-                    "it runs Agent Harbor's `ah agent monitor`, which waits by design",
-                );
-                return;
-            }
-            if command.monitor.active_command() != Some(description.as_str()) {
-                let _ = command.monitor.update_command(description);
-            }
-            command.args = args.to_vec();
-            // What it executes now may be what the agent said it left running.
-            self.match_pending_launches(key);
-            return;
-        }
-        // An agent-side process that exec'ed is still agent-side — unless it
-        // was one only by parentage, and what it executes now is a command
-        // string: a forked child reports itself with its parent's argv before
-        // it executes what it runs.
-        if let Some(side) = self.agent_side.get_mut(&pid) {
-            // What it executes may show it is one of the agent's internal
-            // shells (a forked child executing a hook): so is all it runs.
-            if marks.internal.is_some() {
-                side.internal = true;
-            }
-            if side.by_parentage && !side.internal && command_string {
-                self.agent_side.remove(&pid);
-            } else {
-                side.shell = shell;
-                return;
-            }
-        }
-        // A process started inside a monitored command's tree is part of it.
-        if let Some(root) = self.tree_of(ppid) {
-            self.join_tree(root, pid, executable, args);
-            return;
-        }
-        // The recorded command is the agent.
-        if self.is_recorded_command(ppid) {
-            self.insert_agent_side(pid, AgentSide::launcher(shell));
-            return;
-        }
-
-        // Its parent's place. Without an agent host (a synthetic feed) every
-        // command-string shell outside a monitored tree is a command.
-        let parent = match self.agent_side.get(&ppid).copied() {
-            Some(side) => side,
-            None if self.agent_host_pid.is_none() => {
-                if !command_string {
-                    return;
-                }
-                AgentSide::default()
-            }
-            // Placed later, if a shell it starts needs it to be.
-            None if !command_string => return,
-            None => match self.place_ancestry(ppid) {
-                Placed::AgentSide(side) => side,
-                Placed::Tree(root) => {
-                    self.join_tree(root, pid, executable, args);
-                    return;
-                }
-                Placed::Unrelated => {
-                    debug!(
-                        component = "ah-agents",
-                        operation = "live_anti_halting",
+                    pid,
+                    ppid,
+                    executable,
+                    args,
+                    reported_agent,
+                } => {
+                    let description = describe(&executable, &args);
+                    if !self.start_monitoring(
+                        key,
                         pid,
                         ppid,
-                        "a shell started outside the agent's process tree; not a command"
-                    );
-                    return;
+                        description,
+                        &args,
+                        reported_agent.as_ref(),
+                    ) {
+                        self.placement.decline(key);
+                    }
                 }
-            },
+                // A later report about a monitored process (it exec'ed, or
+                // reported itself after its parent did) re-describes the same
+                // command.
+                Placement::Restarted {
+                    key,
+                    executable,
+                    args,
+                } => self.restarted(key, &executable, &args),
+                Placement::Joined {
+                    root,
+                    executable,
+                    args,
+                    ..
+                } => {
+                    if is_agent_harbor_monitor(&executable, &args) {
+                        self.release(
+                            root,
+                            "it runs Agent Harbor's `ah agent monitor`, which waits by design",
+                        );
+                    }
+                }
+                Placement::Released { key, reason, .. } => self.stop_released(key, reason),
+            }
+        }
+    }
+
+    /// A later report about the monitored command `key`'s process.
+    fn restarted(&mut self, key: u64, executable: &str, args: &[String]) {
+        if is_agent_harbor_monitor(executable, args) {
+            self.release(
+                key,
+                "it runs Agent Harbor's `ah agent monitor`, which waits by design",
+            );
+            return;
+        }
+        let description = describe(executable, args);
+        let Some(command) = self.commands.get_mut(&key) else {
+            return;
         };
-        // Everything the agent runs that is not a command string is the
-        // agent's own runtime — a relaunch of itself, the native binary its
-        // package wrapper starts, a language or MCP server — and nothing
-        // inside one of its internal shells is a command.
-        if parent.internal || !command_string {
-            self.insert_agent_side(
-                pid,
-                AgentSide {
-                    shell,
-                    by_parentage: true,
-                    internal: parent.internal,
-                },
-            );
-            return;
+        if command.monitor.active_command() != Some(description.as_str()) {
+            let _ = command.monitor.update_command(description);
         }
-        if marks.package_script {
-            debug!(
-                component = "ah-agents",
-                operation = "live_anti_halting",
-                session_id = %self.session_id,
-                pid,
-                "not monitoring a shell for stalls: it is a package runner's script starting a \
-                 package's program (the agent, or a helper such as an MCP server); what that \
-                 program runs is monitored"
-            );
-            self.insert_agent_side(pid, AgentSide::launcher(shell));
-            return;
-        }
-        if let Some(reason) = marks.internal {
-            debug!(
-                component = "ah-agents",
-                operation = "live_anti_halting",
-                session_id = %self.session_id,
-                pid,
-                "not monitoring a shell for stalls: {reason}"
-            );
-            self.insert_agent_side(
-                pid,
-                AgentSide {
-                    shell,
-                    by_parentage: false,
-                    internal: true,
-                },
-            );
-            return;
-        }
-        self.start_monitoring(
-            key,
-            pid,
-            ppid,
-            description,
-            args,
-            marks.reported_agent.as_ref(),
-        );
+        command.args = args.to_vec();
+        // What it executes now may be what the agent said it left running.
+        self.match_pending_launches(key);
     }
 
     /// Start a monitor for the command `key`, process `pid`, started by the
-    /// agent's `ppid`.
+    /// agent's `ppid`. Returns whether it is monitored.
     fn start_monitoring(
         &mut self,
         key: u64,
@@ -1625,7 +1518,7 @@ impl LiveCommands {
         description: String,
         args: &[String],
         reported_agent: Option<&ReportedAgent>,
-    ) {
+    ) -> bool {
         if self.commands.len() >= self.max_commands {
             if !self.capacity_warned {
                 self.capacity_warned = true;
@@ -1638,7 +1531,7 @@ impl LiveCommands {
                      stalls until some end"
                 );
             }
-            return;
+            return false;
         }
         // The process's identity, so its end is noticed even if nothing
         // reports it — and so a recycled pid is never mistaken for it. A pid
@@ -1646,7 +1539,7 @@ impl LiveCommands {
         // this process (the shim ran in a PID namespace): it cannot be
         // inspected, so it is not monitored.
         let started_at = match self.engine.inspector().get_process_info(pid) {
-            Ok(info) if info.state == ProcessState::Zombie => return,
+            Ok(info) if info.state == ProcessState::Zombie => return false,
             Ok(info) if ppid != 0 && info.ppid != ppid => {
                 if !self.identity_mismatch_warned {
                     self.identity_mismatch_warned = true;
@@ -1662,10 +1555,10 @@ impl LiveCommands {
                          monitored for stalls"
                     );
                 }
-                return;
+                return false;
             }
             Ok(info) => Some(info.start_time),
-            Err(InspectError::ProcessNotFound(_) | InspectError::ProcessExited(_)) => return,
+            Err(InspectError::ProcessNotFound(_) | InspectError::ProcessExited(_)) => return false,
             Err(_) => None,
         };
         let mut monitor =
@@ -1683,7 +1576,7 @@ impl LiveCommands {
                 pid,
                 "could not start monitoring a command: {error}"
             );
-            return;
+            return false;
         }
         debug!(
             component = "ah-agents",
@@ -1693,7 +1586,6 @@ impl LiveCommands {
             command_key = key,
             "monitoring a command"
         );
-        self.root_pids.insert(pid, key);
         // The session's behavioural detectors see every command the agent
         // ran, which is what makes a `command_loop` (or an `oscillation`)
         // visible at all, and a new command is meaningful progress for the
@@ -1709,7 +1601,6 @@ impl LiveCommands {
                 monitor,
                 pid,
                 started_at,
-                members: Vec::new(),
                 gone_since: None,
                 stdout_probe: Some(Vec::new()),
                 exit_watch: exit_watch::ExitWatch::open(pid, started_at),
@@ -1720,180 +1611,28 @@ impl LiveCommands {
                 delivery: None,
             },
         );
-        self.adopt_children_of(key, pid);
+        self.adopt_children_of(key);
         self.match_pending_launches(key);
-    }
-
-    /// `pid` was started inside the tree of the monitored command `root`.
-    fn join_tree(&mut self, root: u64, pid: u32, executable: &str, args: &[String]) {
-        if self.members.contains_key(&pid) || self.root_pids.contains_key(&pid) {
-            return;
-        }
-        if is_agent_harbor_monitor(executable, args) {
-            self.release(
-                root,
-                "it runs Agent Harbor's `ah agent monitor`, which waits by design",
-            );
-            return;
-        }
-        if let Some(command) = self.commands.get_mut(&root) {
-            if command.members.len() < MAX_TREE_MEMBERS {
-                command.members.push(pid);
-                self.members.insert(pid, root);
-            }
-        }
-    }
-
-    /// Place `ppid` — a process the reports have not placed yet: its start
-    /// not reported yet (each process reports on its own connection, so a
-    /// child can be heard of first), or never (an untraced image between
-    /// traced ones) — by walking up its ancestry with the inspector to a
-    /// process that is placed, then judging each process on the way down as
-    /// if its start had been reported, from what the inspector reads of it.
-    fn place_ancestry(&mut self, ppid: u32) -> Placed {
-        if self.placing {
-            return Placed::Unrelated;
-        }
-        let mut chain = Vec::new();
-        let mut current = ppid;
-        let mut reached = false;
-        for _ in 0..MAX_LAUNCH_HOPS {
-            if current <= 1 {
-                break;
-            }
-            if Some(current) == self.agent_host_pid
-                || self.agent_side.contains_key(&current)
-                || self.tree_of(current).is_some()
-            {
-                reached = true;
-                break;
-            }
-            chain.push(current);
-            current = match self.parents.get(&current) {
-                Some((parent, _)) => *parent,
-                None => match self.engine.inspector().get_process_info(current) {
-                    Ok(info) => info.ppid,
-                    Err(_) => break,
-                },
-            };
-        }
-        if !reached {
-            return Placed::Unrelated;
-        }
-        self.placing = true;
-        for &pid in chain.iter().rev() {
-            let Ok(info) = self.engine.inspector().get_process_info(pid) else {
-                break;
-            };
-            let executable = info.exe.to_string_lossy().into_owned();
-            self.started(
-                u64::from(pid),
-                pid,
-                info.ppid,
-                &executable,
-                &info.cmdline,
-                StartMarks::default(),
-            );
-        }
-        self.placing = false;
-        if let Some(root) = self.tree_of(ppid) {
-            return Placed::Tree(root);
-        }
-        match self.agent_side.get(&ppid) {
-            Some(side) => Placed::AgentSide(*side),
-            None => Placed::Unrelated,
-        }
-    }
-
-    /// The monitored command whose tree `pid` is the root or a member of.
-    fn tree_of(&self, pid: u32) -> Option<u64> {
-        self.root_pids.get(&pid).or_else(|| self.members.get(&pid)).copied()
-    }
-
-    /// Remember `pid` as agent-side. Entries leave at their process's end;
-    /// a full table first forgets the processes that are gone without a
-    /// reported end.
-    fn insert_agent_side(&mut self, pid: u32, side: AgentSide) {
-        if self.agent_side.len() >= MAX_AGENT_SIDE && !self.agent_side.contains_key(&pid) {
-            let inspector = self.engine.inspector();
-            self.agent_side.retain(|known, _| inspector.get_process_info(*known).is_ok());
-        }
-        if self.agent_side.len() >= MAX_AGENT_SIDE && !self.agent_side.contains_key(&pid) {
-            if !self.agent_side_full_warned {
-                self.agent_side_full_warned = true;
-                warn!(
-                    component = "ah-agents",
-                    operation = "live_anti_halting",
-                    session_id = %self.session_id,
-                    "too many agent-side processes are remembered; shells further ones start \
-                     are not taken for commands"
-                );
-            }
-            return;
-        }
-        self.agent_side.insert(pid, side);
-    }
-
-    /// `pid`, started by `ppid`, was marked by an Agent Harbor launcher as
-    /// the agent or its launch wrapper. It is agent-side, and so is every
-    /// process between it and the agent host: they launch it. A command
-    /// those were taken for (a launch wrapper is a command-string shell) is
-    /// released.
-    fn agent_launched(&mut self, pid: u32, ppid: u32, shell: bool) {
-        if let Some(root) = self.tree_of(pid) {
-            self.release(root, "it is the agent's launcher");
-        }
-        self.insert_agent_side(pid, AgentSide::launcher(shell));
-        let mut current = ppid;
-        for _ in 0..MAX_LAUNCH_HOPS {
-            if current == 0 || Some(current) == self.agent_host_pid {
-                break;
-            }
-            if let Some(root) = self.tree_of(current) {
-                self.release(root, "it launches the agent");
-            }
-            if self.agent_side.get(&current).is_some_and(|side| !side.by_parentage) {
-                break;
-            }
-            let (parent, shell) = match self.parents.get(&current).copied() {
-                Some(known) => known,
-                None => match self.engine.inspector().get_process_info(current) {
-                    Ok(info) => (
-                        info.ppid,
-                        is_shell_image(&info.exe.to_string_lossy(), &info.cmdline),
-                    ),
-                    Err(_) => {
-                        self.insert_agent_side(current, AgentSide::launcher(false));
-                        break;
-                    }
-                },
-            };
-            self.insert_agent_side(current, AgentSide::launcher(shell));
-            current = parent;
-        }
-        debug!(
-            component = "ah-agents",
-            operation = "live_anti_halting",
-            session_id = %self.session_id,
-            pid,
-            ppid,
-            "an Agent Harbor launcher started the agent; it and its launchers are not commands"
-        );
+        true
     }
 
     /// Stop monitoring `key` without treating it as ended: it was not a
     /// command (`reason`). A stall concluded for it is dropped unconfirmed.
     fn release(&mut self, key: u64, reason: &str) {
+        self.placement.forget(key);
+        self.stop_released(key, reason);
+    }
+
+    /// Stop the monitor of `key`, which the placement no longer tracks as a
+    /// command (`reason`), without treating it as ended.
+    fn stop_released(&mut self, key: u64, reason: &str) {
         let Some(mut command) = self.commands.remove(&key) else {
             return;
         };
-        self.root_pids.remove(&command.pid);
-        for member in &command.members {
-            self.members.remove(member);
-        }
         let _ = command.monitor.stop_command(None);
         self.take_conclusions();
         self.incidents.retain(|open| open.stalled != key);
+        self.publish_open_incidents();
         info!(
             component = "ah-agents",
             operation = "live_anti_halting",
@@ -1903,96 +1642,18 @@ impl LiveCommands {
         );
     }
 
-    /// Fold into the new command `key` (process `pid`) the processes whose
-    /// start reached the monitor first although they were started inside
-    /// it — the shim reports each process on its own connection, so a
-    /// shell's forked subshell can be reported before the shell: any command
-    /// that was taken for one meanwhile (a command whose stall was already
-    /// concluded stays as it is: its line stands until it ends), and the
-    /// processes already known to descend from it.
-    fn adopt_children_of(&mut self, key: u64, pid: u32) {
-        let mut descendants = Vec::new();
-        let mut frontier = vec![pid];
-        while let Some(parent) = frontier.pop() {
-            for (child, (child_parent, _)) in &self.parents {
-                if *child_parent == parent
-                    && *child != pid
-                    && !descendants.contains(child)
-                    && descendants.len() < MAX_TREE_MEMBERS
-                    && !self.agent_side.contains_key(child)
-                    && !self.members.contains_key(child)
-                    && !self.root_pids.contains_key(child)
-                {
-                    descendants.push(*child);
-                    frontier.push(*child);
-                }
+    /// Fold into the new command `key` the processes the placement finds
+    /// were started inside it although they reached the monitor first
+    /// ([`CommandPlacement::adopt_into`]): a command whose stall was already
+    /// concluded stays as it is (its line stands until it ends); every other
+    /// command taken for one meanwhile stops being monitored.
+    fn adopt_children_of(&mut self, key: u64) {
+        let concluded: HashSet<u64> = self.incidents.iter().map(|open| open.stalled).collect();
+        for (other, _) in self.placement.adopt_into(key, |other| concluded.contains(&other)) {
+            if let Some(mut child) = self.commands.remove(&other) {
+                let _ = child.monitor.stop_command(None);
             }
         }
-        if let Some(command) = self.commands.get_mut(&key) {
-            for member in descendants {
-                if command.members.len() < MAX_TREE_MEMBERS {
-                    command.members.push(member);
-                    self.members.insert(member, key);
-                }
-            }
-        }
-        let adopted: Vec<u64> = self
-            .commands
-            .iter()
-            .filter(|(other, command)| {
-                **other != key
-                    && self.parents.get(&command.pid).map(|(parent, _)| *parent) == Some(pid)
-                    && !self.incidents.iter().any(|open| open.stalled == **other)
-            })
-            .map(|(other, _)| *other)
-            .collect();
-        for other in adopted {
-            let Some(mut child) = self.commands.remove(&other) else {
-                continue;
-            };
-            let _ = child.monitor.stop_command(None);
-            self.root_pids.remove(&child.pid);
-            let mut moved = vec![child.pid];
-            moved.append(&mut child.members);
-            if let Some(command) = self.commands.get_mut(&key) {
-                for member in moved {
-                    if command.members.len() < MAX_TREE_MEMBERS {
-                        command.members.push(member);
-                        self.members.insert(member, key);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Whether a process started by `ppid` is the recorded command: `ppid`
-    /// is the agent's host, or the command supervisor the host started for
-    /// the recording.
-    fn is_recorded_command(&self, ppid: u32) -> bool {
-        let Some(host) = self.agent_host_pid else {
-            return false;
-        };
-        if ppid == host {
-            return true;
-        }
-        let grandparent =
-            self.parents.get(&ppid).map(|(parent, _)| *parent).or_else(|| {
-                self.engine.inspector().get_process_info(ppid).ok().map(|info| info.ppid)
-            });
-        grandparent == Some(host) && self.is_command_supervisor(ppid)
-    }
-
-    /// Whether `pid` is the recorder's command supervisor.
-    fn is_command_supervisor(&self, pid: u32) -> bool {
-        let Some(marker) = COMMAND_SUPERVISOR_ARGUMENT else {
-            return false;
-        };
-        self.supervisors.contains(&pid)
-            || self
-                .engine
-                .inspector()
-                .get_process_info(pid)
-                .is_ok_and(|info| info.cmdline.iter().any(|arg| arg == marker))
     }
 
     fn output(&mut self, command_id: u64, stream: u8, data: &[u8]) {
@@ -2048,22 +1709,8 @@ impl LiveCommands {
     }
 
     fn ended(&mut self, command_id: u64, exit_code: Option<i32>, signal: Option<i32>) {
-        if let Some(pid) = u32::try_from(command_id).ok().filter(|pid| *pid != 0) {
-            // An agent-side process ended; its pid may name another process
-            // next.
-            self.agent_side.remove(&pid);
-        }
-        if command_id != UNATTRIBUTED_COMMAND_ID && self.commands.contains_key(&command_id) {
-            self.finish_command(command_id, exit_code, signal);
-            return;
-        }
-        // A member of a command's tree ended: it no longer belongs to it.
-        if let Some(pid) = u32::try_from(command_id).ok().filter(|pid| *pid != 0) {
-            if let Some(root) = self.members.remove(&pid) {
-                if let Some(command) = self.commands.get_mut(&root) {
-                    command.members.retain(|member| *member != pid);
-                }
-            }
+        if let Some(key) = self.placement.ended(command_id) {
+            self.finish_command(key, exit_code, signal);
         }
     }
 
@@ -2091,13 +1738,10 @@ impl LiveCommands {
     /// retracts a standing conclusion, and the end is offered to the open
     /// incidents.
     fn finish_command(&mut self, key: u64, exit_code: Option<i32>, signal: Option<i32>) {
+        self.placement.forget(key);
         let Some(mut command) = self.commands.remove(&key) else {
             return;
         };
-        self.root_pids.remove(&command.pid);
-        for member in &command.members {
-            self.members.remove(member);
-        }
         let monitor_code = exit_code.filter(|_| signal.is_none());
         // A test command's outcome is its exit code: the loop detector's
         // `test_loop` is "the same test run again with the same result", and
@@ -2158,6 +1802,7 @@ impl LiveCommands {
                 None => true,
             }
         });
+        self.publish_open_incidents();
         for (incident, event) in confirmed {
             info!(
                 component = "ah-agents",
@@ -2230,7 +1875,22 @@ impl LiveCommands {
                 stalled,
                 preexisting: self.commands.keys().copied().filter(|key| *key != stalled).collect(),
             });
+            self.publish_open_incidents();
         }
+    }
+
+    /// Republish the open incidents for readers outside this task
+    /// ([`OpenStallIncidents`]).
+    fn publish_open_incidents(&self) {
+        self.open_incidents.publish(
+            self.incidents
+                .iter()
+                .map(|open| OpenStallIncident {
+                    intervention_id: open.incident.intervention_id.clone(),
+                    stall_type: open.incident.stall_type.clone(),
+                })
+                .collect(),
+        );
     }
 
     /// One tick: notice commands whose process is gone, and check the rest.
@@ -2684,7 +2344,7 @@ impl LiveCommands {
             .map(|(key, _)| *key)
             .or_else(|| match launch {
                 // A tree member's pid names its command.
-                BackgroundLaunch::Pid(pid) => self.members.get(pid).copied(),
+                BackgroundLaunch::Pid(pid) => self.placement.member_of(*pid),
                 _ => None,
             })
     }
@@ -2741,8 +2401,7 @@ impl LiveCommands {
                 let _ = command.monitor.stop_command(None);
             }
         }
-        self.root_pids.clear();
-        self.members.clear();
+        self.placement.forget_all();
         // A session that ends with a loop or a thinking stall standing must
         // not leave the line on the queue: the agent is gone, so the
         // condition no longer holds.
@@ -2773,6 +2432,7 @@ impl LiveCommands {
                 "the session ended with stall incidents unconfirmed"
             );
             self.incidents.clear();
+            self.publish_open_incidents();
         }
         // The monitors are gone; with these last references the forwarder's
         // sender closes and the producer ends after acting on what it has.
@@ -2856,9 +2516,10 @@ pub enum BackgroundLaunch {
     /// (the pid of the shell it spawned, the monitored command).
     Pid(u32),
     /// The file the command's standard output is written to — Claude Code
-    /// (2.1.140–2.1.300): "… Output is being written to: <path>" on every way
+    /// (2.1.140–2.1.312): "… Output is being written to: <path>" on every way
     /// a Bash command reaches the background (`run_in_background`, its timeout
-    /// auto-backgrounding, Ctrl+B, an interrupted turn). Claude Code points the
+    /// auto-backgrounding, Ctrl+B, an interrupted turn, and from 2.1.311 a
+    /// background sub-agent's foreground-command cap). Claude Code points the
     /// shell's standard output at that file itself, so the monitored command
     /// is the one whose descriptor 1 is it.
     OutputFile(PathBuf),
@@ -3468,6 +3129,62 @@ pub fn recorded_image_blocker_in(
     }
 }
 
+/// The drop-in replacement to start in place of the recorded command
+/// `command`, when it is a protected macOS system binary (`/bin/sh`,
+/// `/bin/bash`, …) that the replacement directory Agent Harbor ships has a
+/// shim-ready build of (`exec_image_compat::sip_replacement`): the absolute
+/// path to start instead, which keeps the command-trace shim where the
+/// system binary would drop it or be killed by it. `command` without a slash
+/// is found in `path` (this process's `PATH` when `None`) as `execvp` finds
+/// it. The propagation hooks make the same substitution for everything a
+/// traced process executes; this is the launcher's half, for the image the
+/// launcher starts itself. `None` otherwise, and always off macOS.
+#[must_use]
+pub fn sip_replacement_launch(command: &str, path: Option<&std::ffi::OsStr>) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        let search = match path {
+            Some(path) => path.to_owned(),
+            None => std::env::var_os("PATH").unwrap_or_default(),
+        };
+        let resolved =
+            exec_image_compat::resolve_in_search_path(command.as_bytes(), search.as_bytes())?;
+        let tools = exec_image_compat::sandbox_tools_dir()?;
+        let replacement = exec_image_compat::sip_replacement(&resolved, &tools)?;
+        replacement.into_string().ok()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (command, path);
+        None
+    }
+}
+
+/// The variable that hands the replacement directory to the command-trace
+/// shim's propagation hooks, so a protected system binary any traced process
+/// executes is replaced by its shim-ready build
+/// (`stackable_hooks::sip_rewrite`): `AH_SANDBOX_TOOLS_DIR` and the directory
+/// this process finds ([`exec_image_compat::sandbox_tools_dir`]). Every
+/// launcher that injects the shim passes it, so the substitution does not
+/// depend on the environment the launcher itself was given. `None` when
+/// there is no directory, and always off macOS.
+#[must_use]
+pub fn sip_replacement_env() -> Option<(String, String)> {
+    #[cfg(target_os = "macos")]
+    {
+        let dir = exec_image_compat::sandbox_tools_dir()?;
+        Some((
+            exec_image_compat::SANDBOX_TOOLS_DIR_ENV.to_owned(),
+            dir.into_os_string().into_string().ok()?,
+        ))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
 /// How `env` would start a `#!/usr/bin/env NAME` script: the interpreter it
 /// would execute, the `argv[0]` it would give it, and the arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3839,6 +3556,9 @@ mod exit_watch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::command_trace_bridge::command_placement::{AgentSide, MAX_AGENT_SIDE};
+    #[cfg(unix)]
+    use ah_process_output::ReliableOutput;
     // Every test that uses it is `cfg(unix)`.
     #[cfg(unix)]
     use ah_command_trace_server::anti_halting::InteractiveBackgroundSettings;
@@ -4850,19 +4570,28 @@ mod tests {
         start(&mut live, AGENT, HOST, &["/usr/local/bin/node", "agent.js"]);
         // Processes that ended without a reported end (none is alive).
         for gone in 100_000.. {
-            if live.agent_side.len() >= MAX_AGENT_SIDE {
+            if live.placement.agent_side.len() >= MAX_AGENT_SIDE {
                 break;
             }
-            live.agent_side.insert(gone, AgentSide::default());
+            live.placement.agent_side.insert(gone, AgentSide::default());
         }
         start(&mut live, 9_901, AGENT, &["/bin/bash", "-c", "make"]);
         assert_eq!(monitored(&live), [9_901], "the agent is still recognised");
-        live.insert_agent_side(9_902, AgentSide::default());
+        // A helper the agent starts is agent-side by parentage.
+        start(
+            &mut live,
+            9_902,
+            AGENT,
+            &["/usr/local/bin/node", "helper.js"],
+        );
         assert!(
-            live.agent_side.contains_key(&9_902),
+            live.placement.agent_side.contains_key(&9_902),
             "the departed made room"
         );
-        assert!(live.agent_side.contains_key(&AGENT), "the live agent stays");
+        assert!(
+            live.placement.agent_side.contains_key(&AGENT),
+            "the live agent stays"
+        );
     }
 
     /// An agent the user starts through `npx` (`npx @google/gemini-cli`):
@@ -5532,6 +5261,12 @@ mod tests {
                  arrived while it was running can reach you; it was not interrupted. Output is \
                  being written to: {output}."
             ),
+            // 2.1.311 on: a background sub-agent's foreground command moved to
+            // the background at its cap.
+            format!(
+                "Command was moved to the background (ID: b8iywycgd) after running for 180s. \
+                 Output is being written to: {output}. You will be notified when it completes."
+            ),
             format!(
                 "Output is being written to {output}; use Read on that path for interim output."
             ),
@@ -5680,8 +5415,13 @@ mod tests {
             }
             .background_reports_verified()
         };
-        assert!(reports_at("2.1.140") && reports_at("2.1.272") && reports_at("2.1.300"));
-        assert!(!reports_at("2.1.139") && !reports_at("2.1.301") && !reports_at("2.x"));
+        assert!(
+            reports_at("2.1.140")
+                && reports_at("2.1.272")
+                && reports_at("2.1.300")
+                && reports_at("2.1.312")
+        );
+        assert!(!reports_at("2.1.139") && !reports_at("2.1.313") && !reports_at("2.x"));
         let verified = ReportedAgent {
             agent: "claude_code",
             version: "2.1.272".into(),
@@ -6336,6 +6076,7 @@ mod tests {
         }
         #[cfg(not(target_os = "linux"))]
         {
+            use ah_process_output::ReliableOutput;
             // `/bin/ps` where the system has one (macOS, the BSDs), else
             // whichever `ps` is on `PATH`. The process exists (`kill`
             // succeeded), so a `ps` that cannot run says nothing about a
@@ -6347,7 +6088,7 @@ mod tests {
             };
             match std::process::Command::new(ps)
                 .args(["-o", "stat=", "-p", &pid.to_string()])
-                .output()
+                .reliable_output()
             {
                 Ok(output) => {
                     let state = String::from_utf8_lossy(&output.stdout);
@@ -7018,6 +6759,157 @@ mod tests {
             events.iter().any(|event| event.kind.as_str() == STALL_CONCLUDED
                 && event.summary.contains(&format!("pid {pid}"))),
             "the conclusion degrades to the queue: {events:#?}"
+        );
+        live.finish().await;
+    }
+
+    /// The live monitor of an in-place session persists a concluded stall's
+    /// bundle in the session's working tree — `.ah/diagnostics` anchored at
+    /// `--repo`, as `ah agent record` resolves it — and the queued
+    /// `stall.concluded` names that bundle, yet the working copy's
+    /// `git status` stays clean: the evidence is never committed.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_a_live_conclusion_leaves_the_working_copys_status_clean() {
+        use ah_command_trace_server::anti_halting::{
+            DEFAULT_EVIDENCE_DIR, ManualClock, ProcessTimeoutMode, ProcessTimeoutSettings,
+        };
+        use ah_hang_diag::engine::LevelFindings;
+        use ah_hang_diag::{BlockedCategory, Classification, DiagnosticLevel, EngineConfig};
+        use ah_notification_routing::{
+            AdmissionAllowlist, AgentEventQueue, AgentSessionProgress, AntiHaltingChannel,
+            STALL_CONCLUDED, register_anti_halting_producer,
+        };
+
+        const ORG: &str = "org-evidence";
+        const SESSION: &str = "ses_evidence_in_place";
+        let mut log = TakeoverLog::new("live_conclusion_status_clean");
+        let git = |log: &mut TakeoverLog, dir: &Path, args: &[&str]| -> String {
+            let output = std::process::Command::new("git")
+                .args(["-c", "core.hooksPath=/dev/null"])
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .reliable_output()
+                .expect("run git");
+            let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+            log.line(format!(
+                "$ git {}\n{stdout}{}",
+                args.join(" "),
+                String::from_utf8_lossy(&output.stderr)
+            ));
+            assert!(output.status.success(), "git {args:?} failed: {log}");
+            stdout
+        };
+
+        // The session's working copy: a repository with its own tracked
+        // `.ah/config.toml`, clean before the session runs.
+        let repo = tempfile::tempdir().expect("working copy");
+        std::fs::create_dir_all(repo.path().join(".ah")).expect("create .ah");
+        std::fs::write(repo.path().join(".ah/config.toml"), "[anti_halting]\n")
+            .expect("write the repository's configuration");
+        git(&mut log, repo.path(), &["init", "-q", "-b", "main"]);
+        git(&mut log, repo.path(), &["add", "-A"]);
+        git(&mut log, repo.path(), &["commit", "-q", "-m", "init"]);
+        assert_eq!(
+            git(
+                &mut log,
+                repo.path(),
+                &["status", "--porcelain", "--untracked-files=all"]
+            ),
+            "",
+            "clean before the session: {log}"
+        );
+
+        let directory = tempfile::tempdir().expect("queue dir");
+        let store = queue_store(directory.path()).await;
+        let mut allowlist = AdmissionAllowlist::new();
+        register_anti_halting_producer(&mut allowlist);
+        let queue = AgentEventQueue::new(store.pool().clone(), allowlist);
+        let channel = AntiHaltingChannel::new(
+            AgentSessionProgress::new(queue.clone(), "recorder:evidence"),
+            ORG,
+            SESSION,
+            SESSION,
+        );
+        let pid = std::process::id(); // a live pid the monitor can inspect
+        let backend = ah_hang_diag::engine::mock::MockBackend::new()
+            .with_process(pid, std::process::id(), "sh")
+            .with_level(
+                pid,
+                DiagnosticLevel::L1,
+                LevelFindings::classified(Classification::new(BlockedCategory::Interactive, 0.95)),
+                Duration::ZERO,
+            );
+        let engine = Arc::new(HangDiagnosticEngine::new(
+            Arc::new(backend),
+            EngineConfig::default(),
+        ));
+        let config = AntiHaltingConfig::default()
+            .with_initial_timeout(Duration::from_millis(5))
+            .with_max_timeout_extensions(0)
+            .with_evidence_dir(repo.path().join(DEFAULT_EVIDENCE_DIR))
+            .with_process_timeouts(
+                ProcessTimeoutSettings {
+                    mode: ProcessTimeoutMode::Monitor,
+                    ..ProcessTimeoutSettings::default()
+                }
+                .validated()
+                .0,
+            );
+        let setup = LiveAntiHaltingSetup::new(config, SESSION)
+            .with_channel(channel)
+            .with_engine(engine)
+            .with_clock(Arc::new(ManualClock::new()));
+        let mut live = LiveCommands::new(setup, Arc::new(AtomicUsize::new(0)));
+        live.started(
+            u64::from(pid),
+            pid,
+            std::process::id(),
+            "/bin/sh",
+            &args(&["/bin/sh", "-c", "read x"]),
+            StartMarks::default(),
+        );
+        conclude(&mut live);
+
+        let events = eventually_events(&queue, ORG, SESSION, |events| {
+            events.iter().any(|event| event.kind.as_str() == STALL_CONCLUDED)
+        })
+        .await;
+        let follow_up = events
+            .iter()
+            .find(|event| event.kind.as_str() == STALL_CONCLUDED)
+            .and_then(|event| event.follow_up.clone())
+            .unwrap_or_else(|| panic!("a stall.concluded with a follow-up: {events:#?}"));
+        let evidence = repo.path().join(DEFAULT_EVIDENCE_DIR);
+        let evidence = evidence.to_str().expect("utf-8 path");
+        assert!(
+            follow_up.contains(evidence),
+            "the follow-up names a bundle in the working tree: {follow_up}"
+        );
+
+        assert_eq!(
+            git(
+                &mut log,
+                repo.path(),
+                &["status", "--porcelain", "--untracked-files=all"]
+            ),
+            "",
+            "the persisted bundle must not show in git status: {log}"
+        );
+        git(&mut log, repo.path(), &["add", "-A"]);
+        assert_eq!(
+            git(&mut log, repo.path(), &["diff", "--cached", "--name-only"]),
+            "",
+            "git add -A stages no evidence: {log}"
         );
         live.finish().await;
     }

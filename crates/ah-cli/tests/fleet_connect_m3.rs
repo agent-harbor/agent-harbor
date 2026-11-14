@@ -15,8 +15,9 @@
 //! * `test_enroll_status_reports_remint_activity`
 //! * `test_remint_episode_does_not_disturb_a_sibling_enrollment`
 //!
-//! plus one regression test that belongs with them,
-//! `test_a_failed_handshake_does_not_reset_the_mint_rate_limit`.
+//! plus two regression tests that belong with them,
+//! `test_a_failed_handshake_does_not_reset_the_mint_rate_limit` and
+//! `test_a_hub_closing_the_handshake_reports_its_close_code_and_reason`.
 //!
 //! The last four are the **recovering** pool — one with a
 //! [`RevocationRecovery`] installed — which is the configuration the per-user
@@ -31,7 +32,7 @@
 //! against the shared mock access point, because the behaviour under test is
 //! the *supervisor's*: what one enrollment's task does to its siblings, and how
 //! often it is willing to ask the mint for a new identity. The second drives the
-//! real `ah enroll install` binary and the real reconciliation pass, because
+//! real `ah login --bootstrap-token-file` binary and the real reconciliation pass, because
 //! promotion is a registry decision and §2.4.4's "immune to subsequent
 //! reconciliation" is a claim about the pass, not about the CLI.
 //!
@@ -40,6 +41,7 @@
 //!
 //! [`EnrollmentPool`]: ah_cli::server::enrollment_pool::EnrollmentPool
 
+use ah_process_output::ReliableOutput;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -262,7 +264,7 @@ async fn test_revocation_of_one_enrollment_spares_the_others() -> Result<()> {
     assert_eq!(
         revoked_status.state,
         RuntimeState::Lost,
-        "a terminal enrollment reports Lost, which is what `ah enroll status` renders; {}",
+        "a terminal enrollment reports Lost, which is what `ah login status` renders; {}",
         log.context()
     );
 
@@ -717,6 +719,112 @@ async fn test_a_failed_handshake_does_not_reset_the_mint_rate_limit() -> Result<
 }
 
 // =============================================================================
+// test_a_hub_closing_the_handshake_reports_its_close_code_and_reason
+// =============================================================================
+
+/// Regression: when the access point closes the QUIC connection in the middle
+/// of the `Hello`/`HelloAck` exchange, the daemon must report the close it
+/// received — the QUIC variant, the application error code and the peer's
+/// reason — rather than only "the handshake failed".
+///
+/// It previously did neither: the log printed the outermost `anyhow` context
+/// alone ("open bidi control stream"), a stream read error was flattened to
+/// "connection lost", and the status surface recorded nothing for a failed
+/// handshake. An operator looking at a daemon that failed thousands of
+/// handshakes a day could not tell a hub that refused it from one that was
+/// overloaded or restarting.
+///
+/// The mock reads the executor's `Hello` and then closes the connection with a
+/// known code and a reason that is not clean text, so the test also pins that
+/// the remote reason reaches `ah login status` escaped.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_hub_closing_the_handshake_reports_its_close_code_and_reason() -> Result<()> {
+    ah_connectivity::install_default_crypto_provider();
+    let log = TestLog::create("test_a_hub_closing_the_handshake_reports_its_close_code_and_reason");
+
+    const NAME: &str = "closed-mid-handshake";
+    const CLOSE_CODE: u32 = 0x4842_0007;
+    const CLOSE_REASON: &[u8] = b"hub overloaded\n\x1b[2J";
+    // `sanitize_reason`'s spelling of CLOSE_REASON: control characters escaped.
+    const EXPECTED: &str =
+        "quic application_closed code=0x48420007 reason=\"hub overloaded\\n\\u{1b}[2J\"";
+
+    let ca = Arc::new(generate_test_ca());
+    let server = MockAccessPoint::spawn(&ca).await?;
+    let connector = Arc::new(TestConnector::new(ca.cert.der().to_vec()));
+    let (cert_der, key_der) = issue_leaf(
+        &ca,
+        &format!("spiffe://example.org/ah/executor/{NAME}"),
+        &[],
+        true,
+    )?;
+    connector
+        .insert(
+            NAME,
+            TestSvidBlob {
+                cert_der,
+                key_der,
+                target: server.addr(),
+            },
+        )
+        .await;
+    server.close_on_hello_for(NAME, CLOSE_CODE, CLOSE_REASON).await;
+
+    let pool = EnrollmentPool::new(pool_config(connector.clone()));
+    let remote = format!("https://{}", server.addr());
+    pool.start(&registry_with(vec![entry(NAME, &remote)])).await;
+
+    // Each reconnect clears `last_error` the moment QUIC comes up (`Available`)
+    // and the failed handshake records it again, so the whole expectation is
+    // checked on one snapshot inside the wait: a status read afterwards could
+    // land in that window and see `None`.
+    let handles = pool.handles();
+    let reported = wait_until(Duration::from_secs(30), || {
+        let handles = handles.clone();
+        async move {
+            let map = handles.read().await;
+            match map.get(NAME) {
+                Some(h) => h.current_status().await.last_error.is_some_and(|err| {
+                    err.starts_with("Hello/HelloAck handshake failed: ") && err.contains(EXPECTED)
+                }),
+                None => false,
+            }
+        }
+    })
+    .await;
+    let status = {
+        let map = handles.read().await;
+        map.get(NAME).context("closed-mid-handshake handle")?.current_status().await
+    };
+    let observations = server.observations(NAME).await;
+    log.record(format!(
+        "status = {status:?}; hellos={} heartbeats={}",
+        observations.hellos, observations.heartbeats
+    ));
+
+    // The premise: the close happened during the handshake, after the hub read
+    // a `Hello`, and no connection ever got past it.
+    assert!(
+        observations.hellos >= 1 && observations.heartbeats == 0,
+        "the mock must have closed connections mid-handshake; hellos={} heartbeats={}; {}",
+        observations.hellos,
+        observations.heartbeats,
+        log.context()
+    );
+    assert!(
+        reported,
+        "the daemon's status must say the handshake failed and carry the hub's close \
+         as {EXPECTED:?}, but `ah login status` would have shown {:?}; {}",
+        status.last_error,
+        log.context()
+    );
+
+    pool.shutdown().await;
+    server.shutdown().await;
+    Ok(())
+}
+
+// =============================================================================
 // test_enroll_install_promotes_auto_row_in_place
 // =============================================================================
 
@@ -854,7 +962,7 @@ fn pem_block(label: &str, der: &[u8]) -> String {
 
 /// Fleet Connect M3 verification entry.
 ///
-/// `ah enroll install` over an auto row flips `source` to `operator`, preserves
+/// `ah login --bootstrap-token-file` over an auto row flips `source` to `operator`, preserves
 /// the SVID and `executor_id`, and makes the row immune to subsequent
 /// reconciliation.
 ///
@@ -900,20 +1008,23 @@ async fn test_enroll_install_promotes_auto_row_in_place() -> Result<()> {
 
     // --- The escape hatch: the real binary, no new identity material ---------
     let output = std::process::Command::new(ah_bin())
-        .arg("enroll")
+        .arg("login")
         .arg("--state-dir")
         .arg(&host.paths.state_dir)
         .arg("--control-socket")
         .arg(&host.paths.control_socket)
-        .arg("install")
-        .arg("--remote-server")
+        .arg("--server")
         .arg(&promoted_server)
-        .arg("--name")
+        .arg("--enrollment")
         .arg(PROMOTED)
+        // No token: the promotion keeps the automatic row's SVID, and
+        // `--identity-provider spiffe` (the default) selects the unattended form.
+        .arg("--identity-provider")
+        .arg("spiffe")
         .env("HOME", &host.root)
         .env("AH_HOME", &host.root)
-        .output()
-        .context("run ah enroll install")?;
+        .reliable_output()
+        .context("run ah login --bootstrap-token-file")?;
     log.record(format!(
         "install status={:?}\nstdout={}\nstderr={}",
         output.status.code(),
@@ -922,7 +1033,7 @@ async fn test_enroll_install_promotes_auto_row_in_place() -> Result<()> {
     ));
     assert!(
         output.status.success(),
-        "ah enroll install must succeed; {}",
+        "ah login --bootstrap-token-file must succeed; {}",
         log.context()
     );
 
@@ -1373,7 +1484,7 @@ async fn test_pausing_an_enrollment_stops_its_remint_episode() -> Result<()> {
         status.state,
         RuntimeState::Paused,
         "the enrollment must REPORT itself paused — a recovery episode that \
-         overwrote the state with `Lost` would leave `ah enroll status` telling \
+         overwrote the state with `Lost` would leave `ah login status` telling \
          the user their pause did not take; {}",
         log.context()
     );
@@ -1416,7 +1527,7 @@ async fn test_pausing_an_enrollment_stops_its_remint_episode() -> Result<()> {
 
 /// The name an administrator would look up. Carried end to end — from the
 /// refusal the recovery returns, through the runtime status, into the line
-/// `ah enroll status` prints.
+/// `ah login status` prints.
 const WITHHOLDING_POLICY: &str = "no-personal-laptops";
 
 /// A [`RevocationRecovery`] whose mint the tenant's policy withholds, exactly as
@@ -1528,7 +1639,7 @@ async fn test_policy_denied_mint_fails_closed_naming_the_policy() -> Result<()> 
     assert!(
         named_the_policy,
         "§2.4.5 requires the daemon to fail closed with a diagnostic NAMING the \
-         policy; `ah enroll status` would have shown {:?}; {}",
+         policy; `ah login status` would have shown {:?}; {}",
         status.last_error,
         log.context()
     );
@@ -1562,7 +1673,7 @@ async fn test_policy_denied_mint_fails_closed_naming_the_policy() -> Result<()> 
         log.context()
     );
 
-    // The diagnostic reaches the surface a user reads. `ah enroll status` prints
+    // The diagnostic reaches the surface a user reads. `ah login status` prints
     // this exact line.
     let rendered = ah_cli::enroll::format_enrollment_status_line(
         &ah_cli::enroll::control_protocol::EnrollmentStatus {
@@ -1575,12 +1686,13 @@ async fn test_policy_denied_mint_fails_closed_naming_the_policy() -> Result<()> 
             source: EnrollmentSource::Auto,
             remint_attempts: status.remint_attempts,
             remints_succeeded: status.remints_succeeded,
+            ..Default::default()
         },
     );
-    log.record(format!("ah enroll status line: {rendered}"));
+    log.record(format!("ah login status line: {rendered}"));
     assert!(
         rendered.contains(WITHHOLDING_POLICY),
-        "the policy's name must reach the line `ah enroll status` prints, or the \
+        "the policy's name must reach the line `ah login status` prints, or the \
          diagnostic exists only in a struct: {rendered}; {}",
         log.context()
     );
@@ -1596,7 +1708,7 @@ async fn test_policy_denied_mint_fails_closed_naming_the_policy() -> Result<()> 
 
 /// Fleet Connect M3 verification entry.
 ///
-/// `ah enroll status` reports re-mint activity, so "this machine is not
+/// `ah login status` reports re-mint activity, so "this machine is not
 /// connected" can be told apart from "this machine is not even trying".
 ///
 /// The two counters live on the pool's runtime status, and until now stopped
@@ -1608,7 +1720,7 @@ async fn test_policy_denied_mint_fails_closed_naming_the_policy() -> Result<()> 
 /// the arithmetic between them.
 ///
 /// The counters are read out of the real [`DaemonState::snapshot_status`] the
-/// control socket answers `ah enroll status` with — not off the handle — because
+/// control socket answers `ah login status` with — not off the handle — because
 /// the gap this closes was precisely between the handle and the snapshot.
 ///
 /// [`DaemonState::snapshot_status`]: ah_cli::server::enrollment_agent::DaemonState::snapshot_status
@@ -1676,7 +1788,7 @@ async fn test_enroll_status_reports_remint_activity() -> Result<()> {
     ));
     assert!(
         reported,
-        "the status snapshot the control socket answers `ah enroll status` with must \
+        "the status snapshot the control socket answers `ah login status` with must \
          carry re-mint activity; got attempts={} succeeded={}; {}",
         row.remint_attempts,
         row.remints_succeeded,
@@ -1691,11 +1803,11 @@ async fn test_enroll_status_reports_remint_activity() -> Result<()> {
     );
 
     let rendered = ah_cli::enroll::format_enrollment_status_line(&row);
-    log.record(format!("ah enroll status line: {rendered}"));
+    log.record(format!("ah login status line: {rendered}"));
     assert!(
         rendered.contains(&format!("remint-attempts={}", row.remint_attempts))
             && rendered.contains(&format!("remints-succeeded={}", row.remints_succeeded)),
-        "re-mint activity must reach the line `ah enroll status` prints: {rendered}; {}",
+        "re-mint activity must reach the line `ah login status` prints: {rendered}; {}",
         log.context()
     );
 

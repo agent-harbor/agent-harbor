@@ -71,6 +71,7 @@ impl DynamicRouter {
             scenario: Default::default(),
             backends: None,
             overload: Default::default(),
+            admin: Default::default(),
         };
 
         let config = std::sync::Arc::new(tokio::sync::RwLock::new(temp_config));
@@ -226,6 +227,8 @@ impl DynamicRouter {
             api_key: config.api_key.clone(),
             headers: config.headers.clone(),
             auth_mode: config.auth_mode,
+            cloaking: config.cloaking,
+            client_headers: Vec::new(),
             browser_backend: config.browser_backend.clone(),
         }
     }

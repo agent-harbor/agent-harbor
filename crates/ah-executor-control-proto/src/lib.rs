@@ -38,6 +38,8 @@
 use std::{fmt, io, sync::Arc, time::Duration};
 
 pub mod account_limits;
+pub mod guest;
+pub mod svid_renewal;
 pub mod workspace;
 pub use account_limits::{
     AccountLimitObservationsRefused, AccountLimitObservationsReported,
@@ -404,6 +406,24 @@ pub enum PullRpcRequest {
         /// review reports produced in an isolated VM/devcontainer workspace.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         output_files: Vec<String>,
+        /// The session's assembled prompt (Enabled-Practices EP2,
+        /// `specs/Enabled-Practices.md` § "Prompt assembly"): the JSON
+        /// `ah_prompt_assembly::PromptSnapshot` document the server assembled
+        /// and recorded for the session, which the executor delivers to the
+        /// agent unchanged — the system text on the agent's own system-prompt
+        /// channel, or in front of the first user turn when the agent has none,
+        /// and the task fragments in front of the first user turn — exactly as
+        /// a local launcher's `--prompt-snapshot` delivers it. It is
+        /// instruction text, never a credential.
+        ///
+        /// An executor built before this field would ignore it and run the
+        /// agent without its instructions, so the server places a session
+        /// that carries one only on an executor that advertises
+        /// [`PROMPT_SNAPSHOT_FEATURE`]; an executor that receives one refuses
+        /// the run rather than drop it when the snapshot does not verify
+        /// ([`PROMPT_SNAPSHOT_REFUSED_CODE`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_snapshot: Option<String>,
     },
 
     /// Reattach (`Executor-Enrollment.md` §6.7.1): ask the executor for the
@@ -490,7 +510,35 @@ pub enum PullRpcRequest {
     /// one of the `RESUME_*` codes, [`SESSION_IDENTITY_REFUSED_CODE`] or
     /// [`workspace::PATH_REFUSED_CODE`].
     ResumeAgent(ResumeAgentRequest),
+
+    /// The session `session_id` has ended on the server: its row was deleted
+    /// (which deletes its placement, the route of every post-run surface to
+    /// this executor), or the reaper ended it past its deadline
+    /// (`specs/Executor-Enrollment.md` §3.1.1, owner decision D8; §6.3). Its
+    /// agent run ending does not end it: the session's diff, file reads,
+    /// review, recording and forks are still served from this executor after
+    /// its run completed, failed or was cancelled.
+    ///
+    /// The executor releases what it holds for the session. A guest-mode host
+    /// tears the session's guest down (its VM, its disk, its key). A host-mode
+    /// executor releases only the session's in-memory state (its retained
+    /// result) and never deletes a workspace, a snapshot or a recording.
+    ///
+    /// Idempotent, answered [`PullRpcResponse::Ack`]: a session the executor
+    /// holds nothing for is no error. The server enqueues exactly one per
+    /// session end, durably, under a command id derived from the session, and
+    /// delivers it only to an executor that advertises [`SESSION_END_FEATURE`].
+    EndSession { session_id: String },
 }
+
+/// The feature an executor advertises when it understands
+/// [`PullRpcRequest::EndSession`] (§6.8). The gateway delivers an
+/// `EndSession` only to an executor that advertises it; for one built before
+/// it, the command is completed without delivery.
+pub const SESSION_END_FEATURE: &str = "sessions.end";
+
+/// [`SESSION_END_FEATURE`]'s version.
+pub const SESSION_END_FEATURE_VERSION: &str = "1.0.0";
 
 // =============================================================================
 // Resuming a session on an executor (Fleet-Session-Archive FSA7, FSA7b)
@@ -516,6 +564,23 @@ pub struct ResumeAgentRequest {
     /// session's own recorded directory, so it names none (`bad_request`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    /// The source session's assembled prompt (Enabled-Practices EP2,
+    /// `specs/Enabled-Practices.md` § "Prompt assembly"): the JSON
+    /// `ah_prompt_assembly::PromptSnapshot` document the hub recorded for the
+    /// continuation, a copy of the one its source ran with. The resumed
+    /// transcript already carries the source's first user turn, and with it
+    /// any instructions that rode that turn; the system text of an agent that
+    /// took it on its own system-prompt channel (Claude Code's
+    /// `--append-system-prompt` / `--system-prompt`) is not part of the
+    /// transcript, so the executor applies it again on that channel. Only an
+    /// [`ResumeSource::Archived`] resume carries one: a native session the hub
+    /// never recorded has no snapshot. Like `ExecuteAgent`'s it is
+    /// instruction text, never a credential; the hub sends one only to an
+    /// executor that advertises [`PROMPT_SNAPSHOT_FEATURE`], and an executor
+    /// that cannot deliver it refuses the run
+    /// ([`PROMPT_SNAPSHOT_REFUSED_CODE`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_snapshot: Option<String>,
 }
 
 /// What a [`ResumeAgentRequest`] resumes.
@@ -629,6 +694,29 @@ pub const RESUME_SOURCE_NOT_FOUND_CODE: &str = "resume_source_not_found";
 pub const RESUME_SOURCE_IN_USE_CODE: &str = "resume_source_in_use";
 
 // =============================================================================
+// Assembled prompts (Enabled-Practices EP2)
+// =============================================================================
+
+/// The capability an executor advertises (Executor-Enrollment §6.8) when it
+/// delivers an [`PullRpcRequest::ExecuteAgent`]'s `prompt_snapshot` to the
+/// agent. The hub places a session whose prompt it assembles only on an
+/// executor that advertises it, `Available`: an executor built before the
+/// field would decode the request, ignore the snapshot and run the agent
+/// without its instructions, so it is refused up front, naming the
+/// capability, and nothing is placed.
+pub const PROMPT_SNAPSHOT_FEATURE: &str = "sessions.prompt_snapshot";
+
+/// The version of the [`PROMPT_SNAPSHOT_FEATURE`] surface.
+pub const PROMPT_SNAPSHOT_FEATURE_VERSION: &str = "1.0.0";
+
+/// The error code of an [`PullRpcRequest::ExecuteAgent`] whose
+/// `prompt_snapshot` the executor cannot deliver: it does not parse, names a
+/// format or delivery channel this executor does not know, or its system text
+/// does not match its recorded hash. Nothing was launched. Deterministic, so
+/// the gateway treats it as terminal: a redelivery carries the same snapshot.
+pub const PROMPT_SNAPSHOT_REFUSED_CODE: &str = "prompt_snapshot_refused";
+
+// =============================================================================
 // Operation executions (Graph-Workflows: hosted operation executions)
 // =============================================================================
 
@@ -648,6 +736,14 @@ pub const WORKFLOW_COMMANDS_ATTRIBUTE: &str = "workflowCommands";
 /// `contains` constraint so a `workflow` execution lands only on an executor
 /// registering exactly the pinned program.
 pub const WORKFLOW_PINS_ATTRIBUTE: &str = "workflowPins";
+
+/// The [`OPERATION_PROGRAM_FEATURE`] attribute listing the script
+/// interpreters (`node`, `python`, `bash`, `sh`) the executor can run a
+/// script asset under, which placement matches with a `contains` constraint
+/// so a `script` execution lands only on an executor that has its pinned
+/// interpreter. An executor that predates it lists none and is placed no
+/// script.
+pub const INTERPRETERS_ATTRIBUTE: &str = "interpreters";
 
 /// The [`WORKFLOW_PINS_ATTRIBUTE`] entry of command `name` pinned at `digest`.
 pub fn workflow_pin(name: &str, digest: &str) -> String {
@@ -738,6 +834,18 @@ pub struct OperationExecutionRequest {
     /// under `ah sandbox`, and not at all when that is impossible.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<OperationSandbox>,
+    /// Credential environment of the run: the SDK token a registered
+    /// workflow command's execution is given, bound to its own operation
+    /// (Graph-Workflows GW4). Minted by the server when it dispatches the
+    /// command and, like an `ExecuteAgent`'s, never carried by the durable
+    /// command: the dispatch seals it into a grant bound to the command and
+    /// its executor, leaving only [`Self::credential_reference`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credential_env: Vec<AgentCredentialEnv>,
+    /// The single-use reference the executor redeems for
+    /// [`Self::credential_env`] over its own connection when the run starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_reference: Option<String>,
 }
 
 /// How an operation's program run ended, as the executor reports it.
@@ -830,6 +938,38 @@ impl PullRpcError {
 }
 
 impl PullRpcRequest {
+    /// The session a request acts for, when it names one: the session whose
+    /// workspace, recording or run it reads or drives. A gateway delivers a
+    /// session-scoped executor identity only requests that name its own
+    /// session (`specs/Executor-Enrollment.md` §3.1.1), so a request that
+    /// names none (a branch, the executor itself) is never one of them.
+    pub fn session_id(&self) -> Option<&str> {
+        match self {
+            PullRpcRequest::GetSessionDiff { session_id }
+            | PullRpcRequest::GetSessionDiffPath { session_id, .. }
+            | PullRpcRequest::ReadSessionFile { session_id, .. }
+            | PullRpcRequest::GetSessionLogs { session_id, .. }
+            | PullRpcRequest::GetRecordingMoments { session_id }
+            | PullRpcRequest::RecordingSeek { session_id, .. }
+            | PullRpcRequest::GetRecordingHistory { session_id, .. }
+            | PullRpcRequest::StreamSessionEvents { session_id }
+            | PullRpcRequest::AwaitAgentResult { session_id, .. }
+            | PullRpcRequest::Workspace { session_id, .. }
+            | PullRpcRequest::CancelOperation { session_id }
+            | PullRpcRequest::EndSession { session_id } => Some(session_id),
+            PullRpcRequest::ExecuteAgent { session_id, .. } => session_id.as_deref(),
+            PullRpcRequest::ExecuteOperation(request) => Some(&request.session_id),
+            PullRpcRequest::ResumeAgent(request) => Some(&request.session_id),
+            PullRpcRequest::ListBranches { .. }
+            | PullRpcRequest::BranchStatus { .. }
+            | PullRpcRequest::BranchDiff { .. }
+            | PullRpcRequest::ReadBranchFile { .. }
+            | PullRpcRequest::WriteBranchFile { .. }
+            | PullRpcRequest::Heartbeat { .. }
+            | PullRpcRequest::Goodbye { .. } => None,
+        }
+    }
+
     /// Stable string used for tracing/log lines. Mirrors the variant name
     /// in lowercase snake_case.
     pub fn method_name(&self) -> &'static str {
@@ -855,6 +995,7 @@ impl PullRpcRequest {
             PullRpcRequest::ExecuteOperation(_) => "execute_operation",
             PullRpcRequest::CancelOperation { .. } => "cancel_operation",
             PullRpcRequest::ResumeAgent(_) => "resume_agent",
+            PullRpcRequest::EndSession { .. } => "end_session",
         }
     }
 
@@ -1193,6 +1334,15 @@ impl PullRpcError {
         }
     }
 
+    /// Build the refused-prompt-snapshot envelope
+    /// ([`PROMPT_SNAPSHOT_REFUSED_CODE`]).
+    pub fn prompt_snapshot_refused(detail: impl Into<String>) -> Self {
+        Self {
+            code: PROMPT_SNAPSHOT_REFUSED_CODE.to_string(),
+            message: detail.into(),
+        }
+    }
+
     /// Build the reattach-too-late rejection envelope
     /// ([`AGENT_RESULT_NOT_RETAINED_CODE`]).
     pub fn agent_result_not_retained(detail: impl Into<String>) -> Self {
@@ -1438,6 +1588,7 @@ mod tests {
             credential_reference: Some(format!("{CREDENTIAL_REFERENCE_PREFIX}opaque")),
             credential_projection: None,
             output_files: Vec::new(),
+            prompt_snapshot: None,
         };
         let json = serde_json::to_string(&request).expect("serialize");
         assert!(!json.contains("credential_env"), "{json}");
@@ -1524,6 +1675,7 @@ mod tests {
                 credential_reference: None,
                 credential_projection: None,
                 output_files: Vec::new(),
+                prompt_snapshot: None,
             }
             .is_idempotent()
         );
@@ -1565,6 +1717,7 @@ mod tests {
             },
             prompt: "go on".into(),
             cwd: None,
+            prompt_snapshot: None,
         });
         write_message(&mut a, &request).await.expect("write");
         let decoded: PullRpcRequest = read_message(&mut b).await.expect("read");
@@ -1584,7 +1737,22 @@ mod tests {
             "the advertised source kind is the wire kind"
         );
         assert!(json.get("cwd").is_none(), "{json}");
+        assert!(json.get("prompt_snapshot").is_none(), "{json}");
         assert!(!json.to_string().contains("credential"), "{json}");
+
+        // The source's assembled prompt (Enabled-Practices EP2) round-trips,
+        // and a request from a hub built before the field decodes without it.
+        let mut with_prompt = resume.clone();
+        with_prompt.prompt_snapshot = Some("{\"format\":1}".into());
+        let with_prompt = PullRpcRequest::ResumeAgent(with_prompt);
+        write_message(&mut a, &with_prompt).await.expect("write");
+        let decoded: PullRpcRequest = read_message(&mut b).await.expect("read");
+        assert_eq!(decoded, with_prompt);
+        let decoded: PullRpcRequest = serde_json::from_value(json.clone()).expect("decode");
+        assert_eq!(
+            decoded, request,
+            "an older hub's request decodes with no snapshot"
+        );
 
         // FSA7b's in-place source: tagged `native`, its advertised kind.
         let native = PullRpcRequest::ResumeAgent(ResumeAgentRequest {
@@ -1595,6 +1763,7 @@ mod tests {
             },
             prompt: "go on".into(),
             cwd: None,
+            prompt_snapshot: None,
         });
         write_message(&mut a, &native).await.expect("write");
         let decoded: PullRpcRequest = read_message(&mut b).await.expect("read");
@@ -1628,7 +1797,8 @@ mod tests {
 
     /// An operation execution survives the wire under its own method, is a
     /// launch (journaled, never re-run) while its cancel is not, and carries
-    /// no credential field at all.
+    /// no credential field when it has no credential (a script's execution);
+    /// a registered command's carries only its sealed reference.
     #[tokio::test]
     async fn operation_execution_round_trips_and_is_a_distinct_launch() {
         let (mut a, mut b) = duplex(64 * 1024);
@@ -1651,6 +1821,8 @@ mod tests {
                 sandbox_type: "local".into(),
                 flags: vec!["--allow-network".into(), "false".into()],
             }),
+            credential_env: Vec::new(),
+            credential_reference: None,
         });
         write_message(&mut a, &request).await.expect("write");
         let decoded: PullRpcRequest = read_message(&mut b).await.expect("read");
@@ -1661,6 +1833,28 @@ mod tests {
         let json = serde_json::to_string(&request).expect("serialize");
         assert!(json.contains(r#""method":"execute_operation""#), "{json}");
         assert!(!json.contains("credential"), "{json}");
+        let referenced = PullRpcRequest::ExecuteOperation(OperationExecutionRequest {
+            program: OperationProgram::Workflow {
+                command: "nest".into(),
+                digest: "sha256:ab".into(),
+                args: Vec::new(),
+            },
+            credential_reference: Some("grant-1".into()),
+            ..match &request {
+                PullRpcRequest::ExecuteOperation(execution) => execution.clone(),
+                _ => unreachable!("an execution"),
+            }
+        });
+        let json = serde_json::to_string(&referenced).expect("serialize");
+        assert!(
+            json.contains(r#""credential_reference":"grant-1""#),
+            "{json}"
+        );
+        assert!(!json.contains("credential_env"), "{json}");
+        assert_eq!(
+            serde_json::from_str::<PullRpcRequest>(&json).expect("decode"),
+            referenced
+        );
 
         let cancel = PullRpcRequest::CancelOperation {
             session_id: "s-1".into(),

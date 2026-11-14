@@ -2,7 +2,13 @@
 
 # Vault Accounts and Their Credentials: Operations
 
-> **Status:** ☐ Proposed, 2026-10-26, awaiting the operator's approval.
+> **Status:** ☐ Approved 2026-10-27 (approved by the operator's instruction to implement VAR-AREQ1 and VAR-AREQ2). Implemented (phase 2,
+> 2026-10-27): Q85 except the daemon's unattended trigger (the configuration
+> and the decision are implemented), Q89, and the CLI additions of Q90.
+> Implemented (phase 3, 2026-10-27): Q86 (see
+> [§ Implementation (phase 3)](#implementation-phase-3), which also lists what
+> is not done), re-authentication recording the new family, and the
+> credential selector of `reauth` and `verify`.
 > Part of [Vault-Account-Credentials.md](Vault-Account-Credentials.md), whose
 > terms and objects it uses: minting a credential in an existing account
 > (Q85), selection and limits per account (Q86), retire and remove at both
@@ -91,7 +97,10 @@ tokens.
 **Re-authentication** (`ah credentials reauth`) of a credential on its
 holder replaces that credential's secret in place: same id and label, a new
 `family_sha256` and `minted_at`, the identity checked as in step 1. It is
-how a `needs_login` or `reuse_detected` credential comes back.
+how a `needs_login` or `reuse_detected` credential comes back. ✓ Implemented
+(phase 3): `reauth`, and a `mint` of the credential held here, record the
+new family at the next publish; `reauth` and `verify` take the credential
+selector and refuse a credential held by another device, naming it.
 
 ## Selection and limits per account (Q86)
 
@@ -168,6 +177,51 @@ works on the account, whichever credential carried the request:
   `preferred-accounts`, `allowed-accounts`) names accounts, as today; it
   applies to all of an account's credentials and through the alias of a
   merged account (Q82 rule 5).
+
+### Implementation (phase 3)
+
+✓ 2026-10-27; interpretations recorded for review:
+
+- **The `load` report** is a window row of the account-limits store: kind
+  `other`, scope `load/<reporter>` (one row per reporter under the merge
+  rule's one latest row per window), unit `sessions`, `used` the count,
+  status `ok`, no reset (`ah_account_limits::load`). It travels through the
+  existing synchronization (AL15-AL17) unchanged, as AL27's banked-reset row
+  does, so a server or device of an earlier build stores and serves it; the
+  list route, the CLI and selection leave it out of the account's windows.
+  Its source is the reporter's (`proxy_header` for the proxy); its scope,
+  not its source, makes it a load report. The proxy reports as the reporter
+  `proxy` (one proxy per deployment; the server stores its rows under
+  `proxy:<registration id>`), checks every minute, and sends on a change at
+  most once a minute and every 10 minutes while not zero.
+- **The limit view** `account-limits-view.json` (format
+  `ah-account-limits-view/v1`): `written_at`, `windows[]` (`account_id`,
+  `window_kind`, `scope`, `status`, `used_percent`, `reset_at_ms`,
+  `observed_at_ms`, `device_id`) and `load[]` (`account_id`, `reporter`,
+  `device_id`, `sessions`, `reported_at_ms`), for the accounts the store
+  lists, by every name the store serves them under (an alias, or the old name
+  of a merged account). The custodian's sync pulls every latest row (`GET
+/api/v1/account-limits/sync/windows`) from the server its user
+  configuration names in `credentials.account-limits.sync-server`, with that
+  catalog entry's key. A server that cannot be reached does not fail the
+  vault's sync; the view keeps its last `written_at`.
+- **The proxy** reads the view at each selection, in the runtime switch's
+  alternates (the same selection) and in the wait-out's earliest release: a
+  limited window with a future reset holds the account (unless its own book
+  has a later reading of the window that does not), and a fresh view's load
+  reports of other reporters count toward the cap and the live load; its own
+  (`proxy`) reports are left out. Its registration reports the view's state
+  (`fresh`, `stale`, `missing`), which `ah servers proxy status` prints with
+  `limit_view_stale` or `limit_view_missing`.
+- **A workstation's launch** adds the other reporters' current load from
+  its store (the AL16 sync keeps the proxy's rows there) to its live counts.
+- **Not done:** a workstation's daemon does not report its own local-mode
+  sessions yet. The session registry records the account of a remote-mode
+  launch as the session's account too (RAR-AREQ6), so its counts cannot
+  tell a local-mode session from a remote-mode one, which the proxy counts;
+  reporting them needs that distinction recorded first. Until then the
+  proxy's cap counts its own sessions and the workstations' counts include
+  the proxy's.
 
 ## Retire and remove at both levels (Q89)
 
@@ -259,7 +313,14 @@ normally) and `credentials`:
 
 `holder` and `holder_state` are `null` for a reusable credential;
 `active_here` marks the credential this device would use (§ Local registry
-of the model); `local_copy` is `null` or `retired`. The approved Q79
+of the model); `local_copy` is `null` or `retired`; `conflict` (✓ added in
+phase 1, 2026-10-27) is `null`, `account_identity_mismatch` or
+`concurrent_creation` ([Vault-Account-Credentials.md § Merging concurrent
+edits](Vault-Account-Credentials.md#merging-concurrent-edits-q88)), shown in
+text as `conflict: <code>`. Nothing in the vault marks the custodian, so
+`list` names a credential `held by <device>, not served` when its holder is
+the custodian as this device knows it: a holder of a credential the proxy
+serves, or this device when its store is the proxy's. The approved Q79
 account-level `holder`, `holder_state`, `secret_here` and `distribution`
 are not emitted (Q79 is not implemented, so no consumer reads them).
 
@@ -268,7 +329,13 @@ the account; its CREDENTIAL column summarizes the credentials
 (`2 credentials · 1 here · ok`, or the worst state first:
 `desk: needs login`). The single-account view lists the credentials as
 `list` does. The JSON (the REST list shape) gains the same `credentials`
-array per account instead of Q79's `custody` object.
+array per account instead of Q79's `custody` object. ✓ Implemented under
+the name `vault_credentials` (2026-10-27): in the REST list shape
+`credentials` already holds the per-device credential facts of the
+account-limits store
+([Account-Limits-Dashboard.md § REST API](Account-Limits-Dashboard.md#rest-api)),
+so the array of this design could not take that name there; `list --json`
+names it `credentials`, as specified.
 
 **Command-line additions**, each because no existing one expresses it:
 

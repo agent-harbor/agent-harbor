@@ -6,6 +6,7 @@
 //! This module handles post-task verification including running tests,
 //! checking expected files, and validating status file structure.
 
+use ah_process_output::ReliableOutput;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -101,7 +102,7 @@ impl Verifier {
             let output = Command::new(parts[0])
                 .args(&parts[1..])
                 .current_dir(&self.workspace_dir)
-                .output()
+                .reliable_output()
                 .context("Failed to run test command")?;
 
             let stdout = String::from_utf8_lossy(&output.stdout);

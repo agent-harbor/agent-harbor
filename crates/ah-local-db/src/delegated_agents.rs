@@ -51,6 +51,57 @@ use std::collections::BTreeMap;
 
 use crate::{Error, Result};
 
+/// The spend-ledger role a delegated agent's LLM turns are recorded under
+/// ([`DelegatedAgentsStore::record_llm_turn_spend`]).
+pub const DELEGATED_AGENT_SPEND_ROLE: &str = "delegated_agent";
+
+/// Microdollars in one cent.
+const MICRODOLLARS_PER_CENT: u64 = 10_000;
+
+/// The spend-ledger campaign of delegated agent `agent_id`: every turn the
+/// agent runs, across all its sessions, so that the campaign scope's
+/// `monthly` rollup is the agent's monthly cost.
+pub fn delegated_agent_spend_campaign(agent_id: &str) -> String {
+    format!("delegated-agent:{agent_id}")
+}
+
+/// One settled LLM turn of a delegated agent's session, for
+/// [`DelegatedAgentsStore::record_llm_turn_spend`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DelegatedAgentTurn {
+    /// The delegated-agent session that ran the turn.
+    pub session_id: String,
+    /// The request's id, unique within the session.
+    pub request_id: String,
+    /// The provider that served it.
+    pub provider: String,
+    /// The model, as the request named it.
+    pub model: String,
+    /// The account that served it, when known.
+    pub credential_account: Option<String>,
+    /// The turn's tokens (`ah_llm_cost::UsageBreakdown`'s categories).
+    pub usage: ah_domain_types::spend::SpendTurnUsage,
+    /// API-equivalent cost, microdollars; `None` when unpriced.
+    pub cost_microdollars: Option<u64>,
+    /// When it settled, Unix milliseconds.
+    pub recorded_at_ms: i64,
+}
+
+/// The start, Unix milliseconds, of UTC month `period_month` (`YYYY-MM`,
+/// the cost ledger's period key).
+fn month_start_ms(period_month: &str) -> Result<i64> {
+    chrono::NaiveDate::parse_from_str(&format!("{period_month}-01"), "%Y-%m-%d")
+        .ok()
+        .filter(|_| period_month.len() == 7)
+        .and_then(|day| day.and_hms_opt(0, 0, 0))
+        .map(|midnight| midnight.and_utc().timestamp_millis())
+        .ok_or_else(|| {
+            Error::generic(format!(
+                "cost period {period_month:?} is not a YYYY-MM month"
+            ))
+        })
+}
+
 // ---------------------------------------------------------------------
 // Patch + NewXxx types
 // ---------------------------------------------------------------------
@@ -1711,8 +1762,10 @@ impl<'a> DelegatedAgentsStore<'a> {
         }
     }
 
-    /// Atomically add to the monthly cost ledger and return the new
-    /// total in cents.
+    /// Atomically add to the pre-ledger monthly cents ledger and return
+    /// that ledger's new total in cents. For a caller that knows only a
+    /// cents figure; an LLM turn with its tokens is recorded with
+    /// [`Self::record_llm_turn_spend`] instead.
     pub async fn add_cost_cents(
         &self,
         org_id: &str,
@@ -1773,9 +1826,85 @@ impl<'a> DelegatedAgentsStore<'a> {
         Ok(new_total)
     }
 
-    /// Read the current month's cost ledger total in cents.  Returns 0
-    /// when no row exists yet.
+    /// Record one settled LLM turn of delegated agent `agent_id` of
+    /// `org_id` in the fleet-wide spend ledger
+    /// ([`crate::SpendLedgerStore::record_turn`]), which coding sessions
+    /// and Manager loops record into too
+    /// (`specs/Spend-Circuit-Breakers.md` § "Current State",
+    /// delegated-agent cost gate). The agent's turns form one campaign,
+    /// [`delegated_agent_spend_campaign`], under the role
+    /// [`DELEGATED_AGENT_SPEND_ROLE`], so the agent's monthly cost is the
+    /// campaign scope's `monthly` rollup, which
+    /// [`Self::read_cost_total_cents`] reads. A replayed
+    /// `(session_id, request_id)` is recorded once.
+    pub async fn record_llm_turn_spend(
+        &self,
+        org_id: &str,
+        agent_id: &str,
+        turn: &DelegatedAgentTurn,
+    ) -> Result<crate::SpendRecordOutcome> {
+        validate_tenant_id(org_id)?;
+        if agent_id.is_empty() {
+            return Err(Error::generic("a delegated-agent turn needs an agent id"));
+        }
+        let turn = crate::SpendTurn {
+            scopes: crate::SpendTurnScopes {
+                org_id: org_id.to_string(),
+                team_id: None,
+                campaign_id: Some(delegated_agent_spend_campaign(agent_id)),
+                session_id: turn.session_id.clone(),
+                role: DELEGATED_AGENT_SPEND_ROLE.to_string(),
+            },
+            request_id: turn.request_id.clone(),
+            provider: turn.provider.clone(),
+            model: turn.model.clone(),
+            credential_account: turn.credential_account.clone(),
+            usage: turn.usage,
+            cost_microdollars: turn.cost_microdollars,
+            recorded_at_ms: turn.recorded_at_ms,
+        };
+        crate::SpendLedgerStore::new(self.pool).record_turn(&turn).await
+    }
+
+    /// Read the month's cost total of delegated agent `agent_id` in cents:
+    /// the agent's spend-ledger turns of that UTC month
+    /// ([`Self::record_llm_turn_spend`]), rounded **up** to whole cents so
+    /// the budget gate never under-counts, plus whatever the pre-ledger
+    /// cents ledger holds for the month ([`Self::add_cost_cents`]). Returns
+    /// 0 when neither holds anything. `period_month` is `YYYY-MM`.
     pub async fn read_cost_total_cents(
+        &self,
+        org_id: &str,
+        agent_id: &str,
+        period_month: &str,
+    ) -> Result<i64> {
+        let legacy = self.read_legacy_cost_cents(org_id, agent_id, period_month).await?;
+        let month_start_ms = month_start_ms(period_month)?;
+        let rollup = crate::SpendLedgerStore::new(self.pool)
+            .rollup(
+                org_id,
+                &crate::SpendRollupKey {
+                    scope_kind: ah_domain_types::spend::SpendScopeKind::Campaign,
+                    scope_id: delegated_agent_spend_campaign(agent_id),
+                    window_kind: ah_domain_types::spend::SpendWindowKind::Monthly,
+                    window_id: String::new(),
+                    window_start_ms: month_start_ms,
+                },
+            )
+            .await?;
+        let ledger_cents = rollup
+            .map(|row| row.spent_microdollars.div_ceil(MICRODOLLARS_PER_CENT))
+            .unwrap_or(0);
+        let ledger_cents = i64::try_from(ledger_cents)
+            .map_err(|_| Error::generic("delegated-agent spend does not fit in cents"))?;
+        legacy
+            .checked_add(ledger_cents)
+            .ok_or_else(|| Error::generic("delegated-agent cost total overflows"))
+    }
+
+    /// The month's total in the pre-ledger cents ledger
+    /// (`delegated_agent_cost_ledger`) alone.
+    async fn read_legacy_cost_cents(
         &self,
         org_id: &str,
         agent_id: &str,

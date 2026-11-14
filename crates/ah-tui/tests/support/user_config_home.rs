@@ -19,8 +19,9 @@
 //! overwrote `%USERPROFILE%\.config\agent-harbor\config.toml` with the
 //! dialog's test values.
 //!
-//! This module points `AH_HOME` at a fresh directory of the test process
-//! before `main` runs, and removes that directory when the process exits.
+//! This module points `AH_HOME` (and, unless one is inherited, `AH_LOG_FILE`)
+//! at a fresh directory of the test process before `main` runs, and removes
+//! that directory when the process exits.
 //! `AH_HOME` is the first step of the resolution, so neither
 //! `AH_USER_CONFIG_LOCATION`, the system key nor the platform default can
 //! win over it; it is set even when one is inherited, since an inherited
@@ -83,6 +84,15 @@ fn isolate_user_configuration() {
         );
     }
     std::env::set_var("AH_HOME", &dir);
+    // `AH_HOME` does not move the standard log path: without `AH_LOG_FILE`, a
+    // component that resolves it (`ah_logging::get_standard_log_path_for_component`,
+    // e.g. the recorder's daemon spawn arguments) creates and writes
+    // `%APPDATA%\agent-harbor\` (Windows) or `~/.local/share/agent-harbor/`
+    // (Linux) in the real profile. `scripts/run-test-suite.sh` exports one of
+    // its own run; an inherited value is kept.
+    if std::env::var_os("AH_LOG_FILE").is_none() {
+        std::env::set_var("AH_LOG_FILE", dir.join("ah-tui-test.log"));
+    }
     std::env::set_var(
         ISOLATED_HOME_ENV,
         format!("{}|{}", std::process::id(), dir.to_string_lossy()),

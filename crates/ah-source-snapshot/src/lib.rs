@@ -20,6 +20,7 @@
 #![deny(missing_docs)]
 #![deny(unsafe_code)]
 
+use ah_process_output::{ReliableOutput, ReliableWaitWithOutput};
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::{BTreeSet, HashSet};
 use std::ffi::{OsStr, OsString};
@@ -438,6 +439,26 @@ fn materialize_repository(
                 child_host_path.display()
             );
         };
+        // A gitlink whose directory has no `.git` entry is a submodule that
+        // was never initialized (or was deinitialized): Git leaves an empty
+        // directory there. Without this check the recursion below asks Git
+        // for the child's root, Git walks up to the SUPERPROJECT, and the
+        // rejection reads "path must be the Git worktree root, not a nested
+        // directory", which names neither the cause nor the remedy. Still a
+        // rejection (see the function docs: uninitialized gitlinks are never
+        // silently omitted), just an actionable one. This is a diagnosis
+        // only; `ensure_repository_root` stays the authority on what counts
+        // as a repository root.
+        if fs::symlink_metadata(child_host_path.join(".git")).is_err() {
+            bail!(
+                "tracked submodule {} is not initialized (no .git in {}); run \
+                 `git submodule update --init -- {}` in {}",
+                entry.path.display(),
+                child_host_path.display(),
+                entry.path.display(),
+                source.host_path.display()
+            );
+        }
         let child_relative_path = source.relative_path.join(&entry.path);
         validate_repo_relative_path(&child_relative_path).with_context(|| {
             format!(
@@ -976,7 +997,7 @@ fn create_minimal_pack(host_repo: &Path, object_ids: &BTreeSet<String>, path: &P
             writeln!(stdin, "{oid}").context("writing object id to pack-objects")?;
         }
     }
-    let output = child.wait_with_output().context("waiting for Git pack-objects")?;
+    let output = child.reliable_wait_with_output().context("waiting for Git pack-objects")?;
     ensure!(
         output.status.success(),
         "Git pack-objects failed for {}: {}",
@@ -2035,7 +2056,7 @@ fn git_config_bool(repo: &Path, key: &str, default: bool) -> Result<bool> {
     let mut command = git_command(repo);
     command.args(["config", "--bool", "--get", key]);
     let output = command
-        .output()
+        .reliable_output()
         .with_context(|| format!("reading Git config {key} in {}", repo.display()))?;
     if output.status.success() {
         match output_text(output, "reading Git boolean config")?.as_str() {
@@ -2459,7 +2480,7 @@ fn git_output_os(repo: &Path, args: &[OsString], input: Option<&[u8]>) -> Result
             .context("writing Git command stdin")?;
     }
     let output = child
-        .wait_with_output()
+        .reliable_wait_with_output()
         .with_context(|| format!("waiting for {command_description}"))?;
     ensure!(
         output.status.success(),
@@ -2509,7 +2530,7 @@ fn sanitized_git_command() -> Command {
 fn run_checked(mut command: Command, operation: &str) -> Result<Output> {
     let description = format!("{command:?}");
     let output = command
-        .output()
+        .reliable_output()
         .with_context(|| format!("{operation}: starting {description}"))?;
     ensure!(
         output.status.success(),
@@ -2612,7 +2633,7 @@ mod tests {
             .env("GIT_AUTHOR_DATE", "2001-02-03T04:05:06Z")
             .env("GIT_COMMITTER_DATE", "2001-02-03T04:05:06Z");
         let description = format!("{command:?}");
-        let output = command.output().unwrap_or_else(|error| {
+        let output = command.reliable_output().unwrap_or_else(|error| {
             panic!(
                 "{operation}: start {description}: {error}; full log: {}",
                 log.path().display()
@@ -2644,7 +2665,7 @@ mod tests {
         let mut command = sanitized_git_command();
         command.arg("-C").arg(repo).args(args);
         let description = format!("{command:?}");
-        let output = command.output().unwrap_or_else(|error| {
+        let output = command.reliable_output().unwrap_or_else(|error| {
             panic!(
                 "start expected-failure Git command {description}: {error}; full log: {}",
                 log.path().display()
@@ -2767,6 +2788,7 @@ mod tests {
         mode: &str,
         contents: &[u8],
     ) -> String {
+        use ah_process_output::ReliableWaitWithOutput;
         let mut command = sanitized_git_command();
         command
             .arg("-C")
@@ -2782,7 +2804,7 @@ mod tests {
             .expect("open git hash-object stdin")
             .write_all(contents)
             .expect("write git hash-object stdin");
-        let output = child.wait_with_output().expect("wait for git hash-object");
+        let output = child.reliable_wait_with_output().expect("wait for git hash-object");
         assert!(
             output.status.success(),
             "git hash-object failed: {}; full log: {}",
@@ -3671,6 +3693,72 @@ mod tests {
         );
     }
 
+    /// A deinitialized (or never-initialized) submodule is refused with an
+    /// error that names the submodule and the command that fixes it, not the
+    /// misleading "nested directory" rejection Git's upward root search used
+    /// to produce (seen by the production layer-4 Dockerfile budget test in a
+    /// checkout whose `agent-harbor-public` submodule was not initialized).
+    #[test]
+    fn rejects_an_uninitialized_submodule_with_an_actionable_error() {
+        let mut log = TestLog::create("uninitialized-submodule");
+        let fixture = tempfile::Builder::new()
+            .prefix("ah-source-snapshot-uninitialized-submodule-")
+            .tempdir()
+            .expect("create uninitialized submodule fixture");
+        let child_origin = fixture.path().join("child-origin");
+        let workspace = fixture.path().join("workspace");
+
+        init_test_repository(&mut log, &child_origin, "sha1");
+        fs::write(child_origin.join("tracked.txt"), b"child tracked\n")
+            .expect("write child tracked file");
+        commit_all(&mut log, &child_origin, "child baseline");
+
+        init_test_repository(&mut log, &workspace, "sha1");
+        fs::write(workspace.join("root.txt"), b"root tracked\n").expect("write root tracked file");
+        run_git(
+            &mut log,
+            &workspace,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "--quiet",
+                "--",
+                child_origin.to_str().expect("UTF-8 fixture path"),
+                "child",
+            ],
+        );
+        commit_all(&mut log, &workspace, "root baseline");
+        // `deinit` leaves the empty directory a fresh clone has before
+        // `git submodule update --init`.
+        run_git(
+            &mut log,
+            &workspace,
+            &["submodule", "deinit", "--quiet", "--force", "--", "child"],
+        );
+        assert!(
+            workspace.join("child").is_dir() && !workspace.join("child/.git").exists(),
+            "deinit must leave an empty submodule directory; full log: {}",
+            log.path().display()
+        );
+
+        let error = build_isolated_git_snapshot(&workspace)
+            .expect_err("an uninitialized submodule must be refused, not omitted");
+        let message = format!("{error:#}");
+        log.record(format!("uninitialized submodule rejection: {message}"));
+        assert!(
+            message.contains("tracked submodule child is not initialized")
+                && message.contains("git submodule update --init -- child"),
+            "the rejection must name the submodule and the remedy: {message}; full log: {}",
+            log.path().display()
+        );
+        assert!(
+            !message.contains("nested directory"),
+            "the misleading worktree-root rejection must not be what the user sees: {message}"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn builds_deterministic_recursive_snapshot_without_host_metadata_or_untracked_files() {
@@ -4084,7 +4172,7 @@ mod tests {
             let symbolic = {
                 let mut command = sanitized_git_command();
                 command.arg("-C").arg(generated_repo).args(["symbolic-ref", "--quiet", "HEAD"]);
-                let output = command.output().expect("query detached HEAD");
+                let output = command.reliable_output().expect("query detached HEAD");
                 log.record(format!(
                     "detached HEAD query for {}: {:?}",
                     generated_repo.display(),

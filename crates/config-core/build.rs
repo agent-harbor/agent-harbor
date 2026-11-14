@@ -13,6 +13,34 @@ use std::{env, path::Path};
 #[path = "src/schema_gate.rs"]
 mod schema_gate;
 
+// The `[plugin-host]` table (Plugin Framework X10) is included from its one
+// declaration rather than transcribed below: the knob table generates its
+// keys, defaults, bounds and descriptions, so a transcription would be a second
+// table that could drift. The file is self-contained for exactly this use (it
+// needs only `std`, `serde` and `schemars`, all
+// `[build-dependencies]`). `dead_code`: the build script uses only the schema,
+// not the accessors the runtime crates use.
+#[allow(dead_code)]
+#[path = "../ah-config-types/src/plugin_host.rs"]
+mod plugin_host;
+
+// `tui.status-bar.gutter` is included from its one declaration too, so its
+// bounds cannot drift from the runtime type's (see the file's header).
+#[allow(dead_code)]
+#[path = "../ah-config-types/src/status_bar_gutter.rs"]
+mod status_bar_gutter;
+
+// Share the complete Manager types, including LLM policy, so build-time and
+// runtime validation have the same defaults and closed nested tables.
+#[allow(dead_code)]
+#[path = "../ah-config-types/src/manager.rs"]
+mod manager;
+
+// The milestone policy is self-contained and shared with runtime validation.
+#[allow(dead_code)]
+#[path = "../ah-config-types/src/milestones.rs"]
+mod milestones;
+
 // Include minimal schema types directly in the build script
 // (We can't depend on other crates in build scripts, so we duplicate the essentials)
 mod schema {
@@ -364,6 +392,77 @@ mod schema {
         pub redact_categories: RedactCategories,
     }
 
+    // Mirrors `ah_config_types::ui::TuiSection` and its parts, docs included
+    // (they are the schema's descriptions).
+    /// `[tui]` configuration: the terminal UI's own sections
+    /// (`specs/Session-Viewer-Status-Bar.md` § Configuration).
+    #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct TuiSection {
+        /// `[tui.status-bar]`: the session viewer's status row.
+        pub status_bar: Option<StatusBarConfig>,
+    }
+
+    /// `[tui.status-bar]` (`specs/Session-Viewer-Status-Bar.md` § Configuration).
+    /// The keys live in the user configuration; the viewer reads them from the
+    /// user file alone.
+    #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct StatusBarConfig {
+        /// Which figure the `cost` and `cost-rate` widgets show; the cost
+        /// popup's **Show real cost** checkbox writes it (default `real`).
+        pub cost: Option<StatusBarCost>,
+        /// The spending rate's trailing window, 1 to 5 minutes (default `5m`;
+        /// `specs/LLM-Request-Capture.md` LRC-AREQ2 "Spending rate").
+        pub cost_rate_window: Option<CostRateWindow>,
+        /// The blank columns at the two ends of the native views' status row:
+        /// `"auto"` (the default) measures them from the third-party agent's own
+        /// screen (SVSB-AREQ5); `<n>` sets both ends, `[<left>, <right>]` each,
+        /// 0 to 4.
+        pub gutter: Option<super::status_bar_gutter::StatusBarGutter>,
+        /// The widgets the status row shows, in order, in every view: widget
+        /// names in braces separated by spaces, `{spacer}` where the
+        /// right-aligned group starts (SVSB-AREQ8). Unset: each view's default
+        /// template.
+        pub template: Option<String>,
+        /// The native live recorder's template; wins over `template`.
+        pub template_native_live: Option<String>,
+        /// The native post-record viewer's template; wins over `template`.
+        pub template_post_record: Option<String>,
+        /// The Agent Activity view's template; wins over `template`.
+        pub template_activity: Option<String>,
+        /// The order in which widgets give up their space on a narrow row,
+        /// replacing steps 6 to 12 of "When the row is too narrow"; a widget it
+        /// does not list drops before every listed one.
+        pub drop_order: Option<Vec<String>>,
+    }
+
+    /// `tui.status-bar.cost`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum StatusBarCost {
+        /// The real cost (an API-key account's API-equivalent cost, a plan
+        /// account's plan cost).
+        Real,
+        /// The API-equivalent cost at list prices.
+        ApiEquivalent,
+    }
+
+    /// `tui.status-bar.cost-rate-window`: whole minutes from 1 to 5.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    pub enum CostRateWindow {
+        #[serde(rename = "1m")]
+        OneMinute,
+        #[serde(rename = "2m")]
+        TwoMinutes,
+        #[serde(rename = "3m")]
+        ThreeMinutes,
+        #[serde(rename = "4m")]
+        FourMinutes,
+        #[serde(rename = "5m")]
+        FiveMinutes,
+    }
+
     /// Minimal inbound-email section for schema generation
     /// (mirrors `ah_config_types::inbound_email::InboundEmailConfig`).
     #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
@@ -452,6 +551,29 @@ mod schema {
     pub enum HistoryKeyStorage {
         OsStore,
         File,
+    }
+
+    /// Minimal import section for schema generation
+    /// (mirrors `ah_config_types::import::ImportConfig`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct Import {
+        /// Whether this host uploads its native sessions with `ah session
+        /// import --upload` (default true; false uploads nothing).
+        pub upload: Option<bool>,
+        /// The server to import into: a [servers.<name>] name or an http(s)
+        /// URL (default: the default enrollment's server).
+        pub server: Option<String>,
+        /// Native session paths never imported: a path (and everything under
+        /// it) or a glob pattern; a leading ~/ is the home directory.
+        pub exclude: Option<Vec<String>>,
+        /// Sessions converted and uploaded at once, 1 to 16 (default 2).
+        pub concurrency: Option<u32>,
+        /// Upload rate limit in bytes per second (default 4194304; 0 is
+        /// unlimited).
+        pub max_upload_bytes_per_second: Option<u64>,
+        /// Run at the idle IO priority and a lowered CPU priority (default true).
+        pub low_priority: Option<bool>,
     }
 
     /// Minimal history section for schema generation
@@ -692,6 +814,35 @@ mod schema {
         pub lifetime: Option<String>,
     }
 
+    /// Minimal screen activity section for schema generation
+    /// (mirrors `ah_config_types::screen_activity::ScreenActivityConfig`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct ScreenActivity {
+        /// While true, no capture building block reads the screen (default false).
+        /// A repository or workspace layer may pause capture, never resume it.
+        pub paused: Option<bool>,
+        /// What the capture building blocks never capture, beyond the exclusions
+        /// that are always on (secure text fields, private browser windows,
+        /// capture-protected surfaces).
+        pub exclusions: Option<ScreenActivityExclusions>,
+    }
+
+    /// Minimal screen activity exclusions for schema generation (mirrors
+    /// `ah_config_types::screen_activity::ScreenActivityExclusionsConfig`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct ScreenActivityExclusions {
+        /// Applications never captured: an application id, bundle id or
+        /// application (X11 `WM_CLASS`) name, matched case-insensitively, `*`
+        /// matching any run of characters.
+        pub deny_apps: Option<Vec<String>>,
+        /// Browser windows never captured, by URL: `host`, `host:port`,
+        /// `host/path-prefix` or a full `scheme://host[:port][/path]`; a host
+        /// covers its subdomains.
+        pub deny_urls: Option<Vec<String>>,
+    }
+
     /// Minimal remote LLM proxy section for schema generation
     /// (mirrors `ah_config_types::llm_proxy::LlmProxyConfig`).
     #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
@@ -755,12 +906,19 @@ mod schema {
 
     /// The root configuration schema
     #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-    #[serde(rename_all = "kebab-case")]
-    #[serde(deny_unknown_fields)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
     pub struct SchemaRoot {
         #[serde(flatten)]
         pub ui: UiRoot,
         pub repo: Option<RepoSection>,
+        #[serde(default)]
+        pub milestones: Option<super::milestones::MilestonesConfig>,
+        #[serde(default, rename = "manager_agent")]
+        #[schemars(schema_with = "super::manager::optional_manager_agent_schema")]
+        pub manager_agent: Option<super::manager::ManagerAgentConfig>,
+        #[serde(default, rename = "fleet_manager")]
+        #[schemars(schema_with = "super::manager::optional_fleet_manager_schema")]
+        pub fleet_manager: Option<super::manager::FleetManagerConfig>,
         #[serde(default)]
         pub server: Vec<Server>,
         #[serde(default)]
@@ -773,9 +931,11 @@ mod schema {
         pub execution_profiles: Option<std::collections::BTreeMap<String, ExecutionProfileBody>>,
         pub rendezvous: Option<Rendezvous>,
         pub sharing: Option<Sharing>,
+        pub tui: Option<TuiSection>,
         #[serde(rename = "inbound-email")]
         pub inbound_email: Option<InboundEmail>,
         pub history: Option<History>,
+        pub import: Option<Import>,
         #[serde(rename = "data-sources")]
         pub data_sources: Option<std::collections::BTreeMap<String, DataSourceAccess>>,
         #[serde(rename = "history-accounts")]
@@ -784,10 +944,18 @@ mod schema {
         pub llm_providers: Option<std::collections::BTreeMap<String, CustomLlmProvider>>,
         #[serde(rename = "step-up")]
         pub step_up: Option<StepUp>,
+        #[serde(rename = "screen-activity")]
+        pub screen_activity: Option<ScreenActivity>,
         #[serde(rename = "llm-proxy")]
         pub llm_proxy: Option<LlmProxy>,
         #[serde(rename = "breakage-reports")]
         pub breakage_reports: Option<BreakageReports>,
+        // Mirrors `SchemaRoot::plugin_host` exactly (attributes included).
+        // `ah-plugin-host`'s `tests/layered_config.rs`
+        // (`the_schema_and_the_specs_cover_exactly_the_knobs`) compares the
+        // generated snapshot's table with the runtime `SchemaRoot`'s.
+        #[serde(default, rename = "plugin-host")]
+        pub plugin_host: Option<super::plugin_host::PluginHostPolicyConfig>,
         #[serde(default)]
         pub enforced: Vec<String>,
     }
@@ -842,6 +1010,9 @@ fn main() {
 
     println!("cargo:rerun-if-changed=src/schema.rs");
     println!("cargo:rerun-if-changed=src/schema_gate.rs");
+    println!("cargo:rerun-if-changed=../ah-config-types/src/plugin_host.rs");
+    println!("cargo:rerun-if-changed=../ah-config-types/src/manager.rs");
+    println!("cargo:rerun-if-changed=../ah-config-types/src/status_bar_gutter.rs");
     println!("cargo:rerun-if-changed={}", expected_path.display());
     // Without this, toggling the variable would not re-run the build script and
     // `just regen-config-schema` would be a silent no-op on an up-to-date build.

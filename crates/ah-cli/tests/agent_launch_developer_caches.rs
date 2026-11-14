@@ -19,6 +19,7 @@
 #![cfg(unix)]
 #![allow(clippy::disallowed_methods)] // tests print diagnostics (repo convention)
 
+use ah_process_output::ReliableOutput;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -107,7 +108,7 @@ fn init_git_repo(path: &Path) {
         let out = Command::new("git")
             .args(args)
             .current_dir(path)
-            .output()
+            .reliable_output()
             .unwrap_or_else(|error| panic!("git {args:?} in {}: {error}", path.display()));
         assert!(
             out.status.success(),
@@ -178,7 +179,7 @@ echo "rustup_home=${RUSTUP_HOME:-<unset>}""#,
         .env("ANTHROPIC_API_KEY", "sk-ant-not-a-real-key")
         .env("AH_CLAUDE_BINARY", &agent)
         .env("AH_LOG_LEVEL", "error");
-    let out = command.output().expect("run ah claude");
+    let out = command.reliable_output().expect("run ah claude");
     log.output(
         if sandboxed {
             "sandboxed launch"
@@ -255,9 +256,17 @@ fn an_unsandboxed_isolated_launch_keeps_the_developers_cache_dirs() {
 fn sandbox_available() -> Result<(), String> {
     let mut command = Command::new(ah_bin());
     insulate(&mut command);
+    // Probed in an empty scratch directory with its own cache root: from
+    // the test's working directory (inside the agent-harbor checkout) the
+    // probe prepared a Git worktree of the checkout in the developer's
+    // `~/.cache/ah/git-worktrees`, which a killed probe left behind.
+    let scratch = tempfile::tempdir().map_err(|error| format!("scratch directory: {error}"))?;
     let out = command
         .args(["sandbox", "--", "true"])
-        .output()
+        .current_dir(scratch.path())
+        .env("AH_CACHE_HOME", scratch.path().join("cache"))
+        .env("XDG_CACHE_HOME", scratch.path().join("cache"))
+        .reliable_output()
         .map_err(|error| format!("`ah sandbox` cannot be run: {error}"))?;
     if out.status.success() {
         Ok(())
@@ -296,7 +305,7 @@ fn a_sandboxed_isolated_launch_keeps_the_developers_cache_dirs() -> anyhow::Resu
 fn unshare_available() -> Result<(), String> {
     let probe = Command::new("unshare")
         .args(["-Urm", "--propagation", "private", "true"])
-        .output()
+        .reliable_output()
         .map_err(|error| format!("`unshare` cannot be run: {error}"))?;
     if probe.status.success() {
         Ok(())
@@ -443,7 +452,7 @@ rel="${target#$BASE/src/}"
         .env("BASE", &base)
         .env("AH", ah_bin())
         .env("AGENT", &agent)
-        .output()
+        .reliable_output()
         .expect("run the staged launches");
     log.output("staged launches", &out);
     let developer = observations(&base.join("developer.txt"));

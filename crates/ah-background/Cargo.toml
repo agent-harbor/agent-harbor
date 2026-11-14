@@ -30,6 +30,7 @@ ah-core = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-mux = { workspace = true, features = ["tmux"] }
 ah-mux-core = { workspace = true }
+ah-process-output = { workspace = true }
 ah-repo = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 ah-server = { workspace = true }
@@ -42,6 +43,10 @@ dirs = { workspace = true }
 futures = { workspace = true }
 global-hotkey = { workspace = true }
 image = { version = "0.25", default-features = false, features = ["png"] }
+# The AppImage runtime names its extraction directory by the image's MD5
+# (rule 6 of specs/Agent-Harbor-GUI.md § "Background Process Login Start From
+# an AppImage"); a name, not a security digest.
+md-5 = "0.10"
 serde = { workspace = true }
 serde_json = { workspace = true }
 slint = { workspace = true, default-features = false, features = [
@@ -101,7 +106,8 @@ x11rb = { workspace = true, features = ["xtest"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Feedback-request notifications through UNUserNotificationCenter, under the
-# Agent Harbor Launcher.app bundle Tier 1 ships in (src/notifications.rs).
+# Agent Harbor Background Process.app bundle Tier 1 ships in
+# (src/notifications.rs).
 block2 = "0.6"
 objc = "0.2"
 objc2 = "0.6"

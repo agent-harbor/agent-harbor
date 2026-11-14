@@ -1,0 +1,57 @@
+#+TITLE: ah-cli's launch_wait uses libc types on Windows, where libc is not a dependency
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-10-25
+  :resolved: 2026-11-05
+  :observed_in: agent-harbor @ 19397038a5b (origin/agents); present since 7f6b51a82d9
+  :area: crates/ah-cli/src/agent/launch_wait.rs (=ReceivedSignal=, =LaunchPosition=); crates/ah-cli/Cargo.toml
+  :END:
+
+* Observed
+
+  =crates/ah-cli/Cargo.toml= declares =libc= only under
+  =[target.'cfg(unix)'.dependencies]=, but =crates/ah-cli/src/agent/launch_wait.rs=
+  (an ungated =pub(crate) mod launch_wait;= in =agent/mod.rs=) names =libc=
+  types outside any =cfg(unix)=:
+
+  - =ReceivedSignal::signal: libc::c_int= and =ReceivedSignal::sender:
+    libc::pid_t= (lines 100 and 103);
+  - =LaunchPosition::group: libc::pid_t= (line 111), although
+    =LaunchPosition::current= already has a =cfg(not(unix))= branch that
+    sets =group: 0=.
+
+  On Windows the crate =libc= is not in scope, so =ah-cli= does not compile.
+  Found during the FSA4 review residuals (Fleet Session Archive): a Linux
+  cross check, =cargo clippy -p ah-rest-server --tests --target
+  x86_64-pc-windows-gnu= (rustc 1.94.1 with the Windows std), stopped on
+  these paths. Confirmed again on 19397038a5b by reading the code; the cross
+  build was not repeated.
+
+* Expected
+
+  The workspace builds on Windows: =.github/workflows/ci.yml= job
+  =test-rust-windows=. Not specified beyond that. Proposed: plain integer
+  types (=i32=) on the non-Unix side, or gate the signal types on =cfg(unix)=
+  as =STOP_SIGNALS= (line 68) already is.
+
+* Evidence
+
+  - =grep -n libc crates/ah-cli/Cargo.toml= prints only the =cfg(unix)=
+    entry (line 90).
+  - =git show origin/agents:crates/ah-cli/src/agent/launch_wait.rs | grep -n 'libc\|cfg('=.
+
+* Resolution
+
+  Fixed by 9a1e79456 (=fix(windows): restore the hook-exact clippy on Windows
+  again=): =launch_wait.rs= declares a private =cfg(not(unix))= =libc=
+  stand-in (=c_int=, =pid_t = i32=, =SIGINT = 2=, as in the Windows CRT) that
+  types the portable parts, and the stop-signal handling is =cfg(unix)=.
+  Verified on 2026-11-05: =cargo check --workspace --all-targets= on native
+  Windows reports no error in =launch_wait.rs=.
+
+* Related
+
+  - issues/2026-10-25-ah-tui-session-safety-uses-unix-sockets-ungated-and-breaks-the-windows-build.org
+  - issues/2026-10-25-the-guiassert-desktop-session-calls-an-artifacts-dir-helper-that-does-not-exist-on-windows.org

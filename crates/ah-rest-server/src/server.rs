@@ -38,27 +38,76 @@ use tracing::{info, warn};
 /// Dropping this guard is the lifecycle boundary: a never-bound `Server`, a
 /// dropped `BoundServer`, and a cancelled/completed serving future all cancel
 /// the executor/recording/BYO tasks they own.
+///
+/// Each handle carries the name of the task it aborts (see [`task_names`]),
+/// so the tests that check which tasks a server owns name the tasks they
+/// expect instead of only counting them: a task added to the server without
+/// a test update fails with its name in the message.
 #[derive(Default)]
 struct DependencyTaskGuard {
-    handles: Vec<tokio::task::AbortHandle>,
+    handles: Vec<(&'static str, tokio::task::AbortHandle)>,
 }
 
 impl DependencyTaskGuard {
     fn new(handles: Vec<tokio::task::AbortHandle>) -> Self {
-        Self { handles }
+        Self {
+            handles: handles
+                .into_iter()
+                .map(|handle| (task_names::DEPENDENCY_CONSTRUCTION, handle))
+                .collect(),
+        }
     }
 
-    fn push(&mut self, handle: tokio::task::AbortHandle) {
-        self.handles.push(handle);
+    fn push(&mut self, name: &'static str, handle: tokio::task::AbortHandle) {
+        self.handles.push((name, handle));
+    }
+
+    /// The names of the owned tasks, sorted, for the ownership tests.
+    #[cfg(test)]
+    fn names(&self) -> Vec<&'static str> {
+        let mut names: Vec<_> = self.handles.iter().map(|(name, _)| *name).collect();
+        names.sort_unstable();
+        names
+    }
+
+    /// The owned abort handles, for the tests that watch them finish.
+    #[cfg(test)]
+    fn abort_handles(&self) -> Vec<tokio::task::AbortHandle> {
+        self.handles.iter().map(|(_, handle)| handle.clone()).collect()
     }
 }
 
 impl Drop for DependencyTaskGuard {
     fn drop(&mut self) {
-        for handle in &self.handles {
+        for (_, handle) in &self.handles {
             handle.abort();
         }
     }
+}
+
+/// The names [`DependencyTaskGuard`] records for the tasks a server owns.
+mod task_names {
+    /// the tasks dependency construction spawned (`DefaultServerDependencies::into_state_with_abort_handles`), which reach the server unnamed
+    pub(super) const DEPENDENCY_CONSTRUCTION: &str = "dependency construction";
+    pub(super) const GITHUB_PAUSE_SWEEPER: &str = "GitHub pause sweeper";
+    pub(super) const WHATSAPP_RATE_LIMIT_SWEEPER: &str = "WhatsApp rate-limit sweeper";
+    pub(super) const OPERATION_ORPHAN_SWEEPER: &str = "operation orphan sweeper";
+    pub(super) const WORKSPACE_FEED_COMMIT_SWEEP: &str = "workspace feed commit sweep";
+    pub(super) const OPERATION_PROGRESS_DRIVER: &str = "operation progress driver";
+    pub(super) const SUGGESTION_AUTO_APPROVAL_REAPER: &str = "suggestion auto-approval reaper";
+    pub(super) const LOGIN_SURFACE_IDLE_REAPER: &str = "login-surface idle reaper";
+    pub(super) const LOGIN_REQUEST_EXPIRY_SWEEPER: &str = "login-request expiry sweeper";
+    pub(super) const INBOUND_EMAIL_DISPATCHER: &str = "inbound email dispatcher";
+    pub(super) const IMAP_INBOUND_SOURCE: &str = "IMAP inbound source";
+    pub(super) const SCHEDULED_TASKS_RUNNER: &str = "scheduled tasks runner";
+    pub(super) const PRACTICE_RESOURCES_RECONCILER: &str = "practice-owned resource reconciler";
+    pub(super) const RATE_LIMIT_WAKE_WORKER: &str = "rate-limit wake worker";
+    pub(super) const CREDENTIAL_FACTS_DERIVER: &str = "account limits credential facts deriver";
+    pub(super) const HISTORY_RETENTION: &str = "account limits history retention";
+    pub(super) const BRANCH_MAINTENANCE: &str = "branch maintenance worker";
+    pub(super) const FEEDBACK_DELIVERY_RECOVERY: &str = "feedback delivery recovery";
+    pub(super) const INBOX_CACHE_EXPIRY_NOTIFIER: &str = "inbox cache-expiry notifier";
+    pub(super) const MANAGER_EVALUATION_SCHEDULER: &str = "manager evaluation scheduler";
 }
 
 /// Prefix used when announcing the server's listening port.
@@ -170,6 +219,66 @@ pub struct BoundServer {
 pub type ServerFuture<T> =
     std::pin::Pin<Box<dyn std::future::Future<Output = ServerResult<T>> + Send>>;
 
+/// Build the Scheduled Tasks Runner on `state` and spawn it; its abort handle
+/// and its wakeup and shutdown channels. Its first poll waits for
+/// `startup_swept` (the practice-owned resource reconciler's startup sweep),
+/// or for that sender to be dropped.
+///
+/// A plain function, not inlined into the server's boot future: none of the
+/// values built here lives across an await, but inlined, the Runner, its
+/// dispatcher (which holds an [`AppState`]) and the spawned future would
+/// each take a slot of that future's poll frame, which runs on the caller's
+/// stack with little to spare (see [`ServerFuture`]).
+#[inline(never)]
+fn spawn_scheduled_tasks_runner(
+    state: &AppState,
+    startup_swept: tokio::sync::oneshot::Receiver<()>,
+) -> (
+    tokio::task::AbortHandle,
+    tokio::sync::mpsc::UnboundedSender<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let pool = state.background_db.pool().clone();
+    // Phase F.13: attach the system-task handler so the
+    // dispatcher routes audit-log-reap sentinel payloads to the
+    // in-process reaper.
+    let system_task_handler: std::sync::Arc<
+        dyn ah_scheduled_tasks_runtime::fire_dispatcher::SystemTaskHandler,
+    > = std::sync::Arc::new(
+        crate::scheduled_task_system_handlers::AuditLogReapHandler::new(pool.clone()),
+    );
+    // WA5: every target is dispatched in process — a `Task` target
+    // through admission (the occurrence as its caller and
+    // idempotency key, `timeout_secs` as its `max-runtime`), a
+    // delegated-agent inbound through the inbound route's body, a
+    // cancel through the task-cancel route's body. The runner is
+    // spawned before the server binds, so it has no port to call.
+    let dispatcher = crate::scheduled_launch::AdmittingFireDispatcher::new(state.clone())
+        .with_system_task_handler(system_task_handler);
+    // The handlers' clock: `next_fire_at` they write and the
+    // Runner's due query read one "now".
+    let clock = std::sync::Arc::clone(&state.scheduled_tasks_clock);
+    let cfg = ah_scheduled_tasks_runtime::RunnerConfig {
+        poll_interval: std::time::Duration::from_secs(5),
+        log_tag: Some("scheduled-tasks-runner".to_string()),
+        misfire_lateness_threshold_secs: Some(300),
+        ..ah_scheduled_tasks_runtime::RunnerConfig::default()
+    };
+    let (runner, handle) = ah_scheduled_tasks_runtime::Runner::new(pool, clock, dispatcher, cfg);
+    let runner_task = tokio::spawn(async move {
+        // Released by the sweep, or by its worker stopping first.
+        let _ = startup_swept.await;
+        if let Err(e) = runner.run().await {
+            tracing::error!(error = %e, "Scheduled Tasks Runner exited with error");
+        }
+    });
+    (
+        runner_task.abort_handle(),
+        handle.wakeup_tx,
+        handle.shutdown_tx,
+    )
+}
+
 impl Server {
     /// Create a new server instance
     pub fn new(config: ServerConfig) -> ServerFuture<Self> {
@@ -206,6 +315,10 @@ impl Server {
         let mut dependency_tasks = DependencyTaskGuard::new(dependency_abort_handles);
         validate_security_config(&config)?;
         validate_share_origin_at_boot(&config)?;
+        // Department SaaS Connectors M3: the connector proposal directory and
+        // its approver credential exist before this server serves its first
+        // request (idempotent; the dependency builder and the daemon do it too).
+        crate::handlers::proposals::initialize_configured_approver_credential(&config);
         // EX11: register the database so the LIVE per-tenant plugin enable/disable
         // handlers persist enablement to the durable `extensions` config fragment and
         // regenerate the host-file projection FROM configuration (survives restart),
@@ -282,9 +395,21 @@ impl Server {
         // keeps this unported global supervisor disabled until its complete
         // catalog, worker policy, and PostgreSQL store contract lands.
         let start_unported_global_supervisors = should_start_unported_global_supervisors(&config);
+
+        // Email Channel (AQ1, EML-AREQ1): a server that wires no email
+        // dispatcher of its own gets the production one, whose inner
+        // dispatcher sends messages through the conversation dispatch path
+        // chat uses, and which routes replies to threads an agent started to
+        // their owner. The mailbox-agent tables are single-user for now, so
+        // a real-hosted server keeps none.
+        if start_unported_global_supervisors && state.email_dispatcher.is_none() {
+            state.email_dispatcher =
+                Some(crate::email_inbound::production_email_dispatcher(&state));
+        }
+
         if start_unported_global_supervisors {
             let sweeper = crate::github_inbound::spawn_pause_sweeper(state.clone());
-            dependency_tasks.push(sweeper.abort_handle());
+            dependency_tasks.push(task_names::GITHUB_PAUSE_SWEEPER, sweeper.abort_handle());
         }
 
         // WhatsApp-Channel M3: spawn the rate-limit sweeper task.  Same
@@ -295,7 +420,10 @@ impl Server {
         // [`crate::whatsapp_inbound::sweep_rate_limit_once`].
         if start_unported_global_supervisors {
             let sweeper = crate::whatsapp_inbound::spawn_rate_limit_sweeper(state.clone());
-            dependency_tasks.push(sweeper.abort_handle());
+            dependency_tasks.push(
+                task_names::WHATSAPP_RATE_LIMIT_SWEEPER,
+                sweeper.abort_handle(),
+            );
         }
 
         // Graph-Workflows GW1: the operation orphan sweep. Every replica runs
@@ -308,7 +436,27 @@ impl Server {
         // settled-operations policy ah-migrate converges and the real-hosted
         // boot verifies (`validate_real_hosted_task_operations_posture`).
         let sweeper = crate::handlers::operations::spawn_orphan_sweeper(state.clone());
-        dependency_tasks.push(sweeper.abort_handle());
+        dependency_tasks.push(task_names::OPERATION_ORPHAN_SWEEPER, sweeper.abort_handle());
+
+        // Inbox Prioritization M4: `SessionCacheExpiring` before a boosted
+        // cache deadline. Started only when `inbox.notify-before` is set and
+        // a notification store is wired.
+        if let Some(notifier) = crate::inbox::start_cache_expiry_notifier(&state) {
+            dependency_tasks.push(
+                task_names::INBOX_CACHE_EXPIRY_NOTIFIER,
+                notifier.abort_handle(),
+            );
+        }
+
+        // Inbox Prioritization M6: the Manager's evaluation scheduler
+        // (`specs/Manager-Agent.md` § The evaluation scheduler). Started only
+        // when the server was given a Manager LLM.
+        if let Some(scheduler) = crate::evaluation_scheduler::start_evaluation_scheduler(&state) {
+            dependency_tasks.push(
+                task_names::MANAGER_EVALUATION_SCHEDULER,
+                scheduler.abort_handle(),
+            );
+        }
 
         // Enabled-Practices EP17: the workspace feed's commit sweep. A startup
         // pass, then one per `workspace_feed_sweep_interval`: the tracked
@@ -321,7 +469,10 @@ impl Server {
         // without a project materializer directory has nothing it could plan
         // and does not start it.
         if let Some(sweep) = crate::workspace_feed_sweep::start_commit_sweep(&state) {
-            dependency_tasks.push(sweep.abort_handle());
+            dependency_tasks.push(
+                task_names::WORKSPACE_FEED_COMMIT_SWEEP,
+                sweep.abort_handle(),
+            );
         }
 
         // Graph-Workflows GW2: the operation progress driver. Every replica
@@ -338,7 +489,7 @@ impl Server {
         // then makes runs on the request login, signed for the operation's
         // own organization, exactly as that organization's request would.
         let driver = crate::handlers::operations::spawn_progress_driver(state.clone());
-        dependency_tasks.push(driver.abort_handle());
+        dependency_tasks.push(task_names::OPERATION_PROGRESS_DRIVER, driver.abort_handle());
 
         // Session-Sharing M9 (item A11): spawn the auto-approval-after-delay
         // reaper.  It ticks every ~10 s and auto-approves any pending
@@ -348,7 +499,10 @@ impl Server {
         // `handlers::suggestions::run_auto_approval_sweep_at`.
         if start_unported_global_supervisors {
             let reaper = crate::handlers::suggestions::spawn_auto_approval_reaper(state.clone());
-            dependency_tasks.push(reaper.abort_handle());
+            dependency_tasks.push(
+                task_names::SUGGESTION_AUTO_APPROVAL_REAPER,
+                reaper.abort_handle(),
+            );
         }
 
         // Login-Surface-Lifecycle: spawn the idle-surface reaper. It ticks every
@@ -359,7 +513,10 @@ impl Server {
         // tests drive a single tick via `handlers::login::run_login_surface_reap_sweep`.
         if start_unported_global_supervisors {
             let surface_reaper = crate::handlers::login::spawn_login_surface_reaper();
-            dependency_tasks.push(surface_reaper.abort_handle());
+            dependency_tasks.push(
+                task_names::LOGIN_SURFACE_IDLE_REAPER,
+                surface_reaper.abort_handle(),
+            );
         }
 
         // Credential-Automation M24: spawn the login-request expiry sweeper. It
@@ -370,7 +527,10 @@ impl Server {
         if start_unported_global_supervisors {
             let expiry_sweeper =
                 crate::handlers::login::spawn_login_request_expiry_sweeper(state.clone());
-            dependency_tasks.push(expiry_sweeper.abort_handle());
+            dependency_tasks.push(
+                task_names::LOGIN_REQUEST_EXPIRY_SWEEPER,
+                expiry_sweeper.abort_handle(),
+            );
         }
 
         // Inbound Email M3: purpose dispatch consumes the inbound message
@@ -381,14 +541,17 @@ impl Server {
             let dispatcher = std::sync::Arc::new(
                 crate::inbound_email::handlers::production_dispatcher(&state),
             );
-            dependency_tasks.push(dispatcher.spawn(receiver).abort_handle());
+            dependency_tasks.push(
+                task_names::INBOUND_EMAIL_DISPATCHER,
+                dispatcher.spawn(receiver).abort_handle(),
+            );
         }
 
         // Inbound Email M8: a self-hosted deployment's IMAP catch-all
         // mailbox, polled into the same ingestion and purpose dispatch. A
         // misconfigured `[inbound-email.imap]` table refuses startup.
         if let Some(task) = start_imap_inbound_source(&config, &state)? {
-            dependency_tasks.push(task);
+            dependency_tasks.push(task_names::IMAP_INBOUND_SOURCE, task);
         }
 
         // Email-Channel M3: when an email dispatcher + per-row
@@ -517,9 +680,14 @@ impl Server {
         // reaper scheduled task before constructing the Runner so the
         // dispatcher's SystemTaskHandler short-circuit kicks in on the
         // first daily fire.  Idempotent on restart.
-        if let Err(err) = crate::scheduled_task_system_handlers::ensure_audit_log_reap_seeded(
-            state.background_db.pool(),
-            crate::scheduled_task_system_handlers::DEFAULT_RETENTION_DAYS,
+        // Boxed: this boot future is built on the caller's stack before it
+        // is boxed, and every byte an inline sub-future adds to it counts
+        // against a test thread's stack.
+        if let Err(err) = Box::pin(
+            crate::scheduled_task_system_handlers::ensure_audit_log_reap_seeded(
+                state.background_db.pool(),
+                crate::scheduled_task_system_handlers::DEFAULT_RETENTION_DAYS,
+            ),
         )
         .await
         {
@@ -531,41 +699,19 @@ impl Server {
             tracing::warn!(error = %err, "audit-log reaper seeding failed; daily sweep will not run until resolved");
         }
 
-        let (scheduled_tasks_wakeup_tx, scheduled_tasks_shutdown_tx) = {
-            let pool = state.background_db.pool().clone();
-            // Phase F.13: attach the system-task handler so the
-            // dispatcher routes audit-log-reap sentinel payloads to the
-            // in-process reaper.
-            let system_task_handler: std::sync::Arc<
-                dyn ah_scheduled_tasks_runtime::fire_dispatcher::SystemTaskHandler,
-            > = std::sync::Arc::new(
-                crate::scheduled_task_system_handlers::AuditLogReapHandler::new(pool.clone()),
-            );
-            // WA5: every target is dispatched in process — a `Task` target
-            // through admission (the occurrence as its caller and
-            // idempotency key, `timeout_secs` as its `max-runtime`), a
-            // delegated-agent inbound through the inbound route's body, a
-            // cancel through the task-cancel route's body. The runner is
-            // spawned before the server binds, so it has no port to call.
-            let dispatcher = crate::scheduled_launch::AdmittingFireDispatcher::new(state.clone())
-                .with_system_task_handler(system_task_handler);
-            let clock = ah_scheduled_tasks_runtime::SystemClock::new();
-            let cfg = ah_scheduled_tasks_runtime::RunnerConfig {
-                poll_interval: std::time::Duration::from_secs(5),
-                log_tag: Some("scheduled-tasks-runner".to_string()),
-                misfire_lateness_threshold_secs: Some(300),
-                ..ah_scheduled_tasks_runtime::RunnerConfig::default()
-            };
-            let (runner, handle) =
-                ah_scheduled_tasks_runtime::Runner::new(pool, clock, dispatcher, cfg);
-            let runner_task = tokio::spawn(async move {
-                if let Err(e) = runner.run().await {
-                    tracing::error!(error = %e, "Scheduled Tasks Runner exited with error");
-                }
-            });
-            dependency_tasks.push(runner_task.abort_handle());
-            (handle.wakeup_tx, handle.shutdown_tx)
-        };
+        // Enabled-Practices EP5: the Runner's first poll waits for the
+        // reconciler worker's startup sweep of practice-owned resources
+        // (started below), so a schedule whose practice was disabled while
+        // the server was down is retired before it can fire (the Runner's
+        // fire-time check backs this up for anything changed later). The
+        // sweep runs on the worker, not awaited here: this boot future runs
+        // on the caller's stack (see [`ServerFuture`]).
+        let (practice_startup_swept_tx, practice_startup_swept_rx) =
+            tokio::sync::oneshot::channel::<()>();
+
+        let (runner_task, scheduled_tasks_wakeup_tx, scheduled_tasks_shutdown_tx) =
+            spawn_scheduled_tasks_runner(&state, practice_startup_swept_rx);
+        dependency_tasks.push(task_names::SCHEDULED_TASKS_RUNNER, runner_task);
         // RAR5: sessions the LLM API proxy parked `Dormant` until their
         // account's rate/usage limit resets are resumed on the same account
         // when the reset arrives.
@@ -575,7 +721,10 @@ impl Server {
                 state.session_store.clone(),
                 state.task_controller.clone(),
             );
-            dependency_tasks.push(tokio::spawn(worker.run()).abort_handle());
+            dependency_tasks.push(
+                task_names::RATE_LIMIT_WAKE_WORKER,
+                tokio::spawn(worker.run()).abort_handle(),
+            );
         }
         // Account limits (AL6): keep this device's credential expiry facts
         // current from the registry's local metadata. Only the open server
@@ -591,7 +740,7 @@ impl Server {
                     device_id,
                     ah_local_db::DEFAULT_TENANT_ID.to_string(),
                 );
-                dependency_tasks.push(deriver.abort_handle());
+                dependency_tasks.push(task_names::CREDENTIAL_FACTS_DERIVER, deriver.abort_handle());
             }
             // Account limits (AL18): prune the history to the retention
             // tiers, on a daemon and on a server alike, holding back this
@@ -601,13 +750,22 @@ impl Server {
                 config.account_limits_device_id.clone(),
                 config.account_limits_sync.clone(),
             );
-            dependency_tasks.push(retention.abort_handle());
+            dependency_tasks.push(task_names::HISTORY_RETENTION, retention.abort_handle());
         }
         let mut state = state;
         state.scheduled_tasks_wakeup_tx = Some(scheduled_tasks_wakeup_tx);
         *state.scheduled_tasks_shutdown_tx.lock().unwrap() = Some(scheduled_tasks_shutdown_tx);
+        // Enabled-Practices EP5: the practice-owned resource reconciler's
+        // worker: the startup sweep (which releases the Runner above), then
+        // requests, workspace deletions and the periodic sweep. Started on the
+        // state that carries the Runner's wakeup channel, so a schedule it
+        // writes is picked up at once.
+        dependency_tasks.push(
+            task_names::PRACTICE_RESOURCES_RECONCILER,
+            crate::practice_resources::spawn_worker(&state, practice_startup_swept_tx),
+        );
         if let Some(handle) = start_branch_maintenance_worker_from_state(&mut state) {
-            dependency_tasks.push(handle);
+            dependency_tasks.push(task_names::BRANCH_MAINTENANCE, handle);
         }
         // Session-Sharing M11 (WS15): on the real-hosted boot path the cell carries
         // the commercial share backends (concurrency metering + enforced-SSO gate)
@@ -724,6 +882,7 @@ impl Server {
             hosted_request_pool: hosted_request_pool.clone(),
             sdk_tokens: Some(state.sdk_tokens.clone()),
             recording_upload_tokens,
+            ui_auth: Some(state.ui_auth.clone()),
         };
         let novnc_tenant_config = tenant_config.clone();
 
@@ -905,6 +1064,12 @@ impl Server {
             // under `/tasks/:id`. See `handlers::sdk::ask`.
             .route("/ask", post(handlers::sdk::ask))
             // Task management
+            // Workspace Template catalog (Workspace-Templates M6): the one
+            // category of `GET /extensions` that exists today.
+            .route(
+                "/extensions",
+                get(handlers::workspace_templates::list_extensions),
+            )
             // Extras management (EX5) — list/info/add/remove/install/publish
             .route(
                 "/extras",
@@ -966,6 +1131,10 @@ impl Server {
             // (re-run the M2 login flow via the M5 orchestrator) / Verify /
             // 2FA / browser-session / reset. All endpoints reuse the tenant
             // middleware and are scoped to the caller's (tenant, user) owner.
+            // Account onboarding (specs/Account-Onboarding.md OB5): a pasted
+            // coding-plan key, checked with its provider, then stored. Same
+            // tenant middleware and owner scoping as the credentials routes.
+            .route("/accounts", post(handlers::credentials::create_account))
             .route("/credentials", get(handlers::credentials::list_credentials))
             .route(
                 "/credentials/:id",
@@ -1011,6 +1180,13 @@ impl Server {
             .route(
                 "/config/reload",
                 post(handlers::config_reload::config_reload),
+            )
+            // Hierarchical spend policy: the effective ceilings and the layer
+            // that pins each one (GET), and an admin-only validation of an org or
+            // team policy (PUT, not persisted until M2). See `budget.rs`.
+            .route(
+                "/spend/policies",
+                get(crate::budget::get_spend_policies).put(crate::budget::put_spend_policies),
             )
             // POST /tasks - create a simple task (single session) or long-horizon task (with loop_type)
             .route("/tasks", post(handlers::tasks::create_task))
@@ -1103,6 +1279,28 @@ impl Server {
                 "/tasks/:id/wait-events",
                 get(handlers::operations::list_wait_events)
                     .post(handlers::operations::deliver_wait_event),
+            )
+            // GW4: durable workflow-graph runs — a pinned definition lowered
+            // into rounds of node instances, each operation node an operation
+            // of the task. SDK routes: see `handlers::workflow_runs` for the
+            // role gate and `sdk_auth::authorize_workflow_run_tail` for the
+            // allowlist.
+            .route(
+                "/tasks/:id/workflow-runs",
+                get(handlers::workflow_runs::list_workflow_runs)
+                    .post(handlers::workflow_runs::start_workflow_run),
+            )
+            .route(
+                "/tasks/:id/workflow-runs/:run_id",
+                get(handlers::workflow_runs::read_workflow_run),
+            )
+            .route(
+                "/tasks/:id/workflow-runs/:run_id/wait",
+                get(handlers::workflow_runs::wait_workflow_run),
+            )
+            .route(
+                "/tasks/:id/workflow-runs/:run_id/cancel",
+                post(handlers::workflow_runs::cancel_workflow_run),
             )
             // Where this task's work actually ran (M19). Guarded by NORMAL
             // REST auth and deliberately ABSENT from the SDK allowlist in
@@ -1222,6 +1420,12 @@ impl Server {
                 "/login-requests/:id/surface",
                 get(handlers::login::get_login_surface),
             )
+            // GET /login-capabilities - every provider an account can be added
+            // for (Account-Onboarding OB6), so the picker is data.
+            .route(
+                "/login-capabilities",
+                get(handlers::login::get_login_providers),
+            )
             // GET /login-capabilities/{provider} - per-provider Add-account consent
             // descriptor (benefit headline + hard-credential grant options).
             .route(
@@ -1238,6 +1442,108 @@ impl Server {
             .route(
                 "/login-requests/:id/transition",
                 post(handlers::login::transition_login_request),
+            )
+            // Browser handoffs an agent session raises through the daemon
+            // (BRW-AREQ2; the notification store is hidden in its sandbox).
+            // Session capability token only (`crate::data_auth`).
+            .route(
+                "/browser-handoffs",
+                post(crate::browser_handoffs::raise).get(crate::browser_handoffs::list),
+            )
+            .route(
+                "/browser-handoffs/:id",
+                get(crate::browser_handoffs::status),
+            )
+            .route(
+                "/browser-handoffs/:id/remote-view-answer",
+                post(crate::browser_handoffs::remote_view_answer),
+            )
+            .route(
+                "/browser-handoffs/:id/measurements",
+                put(crate::browser_handoffs::measurements).layer(DefaultBodyLimit::max(64 * 1024)),
+            )
+            .route(
+                "/browser-handoffs/:id/end",
+                post(crate::browser_handoffs::end),
+            )
+            // Approval requests (APR-AREQ1, APR-AREQ2): an irreversible outward
+            // step an agent prepared waits on a person holding the grant.
+            .route(
+                "/approval-requests",
+                post(handlers::approvals::create_approval_request)
+                    .get(handlers::approvals::list_approval_requests),
+            )
+            .route(
+                "/approval-requests/:id",
+                get(handlers::approvals::get_approval_request),
+            )
+            .route(
+                "/approval-requests/:id/decision",
+                post(handlers::approvals::decide_approval_request),
+            )
+            .route(
+                "/approval-requests/:id/withdraw",
+                post(handlers::approvals::withdraw_approval_request),
+            )
+            // The first message an agent sends from an agent mailbox to a new
+            // address (EML-AREQ2): waits on an approval request, sent once it
+            // is approved; and the addresses a bounce or complaint suppressed.
+            .route(
+                "/email/outbound",
+                post(handlers::email_outbound::send_first_email),
+            )
+            .route(
+                "/email/outbound/:id",
+                get(handlers::email_outbound::get_first_email),
+            )
+            .route(
+                "/email/outbound/:id/deliver",
+                post(handlers::email_outbound::deliver_first_email),
+            )
+            .route(
+                "/email/suppressions",
+                get(handlers::email_outbound::list_email_suppressions),
+            )
+            .route(
+                "/email/suppressions/:address",
+                delete(handlers::email_outbound::lift_email_suppression),
+            )
+            // The prepared surface of an approval request (APR-AREQ3,
+            // APR-AREQ5): a person's handle and heartbeat, the agent's guarded
+            // actions, and verified completion.
+            .route(
+                "/approval-requests/:id/surface",
+                get(handlers::approval_surfaces::get_approval_surface),
+            )
+            .route(
+                "/approval-requests/:id/surface/heartbeat",
+                post(handlers::approval_surfaces::post_approval_surface_heartbeat),
+            )
+            .route(
+                "/approval-requests/:id/surface/actions",
+                post(handlers::approval_surfaces::post_surface_action),
+            )
+            .route(
+                "/approval-requests/:id/surface/verify",
+                post(handlers::approval_surfaces::verify_surface_completion),
+            )
+            // Session capabilities (APR-AREQ4): policy, grants, revocation.
+            .route(
+                "/capability-policy",
+                get(handlers::session_capabilities::get_capability_policy),
+            )
+            .route(
+                "/capability-policy/:scope",
+                put(handlers::session_capabilities::put_capability_policy),
+            )
+            .route(
+                "/capability-grants",
+                post(handlers::session_capabilities::create_capability_grants)
+                    .get(handlers::session_capabilities::list_capability_grants),
+            )
+            .route(
+                "/capability-grants/:id/revoke",
+                post(handlers::session_capabilities::revoke_capability_grant),
             )
             // POST /tasks/{id}/login-requests - create a task-linked login request
             .route(
@@ -1409,6 +1715,38 @@ impl Server {
             .route("/sessions", post(handlers::sessions::create_session))
             // GET /sessions - list sessions
             .route("/sessions", get(handlers::sessions::list_sessions))
+            // GET /inbox - the waiting items in the next-item selector's order
+            // (specs/Inbox-Prioritization.md § "Next-Item Selector")
+            .route("/inbox", get(handlers::inbox::get_inbox))
+            // Department SaaS Connectors M3: write-gated tool proposals — the
+            // Connector Tool Gateway's hold endpoint, the proposal reads, and the
+            // approve/reject decisions that run the held call once.
+            .route(
+                "/proposals",
+                post(handlers::proposals::create_proposal).get(handlers::proposals::list_proposals),
+            )
+            .route("/proposals/:id", get(handlers::proposals::get_proposal))
+            .route(
+                "/proposals/:id/approve",
+                post(handlers::proposals::approve_proposal),
+            )
+            .route(
+                "/proposals/:id/reject",
+                post(handlers::proposals::reject_proposal),
+            )
+            // POST/DELETE /inbox/items/:itemId/claim - a Manager's claim on
+            // a waiting item (specs/REST-Service/API.md § Claim an inbox item)
+            .route(
+                "/inbox/items/:item_id/claim",
+                post(handlers::inbox::claim_inbox_item)
+                    .delete(handlers::inbox::release_inbox_item_claim),
+            )
+            // Federated-Remote-Daemon M2: the coarse lifecycle feed a local
+            // daemon follows for its index of this server's sessions.
+            .route(
+                "/session-lifecycle/events",
+                get(handlers::session_lifecycle::stream_session_lifecycle),
+            )
             .route(
                 "/sessions/:id/files",
                 get(handlers::sessions::list_session_files),
@@ -1469,6 +1807,17 @@ impl Server {
             )
             // Session-Analytics M5 — Analytics screen rollups
             .route("/analytics", get(handlers::analytics::get_analytics))
+            // OpenTelemetry export health (OpenTelemetry-Observability-Export
+            // M5): the host's exporter status and the canary self-test, both
+            // host-administrator only. See handlers/telemetry_otel.rs.
+            .route(
+                "/telemetry/otel/status",
+                get(handlers::telemetry_otel::get_otel_status),
+            )
+            .route(
+                "/telemetry/otel/test-export",
+                post(handlers::telemetry_otel::post_otel_test_export),
+            )
             .route(
                 "/sessions/:id/moments",
                 post(handlers::sessions::create_session_moment),
@@ -1497,6 +1846,12 @@ impl Server {
             .route(
                 "/sessions/:id/recording",
                 get(handlers::sessions::download_session_recording),
+            )
+            // Session-Handles.md SH-AREQ7: a handle, id or id prefix read
+            // into one session, or every candidate.
+            .route(
+                "/sessions/resolve",
+                get(handlers::sessions::resolve_session_reference),
             )
             .route("/sessions/:id", get(handlers::sessions::get_session))
             .route(
@@ -1534,6 +1889,11 @@ impl Server {
             )
             // Session control
             .route("/sessions/:id/stop", post(handlers::sessions::stop_session))
+            // The operator is looking at the session: hold its waiting item.
+            .route(
+                "/sessions/:id/viewing",
+                put(handlers::inbox::put_session_viewing),
+            )
             .route(
                 "/sessions/:id/pause",
                 post(handlers::sessions::pause_session),
@@ -1561,7 +1921,7 @@ impl Server {
             )
             .route(
                 "/sessions/:id/participants",
-                get(handlers::sessions::get_session_participants),
+                get(handlers::sessions::session_participants),
             )
             // Session-Sharing M7 — Manage panel roster control: remove a
             // participant (DELETE) or downgrade their authority (PATCH).
@@ -1666,6 +2026,38 @@ impl Server {
                 "/sessions/:id/conversation",
                 get(handlers::sessions::export_conversation),
             )
+            // The LLM traffic visualizer (specs/LLM-Traffic-Visualizer.md).
+            .route(
+                "/sessions/:id/llm-traffic",
+                get(handlers::session_llm_traffic::get_llm_traffic),
+            )
+            .route(
+                "/sessions/:id/llm-traffic/exchanges/:exchange_id",
+                get(handlers::session_llm_traffic::get_llm_traffic_exchange),
+            )
+            .route(
+                "/sessions/:id/llm-traffic/stream",
+                get(handlers::session_llm_traffic::stream_llm_traffic),
+            )
+            .route(
+                "/sessions/:id/llm-traffic/export",
+                get(handlers::session_llm_traffic::export_llm_traffic),
+            )
+            // What every traffic source held (specs/LLM-Traffic-Sources.md).
+            .route(
+                "/sessions/:id/llm-traffic/availability",
+                get(handlers::session_llm_traffic::get_llm_traffic_availability),
+            )
+            // Fleet-Session-Archive FSA5 — search the session index of the
+            // caller's tenant, and excerpt one session around a match.
+            .route(
+                "/search/sessions",
+                get(handlers::session_search::search_sessions),
+            )
+            .route(
+                "/sessions/:id/excerpt",
+                get(handlers::session_search::session_excerpt),
+            )
             // Fleet-Session-Archive FSA4 — register an imported session; its
             // recording uploads through the two routes below.
             .route(
@@ -1691,10 +2083,32 @@ impl Server {
                 "/native-sessions/resume",
                 post(handlers::session_continuation::resume_native_session),
             )
+            // Self-Hosted-Fleet M20 — a local daemon registers a session that
+            // runs on its machine, and serves attach and diff of such sessions
+            // over its reverse stream (Auto-Daemonization.md § Daemon as local
+            // proxy, items 5 and 6).
+            .route(
+                "/sessions/:id/direct",
+                put(handlers::direct_sessions::register_direct_session),
+            )
+            .route(
+                "/daemon-channel",
+                get(handlers::direct_sessions::daemon_channel_stream),
+            )
+            .route(
+                "/daemon-channel/:request_id",
+                post(handlers::direct_sessions::daemon_channel_answer),
+            )
             // M10 — AHR upstream streaming
+            // The default 2 MiB body limit would refuse a single large frame
+            // (an imported tool output of several MiB); the route's own bound
+            // is `RECORDING_APPEND_MAX_BODY_BYTES` (Fleet-Session-Archive.md
+            // §3 "Upload format").
             .route(
                 "/sessions/:id/recording/append",
-                post(handlers::recording::append_recording),
+                post(handlers::recording::append_recording).layer(DefaultBodyLimit::max(
+                    ah_rest_api_contract::RECORDING_APPEND_MAX_BODY_BYTES,
+                )),
             )
             .route(
                 "/sessions/:id/recording/finalize",
@@ -1734,6 +2148,16 @@ impl Server {
                 "/executors/summary",
                 get(handlers::executors::get_executor_summary),
             )
+            // Self-Hosted-Fleet M14: the daemon's connected servers and their
+            // executors, for launching on the fleet from the local WebUI.
+            .route(
+                "/fleet/servers",
+                get(handlers::fleet_servers::list_fleet_servers),
+            )
+            .route(
+                "/fleet/servers/:name/executors",
+                get(handlers::fleet_servers::list_fleet_server_executors),
+            )
             // Cloud-VM enrollment (M13).  Token-or-IID → SVID and the
             // second-stage bootstrap-payload pickup.  See
             // `handlers::executor_enrollment` and `crate::enrollment`.
@@ -1752,7 +2176,7 @@ impl Server {
                 post(handlers::executor_enrollment::self_enroll),
             )
             // Fleet Connect M1 — widen an owner-scoped enrollment to a team
-            // the caller is a live member of (`ah enroll share --team <id>`).
+            // the caller is a live member of (`ah login share --team <id>`).
             .route(
                 "/executors/:id/share",
                 post(handlers::executor_enrollment::share_executor),
@@ -1883,6 +2307,14 @@ impl Server {
             .route(
                 "/workspaces/:id/configuration",
                 get(handlers::workspaces::get_workspace_configuration),
+            )
+            .route(
+                "/workspaces/:id/org-chart",
+                get(handlers::workspaces::get_workspace_org_chart),
+            )
+            .route(
+                "/workspaces/:id/template",
+                post(handlers::workspaces::apply_workspace_template),
             )
             .route(
                 "/workspaces/:id/enrollment",
@@ -2164,6 +2596,12 @@ impl Server {
                 get(handlers::history::list_conversations),
             )
             .route("/history/search", get(handlers::history::search))
+            // SDS17: the screen-activity archive search (entries, not
+            // conversations; `ah history search --source screen-activity`).
+            .route(
+                "/history/screen-activity/search",
+                get(handlers::screen_activity::search),
+            )
             .route(
                 "/history/conversations/:id",
                 get(handlers::history::get_conversation),
@@ -2615,6 +3053,49 @@ impl Server {
                 // code minted over the control socket (`ah webui --open`);
                 // nothing on HTTP mints one.
                 .route("/auth/ui-login", get(crate::data_auth::ui_login))
+                // Self-Hosted-Fleet §3.9 (step 2a): the WebUI password sign-in.
+                // It authenticates its own caller, so it is tenant-exempt.
+                .route(
+                    "/auth/password/session",
+                    post(crate::webui_password::password_session),
+                )
+                // SETPW-AREQ2: the owner sets the WebUI password over the admin
+                // API (`ah server set-password --server`). Not tenant-exempt.
+                .route(
+                    "/auth/webui-password",
+                    axum::routing::put(crate::webui_password::set_password),
+                )
+                // Self-Hosted-Fleet §3.9 (step 2b): the passkey sign-in. The sign-in
+                // routes authenticate their own caller; enrolment needs a WebUI session.
+                .route(
+                    "/auth/webui/sign-in",
+                    get(crate::webui_passkey::sign_in_methods),
+                )
+                // WSIGN-AREQ3 and WSIGN-AREQ6: the browser's own session, its
+                // sign-out, and the sign-in counters. Not tenant-exempt: on a hub
+                // with REST authentication they need the session or a credential.
+                .route("/auth/webui/session", get(crate::webui_session::session))
+                .route("/auth/webui/sign-out", post(crate::webui_session::sign_out))
+                .route(
+                    "/auth/webui/sign-in/stats",
+                    get(crate::webui_session::sign_in_stats),
+                )
+                .route(
+                    "/auth/passkey/sign-in/options",
+                    post(crate::webui_passkey::sign_in_options),
+                )
+                .route(
+                    "/auth/passkey/sign-in/session",
+                    post(crate::webui_passkey::sign_in),
+                )
+                .route(
+                    "/auth/passkey/registration/options",
+                    post(crate::webui_passkey::registration_options),
+                )
+                .route(
+                    "/auth/passkey/registration",
+                    post(crate::webui_passkey::registration),
+                )
                 // SDS6: step-up and the data-source audit view. Human-UI-only
                 // (`crate::data_auth::is_human_ui_route`): the data-auth layer
                 // admits a GUI token or the WebUI cookie and nothing else.
@@ -2636,6 +3117,14 @@ impl Server {
                 .route(
                     "/auth/step-up/passkey",
                     post(crate::data_access::handlers::register_passkey),
+                )
+                // SDS27: audit a revealed value copied to the clipboard and arm
+                // a clear-after-timeout. Human-UI-only and under the step-up
+                // path, so it needs a live grant and is reachable only by a
+                // signed-in UI.
+                .route(
+                    "/auth/step-up/clipboard-copy",
+                    post(crate::data_access::handlers::clipboard_copy),
                 )
                 .route(
                     "/audit/data-sources",
@@ -2688,6 +3177,10 @@ impl Server {
                 post(handlers::onboard::import_credentials),
             )
             .route(
+                "/onboard/reauth-provider",
+                post(handlers::onboard::reauth_provider),
+            )
+            .route(
                 "/onboard/browser-profiles",
                 get(handlers::onboard::get_browser_profiles),
             )
@@ -2734,13 +3227,13 @@ impl Server {
             .merge(permalink_routes)
             .nest("/", openapi_routes);
 
-        // Notification-Routing A.1: prepare the sub-router; it will be
-        // merged into the main router AFTER `with_state(state)` below,
-        // because the sub-router is fully-stated (`Router<()>`) and
-        // axum's `nest` requires identical state types.  See
-        // `crate::notification_routes` for the wiring rationale.
-        let nr_router_opt =
-            crate::notification_routes::build_nested_router(&state, config, hosted_request_pool);
+        // Notification-Routing A.1: prepare the sub-router; it is merged
+        // into the main router after `with_state(state)` below (it is
+        // fully-stated, `Router<()>`, and axum's `nest` requires identical
+        // state types) and before the middleware stack is applied, so its
+        // routes take the same data-auth, tenant, rate-limit and SDK layers
+        // as every other route. See `crate::notification_routes`.
+        let nr_router_opt = crate::notification_routes::build_nested_router(&state);
 
         // Add mock control routes if available (E2E testing)
         if let Some(mock_state) = &state.mock_control_state {
@@ -2929,16 +3422,17 @@ impl Server {
         }
 
         let webui_state = state.clone();
-        let mut app = router.with_state(state).layer(middleware_stack);
+        let mut app = router.with_state(state);
 
-        // Notification-Routing A.1: merge the fully-stated sub-router
-        // (with tenant middleware already applied) onto the collapsed
-        // app.  We do this AFTER `with_state(state)` because the
-        // sub-router is `Router<()>` and `nest` requires identical
-        // state types.
+        // Notification-Routing A.1: merge the fully-stated sub-router onto
+        // the collapsed app, BEFORE the middleware stack: merged after it,
+        // its routes took none of the outer layers (no data-auth refusal of
+        // a session token, no SDK route allowlist on the session listener,
+        // no rate limit), only a tenant layer of their own.
         if let Some(nr_router) = nr_router_opt {
             app = app.merge(nr_router);
         }
+        let mut app = app.layer(middleware_stack);
 
         // Request-scoped, same-origin noVNC reverse proxy. Sits at the bare
         // `/novnc/{request_id}/...` path (NOT under `/api/v1`) so the WebUI login
@@ -2979,6 +3473,20 @@ impl Server {
             }
         }
 
+        // Session-Handles.md SH-AREQ7: every `/api/v1/sessions/{id}/…` route
+        // takes a handle or an id prefix where it takes a session id. The
+        // reference is resolved before routing, so the layer wraps the whole
+        // application as its fallback service: a route's `{id}` capture is
+        // fixed once the router has matched it. Single-user servers only (see
+        // `resolve_session_path_reference`).
+        if !matches!(config.deployment_mode, crate::DeploymentMode::MultiTenant) {
+            let resolver = axum::middleware::from_fn_with_state(
+                webui_state.clone(),
+                crate::session_handles::resolve_session_path_reference,
+            );
+            app = Router::new().fallback_service(tower::Layer::layer(&resolver, app));
+        }
+
         // REAL-HOSTED surface: merge the DB-backed `platform_router` (from the
         // forced-RLS hosted serving cell) onto the assembled app, then wrap the
         // WHOLE app with the M15-G1 front-door layer. The platform router's
@@ -3006,6 +3514,24 @@ impl Server {
         }
 
         app
+    }
+
+    /// Report every REST request to `observer`, from its arrival until its
+    /// response body has been sent or dropped.
+    ///
+    /// The per-user daemon's idle timer uses this: REST traffic never touches
+    /// its IPC sockets, so without it a daemon serving only REST clients would
+    /// look idle (Auto-Daemonization.md §_Activity and idle shutdown_). The
+    /// layer wraps the whole application, the WebUI assets included.
+    pub fn with_request_activity(
+        mut self,
+        observer: std::sync::Arc<dyn crate::request_activity::RequestActivityObserver>,
+    ) -> Self {
+        self.app = self.app.layer(axum::middleware::from_fn_with_state(
+            observer,
+            crate::request_activity::observe_request,
+        ));
+        self
     }
 
     /// Bind the server to its configured address without starting to serve requests.
@@ -3181,7 +3707,10 @@ impl Server {
                 ),
                 self.pending_state.background_db.pool().clone(),
             );
-            self.dependency_tasks.push(recovery.abort_handle());
+            self.dependency_tasks.push(
+                task_names::FEEDBACK_DELIVERY_RECOVERY,
+                recovery.abort_handle(),
+            );
         }
 
         let scheduled_tasks_shutdown_tx = self.pending_state.scheduled_tasks_shutdown_tx.clone();
@@ -3435,9 +3964,39 @@ async fn real_hosted_healthz() -> &'static str {
 ///
 /// Every boot error maps to [`ServerError`] so the server FAILS CLOSED — it never
 /// finishes constructing (and therefore never binds / serves) on an unsafe or
-/// misconfigured database. `validate_security_config` already guaranteed a
-/// PostgreSQL `database_path`, a non-empty JWT secret/issuer/audience, and a
-/// 32-byte SSO KEK before this runs.
+/// misconfigured database.
+///
+/// # What is already guaranteed here, and where the DSN comes from
+///
+/// The provenance is the counter-intuitive part, and the shorter version of this
+/// comment cost a plan: it said only "`validate_security_config` already
+/// guaranteed a PostgreSQL `database_path`", which sent TPWI M29's bring-up
+/// looking for a `postgres://` `database_path` in a TOML file — where it is a
+/// REFUSAL. Both halves of that are true of different values, so the
+/// distinction is spelled out rather than compressed:
+///
+/// * The three DSNs arrive ONLY through the serving-only `EnvironmentFile`, as
+///   `AH_SERVING_DATABASE_URL`, `AH_WORKER_DATABASE_URL` and
+///   `AH_MAINTENANCE_DATABASE_URL`. `crate::config::resolve_real_hosted_database_urls`
+///   refuses a PostgreSQL `database_path` **in the configuration file**, refuses
+///   any of the three **in TOML**, and has no migration-credential fallback
+///   (`config.rs`'s `real_hosted_database_environment_rejects_owner_visibility_before_resolution`
+///   and `real_hosted_database_environment_requires_both_restricted_urls` cover
+///   every arm).
+/// * All three are PostgreSQL — forced-RLS tenant isolation is a PostgreSQL
+///   mechanism — and `config.database_path` **equals** `AH_SERVING_DATABASE_URL`.
+///   So the RESOLVED `database_path` reaching this function is a PostgreSQL URL,
+///   while a CONFIGURED one is a refusal: the serving process may not retain a
+///   separate owner/migration DSN.
+/// * Exactly-32-byte `AH_ORG_CONTEXT_HMAC_KEY`, SDK-token HMAC key
+///   (`crate::sdk_auth::SDK_TOKEN_HMAC_KEY_ENV`) and executor credential key
+///   (`ah_local_db::EXECUTOR_CREDENTIAL_KEY_ENV`).
+/// * A non-empty JWT secret, at least one issuer and at least one audience.
+/// * A 32-byte enterprise-SSO KEK (`SSO_SECRETS_KEK`).
+///
+/// That is eight guarantees; the superseded sentence named three and left the
+/// one that matters most ambiguous. `real_hosted_config_is_accepted` is the
+/// positive control for the set.
 async fn boot_real_hosted_cell(
     config: &ServerConfig,
 ) -> ServerResult<ah_platform_api::hosted_cell::HostedCell> {
@@ -3445,6 +4004,7 @@ async fn boot_real_hosted_cell(
         EXECUTOR_ACCRUAL_SWEEP_INTERVAL, EXECUTOR_DRAIN_SWEEP_INTERVAL,
         PreparedHostedServingParams, boot_prepared_hosted_serving_cell,
     };
+    use ah_platform_api::third_party::contract::conformance::ApiContractAttestationSource;
     use ah_platform_api::third_party::flags::ThirdPartyFeatureFlagRequest;
     use ah_platform_api::third_party::relay::topology::RelayStoreTopology;
 
@@ -3527,6 +4087,16 @@ async fn boot_real_hosted_cell(
         // added to the params type cannot silently default this one.
         third_party_flags: ThirdPartyFeatureFlagRequest::none(),
         third_party_harness_dir: None,
+        // TPWI M29 unit B5: the M1 gate's other half -- the generated
+        // third-party API contract plus a green conformance run. The source is
+        // a payload-free selector, so this line declares that the deployment
+        // stands behind the contract it was built from and the evidence is
+        // produced by running that contract's conformance suite in-process;
+        // there is no field here a configuration could use to present a run
+        // that never happened. While `third_party_flags` asks for nothing the
+        // interlock short-circuits before resolving it, so it costs this boot
+        // nothing. Spelled out rather than defaulted, like the fields above.
+        third_party_api_contract: ApiContractAttestationSource::MeasuredInProcess,
         // M26, closing M12 residual 3: the deployment topology the relay's three
         // per-process stores are sound under. Spelled out rather than defaulted,
         // because `RelayStoreTopology` has no `Default` — a deployment has to
@@ -3936,6 +4506,9 @@ fn llm_proxy_routes() -> Router<AppState> {
             "/llm-proxy/registration",
             get(handlers::llm_proxy::get_registration).put(handlers::llm_proxy::put_registration),
         )
+        // LRC-AREQ1: the remote proxy's usage records, forwarded on the
+        // sessions' event streams.
+        .route("/llm-proxy/usage", post(handlers::llm_proxy::post_usage))
 }
 
 /// The account limits dashboard's routes, relative to `/api/v1`
@@ -3986,6 +4559,13 @@ fn account_limits_routes() -> Router<AppState> {
         .route(
             "/account-limits/:account_id/history",
             get(handlers::account_limits::account_limit_history),
+        )
+        // The account picker's items (ACCP-AREQ1): the same data, as the
+        // picker lists it. It serves the `account-limits` source too, so the
+        // same grants admit it (`crate::data_auth::data_endpoint_sources`).
+        .route(
+            "/account-picker",
+            get(handlers::account_picker::get_account_picker),
         )
 }
 
@@ -4185,6 +4765,7 @@ impl BoundServer {
                     session_listener,
                     gated.into_make_service_with_connect_info::<SocketAddr>(),
                 )
+                .tcp_nodelay(true)
                 .await
                 {
                     warn!(%error, "the session listener stopped");
@@ -4195,10 +4776,19 @@ impl BoundServer {
         // The peer address reaches handlers as `ConnectInfo`: the remote LLM
         // proxy routes refuse to issue a token over plain HTTP to a
         // non-loopback peer (`handlers::llm_proxy`, decision Q29).
+        //
+        // `TCP_NODELAY` on every accepted connection: the terminal WebSocket
+        // sends an echo and the agent's redraw as two small frames moments
+        // apart, and Nagle's algorithm holds the second until the client
+        // acknowledges the first, a whole network round trip later
+        // (specs/WebUI-Terminal-Size.md TSIZE-AREQ8;
+        // issues/2026-11-06-hub-listener-does-not-set-tcp-nodelay.org).
+        // https://www.rfc-editor.org/rfc/rfc896
         let rest_server = axum::serve(
             listener,
             app.into_make_service_with_connect_info::<SocketAddr>(),
         )
+        .tcp_nodelay(true)
         .with_graceful_shutdown(shutdown);
 
         // M3: the supervisor's per-bot workers run as a detached task
@@ -4705,6 +5295,19 @@ mod tests {
         );
     }
 
+    /// The sorted names a local server's dependency tasks should carry:
+    /// `names`, plus the workspace feed's commit sweep when this host has the
+    /// `ah` executable that serves the built-in materializer (without it the
+    /// server does not start the sweep).
+    fn expected_dependency_task_names(names: &[&'static str]) -> Vec<&'static str> {
+        let mut expected = names.to_vec();
+        if crate::handlers::execution_profiles::builtin_plain_git().is_some() {
+            expected.push(task_names::WORKSPACE_FEED_COMMIT_SWEEP);
+        }
+        expected.sort_unstable();
+        expected
+    }
+
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn server_new_owns_and_aborts_dependency_tasks_on_drop() {
@@ -4718,15 +5321,29 @@ mod tests {
         };
         config.execution.project_materializer_dir = Some(materializer_dir.path().to_path_buf());
         let server = Server::new(config).await.expect("construct production dependencies");
-        // The sweep also needs the `ah` executable that serves the built-in
-        // materializer; without it the server does not start the sweep.
-        let sweep = usize::from(crate::handlers::execution_profiles::builtin_plain_git().is_some());
+        // Dependency construction spawns two: the executor and the
+        // durable-delivery recovery.
         assert_eq!(
-            server.dependency_tasks.handles.len(),
-            12 + sweep,
-            "local Server::new must own the executor, durable-delivery recovery, five legacy global supervisors (GitHub pause sweeper, WhatsApp rate-limit sweeper, suggestion auto-approval reaper, login-surface idle reaper, login-request expiry sweeper), the operation orphan sweeper, the operation progress driver, the inbound email dispatcher, the scheduled runner, the rate-limit wake worker, and the workspace feed's commit sweep"
+            server.dependency_tasks.names(),
+            expected_dependency_task_names(&[
+                task_names::DEPENDENCY_CONSTRUCTION,
+                task_names::DEPENDENCY_CONSTRUCTION,
+                task_names::GITHUB_PAUSE_SWEEPER,
+                task_names::WHATSAPP_RATE_LIMIT_SWEEPER,
+                task_names::SUGGESTION_AUTO_APPROVAL_REAPER,
+                task_names::LOGIN_SURFACE_IDLE_REAPER,
+                task_names::LOGIN_REQUEST_EXPIRY_SWEEPER,
+                task_names::OPERATION_ORPHAN_SWEEPER,
+                task_names::OPERATION_PROGRESS_DRIVER,
+                task_names::INBOUND_EMAIL_DISPATCHER,
+                task_names::SCHEDULED_TASKS_RUNNER,
+                task_names::RATE_LIMIT_WAKE_WORKER,
+                task_names::HISTORY_RETENTION,
+                task_names::PRACTICE_RESOURCES_RECONCILER,
+            ]),
+            "local Server::new must own exactly these dependency tasks"
         );
-        let handles = server.dependency_tasks.handles.clone();
+        let handles = server.dependency_tasks.abort_handles();
         assert!(
             handles.iter().any(|handle| !handle.is_finished()),
             "the retained dependency task must be live before Server drops"
@@ -4868,14 +5485,32 @@ mod tests {
             1
         );
 
-        let sweep = usize::from(crate::handlers::execution_profiles::builtin_plain_git().is_some());
         assert_eq!(
-            server.dependency_tasks.handles.len(),
-            10 + sweep,
-            "injected local state must own five legacy global supervisors (GitHub pause sweeper, WhatsApp rate-limit sweeper, suggestion auto-approval reaper, login-surface idle reaper, login-request expiry sweeper), the operation orphan sweeper, the operation progress driver, the scheduled runner, the rate-limit wake worker, branch maintenance, and the workspace feed's commit sweep"
+            server.dependency_tasks.names(),
+            expected_dependency_task_names(&[
+                task_names::GITHUB_PAUSE_SWEEPER,
+                task_names::WHATSAPP_RATE_LIMIT_SWEEPER,
+                task_names::SUGGESTION_AUTO_APPROVAL_REAPER,
+                task_names::LOGIN_SURFACE_IDLE_REAPER,
+                task_names::LOGIN_REQUEST_EXPIRY_SWEEPER,
+                task_names::OPERATION_ORPHAN_SWEEPER,
+                task_names::OPERATION_PROGRESS_DRIVER,
+                task_names::SCHEDULED_TASKS_RUNNER,
+                task_names::RATE_LIMIT_WAKE_WORKER,
+                task_names::HISTORY_RETENTION,
+                task_names::PRACTICE_RESOURCES_RECONCILER,
+                task_names::BRANCH_MAINTENANCE,
+            ]),
+            "injected local state must own exactly these dependency tasks"
         );
-        let handles = server.dependency_tasks.handles.clone();
-        let branch_handle = handles.last().expect("branch handle is registered last").clone();
+        let handles = server.dependency_tasks.abort_handles();
+        let branch_handle = server
+            .dependency_tasks
+            .handles
+            .iter()
+            .find(|(name, _)| *name == task_names::BRANCH_MAINTENANCE)
+            .map(|(_, handle)| handle.clone())
+            .expect("the branch maintenance worker is owned");
         assert!(
             !branch_handle.is_finished(),
             "branch worker must be live before drop"

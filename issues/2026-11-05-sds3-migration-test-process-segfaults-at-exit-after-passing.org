@@ -1,0 +1,77 @@
+#+title: sds3_migration test process intermittently segfaults at exit after the test passed
+#+date: 2026-11-05
+#+status: open
+
+* Summary
+
+=ah-local-db::sds3_migration interrupted_migration_resumes_and_keeps_one_copy=
+intermittently dies with SIGSEGV *after* its body has finished and passed.
+nextest reports the test failed, so a package run of =ah-local-db= turns red
+for a crash that none of the test's assertions saw.
+
+* Observed
+
+One package run (=just test-rust-package ah-local-db=, 2026-11-05 20:28, local
+branch =badges-launchers=, dirty with the Public-Telemetry-Badges M2 change)
+reported =751 tests run: 750 passed, 1 failed=:
+
+#+begin_example
+SIGSEGV [   2.257s] (655/751) ah-local-db::sds3_migration interrupted_migration_resumes_and_keeps_one_copy
+  stdout ───
+    running 1 test
+    test interrupted_migration_resumes_and_keeps_one_copy ... ok
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 1.72s
+    (test aborted with signal 11: SIGSEGV)
+#+end_example
+
+The libtest harness had already printed =test result: ok= when the process
+received signal 11. So the crash is in process teardown: dropping the
+SQLCipher-backed pools or stores
+(=tests/sds3_migration.rs=, the =Fts5HistoryStore= target and the legacy
+=Database=), the tokio runtime shutting down, or the exit handlers of the
+statically linked SQLCipher / vendored OpenSSL. It is not in the migration
+the test exercises.
+
+It does not reproduce on demand. The test passed when rerun alone
+(=just test-rust-package-focused ah-local-db interrupted_migration_resumes_and_keeps_one_copy=).
+A full =just test-rust-package-focused ah-local-db= under =env -u LD_PRELOAD=
+(2026-11-05 21:40, same tree) passed all 751. Whether the failing run had the
+0.6.16 command-trace shim preloaded is not recorded. The host has other
+open heap-corruption reports (see Context), so the shim is a suspect, but
+it has not been ruled in or out.
+
+A second signal on 2026-11-13: a full =just test-rust-package-focused
+ah-local-db= under =env -u LD_PRELOAD= (branch =saas-connectors=, the merge of
+=origin/agents= =a25cd9a76= into Department-SaaS-Connectors M3 =acc499cd0=)
+failed only this test, again after its body had passed, this time aborting
+with SIGABRT and glibc's =double free or corruption (fasttop)= instead of
+SIGSEGV. A heap double free in teardown fits both signals. The shim was not
+preloaded, so this run rules the shim out as the only cause. The next full
+run of the same package (2026-11-14 01:00, the merge of =origin/agents=
+=e515c4022=, same flags) passed all 802 tests, so it is still intermittent.
+
+* Expected
+
+A test whose body passes exits cleanly. Process teardown of SQLCipher-backed
+stores must not crash. specs/Encrypted-Chat-History-Database.md (SDS3,
+"migration from the row-encrypted store") governs the code under test; it
+says nothing about teardown, and nothing permits a crash at exit.
+
+* Context
+
+- Not caused by the telemetry-badge migration =20261105000100_telemetry_badges=.
+  That migration is plain DDL (four =CREATE TABLE= and one partial unique
+  index). It runs when the test opens its =Database=, the test body then
+  passed, and the crash came afterwards.
+- Possibly related host-level reports:
+  2026-11-04-bash-under-the-0-6-16-command-trace-shim-aborts-with-heap-corruption-in-its-environment-code.org,
+  2026-11-05-cargo-nextest-runs-on-the-host-abort-with-malloc-heap-corruption-blocking-baseline-attribution.org.
+
+* Acceptance
+
+- Reproduce under a loop (for example 200 runs of the single test with and
+  without =LD_PRELOAD=), get a core or a backtrace of the crashing thread, and
+  name the destructor or exit handler it is in.
+- Fix it where it lives (store or pool shutdown order, SQLCipher or OpenSSL
+  exit handling, or the shim). Add a regression test that repeats the
+  open/close cycle until the crash would show.

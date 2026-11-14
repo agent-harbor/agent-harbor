@@ -277,6 +277,7 @@ fn sample_task_request() -> CreateTaskRequest {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        allowed_tools: None,
     }
 }
 
@@ -628,8 +629,10 @@ async fn test_endpoint_dynamic_operations_go_through_the_approval_bus() {
         daemon
             .ui_auth
             .exchange_login_code(&code)
+            .await
             .expect("exchange")
             .expect("a WebUI session")
+            .0
     );
     for (site, expected) in [
         (None, StatusCode::UNAUTHORIZED),

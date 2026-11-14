@@ -1,6 +1,7 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use ah_process_output::ReliableOutput;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -171,7 +172,7 @@ fn build_workspace_binary(spec: WorkspaceBinary) -> Result<()> {
     let output = Command::new(&cargo)
         .args(args)
         .current_dir(workspace_root()?)
-        .output()
+        .reliable_output()
         .with_context(|| format!("run cargo build for required binary `{}`", spec.bin))?;
 
     if !output.status.success() {

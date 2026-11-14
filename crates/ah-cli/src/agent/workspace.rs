@@ -27,6 +27,7 @@ use ah_local_db::{
     Database, ResourceIntent, ResourceIntentStore, ResourceProvider as LedgerProvider,
     StartingPointFilter, StartingPointRecord, StartingPointStore, TenantContext,
 };
+use ah_process_output::ReliableOutput;
 use anyhow::Context;
 use clap::{Args, Subcommand};
 use std::fs;
@@ -476,12 +477,38 @@ pub async fn preserve_workspace_past_owner(
     }
     let db = crate::agent::branch::open_branch_intent_db().await?;
     let store = ResourceIntentStore::new(db.pool());
+    // The session-owned record goes *before* the promotion: from here on the
+    // owner's death must not authorize the leak GC to destroy the workspace,
+    // even if the persistent record below cannot be written. Without a record
+    // the workspace is unattributed, which the GC never collects; and the
+    // promoted ledger intent protects it from every tier as well.
+    #[cfg(unix)]
+    let targets = ah_fs_snapshots::zfs_cleanup_targets(cleanup_token).ok();
+    #[cfg(unix)]
+    if let Some(targets) = &targets {
+        ah_fs_snapshots::leak_gc::forget_objects(targets);
+    }
     let intent = ah_fs_snapshots::ZfsProvider::new()
         .promote_workspace_intent_to_persistent(&store, cleanup_token)
         .await
         .with_context(|| {
             format!("failed to preserve the workspace named by cleanup token {cleanup_token}")
         })?;
+    // Persistent now: owner death no longer authorizes its teardown. The
+    // record says so.
+    #[cfg(unix)]
+    if let Some(targets) = &targets {
+        if let Err(error) = ah_fs_snapshots::leak_gc::register_persistent_workspace_targets(
+            &intent.branch_id,
+            targets,
+        ) {
+            tracing::warn!(
+                branch_id = %intent.branch_id,
+                error = %error,
+                "could not record the preserved workspace for the leak GC"
+            );
+        }
+    }
     Ok(Some(intent))
 }
 
@@ -507,8 +534,7 @@ pub(crate) async fn spawn_workspace_owner_heartbeat(
         .map(|process| process.start_time())
         .ok_or_else(|| anyhow::anyhow!("workspace owner exited before heartbeat handoff"))?;
     let executable = std::env::current_exe().context("cannot locate ah heartbeat executable")?;
-    let mut command = Command::new(executable);
-    command.args([
+    let mut args: Vec<std::ffi::OsString> = [
         "agent",
         "workspace",
         "heartbeat",
@@ -518,15 +544,41 @@ pub(crate) async fn spawn_workspace_owner_heartbeat(
         &owner_pid.to_string(),
         "--owner-start-time",
         &start_time.to_string(),
-    ]);
+    ]
+    .into_iter()
+    .map(Into::into)
+    .collect();
     if let Some((cleanup_token, exec_path)) = cleanup {
-        command.args([
-            "--cleanup-token",
-            cleanup_token,
-            "--exec-path",
-            &exec_path.to_string_lossy(),
+        args.extend([
+            "--cleanup-token".into(),
+            cleanup_token.into(),
+            "--exec-path".into(),
+            exec_path.as_os_str().to_owned(),
         ]);
+        // Leak-GC fallback for when this worker is lost too (OOM, reboot, a
+        // stop of a scope it could not leave): the closure and its exact
+        // owner, in the per-user owner registry. Best effort — the worker and
+        // the ledger reconciler remain the primary teardown paths.
+        #[cfg(unix)]
+        if cleanup_token.starts_with("zfs:") {
+            if let Err(error) = ah_fs_snapshots::leak_gc::register_session_workspace(
+                branch_id,
+                cleanup_token,
+                owner_pid,
+            ) {
+                tracing::warn!(
+                    branch_id,
+                    error = %error,
+                    "could not register the workspace owner for the leak GC"
+                );
+            }
+        }
     }
+    #[cfg(target_os = "linux")]
+    let scope_escape = crate::sandbox::escape_delegated_scope_prefix("ah-workspace-owner");
+    #[cfg(not(target_os = "linux"))]
+    let scope_escape: Option<Vec<std::ffi::OsString>> = None;
+    let command = owner_heartbeat_command(&executable, &args, scope_escape.as_deref());
     let mut child = tokio::process::Command::from(command)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -546,6 +598,48 @@ pub(crate) async fn spawn_workspace_owner_heartbeat(
         }
     });
     Ok(child_id)
+}
+
+/// The owner-liveness worker's command: `executable args…`, behind
+/// `scope_escape` when the owner runs in a delegated `ah sandbox` scope
+/// ([`crate::sandbox::escape_delegated_scope_prefix`]), and in a session of
+/// its own.
+///
+/// The worker is the `SIGKILL` guarantee for its owner's workspace, so it must
+/// not die *with* its owner. Its own session keeps it out of the owner's
+/// process group and terminal: a Ctrl-C, a closed terminal's `SIGHUP` or a
+/// `kill -- -<pgid>` aimed at the owner no longer kills the worker too. The
+/// scope escape keeps it out of the owner's cgroup, which a scope stop kills
+/// wholesale.
+fn owner_heartbeat_command(
+    executable: &Path,
+    args: &[std::ffi::OsString],
+    scope_escape: Option<&[std::ffi::OsString]>,
+) -> Command {
+    let mut command = match scope_escape {
+        Some([program, rest @ ..]) => {
+            let mut command = Command::new(program);
+            command.args(rest).arg(executable);
+            command
+        }
+        _ => Command::new(executable),
+    };
+    command.args(args);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        // SAFETY: `setsid` is async-signal-safe; nothing else runs between
+        // fork and exec.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    command
 }
 
 impl WorkspaceCleanupArgs {
@@ -619,6 +713,11 @@ impl WorkspaceCleanupArgs {
             zfs.cleanup_workspace_after_intent(&store, &self.cleanup_token)
                 .await
                 .with_context(|| format!("Cleanup failed for token {}", self.cleanup_token))?;
+            // The closure is gone: its owner record has nothing left to claim.
+            #[cfg(unix)]
+            if let Ok(targets) = ah_fs_snapshots::zfs_cleanup_targets(&self.cleanup_token) {
+                ah_fs_snapshots::leak_gc::forget_objects(&targets);
+            }
         } else {
             provider
                 .cleanup(&self.cleanup_token)
@@ -889,6 +988,7 @@ impl WorkspacePrepareArgs {
                     } else {
                         plan.resource_kind().to_string()
                     };
+                    register_planned_zfs_workspace(branch_id, &plan.targets(), persistent);
                     let (workspace, intent) = zfs
                         .allocate_plan_after_intent_with_kind(
                             store,
@@ -900,6 +1000,7 @@ impl WorkspacePrepareArgs {
                         .with_context(|| {
                             format!("Failed to restore starting point '{}'", record.id)
                         })?;
+                    abort_after_zfs_allocation_if_requested();
                     (workspace, Some(intent))
                 } else {
                     let workspace =
@@ -1208,6 +1309,7 @@ impl WorkspacePrepareArgs {
             } else {
                 plan.resource_kind().to_string()
             };
+            register_planned_zfs_workspace(branch_id, &plan.targets(), persistent);
             let (workspace, intent) = zfs
                 .allocate_plan_after_intent_with_kind(
                     store,
@@ -1223,6 +1325,7 @@ impl WorkspacePrepareArgs {
                         &ah_fs_snapshots::Error::provider(error.to_string()),
                     )
                 })?;
+            abort_after_zfs_allocation_if_requested();
             (workspace, Some(intent))
         } else {
             let workspace = match provider.prepare_writable_workspace(&repo_path, self.working_copy)
@@ -1398,6 +1501,63 @@ async fn rollback_failed_zfs_prepare(
     }
 }
 
+/// Write-ahead owner record for a session-owned ZFS workspace, written before
+/// its snapshot and clone exist (`specs/Task-Resource-Management.md`
+/// § "Owner death and the leak GC"): if this process is killed between the
+/// allocation and the start of the owner-liveness worker, the leak GC still
+/// finds a record naming the planned objects and their (dead) owner.
+///
+/// The owner is the process the workspace belongs to: this one, or — for an
+/// `ah branch create` run by a launcher (`AH_BRANCH_EPHEMERAL_OWNER`) — the
+/// launcher, its parent, which is also whom the worker is bound to. Best
+/// effort: the registry being unavailable never fails a launch.
+fn register_planned_zfs_workspace(branch_id: &str, targets: &[String], persistent: bool) {
+    #[cfg(unix)]
+    {
+        if persistent {
+            // Never collected by the GC; recorded so that it is not mistaken
+            // for an unattributed leftover once it is old.
+            if let Err(error) =
+                ah_fs_snapshots::leak_gc::register_persistent_workspace_targets(branch_id, targets)
+            {
+                tracing::warn!(
+                    branch_id,
+                    error = %error,
+                    "could not record the persistent workspace for the leak GC"
+                );
+            }
+            return;
+        }
+        let owner = if std::env::var_os("AH_BRANCH_EPHEMERAL_OWNER").is_some() {
+            // SAFETY: `getppid` is a thread-safe libc query.
+            u32::try_from(unsafe { libc::getppid() }).unwrap_or_else(|_| std::process::id())
+        } else {
+            std::process::id()
+        };
+        if let Err(error) =
+            ah_fs_snapshots::leak_gc::register_workspace_targets(branch_id, targets, owner)
+        {
+            tracing::warn!(
+                branch_id,
+                error = %error,
+                "could not write the workspace's owner record for the leak GC"
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (branch_id, targets, persistent);
+}
+
+/// Test hook: `AH_TEST_ABORT_AFTER_ZFS_ALLOCATION` makes this process abort
+/// (no destructor, no handler — a crash) right after a session-owned ZFS
+/// workspace is allocated and before anything takes ownership of it. The
+/// regression test for the write-ahead owner record drives it.
+fn abort_after_zfs_allocation_if_requested() {
+    if std::env::var_os("AH_TEST_ABORT_AFTER_ZFS_ALLOCATION").is_some() {
+        std::process::abort();
+    }
+}
+
 fn zfs_deployment_id() -> String {
     std::env::var("AH_DEPLOYMENT_ID").unwrap_or_else(|_| "ah-local".to_string())
 }
@@ -1525,7 +1685,7 @@ fn resolve_head_commit(repo_path: &Path) -> anyhow::Result<String> {
     let output = Command::new("git")
         .args(["rev-parse", "HEAD"])
         .current_dir(repo_path)
-        .output()
+        .reliable_output()
         .with_context(|| format!("Failed to resolve HEAD in {}", repo_path.display()))?;
     if !output.status.success() {
         anyhow::bail!(
@@ -1849,7 +2009,7 @@ impl SnapshotDaemonController for RealSnapshotDaemonController {
     fn start(&mut self, script: &Path) -> anyhow::Result<SnapshotDaemonStartOutput> {
         let output = Command::new(script)
             .arg("--skip-mount")
-            .output()
+            .reliable_output()
             .with_context(|| format!("failed to run {}", script.display()))?;
         Ok(SnapshotDaemonStartOutput {
             status: output.status.code(),
@@ -2177,7 +2337,7 @@ fn snapshot_daemon_start_script_from_repo_root(repo_path: &Path) -> Option<PathB
     let root = Command::new("git")
         .args(["rev-parse", "--show-toplevel"])
         .current_dir(repo_path)
-        .output()
+        .reliable_output()
         .ok()
         .filter(|output| output.status.success())
         .and_then(|output| {
@@ -2507,7 +2667,7 @@ pub fn ensure_task_branch(
     let git_check = Command::new("git")
         .args(["rev-parse", "--git-dir"])
         .current_dir(working_dir)
-        .output()
+        .reliable_output()
         .context("Failed to run git rev-parse")?;
 
     if !git_check.status.success() {
@@ -2519,7 +2679,7 @@ pub fn ensure_task_branch(
         let base_exists = Command::new("git")
             .args(["rev-parse", "--verify", &format!("refs/heads/{}", base)])
             .current_dir(working_dir)
-            .output()
+            .reliable_output()
             .context("Failed to check if base branch exists")?;
 
         if !base_exists.status.success() {
@@ -2531,7 +2691,7 @@ pub fn ensure_task_branch(
                     &format!("refs/remotes/origin/{}", base),
                 ])
                 .current_dir(working_dir)
-                .output()
+                .reliable_output()
                 .context("Failed to check if remote base branch exists")?;
 
             if !remote_base_exists.status.success() {
@@ -2549,7 +2709,7 @@ pub fn ensure_task_branch(
     let status_check = Command::new("git")
         .args(["status", "--porcelain"])
         .current_dir(working_dir)
-        .output()
+        .reliable_output()
         .context("Failed to check git status")?;
 
     // Filter out untracked files (lines starting with "??")
@@ -2571,7 +2731,7 @@ pub fn ensure_task_branch(
     let branch_exists = Command::new("git")
         .args(["rev-parse", "--verify", &format!("refs/heads/{}", task_id)])
         .current_dir(working_dir)
-        .output()
+        .reliable_output()
         .context("Failed to check if branch exists")?;
 
     if branch_exists.status.success() {
@@ -2580,7 +2740,7 @@ pub fn ensure_task_branch(
         let checkout = Command::new("git")
             .args(["checkout", task_id])
             .current_dir(working_dir)
-            .output()
+            .reliable_output()
             .context("Failed to checkout existing branch")?;
 
         if !checkout.status.success() {
@@ -2606,7 +2766,7 @@ pub fn ensure_task_branch(
         let create = Command::new("git")
             .args(&create_args)
             .current_dir(working_dir)
-            .output()
+            .reliable_output()
             .context("Failed to create new branch")?;
 
         if !create.status.success() {
@@ -2637,11 +2797,95 @@ mod tests {
     //! and §"Provider Selection (Auto)".
     use super::*;
     use crate::common_agent_flags::CommonAgentFlags;
+    use ah_process_output::ReliableOutput;
     use clap::{CommandFactory, Parser};
     // Only consumed by the unix-gated `FakeSnapshotDaemonController` below.
     #[cfg(unix)]
     use std::collections::VecDeque;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    /// Field `n` (1-based, as proc(5) numbers them) of `/proc/<pid>/stat`.
+    #[cfg(target_os = "linux")]
+    fn proc_stat_field(pid: u32, n: usize) -> i64 {
+        let raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).expect("stat");
+        let rest = &raw[raw.rfind(')').expect("comm end") + 1..];
+        rest.split_whitespace().nth(n - 3).expect("field").parse().expect("number")
+    }
+
+    /// The owner-liveness worker must not die with its owner: it runs in a
+    /// session (and so a process group) of its own, so a Ctrl-C, a terminal
+    /// hangup or a process-group kill aimed at the owner does not reach it
+    /// (`issues/2026-10-25-a-killed-sandbox-job-leaves-its-branch-closure-running-for-days.org`).
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_owner_heartbeat_worker_runs_in_a_session_of_its_own() {
+        let me = std::process::id();
+        let mut child = owner_heartbeat_command(
+            Path::new("/bin/sh"),
+            &["-c".into(), "exec sleep 30".into()],
+            None,
+        )
+        .spawn()
+        .expect("spawn");
+        let (session, group) = (
+            proc_stat_field(child.id(), 6),
+            proc_stat_field(child.id(), 5),
+        );
+        let (my_session, my_group) = (proc_stat_field(me, 6), proc_stat_field(me, 5));
+        child.kill().expect("kill");
+        child.wait().expect("wait");
+        assert_eq!(
+            session,
+            i64::from(child.id()),
+            "the worker leads its own session"
+        );
+        assert_ne!(session, my_session);
+        assert_ne!(group, my_group);
+    }
+
+    /// Behind a scope-escape prefix the worker is the prefix's command's
+    /// argument vector, followed by the executable and its own arguments.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_owner_heartbeat_worker_runs_behind_the_scope_escape_prefix() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out = dir.path().join("argv");
+        let child = owner_heartbeat_command(
+            Path::new("/bin/sh"),
+            &[
+                "-c".into(),
+                format!("printf '%s|' \"$0\" \"$@\" > {}", out.display()).into(),
+                "worker".into(),
+                "--branch-id".into(),
+            ],
+            Some(&["env".into(), "AH_ESCAPED=1".into()]),
+        )
+        .status()
+        .expect("run");
+        assert!(child.success());
+        assert_eq!(
+            std::fs::read_to_string(&out).expect("argv"),
+            "worker|--branch-id|"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn only_an_ah_sandbox_scope_counts_as_a_delegated_scope() {
+        use crate::sandbox::cgroup_path_is_in_delegated_scope as in_scope;
+        assert!(in_scope(
+            "/user.slice/user-1000.slice/app.slice/ah-sandbox-42-ab.scope/ah-supervisor"
+        ));
+        assert!(in_scope("/user.slice/app.slice/ah-sandbox-1-x.scope"));
+        assert!(!in_scope(
+            "/user.slice/app.slice/ah-workspace-owner-1.scope"
+        ));
+        assert!(!in_scope("/user.slice/app.slice/ah-sandbox-1-x.service"));
+        assert!(!in_scope("/"));
+    }
 
     // `SnapshotDaemonController` and friends only exist on unix (see the
     // module-level gate above); the mock and every test that drives it are
@@ -3068,7 +3312,7 @@ mod tests {
         let output = Command::new("git")
             .args(args)
             .current_dir(dir)
-            .output()
+            .reliable_output()
             .unwrap_or_else(|error| panic!("failed to run git {args:?}: {error}"));
         assert!(
             output.status.success(),

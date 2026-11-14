@@ -22,6 +22,10 @@
 //! 8. `test_gc_removes_orphaned_starting_points` — removes starting points for unknown repos
 //! 9. `test_gc_removes_corrupted_starting_points` — removes entries with corrupt metadata
 
+use ah_process_output::ReliableOutput;
+#[path = "common/env_snapshot.rs"]
+mod env_snapshot;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
@@ -294,7 +298,7 @@ impl GcTestLog {
         let output = std::process::Command::new("git")
             .args(&args)
             .current_dir(cwd)
-            .output()
+            .reliable_output()
             .unwrap_or_else(|error| {
                 panic!(
                     "failed to run git in {}: {error}; {}",
@@ -1093,6 +1097,7 @@ async fn backdate_tombstoned_at(store: &StartingPointStore, id: &str, days_ago: 
 /// Inserts several starting points with different ages, runs GC with a
 /// short max-age, and verifies that only the expired ones are removed.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_cli_gc_starting_points() {
     let mut log = GcTestLog::new("test-cli-gc-starting-points");
     let db = Database::open_in_memory().await.unwrap();
@@ -1156,6 +1161,7 @@ async fn test_cli_gc_starting_points() {
 /// Inserts entries that collectively exceed the threshold, and verifies
 /// that the least-recently-used entries are evicted.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_lru_eviction_enforces_cache_limits() {
     let db = Database::open_in_memory().await.unwrap();
     let tenant = TenantContext::default();
@@ -1229,6 +1235,7 @@ async fn test_lru_eviction_enforces_cache_limits() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_gc_dry_run_lru_local_vm_image_without_provider_backend_reports_json() {
     let db = Database::open_in_memory().await.unwrap();
     let tenant = TenantContext::default();
@@ -1337,6 +1344,7 @@ async fn test_gc_dry_run_lru_local_vm_image_without_provider_backend_reports_jso
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_gc_dry_run_image_removal_phases_do_not_call_provider_delete() {
     let db = Database::open_in_memory().await.unwrap();
     let tenant = TenantContext::default();
@@ -1503,6 +1511,7 @@ async fn test_gc_dry_run_image_removal_phases_do_not_call_provider_delete() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_gc_dry_run_simulates_removals_between_phases() {
     let db = Database::open_in_memory().await.unwrap();
     let tenant = TenantContext::default();
@@ -1639,6 +1648,7 @@ async fn test_gc_dry_run_simulates_removals_between_phases() {
 /// Marks specific entries as in-use via a mock checker and verifies they
 /// survive all GC phases including LRU eviction and max-age removal.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_gc_skips_in_use_starting_points() {
     let db = Database::open_in_memory().await.unwrap();
     let tenant = TenantContext::default();
@@ -1723,6 +1733,7 @@ async fn test_gc_skips_in_use_starting_points() {
 /// Creates entries with different ages and verifies that only entries
 /// exceeding max-age are removed while newer ones are preserved.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_gc_removes_stale_by_max_age() {
     let db = Database::open_in_memory().await.unwrap();
     let tenant = TenantContext::default();
@@ -1799,6 +1810,7 @@ async fn test_gc_removes_stale_by_max_age() {
 /// Eviction triggers when a single repository's starting points exceed
 /// per-repo-quota, evicts oldest entries for that repo.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_gc_enforces_per_repo_quota() {
     let db = Database::open_in_memory().await.unwrap();
     let tenant = TenantContext::default();
@@ -1894,6 +1906,7 @@ async fn test_gc_enforces_per_repo_quota() {
 /// GC purges tombstoned records past the configured tombstone-retention period;
 /// records within retention are kept.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_gc_purges_expired_tombstones() {
     let db = Database::open_in_memory().await.unwrap();
     let tenant = TenantContext::default();
@@ -1977,6 +1990,7 @@ async fn test_gc_purges_expired_tombstones() {
 /// GC performs full reconciliation sweep, checks all active records against
 /// backing snapshots and tombstones any whose backing snapshot is missing.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_gc_full_sweep_tombstones_missing_snapshots() {
     let mut log = GcTestLog::new("test-gc-full-sweep-tombstones-missing-snapshots");
     let db = Database::open_in_memory().await.unwrap();
@@ -2061,8 +2075,9 @@ async fn test_gc_full_sweep_tombstones_missing_snapshots() {
 }
 
 #[tokio::test]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn test_gc_run_with_db_tombstones_deleted_git_snapshot() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let mut log = GcTestLog::new("test-gc-run-with-db-tombstones-deleted-git-snapshot");
     let temp = tempfile::tempdir().expect("create Git GC tempdir");
     let cache_home = temp.path().join("cache");
@@ -2150,6 +2165,7 @@ async fn test_gc_run_with_db_tombstones_deleted_git_snapshot() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_gc_does_not_filesystem_verify_valid_image_artifact() {
     let mut log = GcTestLog::new("test-gc-does-not-filesystem-verify-valid-image-artifact");
     let db = Database::open_in_memory().await.expect("open image GC database");
@@ -2198,6 +2214,7 @@ async fn test_gc_does_not_filesystem_verify_valid_image_artifact() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_gc_rejects_inconsistent_image_backing_without_mutation() {
     let mut log = GcTestLog::new("test-gc-rejects-inconsistent-image-backing");
     let db = Database::open_in_memory().await.expect("open inconsistent GC database");
@@ -2275,6 +2292,7 @@ async fn test_gc_rejects_inconsistent_image_backing_without_mutation() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_gc_rejects_filesystem_storage_with_image_artifact_without_mutation() {
     let mut log = GcTestLog::new("test-gc-rejects-filesystem-storage-with-image-artifact");
     let db = Database::open_in_memory().await.expect("open inconsistent GC database");
@@ -2345,7 +2363,9 @@ async fn test_gc_rejects_filesystem_storage_with_image_artifact_without_mutation
 }
 
 #[tokio::test]
+#[serial_test::serial(env)]
 async fn test_gc_rejects_malformed_filesystem_backing_without_mutation() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let mut log = GcTestLog::new("test-gc-rejects-malformed-filesystem-backing");
     let malformed_rows = [
         (
@@ -2416,6 +2436,7 @@ async fn test_gc_rejects_malformed_filesystem_backing_without_mutation() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_gc_snapshot_presence_error_leaves_record_active() {
     let mut log = GcTestLog::new("test-gc-snapshot-presence-error-leaves-record-active");
     let db = Database::open_in_memory().await.expect("open presence-error GC database");
@@ -2475,6 +2496,7 @@ async fn test_gc_snapshot_presence_error_leaves_record_active() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_gc_does_not_tombstone_snapshot_recreated_after_missing_probe() {
     let mut log = GcTestLog::new("test-gc-does-not-tombstone-recreated-snapshot");
     let db = Database::open_in_memory().await.expect("open race GC database");
@@ -2532,6 +2554,7 @@ async fn test_gc_does_not_tombstone_snapshot_recreated_after_missing_probe() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_gc_restores_claim_when_missing_snapshot_confirmation_errors() {
     let mut log = GcTestLog::new("test-gc-restores-claim-after-confirmation-error");
     let db = Database::open_in_memory().await.expect("open confirmation-error GC database");
@@ -2599,6 +2622,7 @@ async fn test_gc_restores_claim_when_missing_snapshot_confirmation_errors() {
 /// Provides a known-repos list and verifies that entries for repos NOT in the
 /// list are removed.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_gc_removes_orphaned_starting_points() {
     let db = Database::open_in_memory().await.unwrap();
     let tenant = TenantContext::default();
@@ -2686,6 +2710,7 @@ async fn test_gc_removes_orphaned_starting_points() {
 /// negative disk usage. Malformed backing metadata is rejected during
 /// reconciliation and covered by the fail-closed regression above.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_gc_removes_corrupted_starting_points() {
     let mut log = GcTestLog::new("test-gc-removes-corrupted-starting-points");
     let db = Database::open_in_memory().await.unwrap();
@@ -2754,6 +2779,7 @@ async fn test_gc_removes_corrupted_starting_points() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_image_gc_does_not_delete_active_session_artifact() {
     let db = Database::open_in_memory().await.unwrap();
     let tenant = TenantContext::default();
@@ -2822,6 +2848,7 @@ async fn test_image_gc_does_not_delete_active_session_artifact() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_image_gc_session_store_checker_protects_active_and_resumable_artifacts() {
     let db = Database::open_in_memory().await.unwrap();
     let tenant = TenantContext::default();
@@ -2959,6 +2986,7 @@ async fn test_image_gc_session_store_checker_protects_active_and_resumable_artif
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_image_gc_atomic_claim_closes_stale_in_use_check_race() {
     let db = Database::open_in_memory().await.unwrap();
     let tenant = TenantContext::default();
@@ -3054,6 +3082,7 @@ async fn test_image_gc_atomic_claim_closes_stale_in_use_check_race() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_image_gc_reclaims_stale_cloud_images() {
     let db = Database::open_in_memory().await.unwrap();
     let tenant = TenantContext::default();
@@ -3133,6 +3162,7 @@ async fn test_image_gc_reclaims_stale_cloud_images() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_cloud_image_gc_uses_configured_cloud_backend() {
     let db = Database::open_in_memory().await.unwrap();
     let tenant = TenantContext::default();
@@ -3205,6 +3235,7 @@ async fn test_cloud_image_gc_uses_configured_cloud_backend() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn e2e_image_backed_starting_points_cloud_mock() {
     let db = Database::open_in_memory().await.unwrap();
     let tenant = TenantContext::default();
@@ -3331,6 +3362,7 @@ async fn e2e_image_backed_starting_points_cloud_mock() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_cloud_image_gc_keeps_db_row_when_cloud_delete_fails() {
     let db = Database::open_in_memory().await.unwrap();
     let tenant = TenantContext::default();
@@ -3404,8 +3436,9 @@ async fn test_cloud_image_gc_keeps_db_row_when_cloud_delete_fails() {
 }
 
 #[test]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 fn test_default_production_image_gc_backend_registers_configured_gcp_cloud_operations() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let _project = EnvVarGuard::set("GCP_PROJECT", "m65-gc-registration-project");
     let _token = EnvVarGuard::set("GCP_BEARER_TOKEN", "m65-gc-registration-token");
     let _endpoint = EnvVarGuard::set("GCP_COMPUTE_ENDPOINT", "http://127.0.0.1:1/compute/v1");
@@ -3430,8 +3463,9 @@ fn test_default_production_image_gc_backend_registers_configured_gcp_cloud_opera
 }
 
 #[test]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 fn test_default_cloud_operations_do_not_register_gcp_without_credentials() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let _project = EnvVarGuard::set("GCP_PROJECT", "m65-gc-registration-project");
     let _endpoint = EnvVarGuard::set("GCP_COMPUTE_ENDPOINT", "http://127.0.0.1:1/compute/v1");
     let _google_token = EnvVarGuard::remove("GOOGLE_OAUTH_ACCESS_TOKEN");
@@ -3453,8 +3487,9 @@ fn test_default_cloud_operations_do_not_register_gcp_without_credentials() {
 }
 
 #[test]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 fn test_default_cloud_operations_register_azure_with_credentials() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let _subscription = EnvVarGuard::set(
         "AZURE_SUBSCRIPTION_ID",
         "00000000-0000-0000-0000-000000000000",
@@ -3480,8 +3515,9 @@ fn test_default_cloud_operations_register_azure_with_credentials() {
 }
 
 #[test]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 fn test_default_cloud_operations_do_not_register_azure_without_access_token() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let _subscription = EnvVarGuard::set(
         "AZURE_SUBSCRIPTION_ID",
         "00000000-0000-0000-0000-000000000000",
@@ -3507,8 +3543,9 @@ fn test_default_cloud_operations_do_not_register_azure_without_access_token() {
 }
 
 #[test]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 fn test_default_cloud_operations_do_not_register_azure_without_subscription() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let _subscription = EnvVarGuard::remove("AZURE_SUBSCRIPTION_ID");
     let _token = EnvVarGuard::set("AZURE_ACCESS_TOKEN", "m65-azure-registration-token");
     let _resource_group = EnvVarGuard::set("AZURE_RESOURCE_GROUP", "rg-test");
@@ -3531,8 +3568,9 @@ fn test_default_cloud_operations_do_not_register_azure_without_subscription() {
 }
 
 #[test]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 fn test_default_cloud_operations_register_hetzner_with_credentials() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let _token = EnvVarGuard::set("HCLOUD_TOKEN", "m65-hcloud-registration-token");
     let _location = EnvVarGuard::set("HCLOUD_LOCATION", "fsn1");
     let _endpoint = EnvVarGuard::set("HCLOUD_ENDPOINT", "http://127.0.0.1:1");
@@ -3553,8 +3591,9 @@ fn test_default_cloud_operations_register_hetzner_with_credentials() {
 }
 
 #[test]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 fn test_default_cloud_operations_do_not_register_hetzner_without_credentials() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let _token = EnvVarGuard::remove("HCLOUD_TOKEN");
     let _location = EnvVarGuard::set("HCLOUD_LOCATION", "fsn1");
     let _endpoint = EnvVarGuard::set("HCLOUD_ENDPOINT", "http://127.0.0.1:1");
@@ -3575,8 +3614,9 @@ fn test_default_cloud_operations_do_not_register_hetzner_without_credentials() {
 }
 
 #[test]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 fn test_default_cloud_operations_register_digitalocean_with_credentials() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let _token = EnvVarGuard::set("DIGITALOCEAN_TOKEN", "m65-do-registration-token");
     let _region = EnvVarGuard::set("DO_REGION", "nyc3");
     let _endpoint = EnvVarGuard::set("DO_ENDPOINT", "http://127.0.0.1:1");
@@ -3597,8 +3637,9 @@ fn test_default_cloud_operations_register_digitalocean_with_credentials() {
 }
 
 #[test]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 fn test_default_cloud_operations_do_not_register_digitalocean_without_credentials() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let _token = EnvVarGuard::remove("DIGITALOCEAN_TOKEN");
     let _region = EnvVarGuard::set("DO_REGION", "nyc3");
     let _endpoint = EnvVarGuard::set("DO_ENDPOINT", "http://127.0.0.1:1");
@@ -3619,6 +3660,7 @@ fn test_default_cloud_operations_do_not_register_digitalocean_without_credential
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_production_image_gc_backend_accepts_injected_live_cloud_operations() {
     let db = Database::open_in_memory().await.unwrap();
     let tenant = TenantContext::default();
@@ -3651,6 +3693,7 @@ async fn test_production_image_gc_backend_accepts_injected_live_cloud_operations
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_cloud_orchestrator_image_operations_create_and_resolve_from_vm() {
     let fake_orchestrator = Arc::new(FakeCloudOrchestrator::default());
     let operations = CloudOrchestratorImageOperations::new(fake_orchestrator.clone())
@@ -3713,6 +3756,7 @@ async fn test_cloud_orchestrator_image_operations_create_and_resolve_from_vm() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_live_cloud_operations_delete_removes_db_row_after_provider_delete() {
     let db = Database::open_in_memory().await.unwrap();
     let tenant = TenantContext::default();
@@ -3795,6 +3839,7 @@ async fn test_live_cloud_operations_delete_removes_db_row_after_provider_delete(
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_live_cloud_operations_delete_uses_replica_region_before_db_row_removal() {
     let db = Database::open_in_memory().await.unwrap();
     let tenant = TenantContext::default();
@@ -3899,6 +3944,7 @@ async fn test_live_cloud_operations_delete_uses_replica_region_before_db_row_rem
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_live_cloud_operations_delete_failure_preserves_db_row() {
     let db = Database::open_in_memory().await.unwrap();
     let tenant = TenantContext::default();
@@ -3975,6 +4021,7 @@ async fn test_live_cloud_operations_delete_failure_preserves_db_row() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_live_cloud_operations_missing_image_is_idempotent_noop() {
     let fake_orchestrator = Arc::new(FakeCloudOrchestrator::default());
     let operations = CloudOrchestratorImageOperations::new(fake_orchestrator.clone())
@@ -4012,6 +4059,7 @@ async fn test_live_cloud_operations_missing_image_is_idempotent_noop() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_cloud_image_gc_fails_closed_without_matching_cloud_operations() {
     let db = Database::open_in_memory().await.unwrap();
     let tenant = TenantContext::default();
@@ -4074,6 +4122,7 @@ async fn test_cloud_image_gc_fails_closed_without_matching_cloud_operations() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_cloud_image_reconcile_deletes_unfinished_intent_without_unrelated_images() {
     let db = Database::open_in_memory().await.unwrap();
     let tenant = TenantContext::default();
@@ -4144,6 +4193,7 @@ async fn test_cloud_image_reconcile_deletes_unfinished_intent_without_unrelated_
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_cloud_image_gc_reconcile_adopts_active_build_and_deletes_orphan_intent() {
     let db = Database::open_in_memory().await.unwrap();
     let tenant = TenantContext::default();
@@ -4346,6 +4396,7 @@ async fn test_cloud_image_gc_reconcile_adopts_active_build_and_deletes_orphan_in
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_cloud_image_gc_deletes_replica_refs_before_primary() {
     let db = Database::open_in_memory().await.unwrap();
     let tenant = TenantContext::default();
@@ -4428,6 +4479,7 @@ async fn test_cloud_image_gc_deletes_replica_refs_before_primary() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_local_image_gc_backend_deletes_provider_image_before_db_row() {
     let db = Database::open_in_memory().await.unwrap();
     let tenant = TenantContext::default();
@@ -4500,6 +4552,7 @@ async fn test_local_image_gc_backend_deletes_provider_image_before_db_row() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_local_image_gc_reconcile_preserves_active_refs_and_counts_interrupted_builds() {
     let db = Database::open_in_memory().await.unwrap();
     let tenant = TenantContext::default();
@@ -4595,6 +4648,7 @@ async fn test_local_image_gc_reconcile_preserves_active_refs_and_counts_interrup
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_image_gc_default_backend_fails_closed_without_deleting_record() {
     let db = Database::open_in_memory().await.unwrap();
     let tenant = TenantContext::default();
@@ -4654,6 +4708,7 @@ async fn test_image_gc_default_backend_fails_closed_without_deleting_record() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_gc_image_reconcile_fails_closed_before_backend_for_malformed_active_row() {
     let db = Database::open_in_memory().await.unwrap();
     let tenant = TenantContext::default();
@@ -4736,6 +4791,7 @@ async fn test_gc_image_reconcile_fails_closed_before_backend_for_malformed_activ
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_image_gc_reconcile_receives_all_owned_image_refs() {
     let db = Database::open_in_memory().await.unwrap();
     let tenant = TenantContext::default();
@@ -4798,6 +4854,7 @@ async fn test_image_gc_reconcile_receives_all_owned_image_refs() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_image_status_reports_actual_and_logical_sizes() {
     let db = Database::open_in_memory().await.unwrap();
     let tenant = TenantContext::default();
@@ -4965,6 +5022,7 @@ async fn test_image_status_reports_actual_and_logical_sizes() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn test_image_status_text_reports_image_only_cache() {
     let summary = ImageArtifactSizeSummary {
         artifact_count: 2,

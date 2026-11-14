@@ -9,8 +9,11 @@
 
 #[cfg(target_os = "linux")]
 use super::session;
+use crate::health::grants::GrantRead;
 #[cfg(target_os = "linux")]
 use ah_automation_sessions::{EntityKind, Registry};
+use ah_core::desktop_input::{Grant, GrantState};
+use ah_process_output::ReliableOutput;
 use anyhow::Result;
 use clap::Args;
 use serde::Serialize;
@@ -73,6 +76,9 @@ pub enum CapabilityState {
     Available,
     Degraded,
     Unavailable,
+    /// The answer that would decide the state is not available (the daemon
+    /// holding the grant does not answer; GA8, HLTH-AREQ1). Never `unavailable`.
+    Unknown,
 }
 
 impl std::fmt::Display for CapabilityState {
@@ -82,6 +88,7 @@ impl std::fmt::Display for CapabilityState {
             Self::Available => write!(f, "available"),
             Self::Degraded => write!(f, "degraded"),
             Self::Unavailable => write!(f, "unavailable"),
+            Self::Unknown => write!(f, "unknown"),
         }
     }
 }
@@ -98,7 +105,7 @@ fn has_binary(name: &str) -> bool {
 
 #[cfg(target_os = "linux")]
 fn ffmpeg_supports_input_format(format: &str) -> bool {
-    let output = match Command::new("ffmpeg").args(["-hide_banner", "-formats"]).output() {
+    let output = match Command::new("ffmpeg").args(["-hide_banner", "-formats"]).reliable_output() {
         Ok(output) => output,
         Err(_) => return false,
     };
@@ -122,7 +129,7 @@ fn ffmpeg_formats_contain_input(formats: &str, format: &str) -> bool {
 fn appium_has_linux_driver() -> bool {
     let output = match Command::new("appium")
         .args(["driver", "list", "--installed", "--json"])
-        .output()
+        .reliable_output()
     {
         Ok(output) => output,
         Err(_) => return false,
@@ -462,63 +469,52 @@ pub(crate) fn render_human(report: &CapabilityReport) {
 // Entry point
 // ---------------------------------------------------------------------------
 
+/// The notice `ah desktop doctor` writes to stderr (D2, `specs/CLI/desktop.md`
+/// § "ah desktop doctor (deprecated)"). Stdout keeps the report unchanged.
+pub const DEPRECATION_NOTICE: &str = "ah desktop doctor is deprecated and will be removed in a later release; use ah health (desktop automation section).";
+
+/// The grant service of this process, as `ah health` resolves it.
+fn grant_service() -> std::sync::Arc<dyn crate::health::grants::GrantService> {
+    let pid_file = crate::daemon::resolve_active_pid_file_path();
+    let control_sock = crate::daemon::resolve_control_socket_path(None);
+    crate::health::grants::grant_service_for_process(&pid_file, &control_sock)
+}
+
 impl DoctorArgs {
     pub async fn run(self) -> Result<()> {
-        // GuiAssert desktop substrate (GA3): an explicit selection routes this
-        // verb through the binding and never falls back to the native path.
-        if let Some(ga) = super::substrate::binding()? {
-            return super::substrate::run_doctor(&ga, &self).await;
-        }
-        #[cfg(target_os = "macos")]
-        {
-            if self.request_permissions && !super::macos_substrate::is_trusted(false) {
-                eprintln!(
-                    "Requesting macOS Accessibility permission; approve the system dialog, \
-                     then re-run `ah desktop doctor` to confirm."
-                );
-                // Raising the prompt is the whole point of the flag; the return
-                // value is the pre-prompt state and is deliberately ignored.
-                let _ = super::macos_substrate::is_trusted(true);
-            }
-
-            let report = build_macos_report();
-            if self.json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
-            } else {
-                render_human(&report);
-            }
-            return Ok(());
+        eprintln!("{DEPRECATION_NOTICE}");
+        if self.request_permissions {
+            eprintln!(
+                "--request-permissions runs `ah health fix-accessibility`; the Agent Harbor daemon raises the prompt."
+            );
+            // The same request as `ah health fix-accessibility --yes`, with its
+            // explanation on stderr so stdout keeps the report.
+            let service = grant_service();
+            let mut operator = crate::health::grant_fix::TerminalOperator { to_stderr: true };
+            let _ = crate::health::grant_fix::run_fix(
+                ah_core::desktop_input::Grant::Accessibility,
+                service.as_ref(),
+                crate::health::grant_fix::Mode::Apply,
+                true,
+                true,
+                &mut operator,
+            )
+            .await;
         }
 
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        {
-            if self.json {
-                let report = CapabilityReport {
-                    host: std::env::consts::OS.to_string(),
-                    execution_mode: "native".to_string(),
-                    substrate: super::substrate::DesktopSubstrate::Native.as_str(),
-                    capabilities: vec![],
-                };
-                println!("{}", serde_json::to_string_pretty(&report)?);
-            } else {
-                eprintln!(
-                    "Desktop automation is implemented for Linux and macOS; \
-                     this platform has no accessibility provider."
-                );
+        // The same desktop check `ah health` runs (D2): one report, two surfaces.
+        let service = grant_service();
+        let build = crate::health::desktop_check::build_desktop(service.as_ref()).await?;
+        if self.json {
+            println!("{}", serde_json::to_string_pretty(&build.report)?);
+        } else {
+            render_human(&build.report);
+            if let Some(backends) = &build.backends {
+                println!();
+                println!("{backends}");
             }
-            return Ok(());
         }
-
-        #[cfg(target_os = "linux")]
-        {
-            let report = build_linux_report();
-            if self.json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
-            } else {
-                render_human(&report);
-            }
-            Ok(())
-        }
+        Ok(())
     }
 }
 
@@ -817,48 +813,37 @@ mod tests {
 // macOS probes
 // ---------------------------------------------------------------------------
 
-/// Probe the macOS host for desktop-automation capability.
-///
-/// macOS cannot host an isolated GUI login session, so the execution mode is
-/// always `local`: automation drives the desktop the operator is logged into.
-/// Everything hinges on one grant — Accessibility — so that is reported first
-/// and every dependent capability degrades in step with it.
-#[cfg(target_os = "macos")]
-fn build_macos_report() -> CapabilityReport {
-    use super::macos_substrate;
+/// Probe the macOS host's desktop-automation capability from the daemon's
+/// grants (GA8, HLTH-AREQ1). The grants are Agent Harbor's, held by the daemon,
+/// not this process's: each grant-dependent entry follows the daemon's answer,
+/// and no answer is `unknown`, never `unavailable`.
+pub(crate) fn grant_capability_report(read: &GrantRead) -> CapabilityReport {
+    let accessibility = read.state(Grant::Accessibility);
+    let screen_recording = read.state(Grant::ScreenRecording);
 
-    let trusted = macos_substrate::is_trusted(false);
-
-    let gated = |feature: &str, details: &str| CapabilityEntry {
-        feature: feature.to_string(),
-        state: if trusted {
-            CapabilityState::Supported
-        } else {
-            CapabilityState::Unavailable
-        },
-        requires: vec!["accessibility-permission".to_string()],
-        reason_code: (!trusted).then(|| "accessibility_permission_denied".to_string()),
-        details: Some(details.to_string()),
+    let access_details = match accessibility {
+        Some(GrantState::Granted) => "granted".to_string(),
+        Some(_) => "Agent Harbor does not have the Accessibility permission. Run `ah health fix-accessibility`.".to_string(),
+        None => unknown_grant_details(read),
     };
-
-    let mut capabilities = vec![CapabilityEntry {
-        feature: "accessibility-permission".to_string(),
-        state: if trusted {
-            CapabilityState::Supported
-        } else {
-            CapabilityState::Unavailable
-        },
-        requires: vec![],
-        reason_code: (!trusted).then(|| "accessibility_permission_denied".to_string()),
-        details: Some(if trusted {
-            "granted".to_string()
-        } else {
-            "Grant in System Settings → Privacy & Security → Accessibility. \
-             When running from a terminal the grant attaches to the terminal app."
-                .to_string()
-        }),
-    }];
-
+    let mut capabilities = vec![grant_entry(
+        "accessibility-permission",
+        Vec::new(),
+        accessibility,
+        read,
+        "accessibility_permission_denied",
+        access_details,
+    )];
+    let gated = |feature: &str, details: &str| {
+        grant_entry(
+            feature,
+            vec!["accessibility-permission".to_string()],
+            accessibility,
+            read,
+            "accessibility_permission_denied",
+            details.to_string(),
+        )
+    };
     capabilities.push(gated("tree.read", "AXUIElement accessibility tree"));
     capabilities.push(gated(
         "tree.write",
@@ -870,7 +855,7 @@ fn build_macos_report() -> CapabilityReport {
     // Application enumeration goes through lsappinfo, which needs no grant.
     let lsappinfo = std::process::Command::new("lsappinfo")
         .arg("list")
-        .output()
+        .reliable_output()
         .map(|out| out.status.success())
         .unwrap_or(false);
     capabilities.push(CapabilityEntry {
@@ -885,23 +870,116 @@ fn build_macos_report() -> CapabilityReport {
         details: Some("lsappinfo list".to_string()),
     });
 
-    // Screen capture is a separate TCC grant from Accessibility; screencapture
-    // itself is always present, so report it as available-but-unverified rather
-    // than claiming a permission we have not probed.
-    capabilities.push(CapabilityEntry {
-        feature: "screenshot".to_string(),
-        state: CapabilityState::Available,
-        requires: vec!["screen-recording-permission".to_string()],
-        reason_code: None,
-        details: Some(
-            "screencapture(1); Screen Recording is a distinct grant from Accessibility".to_string(),
-        ),
-    });
+    // Screen capture is a separate grant from Accessibility, and the native
+    // report probes it (GA8; it was reported as available-but-unverified).
+    let screen_details = match screen_recording {
+        Some(GrantState::Granted) => "granted".to_string(),
+        Some(_) => "Agent Harbor does not have the Screen Recording permission. Run `ah health fix-screen-recording`.".to_string(),
+        None => unknown_grant_details(read),
+    };
+    capabilities.push(grant_entry(
+        "screenshot",
+        vec!["screen-recording-permission".to_string()],
+        screen_recording,
+        read,
+        "screen_recording_permission_denied",
+        screen_details,
+    ));
 
     CapabilityReport {
-        host: "macos".to_string(),
+        host: std::env::consts::OS.to_string(),
         execution_mode: "local".to_string(),
         substrate: super::substrate::DesktopSubstrate::Native.as_str(),
         capabilities,
     }
+}
+
+/// One entry whose state follows one daemon-held grant.
+fn grant_entry(
+    feature: &str,
+    requires: Vec<String>,
+    state: Option<GrantState>,
+    read: &GrantRead,
+    denied_reason: &str,
+    details: String,
+) -> CapabilityEntry {
+    let (state, reason_code) = match state {
+        Some(GrantState::Granted) => (CapabilityState::Supported, None),
+        Some(_) => (
+            CapabilityState::Unavailable,
+            Some(denied_reason.to_string()),
+        ),
+        None => (
+            CapabilityState::Unknown,
+            Some(unknown_grant_reason(read).to_string()),
+        ),
+    };
+    CapabilityEntry {
+        feature: feature.to_string(),
+        state,
+        requires,
+        reason_code,
+        details: Some(details),
+    }
+}
+
+fn unknown_grant_reason(read: &GrantRead) -> &'static str {
+    match read {
+        GrantRead::NotRunning => "daemon_not_running",
+        GrantRead::Unreachable(_) => "daemon_unreachable",
+        GrantRead::Snapshot(_) | GrantRead::NotApplicable => "grant_state_unknown",
+    }
+}
+
+fn unknown_grant_details(read: &GrantRead) -> String {
+    match read {
+        GrantRead::NotRunning => "The Agent Harbor daemon is not running, so its grant is unknown. Run `ah health fix-daemon`.".to_string(),
+        GrantRead::Unreachable(_) => "The Agent Harbor daemon does not answer, so its grant is unknown.".to_string(),
+        GrantRead::Snapshot(_) | GrantRead::NotApplicable => "The grant is unknown.".to_string(),
+    }
+}
+
+/// The capability report of a platform with no desktop grant of its own: Linux
+/// probes its dependencies, and other platforms have no desktop provider.
+pub(crate) fn platform_capability_report() -> CapabilityReport {
+    #[cfg(target_os = "linux")]
+    let report = build_linux_report();
+    #[cfg(not(target_os = "linux"))]
+    let report = CapabilityReport {
+        host: std::env::consts::OS.to_string(),
+        execution_mode: "native".to_string(),
+        substrate: super::substrate::DesktopSubstrate::Native.as_str(),
+        capabilities: vec![],
+    };
+    report
+}
+
+/// The desktop section of `ah health` as the text `ah desktop doctor` prints.
+pub(crate) fn format_capability_section(section: &serde_json::Value) -> String {
+    let Some(entries) = section.get("capabilities").and_then(|value| value.as_array()) else {
+        let error = section
+            .get("error")
+            .and_then(|value| value.as_str())
+            .unwrap_or("could not be checked");
+        return format!("\nDesktop automation: {error}\n");
+    };
+    let text = |key: &str| section.get(key).and_then(|value| value.as_str()).unwrap_or("");
+    let mut out = String::from("\nDesktop Automation Doctor\n");
+    out.push_str(&format!("Host:            {}\n", text("host")));
+    out.push_str(&format!("Execution mode:  {}\n", text("executionMode")));
+    out.push_str(&format!("Substrate:       {}\n\n", text("substrate")));
+    out.push_str(&format!("{:<25} {:<14} DETAILS\n", "FEATURE", "STATE"));
+    out.push_str(&format!("{}\n", "-".repeat(70)));
+    for entry in entries {
+        let feature = entry.get("feature").and_then(|v| v.as_str()).unwrap_or("");
+        let state = entry.get("state").and_then(|v| v.as_str()).unwrap_or("");
+        let details = entry
+            .get("details")
+            .and_then(|v| v.as_str())
+            .or_else(|| entry.get("reasonCode").and_then(|v| v.as_str()))
+            .or_else(|| entry.get("reason_code").and_then(|v| v.as_str()))
+            .unwrap_or("");
+        out.push_str(&format!("{feature:<25} {state:<14} {details}\n"));
+    }
+    out
 }

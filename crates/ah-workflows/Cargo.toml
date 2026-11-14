@@ -10,13 +10,23 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+ah-process-output = { workspace = true }
 ah-repo = { workspace = true }
 async-trait = "0.1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { workspace = true }
+# Prompt programs run in an empty temporary working directory of their own
+# (`prompt_program`, specs/Workflows.md "Prompt Programs for Extensions").
+tempfile = "3.0"
 thiserror = "1.0"
 tokio = { version = "1.0", features = ["process", "io-util"] }
 
 [dev-dependencies]
 tempfile = "3.0"
 tokio = { version = "1.0", features = ["rt", "macros"] }
+
+[target.'cfg(unix)'.dependencies]
+# A prompt program runs as the leader of its own process group, and the whole
+# group is killed at the deadline (`killpg`), so a backgrounded grandchild that
+# holds the output pipe cannot outlive the run or hang assembly.
+libc = { workspace = true }

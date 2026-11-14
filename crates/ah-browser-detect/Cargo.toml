@@ -16,6 +16,7 @@ repository.workspace = true
 # quick_check).
 ah-foreign-sqlite = { workspace = true }
 ah-proc-contain = { workspace = true }
+ah-process-output = { workspace = true }
 glob = { workspace = true }
 rookie = { workspace = true }
 rusqlite = { workspace = true }

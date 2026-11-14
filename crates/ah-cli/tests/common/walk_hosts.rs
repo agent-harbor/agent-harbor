@@ -28,6 +28,7 @@
 
 #![allow(dead_code)]
 
+use ah_process_output::ReliableOutput;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -70,7 +71,7 @@ pub trait WalkHost {
     fn run_ah(&self, args: &[&str], log: &mut TestLog) -> Result<HostOutput>;
 
     /// Every `ah` invocation this host has made, including the daemon's own
-    /// children. Backs the walk's "nothing ran `ah enroll`" assertion.
+    /// children. Backs the walk's "nothing enrolled by hand" assertion.
     fn invocations(&self) -> Result<Vec<String>>;
 
     /// The per-user daemon's PID, if it is running.
@@ -382,8 +383,8 @@ impl RemoteHost {
         // The shim is written through a QUOTED heredoc rather than `printf`.
         // With `printf` the shim's own `%s` is consumed by the outer format
         // string and substituted away, leaving `printf "\n" "$*"` — a recorder
-        // that silently writes blank lines. The walk's "nothing ran
-        // `ah enroll`" assertion is a negative, so it would then pass no matter
+        // that silently writes blank lines. The walk's "nothing
+        // enrolled by hand" assertion is a negative, so it would then pass no matter
         // what host B actually did, which is the one way a gate can be worse
         // than absent. A quoted heredoc expands nothing and arrives verbatim.
         let shim_body = format!(
@@ -450,7 +451,7 @@ impl RemoteHost {
             // and local word-splitting cannot reinterpret it.
             .arg(script)
             .stdin(Stdio::null())
-            .output()
+            .reliable_output()
             .with_context(|| format!("ssh to host {}", self.label))?;
         Ok(HostOutput {
             code: output.status.code(),

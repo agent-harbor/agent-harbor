@@ -9,7 +9,8 @@
 //!   `test_changes_modal_viewmodel_selection_and_pins`): pure derivations in
 //!   `crates/ah-tui/src/view_model/`.
 //! - **E2E (rendered)** (`e2e_session_viewer_shows_halts_prevented`,
-//!   `e2e_session_viewer_scroll_indicator_docked`,
+//!   `e2e_session_viewer_shows_no_scroll_position`,
+//!   `e2e_session_viewer_without_snapshots_offers_no_recorded_changes`,
 //!   `e2e_changes_modal_reclaims_disk`): render through the real view with a
 //!   `TestBackend` and drive the modal reclaim seam; only the network boundary
 //!   (the REST reclaim response) is mocked.
@@ -28,9 +29,9 @@ use ah_tui::view::HitTestRegistry;
 use ah_tui::view::session_viewer::render_session_viewer;
 use ah_tui::view_model::autocomplete::AutocompleteDependencies;
 use ah_tui::view_model::changes_modal::ChangesModalViewModel;
-use ah_tui::view_model::session_indicators::{DockEdge, SessionIndicatorsViewModel};
+use ah_tui::view_model::session_indicators::{FsSnapshotMode, SessionIndicatorsViewModel};
 use ah_tui::view_model::session_viewer_model::{
-    GutterConfig, SessionViewerMode, SessionViewerMouseAction, SessionViewerViewModel,
+    SessionViewerMode, SessionViewerMouseAction, SessionViewerViewModel,
 };
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -68,7 +69,6 @@ fn make_view_model(width: u16, height: u16) -> SessionViewerViewModel {
     SessionViewerViewModel::new(
         task_entry,
         Rc::new(RefCell::new(terminal_state)),
-        GutterConfig::default(),
         width,
         height,
         autocomplete_deps,
@@ -121,14 +121,6 @@ fn full_text(buffer: &Buffer) -> String {
     out
 }
 
-/// Column (0-based) of the first occurrence of `needle` in row `y`, if present.
-fn col_of(buffer: &Buffer, y: u16, needle: &str) -> Option<usize> {
-    row_text(buffer, y).find(needle).map(|byte_idx| {
-        // Translate byte index to a column count (char index).
-        row_text(buffer, y)[..byte_idx].chars().count()
-    })
-}
-
 fn fs_snapshot(
     id: &str,
     nominal_mib: u64,
@@ -169,30 +161,27 @@ fn fs_snapshot(
 
 #[test]
 fn test_status_bar_viewmodel_indicators() {
-    // Content fits: no scroll indicator.
-    let fits = SessionIndicatorsViewModel::derive(3, 5, 412 * MIB, 10, 10, 24);
-    assert_eq!(fits.halts_prevented, 3);
-    assert_eq!(fits.changes_recorded, 5);
-    assert_eq!(fits.disk_mb(), 412);
-    assert_eq!(fits.halts_label(), "\u{26E8} 3 halts prevented");
+    let on = SessionIndicatorsViewModel::derive(3, 5, 412 * MIB, FsSnapshotMode::Enabled);
+    assert_eq!(on.halts_prevented, 3);
+    assert_eq!(on.changes_recorded, 5);
+    assert_eq!(on.disk_mb(), 412);
+    assert_eq!(on.halts_label(), "\u{26E8} 3 halts prevented");
     assert_eq!(
-        fits.changes_label(),
+        on.changes_label(),
         "\u{25F3} 5 changes recorded \u{00B7} 412 MB"
     );
-    assert_eq!(fits.health_dock, DockEdge::Left);
     assert!(
-        fits.scroll.is_none(),
-        "scroll indicator hidden when content fits"
+        on.shows_changes(),
+        "snapshots on: the changes segment shows"
     );
-
-    // Content exceeds the viewport: scroll indicator present, docked opposite.
-    let scrollable = SessionIndicatorsViewModel::derive(3, 5, 412 * MIB, 42, 61, 24);
-    let scroll = scrollable.scroll.expect("scroll indicator present when scrollable");
-    assert_eq!(scroll.current, 42);
-    assert_eq!(scroll.total, 61);
-    assert_eq!(scroll.dock, DockEdge::Right);
-    assert_eq!(scroll.dock, scrollable.health_dock.opposite());
-    assert_eq!(scroll.label(), "42/61 \u{2195}");
+    // SVSB-AREQ1: the segment follows the snapshot mode, not the count.
+    let off = SessionIndicatorsViewModel::derive(3, 0, 0, FsSnapshotMode::Disabled);
+    assert!(!off.shows_changes(), "snapshots off: no changes segment");
+    let on_at_zero = SessionIndicatorsViewModel::derive(3, 0, 0, FsSnapshotMode::Enabled);
+    assert!(
+        on_at_zero.shows_changes(),
+        "snapshots on at 0 changes: shown"
+    );
 
     // Derived from real model state.
     let mut vm = make_view_model(80, 24);
@@ -210,10 +199,11 @@ fn test_status_bar_viewmodel_indicators() {
     assert_eq!(ind.changes_recorded, 4);
     assert_eq!(ind.disk_mb(), 128);
     assert!(
-        ind.scroll.is_some(),
-        "200 lines of content in a 23-row viewport must be scrollable"
+        ind.shows_changes(),
+        "a session's mode defaults to taking snapshots"
     );
-    assert_eq!(ind.scroll.unwrap().dock, DockEdge::Right);
+    vm.set_fs_snapshot_mode(FsSnapshotMode::Disabled);
+    assert!(!vm.status_bar_indicators().shows_changes());
 }
 
 #[test]
@@ -297,64 +287,90 @@ fn e2e_session_viewer_shows_halts_prevented() {
 }
 
 #[test]
-fn e2e_session_viewer_scroll_indicator_docked() {
+fn e2e_session_viewer_shows_no_scroll_position() {
+    // SVSB-AREQ2: the row shows no scroll position (formerly `42/61 ↕`), so
+    // content that overflows the viewport renders the same row as content
+    // that fits.
     let width = 120u16;
     let height = 24u16;
+    let status_y = height - 1;
+    let seeded = || {
+        let mut vm = make_view_model(width, height);
+        vm.set_halts_prevented(3);
+        vm.set_snapshot_footprint(SessionSnapshotFootprint {
+            snapshot_count: 5,
+            total_nominal_bytes: 10 * MIB,
+            total_reclaimable_bytes: 0,
+            reclaimable_reportable: false,
+        });
+        vm
+    };
 
-    // Case 1: content fits — no scroll indicator.
-    let mut fits = make_view_model(width, height);
-    fits.set_halts_prevented(3);
-    fits.set_snapshot_footprint(SessionSnapshotFootprint {
-        snapshot_count: 2,
-        total_nominal_bytes: 10 * MIB,
-        total_reclaimable_bytes: 0,
-        reclaimable_reportable: false,
-    });
+    let mut fits = seeded();
     {
         let mut ts = fits.recording_terminal_state.borrow_mut();
         ts.process_data(b"only one line\n");
     }
-    let buffer_fits = render_to_buffer(&mut fits, width, height);
-    let status_y = height - 1;
-    let halts_col_fits = col_of(&buffer_fits, status_y, "halts prevented")
-        .expect("halts indicator present when content fits");
-    assert!(
-        col_of(&buffer_fits, status_y, "\u{2195}").is_none(),
-        "no scroll indicator when the content fits:\n{}",
-        row_text(&buffer_fits, status_y)
-    );
+    let fits_row = row_text(&render_to_buffer(&mut fits, width, height), status_y);
 
-    // Case 2: content overflows — scroll indicator appears, docked to the right,
-    // without shifting the halts indicator.
-    let mut scrolled = make_view_model(width, height);
-    scrolled.set_halts_prevented(3);
-    scrolled.set_snapshot_footprint(SessionSnapshotFootprint {
-        snapshot_count: 2,
-        total_nominal_bytes: 10 * MIB,
-        total_reclaimable_bytes: 0,
-        reclaimable_reportable: false,
-    });
+    let mut scrolled = seeded();
     feed_lines(&mut scrolled, 200);
     let _ = scrolled.update(ah_tui::view_model::session_viewer_model::SessionViewerMsg::Tick);
-    let buffer_scroll = render_to_buffer(&mut scrolled, width, height);
-    let halts_col_scroll = col_of(&buffer_scroll, status_y, "halts prevented")
-        .expect("halts indicator present when scrollable");
-    let scroll_col = col_of(&buffer_scroll, status_y, "\u{2195}")
-        .expect("scroll indicator present when content overflows");
+    let scrolled_row = row_text(&render_to_buffer(&mut scrolled, width, height), status_y);
 
+    assert!(
+        fits_row.contains("halts prevented"),
+        "the row is drawn: {fits_row:?}"
+    );
+    assert!(
+        !scrolled_row.contains('\u{2195}') && !scrolled_row.contains("/200"),
+        "no scroll position in the row: {scrolled_row:?}"
+    );
     assert_eq!(
-        halts_col_fits, halts_col_scroll,
-        "the halts indicator must not shift when the scroll indicator appears"
+        fits_row, scrolled_row,
+        "scrolling changes nothing in the row"
     );
-    // The scroll indicator is docked to the right, well past the health group.
+}
+
+/// SVSB-AREQ1: a session run with `--fs-snapshots disable` shows no changes
+/// segment, and `keys:show-recorded-changes` does not open the
+/// recorded-changes modal.
+#[test]
+fn e2e_session_viewer_without_snapshots_offers_no_recorded_changes() {
+    let mut vm = make_view_model(120, 24);
+    vm.set_halts_prevented(3);
+    vm.set_fs_snapshot_mode(FsSnapshotMode::Disabled);
+    feed_lines(&mut vm, 5);
+    let row = row_text(&render_to_buffer(&mut vm, 120, 24), 23);
+    assert!(row.contains("3 halts prevented"), "{row:?}");
     assert!(
-        scroll_col > halts_col_scroll,
-        "scroll indicator is docked to the opposite (right) edge"
+        !row.contains("changes recorded") && !row.contains('\u{25F3}'),
+        "no changes segment without snapshots: {row:?}"
+    );
+
+    let _ = vm.update(
+        ah_tui::view_model::session_viewer_model::SessionViewerMsg::Key(KeyEvent::new(
+            KeyCode::Char('s'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        )),
     );
     assert!(
-        scroll_col as u16 > width / 2,
-        "scroll indicator sits in the right half of the bar (col {scroll_col} of {width})"
+        !vm.changes_modal_open(),
+        "the recorded-changes command is not offered without snapshots"
     );
+    let _ = vm.run_operation(ah_tui::settings::KeyboardOperation::ShowRecordedChanges);
+    assert!(
+        !vm.changes_modal_open(),
+        "not by its operation either (the palette and leader path)"
+    );
+
+    // The same session with snapshots on shows the segment at 0 changes and
+    // opens the modal.
+    vm.set_fs_snapshot_mode(FsSnapshotMode::Enabled);
+    let row = row_text(&render_to_buffer(&mut vm, 120, 24), 23);
+    assert!(row.contains("changes recorded"), "{row:?}");
+    let _ = vm.run_operation(ah_tui::settings::KeyboardOperation::ShowRecordedChanges);
+    assert!(vm.changes_modal_open());
 }
 
 #[test]

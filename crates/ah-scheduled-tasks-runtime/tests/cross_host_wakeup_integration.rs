@@ -106,6 +106,10 @@ fn task_with(
         notify_on_failure: false,
         created_at: t0(),
         updated_at: t0(),
+        workspace_uid: None,
+        repository_id: None,
+        owner: None,
+        retired_at: None,
     }
 }
 
@@ -126,6 +130,7 @@ fn cross_host_runner_config(tag: &str) -> RunnerConfig {
         // test enables it explicitly.
         wakeup_reaper_interval: None,
         wakeup_signal_retention: StdDuration::from_secs(24 * 60 * 60),
+        ..RunnerConfig::default()
     }
 }
 
@@ -486,6 +491,7 @@ async fn burst_mode_relaxes_after_window() {
         wakeup_burst_interval: Some(StdDuration::from_millis(40)),
         wakeup_reaper_interval: None,
         wakeup_signal_retention: StdDuration::from_secs(24 * 60 * 60),
+        ..RunnerConfig::default()
     };
     let (runner, handle) = Runner::new(db.pool().clone(), clock.clone(), dispatcher.clone(), cfg);
     let shutdown_tx = handle.shutdown_tx;

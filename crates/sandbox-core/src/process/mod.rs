@@ -31,6 +31,8 @@
 //! executed, single-threaded process, as it did in `bwrap`. See
 //! [`setup_helper`] for the details.
 
+use ah_process_output::ReliableOutput;
+use ah_process_output::ReliableWaitWithOutput;
 use nix::fcntl::OFlag;
 use nix::mount::{MsFlags, mount};
 use nix::sched::{CloneFlags, unshare};
@@ -1376,6 +1378,22 @@ impl ProcessManager {
         self
     }
 
+    /// Only the death half of [`Self::with_launcher_lifecycle`]: the setup
+    /// helper and the PID-namespace init get `PR_SET_PDEATHSIG(SIGKILL)`, so
+    /// the death of this process (even by `SIGKILL`) kills the init, and the
+    /// kernel then kills every process in the namespace — including ones that
+    /// left the init's session or process group. Termination signals are not
+    /// forwarded; the caller handles its own.
+    ///
+    /// `PR_SET_PDEATHSIG` fires when the *thread* that forked exits
+    /// (<https://man7.org/linux/man-pages/man2/pr_set_pdeathsig.2const.html>);
+    /// the launch forks and then waits on the same thread, which therefore
+    /// lives exactly as long as the sandbox does.
+    pub fn dying_with_parent(mut self) -> Self {
+        self.launch_options.die_with_parent = true;
+        self
+    }
+
     /// Give the sandbox a minimal `/dev` (see `LaunchOptions::minimal_dev`).
     /// Requires the full sandbox mount tree; the launch fails closed if the
     /// minimal `/dev` cannot be built.
@@ -1734,6 +1752,25 @@ impl ProcessManager {
                 "cannot protect Agent Harbor's configuration from the sandbox: {e}"
             ))
         })?;
+        // Likewise the connector proposal directory of the daemon this launch
+        // belongs to: it must exist for `hide_agent_harbor_state` to cover
+        // it, or a workload that can write the daemon's directory could
+        // create it and plant the approver credential the daemon would then
+        // adopt (`ah_domain_types::agent_harbor_state::ensure_connector_proposals_dir`).
+        // Fail closed.
+        if let Some(daemon_dir) = prepared
+            .protected_config
+            .daemon_step_up_factors
+            .as_deref()
+            .and_then(std::path::Path::parent)
+        {
+            ah_domain_types::agent_harbor_state::ensure_connector_proposals_dir(daemon_dir)
+                .map_err(|e| {
+                    Error::Execution(format!(
+                        "cannot hide the connector proposal directory from the sandbox: {e}"
+                    ))
+                })?;
+        }
 
         // Fail closed BEFORE forking: a requested network namespace needs `ip`
         // to bring up loopback, and requested internet access needs
@@ -2197,7 +2234,7 @@ impl ProcessManager {
                 .arg(parent_uid.to_string())
                 .arg(parent_uid.to_string())
                 .arg("1")
-                .output();
+                .reliable_output();
 
             let newgidmap_result = StdCommand::new("newgidmap")
                 .arg(child_pid.to_string())
@@ -2207,7 +2244,7 @@ impl ProcessManager {
                 .arg(parent_gid.to_string())
                 .arg(parent_gid.to_string())
                 .arg("1")
-                .output();
+                .reliable_output();
 
             match (newuidmap_result, newgidmap_result) {
                 (Ok(uid_out), Ok(gid_out))
@@ -3007,7 +3044,20 @@ impl ProcessManager {
                 // Nothing to cover yet. A mount can only cover an existing
                 // path; the roots themselves are never hidden (they hold the
                 // daemon socket under `AH_HOME`; see
-                // `ah_domain_types::agent_harbor_state`).
+                // `ah_domain_types::agent_harbor_state`). An entry created
+                // later, while this sandbox runs, is NOT hidden from it. In
+                // general the sandbox does not create a missing entry itself,
+                // because an empty placeholder would change how its owner
+                // creates it (a key file, a database). The exceptions are the
+                // entries a workload could plant to gain authority, which
+                // `launch` creates before forking, as the caller, so they are
+                // always present here: the daemon's step-up factor file
+                // (`AgentHarborProtectedConfig::ensure_exist`) and its
+                // connector proposal directory
+                // (`ensure_connector_proposals_dir`; the directory's owner then
+                // writes the approver credential inside it, where this
+                // sandbox cannot see). Neither placeholder changes how its
+                // owner initializes it.
                 continue;
             }
             self.hide_carrying(path, "0700", &carry).map_err(|e| {
@@ -3613,7 +3663,7 @@ impl ProcessManager {
         unsafe {
             ip_cmd.pre_exec(raise_net_admin_ambient);
         }
-        let output = ip_cmd.output().map_err(|e| {
+        let output = ip_cmd.reliable_output().map_err(|e| {
             Error::Execution(format!(
                 "Failed to bring up loopback interface: cannot run 'ip link set lo up': {}",
                 e
@@ -3680,7 +3730,7 @@ impl ProcessManager {
             .map_err(|e| Error::Execution(format!("Failed to write nft ruleset: {e}")))?;
 
         let output = child
-            .wait_with_output()
+            .reliable_wait_with_output()
             .map_err(|e| Error::Execution(format!("Failed to wait for nft: {e}")))?;
 
         if !output.status.success() {
@@ -3803,7 +3853,7 @@ impl ProcessManager {
             .write_all(ruleset.as_bytes())
             .map_err(|e| Error::Execution(format!("Failed to write nft ruleset: {e}")))?;
         let output = child
-            .wait_with_output()
+            .reliable_wait_with_output()
             .map_err(|e| Error::Execution(format!("Failed to wait for nft: {e}")))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -4066,20 +4116,45 @@ impl ProcessManager {
 
         debug!("Starting slirp4netns with args: {:?}", args);
 
-        let child = StdCommand::new("slirp4netns")
+        let mut command = StdCommand::new("slirp4netns");
+        command
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| {
-                error!("Failed to spawn slirp4netns: {}", e);
-                Error::Execution(format!(
-                    "Failed to spawn slirp4netns for internet access: {}. \
+            .stderr(Stdio::piped());
+        if self.launch_options.die_with_parent {
+            // slirp4netns is this launcher's child, not the namespace's, so the
+            // init's death does not end it, and only `reap` stops it on the
+            // normal path. A launcher that is killed would leave it running
+            // (found by `agent_start_owner_death_linux`): it dies with the
+            // launcher like the rest of the sandbox. The forking thread is the
+            // one that waits for the sandbox, so it lives as long as needed.
+            use std::os::unix::process::CommandExt as _;
+            // SAFETY: `getpid` is async-signal-safe.
+            let parent = unsafe { nix::libc::getpid() };
+            // SAFETY: only async-signal-safe calls between fork and exec.
+            unsafe {
+                command.pre_exec(move || {
+                    if nix::libc::prctl(nix::libc::PR_SET_PDEATHSIG, nix::libc::SIGKILL, 0, 0, 0)
+                        != 0
+                    {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if nix::libc::getppid() != parent {
+                        nix::libc::raise(nix::libc::SIGKILL);
+                    }
+                    Ok(())
+                });
+            }
+        }
+        let child = command.spawn().map_err(|e| {
+            error!("Failed to spawn slirp4netns: {}", e);
+            Error::Execution(format!(
+                "Failed to spawn slirp4netns for internet access: {}. \
                      Make sure slirp4netns is installed (e.g., 'apt install slirp4netns')",
-                    e
-                ))
-            })?;
+                e
+            ))
+        })?;
 
         info!("slirp4netns started with PID {}", child.id());
         Ok(child)

@@ -21,6 +21,7 @@ path = "src/bin/ah-sudo-broker.rs"
 [dependencies]
 ah-core = { workspace = true }
 ah-fs-snapshots-daemon = { workspace = true }
+ah-process-output = { workspace = true }
 anyhow = { workspace = true }
 chrono = { workspace = true }
 clap = { workspace = true }

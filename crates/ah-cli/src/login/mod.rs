@@ -28,6 +28,7 @@
 pub mod api_key;
 pub mod browser_flow;
 pub mod device_flow;
+pub mod enrollment;
 pub mod pkce;
 pub mod renewal;
 pub mod session;
@@ -57,7 +58,40 @@ pub enum UnlockMethod {
 }
 
 #[derive(Debug, Clone, Args)]
+// Login-First-Onboarding M6: `ah login <SUBCOMMAND>` manages enrollments, and
+// a plain `ah login [flags]` keeps signing in. A subcommand takes no sign-in or
+// unattended flag (`enrollment::validate_subcommand`), so the two forms cannot
+// be mixed by accident. That is checked after parsing rather than with clap's
+// `args_conflicts_with_subcommands`, which would also refuse the location
+// flags (`--state-dir`, `--control-socket`) before the subcommand.
 pub struct LoginArgs {
+    // Manage this machine's enrollments instead of signing in
+    // (CLI/login.md § Unattended enrollment and enrollment management).
+    #[command(subcommand)]
+    pub command: Option<enrollment::LoginCommands>,
+
+    // Where the enrollment registry and the enrollment-agent's control
+    // socket live (the unattended form and the subcommands).
+    #[command(flatten)]
+    pub location: enrollment::EnrollmentLocationArgs,
+
+    // The unattended form: enroll this host for the hub as an operator
+    // enrollment, with no interactive sign-in.
+    #[command(flatten)]
+    pub operator: crate::enroll::OperatorEnrollmentArgs,
+
+    /// Name of the operator enrollment the unattended form writes. Defaults
+    /// to the hub's host, the name of the automatic enrollment signing in
+    /// makes, so a bootstrap token for a hub this machine is signed in to
+    /// promotes that enrollment.
+    #[arg(long = "enrollment", value_name = "NAME")]
+    pub enrollment: Option<String>,
+
+    /// Mark the unattended form's enrollment as the default for local
+    /// sessions.
+    #[arg(long = "default")]
+    pub default_enrollment: bool,
+
     /// Platform server, as a NAME from config or a raw http(s) URL. Resolved
     /// through the standard remote-server precedence (flag → config →
     /// `AH_REMOTE_SERVER`/`AH_REST_BASE_URL`).
@@ -236,6 +270,17 @@ fn device_name_hint() -> String {
 
 impl LoginArgs {
     pub async fn run(self, config: &ConfigResult) -> Result<()> {
+        // Login-First-Onboarding M6: the enrollment subcommands, and the
+        // unattended form that writes an operator enrollment and signs nobody
+        // in. Neither reaches the sign-in below.
+        if let Some(command) = self.command.clone() {
+            enrollment::validate_subcommand(&self)?;
+            return enrollment::run_command(command, &self.location, self.json, config).await;
+        }
+        if enrollment::is_unattended(&self) {
+            return enrollment::run_unattended(&self, config).await;
+        }
+
         let target =
             resolve_login_target(self.server.as_deref(), self.api_key_file.as_deref(), config)?;
         let server = target.url.clone();
@@ -282,7 +327,7 @@ impl LoginArgs {
                 print_line(&format!("Logged in to {server}."));
                 if fleet_summary.is_some() {
                     print_line(
-                        "This computer is joining your fleet; run `ah enroll status` to check.",
+                        "This computer is joining your fleet; run `ah login status` to check.",
                     );
                 }
                 // "Offer to add one" when logging in by URL with no catalog entry.
@@ -353,7 +398,7 @@ impl LoginArgs {
             }
             print_line(&format!("Logged in to {server}."));
             if fleet_summary.is_some() {
-                print_line("This computer is joining your fleet; run `ah enroll status` to check.");
+                print_line("This computer is joining your fleet; run `ah login status` to check.");
             }
             if synced {
                 print_line(
@@ -387,6 +432,10 @@ pub struct LoginTarget {
     /// The `[servers.<name>]` catalog entry this resolved from, if any. `None`
     /// for a raw-URL login, which is when the CLI offers to save the server.
     pub catalog_name: Option<String>,
+    /// The catalog entry's further addresses of the same server, in order
+    /// (`fallback_urls`, Self-Hosted-Fleet.md §3.10); empty for a raw URL and
+    /// a single-address entry. Validated against `url` when resolved.
+    pub fallback_urls: Vec<String>,
 }
 
 // Hand-written so the API key can never reach a log line through `{:?}`.
@@ -396,8 +445,30 @@ impl std::fmt::Debug for LoginTarget {
             .field("url", &self.url)
             .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
             .field("catalog_name", &self.catalog_name)
+            .field("fallback_urls", &self.fallback_urls.len())
             .finish()
     }
+}
+
+/// Whether every address of `fallbacks` shares `url`'s scheme, port and path
+/// (Self-Hosted-Fleet.md §3.10, "Validation at load"), the check
+/// `ServerEntry::validate` makes and the catalog loader does not.
+fn fallbacks_share_the_url_shape(url: &str, fallbacks: &[String]) -> bool {
+    fn shape(address: &str) -> Option<(String, Option<u16>, String)> {
+        let parsed = url::Url::parse(address.trim()).ok()?;
+        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+            return None;
+        }
+        Some((
+            parsed.scheme().to_string(),
+            parsed.port_or_known_default(),
+            parsed.path().trim_end_matches('/').to_string(),
+        ))
+    }
+    let Some(primary) = shape(url) else {
+        return fallbacks.is_empty();
+    };
+    fallbacks.iter().all(|address| shape(address).as_ref() == Some(&primary))
 }
 
 /// Whether `value` is a raw `http(s)` URL rather than a catalog name.
@@ -542,6 +613,7 @@ fn login_target_for(resolved: ResolvedServer, override_key: Option<String>) -> R
             url,
             api_key: override_key,
             catalog_name: None,
+            fallback_urls: Vec::new(),
         }),
         ResolvedServer::Catalog { name, entry } => {
             let api_key = match override_key {
@@ -550,10 +622,21 @@ fn login_target_for(resolved: ResolvedServer, override_key: Option<String>) -> R
                     .resolve_api_key()
                     .map_err(|err| anyhow::anyhow!("server '{name}': {err}"))?,
             };
+            if !fallbacks_share_the_url_shape(&entry.url, &entry.fallback_urls) {
+                // The catalog loader does not validate an entry; an address
+                // whose scheme, port or path differs would send the key over
+                // another scheme or to another route. The message names no
+                // address: it reaches logs.
+                anyhow::bail!(
+                    "server '{name}': every fallback_urls address must share the scheme, port \
+                     and path of its url (Self-Hosted-Fleet.md §3.10)"
+                );
+            }
             Ok(LoginTarget {
                 url: entry.url,
                 api_key,
                 catalog_name: Some(name),
+                fallback_urls: entry.fallback_urls,
             })
         }
     }

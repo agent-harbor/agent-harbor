@@ -1,0 +1,653 @@
+#+TITLE: Needs-Input Classifier Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: NI-M8: the manager's answer 1 of 2026-11-14 (a cut recording is unknown only until a quiescent turn end; T10 amendment, then test first), then decision 3, specced, to build (NI-M8 § Hand-off (2026-11-14, decisions 2 and 3)); decision 2 is done. NI-M7 (the operator's session-ending decisions of 2026-11-12). The ledger-sourced misses of NI-M6's BEFORE sample (issues/2026-11-11-ledger-sourced-sessions-report-no-background-work-their-screens-show.org), then NI-M6's AFTER half once pin 21 is deployed. NI-M2 follow-up: attribute the 75 late continuations and the 42 unattributed task notifications of § Evidence.
+  :last_updated: 2026-11-14
+  :current_milestone: NI-M4
+  :executive_summary: Planned: "needs input" becomes the operator-waiting state only; a session whose sub-agents, background commands or monitors still run is waiting on background work and stays out of the inbox, proven step by step by scenario files.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Show the operator only the sessions that wait on them: a turn end with nothing running, or a question. Keep the Live-Upgrades safe checkpoint on the same detector.
+  :related_specs: [[file:../specs/Session-Activity-States.md][Session-Activity-States.md]], [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]], [[file:../specs/Inbox-Prioritization.md][Inbox-Prioritization.md]], [[file:../specs/Live-Upgrades.md][Live-Upgrades.md]], [[file:../specs/Scenario-Format.md][Scenario-Format.md]]
+  :END:
+
+  The requirements are NI-AREQ1 and NI-AREQ2 in WebUI-PRD.md (operator
+  request R15, 2026-11-05). Today the recorder emits =SessionAwaitingInput=
+  on every Claude Code =Stop= hook (crates/ah-tui/src/record.rs, the hook
+  task), and the REST server folds it into =awaiting_input= and the inbox
+  (crates/ah-rest-server/src/inbox.rs, handlers/sessions.rs). The activity
+  tracker of LU-M5 (crates/ah-agent-activity) has sub-agent and background
+  classes, but nothing in production feeds them, while the Claude Code
+  declaration marks them observable: its checkpoint reads "no sub-agents" by
+  construction.
+
+  Replaying the 189 Claude Code sessions recorded on one host showed that
+  about nine in ten of the Stops reported as needing input went on by
+  themselves
+  (Session-Activity-States.md § Evidence).
+
+  Test rule for every milestone: the tests are written first and fail on the
+  code before the milestone; a separate adversarial reviewer checks each
+  milestone before it is pushed to =agents=.
+
+* Milestones
+
+** NI-M0: Requirements, design and plan
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [X] NI-AREQ1 and NI-AREQ2 in WebUI-PRD.md § Needs Input: Authoritative Requirements.
+    - [X] Session-Activity-States.md: the states, the per-agent signals, the Claude Code task ledger (T1 to T8), the wire, the scenario list, the evidence and NI-OD1 to NI-OD4.
+    - [X] Inbox-Prioritization.md § How the server serves it and Live-Upgrades.md § Safe checkpoint point to the state; Scenario-Format.md gains § Session-state scenarios.
+    - [ ] NI-OD1 to NI-OD4 decided by the operator.
+
+*** Spec Changes
+    - spec: specs/WebUI-PRD.md
+      sections: Needs Input: Authoritative Requirements
+      summary: A session whose sub-agents or background work run does not need input; scenario files prove the classification at every step.
+      approval: pending (operator request R15; the question clause of NI-AREQ1 is a reading, NI-OD4)
+    - spec: specs/Session-Activity-States.md
+      sections: all
+      summary: New. One activity state per session, computed by the recorder; needs input and the safe checkpoint are two predicates over it.
+      approval: pending
+
+*** Verification
+    - test_name: prek run --files specs/WebUI-PRD.md specs/Session-Activity-States.md milestones/2026-11-05-Needs-Input-Classifier.milestones.org
+      description: The specs and the plan pass the spec linters and the milestone linter.
+      status: pending
+
+** NI-M1: Session-state scenario files reproduce the wrong classification
+   :PROPERTIES:
+   :status: completed
+   :depends_on: NI-M0
+   :END:
+
+   The scenario files of Session-Activity-States.md § Scenario Files, a
+   loader in =ah-scenario-format=, and a detector-level test that turns each
+   step into tracker signals and checks every =expect=. Against today's
+   classifier (a Stop is a park) the scenarios with self-resuming work fail
+   at their first Stop; the result of that run is recorded here.
+
+*** Deliverables
+    - [X] =tests/scenarios/session-state/*.yaml=: the twelve scenarios of the spec's table.
+    - [X] Scenario-Format.md § Session-state scenarios and its loader with schema validation.
+    - [X] A =today= classifier mode that reproduces the shipped behaviour, so the failing run is a test, not a claim (each step becomes the events the shipped recorder, question pipe and transcript projector emit, folded by the shipped =WaitFold=: crates/ah-rest-server/tests/needs_input_todays_classifier_ni_m1.rs).
+
+*** Verification
+    - test_name: test_ni_m1_session_state_scenarios_load
+      description: Every file in tests/scenarios/session-state parses, and every step carries an expect.
+      status: passing (2026-11-05)
+    - test_name: test_ni_m1_todays_classifier_misreports_self_resuming_sessions
+      description: Every scenario that holds a waiting_on_background step is reported as waiting by the shipped WaitFold at such a step; the five without one (fresh_session_is_idle, late_transcript_line_after_stop, local_command_and_interrupt, stop_hook_feedback_continues_the_turn, turn_end_with_nothing_running) are its controls.
+      status: passing (2026-11-05): 12 scenarios misreported, 6 controls right; the first version replayed a hand model of the rule and was rejected by the NI-M0..M2 review as tautological
+
+** NI-M2: The detector: task ledger and session state
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: NI-M1
+   :END:
+
+*** Deliverables
+    - [X] =ah-agent-activity=: =ClaudeTaskLedger= (rules T1 to T8 over transcript lines of the main and sub-agent transcripts) and =session_state= with the precedence and the two predicates of the spec.
+    - [X] The Claude Code declaration: =sub_agent_report= is the task ledger, measured by NI-M5 (2026-11-13), and the version probe exercises it with a sub-agent check of its own (=LabScreenDriver::sub_agent_check=); its classes are unobservable until the recorder runs the ledger (NI-M3).
+    - [X] The replay =crates/ah-agent-activity/examples/replay_transcripts.rs=, running the shipped ledger and tracker over a host's transcripts (it replaced a Python model the review found to measure other rules).
+
+*** Verification
+    - test_name: test_ni_m2_every_session_state_scenario_matches_at_every_step
+      description: Every scenario of tests/scenarios/session-state matches its expect after every step at the detector level.
+      status: passing (failed with the task ledger disabled, 2026-11-05: every scenario with self-resuming work mismatched from its first launch step; 18 scenarios after the two review rounds; the ledger-disabled run was repeated on all 18)
+    - test_name: test_ni_m2_checkpoint_and_needs_input_share_one_record
+      description: A Monitor-only turn end is a checkpoint and not needs-input; a sub-agent blocks both; an unobservable sub-agent class blocks the checkpoint only.
+      status: passing (2026-11-05)
+    - test_name: replay_transcripts
+      description: The shipped detector on one host's 214 recorded sessions (4,366 Stops, 2026-11-07), judged after the 5 s quiet period: precision 0.851 / recall 0.429 against 0.090 / 1.000 for the quiet period alone and 0.088 / 1.000 today (Session-Activity-States.md § Evidence).
+      status: passing (2026-11-05)
+
+** NI-M3: Recorder, daemon and REST server end to end
+   :PROPERTIES:
+   :status: completed
+   :completed: 2026-11-11
+   :depends_on: NI-M2
+   :END:
+
+   Coordinated with the hub-session-identity work (registration carries
+   =state=) and the inbox work (the selector consumes it).
+
+*** Deliverables
+    - [X] The Claude Code session watcher's records reach the ledger. Read again on 2026-11-07, the watcher already forwards every record with its raw line, the ones it does not convert (=queue-operation=, the =system= notices) as =Unknown= events, and the sub-agent transcripts beside the main one; the plan's premise that its parser drops them was wrong. The recorder reads the first part of each record and skips the copy of a record Claude Code wrote again (=ClaudeCodeSessionWatcher::is_record_written_again=), so each record reaches the ledger once.
+    - [X] Both recorders (passthrough and native TUI) run the state feed for Claude Code with its watcher: =ClaudeTaskLedger= and the tracker fed every transcript line and the clock once a second, =SessionAwaitingInput= only once waiting_on_operator has held for 5 s, =SessionResumed= when a parked session leaves it, =session.activity.state= on every change (=StatePublisher=, crates/ah-agent-activity/src/state.rs; =SessionStateFeed=, crates/ah-tui/src/record.rs). The ledger alone keeps =sub_agents= then; the LU-M5 hooks are not applied.
+    - [X] =state=, =state_source=, =state_since=, =state_counts= and =state_unobservable= (requested by the fleet managers, 2026-11-05, to replace pane scraping): the REST server's session list and detail responses, and so =ah session list --json= / =ah session show --json=, which print them; the inbox fold releases a wait on a non-operator state. On a hub (a single-user server that direct sessions register with and upload their recordings to) the list and detail carry them too, projected from the uploaded recording (2026-11-10, =test_ni_m3_a_session_stopped_on_a_question_waits_in_every_channel=). Not in NI-M3: a multi-tenant server's session list replays no recordings and carries none of them, and a registration carrying its session's last =state= stays with hub-session-identity.
+    - [X] A session stopped on an open question waits in every channel (operator decision, 2026-11-10; Session-Activity-States.md § A question outlives its agent): the recorder publishes =waiting_on_operator=, not =ended=, when the agent exits on a question; the session view projects =awaiting_input= and =state= from the inbox's =WaitFold=, so the session list, the detail (on a hub too) and the inbox agree; a question ends only on an answer or a dismissal (=cancelled=, =reclaimed=). NI-OD5 and NI-OD6 were decided by the operator on 2026-11-10; see the next two items.
+    - [X] A stop or a lost execution does not end a session (operator decision NI-OD5, 2026-11-10; Session-Activity-States.md § A stop or a lost execution does not end a session): =stopped= is only a deliberate stop; a lost host, terminal or recorder, a daemon restart's reconciliation and an agent killed by a signal nobody sent are the new =interrupted= (appended to the SSZ enum, dormant, resumable). A turn end and a question both survive either in the session list, the detail and the inbox; the view shows =stopped= / =interrupted= (=state_source: session-status=), never =ended=. A later settlement keeps the recorder's dormant status; start-up settles only from a status newer than the latest start.
+    - [X] Abandoning a session is deleting it (operator decision NI-OD6, 2026-11-10; § Abandoning a session is deleting it): no dismiss action and no age limit. =DELETE /api/v1/sessions/{id}= (and =ah session cancel --reason=) takes an optional reason; a deleted session leaves every channel (list, detail, inbox, search, chat history), recording-only sessions included, and is not created again (=deleted.json= marker; a hub answers =410 session_deleted= and the origin daemon stops replicating it). A deleted sub-session's reason reaches its first parent as its =session.finished= (unverified, bounded, a new queue id, final against a later settlement, team-scoped).
+    - [X] The passthrough recorder exits in time: closing the session socket without confirmed retirement joins its followers, so the headless control bridge reads EOF when =run()= returns (=issues/2026-11-08-the-passthrough-claude-recorder-does-not-exit-within-15-s-of-its-agent.org=, resolved).
+    - [X] The stand-in =claude= that plays a scenario's steps under the real launcher, recorder, daemon and REST server. All 19 scenarios pass under the native TUI recorder and 17 under the passthrough recorder (the two that draw a question are skipped there: that backend reads no screen); see § Hand-off (2026-11-08).
+
+*** Hand-off (2026-11-11)
+    State: NI-M3 completed; on =agents= (pushed): d9301a22e (NI-OD5 spec), 07f931b5d, 186c62dcf, 8db492777, 2c594009b, ad7dceb44, d6d3cb243 (NI-OD5 code, three adversarial review rounds), 4d41c48eb (the recorder's slow exit), 382bdde7e (merge of origin/agents, with the Live-Upgrades handover: a handed-over runner publishes no terminal status), ab0b5ea24 (NI-OD6 spec), a5557fb19 and f8aed6c6a (NI-OD6 code and its review fixes), 043ae7ef1 (merge).
+    Evidence: the NI-OD5 and NI-OD6 tests below, each red before its fix and red again with the fix reverted (logs kept in the session's scratchpad); after the merge ah-recorder 439/441 (the two failures, a pinned Claude Code settings source and the enforcement veto self-test, also fail on origin/agents), ah-server 301/301, ah-tui 271 focused, ah-cli 116 focused, ah-rest-server 111 focused, WebUI type check; for NI-OD6 ah-rest-server 231 focused, ah-rest-api-contract 392/392, ah-notification-routing 294/294, ah-server 28 focused. =direct_sessions_reach_hub_m20=: 5 of 9 pass; the other 4 fail identically on a155dfdaa, before this work (=issues/2026-11-04-direct-sessions-m20-suite-fails-and-aborts-on-the-host-independent-of-the-signing-change.org=).
+    Open for the operator (decided on 2026-11-12, see NI-M7): (1) a SIGTERM at reboot or logout reads as a deliberate =stopped=; (2) a crash that exits with a code and no signal is =failed=, which ends a turn-end wait, while § States calls a crashed agent =interrupted=; (3) =session.finished= tells a parent =cancelled= for a stopped or interrupted sub-session, which is resumable; (4) a remote agent's signal death reads =failed= (=PtyExit= carries only a code; a wire change); (5) the IDE plugins render =stopped= / =interrupted= as Failed; (6) whether deleting a direct session should also delete the origin daemon's local copy.
+    Known residuals: =crates/ah-tui/src/record.rs= is 62 bytes under the 1 MiB pre-commit limit and needs a wider split; a handed-over =ah agent start= runner returns =Ok=, so its =LaunchSettlement= would mark the row =completed= (upstream, predates NI-OD5); the NI-OD6 notice goes to the first parent, which for an =ah review= reviewer is the review-run node; a failed publish to the parent after a deletion is not retried; the B3 test drives the settlement seam, not a running child.
+    Next: NI-M4.
+
+*** Hand-off (2026-11-10)
+    State: on =agents=: 0e6160fd7 (spec, "an open question outlives its agent", operator decision 2026-11-10: Session-Activity-States.md § States, § A question outlives its agent, NI-OD5, NI-OD6; Inbox-Prioritization.md and Agent-Question-Automation.md cross-reference it), e418a6c21 (a session stopped on a question waits in every channel: recorder precedence, the inbox's =WaitFold= release rule, the session view projecting from the same fold), 15ca5abc1 (the NI-M1 count: 13 misreported scenarios since =subagent_tool_use_during_a_question=, failing on agents since 2026-11-08). Two adversarial review passes; the first found that ending turn-end waits on =stopped= widened the inbox's scope, so turn ends keep each channel's previous rule (NI-OD5).
+    Evidence: ah-agent-activity package 206/206; ah-rest-server package 3337/3347, the failures in ACP models, the manager SDK token, devcontainer live launch, gateway scripts, matrix, a btrfs resume and git credential sweeps (code not touched) plus the NI-M1 count (fixed in 15ca5abc1); focused NI-M3/NI-M1/inbox run 31/31 after the review fixes; ah-cli =session_state_scenarios_e2e= (both recorders) and the native stop-hook test pass.
+    Needs the operator: NI-OD5 (a turn end whose session is =stopped=: the view reads ended, the inbox keeps it) and NI-OD6 (no action dismisses the question of a session nobody will resume; once deployed, past sessions that exited on a question become inbox items again).
+    Open, diagnosed, not fixed: the passthrough stop-hook test's slow exit (=issues/2026-11-08-the-passthrough-claude-recorder-does-not-exit-within-15-s-of-its-agent.org= § Diagnosis): =SessionSocket::shutdown= without confirmed retirement leaves the followers' connections open, so the headless control bridge waits out its 10 s bound after the 5 s grace. Next: close the followers on both shutdown paths, test first in ah-recorder, then the ah-cli test. That issue is the stop-hook issue of the earlier hand-off; there is no other.
+    Known residuals (Session-Activity-States.md § A question outlives its agent): the session list replays only session-info events, so for a recorder that publishes no state, input after a question releases it in the detail and the inbox but not in the list; a multi-tenant server's list carries no state fields; the inbox reads the store status and the view the reconciled one (for a question they differ only when exactly one is cancelled or reclaimed).
+    NI-M3 stays in_progress until the passthrough recorder exits in time.
+
+*** Hand-off (2026-11-08)
+    State: three commits on =needs-input-classifier=, rebased on =origin/agents=, not pushed. An adversarial review of the earlier WIP found no blocker; its findings are fixed here.
+    Fixed in NI-M3 (each behaviour change with a test that failed first):
+    - Recorder (=crates/ah-tui/src/record.rs=): both recorders publish the agent's exit (T6) before the terminal status; the native question pipe's safety-tick path feeds the state feed, and question-pipe events are written to the recorder's own recording; a question's resume puts the screen back to what the record held before the question (=ActivityTracker::ui_before_question=; =Ui::Unknown= in the native recorder, so a checkpoint still errs toward waiting) and does not restart a turn that ended since the question (the =Stop= can land before the pipe notices the answer).
+    - Inbox and session view (=crates/ah-rest-server=): the inbox lists the sessions that exist only as a recording, as the session list does, over every recording (no page window), read on a blocking thread through a summary cache keyed by length and modification time (=issues/2026-11-08-the-inbox-misses-sessions-that-exist-only-as-a-recording.org=). Once a session has published =session.activity.state=, a =tool_use= / =user_input= (a sub-agent's) no longer releases its park, in the fold and in the session view, which read the payload with one parser (=inbox::PublishedState=).
+    - End to end: the stand-in claude plays every scenario under the real launcher, recorder, daemon stand-in and REST server; the stand-ins merge =--settings= with the user settings; launches do not inherit the caller's notification and fork sockets; =writtenBefore= is placed relative to the previous step.
+    Open, needs a decision: a session view of a session =stopped= on a question shows =awaiting_input= false (state =ended=), while the inbox keeps it as an item. The review asked to align the view with the inbox, but Session-Activity-States.md § States makes =ended= win once the agent process has exited and defines =awaiting_input= as =state = waiting_on_operator=, while Inbox-Prioritization.md and Agent-Question-Automation.md keep a stopped session's question in the inbox. The specs need reconciling first; the code is unchanged on this point.
+    Known failures outside this change: =direct_session_activity::passthrough_claude_stop_hook_projects_awaiting_input_into_session_show= (the passthrough recorder does not exit within the test's 15 s; not caused by the exit-state publish; =issues/2026-11-08-the-passthrough-claude-recorder-does-not-exit-within-15-s-of-its-agent.org=), and =direct_session_activity::acp_model_error_finishes_session_and_publishes_report_and_monitor_event= before the rebase (it waited for a =session/set_model= the retired model policy sent; =origin/agents= changed the test).
+    Open: the hub's responses carry the state fields (with hub-session-identity). The session fields are top-level =state=, =state_source=, … (not =activity.state=).
+
+*** Verification
+    - test_name: test_ni_m3_a_plain_turn_end_parks_after_the_quiet_period
+      description: The publisher parks a plain turn end once waiting_on_operator has held for 5 s, once (and the rest of crates/ah-agent-activity/tests/publisher.rs: a continuation within the quiet period, self-resuming work, a resume, counts, a question, unobservable classes, the exit).
+      status: passing
+    - test_name: test_ni_m3_session_summary_projects_the_activity_state
+      description: The REST session view carries the published state and its fields, a non-operator state releases the park, a legacy recorder's park and release read as legacy-park, and a terminal session is ended.
+      status: passing
+    - test_name: test_ni_m3_a_published_state_other_than_waiting_on_operator_releases_the_park
+      description: The inbox fold releases a park on a published state other than waiting_on_operator, and on nothing else.
+      status: passing
+    - test_name: test_ni_m3_a_tool_call_does_not_release_a_park_once_the_state_is_published
+      description: Once a state is published, a tool call or user input (a sub-agent's) does not release the park in the inbox fold; a resume, a non-operator state or a final status does (and the session-summary twin, test_ni_m3_a_tool_call_does_not_release_a_park_in_the_session_summary_once_the_state_is_published).
+      status: passing (2026-11-08; both failed before the fix)
+    - test_name: test_ni_m3_the_inbox_lists_a_recording_only_session
+      description: A parked session that exists only as a recording is an inbox item, under the session list's tenant and filter rules.
+      status: passing (2026-11-08; failed before the fix with an empty inbox)
+    - test_name: test_ni_m3_a_parked_recording_older_than_the_list_window_stays_in_the_inbox
+      description: A parked recording-only session older than the session list's page window (250 newer recordings) is still an inbox item, and leaves it when its recording changes to a final status.
+      status: passing (2026-11-08; failed before the fix)
+    - test_name: test_ni_m3_session_state_scenarios_end_to_end
+      description: Each scenario played by the stand-in claude under a private daemon matches ah session show --json, GET /api/v1/inbox and the recorded session.activity.state after every step.
+      status: passing (2026-11-08, native TUI and passthrough recorders; failed before the recording-only inbox fix at the first parking step of every scenario)
+    - test_name: test_ni_m3_old_recorder_park_still_lists
+      description: A park with no session.activity.state (a recorder that predates NI-M3) is still an inbox item.
+      status: passing (2026-11-08)
+
+    - test_name: test_ni_m3_a_session_stopped_on_a_question_waits_in_every_channel
+      description: On a hub (SQLite store, registered direct sessions, uploaded recordings), a session that stopped or exited on an open question is waiting in the session list, the session detail and the inbox; its turn-end twin is waiting in none; an answer or a cancellation ends the question's wait in all three.
+      status: passing (2026-11-10; failed before the fix: the list and the detail read ended for a session stopped or exited on a question, and the inbox dropped the one that exited)
+    - test_name: test_ni_m3_an_open_question_outlives_the_agent_and_a_turn_end_does_not
+      description: The inbox fold keeps a question, permission or login wait through a published ended and the stopped, completed, failed and finished statuses, and releases it on a resume, cancelled or reclaimed; a turn end is released by every final status but stopped and interrupted, and not by a published ended (NI-OD5 update, 2026-11-11).
+      status: passing (2026-11-10, updated 2026-11-11; failed before the fix)
+    - test_name: test_ni_m3_an_open_question_outlives_the_agents_exit
+      description: The recorder's state stays waiting_on_operator when the agent exits with a question or permission prompt open.
+      status: passing (2026-11-10; failed before the fix with ended)
+    - test_name: test_ni_od5_a_turn_end_outlives_a_stop_and_a_lost_execution
+      description: The inbox fold keeps a turn end and a question through stopped and interrupted, shows them as such once nothing waits, and takes a wait's source and counts from its own execution.
+      status: passing (2026-11-11; failed before the fix)
+    - test_name: test_ni_od5_a_stopped_or_interrupted_session_waits_or_shows_its_status_in_every_channel
+      description: On a hub (SQLite store, the real start-up reconciliation), a turn-end session whose host dies stays waiting and resumable in the list, the detail and the inbox; a deliberate stop shows stopped; neither reads ended.
+      status: passing (2026-11-11; failed with inbox.rs reverted)
+    - test_name: test_ni_od5_a_recorded_launch_keeps_its_recorders_dormant_status
+      description: A recorded launch's settlement keeps the recorder's stopped or interrupted, also while the row still reads running; a daemon's earlier interrupted is still replaced.
+      status: passing (2026-11-11; failed before the fix)
+    - test_name: test_ni_od5_a_status_event_older_than_the_latest_resume_does_not_settle_the_row
+      description: Start-up reconciliation settles a row only from a status newer than its latest start or revival.
+      status: passing (2026-11-11; failed before the fix)
+    - test_name: test_ni_od5_a_recorder_lost_to_a_read_error_is_interrupted
+      description: A recorder lost to a clean EOF or a read error is marked interrupted; an operator's stopped or cancelled row gets no marker.
+      status: passing (2026-11-11; failed before the fix)
+    - test_name: test_followers_read_eof_when_run_returns_without_confirmed_retirement
+      description: A session-socket follower reads EOF once run() returns without confirmed retirement (the passthrough recorder's slow exit); end to end, passthrough_claude_stop_hook_projects_awaiting_input_into_session_show passes in 16.9 s.
+      status: passing (2026-11-10; failed before the fix and with it reverted)
+    - test_name: test_ni_od6_a_deleted_session_is_in_no_channel_whatever_its_status
+      description: Deleting a session waiting on a question or a turn end while stopped, interrupted or completed, or one that exists only as a recording, removes it from the list, the detail and the inbox, also after a server restart.
+      status: passing (2026-11-11; failed before the fix)
+    - test_name: test_ni_od6_a_deleted_direct_session_is_not_registered_again
+      description: A hub answers 410 session_deleted to a deleted direct session's registration, append and finalize; a_session_deleted_on_the_hub_is_not_replicated_again (ah-server) shows the origin daemon stops.
+      status: passing (2026-11-11; failed before the fix)
+    - test_name: test_ni_od6_deleting_a_sub_session_tells_its_parent_why
+      description: A deleted sub-session's reason reaches its first parent as session.finished (also past an earlier notice, final against a later settlement, kept outcome, team-scoped); session_cancel_reason_reaches_the_parent_of_a_deleted_sub_session runs it through ah session cancel --reason.
+      status: passing (2026-11-11; failed before the fix)
+
+** NI-M4: The safe checkpoint reads the same state
+   :PROPERTIES:
+   :status: completed
+   :depends_on: NI-M3
+   :completed: 2026-11-11
+   :END:
+
+   Coordinated with the ah-live-upgrades work.
+
+*** Spec Changes
+    - spec: specs/Session-Activity-States.md
+      sections: Where the state is computed and how it travels (Live Upgrades)
+      summary: Where the ledger does not run (no session watcher, or another recording holds the native session lease), the recorder builds no state feed; =sub_agents= is then fed by Claude Code's sub-agent hooks where the recorder takes them (passthrough, LU-M5) and is otherwise unobservable, never read as empty. It said "observable only through the ledger; until the ledger runs, unobservable", which the passthrough recorder's hooks (LU-M5) already contradicted.
+      approval: rejected (operator, 2026-11-12: patching over the missing ledger is not wanted, nor a mechanism that works for one agent only; the root cause is fixed instead, NI-M8)
+
+*** Deliverables
+    - [X] The runner's checkpoint reads the tracker the ledger feeds (=is_safe_checkpoint= over the same record as =session_state=), so a background sub-agent postpones an eager upgrade. NI-M3 had wired it where the session watcher runs: both recorders build one =ActivityTracker= with the ledger's observability, the state feed applies the ledger's signals to it, and the upgrade runner reads that same tracker (the passthrough driver's =activity= clone, the native loop's =runner.tick(&activity, ...)=). It did not hold where the watcher does not run because another recording holds the native session lease for the same agent home and workspace: the feed was still built, so the tracker took the ledger's classes as known and empty and the passthrough recorder dropped its =SubagentStart= hooks, and the runner fenced under a running sub-agent. The feed is now built only when the watcher runs (=SessionStateFeed::for_launch=, crates/ah-tui/src/record.rs); without it the sub-agent hooks feed the class (passthrough) or the class is unobservable (native), as Session-Activity-States.md § Where the state is computed and how it travels requires.
+
+*** Verification
+    - test_name: test_ni_m4_checkpoint_waits_for_background_subagent
+      description: An eager upgrade pending on a session whose background sub-agent runs does not act at the Stop, and acts at the Stop after the sub-agent's notification. In =crates/ah-cli/tests/runner_prepare_upgrade_lu_m6.rs=, with =test_ni_m4_checkpoint_waits_for_background_subagent_native= for the native recorder: the real =ah agent record= (headless passthrough and native) and =ah claude= launcher, a stand-in agent, Claude Code's transcript lines (=ClaudeTranscript=) written where the launcher's config directory puts them, and the turn boundaries sent as the =Stop= / =UserPromptSubmit= hooks send them. The sub-agent is known only from the transcript. With the ledger's signals cut off (=SessionStateFeed::transcript_signals= returning none) both cases fail at the first =Stop= (the runner fences).
+      status: passed
+    - test_name: test_ni_m4_without_the_ledger_a_subagent_still_blocks_the_checkpoint
+      description: A recording that loses the native session lease to another recording of the same agent and repository runs no ledger; a background sub-agent still blocks its checkpoint (through the =SubagentStart= hook in the passthrough recorder, as an unobservable class in the native one, =..._native=), and it publishes no ledger state. Red before the fix (the runner fenced at the =Stop=), green after. Rewritten for NI-M8 (2026-11-12): no recording loses the lease any more; a companion recording whose agent never registers follows no transcript, its checkpoint must not fence under a running sub-agent (=sub_agents= unobservable in both recorders), and the =SubagentStart= hook does not stand in.
+      status: passed (2026-11-12, after rebasing NI-M8 onto ledger-miss's T0, 759ce1a27; without T0 the companion's feed read the ledger's classes as known and empty and the runner fenced, in both recorders)
+
+*** Hand-off (2026-11-11)
+    State: NI-M4 completed (see § NI-M4). Where the session watcher runs, the checkpoint already read the ledger-fed tracker after NI-M3; NI-M4 adds =test_ni_m4_checkpoint_waits_for_background_subagent= (both recorders). The adversarial review found the case where it did not: a recording that loses the native session lease still built the state feed, so a running sub-agent did not block its checkpoint; fixed (the feed needs a running watcher) with =test_ni_m4_without_the_ledger_a_subagent_still_blocks_the_checkpoint=, red before and green after. Its first versions were red for a test reason, not a product one: the transcript was written outside the directory the session watcher watches, so the ledger saw nothing and the runner fenced at the first =Stop=; written where the agent's launcher puts Claude Code's config, both pass, and with the ledger cut off both fail again. The test fixture's recorder is now given =--repo=, as the launcher gives it. Not published on the wire by the passthrough recorder: =session.activity.checkpoint= (the native recorder publishes it between turns); not part of NI-M4.
+
+*** Hand-off (2026-11-11, NI-M6 BEFORE)
+    State: NI-M6's BEFORE half is recorded under NI-M6 (§ Before sample). The session that did NI-M3 and NI-M4 stopped there, at its context budget.
+    Next, in this order:
+    - The ledger-sourced misses (=issues/2026-11-11-ledger-sourced-sessions-report-no-background-work-their-screens-show.org=). They bear on the AFTER half, which will read every session from the ledger.
+      Manager, 2026-11-11: this gates pin 21. No build ships where the new detector is less precise on the live fleet than today's rule (41.7% against 72.7% in the BEFORE sample).
+      Method: use the six sessions checked in the issue. For each, find:
+      - its recorder's build on its host (=ah --version=, or the store path from the hub's executor record);
+      - the transcript its watcher pinned, against the one the agent writes now.
+      Report the cause to the manager before writing the fix; then the usual: failing test first, a revert check, an adversarial reviewer, a push to =agents=.
+      Access: from nixos-ci-bare-002, ssh reaches only home-pc (the other hosts refuse the key, 2026-11-11), so the per-host reads need the manager to arrange access or a session on each host.
+    - NI-M5, the real Claude Code lab test.
+    - NI-M6's AFTER half, once the manager says pin 21 is deployed, by the same route: the read-only relay, at least 30 screens, each screen's capture time recorded, and a drop for any upload older than 10 minutes.
+    Tools from the BEFORE sample, in that session's scratchpad (not committed): =ni-m6/screen.py=, the read-only screen reader (run under =python3.withPackages (p: [p.websockets p.pyte])=), and the capture loop, 8 sessions in parallel.
+
+*** Hand-off (2026-11-12, ledger-miss)
+    State: the ledger-sourced misses are understood and fixed (issue file, § Cause and § Fix). All six sessions were =ah claude -- --resume <id>= launches on builds before c628f94e5b6: the resumed transcript stayed in the watcher's pre-spawn baseline, no line reached the ledger, and the feed still claimed every class known and empty. c628f94e5b6 (pin 21) hands the resumed transcript over; rule T0 (Session-Activity-States.md, manager decision 2026-11-12) makes the ledger's classes known only while the watcher follows the agent's current main transcript, unobservable otherwise. Pushed to =agents=, with revert checks and two adversarial reviews.
+    Open from that work: classes known stay known when the watcher later stops following (issue § Open); not a regression.
+    Next, in the order the manager gave (2026-11-12), each to the session the manager assigns:
+    - The root cause of recordings without a ledger (operator decision 2026-11-12, =ni-decisions-20261112.md= in the manager's scratchpad): the native session lease is exclusive per agent home and workspace (=prepare_recorder_session_watcher_resuming=, =ownership_lease_path=, =NativeSessionOwnershipLease::acquire= returning =WouldBlock=). Every recording must run its own ledger on its own transcript, agent-independently, through the session-watcher abstraction. ni-m3c's amendment (sub-agents counted through Claude Code's hooks where the recorder uses them) is rejected by the operator and must be marked so in the spec and here. What the lease guarantees: discovery attributes each new transcript to exactly one recording, so one native session is never recorded or uploaded twice; keep that by another means (the watch loop already resolves a Claude Code registration by =agent_pid=, #682). Tests: two concurrent recordings in one repository each count their own sub-agents; an agent other than Claude with a readable transcript behaves the same.
+    - The six session-ending decisions (same file): spec first, each in its own commit, then failing test, fix, revert check, reviewer.
+    - NI-M5, the real Claude Code lab test (=crates/ah-agent-activity/tests/probe_lab_agents.rs= is the pattern: real agent, =llm-api-proxy test-server= as the only mock; compare its transcript lines with =ah_scenario_format::session_state::ClaudeTranscript=).
+    - NI-M6's AFTER half once pin 21 is deployed, as above.
+    Tests that already fail on origin/agents e6c89c0c302 on nixos-ci-bare-001 (not this work's): 19 in ah-tui (model defaults, dashboard integration, native_question_answer_followups, prd_input mouse, snapshot_indicator codex/cursor/goose) and 4 in ah-cli direct_sessions_reach_hub_m20 (the hub's files/diff/screen relays).
+
+** NI-M5: Real Claude Code confirms the shapes
+   :PROPERTIES:
+   :status: completed
+   :completed: 2026-11-13
+   :depends_on: NI-M2
+   :END:
+
+*** Spec Changes
+    - spec: specs/Live-Upgrades.md
+      sections: Versions no declaration covers ("Unavailable per check"; new "The sub-agent check")
+      summary: Claude Code's =sub_agent_report= is no longer a check the lab cannot exercise: the driver runs a scenario of its own in which the agent starts a background sub-agent, and the transcripts, replayed through the ledger as the recorder reads them, must hold that one sub-agent after its launch and none after its notification. A sub-agent not counted or not ended fails the check; a lab that cannot run it leaves it unavailable.
+      approval: follows from the manager's decision of 2026-11-13 (switch the declaration with its version probe); reported to the operator
+    - spec: specs/Session-Activity-States.md
+      sections: Where the state is computed and how it travels (Live Upgrades)
+      summary: The declaration's =sub_agent_report= is the task ledger, measured by NI-M5, instead of "becomes the ledger once measured".
+      approval: as above
+
+*** Deliverables
+    - [X] A lab test that runs real Claude Code against the scenario mock and compares its transcript lines with =ClaudeTranscript='s; then the Claude Code declaration names the ledger as its =sub_agent_report=.
+    - [X] =ah_agent_activity::read_transcript_lines= / =replay_lines= (=claude_replay.rs=): a session's transcripts read back as the recorder's watcher reads them (a record written again whole is read once; one with an earlier =uuid= and other content is a line of its own) and replayed through the ledger at each line's own time; the lab and the probe use it.
+    - [X] The dev shell's claude-code is 2.1.312 (2d43bf72d).
+
+*** Completed (2026-11-13, successor session)
+    The lab is green on the dev shell's Claude Code 2.1.312 (2d43bf72d bumps it), and the declaration's =sub_agent_report= is the task ledger with a version-probe check of its own; the Live-Upgrades.md and Session-Activity-States.md changes above. An adversarial review found: the lab's Bash shape could be read from the sub-agent's foreground call; notifications were judged per line, not per block; a lab problem could become a cached probe failure; the spec claimed a measurement the milestone still listed as pending; three places still named the hooks as the report (Live-Upgrades.md's table, Claude-Code.md's declaration, the recovery registry, now revision 2); the replay mixed sessions and let a line without a timestamp move the clock. All fixed.
+    Measured on 2.1.312 while doing it: the version probe's Claude Code starts in auto mode, whose first classified tool call through a gateway stops on a classifier-billing dialog, so the sub-agent check runs it with =--permission-mode default=; Claude Code refuses a long foreground =sleep= in a tool call ("Blocked: standalone sleep 60", "Blocked: sleep 60 followed by: ..."), so the lab's sub-agent waits in an until-loop of short sleeps.
+
+*** Hand-off (2026-11-13)
+    State: in progress. The lab and its scenario are on branch =wip/ni-m5-lab= (not on =agents=); the last run on 2.1.312 was stopped mid-build for the pin 21 fix, after the transcript-copy fix below, so whether it passes is not known. The lab is =tests/e2e-tests/acp-client-runs-scenario/tests/ni_m5_real_claude_lab.rs= with =tests/scenarios/session-state-lab/ni_m5_background_work.yaml=: real Claude Code in its TUI (=CompactionRun::launch_claude=) against the proxy, which scripts Claude Code's own tools by name (=Agent=, =Bash= with =run_in_background=, =ToolSearch= =select:Monitor=, then =Monitor= after a =toolRoundBoundaryFor: [claude]= boundary); the sub-agent's requests are the =sub_agent= role, matched by a marker in its prompt.
+    Findings:
+    - At this hand-off the dev shell pinned Claude Code 2.1.300 (it pins 2.1.312 since 2d43bf72d), which offered no Monitor tool here (=ToolSearch select:Monitor= answered "No matching deferred tools found", with or without the remote flag cache): through 2.1.309 Monitor sits behind the server-side =tengu_amber_sentinel= gate, which 2.1.310 removed. 2.1.312 and 2.1.322 offer it. The lab was run with 2.1.312 from the store first on PATH; under the dev shell's claude of the time it could not pass. Bumping the dev shell's claude-code was the open decision, taken below.
+    - Claude Code offers tool search to a non-Anthropic endpoint only with =ENABLE_TOOL_SEARCH=true= (the lab sets it).
+    - On 2.1.312 the stand-in's shapes hold: Agent =toolUseResult= has =isAsync=, =status: async_launched=, =agentId=, =description= (plus =resolvedModel=, =prompt=, =outputFile=, =canContinueAgent=, =canReadOutputFile=); Bash has =backgroundTaskId=, =stdout=, =stderr=, =interrupted=; Monitor has =taskId=, =timeoutMs=, =persistent=; each end is a queue =enqueue= of a =<task-notification>= with =<task-id>= and =<status>=, then a =dequeue=; a Monitor event carries no =<status>=.
+    - Claude Code writes some records a second time (same =uuid=, no =toolUseResult=); the lab reads each once, as the recorder does.
+    Decided (manager, 2026-11-13): bump the agent-harbor dev shell's claude-code from 2.1.300 to 2.1.312, the version the fleet runs, in its own commit with the lock and hash updates it needs, and confirm =nix develop= still builds.
+    Next, in this order: that bump; the lab (branch =wip/ni-m5-lab=, b1ce6b640) green on 2.1.312, its ledger replay included; the Claude Code declaration's =sub_agent_report= switched to the task ledger (Live-Upgrades.md, crates/ah-agent-activity/src/declaration.rs) with its version probe; a revert check, a reviewer, and a push to =agents=.
+    The NI-M8 mechanism (each recording pinned to its own agent process; a contended lease joins for Claude Code and degrades without a session map) was confirmed by the operator on 2026-11-13 (AHR-Event-Fusion.md rule 3).
+
+*** Verification
+    - test_name: test_ni_m5_real_claude_background_agent_lab
+      description: Real Claude Code against the scenario mock launches a background sub-agent, a background command and a Monitor; the transcript lines match the shapes the stand-in emits, and the task ledger replaying them (one session, read as the recorder reads it) counts one task of each class at the turn's end and none once each has notified. Fails with a clear message when Claude Code refuses the sub-agent's tool call.
+      status: passing (2026-11-13, Claude Code 2.1.312 from the dev shell, 94 s; red with T1 disabled in the ledger: sub_agents 0 at the turn's end)
+    - test_name: claude_code_reports_its_sub_agent_through_the_ledger
+      description: The version probe's sub-agent check (=LabScreenDriver::sub_agent_check=) on real Claude Code: a background sub-agent counted by the ledger after its launch and ended by its own notification. Unit tests: =probe_driver::tests=, =probe_driver_join= (a wrong reading fails, no reading is unavailable), =claude_replay::tests=.
+      status: passing (2026-11-13, 2.1.312, crates/ah-agent-activity/tests/probe_lab_agents.rs, ignored without the agent and the mock; red with T1 disabled)
+
+** NI-M6: The live hub, read-only
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: NI-M3
+   :END:
+
+   Sample the sessions the real hub reports as awaiting input, compare with
+   their screens (read-only: no input is sent to any fleet session), and
+   report precision and recall before and after the deployed change.
+
+*** Deliverables
+    - [ ] A read-only sample of at least 30 sessions the hub reports as awaiting input, each classified by hand from its screen, with the detector's and today's verdicts.
+
+   BEFORE half, 2026-11-11 (hub at pin 19 plus the hotfix): route approved by
+   the manager on 2026-11-11, the hub's read-only terminal relay
+   (=WS /api/v1/sessions/{id}/terminal?mode=ro&backlog=screen=, JSON
+   framing, nothing sent) rendered with pyte; no fleet pane was touched. The
+   hub holds no recording for any of the 62 sessions (=recording/moments= 404),
+   so every screen is the origin's live screen relayed at capture time: its
+   freshness is its =captured_at=, and none was dropped under the 10-minute
+   rule. 18 of 62 gave no screen (excluded below). The hub's event stream for
+   these sessions carries session-info events only, no transcript lines, so
+   the detector's verdict is known only where the recorder already runs the
+   NI-M3 ledger (=state_source: claude-task-ledger=). Screens were classified
+   by a subagent against a fixed rubric and spot-checked; the screens
+   themselves stay in the session scratchpad (fleet content, not committed).
+
+   Finding: the ledger-sourced sessions are wrong 7 times in 12, and the hub
+   shows every count 0 for the six checked that run monitors, shells,
+   sub-agents or a pending wakeup on screen
+   (=issues/2026-11-11-ledger-sourced-sessions-report-no-background-work-their-screens-show.org=).
+
+*** Before sample (2026-11-11)
+  Capture window (sampled screens): 2026-11-11T21:00:16Z to 2026-11-11T21:01:00Z
+  Population: 62 sessions the hub reports awaiting_input=true, state waiting_on_operator.
+  Sample: 44 screens with no error and frames > 0; 18 excluded (below).
+  Classified by hand from the rendered screen only; read-only, no host contacted.
+
+**** Rows
+| id | host | state_source | captured_at | truth class | needs operator | detector verdict | evidence |
+|-
+| 03978cac | nixos-ci-bare-004 | claude-task-ledger | 2026-11-11T21:00:16Z | background | no | awaiting | "1 monitor still running"; PR watch re-armed |
+| 28aaa8d1 | nixos-ci-bare-001 | claude-task-ledger | 2026-11-11T21:00:38Z | turn_end_idle | yes | awaiting | "Choices you should check", turn done |
+| 3c70b8d8 | high-mem-server | claude-task-ledger | 2026-11-11T21:00:37Z | background | no | awaiting | /loop wakeup pending, "next check is at 23:57" |
+| 424a6ca1 | nixos-ci-bare-001 | claude-task-ledger | 2026-11-11T21:00:38Z | unclear | ? | awaiting | "until that agent reports", but no running indicator |
+| 580ce082 | xps-nixos | claude-task-ledger | 2026-11-11T21:00:22Z | background | no | awaiting | "2 monitors", sub-agent awaiting rebuild |
+| 5ca8f5a2 | home-pc | claude-task-ledger | 2026-11-11T21:00:27Z | turn_end_idle | yes | awaiting | "QUESTION (home-net-mgr)" in reply, idle prompt |
+| 764034ea | xps-nixos | claude-task-ledger | 2026-11-11T21:00:17Z | background | no | awaiting | "1 shell, 3 monitors", sub-agent retesting |
+| 800126e3 | xps-nixos | claude-task-ledger | 2026-11-11T21:00:16Z | working | no | awaiting | spinner "Crystallizing… (27s" |
+| 82cfbf82 | m4 | claude-task-ledger | 2026-11-11T21:00:32Z | turn_end_idle | yes | awaiting | "Waiting on you — 2 items" |
+| 898f8874 | high-mem-server | claude-task-ledger | 2026-11-11T21:00:33Z | turn_end_idle | yes | awaiting | "three items from before are still open" |
+| bb0c1555 | m4 | claude-task-ledger | 2026-11-11T21:00:28Z | background | no | awaiting | "1 monitor still running", scheduled task |
+| fe741e99 | nixos-ci-bare-001 | claude-task-ledger | 2026-11-11T21:00:16Z | turn_end_idle | yes | awaiting | "Goal paused · goal checks kept finding it unmet" |
+| 1154fdcb | m4 | legacy-park | 2026-11-11T21:00:53Z | turn_end_idle | yes | n/a (pre-NI-M3 recorder; no transcript on the hub) | "Goal paused after 3 automatic retries" (proxy API error) |
+| 15e913e0 | nixos-ci-bare-001 | legacy-park | 2026-11-11T21:00:54Z | turn_end_idle | yes | n/a (pre-NI-M3 recorder; no transcript on the hub) | "Brewed for 16s · done", empty prompt |
+| 1662e3ee | gpu-server-002 | legacy-park | 2026-11-11T21:00:58Z | background | no | n/a (pre-NI-M3 recorder; no transcript on the hub) | sub-agents "Running t_vertical_slice_suites", "1 shell" |
+| 1c66a520 | arch | legacy-park | 2026-11-11T21:00:59Z | turn_end_idle | yes | n/a (pre-NI-M3 recorder; no transcript on the hub) | "My part of ledger row A is done" |
+| 3383a31a | nixos-ci-bare-002 | legacy-park | 2026-11-11T21:00:55Z | question | yes | n/a (pre-NI-M3 recorder; no transcript on the hub) | "Probes" menu: "Cover listings, residual for probes" |
+| 34ca64d2 | nixos-ci-bare-001 | legacy-park | 2026-11-11T21:00:49Z | question | yes | n/a (pre-NI-M3 recorder; no transcript on the hub) | "M5 target" menu open |
+| 36a35611 | m4 | legacy-park | 2026-11-11T21:00:43Z | question | yes | n/a (pre-NI-M3 recorder; no transcript on the hub) | "1 unsent feedback draft · Enter to review" |
+| 4497ee2a | m4 | legacy-park | 2026-11-11T21:00:49Z | question | yes | n/a (pre-NI-M3 recorder; no transcript on the hub) | "VMP-M4 m4" menu: "Retire it" |
+| 49a81730 | arch | legacy-park | 2026-11-11T21:00:58Z | turn_end_idle | yes | n/a (pre-NI-M3 recorder; no transcript on the hub) | "Cogitated for 2m 27s · done", empty prompt |
+| 7bc3620b | nixos-ci-bare-002 | legacy-park | 2026-11-11T21:00:44Z | turn_end_idle | yes | n/a (pre-NI-M3 recorder; no transcript on the hub) | "Churned for 26s · done", unsent draft |
+| 80844602 | nixos-ci-bare-001 | legacy-park | 2026-11-11T21:00:43Z | turn_end_idle | yes | n/a (pre-NI-M3 recorder; no transcript on the hub) | "Reply to main-manager", turn done |
+| 904ef687 | arch | legacy-park | 2026-11-11T21:00:59Z | background | no | n/a (pre-NI-M3 recorder; no transcript on the hub) | "1 monitor still running", group 06 next |
+| a162024b | home-pc | legacy-park | 2026-11-11T21:00:54Z | question | yes | n/a (pre-NI-M3 recorder; no transcript on the hub) | "1 unsent feedback draft · Enter to review" |
+| ab33e58a | nixos-ci-bare-001 | legacy-park | 2026-11-11T21:00:54Z | turn_end_idle | yes | n/a (pre-NI-M3 recorder; no transcript on the hub) | "Decisions for you", "nothing is still running" |
+| d818af18 | arch | legacy-park | 2026-11-11T21:01:00Z | background | no | n/a (pre-NI-M3 recorder; no transcript on the hub) | "2 monitors", sub-agent "Waiting on just build" |
+| e8962dd7 | arch | legacy-park | 2026-11-11T21:00:58Z | turn_end_idle | yes | n/a (pre-NI-M3 recorder; no transcript on the hub) | "My work here is finished" |
+| f3920760 | high-mem-server | legacy-park | 2026-11-11T21:00:47Z | turn_end_idle | yes | n/a (pre-NI-M3 recorder; no transcript on the hub) | "Goal paused", waiting on two answers |
+| 114aa911 | home-pc | native-question | 2026-11-11T21:00:35Z | question | yes | n/a (pre-NI-M3 recorder; no transcript on the hub) | "AWS bootstrap" approval menu open |
+| 1b309820 | xps-nixos | native-question | 2026-11-11T21:00:22Z | turn_end_idle | yes | n/a (pre-NI-M3 recorder; no transcript on the hub) | prune report, "Worked for 51s · done" |
+| 291d4a1f | home-pc | native-question | 2026-11-11T21:00:21Z | turn_end_idle | yes | n/a (pre-NI-M3 recorder; no transcript on the hub) | "Goal could not be achieved", needs decisions |
+| 35801601 | m4 | native-question | 2026-11-11T21:00:32Z | turn_end_idle | yes | n/a (pre-NI-M3 recorder; no transcript on the hub) | idle prompt, unsent draft, "Compacted while idle" |
+| 5bbb359a | gpu-server-001 | native-question | 2026-11-11T21:00:28Z | question | yes | n/a (pre-NI-M3 recorder; no transcript on the hub) | "#2056 label" menu: "Apply the label" |
+| 8100af0d | m4 | native-question | 2026-11-11T21:00:32Z | turn_end_idle | yes | n/a (pre-NI-M3 recorder; no transcript on the hub) | "Landed.", "Cogitated for 2m 3s · done" |
+| 8855cf58 | xps-nixos | native-question | 2026-11-11T21:00:27Z | turn_end_idle | yes | n/a (pre-NI-M3 recorder; no transcript on the hub) | "Goal paused", waiting for btrfs balance |
+| 97978f10 | high-mem-server | native-question | 2026-11-11T21:00:30Z | turn_end_idle | yes | n/a (pre-NI-M3 recorder; no transcript on the hub) | "Queue: empty.", turn done |
+| a548530d | gpu-server-001 | native-question | 2026-11-11T21:00:38Z | question | yes | n/a (pre-NI-M3 recorder; no transcript on the hub) | "Local mode" menu: "Declared selector" |
+| b2de6cf2 | nixos-ci-bare-001 | native-question | 2026-11-11T21:00:16Z | background | no | n/a (pre-NI-M3 recorder; no transcript on the hub) | "Waiting for 1 background agent to finish" |
+| bdd78aa0 | m3 | native-question | 2026-11-11T21:00:16Z | blocked_limit | no | n/a (pre-NI-M3 recorder; no transcript on the hub) | "Continuing automatically at Nov 14 at 6am" |
+| d3544628 | home-pc | native-question | 2026-11-11T21:00:27Z | turn_end_idle | yes | n/a (pre-NI-M3 recorder; no transcript on the hub) | "I'm idle", queue done |
+| d86447b8 | home-pc | native-question | 2026-11-11T21:00:21Z | turn_end_idle | yes | n/a (pre-NI-M3 recorder; no transcript on the hub) | "Baked for 29s · done", no running work |
+| ee97d587 | m4 | native-question | 2026-11-11T21:00:32Z | turn_end_idle | yes | n/a (pre-NI-M3 recorder; no transcript on the hub) | "check in on the driver", no wakeup shown |
+| f6a316b2 | m3 | native-question | 2026-11-11T21:00:37Z | question | yes | n/a (pre-NI-M3 recorder; no transcript on the hub) | "m3 disk" menu: "Sweep my cargo target dir" |
+
+**** Excluded (no usable screen)
+- bbfad970 (nixos-ci-bare-003, claude-task-ledger): empty (connected, 0 frames)
+- e1ae5148 (nixos-ci-bare-003, claude-task-ledger): empty (connected, 0 frames)
+- 5e127b00 (nixos-ci-bare-003, claude-task-ledger): empty (connected, 0 frames)
+- b6491f0e (nixos-ci-bare-003, native-question): ConnectionClosedOK: received 1005 (no status received [internal]); then sent 1005 (no status received [internal])
+- b65a8689 (nixos-ci-bare-003, native-question): ConnectionClosedOK: received 1005 (no status received [internal]); then sent 1005 (no status received [internal])
+- 9dda8eed (nixos-ci-bare-003, native-question): ConnectionClosedOK: received 1005 (no status received [internal]); then sent 1005 (no status received [internal])
+- fd04fda2 (nixos-ci-bare-003, native-question): empty (connected, 0 frames)
+- 82fb5222 (m1-mini, legacy-park): InvalidStatus: server rejected WebSocket connection: HTTP 503
+- dedcefc6 (nixos-ci-bare-003, claude-task-ledger): empty (connected, 0 frames)
+- 5dd006d5 (m1, legacy-park): TimeoutError: timed out during opening handshake
+- 7e3c42bb (m1, legacy-park): TimeoutError: timed out during opening handshake
+- ae1cc773 (m1, legacy-park): TimeoutError: timed out during opening handshake
+- 49631f0b (m1, legacy-park): TimeoutError: timed out during opening handshake
+- 683b6bf4 (nixos-ci-bare-003, legacy-park): empty (connected, 0 frames)
+- ea4c0e3d (nixos-ci-bare-003, legacy-park): empty (connected, 0 frames)
+- 6af85305 (high-mem-server, legacy-park): TimeoutError: timed out during opening handshake
+- a062563c (nixos-ci-bare-003, legacy-park): ConnectionClosedOK: received 1005 (no status received [internal]); then sent 1005 (no status received [internal])
+- b7edb867 (nixos-ci-bare-003, legacy-park): ConnectionClosedOK: received 1005 (no status received [internal]); then sent 1005 (no status received [internal])
+
+**** Figures
+- Today's verdict: "awaiting" for all 44 sampled sessions.
+- Today's precision, unclear counted as not needing operator: 32/44 = 72.7%
+- Today's precision, unclear counted as needing operator: 33/44 = 75.0%
+- Recall cannot be measured from this sample: it was drawn only from sessions the hub already reports as awaiting, so sessions that need the operator but are reported otherwise are not in it.
+- Detector (claude-task-ledger subset, 12 sampled; hub state = waiting_on_operator for all, i.e. verdict "awaiting"):
+  - precision, unclear as no: 5/12 = 41.7%
+  - precision, unclear as yes: 6/12 = 50.0%
+  - detector recall likewise not measurable from this sample.
+
+*** Counts per class
+| class | all | claude-task-ledger | native-question | legacy-park |
+|-
+| question | 9 | 0 | 4 | 5 |
+| turn_end_idle | 23 | 5 | 9 | 9 |
+| background | 9 | 5 | 1 | 3 |
+| working | 1 | 1 | 0 | 0 |
+| blocked_limit | 1 | 0 | 1 | 0 |
+| exited | 0 | 0 | 0 | 0 |
+| unclear | 1 | 1 | 0 | 0 |
+| total sampled | 44 | 12 | 15 | 17 |
+| needs operator (yes) | 32 | 5 | 13 | 14 |
+| precision (unclear as no) | 72.7% | 41.7% | 86.7% | 82.4% |
+| excluded | 18 | 4 | 4 | 10 |
+
+*** Hard calls
+- 424a6ca1: text says it waits for "that agent" (a merge), but the footer shows no running agent/shell/monitor; unclear whether it is a sub-agent or another session.
+- 36a35611, a162024b: the "unsent feedback draft" prompt (Esc to discard and exit) replaces the input box; counted as a dialog (question), though it looks like an interrupted exit rather than an agent question.
+- 1154fdcb: goal paused after repeated proxy API errors; counted turn_end_idle (needs a message to continue), though the underlying fault is infrastructure.
+- "← 1 agent" footer (8100af0d, 82cfbf82, 97978f10, 898f8874, f3920760, 35801601, ee97d587, 1154fdcb): not treated as running work; it appears on sessions whose screens say nothing is running.
+- ee97d587: says it will "check in on the driver", but no wakeup, monitor or sub-agent is shown; counted turn_end_idle.
+- 03978cac, 1662e3ee, 3c70b8d8, 580ce082, 764034ea, d818af18, bb0c1555: background work running, but an unsent operator draft sits in the input box, so a human was present.
+
+*** Verification
+    - test_name: verify_ni_m6_hub_sample_precision_recall
+      description: A recorded sample of at least 30 awaiting sessions with their screens, classified by hand, and the detector's precision and recall on it before and after.
+      status: pending
+
+** NI-M7: How an execution ends (operator decisions, 2026-11-12)
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: NI-M3
+   :END:
+
+   The operator's answers, on 2026-11-12, to the six questions of NI-M3 §
+   Hand-off (2026-11-11), specified in Session-Activity-States.md § How an
+   execution ends (operator decisions, 2026-11-12) and NI-OD7. Each is built
+   with a test that fails first, a revert check and an adversarial review,
+   and pushed to =agents= on its own.
+
+*** Deliverables
+    - [X] (1) A =SIGTERM= the recorder or a launch receives (a reboot or logout) is =interrupted=; a deliberate stop stays =stopped= (the task-manager stop, and a row the daemon marked =stopping= before it signalled).
+    - [X] (2) A non-zero exit with no signal and no stop is =interrupted=, with its =failure_reason= kept.
+    - [X] (3) A parent's =session.finished= carries the real status (=stopped= / =interrupted=) and =resumable=.
+    - [X] (4) =PtyExit= gets an optional, versioned signal: =PtyExitSignal=, appended to the union and sent by the remote-session daemon right *after* =PtyExit= (the spec first said before; amended in 45cd92e86, because the recorder's remote reader stops at the first frame it cannot decode); the recorder reads it within a second after =PtyExit=, so a remote signal death is a lost execution, not a crash (2435f0b6c).
+    - [ ] (5) VS Code, Emacs and Neovim show =Stopped= and =Interrupted= as their own states, marked resumable; no JetBrains plugin exists.
+    - [ ] (6) A hub delete deletes the origin daemon's copy: on the =410= while uploading, and through the reverse stream's =sessionDeleted= request after.
+    - [X] A crashed scheduled run still alerts (the operator's answer of 2026-11-13 to the hand-off's open question): an =interrupted= session fails the run, so =notify_on_failure= fires; only =stopped= / =cancelled= end it =Cancelled= (specs/Scheduled-Tasks.md § Run history, point 27; b8a689548).
+    - (1) also: the daemon's stop (=stop_task=) and rate-limit park (=park_task=) now ask the session's recorder to stop over its task-manager connection before they retire its process, as =cancel_task= already did, so the spec's claim that =ah session stop= reaches a recorder that way holds (found by the adversarial review). Known residuals: a launch's own settlement still reads the row and then writes it (as before this change), so a stop landing between the two can be overwritten; the session view's rule that keeps an operator's =stopped= over a later recorded =interrupted= cannot see a resume in between when the row is stale (and, since (2), the same rule for a =failed= row, below).
+    - (2) also (review of 2026-11-12): a failure the launch observed stays =failed= although the recorder that wraps it reads the non-zero exit as a crash: the launch settlement writes =failed= for an agent the launch observer annotated =agent-not-started= (=recorded_end=, detach.rs) and keeps a row this execution already settled =failed= (=settle_dormant_launch_session=); the session view keeps a =failed= row over a later recorded =interrupted= (=summary_interrupted_relabels_a_settled_end=) and folds a =failed= followed by =interrupted= with no start between as =failed=. A live =ah agent record= no longer turns an =interrupted= into =running= when the recording holds the agent's exit since its latest start (=LegacySessionEventSummary::agent_exit_recorded=, recording summaries =FOLD_VERSION= 2; the row-only list reads the summaries of interrupted sessions with a live recorder only). The detail reads a stored report's failure only when the report was finished after the session's latest start (a resume does not rewrite it). The local task manager reads a non-zero =ExitStatus= / =PtyExit= as =Stopped= (how it reads =interrupted=), not =Failed=. The launcher-commands e2e =..._failing_agent_settles_interrupted= tests keep =interrupted=: mock-agent is executed and exits non-zero on its missing scenario file, so it is a crash after start, not an agent that never started.
+    - (2) also (second review, 2026-11-13): the =agent-not-started= override applies only to a crash's =interrupted= (=RecorderTerminalStatus::is_crash=, set by =settle_terminal_status= for a bare non-zero code), so a =SIGTERM= during startup stays =interrupted=; a launch settlement reads the row once (=RowSettlement::decide=) and its =session.finished=, stored report and row agree (a kept =failed= is published =failed= with its cause, not =cancelled=), and a =stopping= row ends =stopped= when the recorder read a crash or a lost execution (one whose recorder reported an outcome or nothing stays =stopping= for the daemon to settle, as before). The session view has one definition of an execution's start (=starts_an_execution=: =queued=, =provisioning=, =resuming=, =running=, =paused=, =session_resumed=, a resume attempt marker) for the =failure_reason= reset, the recorded exit, the observed-failure guard (now =failed_in_latest_execution=, stored in the recording summary's fold state, still =FOLD_VERSION= 2 since version 2 has not shipped) and the stored report's freshness; a log naming a tool execution is never the reason or the exit.
+    - (3) also: =TerminalOutcome= gains =stopped= and =interrupted=, read back from the session row by =from_status= and written by =session_status_for=; a run, a fan-out tally and a parent fold them as =cancelled=. A launch's settlement publishes the row's own end (=RowSettlement::published=: the recorder's dormant end, or the operator's =stopped= / =cancelled=). The event's =status= and =resumable= are derived from the stored line (=session_end_of=), not stored: the queue's table is validated column for column by every build that opens it, so a migration would make a build one pin older refuse the store (specs/Agent-Notification-Channel.md § Event shape, amended). An interrupted run's summary names its cause when its recorder read a crash, as a failed one's does (specs/Sub-Session-Reporting.md, amended); a lost execution's (a =SIGTERM=, a =SIGHUP=) quotes none. A deletion notice keeps its outcome rule and is never resumable. Review of 2026-11-13: a later end of a session whose standing =session.finished= said it can be resumed replaces that line (=publish_after_dormant_end=, a =supersede=), so a parent that resumed it and read past the line still learns how the resumed run ended; the same end published again refreshes the line in place. A run's steps no longer turn a dormant end into =cancelled= (=worse_outcome= keeps the winning side's word).
+    - Known residuals of (3), recorded rather than fixed:
+      - A cancel writes =stopping= before it signals and =cancelled= after, without waiting for the launch: a launch that settles in between publishes =stopped= and resumable, and nothing corrects it once the row reads =cancelled=. The row alone cannot tell a cancel's =stopping= from a stop's.
+      - =ah session report='s next action and =ah session show='s =Failure:= line still name a cause only for =failed=, and neither says an interrupted session can be resumed (display only).
+      - A launch with no session row (it publishes through the environment) still advertises =ah session resume <id>= for a dormant end.
+      - A viewer that drains through a daemon one pin older gets lines without =status= / =resumable= (the reply is decoded with defaults, not derived again); the fields are optional and the summary says the same.
+      - A fan-out whose children were not released leaves its parent row =stopping= while its event's =status= names the roll-up's outcome.
+    - Known residuals of (2), recorded rather than fixed:
+      - REST executor completion sweep (ah-rest-server executor.rs, =!outcome.success= → =Failed=): its agent always runs under =ah agent record= (=with_recording= is hard-coded =true= in =AgentExecutor::spawn_agent_process*=; the =recording_disabled= of daemon/runtime.rs configures the local task manager, not this executor), so the outcome is the recorder's own exit, =1= for a crash and for a recorder failure alike, and cannot tell a crash. The sweep writes only a row that is not terminal yet, but it can win the race against the daemon's application of the recorder's =interrupted=.
+      - ACP agent crash (ah-agents acp_session.rs): the bridge emits =TaskState::Failed= for a crash and for a model error alike, and =TaskState= has no =Interrupted=; telling them apart needs a new variant or field in the bridge's status event, which is part of the =stream-json= output and the TUI protocol. With the observed-failure rule above, an ACP crash reads =failed=, as before decision 2.
+      - A standalone =ah agent record -- <agent>= whose agent cannot be executed: no in-process settlement reads the =agent-not-started= annotation, so it reads =interrupted=. Same for a recorded launch whose settlement reads the row before the daemon applied an ACP bridge's =failed=: it writes =interrupted= and the =failed= publication is refused.
+      - The live-recorder rule needs a recorded exit: a passthrough recorder without a state feed records none, and neither does one whose agent exits with a question open (it publishes no =ended=, NI-M3), so its crash reads =running= until the recorder exits; summary rows of fold version 1 read the old way until the backfill refolds them.
+      - Scheduled tasks (ah-scheduled-tasks-runtime fire_dispatcher.rs ~677, runner.rs ~816) read an =interrupted= run as =Cancelled=, so =notify_on_failure= no longer fires for a crashing scheduled agent: the spec leaves an interrupted session's operation outcome out of this decision, awaiting the operator.
+      - VM sessions (handlers/vm_sessions.rs ~1508) keep =failed= for a non-zero agent exit: the VM is torn down with it, so the session is not resumable.
+      - detach.rs's =DiedImmediately= publication of =Failed= (~1770) may race a detached child's =interrupted= settlement (pre-existing).
+      - A stale =failed= row across a resume: the session view keeps a row's =failed= over a later recorded =interrupted= (=summary_interrupted_relabels_a_settled_end=) for the same reason and with the same gap as the =stopped= row of (1): a failed session can be resumed (answering its open question), and if the row is left =failed= while the resumed execution runs, that execution's later crash is hidden. The recording's own guard (=failed_in_latest_execution=) does not cover it, because a launch's observed failure (a refused launch, an agent that never started) is written to the row only; dropping =Failed= from the row guard would relabel those as crashes again. Fixing both needs the row to say which execution wrote it.
+      - Re-runs (the Linux =--sandbox= relaunch and the branch-view re-runs, start.rs =RerunOutcome::settle=): a re-run that fails on its own before its agent starts (sandbox setup, a spawn =ENOENT=, a configuration refusal) exits 1 like a crashing agent, and the waiting launch settles the adopted row =interrupted= (=unstopped_run_end=). No existing record tells the two apart: the re-run does not own the row, and a launch run under a recorder it did not start has no stored report for the =agent-not-started= annotation. Needs the re-run to hand its observed failure back (an exit-code convention or a marker the launch passes it); specs/CLI/server.md § Signals and exit status says so.
+      - The native PTY recorder sees a signal death as the command supervisor's =128 + signal= exit code, so =RecorderTerminalStatus::is_crash= is set for it as for a crash (the passthrough backend tells the two apart). The status is =interrupted= either way; only an agent killed by a signal that the launch also annotated =agent-not-started= settles =failed=.
+      - A kept observed failure (=RowSettlement= =KeepObservedFailure=) is published =failed= with the launch's own error as its cause (the recorder's non-zero exit), not the ACP model error the row was settled =failed= from.
+      - The daemon's start-up reconciliation (=startup_reconciliation.rs= =ended_by_events=) settles a =running= row from the recording's latest status, so a recording that holds an ACP =failed= followed by the recorder's =interrupted=, neither applied before the daemon died, is settled =interrupted=; the session view's freshness rule then keeps the row's =interrupted= over the fold's =failed=.
+      - ah-server session_adoption.rs (~55, =EXIT_LOG_PREFIXES=, pre-existing) still reads a tool's output chunk that begins =[exit] status== as the agent's exit. The session view's fold no longer does (=is_command_output=: a log naming a tool execution is the tool's), nor does it take a tool's stderr as the =failure_reason= (review finding 6, which also removed the detail/list difference this list recorded before).
+
+*** Verification
+    - test_name: test_ni_m7_1_*
+      file: crates/ah-tui/src/record/terminal_status.rs, crates/ah-cli/src/session_priority.rs, crates/ah-cli/src/detach.rs, crates/ah-cli/tests/daemon_recording.rs, crates/ah-cli/tests/stop_signal_git_worktree_cleanup.rs, crates/ah-local-db/src/models.rs, crates/ah-rest-server/src/executor/tests/mod.rs, crates/ah-rest-server/src/handlers/sessions.rs
+      description: A SIGTERM to the recorder (both backends) or to a launch (before spawn, while the agent runs, a re-run) ends the run interrupted; SIGINT and the sandbox's SIGQUIT stay stopped; an interrupted that reaches a stopping row is written stopped (store, daemon publication, CLI settlement), the disconnect marker skips a stopping row (test_ni_od5_the_disconnect_marker_keeps_an_operators_stop), the session view keeps an operator's stop over a later recorded interrupted, and the daemon's stop and park ask the recorder to stop first. The launch_wait, sandbox and branch_exec SIGTERM expectations are updated to match.
+      status: passing 2026-11-12 (just test-rust-single, 112 of 115 selected tests; the 3 failures were test_a_self_relaunching_agent_s_commands_are_monitored, which needs a /bin/zsh this host lacks, and two that pass on a rerun: the renamed branch_exec SIGTERM test and a sub_session_reporting test that failed under load)
+      falsifying_mutation: Knocking out the eight fixes (the recorder's and the launch's SIGTERM mapping, the store's stopping CASE, the daemon publication's mapping, the session-view rule, the CLI settlement's stopping arm, the disconnect marker's stopping, the recorder stop in stop_task / park_task) fails 15 of 17 (2026-11-12); the 2 that pass are the deliberate-stop guard, which passes either way, and the ZFS twin, which skips without a ZFS daemon.
+    - test_name: test_ni_m7_2_*
+      file: crates/ah-tui/src/record/terminal_status.rs, crates/ah-cli/src/agent/launch_wait/tests.rs, crates/ah-rest-server/src/handlers/sessions.rs
+      description: A non-zero exit code with no signal and no stop reads interrupted in the recorder (terminal_status_for_exit, both backends; an exit with no code stays failed, exit 0 completed) and in a launch without a recorder (unstopped_run_end, hence WaitedAgent::end, RerunOutcome::run_end and the row settled into real SQLite; a failure the launch observed itself still settles failed). On a hub, a turn end the crash follows stays waiting_on_operator and an inbox item, interrupted and Dormant, and failure_reason still reads "agent exited with status 1" in the list and detail (from the stored report in the detail when the recorder reported no exit); failed and completed controls unchanged. The existing launch_wait, sandbox, terminal_status, branch_exec, direct_session_activity and sub_session_reporting expectations are updated to match (branch_exec's and the launcher-commands e2e ..._settles_failed tests are renamed ..._interrupted...).
+      status: passing
+      falsifying_mutation: Knocking out the three fixes together (the recorder's mapping back to failed, launch_wait.rs and session_priority.rs back to HEAD, the session view's failure_reason kept for failed only) fails all 12 selected tests that cover them, including the 3 new ones, 2026-11-12; the wait/inbox half of the hub test passes either way (interrupted was already dormant), its failure_reason assertion fails.
+    - test_name: test_ni_m7_3_*
+      file: crates/ah-notification-routing/tests/agent_session_producers.rs, crates/ah-cli/tests/sub_session_reporting.rs, crates/ah-cli/src/detach.rs, crates/ah-cli/src/run_sessions.rs
+      description: session.finished carries the sub-session's real outcome word, status and resumable (stopped and interrupted only, with ah session resume <id> in the summary), as published and as drained; interrupted is a warning and names its cause, stopped is info and does not; drain-endpoint notices, other kinds and external lines carry neither field; a fan-out folds stopped and interrupted as cancelled; a crashed sub-session at a usage limit tells its parent interrupted, the cause, its reset time and the resume command (a_usage_limit_exit_names_its_cause_in_session_finished); a launch publishes the row's own end (test_ni_m7_2_an_observed_failure_is_not_settled_as_a_crash's published column); every outcome round-trips through the status column.
+      status: passing 2026-11-13 (just test-rust-single, 407 of 407 selected tests across ah-notification-routing, ah-cli and ah-rest-server; clippy clean)
+      falsifying_mutation: Each fix knocked out alone fails its test, 2026-11-13: from_status reading stopped / interrupted as cancelled, the interrupted cause, the resume sentence, the derived status / resumable, the interrupted severity, the replacement of a resumable line and the roll-up keeping a dormant end each fail test_ni_m7_3_session_finished_carries_the_real_status_and_whether_it_resumes; RowSettlement::published reading a dormant end as cancelled, and a lost execution's interrupted keeping its cause, each fail test_ni_m7_2_an_observed_failure_is_not_settled_as_a_crash.
+
+    - test_name: test_ni_m7_a_crashed_scheduled_*
+      file: crates/ah-scheduled-tasks-runtime/src/fire_dispatcher.rs, tests/e2e-tests/acp-client-runs-scenario/tests/scheduler_defects_e2e.rs
+      description: task_outcome_from_sessions fails a run for an interrupted session (and counts it in the error), keeps stopped / cancelled Cancelled; through the real server and scheduler, an ACP agent's real crash and an interrupted session each end their notify_on_failure run Failed with one ScheduledTaskFailed.
+      status: passing 2026-11-13 (ah-scheduled-tasks-runtime 50/50; the e2e 1/1; clippy clean)
+      falsifying_mutation: the old mapping (interrupted → Cancelled) fails the unit test (Some(Cancelled)) and the e2e's interrupted clause (the run ends Cancelled); the e2e's real-crash clause passes either way (the ACP bridge records the crash failed), which its doc says.
+    - test_name: test_ni_m7_4_*
+      file: crates/ah-remote-session-daemon/src/command_exec.rs, crates/ah-recorder/tests/pty_source_remote.rs, crates/ah-remote-session/tests/ni_m7_remote_signal_death.rs
+      description: the daemon's relay writes PtyExit then PtyExitSignal; the recorder reads signaled from the frame, and reads the code alone, without waiting out its bound, for a daemon that closes after PtyExit, an unknown version or another frame; the loopback test runs a real daemon over ssh localhost and expects a SIGKILLed remote child signaled and an exit 3 not.
+      status: passing 2026-11-13 for the first two (ah-recorder, ah-remote-session-daemon command_exec 9/9; clippy clean on the ten crates the variant touches). The loopback test is not verified: on nixos-ci-bare-002 the local sshd fixture resets the connection, and the existing m9_inplace_loopback test fails identically.
+      falsifying_mutation: the reader ignoring the frame fails the recorder test (signaled false); the relay not sending it fails the relay test.
+
+*** Hand-off (2026-11-13, ni-endings)
+    State: items (1)-(3) are built, reviewed and on =agents=: (1) e9b0bc2fa, (2) f5bab1c7e, (3) 2cc416849 (pushed together, 6cc91e9d2..2cc416849, so =agents= never carried (2)'s interim =cancelled= for a crashed sub-session). Items (4) =PtyExit='s versioned signal frame, (5) the IDE plugins' Stopped / Interrupted states and (6) the hub delete reaching the origin daemon are not started.
+    Evidence: (2) green 107/108 then 404/404 after the OpenAPI golden was regenerated; revert check per fix (Verification above); three adversarial reviews, findings fixed or recorded as residuals. (3) green 407/407; each of nine fixes knocked out alone fails its test; one adversarial review, findings fixed or recorded. On the rebased tree (d85f98a97 + (2) + (3)) 891/894: a concurrent-migration test (=database is locked= under load) passed on rerun; =launched_sub_session_notifications= =a_reviewer_the_runs_daemon_launched_reaches_its_supervisor= and =a_sandboxed_reviewer_reaches_its_supervisor_through_the_append_only_endpoint= fail identically on clean =origin/agents= d85f98a97 ("security reviewer exited with status failed", from the review workflow script embedded in =ah=); not filed as an issue yet.
+    Open for the operator: a crashing scheduled task now reads its run =cancelled= and =notify_on_failure= no longer fires (residual of (2)); whether a crashed scheduled run should still alert.
+    Next: (4) per decision 4 (an appended task-manager frame carrying a version byte and the signal, sent before =PtyExit=); then (5) and (6), each with a failing test first, a revert check, an adversarial reviewer and its own push. Build on nixos-ci-bare-002 detached (=setsid nohup ... & disown=) and watch with Monitor; =just test-rust-package-focused= takes a single test-name filter, not a regex alternation.
+
+*** Hand-off (2026-11-14, the successor to ni-endings)
+    State: on =agents= (pushed 2026-11-14 once the host's DNS was fixed, rebased onto 5c94fbef9): the crash alert, the issue on the launched sub-session notification tests, item (4) (spec, then code), this hand-off, and the daemon-restart decision below. Items (5) and (6) are not started; a successor takes them.
+    Evidence: per item in § Verification. Each change had an adversarial review: the crash alert's found a pre-existing defect (issues/2026-11-13-a-scheduled-run-ended-by-a-cancel-still-records-its-tasks-failed-as-the-schedules-last-run-state.org) and two spec inaccuracies, fixed; item 4's found nothing serious (timing assertion tightened, doc and spec wording fixed); clippy then found two exhaustive matches the review missed (executor.rs, ah-server recorder.rs), fixed.
+    Answered (operator, 2026-11-14): a daemon restart that ends an in-flight scheduled run fails it and alerts, the same as a crash; only an operator's own cancel or stop is silent. Recorded in specs/Scheduled-Tasks.md § Run history (operator decision, 2026-11-14) and verification point 27. No code change: the startup mark already records =interrupted=, which the crash alert fails; =test_ni_m7_a_crashed_scheduled_run_fails_and_notifies='s second clause writes the same =interrupted= the mark writes.
+    The reviewer-supervisor tests: on a clean tip all three =reaches_its_supervisor= tests of launched_sub_session_notifications fail (the two reviewer tests and the sandboxed sub-session test); in each the stand-in agent never runs. Filed (c44d70d0a) with the output; cause not found (it is in the reviewer launch, not this milestone's area; DNS being down is a possible factor).
+    Next (5), surveyed, nothing written: in all three plugins stopped and interrupted are grouped with failed, and none has a resume notion.
+    - VS Code: =ide-plugins/vscode/src/chat-sessions.ts= =chatStatus()= (:249-270) maps both to =ChatSessionStatus.Failed=, =chatStatusName()= (:272-286) back to 'failed', =createItem()= (:828-866) sets =description= to "taskId · N sessions" and no tooltip; =statusPriority()= :217-239. Unit tests: vitest (=just test-vscode-extension=); none covers chat-sessions.ts. wdio =test/wdio/specs/ui/chat-sessions.e2e.ts= checks only 'completed'.
+    - Emacs: =ide-plugins/emacs/agent-harbor-sidebar.el= =--failure-status-p= :146-148, used by =--task-status= :155-196; status drawn without a face at :1121-1124 and :1271; =agent-harbor-faces.el= has no status faces. ERT tests in =ide-plugins/emacs/tests/=, no recipe runs them.
+    - Neovim: =ide-plugins/nvim/lua/agent-harbor/panel.lua= =is_failure_status= :189-192, =task_status= :466, drawn plainly at :1219 and :1365; =highlights.lua= has no status groups; the Vim9 fallback =autoload/agent_harbor.vim:727= has the same list. Only test: =tests/task_prompt_spec.lua= (=nvim --headless -l=).
+    - Higher layer: =tests/ide-e2e/= (ide-e2e-harness, -emacs, -vim) read =focusedStatus= from the plugins' snapshot JSON; several terminal-status lists there omit =interrupted= (harness/tests/page_object_support/mod.rs:761,814,933,1049; emacs/tests/scenario_single_task.rs:710,865; vim/tests/scenario_single_task.rs:923,1150; vim/tests/vim9_fallback.rs:588,607).
+    Next (6), surveyed, nothing written. The spec is in place: REST-Service/API.md, =GET /api/v1/daemon-channel=, kind =sessionDeleted= (sent at the deletion when the origin's stream is live and on every later stream until the origin answers 204; kept across the server's restarts; the origin deletes its copy as a local =DELETE= would, publishing no second =session.finished=), and Session-Activity-States.md decision 6.
+    - Hub side: =crates/ah-rest-server/src/daemon_channel.rs= =enum DaemonChannelRequest= (:89) has no =SessionDeleted= kind; =session_deletion.rs= holds the =deleted.json= marker and =session_deleted_response()= (:113); the delete handler is in handlers/sessions.rs. Needed: a variant, a durable unacknowledged-deletions store per origin, a send at delete time and on each new stream, and an acknowledgement on the 204 answer.
+    - Origin side: =crates/ah-server/src/direct_upstream.rs= reads the stream (:1860) and dispatches by kind (:1907); =deleted_by_server()= (:1268) handles the =410= during upload by settling the outbox as abandoned but does not delete the local copy. Both paths should call the local delete the daemon's own =DELETE /api/v1/sessions/{id}= uses.
+    - Tests to extend: =a_session_deleted_on_the_hub_is_not_replicated_again= (ah-server) for the =410= path; a new ah-server test with a live reverse stream for =sessionDeleted=, including an unknown session (answers 204) and a resend on a new stream when the first answer was lost.
+    Build here detached (=setsid nohup ... & disown=, watched with Monitor: this session's anti-halt wrapper detaches a quiet foreground build and reports exit 130) and do not edit the tree while a build or a commit's hooks run (prek stashes unstaged changes during the hooks).
+
+** NI-M8: Every recording runs its own ledger (operator decision, 2026-11-12)
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: NI-M4
+   :END:
+
+   The operator rejected NI-M4's spec change (sub-agents counted through
+   Claude Code's hooks where the ledger does not run) and asked for the root
+   cause to be fixed: a recording ran without its ledger because the native
+   session lease is exclusive per agent home and workspace, so a second
+   concurrent recording of one agent in one repository (two host-home
+   launches, the concurrent reviewers of =ah implement --loop rigid=) lost
+   it and ran no session watcher. The lease kept one guarantee: discovery
+   attributes each new transcript to one recording, so no native session is
+   recorded and uploaded twice. It is now kept by asking the agent's own
+   store which process runs each session (its session map), so every
+   recording follows its own child's transcripts and no other's.
+
+*** Spec Changes
+    - spec: specs/AHR-Event-Fusion.md
+      sections: Native Session Ownership Invariant, rule 3 (and rule 4's candidate set)
+      summary: Each agent's store declares a session map (Claude Code's live-session registry; Codex's open rollout, Linux; none for the others). A launch-valid session is the child's, another's (never forwarded, never a second session) or unmapped. The first recording of a tuple takes its exclusive lease; a later one of an agent with a session map takes a companion lease beside it instead of losing native ingestion, and follows only its child's sessions; an unmapped session is followed only by a first recording no companion has joined since its launch. An agent without a map keeps the earlier behaviour.
+      approval: operator decision, 2026-11-12; the mechanism confirmed by the operator, 2026-11-13 (the session map pins each recording to its agent process; a contended lease joins where the agent's store maps sessions to processes, Claude Code today, and reports unknown otherwise; the leases and the import ledger stay outside the AHR)
+    - spec: specs/Session-Activity-States.md
+      sections: Where the state is computed and how it travels (Live Upgrades; Every recording runs its own ledger)
+      summary: Replaces NI-M4's rejected text. Every Claude Code recording runs its own ledger on its own transcript; which agents the session map covers; where no ledger follows the recording's own transcript, sub_agents and the classes only the ledger reports are unobservable; Claude Code's sub-agent hooks do not stand in for the ledger.
+      approval: operator decision, 2026-11-12; confirmed by the operator, 2026-11-13
+    - spec: specs/Local-State-Channels.md
+      sections: State roots (the native-session leases)
+      summary: Channels meet on one lease and see each other's companion leases.
+      approval: follows from the AHR-Event-Fusion.md change
+
+*** Deliverables
+    - [X] The session map per agent and the attribution in discovery (=crates/ah-agents/src/session_watchers/session_attribution.rs=, =recorder_ingest.rs=); companion leases; a recording that has a companion follows no unmapped session.
+    - [X] A Claude Code recording without a ledger reads =sub_agents= as unobservable; the passthrough recorder's sub-agent hooks no longer make it observable (=activity_observability=, crates/ah-tui).
+    - [X] A recording whose watcher follows no transcript of its own reads the ledger's classes as unobservable (ledger-miss's T0, 759ce1a27, which NI-M8 is rebased onto).
+    - [X] Review fixes: each session belongs to the nearest recording (lease files name their agent; a recording run inside another's agent keeps its sessions); a session a launch continues by its arguments (=codex resume --last=) is followed only as rule 3 allows; only unheld companion leases quiet for a minute are removed; agents without a session map list no companion leases; off Unix a process other than the agent is unmapped; the open-rollout map reads only the agent's descendants' descriptors.
+    - [X] Operator decision 2 (2026-11-13): a runner that continues a recording rebuilds Claude Code's task ledger from the ledger projections the AHR records (Session-Activity-States.md T10); its classes stay unobservable until the rebuild is complete and its watcher follows the resumed transcript.
+    - [ ] Operator decision 3 (2026-11-13): each attribution decision recorded in the AHR (=session.native.attribution=, AHR-Event-Fusion.md rule 3). Specced; the build plan is in § Hand-off (2026-11-14, decisions 2 and 3).
+
+*** Verification
+    - test_name: test_ni_m8_concurrent_recordings_each_count_their_own_sub_agents
+      description: Two concurrent recordings of Claude Code in one repository (one Claude config directory), each with its own stand-in agent that registers as Claude Code does, each publish session.activity.state with their own sub-agent count, and each native session is listed once, under its own recording, in the ledger the import skips. Passthrough and native recorders (=..._native=), in crates/ah-cli/tests/runner_prepare_upgrade_lu_m6.rs.
+      status: passing (2026-11-12; red before the fix: the second recording lost the lease and published no state)
+    - test_name: test_ni_m8_concurrent_watchers_follow_only_their_childs_session
+      description: In crates/ah-agents, two concurrent watchers of one Claude Code store and workspace forward only the session their child's registry entry names; a Codex twin (Linux, =test_ni_m8_concurrent_codex_watchers_follow_only_their_childs_rollout=) attributes by the open rollout. =claude_clear_follows_only_the_recorded_agents_registration= now expects a foreign process's new session to be ignored without ending native ingestion.
+      status: passing (2026-11-12; all red with the fix disabled)
+    - test_name: test_ni_m8_an_unmapped_session_is_followed_only_alone
+      description: A first recording follows an unmapped session while alone, and not once a companion has joined; a companion never does; an agent without a session map (Gemini) still gets one recording per tuple.
+      status: passing (2026-11-12; red with the fix disabled)
+    - test_name: test_ni_m8_a_recording_inside_another_recordings_agent_keeps_its_sessions
+      description: A recording whose agent runs inside another recording's agent forwards its own agent's session, and the outer recording does not forward it (review finding).
+      status: passing (2026-11-12; red with the nesting check disabled)
+    - test_name: test_ni_m8_a_companion_continues_only_its_own_agents_session
+      description: A companion whose launch continues the most recent Codex session (=codex resume --last=) does not follow a rollout another recording's agent runs, and follows one its own agent runs (review finding).
+      status: passing (2026-11-12; red with the rule 3 check on continued sessions disabled)
+    - test_name: the_resumed_headless_runner_knows_its_ledgers_classes
+      description: Decision 2. A real runner replacement of a Claude Code session (=..._native_...= for the native recorder, crates/ah-cli/tests/runner_upgrade_resume_lu_m6.rs) - the new runner publishes a state whose ledger classes are known; the recording holds one =session.activity.ledger-rebuilt= naming the old runner's projections, each runner's projections on its side of it, and the daemon is sent neither event. Unit tests: =ah-agent-activity= =test_ni_d2_*= (the projection gives the line's signals for every scenario and edge shape, keeps no private text, a rebuilt ledger forgets the exited process's wakeups) and ah-tui =a_continuing_runners_state_feed_waits_for_its_rebuild=.
+      status: passing (2026-11-14; red without the adopted runner naming its resumed session, "timed out waiting for the new runner to confirm the resume", and red without the rebuild, on the ledger-rebuilt assertion)
+
+*** Hand-off (2026-11-13)
+    State: NI-M8 completed and pushed to =agents= (0612f5df0..cd1970cc9): dc33b4811, f4ebe0f74 and 9b3b8361f (spec), b8f83ef46 and cd1970cc9 (code), rebased onto ledger-miss's T0 (759ce1a27), which it needs: without T0 a companion whose agent cannot be attributed follows no transcript and its feed read the ledger's classes as known and empty.
+    Evidence: ah-agents focused 13/13 on the final tree (the NI-M8 tests, the /clear and continued-session tests, the T0 test), runner_prepare_upgrade_lu_m6 11/11, ah-tui activity_tree 5/5, clippy on the whole workspace at push. Each new test went red with its fix disabled. An adversarial review found a companion continuing another recording's Codex session, nested recordings, Windows pid placement, the lease listing for agents without a map, the descriptor-scan cost and a companion-lease removal race; all fixed in cd1970cc9 with the spec in 9b3b8361f. Not fixed (fail closed or bounded): registry entries without =procStart= are trusted by pid alone; the registry is re-read every pass.
+    Approval: the mechanism (session map, companion leases, nearest recording) is this session's reading of the operator's decision of 2026-11-12, to be confirmed.
+    Not verified: =command_trace_bridge::live_anti_halting= tests failed on this host with and without NI-M8 (code not touched); not run on a clean =agents=.
+    Follow-up (2026-11-13, blocked pin 21): two lease tests still asserted the exclusive lease NI-M8 replaced and failed on =agents=; rewritten to assert the guarantee they protect (no session attributed to two recordings) under rule 3: 6dccb6f8f (ah-tui =native_session_lease_tests=: Claude Code's second recorder joins, Gemini's degrades to no native ingestion) and 488e66c87 (ah-agents =a_root_created_after_one_launch_still_excludes_the_next=: the late-root launch is the first's companion on one tuple, and the first sees it). Both red with the companion join disabled.
+*** Hand-off (2026-11-13, the operator's decisions 2 and 3)
+    The operator decided on 2026-11-13 (to the session that finished NI-M5): (1) NI-M8's mechanism is confirmed, recorded in 39e790fec; (2) rebuild the ledger from the AHR when a recorder restarts: after a live-upgrade runner replacement the new recorder replays the AHR's recorded transcript lines through the ledger, so the counts come back at once instead of staying unknown until the watcher follows the transcript again, and unknown still blocks while the replay is incomplete; (3) record each attribution decision in the AHR, as an observation event saying which native session the recording followed and why (the child's own, joined, unmapped while alone, or unknown), for auditing. Each is to be specced, then built test first, with a revert check, a reviewer and a push.
+    State: 1 done. 2 and 3 not specced and not built.
+    Findings for 2 (read in code; the first is not yet shown by a test):
+    - The adopted runner is never told which Claude Code session its resumed agent continues: =RecorderLaunch= and =runner_adopt::apply= carry no =resume_native_session= (only the =ah claude= launcher sets it, =agent_launchers.rs=), and =launch_resume= has no Claude arm (=recorder_ingest.rs=). The resumed transcript predates the new runner's launch, so it is in the pre-spawn baseline and its watcher never follows it: T0 never fires and the new runner's ledger classes stay unobservable, which blocks its next checkpoint. Fixing this is the precondition of the operator's "instead of staying unknown until the watcher follows the transcript again".
+    - The AHR does not hold the transcript lines the ledger reads: =fusion_feed_from_session_file_event= (crates/ah-tui/src/record.rs) records derived =ToolUse= / =UserInput= / =ToolResult= events at the read time, and drops =queue-operation=, =system= and =attachment= lines, =toolUseResult=, =isSidechain=, the =uuid= and each line's own =timestamp=. A replay needs the recorder to record what the ledger reads first. Proposed (asked of the operator, unanswered): record, per transcript line the ledger reads, a compact projection of the fields the ledger uses, rather than the raw line.
+    - =ah_agent_activity::read_session_lines= / =replay_lines= (=claude_replay.rs=, NI-M5) replay a session's lines through the ledger and are the routine a replay from the AHR can reuse.
+    The failing test: branch =wip/ni-d2-resume-ledger= (=the_resumed_{headless,native}_runner_knows_its_ledgers_classes= in crates/ah-cli/tests/runner_upgrade_resume_lu_m6.rs). The stand-in now writes a real transcript and registry entry where the agent says its directories are (the fixture's own paths were not the agent's). The old runner's precondition passes for the headless runner, which then never fences for the upgrade after =PrepareUpgrade= and a turn end; the native runner publishes no state at all in this fixture. Next: find why the headless runner does not fence once its ledger knows its classes (read the states it publishes after =PrepareUpgrade=), then why the native one publishes none, before the test can fail where it should.
+    Findings for 3: the verdict is =SessionAttribution { Child, Another, Unmapped }= (=session_attribution.rs=, =pub(crate)=), made in =run_watch_loop= (=recorder_ingest.rs=) and only logged; first versus companion is the private =TupleRole=. The watcher's channel to the recorder carries only =SessionFileEvent=s, so the event needs a way through it; =lineage::agent_session_report_from_header= is the precedent for an AHR event derived from watcher output. =test_ni_m8_concurrent_recordings_each_count_their_own_sub_agents= (crates/ah-cli/tests/runner_prepare_upgrade_lu_m6.rs) reads AHR observations and is the model for its test.
+    Open questions to the operator (2026-11-13): decision 1 names Claude Code only; Codex's open-rollout session map on Linux is kept as written. For decision 2, a projection of the ledger's fields or the raw lines.
+    Answered (operator, 2026-11-13): Codex keeps its map on Linux, the decision naming Claude Code as today's example only; the AHR records the ledger projection.
+*** Hand-off (2026-11-14, decisions 2 and 3)
+    Decision 2 is done (see its Verification entries above and the commits below). Decision 3 is specced, not built.
+    Decision 2, on =agents= (rebased onto 38f2fe591, which another session landed meanwhile with two fixes this work also needed: the resume probe id, and the adopted runner naming the session it resumes; this branch's own copies of both were dropped in the rebase):
+    - docs(specs): the AHR records the ledger projection; a continuing runner rebuilds the ledger (Session-Activity-States.md T10 and § The ledger projection; Live-Upgrades.md § Stop and resume step 4, "Its ledger"; AHR-Event-Fusion.md rule 4 and the operator's answer on Codex in rule 3).
+    - feat(activity): rebuild the task ledger from the AHR after a runner replacement (=ah_agent_activity::ledger_projection=, =ClaudeTaskLedger::replay_projection= / =process_ended=; ah-tui =runner_adopt::LedgerRebuild=, =SessionStateFeed= records =session.activity.ledger-line= to the AHR only and =session.activity.ledger-rebuilt= after a rebuild).
+    - test(ni): a replacement runner rebuilt its ledger from the old runner's projections.
+    An adversarial review's findings are fixed in those commits, except two reported to the operator: a recording whose tail is cut inside a block (a rollback after a killed runner) leaves the rebuilt runner's classes unobservable for its lifetime, as T10 says, which blocks that session's checkpoints; lines the old runner had not read when it closed the AHR are not projected (after T6 they hold no counts).
+    Measured on the way: after a live upgrade the rebuild restores no counts (T6 ended every task with the old agent); the counts are known at once because the new runner follows the resumed transcript from its launch. Without that, the new runner's classes stayed unobservable, the resume was never confirmed, and every Claude Code upgrade reached its resume deadline.
+    Decision 3, to build (spec: AHR-Event-Fusion.md rule 3, "Each attribution decision is recorded in the AHR", committed separately):
+    - In ah-agents: a =NativeSessionWatchPlan::attribution_log()= handle (an =Arc<Mutex<Vec<AttributionRecord>>>=, as =main_transcript_followed= is shared) with =AttributionRecord { native_session_id, transcript, followed, reason }= and =reason= one of own, joined, unmapped-alone, resumed, another, unknown. A plan method tells a companion from a first recording (=TupleRole::first= is =None= for a companion).
+    - Decision points in =run_watch_loop= (recorder_ingest.rs): the root-candidate verdict loop (=SessionAttribution::Child= → own or joined by role; =Unmapped= with =may_follow_unmapped= → unmapped-alone, without → unknown; =Another= → another). Record a followed verdict when its watcher actually starts (the =list_pinned_session= sites), since a verdict can be followed by an ambiguity wait; record a refusal where =not_followed.insert= is new (already deduplicated). The session a launch continues (=ResumedFind::One=) and the named resumed transcript are =resumed= when followed. The =/clear= successor is =own=.
+    - In ah-tui: drain the log into =session.native.attribution= observations, AHR only (extend =is_recording_only=), in both recorders' watcher loops (where =observe_followed= runs, but for every agent, not only Claude Code's feed). The recorder that runs without native ingestion because its agent has no session map and its tuple is held (=prepare_native_session_lease= returning no plan) records one event with null session and =unknown=.
+    - Tests: =test_ni_m8_concurrent_recordings_each_count_their_own_sub_agents= (crates/ah-cli/tests/runner_prepare_upgrade_lu_m6.rs) reads AHR observations and is the model: two concurrent recordings, the first records =own=, the second =joined=; one runner alone on an unmapped session records =unmapped-alone=; a Gemini second recording records =unknown=; ah-agents unit tests in the =test_ni_m8_*= family for =another= and =resumed=.
+    Found, not this work's: =test_ni_m8_concurrent_recordings_each_count_their_own_sub_agents_native= fails on a clean =agents= (38f2fe591's message).
+    Manager's answers (agent-upgrades, 2026-11-14):
+    1. A recording whose tail is cut inside a block must not leave the classes unknown for the session's lifetime. Unknown holds only until the followed transcript reaches a quiescent point: a turn end with no open tasks, by the ledger's own rules. From there the counts are known. To do, first: amend T10 (Session-Activity-States.md) in its own commit, then a failing test, the fix, a revert check, a reviewer and a push. Where: today =SessionStateFeed::rebuild_failed= (crates/ah-tui/src/record.rs) blocks =observe_followed= for good. It becomes "rebuild incomplete", which lifts once the watcher follows the resumed transcript (T0) and the ledger, fed only this runner's own lines, reaches a turn end with every class it reports empty. Test first in ah-tui, beside =a_continuing_runners_state_feed_waits_for_its_rebuild=: an unreadable rebuild stays unobservable until such a turn end, then is known; and stays unobservable at a turn end with a task still open. An LU-M6 case can cut the =.ahr= inside its last block before the new runner adopts it.
+    2. Lines the old runner never read hold no counts after T6: agreed, no change.
+    3. Leave =.repro/records= alone in the shared checkout.
+    4. The two extra attribution reasons (=resumed=, =another=) are approved. Decision 3 is next after (1), on the plan above.
+    Host note: a background command is reported as exit 130 when the turn ends while it keeps running; run builds detached (=setsid nohup=) and wait on their pid. A full ah-cli test build took 30 to 60 minutes under the host's load on 2026-11-14.

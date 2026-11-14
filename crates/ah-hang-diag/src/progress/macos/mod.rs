@@ -75,21 +75,46 @@ mod tests {
     use std::time::{Duration, Instant};
 
     /// CPU time is sampled in microseconds and grows with work.
+    ///
+    /// Burns until the sampler reports the CPU time this asserts, rather than
+    /// until the wall clock reaches 120 ms. Those are different quantities: a
+    /// 120 ms wall-clock window on a loaded host buys well under 80 ms of CPU,
+    /// because the thread spends much of it descheduled, and the old form
+    /// failed its own LOWER bound on CI for that reason -- a statement about
+    /// the host, not about the sampler. The quantity under test is CPU time,
+    /// so CPU time is what decides when to stop looking; `MAX_WALL` only keeps
+    /// a sampler that never advances from hanging the suite, and reports that
+    /// as the failure it is.
     #[test]
     fn test_cpu_delta() {
+        const TARGET_US: u64 = 80_000;
+        const MAX_WALL: Duration = Duration::from_secs(60);
         let sampler = MacosProgressSampler::new();
         let pid = std::process::id();
         let before = sampler.sample(pid).expect("sample");
         let started = Instant::now();
         let mut acc = 1u64;
-        while started.elapsed() < Duration::from_millis(120) {
-            acc = std::hint::black_box(acc.wrapping_mul(6364136223846793005).wrapping_add(1));
-        }
-        let after = sampler.sample(pid).expect("sample");
+        let after = loop {
+            // A chunk big enough that sampling is not the dominant cost, and
+            // small enough not to overshoot the target by much.
+            for _ in 0..200_000 {
+                acc = std::hint::black_box(acc.wrapping_mul(6364136223846793005).wrapping_add(1));
+            }
+            let now = sampler.sample(pid).expect("sample");
+            if now.delta_from(&before).cpu_time_us >= TARGET_US {
+                break now;
+            }
+            assert!(
+                started.elapsed() < MAX_WALL,
+                "the sampler reported {}µs of CPU after {:?} of burning; it is not advancing",
+                now.delta_from(&before).cpu_time_us,
+                started.elapsed()
+            );
+        };
         let delta = after.delta_from(&before);
         assert!(
-            (80_000..5_000_000).contains(&delta.cpu_time_us),
-            "≈120ms of CPU in µs: {delta:?}"
+            (TARGET_US..5_000_000).contains(&delta.cpu_time_us),
+            "CPU in µs after burning to {TARGET_US}µs: {delta:?}"
         );
         assert!(after.syscall_count.is_some());
     }

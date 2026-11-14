@@ -41,6 +41,12 @@ export interface UseContextFilesResult {
  * Options for the useContextFiles hook.
  */
 export interface UseContextFilesOptions {
+  /**
+   * The session event subscription. Defaults to the app's SSE manager; the task
+   * details page passes its services' subscription (WTA-AREQ4) so a story or a
+   * test can supply a fake.
+   */
+  subscribe?: typeof subscribeToSession;
   /** Whether to auto-subscribe on mount (default: true) */
   autoSubscribe?: boolean;
 }
@@ -63,6 +69,7 @@ export function useContextFiles(
   sessionId: Accessor<string | undefined>,
   options: UseContextFilesOptions = {},
 ): UseContextFilesResult {
+  const subscribeToEvents = options.subscribe ?? subscribeToSession;
   const { autoSubscribe = true } = options;
 
   // The ViewModel instance
@@ -109,7 +116,7 @@ export function useContextFiles(
     }
 
     // Subscribe to SSE events using the centralized SSE manager
-    unsubscribe = subscribeToSession(sid, handleSSEEvent);
+    unsubscribe = subscribeToEvents(sid, handleSSEEvent);
   }
 
   /**

@@ -35,8 +35,8 @@ pub struct FixProxyTrustArgs {
     /// Answer yes to every question except deleting a key file, and make the
     /// changes without a terminal. For the installer's privileged step
     /// (`specs/Remote-LLM-Proxy-Trust.md` § CA trust and key custody, "At
-    /// installation"); administrator rights still come from the macOS
-    /// authorization prompt.
+    /// installation"); the trust changes still need macOS's own
+    /// authorization dialog on the Mac's screen.
     #[arg(long, conflicts_with = "dry_run")]
     pub yes: bool,
 }
@@ -64,10 +64,22 @@ impl RemoteCaSource for ConfiguredRemote {
             .map(|ca| ca.pem)
             .map_err(|error| error.to_string())
     }
+
+    async fn ca_report(&self) -> super::ServerCaReport {
+        use super::ServerCaReport;
+        use crate::llm_proxy_client::{CA_REPORT_TIMEOUT, CaReportError};
+        match self.client.ca_report(CA_REPORT_TIMEOUT).await {
+            Ok(report) => ServerCaReport::Current(report.sha256),
+            Err(CaReportError::Unavailable(reason)) => ServerCaReport::Unavailable(reason),
+            Err(CaReportError::PinRefused { pinned, reported }) => {
+                ServerCaReport::PinRefused { pinned, reported }
+            }
+        }
+    }
 }
 
 /// The configured remote proxy, when `[llm-proxy]` selects remote mode.
-fn configured_remote() -> Option<Arc<dyn RemoteCaSource>> {
+pub(super) fn configured_remote() -> Option<Arc<dyn RemoteCaSource>> {
     let config = crate::config::load_config(None, None, None).ok()?;
     let mode = select_llm_proxy_mode(config.config.llm_proxy(), None).ok()?;
     let LlmProxyMode::Remote(proxy) = mode else {
@@ -90,13 +102,17 @@ pub fn production_context(
     interaction: KeystoreInteraction,
     serve_remote_dir: Option<PathBuf>,
 ) -> anyhow::Result<ProxyTrustContext> {
-    let proxy_bin: Vec<PathBuf> = crate::agent_launchers::find_llm_api_proxy_bin()
-        .into_iter()
-        .map(PathBuf::from)
-        .collect();
+    // The CLI tests' fakes; a release build has no such seam.
+    #[cfg(debug_assertions)]
+    if let Some(ctx) = super::test_seam::context_from_env(interaction, serve_remote_dir.clone())? {
+        return Ok(ctx);
+    }
     Ok(ProxyTrustContext {
         platform: CustodyPlatform::current(),
-        key_store: llm_api_proxy::device_ca::os_key_store(interaction, "llm-api-proxy", &proxy_bin),
+        key_store: crate::agent_launchers::proxy_ca_key_store(interaction),
+        launch_key_store: crate::agent_launchers::proxy_ca_key_store(
+            KeystoreInteraction::NotAllowed,
+        ),
         system_trust: system_trust::production(),
         state_dir: crate::llm_proxy_client::default_state_dir()?,
         remote: configured_remote(),
@@ -204,6 +220,12 @@ fn emit(
         }
     } else {
         conversation.say(super::format_human(&report.checks).trim_end());
+        // A trust change that failed for a known cause (decision Q102) is
+        // repeated last, where an operator reading the end of the output, or
+        // a rollout's log tail, sees it.
+        for explanation in report.failure_explanations() {
+            conversation.say(&format!("\nProxy trust not established: {explanation}"));
+        }
     }
     Ok(())
 }

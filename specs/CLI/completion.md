@@ -181,13 +181,13 @@ OPTIONS
   --session <SESSION_ID>     Load and attach to an existing ACP session on startup
   --daemonize <auto|never|disabled>
                               Behavior when no access point is running (config key: `acp.daemonize`; default: auto)
-  --idle-timeout <DURATION>  Idle shutdown when daemonized (default: 24h; only with daemonize=auto)
+  --idle-timeout <SECS>      Idle shutdown of the daemon it spawns (only with daemonize=auto); when omitted the daemon uses `daemon.idle-timeout-secs` (default 24h)
 ```
 
 BEHAVIOR:
 
 - Endpoint resolution order: explicit transport flags → `--endpoint` → config keys (`acp.socket-path` / `acp.ws-url`) → platform default UDS path.
-- `daemonize=auto`: if no server is running, start it in the background (prefer installer-provisioned service; otherwise double-fork/LaunchAgent/Scheduled Task/DETACHED_PROCESS), then connect; enforces idle shutdown (default 24h). For a UDS endpoint, `ah acp` first attempts to connect; on failure it spawns `ah server --acp-uds <socket>` and retries, removing stale sockets when necessary.
+- `daemonize=auto`: if no server is running, start it in the background (prefer installer-provisioned service; otherwise double-fork/LaunchAgent/Scheduled Task/DETACHED_PROCESS), then connect; the spawned daemon idles out after `--idle-timeout` when given, else `daemon.idle-timeout-secs` (default 24h), and not while it holds an active fleet enrollment. For a UDS endpoint, `ah acp` first attempts to connect; on failure it spawns `ah server --acp-uds <socket>` and retries, removing stale sockets when necessary.
 - `daemonize=never`: run the hybrid access-point bridge inline in the `ah acp` process over stdio; no multi-client reuse—session dies with the process. If no access point is reachable, this spins up the same stdio ACP transport used by the access-point daemon.
 - `daemonize=disabled`: refuse to start a daemon; error if none is running.
 - REST bridge mode (`--remote-server`): streams REST SSE TaskEvents as ACP `session/update`; ACP RPCs become REST calls.

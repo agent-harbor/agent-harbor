@@ -13,6 +13,10 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
+#[path = "common/env_snapshot.rs"]
+mod env_snapshot;
+
 use std::convert::Infallible;
 use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr};
@@ -250,7 +254,7 @@ async fn servers_status(
         .env_remove("AH_DAEMON_CONTROL_SOCK")
         .env_remove("AH_API_KEY")
         .stdin(std::process::Stdio::null());
-    let output = tokio::task::spawn_blocking(move || command.output())
+    let output = tokio::task::spawn_blocking(move || command.reliable_output())
         .await
         .expect("join the ah process")
         .expect("run ah servers status");
@@ -270,8 +274,9 @@ fn hub_in_frame(frame: &serde_json::Value) -> Option<&serde_json::Value> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn daemon_pools_catalog_servers_and_reports_them_over_the_control_socket() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let mut log = TestLog::new("daemon-server-pool");
     let tmp = tempfile::tempdir().unwrap();
     let ah_home = tmp.path().join("ah-home");
@@ -289,7 +294,7 @@ async fn daemon_pools_catalog_servers_and_reports_them_over_the_control_socket()
     let pid_file = tmp.path().join("daemon.pid");
     let control_sock = tmp.path().join("daemon.sock");
     let args = ServeArgs {
-        idle_timeout: 120,
+        idle_timeout: Some(120),
         daemon_child: false,
         pid_file: Some(pid_file.clone()),
         control_sock: Some(control_sock.clone()),
@@ -389,7 +394,7 @@ async fn daemon_pools_catalog_servers_and_reports_them_over_the_control_socket()
 /// (`{"daemon": "not_running", "servers": []}`), never as plain text. It does
 /// not start a daemon to answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn servers_status_without_a_daemon_prints_json_and_exits_zero() {
     let mut log = TestLog::new("servers-status-no-daemon");
     let tmp = tempfile::tempdir().unwrap();

@@ -36,6 +36,8 @@
 //!
 //! Every token, key and account here is a fake test value.
 
+#[path = "support/content_encoding.rs"]
+mod content_encoding;
 #[path = "support/rotating_provider.rs"]
 mod rotating_provider;
 #[path = "support/remote_proxy.rs"]
@@ -172,13 +174,21 @@ async fn tunnel(
 /// Claude Code's `POST /v1/messages` with its placeholder access token as
 /// the bearer (subscription mode: the OAuth beta header).
 fn messages_request() -> String {
+    messages_request_offering(None)
+}
+
+/// [`messages_request`], with the agent's `Accept-Encoding` when given.
+fn messages_request_offering(accept_encoding: Option<&str>) -> String {
     let access = ah_credentials::held_placeholder::placeholder_access_token(chrono::Utc::now());
     let body =
         r#"{"model":"claude-sim","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#;
+    let accept = accept_encoding
+        .map(|value| format!("accept-encoding: {value}\r\n"))
+        .unwrap_or_default();
     format!(
         "POST /v1/messages HTTP/1.1\r\nHost: {ANTHROPIC_HOST}\r\ncontent-type: application/json\r\n\
          anthropic-version: 2023-06-01\r\nanthropic-beta: oauth-2025-04-20\r\n\
-         authorization: Bearer {access}\r\ncontent-length: {}\r\n\r\n{body}",
+         authorization: Bearer {access}\r\n{accept}content-length: {}\r\n\r\n{body}",
         body.len()
     )
 }
@@ -599,9 +609,13 @@ async fn held_claude_refresh_failures_are_diagnosed() {
 
 /// G2: an Anthropic API key and a minted setup token are static: they are
 /// presented without custody (the key in `x-api-key`, the setup token as a
-/// bearer), their sessions carry no placeholder descriptor (the device's
-/// Claude Code runs with the placeholder API key), and a placeholder refresh
-/// on `platform.claude.com` has nothing to refresh for them.
+/// bearer). An API key's session carries no placeholder descriptor (the
+/// device's Claude Code runs with the placeholder API key). A setup token's
+/// session is described as `claude-oauth-token` (decision Q99,
+/// `specs/Remote-LLM-Proxy-Placeholder-Logins.md`): the device's Claude Code
+/// runs with the placeholder as `CLAUDE_CODE_OAUTH_TOKEN`, so it sends the
+/// placeholder as a bearer. A placeholder refresh on `platform.claude.com`
+/// has nothing to refresh for either.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn claude_api_keys_and_setup_tokens_are_presented_without_custody() {
     let mut log = TestLog::new("claude_api_keys_and_setup_tokens_without_custody");
@@ -646,15 +660,32 @@ async fn claude_api_keys_and_setup_tokens_are_presented_without_custody() {
             &format!("ses-{account}"),
         )
         .await;
+        // Q99: a setup token is described as a subscription token; an API key
+        // is not described at all.
+        let expected_descriptor = if account == "claude-setup" {
+            serde_json::json!({ "shape": "claude-oauth-token" })
+        } else {
+            serde_json::Value::Null
+        };
+        let descriptor = issued.get("placeholder").cloned().unwrap_or(serde_json::Value::Null);
         log.check(
-            issued.get("placeholder").is_none_or(serde_json::Value::is_null),
-            format!("{account}: no placeholder descriptor"),
+            descriptor == expected_descriptor,
+            format!(
+                "{account}: placeholder descriptor is {expected_descriptor} (got {descriptor})"
+            ),
         );
-        // The device's Claude Code in API-key mode: the placeholder key.
+        // The device's Claude Code: the placeholder API key in `x-api-key` for an
+        // API key (API-key mode), and the placeholder as the subscription bearer
+        // for a setup token (`CLAUDE_CODE_OAUTH_TOKEN`, Q99).
+        let placeholder_header = if account == "claude-setup" {
+            format!("authorization: Bearer {placeholder_key}")
+        } else {
+            format!("x-api-key: {placeholder_key}")
+        };
         let body = r#"{"model":"claude-sim","max_tokens":16,"messages":[]}"#;
         let request = format!(
             "POST /v1/messages HTTP/1.1\r\nHost: {ANTHROPIC_HOST}\r\ncontent-type: \
-             application/json\r\nanthropic-version: 2023-06-01\r\nx-api-key: {placeholder_key}\r\n\
+             application/json\r\nanthropic-version: 2023-06-01\r\n{placeholder_header}\r\n\
              content-length: {}\r\n\r\n{body}",
             body.len()
         );
@@ -798,4 +829,169 @@ async fn a_held_claude_login_needs_a_ca_that_permits_its_token_host() {
         "the refusal names the fix",
     );
     log.check(sim.grants().is_empty(), "nothing was refreshed");
+}
+
+/// Spec § The organization refusal (`Remote-LLM-Proxy-Account-Selection.md`),
+/// with the fleet's kind of account: held Claude logins, which the proxy
+/// refreshes, so a `401` would otherwise be passed on for the agent to retry
+/// (Q21). The default login's organization refuses its subscription access,
+/// as a `401` and, in a second proxy, as a `403`; on the first refusal:
+///
+/// 1. the agent gets the spare login's answer to the same request, not the
+///    refusal Claude Code cannot get past ("Your organization has disabled
+///    Claude subscription access for Claude Code");
+/// 2. the session is switched (`account_switched`, `account_unhealthy`) and
+///    the refused login marked unhealthy at once (`organization_refused`);
+/// 3. its next request and a new session's go to the spare login, though
+///    the refused one is the host's default.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_login_its_organization_refuses_is_marked_and_the_session_moves() {
+    // Decision Q116: also compressed, as Anthropic answers Claude Code
+    // (which offers `gzip, deflate, br, zstd`) with `br`.
+    for (status, coding) in [
+        (401_u16, None),
+        (403, None),
+        (401, Some("br")),
+        (403, Some("br")),
+        (403, Some("zstd")),
+    ] {
+        let label =
+            coding.map_or_else(|| status.to_string(), |coding| format!("{status}-{coding}"));
+        let accept_encoding = coding.map(|_| "gzip, deflate, br, zstd");
+        let name = format!("held_login_organization_refusal_{label}");
+        let mut log = TestLog::new(&name);
+        let work = tempfile::tempdir().expect("tempdir");
+        let sim = RotatingProviderSim::start(work.path(), Duration::from_secs(600)).await;
+        let mut setup = claude_setup(work.path(), &sim).await;
+        let refused = sim.new_login(Style::Claude);
+        let spare = sim.new_login(Style::Claude);
+        add_held(&setup, "org-refused", refused.claude_credentials_json()).await;
+        add_held(&setup, "spare", spare.claude_credentials_json()).await;
+        setup.set_default_account("claude", "org-refused");
+        sim.refuse_family_organization(refused.family, status);
+        if let Some(coding) = coding {
+            let encode: rotating_provider::BodyEncoder = match coding {
+                "br" => |body| content_encoding::encode_content("br", body),
+                "zstd" => |body| content_encoding::encode_content("zstd", body),
+                other => panic!("no encoder for {other}"),
+            };
+            sim.compress_errors(coding, encode);
+        }
+        let proxy = setup.start(&mut log, &name).await;
+        let ca_pem = setup.ca_pem();
+
+        let (first, auth) = open(
+            &proxy,
+            &ca_pem,
+            &mut log,
+            VALID_TOKEN,
+            None,
+            &format!("org-{label}-1"),
+        )
+        .await;
+        log.check(
+            first["account"] == "org-refused",
+            format!("{label}: bound to the default: {first}"),
+        );
+        let response = tunnel(
+            &proxy,
+            &ca_pem,
+            ANTHROPIC_HOST,
+            &auth,
+            &messages_request_offering(accept_encoding),
+        )
+        .await;
+        log.check(
+            response.status == 200 && !response.body_text().contains(ORGANIZATION_REFUSAL_MESSAGE),
+            format!(
+                "{label}: the agent gets the spare's answer, not the refusal: {} {}",
+                response.status,
+                response.body_text()
+            ),
+        );
+        let statuses: Vec<u16> = sim
+            .inferences()
+            .iter()
+            .filter(|request| request.path.starts_with("/v1/messages"))
+            .map(|request| request.status)
+            .collect();
+        log.check(
+            statuses == [status, 200],
+            format!("{label}: one refused attempt, then the replay on the spare: {statuses:?}"),
+        );
+        let session_id = first["capture_session_id"].as_str().expect("capture_session_id");
+        let events = std::fs::read_to_string(
+            setup.state_dir.join("capture-sessions").join(session_id).join("events.jsonl"),
+        )
+        .unwrap_or_default();
+        log.line(format!("events: {events}"));
+        log.check(
+            events.contains("\"account_switched\"") && events.contains("\"account_unhealthy\""),
+            format!("{label}: the session switched because the login is unhealthy"),
+        );
+        let health_path =
+            setup.credentials_dir.join(ah_credentials::account_health::ACCOUNT_HEALTH_FILE);
+        let deadline = std::time::Instant::now() + STEP_TIMEOUT;
+        let record = loop {
+            let record = std::fs::read(&health_path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .and_then(|file| {
+                    file["accounts"]
+                        .as_array()?
+                        .iter()
+                        .find(|record| {
+                            record["account_id"] == "claude:org-refused"
+                                && record["state"] == "unhealthy"
+                        })
+                        .cloned()
+                });
+            if let Some(record) = record {
+                break record;
+            }
+            if std::time::Instant::now() > deadline {
+                log.fail(format!(
+                    "{label}: the refused login is never marked unhealthy"
+                ));
+            }
+            sleep(Duration::from_millis(50)).await;
+        };
+        log.line(format!("health: {record}"));
+        log.check(
+            record["cause"] == "organization_refused"
+                && record["failure_class"] == "oauth_org_not_allowed",
+            format!("{label}: marked at its first refusal, needing an operator: {record}"),
+        );
+        let next = tunnel(
+            &proxy,
+            &ca_pem,
+            ANTHROPIC_HOST,
+            &auth,
+            &messages_request_offering(accept_encoding),
+        )
+        .await;
+        let (fresh, _) = open(
+            &proxy,
+            &ca_pem,
+            &mut log,
+            VALID_TOKEN,
+            None,
+            &format!("org-{label}-2"),
+        )
+        .await;
+        log.check(
+            next.status == 200
+                && sim.inferences().iter().filter(|request| request.status == status).count() == 1,
+            format!("{label}: the session's next request costs the refused login nothing"),
+        );
+        log.check(
+            fresh["account"] == "spare",
+            format!("{label}: a new session is not given the refused default: {fresh}"),
+        );
+        log.check(
+            sim.compressed_errors() == usize::from(coding.is_some()),
+            format!("{label}: the refusal was sent compressed when a coding was offered"),
+        );
+        assert_no_issued_token(&mut log, "device", &response.body_text(), &sim);
+    }
 }

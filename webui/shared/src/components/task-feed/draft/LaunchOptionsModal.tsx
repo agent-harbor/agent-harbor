@@ -7,12 +7,83 @@
  * and delivery settings.
  */
 
-import { Show, For, createSignal } from 'solid-js';
+import { Show, For, createMemo, createResource, createSignal } from 'solid-js';
 
 import { SchedulingSubSection } from './SchedulingSubSection.js';
 import type { SchedulingVM } from '../../../viewmodel/scheduling-vm.js';
+import {
+  AccountPickerVM,
+  accountChoiceLabel,
+  type AccountPickerChoice,
+} from '../../../viewmodel/account-picker-vm.js';
+import { AccountPickerDialog } from '../../common/AccountPickerDialog.js';
 import { buildOptionsForm } from '@agent-harbor/rest-client';
-import type { ExtraOptionSchema, ExtrasRequest, ExtrasWithEntry } from '@agent-harbor/rest-client';
+import type {
+  AccountPickerItems,
+  ExtraOptionSchema,
+  ExtrasRequest,
+  ExtrasWithEntry,
+  FleetExecutor,
+  FleetServer,
+} from '@agent-harbor/rest-client';
+
+/**
+ * Where a task may be launched besides this machine (Self-Hosted-Fleet M14):
+ * the local daemon's connected servers, and a reader of one server's
+ * executors (read by the daemon over its connection). Absent, or with no
+ * servers, the dialog offers no fleet target.
+ */
+export interface LaunchFleetSource {
+  servers: FleetServer[];
+  loadExecutors: (server: string) => Promise<FleetExecutor[]>;
+}
+
+/**
+ * The account picker's source at task launch (WPAR-AREQ4, ACCP-AREQ2): the
+ * agents of the draft, one Account row each, and a reader of what the picker
+ * lists for one of them (`GET /api/v1/account-picker`). Absent, or with no
+ * agent, the dialog shows no Account row.
+ */
+export interface LaunchAccountSource {
+  /** The agent type of each agent of the draft, in the draft's order. */
+  agents: string[];
+  /** The picker's items for `agent`; the launch's repository policy applies. */
+  load: (agent: string) => Promise<AccountPickerItems>;
+}
+
+/**
+ * What a launch chose for one agent of the draft. `choice` is `null` while the
+ * row is on its default; `agent` lets the launch drop a choice whose agent is
+ * no longer the draft's at that position, so a pin never lands on another agent.
+ */
+export interface LaunchAccountChoice {
+  agent: string;
+  choice: AccountPickerChoice | null;
+}
+
+/**
+ * The label of each Account row: `Account (claude)`, numbered (`Account
+ * (claude #2)`) when the draft has the agent more than once.
+ */
+export function accountRowLabels(agents: readonly string[]): string[] {
+  return agents.map((agent, index) => {
+    const total = agents.filter(other => other === agent).length;
+    if (total <= 1) return `Account (${agent})`;
+    const before = agents.slice(0, index).filter(other => other === agent).length;
+    return `Account (${agent} #${before + 1})`;
+  });
+}
+
+/**
+ * Split the dialog's required-features text (`os.linux, gpu.cuda@>=12`) into
+ * one entry per feature, blanks dropped.
+ */
+export function parseRequiredFeatures(text: string): string[] {
+  return text
+    .split(/[\s,]+/)
+    .map(feature => feature.trim())
+    .filter(feature => feature.length > 0);
+}
 
 /**
  * One Extra the launch dialog offers as a PER-TASK session toggle (EX13/EX17).
@@ -65,6 +136,16 @@ export interface LaunchOptionsModalProps {
    * entry, since those are workspace surfaces rather than per-task selections.
    */
   extras?: LaunchExtraOption[];
+  /**
+   * The fleet targets the dialog offers (Self-Hosted-Fleet M14). Absent or
+   * empty: the task runs on this machine and no Fleet section is shown.
+   */
+  fleet?: LaunchFleetSource;
+  /**
+   * The account picker's source (WPAR-AREQ4): one Account row per agent of the
+   * draft. Absent or with no agent, the dialog shows no Account row.
+   */
+  accounts?: LaunchAccountSource;
 }
 
 export interface LaunchOptions {
@@ -83,6 +164,20 @@ export interface LaunchOptions {
    * no offered Extra deviates from its default.
    */
   extras: ExtrasRequest;
+  /**
+   * The connected server to create the task on (Self-Hosted-Fleet M14); empty
+   * for this machine.
+   */
+  fleetServer: string;
+  /** That server's executor to place the task on; empty for the server's choice. */
+  fleetExecutor: string;
+  /** Executor features the task requires (`os.linux`, `gpu.cuda@>=12`). */
+  fleetRequires: string[];
+  /**
+   * What the launch chose for each agent of the draft (the Account rows,
+   * ACCP-AREQ2); empty when the dialog offers no Account row.
+   */
+  accountChoices: LaunchAccountChoice[];
 }
 
 const DEFAULT_OPTIONS: LaunchOptions = {
@@ -95,6 +190,10 @@ const DEFAULT_OPTIONS: LaunchOptions = {
   withDesktopName: '',
   allowDesktopSharing: false,
   extras: { with: [], without: [] },
+  fleetServer: '',
+  fleetExecutor: '',
+  fleetRequires: [],
+  accountChoices: [],
 };
 
 /**
@@ -194,6 +293,81 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
     });
   };
 
+  // Self-Hosted-Fleet M14: the fleet target, and the chosen server's
+  // executors (read when a server is chosen).
+  const fleetServers = () => props.fleet?.servers ?? [];
+  const [requiresText, setRequiresText] = createSignal('');
+  const [fleetExecutors] = createResource(
+    () => options().fleetServer || undefined,
+    async server => {
+      try {
+        return (await props.fleet?.loadExecutors(server)) ?? [];
+      } catch {
+        return [] as FleetExecutor[];
+      }
+    },
+  );
+  const chooseFleetServer = (server: string) => {
+    setOptions(prev => ({ ...prev, fleetServer: server, fleetExecutor: '' }));
+  };
+
+  // WPAR-AREQ4: one Account row per agent of the draft. A choice is kept while
+  // the agent at its position is unchanged; otherwise the row is on its default.
+  const accountAgents = () => props.accounts?.agents ?? [];
+  const [storedAccountChoices, setStoredAccountChoices] = createSignal<LaunchAccountChoice[]>([]);
+  const accountChoices = createMemo((): LaunchAccountChoice[] =>
+    accountAgents().map((agent, index) => {
+      const stored = storedAccountChoices()[index];
+      return { agent, choice: stored && stored.agent === agent ? stored.choice : null };
+    }),
+  );
+  const accountLabels = createMemo(() => accountRowLabels(accountAgents()));
+  const [accountPicker, setAccountPicker] = createSignal<
+    { row: number; vm: AccountPickerVM } | undefined
+  >(undefined);
+  const accountRowButtons: Array<HTMLButtonElement | undefined> = [];
+  // Which request the open picker's items are for: an answer to an earlier one
+  // (the picker was closed and another opened) is dropped.
+  let accountPickerGeneration = 0;
+
+  const closeAccountPicker = (row: number) => {
+    accountPickerGeneration += 1;
+    setAccountPicker(undefined);
+    // Focus returns to the row that opened the picker.
+    queueMicrotask(() => accountRowButtons[row]?.focus());
+  };
+
+  const openAccountPicker = (row: number) => {
+    const source = props.accounts;
+    const entry = accountChoices()[row];
+    if (!source || !entry) return;
+    const generation = ++accountPickerGeneration;
+    const vm = new AccountPickerVM({
+      agent: entry.agent,
+      current: entry.choice,
+      onChoose: choice => {
+        setStoredAccountChoices(() => {
+          const next = [...accountChoices()];
+          next[row] = { agent: entry.agent, choice };
+          return next;
+        });
+        closeAccountPicker(row);
+      },
+      onClose: () => closeAccountPicker(row),
+    });
+    setAccountPicker({ row, vm });
+    source.load(entry.agent).then(
+      items => {
+        if (generation === accountPickerGeneration) vm.setItems(items);
+      },
+      error => {
+        if (generation === accountPickerGeneration) {
+          vm.setError(error instanceof Error ? error.message : String(error));
+        }
+      },
+    );
+  };
+
   // Track Scheduling section state so the Apply button label can switch.
   const [schedulingEnabled, setSchedulingEnabled] = createSignal<boolean>(
     props.schedulingVM?.enabled ?? false,
@@ -213,6 +387,8 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
     const current: LaunchOptions = {
       ...options(),
       extras: buildExtrasRequest(offeredExtras(), extrasState()),
+      fleetRequires: options().fleetServer ? parseRequiredFeatures(requiresText()) : [],
+      accountChoices: accountChoices(),
     };
     if (schedulingEnabled() && props.onSchedule) {
       props.onSchedule(current);
@@ -302,6 +478,98 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
                   />
                 </Show>
               </OptionSection>
+
+              <Show when={accountAgents().length > 0}>
+                {/* WPAR-AREQ4 / ACCP-AREQ2: one Account row per agent of the draft. */}
+                <OptionSection title="Account">
+                  <div class="space-y-3" data-testid="launch-account-section">
+                    <For each={accountChoices()}>
+                      {(entry, index) => (
+                        <div class="flex items-center justify-between gap-3">
+                          <span class="text-sm text-primary">{accountLabels()[index()]}</span>
+                          <button
+                            type="button"
+                            ref={element => {
+                              accountRowButtons[index()] = element;
+                            }}
+                            data-testid={`launch-account-row-${index()}`}
+                            aria-haspopup="dialog"
+                            aria-label={`${accountLabels()[index()]}: ${accountChoiceLabel(entry.choice)}`}
+                            onClick={() => openAccountPicker(index())}
+                            class="w-44 truncate rounded-lg border border-bdr bg-surface-hover px-3 py-1.5 text-left text-sm text-primary hover:border-brand/50 focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+                          >
+                            {accountChoiceLabel(entry.choice)}
+                          </button>
+                        </div>
+                      )}
+                    </For>
+                  </div>
+                </OptionSection>
+              </Show>
+
+              <Show when={fleetServers().length > 0}>
+                {/* Self-Hosted-Fleet M14: launch on a connected server. */}
+                <OptionSection title="Fleet">
+                  <div class="space-y-3" data-testid="launch-fleet-section">
+                    <div class="flex items-center justify-between">
+                      <span class="text-sm text-primary">Run on</span>
+                      <select
+                        data-testid="launch-fleet-server"
+                        aria-label="Run on"
+                        value={options().fleetServer}
+                        onChange={e => chooseFleetServer(e.currentTarget.value)}
+                        class="w-44 appearance-none rounded-lg border border-bdr bg-surface-hover px-3 py-1.5 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+                      >
+                        <option value="">This machine</option>
+                        <For each={fleetServers()}>
+                          {server => (
+                            <option value={server.name}>
+                              {server.state === 'online'
+                                ? server.name
+                                : `${server.name} (${server.state})`}
+                            </option>
+                          )}
+                        </For>
+                      </select>
+                    </div>
+                    <Show when={options().fleetServer}>
+                      <div class="flex items-center justify-between">
+                        <span class="text-sm text-primary">Executor</span>
+                        <select
+                          data-testid="launch-fleet-executor"
+                          aria-label="Executor"
+                          value={options().fleetExecutor}
+                          onChange={e => updateOption('fleetExecutor', e.currentTarget.value)}
+                          class="w-44 appearance-none rounded-lg border border-bdr bg-surface-hover px-3 py-1.5 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+                        >
+                          <option value="">Server's choice</option>
+                          <For each={fleetExecutors() ?? []}>
+                            {executor => (
+                              <option value={executor.id}>
+                                {(executor.capabilities?.os ?? executor.os)
+                                  ? `${executor.id} (${executor.capabilities?.os ?? executor.os})`
+                                  : executor.id}
+                              </option>
+                            )}
+                          </For>
+                        </select>
+                      </div>
+                      <div class="flex items-center justify-between">
+                        <span class="text-sm text-primary">Required features</span>
+                        <input
+                          type="text"
+                          data-testid="launch-fleet-requires"
+                          aria-label="Required features"
+                          value={requiresText()}
+                          onInput={e => setRequiresText(e.currentTarget.value)}
+                          placeholder="os.linux, gpu.cuda"
+                          class="w-44 rounded-lg border border-bdr bg-surface-hover px-3 py-1.5 text-sm text-primary placeholder-muted focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+                        />
+                      </div>
+                    </Show>
+                  </div>
+                </OptionSection>
+              </Show>
 
               <OptionSection title="Task Management">
                 <SelectOption
@@ -473,6 +741,7 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
             </div>
           </div>
         </div>
+        <Show when={accountPicker()}>{open => <AccountPickerDialog vm={open().vm} />}</Show>
       </div>
     </Show>
   );

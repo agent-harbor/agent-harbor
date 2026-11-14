@@ -1,0 +1,90 @@
+#+TITLE: AgentHarborFS: daemon-managed mounts force FOPEN_DIRECT_IO, so mmap(MAP_SHARED) fails ENODEV for every file in a managed session
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor =agents= tip =8a74b583eab= (release host built from it), AgentHarborFS FUSE (Linux), gpu-server-002 (kernel 6.18). Found with a direct =agentharborfs-fuse-host --config= mount while dogfooding, then traced to the daemon's config.
+  :area: =crates/ah-fs-snapshots-daemon/src/fuse_manager.rs= (=config.cache.direct_io = true=) and =crates/agentharborfs-fuse-host/src/adapter.rs= (=force_direct_io= -> =FOPEN_DIRECT_IO= on every regular-file open).
+  :END:
+
+* Observed
+
+  In a daemon-managed mount, memory-mapping any regular file fails:
+
+  #+begin_example
+  $ python3 -c 'import mmap,os; fd=os.open("README.md",os.O_RDONLY); mmap.mmap(fd,0,prot=mmap.PROT_READ)'
+  OSError: [Errno 19] No such device          # ENODEV
+  #+end_example
+
+  Measured, same host and binary, isolating the cause:
+  - =direct_io: true= (the daemon default): mmap read AND MAP_SHARED write
+    both fail =ENODEV=.
+  - =direct_io: false= (one-line config change, nothing else): mmap read
+    returns the file content; MAP_SHARED write + msync works.
+
+  This is standard Linux FUSE behaviour: a handle opened with
+  =FOPEN_DIRECT_IO= rejects =mmap(MAP_SHARED)= with =ENODEV= unless the
+  connection negotiated =FUSE_DIRECT_IO_ALLOW_MMAP= at init.
+
+* Root cause
+
+  =ah-fs-snapshots-daemon/src/fuse_manager.rs= sets
+  =config.cache.direct_io = true= for every daemon-managed mount, and the
+  adapter turns that into =FOPEN_DIRECT_IO= on every regular-file =open=
+  (=force_direct_io=, =open_flags=). The daemon comment explains the intent —
+  =FOPEN_DIRECT_IO= closes a FUSE size-cache race (the protocol doesn't update
+  the kernel's cached =inode.size= from a WRITE reply, so page-cached reads of
+  a freshly-written file short-circuit to EOF, surfacing as flaky
+  =E0463: can't find crate= in parallel =cargo build=). The comment does NOT
+  mention mmap; the ENODEV is an unacknowledged side effect of that decision.
+
+* Impact
+
+  mmap(MAP_SHARED) is unavailable for every file in a managed session. Tools
+  that mmap — and fail or degrade when it returns ENODEV — include:
+  - linkers =mold= / =lld= / =ld.gold= (mmap object inputs and the output),
+  - =git= (mmaps packfiles: log/grep/gc/clone),
+  - =ripgrep= (mmaps files for search by default),
+  - =sqlite= mmap mode and other embedded DBs,
+  - some compiler/runtime file loads.
+
+  This hits the very "build-style workloads (cargo, ninja, just)" the
+  direct_io decision names: a Rust build's final link step runs a linker that
+  mmaps, and =git= operations are routine in a coding-agent session. Tools
+  that fall back to =read(2)= on ENODEV merely lose performance; those that do
+  not, fail.
+
+* Expected
+
+  A file in a managed session can be memory-mapped. Keeping the size-cache
+  correctness for =read(2)= must not cost mmap support.
+
+* Fix direction (a maintainer decision — trades against the E0463 fix)
+
+  The kernel offers =FUSE_DIRECT_IO_ALLOW_MMAP= (a FUSE_INIT flags2 bit,
+  =1 << 36=; originally =FUSE_DIRECT_IO_RELAX=; Linux >= 6.1). With it, a
+  =FOPEN_DIRECT_IO= handle may still be mmap'd — mmap pages are served through
+  the page cache while =read(2)=/=write(2)= stay direct — so the size-cache
+  fix for ordinary reads is preserved and mmap works.
+
+  To wire it up: negotiate the flag in the adapter's =init= via
+  =KernelConfig::add_capabilities= (the =fuser= 0.16 fork exposes only the
+  generic =add_capabilities(u64)=, no named constant, so pass the raw bit),
+  and degrade gracefully when the kernel rejects it (pre-6.1), exactly as the
+  writeback-cache capability already does. Before adopting, confirm it does
+  NOT reintroduce the E0463 race for the mmap path (mmap of a freshly-created,
+  freshly-written file whose size the kernel cached at CREATE) — the existing
+  parallel-=cargo build= regression is the test. Alternatives: rely on
+  =FUSE_PASSTHROUGH= (already default) for backed files, or =writeback_cache=
+  (which reintroduces the size race direct_io was chosen to avoid).
+
+  Not fixed in this pass deliberately: enabling it interacts with a
+  correctness fix the maintainers made on purpose and cannot be regression-
+  tested against E0463 from the dogfooding harness.
+
+* Cross-references
+  - The direct_io rationale: =ah-fs-snapshots-daemon/src/fuse_manager.rs=
+    comment at =config.cache.direct_io = true=.
+  - Surfaced by a direct overlay FS-stress battery during dogfooding (the same
+    battery that found =287d30e217f= chmod/chown and =7cf2beaccea= hardlink).

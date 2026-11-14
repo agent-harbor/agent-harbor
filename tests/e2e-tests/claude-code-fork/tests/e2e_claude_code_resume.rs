@@ -44,6 +44,7 @@ use ah_core::{
     SessionMetadata, ToolResult,
 };
 use ah_fs_snapshots_traits::{SnapshotProviderKind, SnapshotRef};
+use ah_process_output::ReliableOutput;
 use claude_code_fork::{
     TestContext, create_fork_test_timeline, get_last_user_message, init_logging,
     parse_session_entries,
@@ -112,7 +113,7 @@ struct ResumeMessage {
 fn is_claude_code_available() -> bool {
     Command::new("which")
         .arg(CLAUDE_BINARY)
-        .output()
+        .reliable_output()
         .map(|output| output.status.success())
         .unwrap_or(false)
 }
@@ -515,7 +516,7 @@ async fn e2e_claude_code_resume_command_generation() {
     );
 
     // Verify CLI args contain --resume
-    let cli_args = forked.launch_config.to_cli_args();
+    let cli_args = forked.launch_config.to_cli_args().expect("the resume renders");
     assert!(
         cli_args.contains(&"--resume".to_string()),
         "CLI args should contain --resume"
@@ -548,7 +549,7 @@ async fn e2e_claude_code_resume_command_generation() {
         .launch_config
         .clone()
         .with_extra_args(vec!["--model", "claude-sonnet-4-20250514"]);
-    let args_with_extra = config_with_extra.to_cli_args();
+    let args_with_extra = config_with_extra.to_cli_args().expect("the resume renders");
     assert!(
         args_with_extra.contains(&"--model".to_string()),
         "Extra args should be included"
@@ -1407,7 +1408,7 @@ fn e2e_claude_code_resume_with_binary() {
         .arg(&session_file)
         .arg("--help")
         .current_dir(workspace_path)
-        .output();
+        .reliable_output();
 
     match output {
         Ok(result) => {

@@ -66,6 +66,7 @@ use tokio_stream::StreamExt;
 use tokio_util::codec::{FramedRead, FramedWrite, LinesCodec};
 use tracing::{debug, error, info, warn};
 
+use crate::agent::access_point_session_ids::AdapterSessionIds;
 use crate::agent::workspace::WorkspaceCleanupArgs;
 use crate::sandbox::prepare_workspace_with_fallback;
 use crate::tui::FsSnapshotsType;
@@ -82,6 +83,11 @@ struct AgentProcess {
 
     /// Shared agent process (handles stdin/stdout, session tracking, etc.)
     shared_process: Arc<SharedAgentProcess>,
+
+    /// The client-facing id of each session this adapter serves, mapped to
+    /// the adapter's own id, both ways (`specs/ACP.md` § "Session ids").
+    /// A `std` lock: it is never held across an `.await`.
+    session_ids: std::sync::Mutex<AdapterSessionIds>,
 }
 
 impl AgentProcess {
@@ -90,7 +96,50 @@ impl AgentProcess {
         Self {
             agent,
             shared_process,
+            session_ids: std::sync::Mutex::new(AdapterSessionIds::default()),
         }
+    }
+
+    /// The adapter's session ids, recovered when a holder panicked: the map
+    /// is consistent after each of its own methods returns.
+    fn session_ids(&self) -> std::sync::MutexGuard<'_, AdapterSessionIds> {
+        self.session_ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Expect the adapter's answer to the `session/new` forwarded with
+    /// `request_id`, for the client-facing session `client_id`: the router
+    /// learns the adapter's id from it ([`Self::learn_session_id`]).
+    fn expect_session_new(&self, request_id: &str, client_id: &str) {
+        self.session_ids().expect_session_new(request_id, client_id);
+    }
+
+    /// Record the adapter's own session id from `line`, when it answers a
+    /// `session/new` this adapter expects. Runs in the adapter's message
+    /// router before the next line is read, so a notification sent right
+    /// after the answer is routed to its session.
+    fn learn_session_id(&self, line: &str) {
+        let Ok(response) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        if let Some((client_id, adapter_id)) =
+            self.session_ids().record_session_new_response(&response)
+        {
+            if client_id != adapter_id {
+                info!(
+                    prefix = %self.agent.prefix,
+                    session_id = %client_id,
+                    adapter_session_id = %adapter_id,
+                    "the adapter chose its own session id; translating between the two"
+                );
+            }
+        }
+    }
+
+    /// The client-facing session id of the adapter's id or client-facing id
+    /// `session_id`: the adapter's messages carry its own, and a response
+    /// routed by its request id carries the client-facing one.
+    fn client_session_id(&self, session_id: &str) -> String {
+        self.session_ids().to_client(session_id).unwrap_or(session_id).to_string()
     }
 
     /// Register a pending request that expects a response
@@ -133,6 +182,7 @@ impl AgentProcess {
 
     async fn remove_session(&self, session_id: &str) {
         self.shared_process.remove_session(session_id).await;
+        self.session_ids().forget(session_id);
     }
 
     #[allow(dead_code)]
@@ -150,19 +200,30 @@ impl AgentProcess {
     }
 }
 
+/// The key of a pooled adapter process: the agent (its prefix) and the account
+/// it carries. Sessions on different accounts never share one adapter
+/// (`specs/ACP.md` § "Credentials").
+type AdapterPoolKey = (String, crate::agent::launch_credentials::AccountKey);
+
 /// Pool of shared agent processes
 ///
 /// Manages agent process instances, allowing multiple sessions to share
-/// the same agent process. Each agent binary (e.g., opencode, goose) has
-/// at most one running process at a time.
+/// the same agent process. Each (agent binary, account) pair has at most one
+/// running process at a time (`specs/ACP.md` § "Credentials").
 ///
 /// Note: Access Point stores AgentProcess (AgentDescriptor + SharedAgentProcess)
 /// whereas ACP Pool stores only SharedAgentProcess. Both use similar pooling logic
 /// but with different value types, so we maintain separate implementations.
 #[derive(Clone)]
 struct AgentProcessPool {
-    /// Map of agent prefix to agent process (descriptor + shared process)
-    processes: Arc<RwLock<HashMap<String, Arc<AgentProcess>>>>,
+    /// Map of (agent prefix, account) to agent process (descriptor + shared process)
+    processes: Arc<RwLock<HashMap<AdapterPoolKey, Arc<AgentProcess>>>>,
+
+    /// Held while a session selects its account and finds or starts the
+    /// adapter for it, so two sessions selecting the same account start one
+    /// adapter, and an account's login is prepared (a claude.ai token
+    /// refreshed) by one start at a time.
+    spawn_lock: Arc<tokio::sync::Mutex<()>>,
 
     /// Idle timeout for agent processes with no active sessions
     ///
@@ -175,37 +236,76 @@ impl AgentProcessPool {
     fn new(idle_timeout: Duration) -> Self {
         Self {
             processes: Arc::new(RwLock::new(HashMap::new())),
+            spawn_lock: Arc::new(tokio::sync::Mutex::new(())),
             idle_timeout,
         }
     }
 
-    /// Get or spawn an agent process for the given agent descriptor
+    /// Get or spawn the agent process that serves a new session.
     ///
-    /// This method ensures only one process per agent binary is running.
-    /// The session_registry is used for message routing.
+    /// The session's account is selected first, in every case
+    /// ([`crate::agent::launch_credentials::select_for_adapter`]): an adapter
+    /// already carrying that account is reused; otherwise a new one is
+    /// started with that account's credentials. A selection that fails fails
+    /// the session and starts nothing. The session_registry is used for
+    /// message routing.
     async fn get_or_spawn(
         &self,
         agent: &AgentDescriptor,
         init_params: &Value,
         session_registry: &SessionRegistry,
+        cwd: Option<&Path>,
+        session_id: &str,
     ) -> Result<Arc<AgentProcess>> {
         let prefix = &agent.prefix;
+        let _spawning = self.spawn_lock.lock().await;
 
-        // Check if agent already exists in pool
+        let selection = crate::agent::launch_credentials::select_for_adapter(
+            crate::agent::launch_credentials::AdapterSelectionRequest {
+                adapter: &agent.cmd,
+                cwd,
+                session_id,
+            },
+        )
+        .await?;
+        let key: AdapterPoolKey = (prefix.clone(), selection.pool_key().clone());
+
+        // Check if an adapter of this account already exists in the pool
         {
             let processes = self.processes.read().await;
-            if let Some(agent_proc) = processes.get(prefix) {
-                debug!(prefix = %prefix, "reusing existing agent process from pool");
+            if let Some(agent_proc) = processes.get(&key) {
+                // The session's account, recorded where an access-point
+                // session is recorded: it has no session row
+                // (`specs/ACP.md` § "Credentials").
+                info!(
+                    session_id = %session_id,
+                    prefix = %prefix,
+                    account = %key.1,
+                    "access-point session joins the adapter of its account"
+                );
                 return Ok(agent_proc.clone());
             }
         }
 
         // Spawn new agent process using shared initialization logic
-        info!(prefix = %prefix, "spawning new agent process");
+        info!(prefix = %prefix, account = %key.1, "spawning new agent process");
 
-        let init_config = AgentInitConfig::new().client_capabilities(init_params.clone());
+        let launch = selection.prepare_launch().await?;
+        info!(
+            session_id = %session_id,
+            prefix = %prefix,
+            mode = %key.1.mode.as_str(),
+            selected = %key.1,
+            account = %launch.account.as_deref().unwrap_or("<agent's own login>"),
+            "access-point session starts an adapter on its account"
+        );
 
-        let init_result = spawn_and_initialize(&agent.cmd, &init_config)
+        let init_config = AgentInitConfig::new()
+            .client_capabilities(init_params.clone())
+            .env_vars(launch.env_vars)
+            .env_remove(launch.env_remove);
+
+        let init_result = spawn_and_initialize(&launch.command, &init_config)
             .await
             .context("spawn and initialize agent")?;
 
@@ -229,19 +329,19 @@ impl AgentProcessPool {
             session_registry.clone(),
         );
 
-        // Register in pool so subsequent sessions can reuse this agent
+        // Register in pool so subsequent sessions on this account reuse this agent
         {
             let mut processes = self.processes.write().await;
-            processes.insert(prefix.clone(), agent_process.clone());
+            processes.insert(key, agent_process.clone());
         }
 
         Ok(agent_process)
     }
 
+    /// The number of adapter processes the pool holds.
     #[allow(dead_code)]
-    async fn remove(&self, prefix: &str) -> Option<Arc<AgentProcess>> {
-        let mut processes = self.processes.write().await;
-        processes.remove(prefix)
+    async fn len(&self) -> usize {
+        self.processes.read().await.len()
     }
 }
 
@@ -269,6 +369,9 @@ impl MessageRoutingContext for AccessPointRoutingContext {
     }
 
     async fn try_complete_pending_request(&self, response_id: &Value, line: String) -> bool {
+        // A `session/new` answer names the adapter's own session id; record it
+        // before the router reads the adapter's next line.
+        self.agent_process.learn_session_id(&line);
         self.agent_process.try_complete_pending_request(response_id, line).await
     }
 
@@ -277,35 +380,29 @@ impl MessageRoutingContext for AccessPointRoutingContext {
     }
 
     async fn route_to_session(&self, session_id: &str, line: String) -> Result<()> {
-        // Look up session in registry
-        // First try with the sessionId as-is
-        let mut session_entry = self.session_registry.get(session_id).await;
-
-        // If not found, the agent might be using its original sessionId
-        // Search ONLY this agent's sessions for one with matching agent_session_id
-        if session_entry.is_none() {
-            let active_sessions = self.agent_process.shared_process.active_sessions.read().await;
-            for our_session_id in active_sessions.iter() {
-                if let Some(potential_session) = self.session_registry.get(our_session_id).await {
-                    if let Some(ref agent_sid) = potential_session.get_agent_session_id().await {
-                        if *agent_sid == session_id {
-                            session_entry = Some(potential_session);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        let session_entry = match session_entry {
-            Some(entry) => entry,
-            None => {
-                anyhow::bail!("Session not found: {}", session_id);
-            }
+        // The adapter's messages carry its own session id, which may differ
+        // from the client-facing one the registry is keyed by
+        // (`specs/ACP.md` § "Session ids"). Only this adapter's map is
+        // consulted to translate it.
+        let session_id = self.agent_process.client_session_id(session_id);
+        let session_id = session_id.as_str();
+        // The registry holds every adapter's sessions. A session another
+        // adapter serves (another agent, or another account) is unknown to
+        // this one: an adapter that names its id, by accident or not, must
+        // not reach that session's client.
+        let Some(session_entry) = self
+            .session_registry
+            .get(session_id)
+            .await
+            .filter(|entry| Arc::ptr_eq(&entry.agent_process, &self.agent_process))
+        else {
+            anyhow::bail!("Session not found: {}", session_id);
         };
 
         // Parse message for access_point-specific processing
-        let val: Value = serde_json::from_str(&line).context("parse message for processing")?;
+        let mut val: Value = serde_json::from_str(&line).context("parse message for processing")?;
+        // Present the session to the client under the id the client knows.
+        let session_id_rewritten = self.agent_process.session_ids().rewrite_to_client(&mut val);
 
         // Track state changes based on message content
         let method = val.get("method").and_then(|m| m.as_str()).map(|s| s.to_string());
@@ -401,7 +498,7 @@ impl MessageRoutingContext for AccessPointRoutingContext {
 
         // Handle bidirectional request ID rewriting and sessionId rewriting using MessageRewriter
         let mut broadcast_line = line.clone();
-        let mut needs_serialization = terminal_create_rewritten;
+        let mut needs_serialization = terminal_create_rewritten || session_id_rewritten;
 
         // Use MessageRewriter to handle agent->client message rewriting
         // This handles both sessionId rewriting and request ID translation
@@ -673,21 +770,29 @@ impl SessionEntry {
     ) -> Self {
         let (broadcast_tx, _) = broadcast::channel(1024);
 
-        // Create session socket directory for terminal executions.
-        // Use a short base path to keep Unix socket paths under 104 char limit
-        // (macOS and some Linux kernels limit Unix socket paths to 104 characters).
-        // Platform-specific runtime directories:
-        // - Linux: $XDG_RUNTIME_DIR (typically /run/user/<uid>/)
-        // - macOS: /tmp (short, cleared on reboot)
-        let short_session_id = crate::session_id_resolve::short_session_id(&session_id);
-        let session_socket_dir = if workspace_dir.is_some() {
-            let runtime_base = get_runtime_dir();
-            let dir = runtime_base.join("ah-sess").join(short_session_id);
-            let _ = std::fs::create_dir_all(&dir);
-            dir
-        } else {
-            PathBuf::from("/tmp/agent-harbor-sessions")
-        };
+        // The session's terminal executions serve their follower sockets in
+        // the directory `ah session attach|view` and the daemon's socket
+        // resolver discover them in (`session_cmd::local_session_socket_dir`:
+        // `$XDG_RUNTIME_DIR/ah-sess/<short-id>/`, else a per-user directory
+        // under `/tmp`, short enough for the 104-byte `sun_path` of macOS).
+        // It is created private to this user; a directory that cannot be is
+        // reported, and the terminal executions fail to start with that error
+        // rather than create sockets where another account could reach them.
+        let session_socket_dir =
+            match crate::session_cmd::ensure_local_session_socket_dir(&session_id) {
+                Ok(dir) => dir,
+                Err(error) => {
+                    let dir = crate::session_cmd::local_session_socket_dir(&session_id);
+                    warn!(
+                        session_id = %session_id,
+                        dir = %dir.display(),
+                        error = %error,
+                        "cannot create the session's socket directory; its terminal \
+                         executions will fail to start"
+                    );
+                    dir
+                }
+            };
 
         // Create unified session entry
         let entry = UnifiedSessionEntry::builder(&session_id)
@@ -724,12 +829,6 @@ impl SessionEntry {
 
     async fn get_state(&self) -> SessionState {
         self.entry.state().await
-    }
-
-    /// Check if the agent is using a different sessionId than ours
-    /// Returns the agent's session ID if it differs from our session ID
-    async fn get_agent_session_id(&self) -> Option<String> {
-        self.entry.get_agent_session_id().await
     }
 
     async fn set_state(&self, new_state: SessionState) -> Result<()> {
@@ -1328,10 +1427,10 @@ fn build_server_tls_from_shared_issuer_inner(
         extra_sans.as_deref(),
     );
 
-    // 30-day TTL: dev-mode certs are short-lived enough to discourage
-    // production reuse but long enough not to expire across a typical
-    // dev session.
-    let ttl_secs: i64 = 30 * 24 * 60 * 60;
+    // No expiry (specs/Identity-Lifetimes.md): the leaf is minted at every
+    // start and never re-minted while the hub runs, so a lifetime would strand
+    // every executor of a hub that stays up longer than it.
+    let ttl_secs = i64::MAX;
     let issued = issuer
         .issue_leaf(&spiffe_id, &sans, ttl_secs)
         .context("issue_leaf for fleet QUIC server SVID")?;
@@ -1675,7 +1774,9 @@ pub struct FleetServerIdentityArgs {
     /// Persistent token-signing key file. Bootstrap tokens (and, on an
     /// API-key server without `AH_JWT_SECRET`, exchanged login sessions)
     /// are signed with keys derived from it, so they stay valid across
-    /// restarts. Generated on first start (mode 0600) when absent.
+    /// restarts. Generated on first start (mode 0600) when absent. Without
+    /// this flag, an API-key server uses `token-signing.key` in its state
+    /// directory instead (Self-Hosted-Fleet.md §3.3).
     #[arg(long = "server-token-key")]
     pub server_token_key: Option<PathBuf>,
 
@@ -1692,6 +1793,23 @@ pub struct FleetServerIdentityArgs {
     /// Expected SPIFFE ID for the access point's own SVID (spiffe mode).
     #[arg(long = "server-spiffe-id")]
     pub spiffe_server_id: Option<String>,
+}
+
+/// File name of the token-signing key an API-key hub provisions when
+/// `--server-token-key` is absent (Self-Hosted-Fleet.md §3.3).
+const DEFAULT_TOKEN_SIGNING_KEY_FILE: &str = "token-signing.key";
+
+/// The default token-signing key path: [`DEFAULT_TOKEN_SIGNING_KEY_FILE`] in
+/// the agent-harbor state directory, resolved by the same
+/// `ah_domain_types::ah_state_base_dir` that places the state database
+/// (State-Persistence.md). `$AH_HOME` is honoured, so a test or a relocated
+/// hub keeps its key with its database.
+fn default_token_signing_key_path() -> Result<PathBuf> {
+    let base = ah_domain_types::ah_state_base_dir().context(
+        "no agent-harbor state directory to hold the default token-signing key; set AH_HOME or \
+         pass --server-token-key <PATH>",
+    )?;
+    Ok(base.join(DEFAULT_TOKEN_SIGNING_KEY_FILE))
 }
 
 #[derive(Debug, Clone, Args, Default)]
@@ -1927,12 +2045,13 @@ pub struct AccessPointArgs {
     #[arg(long = "no-access-point-loop", hide = true)]
     pub no_access_point_loop: bool,
 
-    /// Idle-shutdown timer in seconds, forwarded to the unified
-    /// server's accept loop (matches `ah daemon serve --idle-timeout`).
-    /// Hidden — only the auto-daemonization spawner sets this; end
-    /// users hit the 24-hour default.
-    #[arg(long = "idle-timeout", default_value = "86400", hide = true)]
-    pub idle_timeout: u64,
+    /// Idle-shutdown timer in seconds of the per-user daemon
+    /// (`--no-access-point-loop`), overriding `daemon.idle-timeout-secs`
+    /// (matches `ah daemon serve --idle-timeout`; `0` disables idle
+    /// shutdown). Ignored by the full server, which never idles out.
+    /// Hidden — `ah acp --idle-timeout` and tests set it.
+    #[arg(long = "idle-timeout", hide = true)]
+    pub idle_timeout: Option<u64>,
 
     /// Upstream URL the daemon's ACP gateway forwards to when
     /// `--no-access-point-loop` is set (matches
@@ -1945,6 +2064,14 @@ pub struct AccessPointArgs {
     /// the auto-daemonize path or hot upgrade.
     #[arg(long = "daemon-child", hide = true)]
     pub daemon_child: bool,
+
+    /// Internal: set only by the per-user startup service (`ah server
+    /// autostart`). The run-at-startup setting (`daemon.autostart`) is read
+    /// first, and unless it is true the process exits 0 without starting a
+    /// daemon (CLI/server.md § `ah server start`). On-demand spawns and
+    /// hot-upgrade successors never pass it.
+    #[arg(long = "at-startup", hide = true)]
+    pub at_startup: bool,
 
     /// Override the PID file path (test/dev helper). When unset, the
     /// platform-specific default from `ah_server::paths` is used.
@@ -2362,7 +2489,12 @@ impl AccessPointArgs {
             result
         } else {
             // ACP-only mode (backward compatible)
-            self.run_acp_loop(listener, agents, idx, registry, agent_pool).await
+            let result = self.run_acp_loop(listener, agents, idx, registry, agent_pool).await;
+            // Re-import what the adapters refreshed and remove the
+            // projection homes made for them (`specs/ACP.md`
+            // § "Credentials"); a home left behind is reclaimed later.
+            crate::agent::launch_credentials::release_adapter_projections().await;
+            result
         }
     }
 
@@ -2450,7 +2582,7 @@ impl AccessPointArgs {
             recordings_dir: self.recordings_dir.clone(),
             remote_server: self.remote_server.clone(),
             target_tokens_per_sec,
-            idle_timeout_secs: self.idle_timeout,
+            idle_shutdown: self.idle_shutdown_policy(),
             upgrade_from: self.upgrade_from.clone(),
             svid_issuer: shared_svid_issuer,
             executor_presence: shared_executor_presence,
@@ -2570,7 +2702,7 @@ impl AccessPointArgs {
             recordings_dir: self.recordings_dir.clone(),
             remote_server: self.remote_server.clone(),
             target_tokens_per_sec,
-            idle_timeout_secs: self.idle_timeout,
+            idle_shutdown: self.idle_shutdown_policy(),
             upgrade_from: self.upgrade_from.clone(),
             svid_issuer: shared_svid_issuer,
             executor_presence: shared_executor_presence,
@@ -3198,7 +3330,8 @@ impl AccessPointArgs {
     }
 
     /// Load (or, on first start, generate) the persistent token-signing key
-    /// named by `--server-token-key`. `None` without the flag.
+    /// named by `--server-token-key`, or the default one on an API-key hub
+    /// ([`Self::token_signing_key_path`]). `None` when the server has none.
     /// The signer of enrolled executors' recording-upload tokens
     /// (Self-Hosted-Fleet.md §3.5), resolved on first use and then shared by
     /// the fleet gateway and the in-process REST stack.
@@ -3251,12 +3384,58 @@ impl AccessPointArgs {
             .clone()
     }
 
+    /// The token-signing key file this server uses, or `None` when it has none.
+    ///
+    /// An explicit `--server-token-key` always wins. Without it, an API-key
+    /// hub with no `AH_JWT_SECRET` uses [`default_token_signing_key_path`], so
+    /// its exchanged sessions are signed with a key that survives restarts
+    /// (Self-Hosted-Fleet.md §3.3). A hub with no API-key authentication gets
+    /// no file. The executor gateway never provisions the default: it never
+    /// generates identity material.
+    fn token_signing_key_path(&self) -> Result<Option<PathBuf>> {
+        if let Some(path) = self.fleet_identity.server_token_key.clone() {
+            return Ok(Some(path));
+        }
+        if self.fleet_identity.require_existing_identity
+            || crate::daemon::runtime::nonempty_env("AH_JWT_SECRET").is_some()
+            || !crate::daemon::runtime::api_key_auth_configured_from_env()
+        {
+            return Ok(None);
+        }
+        default_token_signing_key_path().map(Some)
+    }
+
+    /// Whether this process idles out (Auto-Daemonization.md §_Activity and
+    /// idle shutdown_).
+    ///
+    /// The per-user daemon (`--no-access-point-loop`) does, after
+    /// `--idle-timeout` or `daemon.idle-timeout-secs`, with or without
+    /// `--fleet-listen` (the VM-session path adds it); a tracked executor on
+    /// its fleet listener holds it up instead. Only the full server, the fleet
+    /// access point, never idles out, and an `--idle-timeout` given to it is
+    /// reported as ignored rather than silently dropped.
+    fn idle_shutdown_policy(&self) -> crate::daemon::idle::IdleShutdownPolicy {
+        if self.no_access_point_loop {
+            return crate::daemon::idle::IdleShutdownPolicy::PerUserDaemon {
+                timeout_override_secs: self.idle_timeout,
+            };
+        }
+        if let Some(secs) = self.idle_timeout {
+            warn!(
+                idle_timeout_secs = secs,
+                "--idle-timeout is ignored without --no-access-point-loop: the full server \
+                 never idles out"
+            );
+        }
+        crate::daemon::idle::IdleShutdownPolicy::Never
+    }
+
     async fn load_token_signing_key(
         &self,
     ) -> Result<Option<Arc<ah_rest_server::enrollment::persistent::TokenSigningKey>>> {
         use ah_rest_server::enrollment::persistent::{MaterialOrigin, TokenSigningKey};
 
-        let Some(path) = self.fleet_identity.server_token_key.clone() else {
+        let Some(path) = self.token_signing_key_path()? else {
             return Ok(None);
         };
         let policy = self.fleet_identity.generation_policy();
@@ -3265,7 +3444,14 @@ impl AccessPointArgs {
             move || TokenSigningKey::load_or_generate(&path, policy)
         })
         .await
-        .context("join token-signing key loader")??;
+        .context("join token-signing key loader")?
+        .with_context(|| {
+            format!(
+                "token-signing key {} could not be loaded or generated; pass \
+                 --server-token-key <PATH> to use another file",
+                path.display()
+            )
+        })?;
         if origin == MaterialOrigin::Generated {
             info!(path = %path.display(), "generated a persistent token-signing key (first start)");
         } else {
@@ -4081,40 +4267,67 @@ async fn deliver_svid_refusal(send: &mut quinn::SendStream, org_id: &str) {
     let _ = tokio::time::timeout(SVID_REFUSAL_ACK_TIMEOUT, send.stopped()).await;
 }
 
-/// Refuse a presented SVID the issuance store knows is no longer active, on
-/// **every** database backend.
+/// What the issuance store says about the SVID a connection presented.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveSvid {
+    /// The organization the SVID authorizes: its issuance row's tenant on
+    /// PostgreSQL, the local fleet's tenant otherwise.
+    pub tenant: String,
+    /// Executor-Enrollment §3.1.1: the session a session-scoped identity (a
+    /// per-session VM's) serves. Such a connection is delivered nothing but
+    /// that session's work. `None` for an executor of the fleet, and for a
+    /// serial the local store does not know.
+    pub session: Option<ah_local_db::SvidSessionScope>,
+}
+
+/// Check the SVID a connection presents (or, after a renewal, answers for)
+/// against the issuance store, and resolve the organization it authorizes.
 ///
-/// Fleet Connect M3. [`authoritative_executor_tenant`] already rejects a revoked
-/// serial, but only on PostgreSQL, because it is also the function that resolves
-/// the *tenant* and the SQLite/no-database modes deliberately keep the
-/// single-fleet tenant fallback. That left revocation unenforced on exactly the
-/// deployments a workstation runs: `revoke_executor`'s promise that "future QUIC
-/// reconnects fail the authoritative SVID lookup" held on hosted PostgreSQL and
-/// nowhere else, and §6.7.1's "the reaped executor's SVID is revoked so a stale
+/// Liveness is checked on **every** database backend (Fleet Connect M3): a
+/// serial the store knows must be unrevoked, unexpired and bound to the
+/// certificate's own `vm_id`. Before this was split from the tenant question,
+/// revocation held only on hosted PostgreSQL: `revoke_executor`'s promise that
+/// "future QUIC reconnects fail the authoritative SVID lookup" held nowhere
+/// else, and §6.7.1's "the reaped executor's SVID is revoked so a stale
 /// process resurfacing on the original host can't re-attach as the same
-/// identity" was a claim with nothing behind it.
+/// identity" had nothing behind it.
 ///
-/// Splitting the liveness question out of the tenant question fixes that without
-/// disturbing the fallback: a serial the store has never heard of is left alone
-/// (local development and the pre-enrollment test fixtures mint their own
-/// material and register nothing), while a serial the store *does* know must be
-/// unrevoked, unexpired, and bound to the certificate's own `vm_id`.
-async fn ensure_presented_svid_is_active(
+/// The tenant: hosted gateways use PostgreSQL as the authority and also
+/// reject an unknown serial or one whose SPIFFE id differs from the
+/// certificate's. SQLite and database-less modes keep the single-fleet tenant
+/// fallback for local development and workstation tests: a serial the store
+/// has never heard of is left alone there (development certificates and the
+/// pre-enrollment fixtures register nothing; the mTLS chain check already
+/// ran).
+///
+/// The gateway calls this at `Hello`, and again on the live connection
+/// ([`recheck_live_identity`]).
+pub async fn check_presented_svid(
     database: Option<&Database>,
     cert: &ExecutorCertIdentity,
-) -> Result<()> {
+    local_fallback_tenant: &str,
+) -> Result<LiveSvid> {
     let Some(database) = database else {
-        return Ok(());
+        return Ok(LiveSvid {
+            tenant: local_fallback_tenant.to_string(),
+            session: None,
+        });
     };
+    let hosted = database.backend() == DatabaseBackend::Postgres;
     let row = ah_local_db::IssuedSvidStore::new(database.pool())
         .get_by_serial(&cert.serial_hex)
         .await
         .context("look up presented executor SVID serial")?;
-    // Not a serial this server issued: the identity provider is out of band
-    // (dev certs, fixtures). The mTLS chain check already ran; nothing here can
-    // add to it.
     let Some(row) = row else {
-        return Ok(());
+        anyhow::ensure!(
+            !hosted,
+            "executor SVID serial {} is not registered",
+            cert.serial_hex
+        );
+        return Ok(LiveSvid {
+            tenant: local_fallback_tenant.to_string(),
+            session: None,
+        });
     };
     anyhow::ensure!(row.revoked_at.is_none(), "executor SVID has been revoked");
     anyhow::ensure!(
@@ -4124,48 +4337,151 @@ async fn ensure_presented_svid_is_active(
     anyhow::ensure!(
         row.vm_id == cert.vm_id,
         "executor SVID issuance vm_id does not match certificate"
+    );
+    if hosted {
+        anyhow::ensure!(
+            row.spiffe_id == cert.spiffe_id,
+            "executor SVID issuance SPIFFE ID does not match certificate"
+        );
+    }
+    Ok(LiveSvid {
+        tenant: if hosted {
+            row.tenant
+        } else {
+            local_fallback_tenant.to_string()
+        },
+        session: row.session,
+    })
+}
+
+/// Re-check, on a live connection, the SVID it answers for
+/// (Executor-Enrollment §3.1.1, "A live connection follows its SVID"): it must
+/// still pass [`check_presented_svid`] and still authorize the organization
+/// and the session scope the connection was admitted with. The gateway runs
+/// it with its lease renewal and before it releases anything on the
+/// connection: a credential grant, a recording-upload or session-import
+/// token. The command dispatcher re-checks the lease's bound serial before
+/// every command it delivers (`command_dispatch_worker`).
+pub async fn recheck_live_identity(
+    database: Option<&Database>,
+    cert: &ExecutorCertIdentity,
+    tenant: &str,
+    session: Option<&ah_local_db::SvidSessionScope>,
+) -> Result<()> {
+    let live = check_presented_svid(database, cert, tenant).await?;
+    anyhow::ensure!(
+        live.tenant == tenant,
+        "executor SVID now authorizes another organization"
+    );
+    anyhow::ensure!(
+        live.session.as_ref() == session,
+        "executor SVID's session scope changed"
     );
     Ok(())
 }
 
-/// Resolve the tenant authorized by the exact presented SVID issuance row.
-///
-/// Hosted gateways use PostgreSQL as the authority and reject unknown,
-/// revoked, expired, or identity-mismatched serials. SQLite/no-database modes
-/// retain the single-fleet tenant fallback for local development and existing
-/// workstation tests; their revocation enforcement is
-/// [`ensure_presented_svid_is_active`], which runs first and on every backend.
-async fn authoritative_executor_tenant(
-    database: Option<&Database>,
-    cert: &ExecutorCertIdentity,
-    local_fallback_tenant: &str,
-) -> Result<String> {
-    let Some(database) = database else {
-        return Ok(local_fallback_tenant.to_string());
-    };
-    if database.backend() != DatabaseBackend::Postgres {
-        return Ok(local_fallback_tenant.to_string());
-    }
+/// Close an executor's connection because the SVID it answers for is no
+/// longer active, with the close code and reason that say so
+/// ([`ah_connectivity::control_messages::SVID_NOT_ACTIVE_CLOSE_CODE`]).
+/// Closing, not just leaving the connection's control loop, is what ends
+/// every stream on it at once: a delivery task still holding the connection
+/// (a long-running `ExecuteAgent`) would otherwise keep it open.
+pub fn close_for_inactive_svid(connection: &quinn::Connection) {
+    connection.close(
+        quinn::VarInt::from_u32(ah_connectivity::control_messages::SVID_NOT_ACTIVE_CLOSE_CODE),
+        ah_connectivity::control_messages::HELLO_ACK_SVID_NOT_ACTIVE.as_bytes(),
+    );
+}
 
+/// Adopt `renewed_serial` as the SVID a live connection answers for, after
+/// the executor renewed it (`ControlMessage::SvidRenewed`; Executor-Enrollment
+/// §3.1.1). The serial must be an issuance the store knows, on every backend
+/// (an unknown one would escape every later re-check), of the same executor
+/// id and SPIFFE id, live, of the same organization and session scope; and
+/// the lease this gateway holds is rebound to it, so placement reads the
+/// renewed SVID. Returns the identity to re-check from now on.
+async fn adopt_renewed_svid(
+    database: Option<&Database>,
+    gateway_claim: Option<&(Arc<Database>, String, i64)>,
+    cert: &ExecutorCertIdentity,
+    tenant: &str,
+    session: Option<&ah_local_db::SvidSessionScope>,
+    renewed_serial: &str,
+) -> Result<ExecutorCertIdentity> {
+    let database = database.context("this gateway keeps no issuance store")?;
+    let (lease_db, node_id, epoch) =
+        gateway_claim.context("this gateway holds no lease for the connection")?;
+    anyhow::ensure!(
+        !renewed_serial.is_empty()
+            && renewed_serial.len() <= 64
+            && renewed_serial
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+        "the renewed serial is not a lowercase hex serial"
+    );
     let row = ah_local_db::IssuedSvidStore::new(database.pool())
-        .get_by_serial(&cert.serial_hex)
+        .get_by_serial(renewed_serial)
         .await
-        .context("look up presented executor SVID serial")?
-        .with_context(|| format!("executor SVID serial {} is not registered", cert.serial_hex))?;
-    anyhow::ensure!(row.revoked_at.is_none(), "executor SVID has been revoked");
+        .context("look up the renewed executor SVID serial")?
+        .context("the renewed serial is not an issuance this deployment knows")?;
     anyhow::ensure!(
-        row.expires_at > Utc::now().timestamp(),
-        "executor SVID issuance row has expired"
+        row.vm_id == cert.vm_id && row.spiffe_id == cert.spiffe_id,
+        "the renewed serial is another executor's"
     );
+    let mut renewed = cert.clone();
+    renewed.serial_hex = renewed_serial.to_string();
+    recheck_live_identity(Some(database), &renewed, tenant, session).await?;
+    let rebound = ah_local_db::ExecutorGatewayStore::new(lease_db.pool())
+        .rebind_serial(
+            ah_local_db::DEFAULT_CELL_ID,
+            &cert.vm_id,
+            tenant,
+            node_id,
+            *epoch,
+            renewed_serial,
+        )
+        .await
+        .context("rebind the executor-gateway lease to the renewed SVID")?;
     anyhow::ensure!(
-        row.vm_id == cert.vm_id,
-        "executor SVID issuance vm_id does not match certificate"
+        rebound,
+        "this gateway no longer holds the connection's lease"
     );
-    anyhow::ensure!(
-        row.spiffe_id == cert.spiffe_id,
-        "executor SVID issuance SPIFFE ID does not match certificate"
-    );
-    Ok(row.tenant)
+    Ok(renewed)
+}
+
+/// Whether a session-scoped connection may redeem the credential grant of
+/// `command_id`: the command must be one delivered to this executor of this
+/// organization, for the connection's own session (Executor-Enrollment
+/// §3.1.1). Read on the gateway's own login from the durable command.
+async fn command_is_for_session(
+    database: Option<&Database>,
+    executor_id: &str,
+    org_id: &str,
+    command_id: &str,
+    session: &ah_local_db::SvidSessionScope,
+) -> bool {
+    let Some(database) = database else {
+        return false;
+    };
+    match ah_local_db::CommandStore::new(database.pool())
+        .delivery_of(command_id, executor_id, org_id)
+        .await
+    {
+        Ok(Some((verb, payload))) => {
+            crate::agent::command_dispatch_worker::request_of(&verb, payload.as_deref())
+                .is_some_and(|request| request.session_id() == Some(session.session_id.as_str()))
+        }
+        Ok(None) => false,
+        Err(error) => {
+            warn!(
+                executor_id = %executor_id,
+                command_id = %command_id,
+                error = %error,
+                "could not read the command a credential redemption names"
+            );
+            false
+        }
+    }
 }
 
 /// The gateway-wide state every executor connection is served against.
@@ -4493,7 +4809,7 @@ pub async fn handle_executor_connection(
     // executor_id. Fail closed: no/invalid cert, absent/malformed SAN,
     // or a mismatch all reject the connection before it touches the
     // ExecutorRegistry / presence registry / feature store.
-    let cert_identity = match executor_identity_from_peer_cert(&connection) {
+    let mut cert_identity = match executor_identity_from_peer_cert(&connection) {
         Ok(identity) => identity,
         Err(err) => {
             warn!(
@@ -4533,41 +4849,24 @@ pub async fn handle_executor_connection(
     }
 
     // Fleet Connect M3: liveness of the presented identity, on every backend,
-    // before the tenant is resolved. The refusal message is the shared
+    // and the tenant it authorizes. The refusal message is the shared
     // `HELLO_ACK_SVID_NOT_ACTIVE` marker, which is what lets the executor tell
     // "re-run the mint" from "retry with what you have" (§2.4.1 long absence).
-    if let Err(err) = ensure_presented_svid_is_active(database.as_deref(), &cert_identity).await {
-        warn!(
-            remote = %remote_addr,
-            executor_id = %hello_data.executor_id,
-            serial = %cert_identity.serial_hex,
-            error = %err,
-            "rejecting executor connection: SVID is not active in the issuance store"
-        );
-        deliver_svid_refusal(&mut send, &hello_data.authz_context.org_id).await;
-        return Err(err);
-    }
-
-    let authoritative_tenant_id = match authoritative_executor_tenant(
-        database.as_deref(),
-        &cert_identity,
-        expected_tenant_id,
-    )
-    .await
-    {
-        Ok(org_id) => org_id,
-        Err(err) => {
-            warn!(
-                remote = %remote_addr,
-                executor_id = %hello_data.executor_id,
-                serial = %cert_identity.serial_hex,
-                error = %err,
-                "rejecting executor connection: SVID is not active in the hosted issuance store"
-            );
-            deliver_svid_refusal(&mut send, &hello_data.authz_context.org_id).await;
-            return Err(err);
-        }
-    };
+    let (authoritative_tenant_id, bound_session) =
+        match check_presented_svid(database.as_deref(), &cert_identity, expected_tenant_id).await {
+            Ok(live) => (live.tenant, live.session),
+            Err(err) => {
+                warn!(
+                    remote = %remote_addr,
+                    executor_id = %hello_data.executor_id,
+                    serial = %cert_identity.serial_hex,
+                    error = %err,
+                    "rejecting executor connection: SVID is not active in the issuance store"
+                );
+                deliver_svid_refusal(&mut send, &hello_data.authz_context.org_id).await;
+                return Err(err);
+            }
+        };
 
     // Validate org_id (additional guard; the cert SAN is the primary
     // authority for *identity*, while the expected-tenant check binds the
@@ -4725,6 +5024,16 @@ pub async fn handle_executor_connection(
 
     // Add executor to registry
     registry.add(executor).await;
+    // Logged only now: the gateway holds the executor's ownership claim and has
+    // answered its Hello, so a connection refused above is never reported as
+    // accepted (specs/Fleet-Observability.md § 3.4).
+    info!(
+        event = "executor_accepted",
+        executor_id = %executor_id,
+        remote = %remote_addr,
+        org_id = %authoritative_tenant_id,
+        "the gateway accepted an executor connection"
+    );
 
     // And make it placeable. Fleet assignment resolves
     // `fleet.required_hosts` against the REST host registry, so an executor
@@ -4850,6 +5159,7 @@ pub async fn handle_executor_connection(
     // M8.e: when this connection last asked its executor to re-announce its
     // features (`None`: no request is outstanding).
     let mut reannounce_requested_at: Option<Instant> = None;
+    let mut heartbeat_rejections = HeartbeatRejections::default();
     loop {
         tokio::select! {
             biased;
@@ -4861,22 +5171,31 @@ pub async fn handle_executor_connection(
                 break;
             }
             _ = gateway_renewal.tick() => {
-                if let Some((db, node_id, epoch)) = gateway_claim.as_ref() {
-                    if let Err(err) = authoritative_executor_tenant(
-                        Some(db.as_ref()),
+                // Executor-Enrollment §3.1.1: the live connection follows its
+                // SVID, on every backend that keeps an issuance store.
+                if database.is_some() {
+                    if let Err(err) = recheck_live_identity(
+                        database.as_deref(),
                         &cert_identity,
                         &authoritative_tenant_id,
+                        bound_session.as_ref(),
                     )
                     .await
                     {
                         warn!(
+                            target: "ah_audit",
+                            event = "executor_connection_closed_svid_inactive",
                             executor_id = %executor_id,
+                            org_id = %authoritative_tenant_id,
                             serial = %cert_identity.serial_hex,
                             error = %err,
                             "executor SVID is no longer active; closing connection fail-closed"
                         );
+                        close_for_inactive_svid(&connection);
                         break;
                     }
+                }
+                if let Some((db, node_id, epoch)) = gateway_claim.as_ref() {
                     let store = ah_local_db::ExecutorGatewayStore::new(db.pool());
                     match store
                         .renew(
@@ -4953,9 +5272,62 @@ pub async fn handle_executor_connection(
                         // Read until EOF (one-shot per stream) and
                         // dispatch. The access point's only reply on such a
                         // stream is a heartbeat's FeaturesReannounceRequest.
-                        match read_control_message(&mut bi_recv).await {
+                        let message = read_control_message(&mut bi_recv).await;
+                        // Executor-Enrollment §3.1.1: nothing is released on a
+                        // connection whose SVID is no longer active. Checked
+                        // again here, not only with the lease renewal, so a
+                        // revocation takes effect before the next grant or
+                        // token rather than up to one renewal later.
+                        if let Ok(
+                            ControlMessage::RedeemCredentials(_)
+                            | ControlMessage::IssueRecordingUploadToken(_)
+                            | ControlMessage::IssueSessionImportToken(_),
+                        ) = &message
+                        {
+                            if let Err(err) = recheck_live_identity(
+                                database.as_deref(),
+                                &cert_identity,
+                                &authoritative_tenant_id,
+                                bound_session.as_ref(),
+                            )
+                            .await
+                            {
+                                warn!(
+                                    target: "ah_audit",
+                                    event = "executor_connection_closed_svid_inactive",
+                                    executor_id = %executor_id,
+                                    org_id = %authoritative_tenant_id,
+                                    serial = %cert_identity.serial_hex,
+                                    error = %err,
+                                    "refused a request on a connection whose SVID is no longer \
+                                     active; closing connection fail-closed"
+                                );
+                                let refusal = match &message {
+                                    Ok(ControlMessage::RedeemCredentials(_)) => {
+                                        ControlMessage::CredentialRedemptionRefused(
+                                            ah_connectivity::control_messages::CredentialRedemptionRefused {
+                                                code: ah_executor_control_proto::CREDENTIALS_REFUSED_CODE
+                                                    .to_string(),
+                                                message: None,
+                                            },
+                                        )
+                                    }
+                                    _ => ControlMessage::RecordingUploadTokenRefused(
+                                        ah_connectivity::control_messages::RecordingUploadTokenRefused {
+                                            code: RECORDING_UPLOAD_REFUSED_CODE.to_string(),
+                                        },
+                                    ),
+                                };
+                                let _ = send_control_message(&mut bi_send, &refusal).await;
+                                close_for_inactive_svid(&connection);
+                                break;
+                            }
+                        }
+                        match message {
                             Ok(ControlMessage::Heartbeat(hb)) => {
-                                if hb.validate_tenant(&authoritative_tenant_id).is_ok() {
+                                let tenant_check = hb.validate_tenant(&authoritative_tenant_id);
+                                heartbeat_rejections.observe(&executor_id, tenant_check.as_ref().err());
+                                if tenant_check.is_ok() {
                                     if let Some(exec_lock) = registry
                                         .get_in(&executor_id, &authoritative_tenant_id)
                                         .await
@@ -5048,14 +5420,48 @@ pub async fn handle_executor_connection(
                             // connection's SVID-proven executor and
                             // organization.
                             Ok(ControlMessage::RedeemCredentials(redeem)) => {
-                                let answer = redeem_executor_credentials(
-                                    database.as_deref(),
-                                    credential_key.as_ref(),
-                                    &executor_id,
-                                    &authoritative_tenant_id,
-                                    &redeem,
-                                )
-                                .await;
+                                // A session-scoped identity redeems only its own
+                                // session's credentials (§3.1.1).
+                                let in_scope = match bound_session.as_ref() {
+                                    None => true,
+                                    Some(session) => {
+                                        command_is_for_session(
+                                            database.as_deref(),
+                                            &executor_id,
+                                            &authoritative_tenant_id,
+                                            &redeem.command_id,
+                                            session,
+                                        )
+                                        .await
+                                    }
+                                };
+                                let answer = if in_scope {
+                                    redeem_executor_credentials(
+                                        database.as_deref(),
+                                        credential_key.as_ref(),
+                                        &executor_id,
+                                        &authoritative_tenant_id,
+                                        &redeem,
+                                    )
+                                    .await
+                                } else {
+                                    warn!(
+                                        target: "ah_audit",
+                                        event = "executor_credential_redemption_refused",
+                                        executor_id = %executor_id,
+                                        org_id = %authoritative_tenant_id,
+                                        command_id = %redeem.command_id,
+                                        reason = "the command is not for the session this identity is bound to",
+                                        "refused an executor's credential redemption"
+                                    );
+                                    ControlMessage::CredentialRedemptionRefused(
+                                        ah_connectivity::control_messages::CredentialRedemptionRefused {
+                                            code: ah_executor_control_proto::CREDENTIALS_REFUSED_CODE
+                                                .to_string(),
+                                            message: None,
+                                        },
+                                    )
+                                };
                                 if let Err(err) = send_control_message(&mut bi_send, &answer).await
                                 {
                                     warn!(
@@ -5071,14 +5477,36 @@ pub async fn handle_executor_connection(
                             // bound to this connection's SVID-proven executor
                             // and organization.
                             Ok(ControlMessage::IssueRecordingUploadToken(ask)) => {
-                                let answer = issue_recording_upload_token(
-                                    database.as_deref(),
-                                    recording_upload_tokens.as_ref(),
-                                    &executor_id,
-                                    &authoritative_tenant_id,
-                                    &ask,
-                                )
-                                .await;
+                                // A session-scoped identity gets only its own
+                                // session's recording token (§3.1.1).
+                                let answer = if bound_session
+                                    .as_ref()
+                                    .is_some_and(|session| session.session_id != ask.session_id)
+                                {
+                                    warn!(
+                                        target: "ah_audit",
+                                        event = "recording_upload_token_refused",
+                                        executor_id = %executor_id,
+                                        org_id = %authoritative_tenant_id,
+                                        session_id = %ask.session_id,
+                                        reason = "another session than the one this identity is bound to",
+                                        "refused an executor's recording-upload token"
+                                    );
+                                    ControlMessage::RecordingUploadTokenRefused(
+                                        ah_connectivity::control_messages::RecordingUploadTokenRefused {
+                                            code: RECORDING_UPLOAD_REFUSED_CODE.to_string(),
+                                        },
+                                    )
+                                } else {
+                                    issue_recording_upload_token(
+                                        database.as_deref(),
+                                        recording_upload_tokens.as_ref(),
+                                        &executor_id,
+                                        &authoritative_tenant_id,
+                                        &ask,
+                                    )
+                                    .await
+                                };
                                 if let Err(err) = send_control_message(&mut bi_send, &answer).await
                                 {
                                     warn!(
@@ -5094,14 +5522,32 @@ pub async fn handle_executor_connection(
                             // bound to this connection's SVID-proven executor,
                             // organization and owner.
                             Ok(ControlMessage::IssueSessionImportToken(_)) => {
-                                let answer = issue_session_import_token(
-                                    database.as_deref(),
-                                    recording_upload_tokens.as_ref(),
-                                    &executor_id,
-                                    &authoritative_tenant_id,
-                                    &cert_identity.serial_hex,
-                                )
-                                .await;
+                                // A per-session VM imports nothing: it serves
+                                // one placed session (§3.1.1).
+                                let answer = if bound_session.is_some() {
+                                    warn!(
+                                        target: "ah_audit",
+                                        event = "session_import_token_refused",
+                                        executor_id = %executor_id,
+                                        org_id = %authoritative_tenant_id,
+                                        reason = "a session-scoped identity imports no sessions",
+                                        "refused an executor's session-import token"
+                                    );
+                                    ControlMessage::RecordingUploadTokenRefused(
+                                        ah_connectivity::control_messages::RecordingUploadTokenRefused {
+                                            code: RECORDING_UPLOAD_REFUSED_CODE.to_string(),
+                                        },
+                                    )
+                                } else {
+                                    issue_session_import_token(
+                                        database.as_deref(),
+                                        recording_upload_tokens.as_ref(),
+                                        &executor_id,
+                                        &authoritative_tenant_id,
+                                        &cert_identity.serial_hex,
+                                    )
+                                    .await
+                                };
                                 if let Err(err) = send_control_message(&mut bi_send, &answer).await
                                 {
                                     warn!(
@@ -5138,6 +5584,63 @@ pub async fn handle_executor_connection(
                                         executor_id = %executor_id,
                                         error = %err,
                                         "Failed to answer an account-limit report"
+                                    );
+                                }
+                            }
+                            // Executor-Enrollment §3.1.1: the executor renewed its
+                            // SVID and now answers for the renewed serial.
+                            Ok(ControlMessage::SvidRenewed(renewed)) => {
+                                let answer = match adopt_renewed_svid(
+                                    database.as_deref(),
+                                    gateway_claim.as_ref(),
+                                    &cert_identity,
+                                    &authoritative_tenant_id,
+                                    bound_session.as_ref(),
+                                    &renewed.serial_hex,
+                                )
+                                .await
+                                {
+                                    Ok(adopted) => {
+                                        info!(
+                                            target: "ah_audit",
+                                            event = "executor_svid_renewal_adopted",
+                                            executor_id = %executor_id,
+                                            org_id = %authoritative_tenant_id,
+                                            serial = %cert_identity.serial_hex,
+                                            renewed_serial = %adopted.serial_hex,
+                                            "the live connection now answers for the renewed SVID"
+                                        );
+                                        cert_identity = adopted;
+                                        ControlMessage::SvidRenewalAccepted(
+                                            ah_connectivity::control_messages::SvidRenewalAccepted {},
+                                        )
+                                    }
+                                    Err(err) => {
+                                        warn!(
+                                            target: "ah_audit",
+                                            event = "executor_svid_renewal_refused",
+                                            executor_id = %executor_id,
+                                            org_id = %authoritative_tenant_id,
+                                            serial = %cert_identity.serial_hex,
+                                            renewed_serial = %renewed.serial_hex,
+                                            error = %format!("{err:#}"),
+                                            "refused to adopt a renewed SVID; the connection keeps its \
+                                             current one"
+                                        );
+                                        ControlMessage::SvidRenewalRefused(
+                                            ah_connectivity::control_messages::SvidRenewalRefused {
+                                                code: ah_connectivity::control_messages::SVID_RENEWED_REFUSED_CODE
+                                                    .to_string(),
+                                            },
+                                        )
+                                    }
+                                };
+                                if let Err(err) = send_control_message(&mut bi_send, &answer).await
+                                {
+                                    warn!(
+                                        executor_id = %executor_id,
+                                        error = %err,
+                                        "Failed to answer a renewed SVID"
                                     );
                                 }
                             }
@@ -5804,6 +6307,12 @@ async fn create_new_session(
     // chain fails would silently discard the requested isolation boundary.
     let mut workspace_dir: Option<PathBuf> = None;
     let mut workspace_cleanup: Option<WorkspaceCleanupArgs> = None;
+    // The directory the client named, whose governed repositories' LLM
+    // policy narrows the session's account (`specs/ACP.md` § "Credentials").
+    let requested_cwd = session_params_readonly
+        .and_then(|p| p.get("cwd"))
+        .and_then(|v| v.as_str())
+        .map(PathBuf::from);
     if let Some(cwd) = session_params_readonly.and_then(|p| p.get("cwd")).and_then(|v| v.as_str()) {
         let cwd_path = PathBuf::from(cwd);
         let prepared = require_access_point_workspace(
@@ -5829,12 +6338,15 @@ async fn create_new_session(
         }
     }
 
-    // Generate a unique session ID to prevent collisions with pooled agents
-    // Some agents (like mock-agent with fixed scenarios) may return the same sessionId,
-    // so we inject a unique one via meta. The agent should use this sessionId for routing.
+    // The client-facing session id: unique across every pooled adapter, which
+    // the adapter's own ids need not be (`mock-agent` with a fixed scenario
+    // returns the same one every time).
     let generated_session_id = uuid::Uuid::new_v4().to_string();
 
-    // Inject sessionId into session/new _meta field (required by multi-session agents)
+    // Offer the adapter that id in `_meta.sessionId`. An adapter may adopt it
+    // (`mock-agent` does) or choose its own, as ACP lets it
+    // (`claude-agent-acp` does); either way the access point maps the
+    // adapter's id to this one (`specs/ACP.md` § "Session ids").
     // Note: The schema uses "_meta" as the JSON field name (serde rename from "meta")
     if let Some(params_obj) = session_msg.get_mut("params").and_then(|v| v.as_object_mut()) {
         // Add _meta with sessionId if not present
@@ -5844,14 +6356,32 @@ async fn create_new_session(
         }
     }
 
-    // Get or spawn agent from pool
+    // Select the session's account, then get or spawn the adapter of that
+    // account from the pool (`specs/ACP.md` § "Credentials").
     let agent_process = match agent_pool
-        .get_or_spawn(chosen_agent, &init_params, &registry)
+        .get_or_spawn(
+            chosen_agent,
+            &init_params,
+            &registry,
+            requested_cwd.as_deref(),
+            &generated_session_id,
+        )
         .await
         .context("get or spawn agent from pool")
     {
         Ok(agent_process) => agent_process,
         Err(error) => {
+            // The client is told why its session was not created; no adapter
+            // was started for it.
+            if let Err(send_error) = send_session_failure(
+                &mut client_writer,
+                session_msg.get("id").cloned(),
+                &format!("{error:#}"),
+            )
+            .await
+            {
+                warn!(error = %send_error, "could not report a failed session/new to the client");
+            }
             let cleanup = cleanup_access_point_workspace(workspace_cleanup.take()).await;
             return combine_access_point_failure_and_cleanup(error, cleanup);
         }
@@ -5863,15 +6393,15 @@ async fn create_new_session(
     // IMPORTANT: Register the session entry BEFORE sending session/new to the agent.
     // The agent may send notifications (historical updates) during new_session processing,
     // so the session must be registered before those notifications arrive.
-    // We set agent_session_id to None initially; it will typically remain None since
-    // we inject our sessionId into the request meta and the agent should use it.
+    // The adapter's own session id is not known until it answers; the
+    // adapter's map (`AgentProcess::session_ids`), not the entry, holds it.
     let session_entry = SessionEntry::new(
         new_session_id.clone(),
         agent_process.clone(),
         chosen_agent.clone(),
         workspace_dir.clone(),
         workspace_cleanup.take(),
-        None, // agent_session_id - will be None since we inject sessionId via meta
+        None, // the adapter's id lives in the adapter's map
     );
 
     registry.insert(new_session_id.clone(), session_entry).await;
@@ -5892,6 +6422,8 @@ async fn create_new_session(
     // This prevents collisions when multiple connections send requests with the same ID
     let internal_request_id =
         agent_process.register_pending_request(session_id.clone(), response_tx).await;
+    // The router learns the adapter's own id from this request's answer.
+    agent_process.expect_session_new(&internal_request_id, &new_session_id);
 
     debug!(
         session_id = %new_session_id,
@@ -5962,7 +6494,8 @@ async fn create_new_session(
 
     // Apply model prefix rewriting and workspace metadata to the response
     if let Some(result) = response_val.get_mut("result") {
-        // Ensure the sessionId in the response matches what we're using
+        // The client knows the session by the access point's id, whatever
+        // id the adapter chose.
         if let Some(obj) = result.as_object_mut() {
             obj.insert("sessionId".to_string(), json!(new_session_id));
         }
@@ -5992,49 +6525,8 @@ async fn create_new_session(
     }
 
     // Bridge client messages to agent
-    let client_to_agent = async {
-        let agent_process = session_entry.agent_process.clone();
-        let session_entry = session_entry.clone();
-        let session_id_for_routing = new_session_id.clone();
-        let mut reader = client_reader;
-        while let Some(line) = reader.next().await {
-            let line = line?;
-            session_entry.update_activity().await;
-
-            // Parse message and handle bidirectional request ID rewriting using MessageRewriter
-            let mut rewritten_line = line.clone();
-            if let Ok(mut val) = serde_json::from_str::<Value>(&line) {
-                let rewriter_arc = session_entry.entry.rewriter();
-                let mut rewriter = rewriter_arc.lock().await;
-
-                // Check if this is a client request that needs ID rewriting
-                if let Some(uuid) = rewriter.rewrite_client_request(&mut val) {
-                    // Also register in agent process for response routing (responses may not have sessionId)
-                    agent_process
-                        .register_request_session(uuid, session_id_for_routing.clone())
-                        .await;
-                    rewritten_line = serde_json::to_string(&val).unwrap_or(line.clone());
-                } else if val.get("id").is_some() && val.get("method").is_none() {
-                    // This is a RESPONSE from client to agent (e.g., permission response)
-                    // Restore original request ID that the agent sent
-                    if let Some(response_id) = val.get("id") {
-                        let original_id = rewriter.try_restore_request_id(response_id);
-                        if original_id != *response_id {
-                            // ID was a UUID that we generated for agent's request, restore it
-                            if let Some(obj) = val.as_object_mut() {
-                                obj.insert("id".to_string(), original_id);
-                                rewritten_line =
-                                    serde_json::to_string(&val).unwrap_or(line.clone());
-                            }
-                        }
-                    }
-                }
-            }
-
-            agent_process.send_message(rewritten_line).await?;
-        }
-        Result::<(), anyhow::Error>::Ok(())
-    };
+    let client_to_agent =
+        forward_client_messages(client_reader, session_entry.clone(), new_session_id.clone());
 
     // Bridge agent messages to client
     let agent_to_client = async {
@@ -6047,6 +6539,61 @@ async fn create_new_session(
 
     let _ = try_join(client_to_agent, agent_to_client).await;
     debug!(session_id = %new_session_id, "client disconnected from session");
+    Ok(())
+}
+
+/// Forward a client's messages on the session `session_id` to its adapter
+/// until the client disconnects.
+///
+/// Each message is rewritten for the shared adapter: a request's id becomes an
+/// internal one (registered so its answer routes back to this session), an
+/// answer to an adapter's request gets back the id the adapter sent, and a
+/// `params.sessionId` names the adapter's own id of the session
+/// (`specs/ACP.md` § "Session ids") — on `session/prompt`, `session/cancel`,
+/// `session/set_mode`, `session/set_model`, `session/set_config_option` and
+/// any other session-scoped method, whichever the client sends.
+async fn forward_client_messages(
+    mut reader: FramedRead<ReadHalf<BoxedIpcStream>, LinesCodec>,
+    session_entry: Arc<SessionEntry>,
+    session_id: String,
+) -> Result<()> {
+    let agent_process = session_entry.agent_process.clone();
+    while let Some(line) = reader.next().await {
+        let line = line?;
+        session_entry.update_activity().await;
+
+        let mut rewritten_line = line.clone();
+        if let Ok(mut val) = serde_json::from_str::<Value>(&line) {
+            let mut changed = agent_process.session_ids().rewrite_to_adapter(&mut val);
+
+            let rewriter_arc = session_entry.entry.rewriter();
+            let mut rewriter = rewriter_arc.lock().await;
+            // Check if this is a client request that needs ID rewriting
+            if let Some(uuid) = rewriter.rewrite_client_request(&mut val) {
+                // Also register in agent process for response routing (responses may not have sessionId)
+                agent_process.register_request_session(uuid, session_id.clone()).await;
+                changed = true;
+            } else if val.get("method").is_none() {
+                // This is a RESPONSE from client to agent (e.g., permission response)
+                // Restore original request ID that the agent sent
+                if let Some(response_id) = val.get("id") {
+                    let original_id = rewriter.try_restore_request_id(response_id);
+                    if original_id != *response_id {
+                        // ID was a UUID that we generated for agent's request, restore it
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.insert("id".to_string(), original_id);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if changed {
+                rewritten_line = serde_json::to_string(&val).unwrap_or(line);
+            }
+        }
+
+        agent_process.send_message(rewritten_line).await?;
+    }
     Ok(())
 }
 
@@ -6144,49 +6691,11 @@ async fn join_existing_session(
     let mut agent_rx = session_entry.agent_broadcast.subscribe();
 
     // Bridge client messages to agent
-    let client_to_agent = async {
-        let agent_process = session_entry.agent_process.clone();
-        let session_entry = session_entry.clone();
-        let session_id_for_routing = target_session_id.to_string();
-        let mut reader = client_reader;
-        while let Some(line) = reader.next().await {
-            let line = line?;
-            session_entry.update_activity().await;
-
-            // Parse message and handle bidirectional request ID rewriting using MessageRewriter
-            let mut rewritten_line = line.clone();
-            if let Ok(mut val) = serde_json::from_str::<Value>(&line) {
-                let rewriter_arc = session_entry.entry.rewriter();
-                let mut rewriter = rewriter_arc.lock().await;
-
-                // Check if this is a client request that needs ID rewriting
-                if let Some(uuid) = rewriter.rewrite_client_request(&mut val) {
-                    // Also register in agent process for response routing (responses may not have sessionId)
-                    agent_process
-                        .register_request_session(uuid, session_id_for_routing.clone())
-                        .await;
-                    rewritten_line = serde_json::to_string(&val).unwrap_or(line.clone());
-                } else if val.get("id").is_some() && val.get("method").is_none() {
-                    // This is a RESPONSE from client to agent (e.g., permission response)
-                    // Restore original request ID that the agent sent
-                    if let Some(response_id) = val.get("id") {
-                        let original_id = rewriter.try_restore_request_id(response_id);
-                        if original_id != *response_id {
-                            // ID was a UUID that we generated for agent's request, restore it
-                            if let Some(obj) = val.as_object_mut() {
-                                obj.insert("id".to_string(), original_id);
-                                rewritten_line =
-                                    serde_json::to_string(&val).unwrap_or(line.clone());
-                            }
-                        }
-                    }
-                }
-            }
-
-            agent_process.send_message(rewritten_line).await?;
-        }
-        Result::<(), anyhow::Error>::Ok(())
-    };
+    let client_to_agent = forward_client_messages(
+        client_reader,
+        session_entry.clone(),
+        target_session_id.to_string(),
+    );
 
     // Bridge agent messages to client (will terminate when session ends)
     let agent_to_client = async {
@@ -6229,22 +6738,6 @@ async fn join_existing_session(
 // 3. Rewrites the terminal/create params to use "ah show-sandbox-execution" follower command
 // 4. The client executes the follower command to attach to the session socket and view output
 // Multiple followers can connect to the same session socket simultaneously.
-
-/// Get the platform-specific runtime directory for Unix domain sockets.
-///
-/// Returns a short path suitable for UDS (under 104 char limit when combined with
-/// session/execution IDs):
-/// - Linux: `$XDG_RUNTIME_DIR` if set (typically `/run/user/<uid>/`)
-/// - macOS/fallback: `/tmp`
-fn get_runtime_dir() -> PathBuf {
-    // Prefer XDG_RUNTIME_DIR on Linux (the modern standard for runtime files)
-    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
-        return PathBuf::from(dir);
-    }
-
-    // Fallback to /tmp (works on macOS and Linux, short path)
-    PathBuf::from("/tmp")
-}
 
 /// Periodically clean up stale sessions that have been idle for too long
 ///
@@ -6393,6 +6886,26 @@ async fn send_parse_error(
     Ok(())
 }
 
+/// Answer a `session/new` that could not be served (its account could not be
+/// selected, or its adapter could not be started) with a JSON-RPC internal
+/// error naming why (`specs/ACP.md` § "Credentials", "Selection failure").
+async fn send_session_failure(
+    client_writer: &mut FramedWrite<WriteHalf<BoxedIpcStream>, LinesCodec>,
+    id: Option<Value>,
+    message: &str,
+) -> Result<()> {
+    let err = json!({
+        "jsonrpc": "2.0",
+        "id": id.unwrap_or(json!(null)),
+        "error": {
+            "code": -32603,
+            "message": message,
+        }
+    });
+    client_writer.send(err.to_string()).await?;
+    Ok(())
+}
+
 async fn send_invalid_request(
     client_writer: &mut FramedWrite<WriteHalf<BoxedIpcStream>, LinesCodec>,
     id: Option<Value>,
@@ -6410,10 +6923,58 @@ async fn send_invalid_request(
     Ok(())
 }
 
+/// The heartbeats of one executor connection that fail validation, logged as
+/// `executor_heartbeat_rejected` once per streak (specs/Fleet-Observability.md
+/// § 3.1, § 3.4): WARN for the first rejection after an accepted heartbeat (or
+/// the connection's start), DEBUG for each repeat, so an executor that keeps
+/// sending a bad heartbeat every few seconds does not flood the log.
+#[derive(Debug, Default)]
+struct HeartbeatRejections {
+    streak: u64,
+}
+
+impl HeartbeatRejections {
+    /// Record one heartbeat's validation outcome: `None` when it was accepted.
+    fn observe(
+        &mut self,
+        executor_id: &str,
+        rejection: Option<&ah_connectivity::control_messages::TenantValidationError>,
+    ) {
+        use ah_connectivity::control_messages::TenantValidationError;
+        let Some(rejection) = rejection else {
+            self.streak = 0;
+            return;
+        };
+        self.streak = self.streak.saturating_add(1);
+        // The claimed organization is not echoed: it is the peer's text, and
+        // the reason says what was wrong with it.
+        let reason = match rejection {
+            TenantValidationError::Mismatch { .. } => "tenant_mismatch",
+            TenantValidationError::Missing => "tenant_missing",
+        };
+        if self.streak == 1 {
+            warn!(
+                event = "executor_heartbeat_rejected",
+                executor_id = %executor_id,
+                reason,
+                "an executor heartbeat failed validation and was ignored (repeats are DEBUG)"
+            );
+        } else {
+            debug!(
+                event = "executor_heartbeat_rejected",
+                executor_id = %executor_id,
+                reason,
+                rejected = self.streak,
+                "an executor heartbeat failed validation again"
+            );
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
     use ah_connectivity::control_messages::{AuthzContext, TunnelError, TunnelReady};
+    use ah_process_output::ReliableOutput;
     use clap::Parser;
     use std::io::Write;
     use std::path::Path;
@@ -6659,7 +7220,7 @@ mod tests {
             let output = std::process::Command::new("git")
                 .args(&args)
                 .current_dir(repo.path())
-                .output()
+                .reliable_output()
                 .expect("execute git fixture command");
             log.append(format!(
                 "git {args:?}: status={} stdout={:?} stderr={:?}",
@@ -6682,7 +7243,7 @@ mod tests {
             let output = std::process::Command::new("git")
                 .args(&args)
                 .current_dir(repo.path())
-                .output()
+                .reliable_output()
                 .expect("execute git fixture command");
             log.append(format!(
                 "git {args:?}: status={} stdout={:?} stderr={:?}",
@@ -6713,8 +7274,11 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::parallel(env)]
+    #[serial_test::serial(env)]
     async fn access_point_terminal_states_discharge_workspace_cleanup() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        // Its daemon database, Git workspace and runtime directory: this test's own.
+        let _profile = crate::test_env::TestUserProfile::enter();
         let log = FailureLog::new("access-point-terminal-cleanup");
         for terminal_state in [SessionState::Completed, SessionState::Failed] {
             let (_repo, workspace, workspace_path) =
@@ -6750,8 +7314,11 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::parallel(env)]
+    #[serial_test::serial(env)]
     async fn access_point_stale_removal_detaches_then_discharges_workspace_cleanup() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        // Its daemon database, Git workspace and runtime directory: this test's own.
+        let _profile = crate::test_env::TestUserProfile::enter();
         let log = FailureLog::new("access-point-stale-cleanup");
         let (_repo, workspace, workspace_path) = test_git_cleanup_obligation(&log, "stale-session");
         let cleanup = access_point_workspace_cleanup(&workspace)
@@ -6792,8 +7359,11 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::parallel(env)]
+    #[serial_test::serial(env)]
     async fn access_point_terminal_and_stale_cleanup_share_one_lifecycle_fence() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        // Its daemon database, Git workspace and runtime directory: this test's own.
+        let _profile = crate::test_env::TestUserProfile::enter();
         let log = FailureLog::new("access-point-cleanup-lifecycle-fence");
         let (_repo, workspace, workspace_path) =
             test_git_cleanup_obligation(&log, "terminal-stale-race");
@@ -6866,8 +7436,11 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::parallel(env)]
+    #[serial_test::serial(env)]
     async fn access_point_cleanup_failure_remains_retryable_across_terminal_and_stale_paths() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        // Its daemon database, Git workspace and runtime directory: this test's own.
+        let _profile = crate::test_env::TestUserProfile::enter();
         let log = FailureLog::new("access-point-cleanup-failure-retryable");
         let branch_id = format!("m19-missing-{}", uuid::Uuid::new_v4());
         let planned_clone = format!("pool/work-ah_branch_{branch_id}");
@@ -6936,8 +7509,11 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::parallel(env)]
+    #[serial_test::serial(env)]
     async fn access_point_launch_rollback_restores_ownership_when_cleanup_fails() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        // Its daemon database, Git workspace and runtime directory: this test's own.
+        let _profile = crate::test_env::TestUserProfile::enter();
         let log = FailureLog::new("access-point-launch-rollback-ownership");
         let branch_id = format!("m19-rollback-missing-{}", uuid::Uuid::new_v4());
         let planned_clone = format!("pool/work-ah_branch_{branch_id}");
@@ -7059,7 +7635,10 @@ mod tests {
             fleet: None,
             acp_sock: None,
             task_manager_sock: None,
+            database: None,
             build: None,
+            commit: None,
+            log_file: None,
         };
         crate::daemon::write_pid_file_atomic(&pid_file, &contents).unwrap();
         let endpoint = crate::daemon::RestEndpoint {
@@ -7093,7 +7672,10 @@ mod tests {
             fleet: None,
             acp_sock: None,
             task_manager_sock: None,
+            database: None,
             build: None,
+            commit: None,
+            log_file: None,
         };
         crate::daemon::write_pid_file_atomic(&pid_file, &contents).unwrap();
         let endpoint = crate::daemon::RestEndpoint {
@@ -7267,6 +7849,50 @@ mod tests {
         }
     }
 
+    /// The full server never idles out, whatever `--idle-timeout` says; the
+    /// per-user daemon (`--no-access-point-loop`, with or without a fleet
+    /// listener) takes the flag as its override, and without it reads
+    /// `daemon.idle-timeout-secs`.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn only_the_per_user_daemon_idles_out() {
+        use crate::daemon::idle::IdleShutdownPolicy;
+        let policy = |args: &[&str]| {
+            let mut argv = vec!["test"];
+            argv.extend_from_slice(args);
+            TestCli::parse_from(argv).args.idle_shutdown_policy()
+        };
+        assert_eq!(policy(&[]), IdleShutdownPolicy::Never);
+        assert_eq!(policy(&["--idle-timeout", "5"]), IdleShutdownPolicy::Never);
+        assert_eq!(
+            policy(&["--no-access-point-loop"]),
+            IdleShutdownPolicy::PerUserDaemon {
+                timeout_override_secs: None
+            }
+        );
+        assert_eq!(
+            policy(&["--no-access-point-loop", "--idle-timeout", "5"]),
+            IdleShutdownPolicy::PerUserDaemon {
+                timeout_override_secs: Some(5)
+            }
+        );
+        // The VM-session path starts the per-user daemon with a fleet
+        // listener; it is still the per-user daemon and still idles out (its
+        // tracked executors hold it instead).
+        assert_eq!(
+            policy(&[
+                "--no-access-point-loop",
+                "--fleet-listen",
+                "127.0.0.1:0",
+                "--idle-timeout",
+                "5"
+            ]),
+            IdleShutdownPolicy::PerUserDaemon {
+                timeout_override_secs: Some(5)
+            }
+        );
+    }
+
     #[test]
     #[serial_test::parallel(env)]
     fn test_parse_acp_uds_with_fleet() {
@@ -7336,9 +7962,10 @@ mod tests {
             rest_port: None,
             no_rest: true,
             no_access_point_loop: false,
-            idle_timeout: 86_400,
+            idle_timeout: None,
             remote_server: None,
             daemon_child: false,
+            at_startup: false,
             pid_file: None,
             control_sock: None,
             webui_pid_file: None,
@@ -7393,9 +8020,10 @@ mod tests {
             rest_port: None,
             no_rest: true,
             no_access_point_loop: false,
-            idle_timeout: 86_400,
+            idle_timeout: None,
             remote_server: None,
             daemon_child: false,
+            at_startup: false,
             pid_file: None,
             control_sock: None,
             webui_pid_file: None,
@@ -8207,5 +8835,80 @@ mod tests {
         for answer in [&no_key, &other_executor, &other_org, &replay] {
             assert!(!format!("{answer:?}").contains("gateway-test-token"));
         }
+    }
+}
+
+#[cfg(test)]
+mod heartbeat_rejection_tests {
+    use super::HeartbeatRejections;
+    use ah_connectivity::control_messages::TenantValidationError;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("captured").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A streak of rejected heartbeats is one WARN `executor_heartbeat_rejected`
+    /// with its reason, then DEBUG repeats; an accepted heartbeat ends the
+    /// streak, so the next rejection warns again (Fleet-Observability.md § 3.1).
+    #[test]
+    fn rejected_heartbeats_warn_once_per_streak() {
+        let captured = Captured::default();
+        let sink = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || sink.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .finish();
+        let mismatch = TenantValidationError::Mismatch {
+            expected: "org-a".to_string(),
+            actual: "org-b".to_string(),
+        };
+        tracing::subscriber::with_default(subscriber, || {
+            let mut rejections = HeartbeatRejections::default();
+            rejections.observe("exec-1", Some(&mismatch));
+            rejections.observe("exec-1", Some(&mismatch));
+            rejections.observe("exec-1", Some(&mismatch));
+            rejections.observe("exec-1", None);
+            rejections.observe("exec-1", Some(&TenantValidationError::Missing));
+        });
+
+        let text = String::from_utf8_lossy(&captured.0.lock().expect("captured")).into_owned();
+        let lines = |level: &str| -> Vec<String> {
+            text.lines()
+                .filter(|line| {
+                    line.contains(&format!(" {level} "))
+                        && line.contains("event=\"executor_heartbeat_rejected\"")
+                })
+                .map(str::to_string)
+                .collect()
+        };
+        let warned = lines("WARN");
+        assert_eq!(warned.len(), 2, "{text}");
+        assert!(warned[0].contains("executor_id=exec-1"), "{}", warned[0]);
+        assert!(
+            warned[0].contains("reason=\"tenant_mismatch\""),
+            "{}",
+            warned[0]
+        );
+        assert!(
+            warned[1].contains("reason=\"tenant_missing\""),
+            "{}",
+            warned[1]
+        );
+        assert_eq!(lines("DEBUG").len(), 2, "the repeats are DEBUG: {text}");
+        assert!(
+            !text.contains("org-b"),
+            "the claimed organization is not echoed: {text}"
+        );
     }
 }

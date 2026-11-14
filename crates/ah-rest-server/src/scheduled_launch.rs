@@ -31,6 +31,14 @@
 //!
 //! The audit-log reaper's system sentinel stays with the in-process
 //! [`SystemTaskHandler`] it always had.
+//!
+//! A `task` fire's run stays in flight while its task runs
+//! ([`DispatchOutcome::in_flight`]): the Runner asks
+//! [`AdmittingFireDispatcher::task_outcome`] for the task's outcome, read
+//! from its sessions, and ends the run with it — so `Forbid`, `Replace` and
+//! `timeout_secs` act on a task that is still running. A run that fails
+//! publishes `ScheduledTaskFailed` through Notification Routing when its
+//! schedule set `notify_on_failure` ([`AdmittingFireDispatcher::notify_failure`]).
 
 use std::sync::Arc;
 
@@ -38,7 +46,9 @@ use ah_domain_types::scheduled_task::{ScheduledTask, ScheduledTaskRun, Scheduled
 use ah_local_db::{TeamContext, TenantContext, TenantId};
 use ah_rest_api_contract::{CreateTaskRequest, LaunchCaller, LaunchCallerKind};
 use ah_scheduled_tasks_runtime::fire_dispatcher::{SystemTaskHandler, SystemTaskOutcome};
-use ah_scheduled_tasks_runtime::{DispatchError, DispatchOutcome, FireDispatcher};
+use ah_scheduled_tasks_runtime::{
+    DispatchError, DispatchOutcome, FireDispatcher, TargetTaskOutcome, task_outcome_from_sessions,
+};
 use async_trait::async_trait;
 
 use crate::admission::TaskLaunchOrigin;
@@ -130,12 +140,14 @@ impl AdmittingFireDispatcher {
             origin,
         )
         .await
-        .map_err(|error| DispatchError::Rejected(error.to_string()))?;
+        .map_err(launch_dispatch_error)?;
         let metadata = serde_json::to_value(&response).ok();
         Ok(DispatchOutcome {
             target_session_id: None,
             target_task_id: Some(response.task_id),
             metadata,
+            // The run takes the task's outcome (`task_outcome`).
+            in_flight: true,
         })
     }
 
@@ -167,10 +179,12 @@ impl AdmittingFireDispatcher {
             })?;
         let metadata = serde_json::to_value(&synthesized.response).ok();
         match synthesized.response {
+            // An inbound is done once it is accepted.
             SynthesizeInboundResponse::Accepted { session_id, .. } => Ok(DispatchOutcome {
                 target_session_id: Some(session_id),
                 target_task_id: None,
                 metadata,
+                in_flight: false,
             }),
             SynthesizeInboundResponse::Rejected { reason, .. } => Err(DispatchError::Rejected(
                 format!("engagement gateway rejected inbound: {reason}"),
@@ -196,6 +210,7 @@ impl FireDispatcher for AdmittingFireDispatcher {
                             target_session_id: None,
                             target_task_id: None,
                             metadata,
+                            in_flight: false,
                         });
                     }
                 }
@@ -217,6 +232,14 @@ impl FireDispatcher for AdmittingFireDispatcher {
                 inbound_payload_json,
             } => self.inbound(task, agent_id, scope_key, inbound_payload_json).await,
         }
+    }
+
+    /// The fire-time check of a practice-owned task, against the server's
+    /// configuration as it is now ([`crate::practice_resources::owner_is_effective`]).
+    async fn owner_is_effective(&self, task: &ScheduledTask) -> Result<bool, DispatchError> {
+        crate::practice_resources::owner_is_effective(&self.state, task)
+            .await
+            .map_err(|error| DispatchError::Transport(format!("{error:#}")))
     }
 
     async fn cancel(
@@ -258,5 +281,199 @@ impl FireDispatcher for AdmittingFireDispatcher {
                 "cancelling task {task_id}: {error}"
             ))),
         }
+    }
+
+    /// The outcome of the run's task, from the statuses of its sessions
+    /// ([`task_outcome_from_sessions`]); for a task with no session (a
+    /// workflow task) its own terminal status. A task that no longer exists
+    /// fails the run.
+    async fn task_outcome(
+        &self,
+        org_id: &str,
+        task_id: &str,
+    ) -> Result<Option<TargetTaskOutcome>, DispatchError> {
+        let tenant = tenant_of(org_id, &format!("the run of task {task_id}"))?;
+        let task = ah_local_db::TaskStore::for_database(self.state.db.as_ref(), &tenant)
+            .get(&ah_local_db::TaskId(task_id.to_string()))
+            .await
+            .map_err(|error| DispatchError::Transport(format!("read task {task_id}: {error}")))?;
+        let Some(task) = task else {
+            return Ok(Some(TargetTaskOutcome::Failed {
+                detail: format!("downstream task {task_id} no longer exists"),
+            }));
+        };
+        let filters = ah_rest_api_contract::FilterQuery {
+            task_id: Some(task_id.to_string()),
+            ..Default::default()
+        };
+        let sessions = self
+            .state
+            .session_store
+            .list_sessions_for_tenant(&filters, tenant.org_id().as_ref(), false)
+            .await
+            .map_err(|error| {
+                DispatchError::Transport(format!("list the sessions of task {task_id}: {error}"))
+            })?;
+        if sessions.is_empty() {
+            return Ok(match task.status.as_str() {
+                "completed" => Some(TargetTaskOutcome::Succeeded),
+                "cancelled" => Some(TargetTaskOutcome::Cancelled),
+                "failed" => Some(TargetTaskOutcome::Failed {
+                    detail: format!("downstream task {task_id} failed"),
+                }),
+                _ => None,
+            });
+        }
+        let statuses: Vec<_> = sessions.iter().map(|session| session.status.clone()).collect();
+        Ok(task_outcome_from_sessions(task_id, &statuses))
+    }
+
+    /// Publish `ScheduledTaskFailed` to the organization's owners through
+    /// the server's notification router (the inbox sink and the routes the
+    /// organization configured). Without a notification store (a server
+    /// started without one) the failure is logged instead.
+    async fn notify_failure(
+        &self,
+        task: &ScheduledTask,
+        run: &ScheduledTaskRun,
+        failure_reason: Option<&str>,
+        error: &str,
+    ) {
+        use ah_notification_routing::{
+            BasicNotificationRouter, ContentFormat, NewNotification, NotificationKind,
+            NotificationPayload, NotificationRecipient, NotificationRouter as _,
+            NotificationSource, Trust, Urgency,
+        };
+        let (Some(store), Some(resolver)) = (
+            self.state.notification_routes.clone(),
+            self.state.notification_resolver.clone(),
+        ) else {
+            tracing::warn!(
+                scheduled_task = %task.id,
+                run = %run.id,
+                ?failure_reason,
+                "scheduled run failed; no notification store is wired to publish ScheduledTaskFailed"
+            );
+            return;
+        };
+        let router = BasicNotificationRouter::with_resolver_and_awaiters(
+            store,
+            self.state.notification_sinks.clone(),
+            resolver,
+            self.state.notification_awaiters.clone(),
+            task.org_id.clone(),
+        );
+        let notification = NewNotification {
+            recipient: NotificationRecipient::Role {
+                org_id: task.org_id.clone(),
+                role: "owner".to_string(),
+            },
+            kind: NotificationKind::ScheduledTaskFailed,
+            urgency: Urgency::High,
+            source: NotificationSource::Infrastructure {
+                component: "scheduled-tasks".to_string(),
+            },
+            // External, not Substrate (Agent-Notification-Channel.md §
+            // Security): the title quotes the schedule's free-form `name`,
+            // set by any member or by the manager agent, and the body quotes
+            // the dispatch error, which can carry a response body.
+            trust: Trust::External,
+            payload: NotificationPayload {
+                title: format!("Scheduled task {:?} failed", task.name),
+                body: Some(error.to_string()),
+                body_format: ContentFormat::Text,
+                attachments: Vec::new(),
+                extras: serde_json::json!({
+                    "scheduled_task_id": task.id,
+                    "run_id": run.id,
+                    "fire_at": run.fire_at,
+                    "failure_reason": failure_reason,
+                }),
+            },
+            expect_response: false,
+            response_schema: None,
+            expires_at: None,
+            correlation_id: Some(format!("scheduled-task-run:{}", run.id)),
+            // One notification per failed run, even if a retry publishes again.
+            idempotency_key: Some(format!("scheduled-task-failed:{}", run.id)),
+        };
+        if let Err(error) = router.publish(notification).await {
+            tracing::warn!(
+                scheduled_task = %task.id,
+                run = %run.id,
+                %error,
+                "could not publish ScheduledTaskFailed"
+            );
+        }
+    }
+}
+
+/// The [`DispatchError`] a refused in-process launch records. A placement
+/// refusal is typed, so the run records `failure_reason =
+/// "NoMatchingExecutor"` (Executor-Enrollment § 6.8; Scheduled-Tasks.md §
+/// Verification points → Failure surfaces, point 25); anything else rejects
+/// the fire.
+fn launch_dispatch_error(error: ServerError) -> DispatchError {
+    match error {
+        ServerError::NoMatchingExecutor { unmet } => DispatchError::NoMatchingExecutor {
+            unmet: unmet.iter().map(|unmet| format!("{}: {}", unmet.name, unmet.reason)).collect(),
+        },
+        // A single-user server's form of the same refusal
+        // (`hosted_placement::single_user_refusal`): the run could not be
+        // placed. With no unmet feature (nothing connected), its detail
+        // names what was missing.
+        ServerError::ExecutorPlacementRefused { detail, unmet, .. } => {
+            DispatchError::NoMatchingExecutor {
+                unmet: if unmet.is_empty() {
+                    vec![detail]
+                } else {
+                    unmet
+                },
+            }
+        }
+        other => DispatchError::Rejected(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Both placement refusals record `NoMatchingExecutor` with what was
+    /// unmet; other launch errors reject the fire. The single-user form is
+    /// also driven end to end (`scheduler_defects_e2e.rs`,
+    /// `scheduled_run_that_cannot_be_placed_is_classified_and_notified`); the
+    /// fleet form needs a multi-executor server, so it is covered here.
+    #[test]
+    fn placement_refusals_are_classified_no_matching_executor() {
+        let fleet = launch_dispatch_error(ServerError::NoMatchingExecutor {
+            unmet: vec![ah_local_db::placement::UnmetFeatureReason {
+                name: ah_domain_types::executor_features::FeatureName::new("gpu.cuda")
+                    .expect("feature name"),
+                reason: "no executor advertises this feature".into(),
+            }],
+        });
+        assert_eq!(
+            fleet.failure_reason(),
+            Some("NoMatchingExecutor"),
+            "{fleet:?}"
+        );
+        assert!(
+            matches!(&fleet, DispatchError::NoMatchingExecutor { unmet }
+                if unmet == &vec!["gpu.cuda: no executor advertises this feature".to_string()]),
+            "{fleet:?}"
+        );
+        let single_user = launch_dispatch_error(ServerError::ExecutorPlacementRefused {
+            detail: "nothing is connected".into(),
+            connected_executors: Vec::new(),
+            unmet: Vec::new(),
+        });
+        assert!(
+            matches!(&single_user, DispatchError::NoMatchingExecutor { unmet }
+                if unmet == &vec!["nothing is connected".to_string()]),
+            "{single_user:?}"
+        );
+        let other = launch_dispatch_error(ServerError::TaskNotFound("task".into()));
+        assert_eq!(other.failure_reason(), None, "{other:?}");
     }
 }

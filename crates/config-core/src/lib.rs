@@ -7,11 +7,14 @@
 //! extracting configuration from various sources (files, environment variables, CLI flags).
 //! All operations work on serde_json::Value for field-agnostic processing.
 
+pub mod account_policy_store;
+pub mod cli_value;
 pub mod enforcement;
 pub mod env;
 pub mod extract;
 pub mod loader;
 pub mod merge;
+pub mod otel_floor;
 pub mod paths;
 pub mod provenance;
 pub mod schema;
@@ -68,6 +71,11 @@ pub struct Resolved {
     /// table field by field with per-field provenance — the sandbox profile
     /// catalog — needs both. See [`Resolved::sandbox_effective_config`].
     pub layers: Vec<ResolvedLayer>,
+    /// The `[telemetry.otel]` export settings an untrusted layer set and this
+    /// resolution kept out of [`Resolved::json`] ([`otel_floor`]; OpenTelemetry
+    /// M6). Each names the key and the layer, never the value. Empty when no
+    /// untrusted layer tried to choose where telemetry is exported.
+    pub otel_floor: Vec<otel_floor::FlooredValue>,
 }
 
 /// One layer of a [`Resolved`] configuration, as it was merged.
@@ -489,7 +497,9 @@ pub fn load_all(paths: &paths::Paths, cli_layer: Option<&J>) -> Result<Resolved>
 /// layers are processed lowest-precedence first, and once a key is pinned by a
 /// layer it is masked out of every higher-precedence layer, so it cannot be
 /// reintroduced. When two layers pin the same key, the more-foundational
-/// (lower-precedence) pin wins.
+/// (lower-precedence) pin wins. An untrusted layer (`repo`, `repo-user`) may
+/// pin only the non-security-critical keys it sets; the rest of its declared
+/// pins are recorded in `Provenance::refused_pins` (see `layer_pins`).
 pub fn load_all_with_injected(
     paths: &paths::Paths,
     cli_layer: Option<&J>,
@@ -831,19 +841,20 @@ pub fn load_all_with_workspace_file(
             .or_insert(tier);
 
         // 1. Mask keys already pinned by more-foundational layers. Before
-        //    removing each pinned key, capture any *differing* value this
-        //    higher layer set for it: that override is being dropped by the
-        //    foundational pin, and `--explain`/`--explain-security` surface it
-        //    (requested vs effective). A value that merely agrees with the
-        //    pinned value is not recorded (it is not a would-be override).
+        //    removing each pinned key, capture every *differing* value this
+        //    higher layer set at or beneath it: that override is being dropped
+        //    by the foundational pin, and `--explain`/`--explain-security`
+        //    surface it (requested vs effective). A value that merely agrees
+        //    with the pinned value is not recorded (it is not a would-be
+        //    override).
         let mut masked_layer = layer.clone();
+        let mut dropped = std::collections::BTreeMap::new();
         for key in pinned.keys() {
-            if let Some(dropped_val) = leaf_at(layer, key) {
-                if leaf_at(&json, key).as_ref() != Some(&dropped_val) {
-                    prov.dropped.entry(key.clone()).or_default().push((scope, dropped_val));
-                }
-            }
+            dropped_leaves(layer, key, &json, &mut dropped);
             enforcement::remove_dotted(&mut masked_layer, key);
+        }
+        for (key, value) in dropped {
+            prov.dropped.entry(key).or_default().push((scope, value));
         }
 
         // 2. Merge and record provenance for what survived.
@@ -857,10 +868,10 @@ pub fn load_all_with_workspace_file(
             json: masked_layer.clone(),
         });
 
-        // 3. Register this layer's own pins. The lowest pinner wins, so only
-        //    insert keys not already pinned by a foundation layer.
-        let enforcement = enforcement_from_layer(layer);
-        for key in enforcement.keys {
+        // 3. Register this layer's own pins — for an untrusted layer, only
+        //    those it may declare (see `layer_pins`). The lowest pinner wins,
+        //    so only insert keys not already pinned by a foundation layer.
+        for key in layer_pins(layer, scope, tier, &mut prov.refused_pins) {
             prov.enforced.insert(key.clone());
             pinned.entry(key.clone()).or_insert(scope);
             prov.pinned_by.entry(key).or_insert(scope);
@@ -907,12 +918,18 @@ pub fn load_all_with_workspace_file(
     // dropping the flag restores the CLI immediately.
     warn_about_unloaded_layers(&layer_errors);
 
+    // The `[telemetry.otel]` export settings are honoured only from trusted
+    // layers, whoever reads the merged document (`otel_floor`).
+    let otel_floor = otel_floor::apply(&mut json, &resolved_layers, &mut prov);
+    otel_floor::warn_about_floored_values(&otel_floor);
+
     Ok(Resolved {
         json,
         provenance: prov,
         conflicts,
         layer_errors,
         layers: resolved_layers,
+        otel_floor,
     })
 }
 
@@ -1004,6 +1021,115 @@ fn enforcement_from_layer(system_json: &J) -> enforcement::Enforcement {
     enforcement::Enforcement { keys: set }
 }
 
+/// Collect into `out` every value `layer` sets at or beneath the pinned path
+/// `pin` that differs from the merged value `merged` already holds there: the
+/// overrides the pin is about to mask out of this layer. A pin on a table drops
+/// every leaf under it, and each is keyed by its own dotted path, so a leaf two
+/// pins cover (a table and a key in it) is collected once.
+fn dropped_leaves(
+    layer: &J,
+    pin: &str,
+    merged: &J,
+    out: &mut std::collections::BTreeMap<String, J>,
+) {
+    let Some(masked) = value_at(layer, pin) else {
+        return;
+    };
+    let mut leaves = std::collections::BTreeMap::new();
+    collect_leaves(masked, pin, &mut leaves);
+    for (key, value) in leaves {
+        if leaf_at(merged, &key).as_ref() != Some(&value) {
+            out.insert(key, value);
+        }
+    }
+}
+
+/// The value at a dotted path (a leaf or a table), if set.
+fn value_at<'a>(v: &'a J, dotted: &str) -> Option<&'a J> {
+    dotted.split('.').try_fold(v, |cur, part| cur.get(part))
+}
+
+/// The pins `layer`, occupying `scope` at trust `tier`, binds the layers above
+/// it with. `tier` is the tier the loader recorded for this layer, not the
+/// scope's base tier: a workspace file is untrusted unless its revision earned
+/// the configured tier (`Provenance::layer_tiers`).
+///
+/// A configured or invoking-user layer's declared `enforced` paths are applied
+/// as written, including a path the layer leaves unset (a pin at the default —
+/// `specs/Configuration.md` recommends exactly that for `agent-session-user`
+/// at the system or user scope).
+///
+/// An **untrusted** layer (`repo`, `repo-user`, a workspace file at an
+/// unenrolled revision) may pin only what it sets (`specs/Configuration.md`
+/// §"Non-overridable pins (generalized)": a layer pins "any key it sets"). Each
+/// declared path is narrowed to the leaves the layer itself sets at or beneath
+/// it, so a repository can neither pin a key it leaves unset nor, by pinning a
+/// table, mask the table's other keys out of the database repository layer, the
+/// environment, `--config` and flags — vetoing their values without stating
+/// any of its own. A narrowed leaf that is, or
+/// lies within, a security-critical key is not pinned either: the monotonic
+/// floor decides those from every scope's request, and a pin would hide a
+/// stricter request from a higher layer before the floor saw it. Everything not
+/// applied is recorded in `refused`.
+fn layer_pins(
+    layer: &J,
+    scope: Scope,
+    tier: ConfigScopeTier,
+    refused: &mut Vec<provenance::RefusedPin>,
+) -> std::collections::BTreeSet<String> {
+    use provenance::{PinRefusal, RefusedPin, path_covers};
+
+    let declared = enforcement_from_layer(layer).keys;
+    match tier {
+        ConfigScopeTier::Configured | ConfigScopeTier::InvokingUser => return declared,
+        ConfigScopeTier::Untrusted => {}
+    }
+    let mut set = std::collections::BTreeMap::new();
+    collect_leaves(layer, "", &mut set);
+    // The top-level `enforced` array is the pin list itself, not a value.
+    set.remove("enforced");
+
+    let mut pins = std::collections::BTreeSet::new();
+    let mut refuse = |key: &str, reason| {
+        let refusal = RefusedPin {
+            key: key.to_owned(),
+            scope,
+            reason,
+        };
+        if !refused.contains(&refusal) {
+            refused.push(refusal);
+        }
+    };
+    for pin in declared {
+        let mut covers_any = false;
+        for leaf in set.keys().filter(|leaf| path_covers(&pin, leaf)) {
+            covers_any = true;
+            if touches_security_critical_key(leaf) {
+                refuse(leaf, PinRefusal::SecurityCritical);
+            } else {
+                pins.insert(leaf.clone());
+            }
+        }
+        if !covers_any {
+            refuse(&pin, PinRefusal::SetsNothing);
+        }
+    }
+    pins
+}
+
+/// Whether the dotted `key` is a security-critical key, a table containing
+/// one, or a path inside one.
+fn touches_security_critical_key(key: &str) -> bool {
+    use ah_config_types::policy_floor::SecurityCriticalKey;
+    SecurityCriticalKey::ALL.iter().any(|critical| {
+        provenance::path_covers(key, critical.dotted())
+            || provenance::path_covers(critical.dotted(), key)
+    })
+}
+
+#[cfg(test)]
+mod test_env;
+
 #[cfg(test)]
 mod m18_layer_error_tests {
     //! TPWI **M18**, discharging M17 residual 3 and the third defect found in the same
@@ -1032,6 +1158,7 @@ mod m18_layer_error_tests {
     /// below: without it, "an error was recorded" is satisfied by a loader that records
     /// one for every path it is handed.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_absent_layer_records_no_error() {
         let root = tempfile::tempdir().expect("tempdir");
         let resolved =
@@ -1045,6 +1172,7 @@ mod m18_layer_error_tests {
 
     /// A **valid** layer is not an error either, and it contributes.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_valid_layer_records_no_error_and_contributes() {
         let root = tempfile::tempdir().expect("tempdir");
         let paths = paths_in(root.path());
@@ -1072,6 +1200,7 @@ mod m18_layer_error_tests {
     /// reported. A fixture asserting only the first cannot tell "dropped it silently"
     /// from "dropped it and said so", which is the entire residual.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_invalid_layer_is_recorded_rather_than_dropped_silently() {
         let root = tempfile::tempdir().expect("tempdir");
         let paths = paths_in(root.path());
@@ -1119,6 +1248,7 @@ mod m18_layer_error_tests {
     /// `Invalid` arm instead of testing this door at all.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn an_unreadable_layer_is_a_different_kind_from_an_invalid_one() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -1199,6 +1329,7 @@ mod m18_layer_error_tests {
 
     /// The two kinds are distinct, have unique snake_case ids, and the set is closed.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_layer_error_kinds_are_closed_and_unique() {
         assert_eq!(LayerLoadErrorKind::ALL.len(), 2);
         let mut ids: Vec<&str> = LayerLoadErrorKind::ALL.iter().map(|k| k.id()).collect();
@@ -1220,6 +1351,7 @@ mod m18_layer_error_tests {
     /// converted `RejectInvalid` into "record and continue" would turn resource
     /// preparation's fail-closed behaviour into fail-open.
     #[test]
+    #[serial_test::parallel(env)]
     fn strict_loading_still_fails_on_an_invalid_layer() {
         let root = tempfile::tempdir().expect("tempdir");
         let paths = paths_in(root.path());
@@ -1245,6 +1377,7 @@ mod tests {
     /// are not, and that the legacy `IgnoreInvalid` behavior and CLI precedence are
     /// unchanged.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_strict_file_policy_rejects_invalid_layers_without_exposing_values() -> Result<()> {
         let root = tempfile::tempdir()?;
         let mut paths = paths::Paths {
@@ -1338,6 +1471,7 @@ mod tests {
     /// Verifies that TOML configuration files are correctly parsed into JSON,
     /// including nested tables and their key-value pairs.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_toml_parsing() {
         let toml = r#"
             ui = "tui"
@@ -1352,6 +1486,7 @@ mod tests {
 
     /// Verifies that valid configuration values pass schema validation.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_schema_validation() {
         let valid_toml = r#"
             ui = "tui"
@@ -1367,6 +1502,7 @@ mod tests {
 
     /// Verifies that invalid configuration values (e.g., unrecognized enum variants) fail schema validation.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_invalid_schema_validation() {
         let invalid_toml = r#"
             ui = "invalid-ui-value"
@@ -1376,9 +1512,37 @@ mod tests {
         assert!(loader::validate_against_schema(&json).is_err());
     }
 
+    /// `validate_against_schema` names each failing key and never quotes the
+    /// value: `jsonschema`'s own message, which it used to return, embedded
+    /// the instance (`{"storage":"ghp_…"} is not valid under any of the
+    /// schemas…`), and a configuration value may be a secret.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn schema_validation_errors_name_the_key_and_never_quote_the_value() {
+        const SECRET: &str = "ghp_SECRETTOKEN123";
+        let json = serde_json::json!({
+            "ui": SECRET,
+            "credentials": { "storage": SECRET },
+            "plugin-host": { "memory-max-bytes": 68_719_476_737_u64 },
+        });
+        let error = format!("{:#}", loader::validate_against_schema(&json).unwrap_err());
+        assert!(
+            !error.contains(SECRET),
+            "the error quotes the value: {error}"
+        );
+        assert!(
+            !error.contains("68719476737"),
+            "the error quotes the value: {error}"
+        );
+        for key in ["ui", "credentials", "plugin-host.memory-max-bytes"] {
+            assert!(error.contains(key), "{key} is not named: {error}");
+        }
+    }
+
     /// Verifies that nested objects are merged recursively, preserving existing keys
     /// while adding new ones from the overlay layer.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_merge_deep_objects() {
         let mut base = serde_json::json!({"a": {"b": 1}});
         let layer = serde_json::json!({"a": {"c": 2}});
@@ -1390,6 +1554,7 @@ mod tests {
 
     /// Verifies that arrays are replaced entirely during merge rather than being combined.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_merge_arrays_replace() {
         let mut base = serde_json::json!({"arr": [1, 2]});
         let layer = serde_json::json!({"arr": [3, 4]});
@@ -1401,6 +1566,7 @@ mod tests {
     /// Verifies that dotted key paths (e.g., "repo.task-runner") are correctly expanded
     /// into nested JSON objects.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_insert_dotted() {
         let mut root = serde_json::json!({});
         merge::insert_dotted(&mut root, "repo.task-runner", serde_json::json!("just"));
@@ -1410,6 +1576,7 @@ mod tests {
     /// Verifies that enforced keys from the system layer are removed from user-provided
     /// configuration layers, preventing users from overriding system-enforced settings.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_enforcement_masking() {
         let mut layer = serde_json::json!({"remote-server": "user-value", "ui": "tui"});
         let enforcement = enforcement::Enforcement {
@@ -1424,6 +1591,7 @@ mod tests {
     /// Verifies that provenance tracking correctly records which configuration scope
     /// (e.g., User, Repo) provided the winning value for each key.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_provenance_tracking() {
         let before = serde_json::json!({"key": "old"});
         let after = serde_json::json!({"key": "new"});
@@ -1441,6 +1609,7 @@ mod tests {
     /// Verifies that configuration file paths are correctly discovered for system, user,
     /// repo, and repo-user scopes based on a given repository root.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_paths_discovery() {
         let temp_dir = TempDir::new().unwrap();
         let repo_root = temp_dir.path().join("repo");
@@ -1468,7 +1637,9 @@ mod tests {
     /// Verifies that environment variables with the AH_ prefix are correctly parsed
     /// and converted into a configuration overlay with non-empty keys.
     #[test]
+    #[serial_test::serial(env)]
     fn test_env_overlay() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // Test that env overlay handles AH_ prefix correctly
         let original_socket = std::env::var_os("AH_FS_SNAPSHOTS_DAEMON_SOCKET");
         std::env::remove_var("AH_FS_SNAPSHOTS_DAEMON_SOCKET");
@@ -1490,6 +1661,7 @@ mod tests {
     /// Verifies that CLI flag key-value pairs are correctly converted into a nested
     /// JSON configuration overlay with proper dotted-path expansion.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_flags_overlay() {
         let flags = vec![("repo.task-runner", "just"), ("ui", "tui")];
         let overlay = env::flags_overlay(&flags);
@@ -1501,6 +1673,7 @@ mod tests {
     /// Verifies that typed configuration structs can be correctly extracted from
     /// merged JSON configuration using both root-level and path-based extraction.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_typed_extraction() {
         let json = serde_json::json!({
             "ui": "tui",
@@ -1532,6 +1705,7 @@ mod tests {
     /// Keys inside `[general]` are hoisted to the root level so the config
     /// system can see them (it expects flat root-level keys).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_flatten_general_section_hoists_keys() {
         let mut json = serde_json::json!({
             "general": {
@@ -1554,6 +1728,7 @@ mod tests {
     /// Root-level keys take precedence when the same key also exists
     /// under `[general]`.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_flatten_general_section_root_takes_precedence() {
         let mut json = serde_json::json!({
             "multiplexer": "tmux",
@@ -1574,6 +1749,7 @@ mod tests {
 
     /// No-op when `[general]` is absent.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_flatten_general_section_noop_without_general() {
         let mut json = serde_json::json!({
             "multiplexer": "tmux",
@@ -1591,6 +1767,7 @@ mod tests {
     /// If `general` is not a table (e.g. a string), it is left in place so
     /// the schema validator can report the problem.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_flatten_general_section_non_table_preserved() {
         let mut json = serde_json::json!({
             "general": "not-a-table"
@@ -1610,6 +1787,7 @@ mod tests {
     /// selection read as the top-level array, instead of the schema rejecting
     /// the key and so dropping every setting in the file.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_legacy_default_agents_table_loads_as_the_array() {
         let legacy = r#"
             ui = "tui"
@@ -1647,6 +1825,7 @@ mod tests {
     /// and a `default-agents` table the dialog never wrote (another key, or
     /// `agents` that is not an array) is still left for the schema to reject.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_legacy_default_agents_unwrap_touches_nothing_else() {
         let mut array = serde_json::json!({ "default-agents": [{ "software": "codex" }] });
         let before = array.clone();
@@ -1671,6 +1850,7 @@ mod tests {
     /// Integration: a TOML config written by the onboarding wizard (with
     /// `[general]`) is loaded and its keys become root-level after flattening.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_flatten_general_section_with_real_toml() {
         let toml = r#"
             ui = "tui"
@@ -1692,6 +1872,7 @@ mod tests {
     /// Integration: a config with `[general].multiplexer` is correctly loaded
     /// through the full `load_all` pipeline.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_load_all_with_general_section() {
         let temp_dir = TempDir::new().unwrap();
 
@@ -1768,7 +1949,9 @@ multiplexer = "zellij"
     /// the resolved XDG path, and `load_all` then reads it back from there with
     /// `User` provenance.
     #[test]
+    #[serial_test::serial(env)]
     fn test_user_config_location_xdg_from_system_layer() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let temp_dir = TempDir::new().unwrap();
 
         // The two overrides that outrank the system key must be absent, or the
@@ -1801,6 +1984,13 @@ multiplexer = "zellij"
 
         // A user-scope writer targets the resolved file through the CAS commit
         // path (M9), creating the agent-harbor directory under XDG as it goes.
+        // The guard: the file about to be written is this test's, re-resolved
+        // now.
+        assert!(
+            resolved.starts_with(temp_dir.path())
+                && paths::resolve_user_config_path(&system_path) == resolved,
+            "the user config resolves outside the test's directory just before the write"
+        );
         writer::write_config_key_cas(
             &resolved,
             "ui",
@@ -1839,6 +2029,7 @@ multiplexer = "zellij"
     /// Verifies the complete configuration loading pipeline: merging multiple layers
     /// (user, repo) with correct precedence and tracking provenance for each value.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_load_all_integration() {
         let temp_dir = TempDir::new().unwrap();
         let repo_root = temp_dir.path().join("repo");
@@ -1900,6 +2091,7 @@ multiplexer = "zellij"
     /// config layer explicitly opts in, and that opting in flows through the
     /// full load pipeline and typed extraction.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_experimental_plugins_flag_pipeline() {
         // 1. Absent ⇒ the typed section is None and the gate reads disabled.
         let empty = serde_json::json!({});
@@ -1947,6 +2139,7 @@ plugins = true
 
     /// Verifies that [[llm-provider]] preset blocks are correctly parsed and validated.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_llm_provider_presets_parsing() {
         let toml_config = r#"
             [[llm-provider]]
@@ -2004,6 +2197,7 @@ plugins = true
     /// the highest-precedence setter of `contested` (DbRepo here) must win, while
     /// each layer's exclusive key survives.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_injected_db_layers_merge_at_correct_scopes() {
         let temp_dir = TempDir::new().unwrap();
 
@@ -2071,6 +2265,7 @@ plugins = true
     /// same key to *different* values, the database value wins the merge and the
     /// disagreement is recorded as a conflict warning.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_db_repo_vs_in_tree_conflict_is_reported() {
         let temp_dir = TempDir::new().unwrap();
         let repo_config_path = temp_dir.path().join("repo.toml");
@@ -2117,6 +2312,7 @@ plugins = true
     /// A DB-repo value that *agrees* with the in-tree repo value is not a
     /// conflict; and a pinned DB-repo override reports its pin outcome.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_db_repo_conflict_pin_outcome_and_no_false_positive() {
         let temp_dir = TempDir::new().unwrap();
         let repo_config_path = temp_dir.path().join("repo.toml");
@@ -2152,6 +2348,7 @@ plugins = true
 
     /// Verifies that LLM provider presets can be extracted into typed structs.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_llm_provider_typed_extraction() {
         let json = serde_json::json!({
             "llm-provider": [

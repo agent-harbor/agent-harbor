@@ -89,6 +89,11 @@ use std::ffi::CStr;
 #[cfg(unix)]
 use std::ffi::CString;
 
+pub mod sip_replacement;
+pub use sip_replacement::{
+    SANDBOX_TOOLS_DIR_ENV, nix_store_sandbox_tools_dir, sandbox_tools_dir, sip_replacement,
+};
+
 /// Why an image cannot run with the libraries injected into it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Incompatibility {

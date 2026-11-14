@@ -1661,15 +1661,6 @@ mod tests {
         .with_interaction(KeystoreInteraction::NotAllowed)
         .with_wait_bound(bound);
 
-        // Answers the store after 10 s, so that a regression (the store call
-        // moved onto the runtime's blocking pool, which the drop below joins)
-        // fails the shutdown assertion instead of hanging the test.
-        let watchdog_gate = Arc::clone(&gate);
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(10));
-            watchdog_gate.release(&[0x5Au8; KEY_LEN]);
-        });
-
         let started = std::time::Instant::now();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -1685,8 +1676,27 @@ mod tests {
             .map(|_| ())
         });
         let returned = started.elapsed();
+
+        // Answers the store 10 s into the shutdown, so that a regression (the
+        // store call moved onto the runtime's blocking pool, which the drop
+        // below joins) fails the assertion instead of hanging the test. Both
+        // the watchdog and the measurement start here rather than at the top
+        // of the test, because the subject is `drop(runtime)` alone: timing
+        // from `started` also counted the runtime build, the in-memory
+        // database open and the 300 ms bound, and that sum reached the 5 s
+        // threshold under CI load (5.844 s on run 41362274436) while the
+        // shutdown itself was prompt. A pre-spawned watchdog had the same
+        // root cause from the other side -- a slow preamble could let it fire
+        // during the shutdown and release the call the assertion needs stuck.
+        let watchdog_gate = Arc::clone(&gate);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(10));
+            watchdog_gate.release(&[0x5Au8; KEY_LEN]);
+        });
+
+        let shutdown_started = std::time::Instant::now();
         drop(runtime);
-        let shut_down = started.elapsed();
+        let shut_down = shutdown_started.elapsed();
 
         let err = reason(outcome.expect_err("no answer, no store"));
         assert!(err.contains("did not answer within 300 ms"), "{err}");
@@ -1737,6 +1747,7 @@ mod tests {
     #[test]
     #[ignore = "writes to the login Keychain; run by hand on a Mac"]
     fn macos_real_keychain_untrusted_build_is_refused_without_a_dialog() {
+        use ah_process_output::ReliableOutput;
         let service = format!(
             "agent-harbor.chat-history.prompt-test.{}",
             std::process::id()
@@ -1745,7 +1756,7 @@ mod tests {
         let security = |args: &[&str]| {
             std::process::Command::new("/usr/bin/security")
                 .args(args)
-                .output()
+                .reliable_output()
                 .expect("run /usr/bin/security")
         };
         let added = security(&[
@@ -1798,6 +1809,7 @@ mod tests {
         }
         impl Drop for DeleteItem<'_> {
             fn drop(&mut self) {
+                use ah_process_output::ReliableOutput;
                 let _ = std::process::Command::new("/usr/bin/security")
                     .args([
                         "delete-generic-password",
@@ -1806,7 +1818,7 @@ mod tests {
                         "-a",
                         self.account,
                     ])
-                    .output();
+                    .reliable_output();
             }
         }
         let cleanup = DeleteItem {

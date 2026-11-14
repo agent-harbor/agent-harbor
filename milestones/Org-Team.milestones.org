@@ -562,7 +562,30 @@
       shutdown, and join all platform sweepers while preserving any primary
       serving/startup error.
     - [X] Align the current product Nix release source with the current
-      reviewed platform commit =291e140e266009d3ece3acca52dc28b31d1ca2ba=.
+      reviewed platform commit =1764ec4a88b797b2c579c5407993a479809e3d1b=.
+      (2026-11-08: the gitlink moves to =0c42ff5=, platform#62, which makes the
+      hosted org-context posture accept the managed-PostgreSQL crypto shape --
+      a privileged SECURITY DEFINER wrapper over a pgcrypto kept in a separate
+      non-writable schema -- that =crypto.sql= already sanctions and that the
+      Rust boot assertion refused.  On managed PostgreSQL that wrapper is the
+      only construction available: pgcrypto is a trusted extension, so its
+      member functions are owned by the bootstrap superuser and the instance
+      master can neither relocate them nor correct their ACLs.  Without it the
+      hosted migration rolls back, =ah_security= is never created and the
+      access point's boot requisite fails.  The lock, the three contract
+      oracles and this record move with it.)
+      (2026-11-08: the gitlink had moved to =6c52767=, the platform lock refresh
+      for the 0.6.17 version bump, on top of =4391982=; the lock, the three
+      contract oracles and this record move with it.)
+      (2026-10-29: the gitlink had moved to =7ba5a8a=, two fixes for failures the
+      Commercial platform gate surfaced the first time it reached its test
+      step -- =b563503=, the migrations hook reading the parent's renamed
+      policy text by name, which took the whole =--checksum= gate down with an
+      AttributeError and failed both =migration_policy= python/Rust agreement
+      tests, and =7ba5a8a=, the M28 SDK phase emitting
+      =@agent-harbor/embed-protocol= before building =@agent-harbor/embed=;
+      on top of =291e140=. The lock, the three contract oracles and this
+      record move with it.)
       (2026-10-25: the gitlink moves to =4609291=, the platform lock entry
       for ah-account-limits' new ah-breakage-report dependency (Account
       Limits AL22), on top of =1c92a3a=; the lock, the three contract
@@ -810,7 +833,7 @@
       The product
       =flake.lock= and the committed superproject gitlink record that exact
       revision; the
-      reviewed platform lock NAR =sha256-iMdNhW2i8KgGmnk2c7QucBG/YraLM/PMDx5P5vGRbns== with lastModified =1793010992=.
+      reviewed platform lock NAR =sha256-npELLz6dgFC+uWrnj3t2hOwmK9qCj4cfImc43m8BCoM== with lastModified =1794480873=.
       Actual GitHub-type Nix fetchTree and an independent NAR hash
       agree on this exact landed revision (458-byte
       =D:/ah/repro-support/ex18e-github-pin-land21-4ba59157-20260918.log=).
