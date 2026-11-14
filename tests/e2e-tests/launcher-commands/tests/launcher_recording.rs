@@ -329,8 +329,8 @@ fn files_named(root: &Path, name: &str) -> Vec<PathBuf> {
     found
 }
 
-/// The environment that gives a launch its own local daemon: `HOME` (the
-/// daemon's `daemon.log` lands under it, never in the caller's
+/// The environment that gives a launch its own local daemon: `HOME`, and
+/// `AH_HOME` (the daemon's `daemon.log` lands in it, never in the caller's
 /// `~/Library/Logs`), database, pid file and sockets under the test's
 /// temporary directory, and no ambient REST target or agent shell.
 fn private_daemon_env(root: &Path, ah_home: &Path) -> Vec<(&'static str, Option<PathBuf>)> {

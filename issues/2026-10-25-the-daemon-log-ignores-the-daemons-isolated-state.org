@@ -2,8 +2,9 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-10-25
+  :resolved: 2026-11-14
   :observed_in: agent-harbor sensitive-data-sources, while hardening crates/ah-cli/tests/sandbox_jobs_rest.rs (fixture HOME)
   :area: the per-user daemon's log location (ah-server / ah-cli daemon start)
   :END:
@@ -32,3 +33,50 @@
   : find <fixture-home>/.local/share/agent-harbor -type f
   : <fixture-home>/.local/share/agent-harbor/daemon.log.lock
   : <fixture-home>/.local/share/agent-harbor/daemon.log
+
+* Also observed (2026-11-14, Linux VM, agent-harbor =agents= @ =a4d84548517=)
+
+  Since =ec7132b9ba9= (2026-11-08) a daemon under the test harness refuses a
+  log file directly in the user's own log directory
+  (=ah_server::primary_state_guard=), and "the user" is resolved from =HOME=.
+  =sandbox_jobs_rest.rs= gives every =ah= a fixture =HOME= /and/ points
+  =XDG_DATA_HOME= at that home's =.local/share=, so the daemon log this issue
+  describes is exactly the fixture user's own =daemon.log=:
+  =t_ah_rest_direct_launch= failed at its =--via-daemon= step with
+
+  : refusing to start the daemon under the test harness: its log file
+  : /tmp/ah-sbj-UoMHwn/home/.local/share/agent-harbor/daemon.log is in the
+  : per-user primary log directory /tmp/ah-sbj-UoMHwn/home/.local/share/agent-harbor, ...
+
+  It passed only in dev mode (=AH_DEV_MODE=1=, which the dev shell exports),
+  where the default log moves into the worktree's namespace; a shell without
+  dev mode (a lean VM shell, a release-channel build) fails it. The same
+  default points every other =AH_HOME=-isolated daemon whose =XDG_DATA_HOME=
+  is unset at its user's own =daemon.log=: refused under the harness
+  (=sandbox_jobs_cloud_vm.rs= run without =run-test-suite.sh=, the
+  fleet-connect harness outside dev mode), written outside it.
+
+* Resolution
+
+  The daemon an =ah= command auto-starts (and a hot-upgrade successor) now
+  logs to =ah_logging::daemon_log_path=: =AH_LOG_FILE= when set, else
+  =$AH_HOME/daemon.log= when =AH_HOME= is set, else the standard location as
+  before. Every spawner uses it (=rest_cli=, =webui=, =acp=, =tui=,
+  =agent start='s VM-session daemon, =daemon upgrade='s successor, =ah-tui=
+  record). Specified in =specs/Logging-Guidelines.md= § "Daemon log
+  location". The guard is unchanged.
+
+  =sandbox_jobs_rest.rs= no longer tolerates =daemon.log= in the fixture
+  home's default data directory: =assert_no_leak= now allows no file there.
+  The fleet-connect harness and the launcher e2e diagnostics read the log
+  from =AH_HOME=.
+
+  Evidence: =t_ah_rest_direct_launch= on the Linux VM without dev mode fails
+  at =a4d84548517= with the refusal above and passes with the change;
+  =an_isolated_daemon_logs_inside_its_ah_home= (=ah-logging=) pins the
+  resolution order.
+
+  Left as it was: the logs of =ah= itself and its other components stay in
+  the standard directory whatever =AH_HOME=; the daemon leak half of
+  =2026-10-27-launcher-basic-e2e-tests-leave-a-daemon-writing-the-real-daemon-log.org=
+  is separate and still open.

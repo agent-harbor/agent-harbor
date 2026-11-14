@@ -319,6 +319,33 @@ A dev build in dev mode inside a git worktree logs below the worktree's own
 `{dirname}-{hash}` directory instead, the component that isolates its state
 ([Local-State-Channels.md](Local-State-Channels.md)).
 
+#### Daemon log location
+
+The per-user daemon an `ah` command starts on demand (and a hot-upgrade
+successor that replaces it) logs to the `--log-file` its spawner passes,
+`ah_logging::daemon_log_path`:
+
+1. `AH_LOG_FILE`, when set, as for every component;
+2. else, when `AH_HOME` is set, `$AH_HOME/daemon.log`, beside the daemon's
+   database, PID file and control socket, which `AH_HOME` already moves
+   ([Auto-Daemonization.md § PID file](Auto-Daemonization.md#pid-file)). A
+   relative `AH_HOME` is made absolute against the spawner's working
+   directory;
+3. else `daemon.log` in the platform-standard directory above (in dev mode
+   the worktree's namespace).
+
+A daemon isolated by `AH_HOME` thus never writes the user's own `daemon.log`.
+Before 2026-11-14 it wrote that file whatever its `AH_HOME`, and under the
+test harness it was refused for it
+([Auto-Daemonization.md § Test-run binding](Auto-Daemonization.md#test-run-binding);
+`issues/2026-10-25-the-daemon-log-ignores-the-daemons-isolated-state.org`).
+Only the daemon's log follows `AH_HOME`; the logs of `ah` itself and of its
+other components stay in the standard directory. That includes a daemon
+started directly (`ah server start` with no `--log-file`),
+which logs to `acp-access-point.log` there: a test that starts one gives it
+`AH_LOG_FILE` or `--log-file` inside its own directory, or the test-harness
+guard refuses it outside dev mode.
+
 #### Optional CLI Parameters
 
 These parameters control log output format and file location:

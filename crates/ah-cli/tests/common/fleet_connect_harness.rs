@@ -761,36 +761,12 @@ pub struct UserHost {
 }
 
 impl UserHost {
-    /// Where the daemon this host spawns writes `daemon.log`.
-    ///
-    /// Mirrors `ah_logging::get_standard_log_path_for_component("daemon")` for
-    /// the isolated HOME this host exports: macOS nests logs under
-    /// `~/Library/Logs`, Linux under `~/.local/share/agent-harbor`, Windows
-    /// under `%APPDATA%/agent-harbor`. A single hardcoded layout is wrong on
-    /// every other platform — the previous `Library/Logs` spelling could never
-    /// observe a Linux daemon.
-    ///
-    /// In dev mode (the dev shell exports `AH_DEV_MODE=1`, and the host does
-    /// not scrub it) the log moves into the worktree's namespace below that
-    /// directory (`ah_logging::log_dir_for`), as the daemon's state does. The
-    /// namespace is the one this test process resolves, which is the `ah`
-    /// child's only for a host without [`Self::with_workspace`] (the child
-    /// then runs in this process's working directory).
+    /// Where the daemon this host spawns writes `daemon.log`: inside the
+    /// host's `AH_HOME`, the state root it isolates the daemon in
+    /// (`ah_logging::daemon_log_path`), on every platform and in dev mode
+    /// alike.
     pub fn daemon_log_path(&self) -> PathBuf {
-        assert!(
-            self.workspace.is_none(),
-            "daemon_log_path resolves the dev-mode namespace of this process's working directory"
-        );
-        #[cfg(target_os = "macos")]
-        let primary = self.home.join("Library").join("Logs");
-        #[cfg(target_os = "linux")]
-        let primary = self.home.join(".local").join("share").join("agent-harbor");
-        #[cfg(target_os = "windows")]
-        let primary = self.appdata.join("agent-harbor");
-        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-        let primary = self.home.clone();
-        ah_logging::log_dir_for(&primary, ah_domain_types::get_worktree_suffix().as_deref())
-            .join("daemon.log")
+        self.ah_home.join("daemon.log")
     }
 }
 
@@ -867,17 +843,16 @@ impl UserHost {
             .env("XDG_STATE_HOME", &self.state)
             .env("XDG_RUNTIME_DIR", &self.runtime)
             .env("XDG_CONFIG_HOME", &self.config_home)
-            // The daemon resolves its log under XDG_DATA_HOME when set and
-            // under $HOME/.local/share otherwise (Linux), and under %APPDATA%
+            // `ah`'s own logs resolve under XDG_DATA_HOME when set and under
+            // $HOME/.local/share otherwise (Linux), and under %APPDATA%
             // (Windows). Strip the ambient XDG override so the Linux path is
             // a pure function of the isolated HOME, and isolate APPDATA so a
-            // Windows daemon can neither pollute the real roaming profile nor
-            // hide its log from `daemon_log_path`.
+            // Windows `ah` cannot pollute the real roaming profile.
             .env_remove("XDG_DATA_HOME")
             .env("APPDATA", &self.appdata)
-            // This host's logs live at the standard path under its own
-            // HOME/APPDATA (`daemon_log_path`); a suite-level `AH_LOG_FILE`
-            // would move them to the run's shared log instead.
+            // The daemon's log lives in this host's AH_HOME
+            // (`daemon_log_path`); a suite-level `AH_LOG_FILE` would move it
+            // to the run's shared log instead.
             .env_remove("AH_LOG_FILE")
             .env("AH_DAEMON_PID_FILE", &self.pid_file)
             .env("AH_DAEMON_CONTROL_SOCK", &self.control_sock)
