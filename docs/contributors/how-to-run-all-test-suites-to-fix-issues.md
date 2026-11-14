@@ -239,6 +239,14 @@ wrapper:
 - Caps memory via a cgroup scope on Linux (prevents the suite OOM-killing the
   host), and cleans stale Agent Harbor temp dirs on startup.
 
+The guard only sees nextest runs: a bare `cargo test` runs no nextest setup
+script, so it is not refused — it just skips all of the above. The
+`verify-test-recipes-use-runner` pre-commit hook
+(`scripts/check_test_recipes_use_runner.py`) therefore rejects any Justfile
+recipe that runs `cargo test`, `cargo nextest run` or `cargo insta test`
+outside the wrapper. A recipe that genuinely must run outside it states why in
+its comment block with a `test-runner: exempt` line.
+
 So: **always use `just test-*`.** If `just test-rust` is too broad or fills the
 disk, narrow with `just test-rust-package` / `just test-rust-single` — do _not_
 drop down to bare `cargo nextest`. When the guard fires, the fix is to switch to
