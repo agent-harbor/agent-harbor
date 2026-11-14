@@ -1,0 +1,102 @@
+#+TITLE: On the --ah-acp-server route the voice brain gets no Claude Code telemetry, so the brain bench rejects every run
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor @ 11657c433 (the bench tree: c580f4809 with the harness from 3c47e4a61), =ah= 0.6.17 built from 3c47e4a61, on m1-mini; the code cited is agent-harbor @ 8b3be1fa4 (=agents=)
+  :area: PoC/voice-mode/brain/run.sh (=--ah-acp-server=), PoC/voice-mode/brain/brain.py (=--trace=, =--agent-command=), PoC/voice-mode/latency/brain_bench.py (=measurement_reasons=)
+  :END:
+
+* Observed
+
+  m1-mini, 2026-11-14 08:30 EET, in the desktop-session tmux server:
+  =latency/run.sh brain --repeat 3 --host-mode m1-mini --brain-ah-acp-server ...=
+  rejected late/branch r1 three times and stopped:
+
+  #+begin_example
+  20261114-m1-brain-ah-brain-late-branch-r1 (attempt 1): load 17.41
+    rejected: no model telemetry for the answering request
+  20261114-m1-brain-ah-brain-late-branch-r1 (attempt 2): load 8.30
+    rejected: no model telemetry for the answering request
+  20261114-m1-brain-ah-brain-late-branch-r1 (attempt 3): load 5.74
+    rejected: no model telemetry for the answering request
+  BLOCKED: 20261114-m1-brain-ah-brain-late-branch-r1 rejected 3 times
+  BENCH-DONE rc=4
+  #+end_example
+
+  Each attempt otherwise worked: the access point selected the account,
+  mapped the adapter's own session id ("the adapter chose its own session
+  id; translating between the two"), and the brain answered correctly
+  ("The platform repo is on the agents branch, same as the rest of the dev
+  workspace.", first note 66.7 s, 39.0 s and 26.8 s after the end of
+  speech). The answering turn had no telemetry records at all.
+
+* Why (confirmed from the code)
+
+  - =brain.py --trace= starts its OTLP log receiver (=telemetry.OtlpLogReceiver=,
+    on a free port) and puts =telemetry.claude_code_env(endpoint)= into the
+    environment of the agent command it starts (=main=, =AcpAgent=).
+  - On this route that agent command is
+    =ah acp server --endpoint <socket> --daemonize disabled=. With an explicit
+    socket path it is only a relay: =forward_uds_with_io=
+    (=crates/ah-cli/src/acp.rs=) copies stdio to the socket and back, and
+    sends nothing of its environment.
+  - =brain/run.sh --ah-acp-server= started =ah agent access-point ...
+    --acp-agent-cmd claude-code-acp= /before/ =brain.py=, with run.sh's own
+    environment. The access point spawns the adapter, and so Claude Code,
+    with that environment: =spawn_and_initialize=
+    (=crates/ah-agents/src/agent_init.rs=) inherits it, adds the selected
+    account's variables, and removes only the control-plane keys
+    (=ACP_AGENT_FORBIDDEN_ENV_KEYS=) and, when it injects the account's token,
+    the other Anthropic credential spellings (=adapter_environment=,
+    =crates/ah-cli/src/agent/launch_credentials.rs=). Nothing in =ah= sets,
+    reads or removes =CLAUDE_CODE_ENABLE_TELEMETRY= or =OTEL_*= (its own
+    exporter is configured by =[telemetry.otel]=, =crates/ah-otel=).
+  - So Claude Code ran without =CLAUDE_CODE_ENABLE_TELEMETRY= and the OTLP
+    endpoint, exported nothing, and =brain_bench.measurement_reasons= rejected
+    the run.
+
+  =latency/tests/test_brain_agent_command.py= drove that route with stand-in
+  agents that do not report telemetry, so it did not catch this.
+
+* Expected
+
+  VMP-M5 deliverable 3 (=milestones/2026-11-02-Voice-Mode-Prototypes.milestones.org=,
+  VMP-M5 "Deliverables": "Measure brain latency ... and break it down: ACP
+  round-trips, tool calls, model time") and its verification entry
+  =latency_bench_brain_first_event= ("every answering turn has model
+  telemetry") need Claude Code's telemetry on every route. Q11 (VMP-M5
+  Implementation Details) makes the =--brain-ah-acp-server= route the one the
+  rerun uses.
+
+* Evidence
+
+  - The bench log and the access point's log of the 2026-11-14 run
+    (=bench.log=, =ah-bench.log=, redacted, kept by the VMP-M5 bench agent on
+    m4), and the per-attempt run reports
+    (=20261114-m1-brain-ah-brain-late-branch-r1-a{1,2,3}=).
+  - Without a real session: =test_the_access_point_gives_its_adapter_the_brains_telemetry=
+    in =latency/tests/test_brain_agent_command.py= (added with the fix) fails
+    against the run.sh of 8b3be1fa4: the adapter the access point spawns has
+    none of the telemetry variables, and the answering turn has no telemetry
+    records.
+
+* Suggested direction
+
+  Start the access point from the brain's agent command, so it inherits the
+  brain's environment: =run.sh= gives =brain.py= a script as its
+  =--agent-command= that starts the access point on a private socket and then
+  runs the =ah acp server= relay, and stops the access point when the brain
+  ends. Each brain then has its own access point, and its Claude Code reports
+  only to its own receiver. The alternative, fixing the receiver's port before
+  either starts, leaves a window in which another process can take the port;
+  having the access point forward a per-session environment from the client
+  would be a new ACP feature.
+
+* Related
+
+  - VMP-M5 Implementation Details, "Q11: the brain's route through Agent
+    Harbor's account selection".
+  - =issues/2026-11-13-the-scored-account-policy-excludes-every-claude-candidate-and-falls-back-to-most-recently-used.org=
+    (seen on the same route).
