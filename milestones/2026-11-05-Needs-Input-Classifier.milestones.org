@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: The operator's decisions 2 and 3 of 2026-11-13 (NI-M8 § Hand-off (2026-11-13, the operator's decisions 2 and 3)). NI-M7 (the operator's session-ending decisions of 2026-11-12). The ledger-sourced misses of NI-M6's BEFORE sample (issues/2026-11-11-ledger-sourced-sessions-report-no-background-work-their-screens-show.org), then NI-M6's AFTER half once pin 21 is deployed. NI-M2 follow-up: attribute the 75 late continuations and the 42 unattributed task notifications of § Evidence.
-  :last_updated: 2026-11-12
+  :next_steps: NI-M8: the manager's answer 1 of 2026-11-14 (a cut recording is unknown only until a quiescent turn end; T10 amendment, then test first), then decision 3, specced, to build (NI-M8 § Hand-off (2026-11-14, decisions 2 and 3)); decision 2 is done. NI-M7 (the operator's session-ending decisions of 2026-11-12). The ledger-sourced misses of NI-M6's BEFORE sample (issues/2026-11-11-ledger-sourced-sessions-report-no-background-work-their-screens-show.org), then NI-M6's AFTER half once pin 21 is deployed. NI-M2 follow-up: attribute the 75 late continuations and the 42 unattributed task notifications of § Evidence.
+  :last_updated: 2026-11-14
   :current_milestone: NI-M4
   :executive_summary: Planned: "needs input" becomes the operator-waiting state only; a session whose sub-agents, background commands or monitors still run is waiting on background work and stays out of the inbox, proven step by step by scenario files.
   :END:
@@ -528,8 +528,7 @@
 
 ** NI-M8: Every recording runs its own ledger (operator decision, 2026-11-12)
    :PROPERTIES:
-   :status: completed
-   :completed: 2026-11-13
+   :status: in_progress
    :depends_on: NI-M4
    :END:
 
@@ -564,6 +563,8 @@
     - [X] A Claude Code recording without a ledger reads =sub_agents= as unobservable; the passthrough recorder's sub-agent hooks no longer make it observable (=activity_observability=, crates/ah-tui).
     - [X] A recording whose watcher follows no transcript of its own reads the ledger's classes as unobservable (ledger-miss's T0, 759ce1a27, which NI-M8 is rebased onto).
     - [X] Review fixes: each session belongs to the nearest recording (lease files name their agent; a recording run inside another's agent keeps its sessions); a session a launch continues by its arguments (=codex resume --last=) is followed only as rule 3 allows; only unheld companion leases quiet for a minute are removed; agents without a session map list no companion leases; off Unix a process other than the agent is unmapped; the open-rollout map reads only the agent's descendants' descriptors.
+    - [X] Operator decision 2 (2026-11-13): a runner that continues a recording rebuilds Claude Code's task ledger from the ledger projections the AHR records (Session-Activity-States.md T10); its classes stay unobservable until the rebuild is complete and its watcher follows the resumed transcript.
+    - [ ] Operator decision 3 (2026-11-13): each attribution decision recorded in the AHR (=session.native.attribution=, AHR-Event-Fusion.md rule 3). Specced; the build plan is in § Hand-off (2026-11-14, decisions 2 and 3).
 
 *** Verification
     - test_name: test_ni_m8_concurrent_recordings_each_count_their_own_sub_agents
@@ -581,6 +582,9 @@
     - test_name: test_ni_m8_a_companion_continues_only_its_own_agents_session
       description: A companion whose launch continues the most recent Codex session (=codex resume --last=) does not follow a rollout another recording's agent runs, and follows one its own agent runs (review finding).
       status: passing (2026-11-12; red with the rule 3 check on continued sessions disabled)
+    - test_name: the_resumed_headless_runner_knows_its_ledgers_classes
+      description: Decision 2. A real runner replacement of a Claude Code session (=..._native_...= for the native recorder, crates/ah-cli/tests/runner_upgrade_resume_lu_m6.rs) - the new runner publishes a state whose ledger classes are known; the recording holds one =session.activity.ledger-rebuilt= naming the old runner's projections, each runner's projections on its side of it, and the daemon is sent neither event. Unit tests: =ah-agent-activity= =test_ni_d2_*= (the projection gives the line's signals for every scenario and edge shape, keeps no private text, a rebuilt ledger forgets the exited process's wakeups) and ah-tui =a_continuing_runners_state_feed_waits_for_its_rebuild=.
+      status: passing (2026-11-14; red without the adopted runner naming its resumed session, "timed out waiting for the new runner to confirm the resume", and red without the rebuild, on the ledger-rebuilt assertion)
 
 *** Hand-off (2026-11-13)
     State: NI-M8 completed and pushed to =agents= (0612f5df0..cd1970cc9): dc33b4811, f4ebe0f74 and 9b3b8361f (spec), b8f83ef46 and cd1970cc9 (code), rebased onto ledger-miss's T0 (759ce1a27), which it needs: without T0 a companion whose agent cannot be attributed follows no transcript and its feed read the ledger's classes as known and empty.
@@ -598,3 +602,24 @@
     The failing test: branch =wip/ni-d2-resume-ledger= (=the_resumed_{headless,native}_runner_knows_its_ledgers_classes= in crates/ah-cli/tests/runner_upgrade_resume_lu_m6.rs). The stand-in now writes a real transcript and registry entry where the agent says its directories are (the fixture's own paths were not the agent's). The old runner's precondition passes for the headless runner, which then never fences for the upgrade after =PrepareUpgrade= and a turn end; the native runner publishes no state at all in this fixture. Next: find why the headless runner does not fence once its ledger knows its classes (read the states it publishes after =PrepareUpgrade=), then why the native one publishes none, before the test can fail where it should.
     Findings for 3: the verdict is =SessionAttribution { Child, Another, Unmapped }= (=session_attribution.rs=, =pub(crate)=), made in =run_watch_loop= (=recorder_ingest.rs=) and only logged; first versus companion is the private =TupleRole=. The watcher's channel to the recorder carries only =SessionFileEvent=s, so the event needs a way through it; =lineage::agent_session_report_from_header= is the precedent for an AHR event derived from watcher output. =test_ni_m8_concurrent_recordings_each_count_their_own_sub_agents= (crates/ah-cli/tests/runner_prepare_upgrade_lu_m6.rs) reads AHR observations and is the model for its test.
     Open questions to the operator (2026-11-13): decision 1 names Claude Code only; Codex's open-rollout session map on Linux is kept as written. For decision 2, a projection of the ledger's fields or the raw lines.
+    Answered (operator, 2026-11-13): Codex keeps its map on Linux, the decision naming Claude Code as today's example only; the AHR records the ledger projection.
+*** Hand-off (2026-11-14, decisions 2 and 3)
+    Decision 2 is done (see its Verification entries above and the commits below). Decision 3 is specced, not built.
+    Decision 2, on =agents= (rebased onto 38f2fe591, which another session landed meanwhile with two fixes this work also needed: the resume probe id, and the adopted runner naming the session it resumes; this branch's own copies of both were dropped in the rebase):
+    - docs(specs): the AHR records the ledger projection; a continuing runner rebuilds the ledger (Session-Activity-States.md T10 and § The ledger projection; Live-Upgrades.md § Stop and resume step 4, "Its ledger"; AHR-Event-Fusion.md rule 4 and the operator's answer on Codex in rule 3).
+    - feat(activity): rebuild the task ledger from the AHR after a runner replacement (=ah_agent_activity::ledger_projection=, =ClaudeTaskLedger::replay_projection= / =process_ended=; ah-tui =runner_adopt::LedgerRebuild=, =SessionStateFeed= records =session.activity.ledger-line= to the AHR only and =session.activity.ledger-rebuilt= after a rebuild).
+    - test(ni): a replacement runner rebuilt its ledger from the old runner's projections.
+    An adversarial review's findings are fixed in those commits, except two reported to the operator: a recording whose tail is cut inside a block (a rollback after a killed runner) leaves the rebuilt runner's classes unobservable for its lifetime, as T10 says, which blocks that session's checkpoints; lines the old runner had not read when it closed the AHR are not projected (after T6 they hold no counts).
+    Measured on the way: after a live upgrade the rebuild restores no counts (T6 ended every task with the old agent); the counts are known at once because the new runner follows the resumed transcript from its launch. Without that, the new runner's classes stayed unobservable, the resume was never confirmed, and every Claude Code upgrade reached its resume deadline.
+    Decision 3, to build (spec: AHR-Event-Fusion.md rule 3, "Each attribution decision is recorded in the AHR", committed separately):
+    - In ah-agents: a =NativeSessionWatchPlan::attribution_log()= handle (an =Arc<Mutex<Vec<AttributionRecord>>>=, as =main_transcript_followed= is shared) with =AttributionRecord { native_session_id, transcript, followed, reason }= and =reason= one of own, joined, unmapped-alone, resumed, another, unknown. A plan method tells a companion from a first recording (=TupleRole::first= is =None= for a companion).
+    - Decision points in =run_watch_loop= (recorder_ingest.rs): the root-candidate verdict loop (=SessionAttribution::Child= → own or joined by role; =Unmapped= with =may_follow_unmapped= → unmapped-alone, without → unknown; =Another= → another). Record a followed verdict when its watcher actually starts (the =list_pinned_session= sites), since a verdict can be followed by an ambiguity wait; record a refusal where =not_followed.insert= is new (already deduplicated). The session a launch continues (=ResumedFind::One=) and the named resumed transcript are =resumed= when followed. The =/clear= successor is =own=.
+    - In ah-tui: drain the log into =session.native.attribution= observations, AHR only (extend =is_recording_only=), in both recorders' watcher loops (where =observe_followed= runs, but for every agent, not only Claude Code's feed). The recorder that runs without native ingestion because its agent has no session map and its tuple is held (=prepare_native_session_lease= returning no plan) records one event with null session and =unknown=.
+    - Tests: =test_ni_m8_concurrent_recordings_each_count_their_own_sub_agents= (crates/ah-cli/tests/runner_prepare_upgrade_lu_m6.rs) reads AHR observations and is the model: two concurrent recordings, the first records =own=, the second =joined=; one runner alone on an unmapped session records =unmapped-alone=; a Gemini second recording records =unknown=; ah-agents unit tests in the =test_ni_m8_*= family for =another= and =resumed=.
+    Found, not this work's: =test_ni_m8_concurrent_recordings_each_count_their_own_sub_agents_native= fails on a clean =agents= (38f2fe591's message).
+    Manager's answers (agent-upgrades, 2026-11-14):
+    1. A recording whose tail is cut inside a block must not leave the classes unknown for the session's lifetime. Unknown holds only until the followed transcript reaches a quiescent point: a turn end with no open tasks, by the ledger's own rules. From there the counts are known. To do, first: amend T10 (Session-Activity-States.md) in its own commit, then a failing test, the fix, a revert check, a reviewer and a push. Where: today =SessionStateFeed::rebuild_failed= (crates/ah-tui/src/record.rs) blocks =observe_followed= for good. It becomes "rebuild incomplete", which lifts once the watcher follows the resumed transcript (T0) and the ledger, fed only this runner's own lines, reaches a turn end with every class it reports empty. Test first in ah-tui, beside =a_continuing_runners_state_feed_waits_for_its_rebuild=: an unreadable rebuild stays unobservable until such a turn end, then is known; and stays unobservable at a turn end with a task still open. An LU-M6 case can cut the =.ahr= inside its last block before the new runner adopts it.
+    2. Lines the old runner never read hold no counts after T6: agreed, no change.
+    3. Leave =.repro/records= alone in the shared checkout.
+    4. The two extra attribution reasons (=resumed=, =another=) are approved. Decision 3 is next after (1), on the plan above.
+    Host note: a background command is reported as exit 130 when the turn ends while it keeps running; run builds detached (=setsid nohup=) and wait on their pid. A full ah-cli test build took 30 to 60 minutes under the host's load on 2026-11-14.

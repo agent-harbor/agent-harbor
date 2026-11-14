@@ -1,0 +1,64 @@
+#+TITLE: The enrollment pool leaks one QUIC client UDP socket per successful reconnect, and a flapping hub reconnects every second; it exhausted the ephemeral UDP ports of nixos-ci-bare-002 and took DNS down
+
+* Issue
+  :PROPERTIES:
+  :status: open -- cause determined and reproduced by a test; fix in progress
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor-cli 0.6.17 (pin 21, 0957d4d60c) on nixos-ci-bare-002; the code is unchanged on origin/agents 5c94fbef
+  :area: crates/ah-cli/src/server/enrollment_pool.rs (=production_connector::ProductionConnector::connect=, the supervisor loop's =Disconnected= arm)
+  :END:
+
+* Observed
+
+  Reported by the fleet manager (=agent-upgrades=); the daemon log excerpts below are quoted
+  from that report, not read by the filing agent (the host is read-only to it).
+
+  - From about 19:30Z on 2026-11-13 DNS was down on all of nixos-ci-bare-002. The user =ah=
+    daemon there (pid 2398886, agent-harbor-cli 0.6.17, up 2 days) held about 28,400 fds and
+    =/proc/net/sockstat= showed =UDP: inuse 28241=. Every ephemeral UDP port was taken, so
+    systemd-resolved, nix, git and gh failed.
+  - Its =daemon.log= shows =ah_cli::server::enrollment_pool= (enrollment
+    =macbook-2012.home.arpa=) leaking one QUIC client UDP socket per reconnect since
+    2026-11-11, then =bind QUIC client endpoint: Address already in use (os error 98)=. The
+    morning's hub outage probably drove a reconnect storm.
+  - Handing the daemon over to pin 21 freed the sockets (UDP inuse 10). Other hosts' UDP inuse
+    at the time: home-pc 64, high-mem-server 33, arch 11, gpu-servers 8, macbook-2012 7 --
+    every long-lived daemon is leaking at some rate; nixos-ci-bare-002 was only the first to
+    run out.
+
+* Cause (code, origin/agents 5c94fbef)
+
+  1. =ProductionConnector::connect= binds a fresh =Endpoint::client("0.0.0.0:0")= for every
+     attempt. After a successful handshake it ends with =Box::leak(Box::new(endpoint))=; the
+     comment calls this "bounded by the daemon's lifetime", but the supervisor reconnects for
+     the daemon's whole lifetime, so it is unbounded. (Introduced by 254c4639e36, 2026-06-11,
+     M14. A /failed/ handshake returns early and drops its endpoint, so only connections that
+     get established leak: exactly the "hub accepts, then drops" outage shape.)
+  2. The supervisor's =ConnectionOutcome::Disconnected= and =HandshakeFailed= arms set
+     =attempt = 1=, so after a connection that lived a moment the next wait is the first step
+     (1 s, jittered 0.5-1.5 s) and never escalates. A hub that flaps at the accept-then-close
+     level therefore costs about one leaked socket per second.
+
+* Expected
+
+  =specs/Executor-Enrollment.md= (executor-side reconnect, ~line 2216): the daemon "enters an
+  exponential-backoff reconnect loop: 1 s, 2 s, 5 s, 10 s, 30 s, 60 s (capped)". Neither a
+  reconnect loop nor a flapping hub may cost the process a resource per iteration. Not
+  specified, proposed (and added to the spec by the fix): one client UDP endpoint per daemon
+  process, shared by every enrollment and every reconnect; and the schedule restarts at its
+  first step only after a connection has stayed up for a stability window, so a hub that
+  accepts and immediately drops escalates to the 60 s cap.
+
+* Evidence
+
+  - Test: =endpoint_leak_tests= in the same file: 60 redials against a loopback hub that
+    accepts and drops each connection, counting =socket:= entries in =/proc/self/fd=.
+  - Binary: the tests run against the checkout at 5c94fbef.
+
+* Related
+
+  - Sibling check of the other long-lived QUIC and UDP users (=RealQuicBridge=, the REST
+    server's executor-control endpoints, =sandbox-core= =dns_filter=): none leak; recorded in
+    the fix's report.
+  - Health signal so the next leak is seen before DNS dies: see the =resources= check in
+    =specs/CLI/repo.md=.

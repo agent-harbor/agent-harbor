@@ -44,12 +44,14 @@ pub mod drain_endpoint;
 pub mod fan_out_parent;
 pub mod handlers;
 pub mod model;
+pub mod person_answer;
 pub mod publish_await;
 pub mod queue_forward;
 pub mod reaper;
 pub mod request_attention;
 pub mod resolver;
 pub mod router;
+pub mod session_handoff;
 pub mod sink;
 pub mod sinks;
 pub mod state_machine;
@@ -139,6 +141,12 @@ pub use model::{
     NotificationSource, NotificationState, OwnerId, OwnerScope, PresenceStateMatcher,
     RecipientMatcher, ResponsePayload, RouteId, SinkCapabilities, SinkKind, SourcePatternMatcher,
     TimeWindow, Trust, Urgency,
+};
+pub use person_answer::{
+    ANSWER_BY_EXTRAS_KEY, ANSWER_BY_PERSON, PERSON_ANSWER_EXTRAS_KEY, PersonAnswerError,
+    PersonAnswerVia, PersonCredential, VISUAL_HANDOFF_URL_EXTRAS_KEY, notification_for_sink,
+    person_answer_proof, record_person_answer, redact_person_only_extras, requires_person_answer,
+    scrub_person_answer_secret, verify_person_answer,
 };
 pub use publish_await::{AwaitCancellation, AwaitOutcome, PendingAwaitRegistry};
 pub use queue_forward::{

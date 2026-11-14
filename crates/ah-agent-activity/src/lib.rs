@@ -72,7 +72,10 @@ pub use checkpoint::{
 pub use checkpoint_publisher::{
     CHECKPOINT_EVENT, CheckpointPublisher, CheckpointReport, HEARTBEAT_MS, STALE_AFTER_MS,
 };
-pub use claude_ledger::{ClaudeTaskLedger, parse_rfc3339_ms};
+pub use claude_ledger::{
+    ClaudeTaskLedger, LEDGER_LINE_EVENT, LEDGER_REBUILT_EVENT, ledger_projection, parse_rfc3339_ms,
+    reduce_queued_text,
+};
 pub use claude_replay::{
     line_ended_task_ids, line_time_ms, notified_task_ids, read_only_session_lines,
     read_session_lines, replay_lines, session_transcripts,

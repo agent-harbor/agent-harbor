@@ -21,13 +21,21 @@ use ah_local_db::RuntimePayloadClassification;
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 
+/// Environment variables only an installed runtime sets.
+///
+/// `AH_DAEMON_PAYLOAD_VERSION` is deliberately absent. It is the daemon's
+/// PID-file identity (a fingerprint of the executable a client compares
+/// against, `specs/Live-Upgrades.md` § "Daemon identity"), and every CLI spawn
+/// of a daemon passes it, a source build's included. Counting it as a marker
+/// made every daemon a source-built `ah` started refuse every session it
+/// launched ("may not downgrade to development mode"). The activation store's
+/// version id is carried by `AH_RUNTIME_VERSION` and `AH_RUNNER_VERSION`.
 const INSTALLED_RUNTIME_MARKERS: &[&str] = &[
     "AH_ACTIVATION_STORE",
     "AH_RUNTIME_ROOT",
     "AH_RUNTIME_ROOT_CHANNEL",
     "AH_RUNTIME_GC_ROOT",
     "AH_RUNTIME_VERSION",
-    "AH_DAEMON_PAYLOAD_VERSION",
     "AH_RUNNER_VERSION",
 ];
 

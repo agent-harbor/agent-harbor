@@ -125,6 +125,7 @@ test.describe('installDaemonAuthorization', () => {
       'http://127.0.0.1:3001/api/v1/auth/step-up*',
       'http://127.0.0.1:3001/api/v1/audit/data-sources*',
       'http://127.0.0.1:3001/api/v1/credentials*',
+      'http://127.0.0.1:3001/api/v1/notifications*',
     ]);
     // SDS6: the step-up and audit routes take the token too.
     for (const url of [
@@ -170,6 +171,7 @@ test.describe('installDaemonAuthorization', () => {
         'http://127.0.0.1:3001/api/v1/auth/step-up*',
         'http://127.0.0.1:3001/api/v1/audit/data-sources*',
         'http://127.0.0.1:3001/api/v1/credentials*',
+        'http://127.0.0.1:3001/api/v1/notifications*',
       ],
     });
 
@@ -187,6 +189,28 @@ test.describe('installDaemonAuthorization', () => {
         authorization: 'AhSessionToken other',
       }),
     ).toEqual({ authorization: 'AhSessionToken other' });
+  });
+
+  test('signs in the person on the notification surface (handoff answers), from the GUI window only', () => {
+    const fake = fakeHook();
+    installDaemonAuthorization(fake.hook, CREDENTIAL, GUI_WEB_CONTENTS_ID);
+    for (const url of [
+      'http://127.0.0.1:3001/api/v1/notifications?recipient_user=me',
+      'http://127.0.0.1:3001/api/v1/notifications/0190f3a4-0000-7000-8000-000000000000',
+      'http://127.0.0.1:3001/api/v1/notifications/0190f3a4-0000-7000-8000-000000000000/respond',
+    ]) {
+      expect(isDataEndpointRequest(CREDENTIAL, url, 'POST'), url).toBe(true);
+      expect(fake.send(url), url).toEqual({ Authorization: 'AhUiToken invented-gui-token' });
+      // A browser-automation window in the same session is not signed in.
+      expect(fake.send(url, {}, { webContentsId: GUI_WEB_CONTENTS_ID + 1 }), url).toEqual({});
+    }
+    for (const url of [
+      'http://127.0.0.1:3001/api/v1/notificationsx',
+      'http://127.0.0.1:3001/api/v1/notification-routes',
+      'http://127.0.0.1:3002/api/v1/notifications',
+    ]) {
+      expect(isDataEndpointRequest(CREDENTIAL, url, 'POST'), url).toBe(false);
+    }
   });
 
   test('signs in only the GUI window, not other web contents in the session', () => {

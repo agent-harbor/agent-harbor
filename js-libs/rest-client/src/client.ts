@@ -336,6 +336,8 @@ import type {
   AccountLimitsRefreshRefused,
   AccountLimitsRefreshRequest,
   AccountLimitsRefreshResult,
+  AccountPickerItems,
+  AccountPickerQuery,
 } from './types.js';
 import { llmTrafficFilterQuery } from './llm-traffic.js';
 import type {
@@ -1804,6 +1806,20 @@ export class ApiClient {
    */
   async listAccountLimits(query?: AccountLimitsQuery): Promise<AccountLimitsList> {
     return this.request(`/account-limits${ApiClient.accountLimitsQueryString(query)}`);
+  }
+
+  /**
+   * What the account picker lists for an agent
+   * (`GET /api/v1/account-picker?agent=<agent>[&sessionId=<id>][&repo=<url>]`):
+   * the Auto strategies and the accounts, with the reason an account cannot be
+   * chosen. A data endpoint, like the account limits it is read from.
+   */
+  async getAccountPicker(query: AccountPickerQuery): Promise<AccountPickerItems> {
+    const params = new URLSearchParams();
+    params.set('agent', query.agent);
+    if (query.sessionId) params.set('sessionId', query.sessionId);
+    if (query.repo) params.set('repo', query.repo);
+    return this.request(`/account-picker?${params.toString()}`);
   }
 
   /** One account's limits (`GET /api/v1/account-limits/{account_id}`). */

@@ -1826,7 +1826,7 @@ mod tests {
         let mut config = make_test_config(&temp_dir);
         let limits = fleet_mix_registry(&config, |_| true).await;
         for strategy in [
-            SelectionStrategy::Auto,
+            SelectionStrategy::Balanced,
             SelectionStrategy::Default,
             SelectionStrategy::RoundRobin,
             SelectionStrategy::HighestLimit,
@@ -2067,7 +2067,7 @@ mod tests {
         let limits = fc10_registry(&config).await;
 
         for strategy in [
-            SelectionStrategy::Auto,
+            SelectionStrategy::Balanced,
             SelectionStrategy::Default,
             SelectionStrategy::RoundRobin,
         ] {
@@ -2082,7 +2082,7 @@ mod tests {
         }
 
         // The configured default is the exhausted account.
-        config.selection_strategy = SelectionStrategy::Auto;
+        config.selection_strategy = SelectionStrategy::Balanced;
         config
             .default_accounts
             .insert("claude".to_string(), "fc10-exhausted".to_string());

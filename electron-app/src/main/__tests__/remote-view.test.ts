@@ -301,4 +301,29 @@ test.describe('RemoteViewServer', () => {
     await expect(get(url)).rejects.toThrow();
     expect(wc.attached).toBe(false);
   });
+
+  // The run that asked for the view can end while the listener is still
+  // binding (a script that returns, throws or times out right after an
+  // unawaited `ah.requestHumanAttention`); its cleanup stops the view then.
+  // The view must not start listening afterwards: nothing would stop it, and
+  // it would keep serving the page after the run.
+  test('a view stopped while it is still binding never listens', async () => {
+    const view = new RemoteViewServer({
+      webContents: new FakeWebContents() as unknown as WebContents,
+      title: 'Solve it',
+      onEvent: () => undefined,
+    });
+    const starting = view.start();
+    view.stop();
+    const outcome = await starting.then(
+      url => url,
+      (error: unknown) => error,
+    );
+    if (typeof outcome === 'string') {
+      const status = await get(outcome).catch(() => 0);
+      throw new Error(`the stopped view listens at ${outcome} (GET answered ${status})`);
+    }
+    expect(outcome).toBeInstanceOf(Error);
+    expect((outcome as Error).message).toContain('stopped before it started');
+  });
 });

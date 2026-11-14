@@ -301,6 +301,40 @@ async fn test_session_supervision_delegated_handoff_is_nonce_bound_and_one_shot(
     result.with_context(|| log.hint())
 }
 
+/// A daemon a source-built `ah` spawned is a development runtime even though
+/// its environment carries `AH_DAEMON_PAYLOAD_VERSION`.
+///
+/// Every CLI spawn of a daemon stamps that variable with the daemon's PID-file
+/// identity (`specs/Live-Upgrades.md` § "Daemon identity"), installed or not.
+/// When the resolver counted it as an installed-runtime marker, the REST
+/// executor's admission refused every session such a daemon launched, so
+/// `ah review` failed every reviewer on a source build.
+#[test]
+fn test_session_supervision_daemon_payload_identity_is_not_an_installed_marker() -> Result<()> {
+    let log =
+        TestLog::new("test_session_supervision_daemon_payload_identity_is_not_an_installed_marker");
+    let _lock = RUNTIME_ENV_LOCK.get_or_init(|| Mutex::new(())).blocking_lock();
+    let _restore = RuntimeEnvironmentRestore::clear();
+    RuntimeEnvironmentRestore::set(
+        "AH_DAEMON_PAYLOAD_VERSION",
+        "0.0.0|bin:/build/ah:1:2:3:4:5|tools:ssh=<missing>",
+    );
+    let runtime = resolve_current_managed_runtime("cli-spawned-daemon-session", "ah-runtime")
+        .with_context(|| log.hint())?;
+    assert!(runtime.store().is_none(), "{}", log.hint());
+    assert!(runtime.payloads().is_empty(), "{}", log.hint());
+    assert!(
+        matches!(
+            runtime.classification(),
+            RuntimePayloadClassification::DevelopmentSource { .. }
+        ),
+        "{}",
+        log.hint()
+    );
+    log.record("daemon payload identity alone resolves to a development runtime");
+    Ok(())
+}
+
 #[test]
 fn test_session_supervision_installed_runtime_marker_omission_fails_closed() -> Result<()> {
     let log =

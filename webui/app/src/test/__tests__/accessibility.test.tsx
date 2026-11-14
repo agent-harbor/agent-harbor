@@ -216,6 +216,7 @@ function setupMocks(
     removeDraft: vi.fn(),
     launchExtras: () => [],
     launchFleet: () => undefined,
+    launchAccounts: () => undefined,
     applyLaunchOptions: vi.fn(),
     isSelected: () => (focusedDraftId ? focusedDraftId === drafts[0]?.id : false),
     saveStatus: () => 'saved' as const,
