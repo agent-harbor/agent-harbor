@@ -36,14 +36,18 @@
 //! store), and the read-only formats (Copilot, Cursor, VS Code Copilot Chat,
 //! Windsurf, Zed), which have no writer at all.
 //!
-//! The preflight is fail-closed. [`continuation_target`] refuses an agent
-//! without a capability before anything is read, and
+//! The preflight is fail-closed where §7.3 asks for an approval.
+//! [`continuation_target`] refuses an agent without a capability before
+//! anything is read, and
 //! [`AhrImportCapability::admit_under_default_context_policy`] applies the
-//! §7.3 default context policy (full supported history, no lossy
-//! compaction) to what reading the AHR showed: it refuses a lossy or
-//! `replay` result (no approval input exists yet) and a history that cannot
-//! be shown to fit the target's context limit. Both run before anything is
-//! written or allocated.
+//! §7.3 default context policy to what reading the AHR showed. §7.3
+//! requires an explicit approval only for a `structured_context` or
+//! `replay` result that omits, summarizes or changes recorded context, so:
+//! a `native` import is admitted, and its losses are reported in the
+//! coverage, not refused; a `replay` result, and a lossy `structured_context`
+//! result, are refused (no approval input exists yet); a `structured_context`
+//! history that cannot be shown to fit the target's context limit is
+//! refused. Both run before anything is written or allocated.
 
 use std::collections::BTreeMap;
 
@@ -120,22 +124,32 @@ impl AhrImportCapability {
     }
 
     /// Judge one import of this capability under the §7.3 default context
-    /// policy: full supported history, no lossy compaction, and no lossy or
-    /// best-effort result without an explicit approval. No approval input
-    /// exists yet, so every lossy or `replay` result is refused.
+    /// policy. §7.3 requires an explicit approval only for a
+    /// `structured_context` or `replay` result that omits, summarizes or
+    /// changes recorded context; no approval input exists yet, so those are
+    /// refused. A `native` import is admitted whatever it loses: §7.3 says
+    /// only that `native` is not assumed lossless, so its losses and its
+    /// undeclared context limit are reported in the coverage
+    /// ([`AhrImportCapability::writer_losses`], `AhrReadCoverage`), and the
+    /// archived resume of a Claude Code or Codex session keeps working.
     ///
     /// # Errors
     ///
-    /// The first [`AhrImportRefusal`] that applies, in this order: `replay`,
-    /// lossy, context limit undeclared, history not shown to fit.
+    /// The first [`AhrImportRefusal`] that applies, in this order: `replay`;
+    /// then, for `structured_context` only: lossy, context limit undeclared,
+    /// history not shown to fit.
     pub fn admit_under_default_context_policy(
         &self,
         agent: &AgentType,
         fidelity: &AhrImportFidelity,
     ) -> Result<(), AhrImportRefusal> {
         let agent = agent.display_name().to_string();
-        if self.mode == AhrImportMode::Replay {
-            return Err(AhrImportRefusal::ReplayWithoutApproval { agent });
+        match self.mode {
+            AhrImportMode::Replay => {
+                return Err(AhrImportRefusal::ReplayWithoutApproval { agent });
+            }
+            AhrImportMode::Native => return Ok(()),
+            AhrImportMode::StructuredContext => {}
         }
         if !fidelity.lossless || self.writer_compacts {
             return Err(AhrImportRefusal::LossyWithoutApproval { agent });
@@ -326,27 +340,31 @@ mod tests {
         }
     }
 
-    fn capability_with_limit(limit: Declared<u64>) -> AhrImportCapability {
-        let mut capability =
-            ahr_import_capability(&AgentType::ClaudeCode).expect("claude is a target");
+    fn capability_with_limit(agent: &AgentType, limit: Declared<u64>) -> AhrImportCapability {
+        let mut capability = ahr_import_capability(agent).expect("a continuation target");
         capability.context_limit_tokens = limit;
         capability
     }
 
-    /// The decision table of the default context policy, every row: the
-    /// one admitted import needs a lossless read, a declared limit and a
-    /// measured history within it. The registry declares no limit, so the
-    /// admitted row is reachable only with a limit set here; the production
-    /// data's refusal is `test_session_supervision_ahr_import_capability_registry`'s.
+    /// The decision table of the default context policy for a
+    /// `structured_context` target (goose), every row: the one admitted
+    /// import needs a lossless read, a declared limit and a measured history
+    /// within it. The registry declares no limit, so the admitted row is
+    /// reachable only with a limit set here; the production data's refusal
+    /// is `test_session_supervision_ahr_import_capability_registry`'s.
     #[test]
     #[serial_test::parallel(env)]
-    fn the_default_context_policy_admits_only_a_lossless_history_that_fits() {
-        let agent = AgentType::ClaudeCode;
+    fn the_default_context_policy_admits_only_a_lossless_structured_history_that_fits() {
+        let agent = AgentType::Goose;
+        assert_eq!(
+            ahr_import_capability(&agent).map(|c| c.mode),
+            Some(AhrImportMode::StructuredContext)
+        );
         let fits = AhrImportFidelity {
             lossless: true,
             history_tokens: Some(1_000),
         };
-        let declared = capability_with_limit(Declared::of(1_000));
+        let declared = capability_with_limit(&agent, Declared::of(1_000));
         assert_eq!(
             declared.admit_under_default_context_policy(&agent, &fits),
             Ok(())
@@ -395,11 +413,49 @@ mod tests {
             replay.admit_under_default_context_policy(&agent, &fits),
             Err(AhrImportRefusal::ReplayWithoutApproval { .. })
         ));
-        let undeclared = capability_with_limit(Declared::undeclared("no source"));
+        let undeclared = capability_with_limit(&agent, Declared::undeclared("no source"));
         assert!(matches!(
             undeclared.admit_under_default_context_policy(&agent, &fits),
             Err(AhrImportRefusal::ContextLimitUndeclared { .. })
         ));
+    }
+
+    /// §7.3 asks for an approval only for `structured_context` and `replay`
+    /// results, so a `native` import (Claude Code, Codex) is admitted even
+    /// when it is lossy, its limit is undeclared and its size unmeasured; the
+    /// losses are reported, not refused. Archived resume of those agents
+    /// depends on it.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_default_context_policy_admits_a_native_import_and_reports_its_losses() {
+        let lossy_unmeasured = AhrImportFidelity {
+            lossless: false,
+            history_tokens: None,
+        };
+        for agent in [AgentType::ClaudeCode, AgentType::Codex] {
+            let capability = ahr_import_capability(&agent).expect("native target");
+            assert_eq!(capability.mode, AhrImportMode::Native, "{agent:?}");
+            assert!(
+                matches!(capability.context_limit_tokens, Declared::Undeclared { .. }),
+                "{agent:?}: the registry declares no limit"
+            );
+            assert!(
+                !capability.writer_losses.is_empty(),
+                "{agent:?}: the writer's losses stay reported"
+            );
+            assert_eq!(
+                capability.admit_under_default_context_policy(&agent, &lossy_unmeasured),
+                Ok(()),
+                "{agent:?}"
+            );
+            let mut compacting = capability.clone();
+            compacting.writer_compacts = true;
+            assert_eq!(
+                compacting.admit_under_default_context_policy(&agent, &lossy_unmeasured),
+                Ok(()),
+                "{agent:?}"
+            );
+        }
     }
 
     /// The omissions of an import are the timeline events whose content the

@@ -131,7 +131,17 @@ pub const MAX_TEMPLATE_FIELD_CHARS: usize = 500;
 pub struct MessageTemplate {
     /// The text, with `{{field}}` placeholders.
     pub body: String,
+    /// The subject of an email rendered from this template, with
+    /// `{{field}}` placeholders that must be fields of the body. An email's
+    /// subject is words the counterparty reads too, so a template-covered
+    /// email takes its subject from here and never from the agent; a template
+    /// without one cannot be used to send an email.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
 }
+
+/// The longest subject an email may carry (characters), rendered or not.
+pub const MAX_EMAIL_SUBJECT_CHARS: usize = 200;
 
 /// One piece of a template body.
 enum TemplatePart<'a> {
@@ -143,8 +153,13 @@ impl MessageTemplate {
     /// Split the body into literals and placeholders; a malformed placeholder
     /// (unclosed, empty, or with a character outside `[a-z0-9_]`) is an error.
     fn parts(&self) -> Result<Vec<TemplatePart<'_>>, String> {
+        Self::parse(&self.body)
+    }
+
+    /// [`Self::parts`] of any template text.
+    fn parse(text: &str) -> Result<Vec<TemplatePart<'_>>, String> {
         let mut parts = Vec::new();
-        let mut rest = self.body.as_str();
+        let mut rest = text;
         while let Some(open) = rest.find("{{") {
             if open > 0 {
                 parts.push(TemplatePart::Literal(&rest[..open]));
@@ -209,6 +224,69 @@ impl MessageTemplate {
                 TemplatePart::Literal(text) => out.push_str(text),
                 TemplatePart::Field(name) => out.push_str(&values[name]),
             }
+        }
+        Ok(out)
+    }
+
+    /// Check the subject: well-formed, using only fields the body uses, and
+    /// as a literal (before any value is substituted) free of control
+    /// characters and within [`MAX_EMAIL_SUBJECT_CHARS`]. A template without
+    /// a subject is valid (it just cannot be sent as an email).
+    pub fn check_subject(&self) -> Result<(), String> {
+        let Some(subject) = &self.subject else {
+            return Ok(());
+        };
+        let body_fields = self.fields()?;
+        for part in Self::parse(subject)? {
+            match part {
+                TemplatePart::Field(name) if !body_fields.iter().any(|f| f == name) => {
+                    return Err(format!(
+                        "the subject uses '{name}', which the body does not"
+                    ));
+                }
+                TemplatePart::Literal(text) if text.chars().any(char::is_control) => {
+                    return Err("the subject carries a control character".to_string());
+                }
+                _ => {}
+            }
+        }
+        if subject.trim().is_empty() {
+            return Err("the subject is empty".to_string());
+        }
+        Ok(())
+    }
+
+    /// Render the subject with `values` (the values [`Self::render`] takes):
+    /// substituted literally, and refused when the result carries a control
+    /// character (a value could otherwise inject a header line) or is longer
+    /// than [`MAX_EMAIL_SUBJECT_CHARS`]. `Err` also when the template has no
+    /// subject.
+    pub fn render_subject(
+        &self,
+        values: &std::collections::BTreeMap<String, String>,
+    ) -> Result<String, String> {
+        self.check_subject()?;
+        let subject = self.subject.as_deref().ok_or_else(|| {
+            "the template defines no subject, so it cannot be sent as an email".to_string()
+        })?;
+        let mut out = String::new();
+        for part in Self::parse(subject)? {
+            match part {
+                TemplatePart::Literal(text) => out.push_str(text),
+                TemplatePart::Field(name) => out.push_str(
+                    values
+                        .get(name)
+                        .ok_or_else(|| format!("the template needs a value for '{name}'"))?,
+                ),
+            }
+        }
+        if out.chars().any(char::is_control) {
+            return Err("a field value puts a control character in the subject".to_string());
+        }
+        if out.chars().count() > MAX_EMAIL_SUBJECT_CHARS {
+            return Err(format!(
+                "the subject is longer than {MAX_EMAIL_SUBJECT_CHARS} characters"
+            ));
         }
         Ok(out)
     }

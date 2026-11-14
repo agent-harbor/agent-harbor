@@ -252,6 +252,7 @@ pub async fn put_capability_policy(
         }
         template
             .fields()
+            .and_then(|_| template.check_subject())
             .map_err(|why| ServerError::BadRequest(format!("template '{name}': {why}")))?;
     }
 

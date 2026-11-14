@@ -201,6 +201,16 @@ declare global {
 interface AutomationRpcModule {
   AutomationRpcServer: new (options?: Record<string, unknown>) => Record<string, unknown>;
   JsonRpcErrorCode: typeof JsonRpcErrorCode;
+  awaitInPageRealm: (expression: string) => string;
+  screenshotArtifactName: (name: string, keepName: boolean) => string;
+  readInputFiles: (
+    paths: string[],
+  ) => Promise<Array<{ name: string; mimeType: string; base64: string }>>;
+  setInputFilesScript: (
+    selector: string,
+    files: Array<{ name: string; mimeType: string; base64: string }>,
+  ) => string;
+  selectOptionScript: (selector: string, wanted: string[]) => string;
   readFreshDevToolsActivePort: (activePortPath: string, minWrittenAtMs: number) => number | null;
   readFreshDevToolsActivePortWithFs: (
     activePortPath: string,
@@ -1865,6 +1875,222 @@ test.describe('modern browser automation path', () => {
       expect(window.options.paintWhenInitiallyHidden).toBe(true);
       expect(window.options.webPreferences?.offscreen).toBe(true);
       expect(window.contentSizeCalls).toEqual([{ width: 1440, height: 960 }]);
+    });
+  });
+
+  test('sessionOpen with keepOpen shows a headed window that outlives the session timeout', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('keep-open-profile');
+
+      try {
+        const messages = await invokeRpc(
+          server,
+          'sessionOpen',
+          {
+            profile: profilePath,
+            options: {
+              startUrl: 'about:blank',
+              headless: false,
+              // A durable instance must not close on this deadline: wait
+              // well past timeout + grace below and check it is still open.
+              timeout: 20,
+              keepOpen: true,
+            },
+          },
+          1041,
+        );
+
+        const response = rpcResponse(messages, 1041);
+        expect(response.result).toEqual({ instance_id: expect.any(String), keep_open: true });
+        await new Promise(resolve => setTimeout(resolve, 600));
+
+        expect(state.browserWindows).toHaveLength(1);
+        const [window] = state.browserWindows;
+        expect(window.options.show).toBe(true);
+        expect(window.options.webPreferences?.offscreen).toBe(false);
+        expect(window.closed).toBe(false);
+      } finally {
+        await shutdownServer(server);
+      }
+    });
+  });
+
+  test('sessionOpen without keepOpen still closes the page after the session timeout', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('closing-profile');
+
+      try {
+        const messages = await invokeRpc(
+          server,
+          'sessionOpen',
+          { profile: profilePath, options: { startUrl: 'about:blank', timeout: 20 } },
+          1042,
+        );
+
+        expect(rpcResponse(messages, 1042).result).toEqual(expect.any(String));
+        await new Promise(resolve => setTimeout(resolve, 600));
+        expect(state.browserWindows[0].closed).toBe(true);
+      } finally {
+        await shutdownServer(server);
+      }
+    });
+  });
+
+  test('sessionOpen rejects a non-boolean keepOpen', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer, JsonRpcErrorCode }, state) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('bad-keep-open-profile');
+
+      try {
+        const messages = await invokeRpc(
+          server,
+          'sessionOpen',
+          { profile: profilePath, options: { startUrl: 'about:blank', keepOpen: 'yes' } },
+          1043,
+        );
+        expect(rpcResponse(messages, 1043).error).toMatchObject({
+          code: JsonRpcErrorCode.InvalidParams,
+          message: 'options.keepOpen must be a boolean',
+        });
+      } finally {
+        await shutdownServer(server);
+      }
+
+      expect(state.browserWindows).toHaveLength(0);
+    });
+  });
+
+  test('page-realm await settles Zone.js-style thenables instead of returning them', async () => {
+    await withAutomationRpcModule(async ({ awaitInPageRealm }) => {
+      // A ZoneAwarePromise is a thenable that is not a native Promise.
+      const zoneLike = `({
+        __zone_symbol__state: true,
+        __zone_symbol__value: "ignored",
+        then(resolve) { setTimeout(() => resolve({ title: "VIES" }), 5); },
+      })`;
+      const settled = await (0, eval)(awaitInPageRealm(zoneLike));
+      expect(settled).toEqual({ title: 'VIES' });
+      expect(await (0, eval)(awaitInPageRealm('1 + 1'))).toBe(2);
+      // A trailing line comment in the caller's expression stays harmless.
+      expect(await (0, eval)(awaitInPageRealm('"x" // comment'))).toBe('x');
+    });
+  });
+
+  test('screenshot names without an extension get .png', async () => {
+    await withAutomationRpcModule(async ({ screenshotArtifactName }) => {
+      expect(screenshotArtifactName('usage', false)).toBe('usage.png');
+      expect(screenshotArtifactName('usage.png', false)).toBe('usage.png');
+      expect(screenshotArtifactName('shot.jpeg', false)).toBe('shot.jpeg');
+      expect(screenshotArtifactName('exact-name', true)).toBe('exact-name');
+    });
+  });
+
+  test('selectOption selects by value or label, fires change, and leaves a miss untouched', async () => {
+    await withAutomationRpcModule(async ({ selectOptionScript }) => {
+      const makeSelect = () => {
+        const events: string[] = [];
+        const options = [
+          { value: 'BG', label: 'Bulgaria', selected: true },
+          { value: 'DE', label: ' Germany ', selected: false },
+        ];
+        const select = {
+          tagName: 'SELECT',
+          multiple: false,
+          options,
+          dispatchEvent: (event: { type: string }) => events.push(event.type),
+        };
+        return { select, options, events };
+      };
+      const run = (select: unknown, wanted: string[]) => {
+        const document = { querySelector: () => select };
+        const fn = new Function(
+          'document',
+          'Event',
+          `return ${selectOptionScript('#country', wanted)};`,
+        );
+        return fn(
+          document,
+          class {
+            constructor(public type: string) {}
+          },
+        );
+      };
+
+      const byLabel = makeSelect();
+      expect(run(byLabel.select, ['Germany'])).toEqual({ selected: ['DE'], missing: [] });
+      expect(byLabel.options.map(o => o.selected)).toEqual([false, true]);
+      expect(byLabel.events).toEqual(['input', 'change']);
+
+      const miss = makeSelect();
+      expect(run(miss.select, ['FR'])).toEqual({ selected: [], missing: ['FR'] });
+      expect(miss.options.map(o => o.selected)).toEqual([true, false]);
+      expect(miss.events).toEqual([]);
+
+      expect(run(null, ['BG'])).toBeNull();
+    });
+  });
+
+  test('setInputFiles reads absolute files and attaches them through a DataTransfer', async () => {
+    await withAutomationRpcModule(async ({ readInputFiles, setInputFilesScript }) => {
+      const dir = await mkdtemp(join(tmpdir(), 'set-input-files-'));
+      try {
+        const path = join(dir, 'passport.pdf');
+        await writeFile(path, 'PDF-BYTES');
+        const files = await readInputFiles([path]);
+        expect(files).toEqual([
+          {
+            name: 'passport.pdf',
+            mimeType: 'application/pdf',
+            base64: Buffer.from('PDF-BYTES').toString('base64'),
+          },
+        ]);
+        await expect(readInputFiles(['relative.pdf'])).rejects.toThrow('absolute file paths');
+        await expect(readInputFiles([join(dir, 'missing.pdf')])).rejects.toThrow(
+          'not a readable file',
+        );
+
+        const events: string[] = [];
+        const input: Record<string, unknown> = {
+          tagName: 'INPUT',
+          type: 'file',
+          dispatchEvent: (event: { type: string }) => events.push(event.type),
+        };
+        class FakeDataTransfer {
+          files: File[] = [];
+          items = { add: (file: File) => this.files.push(file) };
+        }
+        const fn = new Function(
+          'document',
+          'DataTransfer',
+          'Event',
+          `return ${setInputFilesScript('#upload', files)};`,
+        );
+        const ok = fn(
+          { querySelector: () => input },
+          FakeDataTransfer,
+          class {
+            constructor(public type: string) {}
+          },
+        );
+        expect(ok).toBe(true);
+        const attached = input.files as File[];
+        expect(attached).toHaveLength(1);
+        expect(attached[0].name).toBe('passport.pdf');
+        expect(attached[0].type).toBe('application/pdf');
+        expect(await attached[0].text()).toBe('PDF-BYTES');
+        expect(events).toEqual(['input', 'change']);
+
+        const notFile = fn(
+          { querySelector: () => ({ tagName: 'INPUT', type: 'text' }) },
+          FakeDataTransfer,
+          Object,
+        );
+        expect(notFile).toBe(false);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
     });
   });
 

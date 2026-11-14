@@ -1274,6 +1274,87 @@ fn spawn_electron_stdout_reader(stdout: ChildStdout) -> Receiver<Result<String, 
     rx
 }
 
+/// How often the `sessionEvalScript` loop wakes to send answers to the
+/// host's requests while no line arrives.
+const HOST_CALL_POLL: Duration = Duration::from_millis(100);
+
+/// Requests the Electron host makes of this process during a script run
+/// (`ah.requestHumanAttention`, `specs/Browser-Automation/README.md`), and
+/// its notifications about them. The host speaks JSON-RPC 2.0 in both
+/// directions over the same stdio link
+/// (<https://www.jsonrpc.org/specification>): a line with `method` and `id`
+/// is a request to answer, one with `method` and no `id` a notification.
+pub(crate) trait HostCallHandler {
+    /// Handle a host request. Returns the JSON-RPC response to send now, or
+    /// `None` when [`Self::take_responses`] will yield it later.
+    fn on_host_request(
+        &self,
+        id: serde_json::Value,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Option<serde_json::Value>;
+    /// Handle a host notification (unknown ones are ignored).
+    fn on_host_notification(&self, method: &str, params: &serde_json::Value);
+    /// Responses that became ready since the last call, in order.
+    fn take_responses(&self) -> Vec<serde_json::Value>;
+}
+
+/// What one line from the host is, for the `sessionEvalScript` loop.
+#[derive(Debug, PartialEq)]
+enum HostLine {
+    Request {
+        id: serde_json::Value,
+        method: String,
+        params: serde_json::Value,
+    },
+    Notification {
+        method: String,
+        params: serde_json::Value,
+    },
+    /// A response to one of our requests, or not JSON-RPC at all.
+    Other,
+}
+
+fn classify_host_line(line: &str) -> HostLine {
+    let Ok(serde_json::Value::Object(mut object)) = serde_json::from_str(line) else {
+        return HostLine::Other;
+    };
+    let Some(method) = object.get("method").and_then(serde_json::Value::as_str).map(String::from)
+    else {
+        return HostLine::Other;
+    };
+    let params = object.remove("params").unwrap_or(serde_json::Value::Null);
+    match object.remove("id") {
+        Some(id @ (serde_json::Value::String(_) | serde_json::Value::Number(_))) => {
+            HostLine::Request { id, method, params }
+        }
+        _ => HostLine::Notification { method, params },
+    }
+}
+
+/// [`recv_electron_stdout_line`], but with `tick` set it returns
+/// `Ok(Some(None))` when no line arrived within `tick` (and the deadline is
+/// still ahead), so the caller can do periodic work.
+fn recv_electron_stdout_line_or_tick(
+    rx: &Receiver<Result<String, String>>,
+    deadline: Instant,
+    tick: Option<Duration>,
+    timeout_message: &str,
+) -> Result<Option<Option<String>>> {
+    let Some(tick) = tick else {
+        return recv_electron_stdout_line(rx, deadline, timeout_message).map(|l| l.map(Some));
+    };
+    let tick_deadline = (Instant::now() + tick).min(deadline);
+    if tick_deadline >= deadline {
+        return recv_electron_stdout_line(rx, deadline, timeout_message).map(|l| l.map(Some));
+    }
+    match recv_electron_stdout_line(rx, tick_deadline, timeout_message) {
+        Ok(line) => Ok(line.map(Some)),
+        Err(error) if error.downcast_ref::<RpcDeadlineElapsed>().is_some() => Ok(Some(None)),
+        Err(error) => Err(error),
+    }
+}
+
 fn recv_electron_stdout_line(
     rx: &Receiver<Result<String, String>>,
     deadline: Instant,
@@ -1292,6 +1373,81 @@ fn recv_electron_stdout_line(
         Ok(Err(err)) => Err(anyhow!(err)),
         Err(RecvTimeoutError::Timeout) => Err(elapsed()),
         Err(RecvTimeoutError::Disconnected) => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod host_line_tests {
+    use super::*;
+
+    #[test]
+    fn host_lines_are_classified_by_method_and_id() {
+        assert_eq!(
+            classify_host_line(
+                r#"{"jsonrpc":"2.0","id":"host-1","method":"requestHumanAttention","params":{"kind":"captcha"}}"#
+            ),
+            HostLine::Request {
+                id: serde_json::json!("host-1"),
+                method: "requestHumanAttention".to_string(),
+                params: serde_json::json!({ "kind": "captcha" }),
+            }
+        );
+        assert_eq!(
+            classify_host_line(
+                r#"{"jsonrpc":"2.0","method":"handoffEvent","params":{"event":"done"}}"#
+            ),
+            HostLine::Notification {
+                method: "handoffEvent".to_string(),
+                params: serde_json::json!({ "event": "done" }),
+            }
+        );
+        // A null id is a notification's, not a request's.
+        assert!(matches!(
+            classify_host_line(r#"{"jsonrpc":"2.0","id":null,"method":"ready"}"#),
+            HostLine::Notification { .. }
+        ));
+        // Responses to our own requests and noise fall through.
+        assert_eq!(
+            classify_host_line(r#"{"jsonrpc":"2.0","id":3,"result":{}}"#),
+            HostLine::Other
+        );
+        assert_eq!(classify_host_line("not json"), HostLine::Other);
+        assert_eq!(classify_host_line("[1,2]"), HostLine::Other);
+    }
+
+    #[test]
+    fn tick_returns_without_a_line_before_the_deadline() {
+        let (tx, rx) = mpsc::channel::<Result<String, String>>();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let started = Instant::now();
+        let got = recv_electron_stdout_line_or_tick(
+            &rx,
+            deadline,
+            Some(Duration::from_millis(20)),
+            "timeout",
+        )
+        .expect("a tick is not an error");
+        assert_eq!(got, Some(None));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        tx.send(Ok("line".to_string())).unwrap();
+        let got = recv_electron_stdout_line_or_tick(
+            &rx,
+            deadline,
+            Some(Duration::from_millis(20)),
+            "timeout",
+        )
+        .unwrap();
+        assert_eq!(got, Some(Some("line".to_string())));
+        // Past the overall deadline it is the usual timeout error.
+        let err = recv_electron_stdout_line_or_tick(
+            &rx,
+            Instant::now(),
+            Some(Duration::from_millis(20)),
+            "timeout",
+        )
+        .expect_err("deadline elapsed");
+        assert!(err.downcast_ref::<RpcDeadlineElapsed>().is_some());
+        drop(tx);
     }
 }
 
@@ -2085,6 +2241,17 @@ mod site_modes_fail_closed_tests {
     }
 }
 
+/// The outcome of a `sessionOpen` call ([`ElectronRpcClient::call_session_open`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SessionOpened {
+    /// The Electron host's id for the opened browser instance.
+    pub(crate) instance_id: String,
+    /// The host confirmed `keepOpen` (`keep_open: true`): the page stays open
+    /// until the host shuts down. An older host omits it and closes the page
+    /// on the session timeout.
+    pub(crate) keep_open: bool,
+}
+
 fn append_cdp_loopback_flags(cmd: &mut Command) {
     cmd.arg("--remote-debugging-port=0");
     cmd.arg("--remote-debugging-address=127.0.0.1");
@@ -2259,6 +2426,18 @@ impl ElectronRpcClient {
                 agent_browser_profiles::SITE_MODES_KEY
             );
         }
+        Ok(())
+    }
+
+    /// Write the answer to one of the host's own requests
+    /// ([`HostCallHandler`]) to its stdin. Traced by id only: an answer can
+    /// carry what a person typed (a 2FA code).
+    fn send_host_reply(&mut self, reply: &serde_json::Value) -> Result<()> {
+        let line = serde_json::to_string(reply)?;
+        let stdin = self.child.stdin.as_mut().ok_or_else(|| anyhow!("No stdin available"))?;
+        trace!(id = %reply.get("id").cloned().unwrap_or_default(), "Answering a host request");
+        writeln!(stdin, "{line}")?;
+        stdin.flush()?;
         Ok(())
     }
 
@@ -2662,39 +2841,6 @@ impl ElectronRpcClient {
         )
     }
 
-    /// Open a profile-bound browser session through the M2 `sessionOpen` RPC.
-    pub(crate) fn call_session_open(
-        &mut self,
-        profile_path: &std::path::Path,
-        options: serde_json::Value,
-        timeout: Duration,
-    ) -> Result<String> {
-        let id = self.send_rpc_request(
-            "sessionOpen",
-            serde_json::json!({
-                "profile": profile_path.to_string_lossy(),
-                "options": options,
-            }),
-        )?;
-
-        let deadline = Instant::now() + timeout;
-        loop {
-            let Some(line) = recv_electron_stdout_line(
-                &self.stdout_rx,
-                deadline,
-                "Timeout waiting for sessionOpen response",
-            )?
-            else {
-                anyhow::bail!("Electron process exited before sessionOpen response");
-            };
-            trace!(line = %line, "Received from Electron");
-
-            if let Some(result) = Self::match_rpc_response(&line, id)? {
-                return Self::instance_id_from_session_open_result(result);
-            }
-        }
-    }
-
     /// Fail closed unless the `sessionOpen` result confirms that the host
     /// enforces the site modes it was sent (`site_modes_enforced: true`).
     fn ensure_site_modes_enforced(result: &serde_json::Value) -> Result<()> {
@@ -2732,7 +2878,24 @@ impl ElectronRpcClient {
         open_options: serde_json::Value,
         eval_options: serde_json::Value,
         timeout: Duration,
+        host_calls: Option<&dyn HostCallHandler>,
     ) -> Result<serde_json::Value> {
+        let deadline = Instant::now() + timeout;
+        let opened = self.call_session_open(profile_path, open_options, deadline)?;
+        self.call_session_eval(&opened.instance_id, &eval_options, deadline, host_calls)
+    }
+
+    /// Open a profile-bound browser session (`sessionOpen`) and return its
+    /// instance id. The session stays open in this host until it is closed or
+    /// the host shuts down; with `keepOpen` in `open_options` it does not
+    /// close on its own timeout either ([`SessionOpened::keep_open`] says
+    /// whether the host confirmed that).
+    pub(crate) fn call_session_open(
+        &mut self,
+        profile_path: &std::path::Path,
+        open_options: serde_json::Value,
+        deadline: Instant,
+    ) -> Result<SessionOpened> {
         // Per-site modes (BRW-AREQ3) only protect anything if the host
         // enforces them. A host that predates them would accept and ignore
         // the option, so it must confirm, or the run is refused.
@@ -2745,8 +2908,7 @@ impl ElectronRpcClient {
             }),
         )?;
 
-        let deadline = Instant::now() + timeout;
-        let instance_id = loop {
+        loop {
             let Some(line) = recv_electron_stdout_line(
                 &self.stdout_rx,
                 deadline,
@@ -2760,10 +2922,43 @@ impl ElectronRpcClient {
                 if requires_site_modes {
                     Self::ensure_site_modes_enforced(&result)?;
                 }
-                break Self::instance_id_from_session_open_result(result)?;
+                let keep_open =
+                    result.get("keep_open").and_then(serde_json::Value::as_bool) == Some(true);
+                return Ok(SessionOpened {
+                    instance_id: Self::instance_id_from_session_open_result(result)?,
+                    keep_open,
+                });
             }
-        };
+        }
+    }
 
+    /// Evaluate an AH Browser script (`sessionEvalScript`) in a session this
+    /// host opened with [`Self::call_session_open`], on whatever page it is
+    /// showing. A JSON-RPC error becomes the script's typed `error` (as
+    /// `{ result, artifacts, events, error }`), so callers handle one shape.
+    /// `host_calls` answers the host's own requests during the run
+    /// (`ah.requestHumanAttention`); `None` makes such a call fail at once.
+    pub(crate) fn call_session_eval(
+        &mut self,
+        instance_id: &str,
+        eval_options: &serde_json::Value,
+        deadline: Instant,
+        host_calls: Option<&dyn HostCallHandler>,
+    ) -> Result<serde_json::Value> {
+        let mut eval_options_params =
+            eval_options.get("options").cloned().unwrap_or(serde_json::Value::Null);
+        if host_calls.is_some() {
+            // The host-to-CLI requests this process answers during the run
+            // (`ah.requestHumanAttention`). A host that is not told so
+            // rejects the call at once instead of waiting on an `ah` that
+            // would never answer.
+            if let Some(object) = eval_options_params.as_object_mut() {
+                object.insert(
+                    "hostRequests".to_string(),
+                    serde_json::json!(crate::browser_handoff::HOST_REQUESTS_CAPABILITY),
+                );
+            }
+        }
         let eval_id = self.send_rpc_request(
             "sessionEvalScript",
             serde_json::json!({
@@ -2773,20 +2968,45 @@ impl ElectronRpcClient {
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or_default(),
                 "profile": eval_options.get("profile").cloned().unwrap_or(serde_json::Value::Null),
-                "options": eval_options.get("options").cloned().unwrap_or(serde_json::Value::Null),
+                "options": eval_options_params,
             }),
         )?;
 
         loop {
-            let Some(line) = recv_electron_stdout_line(
+            // Answers to the host's own requests are written as soon as
+            // they are ready; the receive below wakes at least every
+            // `HOST_CALL_POLL` to send them.
+            if let Some(handler) = host_calls {
+                for reply in handler.take_responses() {
+                    self.send_host_reply(&reply)?;
+                }
+            }
+            let Some(line) = recv_electron_stdout_line_or_tick(
                 &self.stdout_rx,
                 deadline,
+                host_calls.map(|_| HOST_CALL_POLL),
                 "Timeout waiting for sessionEvalScript response",
             )?
             else {
                 anyhow::bail!("Electron process exited before sessionEvalScript response");
             };
+            let Some(line) = line else { continue };
             trace!(line = %line, "Received from Electron");
+            if let Some(handler) = host_calls {
+                match classify_host_line(&line) {
+                    HostLine::Request { id, method, params } => {
+                        if let Some(reply) = handler.on_host_request(id, &method, params) {
+                            self.send_host_reply(&reply)?;
+                        }
+                        continue;
+                    }
+                    HostLine::Notification { method, params } => {
+                        handler.on_host_notification(&method, &params);
+                        continue;
+                    }
+                    HostLine::Other => {}
+                }
+            }
             let Ok(response) = serde_json::from_str::<JsonRpcResponse>(&line) else {
                 continue;
             };
@@ -2813,6 +3033,11 @@ impl ElectronRpcClient {
                 .result
                 .ok_or_else(|| anyhow!("sessionEvalScript response missing result"));
         }
+    }
+
+    /// Whether the Electron process is still running (not yet exited).
+    pub(crate) fn is_running(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
     }
 
     /// Handle a single streaming event with appropriate formatting.

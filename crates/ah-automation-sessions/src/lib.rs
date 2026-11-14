@@ -626,6 +626,100 @@ impl Registry {
         Ok(entity)
     }
 
+    /// The idle-pause marker `holder` keeps on entity `id`.
+    ///
+    /// Pauses live in sidecar files rather than in the entity's JSON so a
+    /// concurrent [`Self::touch`] (a read-modify-write of the entity file by
+    /// another `ah` process) can never drop a pause, and so a holder that
+    /// dies without resuming is detected from the file name alone.
+    fn idle_pause_path(&self, id: &str, holder: ProcessRef) -> PathBuf {
+        self.dir.join(format!(
+            "{id}.{IDLE_PAUSE_EXTENSION}.{}-{}",
+            holder.pid, holder.start_time
+        ))
+    }
+
+    /// Pause the idle reaper of entity `id` on behalf of `holder` (the process
+    /// waiting on a person, e.g. an `ah browser run-script` blocked in
+    /// `ah.requestHumanAttention`; `specs/Automation-Session-Lifecycle.md`
+    /// § "Pausing the reaper").
+    ///
+    /// Pauses stack: every call increments the holder's count and needs one
+    /// [`Self::resume_idle`]. The reaper skips the entity while any marker's
+    /// holder is alive; a marker whose holder died is ignored and removed, so
+    /// a crashed waiter cannot keep an entity alive forever.
+    pub fn pause_idle(&self, id: &str, holder: ProcessRef) -> Result<u32> {
+        let path = self.idle_pause_path(id, holder);
+        let count = read_pause_count(&path) + 1;
+        write_pause_count(&self.dir, &path, count)?;
+        Ok(count)
+    }
+
+    /// Undo one [`Self::pause_idle`] of `holder`. When the holder's last
+    /// pause is resumed its marker is removed and the entity's
+    /// `last_active_at` is bumped, so the idle window restarts from the end
+    /// of the wait rather than from before it. Resuming more often than
+    /// pausing is a no-op.
+    pub fn resume_idle(&self, id: &str, holder: ProcessRef) -> Result<u32> {
+        let path = self.idle_pause_path(id, holder);
+        let count = read_pause_count(&path);
+        if count == 0 {
+            return Ok(0);
+        }
+        if count > 1 {
+            write_pause_count(&self.dir, &path, count - 1)?;
+            return Ok(count - 1);
+        }
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Error::io(&path, e)),
+        }
+        // The entity may already be gone (killed while the person worked);
+        // there is then nothing to keep alive.
+        match self.touch(id) {
+            Ok(_) | Err(Error::NotFound(_)) => Ok(0),
+            Err(other) => Err(other),
+        }
+    }
+
+    /// Whether entity `id`'s idle reaper is paused by a live holder.
+    /// Markers of dead holders are removed as a side effect.
+    pub fn idle_paused(&self, id: &str) -> Result<bool> {
+        let prefix = format!("{id}.{IDLE_PAUSE_EXTENSION}.");
+        let read = fs::read_dir(&self.dir).map_err(|e| Error::io(&self.dir, e))?;
+        let mut paused = false;
+        for entry in read {
+            let entry = entry.map_err(|e| Error::io(&self.dir, e))?;
+            let name = entry.file_name();
+            let Some(holder) = name.to_str().and_then(|n| n.strip_prefix(&prefix)) else {
+                continue;
+            };
+            let Some(holder) = parse_holder(holder) else {
+                continue;
+            };
+            if process_alive(holder) {
+                paused = true;
+            } else {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+        Ok(paused)
+    }
+
+    /// Remove every idle-pause marker of entity `id` (its registration is
+    /// going away).
+    fn remove_idle_pauses(&self, id: &str) {
+        let prefix = format!("{id}.{IDLE_PAUSE_EXTENSION}.");
+        if let Ok(read) = fs::read_dir(&self.dir) {
+            for entry in read.flatten() {
+                if entry.file_name().to_str().is_some_and(|n| n.starts_with(&prefix)) {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+
     /// Removes the entity by id or name. Returns `Ok(false)` when the entity
     /// did not exist (matches `rm -f` semantics — useful for `kill --all`).
     pub fn remove(&self, id_or_name: &str) -> Result<bool> {
@@ -633,6 +727,7 @@ impl Registry {
             Some(e) => e,
             None => return Ok(false),
         };
+        self.remove_idle_pauses(&entity.id);
         let path = self.path_for(&entity.id);
         match fs::remove_file(&path) {
             Ok(()) => Ok(true),
@@ -685,6 +780,37 @@ impl Registry {
 
         Ok(None)
     }
+}
+
+/// Middle component of an idle-pause marker's file name
+/// (`<id>.idle-pause.<pid>-<start_time>`). It is not `json`, so
+/// [`Registry::list`] never reads a marker as an entity.
+const IDLE_PAUSE_EXTENSION: &str = "idle-pause";
+
+/// The pause count a marker holds; a missing or unreadable marker is zero.
+fn read_pause_count(path: &Path) -> u32 {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|body| body.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// Write `count` into the marker at `path` atomically (temp file + rename),
+/// so a reader never sees a half-written count.
+fn write_pause_count(dir: &Path, path: &Path, count: u32) -> Result<()> {
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("idle-pause");
+    let tmp = dir.join(format!(".{file_name}.tmp"));
+    fs::write(&tmp, count.to_string()).map_err(|e| Error::io(&tmp, e))?;
+    fs::rename(&tmp, path).map_err(|e| Error::io(path, e))
+}
+
+/// Parse the `<pid>-<start_time>` suffix of a marker's file name.
+fn parse_holder(raw: &str) -> Option<ProcessRef> {
+    let (pid, start_time) = raw.split_once('-')?;
+    Some(ProcessRef {
+        pid: pid.parse().ok()?,
+        start_time: start_time.parse().ok()?,
+    })
 }
 
 // ---------- Idle clock ----------
@@ -929,6 +1055,72 @@ mod tests {
             )
             .expect_err("error");
         assert!(matches!(err, Error::NotFound(_)));
+    }
+
+    #[test]
+    fn test_idle_pause_stacks_and_resume_restarts_the_idle_window() {
+        let (_tmp, reg) = isolated_registry(EntityKind::Browser);
+        let me = self_ref();
+        reg.register(make_new("b-pause", "claude", me)).expect("register");
+        assert!(!reg.idle_paused("b-pause").expect("probe"));
+
+        // Two concurrent waits by the same process stack.
+        assert_eq!(reg.pause_idle("b-pause", me).expect("pause"), 1);
+        assert_eq!(reg.pause_idle("b-pause", me).expect("pause"), 2);
+        assert!(reg.idle_paused("b-pause").expect("probe"));
+        // A marker is never read as an entity.
+        assert_eq!(reg.list().expect("list").len(), 1);
+
+        let before = reg.get("b-pause").unwrap().unwrap().last_active_at;
+        assert_eq!(reg.resume_idle("b-pause", me).expect("resume"), 1);
+        assert!(
+            reg.idle_paused("b-pause").expect("probe"),
+            "one pause still held"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(reg.resume_idle("b-pause", me).expect("resume"), 0);
+        assert!(!reg.idle_paused("b-pause").expect("probe"));
+        let after = reg.get("b-pause").unwrap().unwrap().last_active_at;
+        assert!(after > before, "the last resume restarts the idle window");
+
+        // Resuming more often than pausing is a no-op.
+        assert_eq!(reg.resume_idle("b-pause", me).expect("resume"), 0);
+    }
+
+    #[test]
+    fn test_idle_pause_of_a_dead_holder_is_ignored_and_removed() {
+        let (tmp, reg) = isolated_registry(EntityKind::Browser);
+        let me = self_ref();
+        reg.register(make_new("b-dead", "claude", me)).expect("register");
+        // Same pid, other start time: a holder that has since exited.
+        let dead = ProcessRef {
+            pid: me.pid,
+            start_time: me.start_time.wrapping_add(1),
+        };
+        reg.pause_idle("b-dead", dead).expect("pause");
+        assert!(!reg.idle_paused("b-dead").expect("probe"));
+        let leftovers = std::fs::read_dir(tmp.path().join(EntityKind::Browser.dir_name()))
+            .expect("dir")
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(IDLE_PAUSE_EXTENSION))
+            .count();
+        assert_eq!(leftovers, 0, "the dead holder's marker is removed");
+    }
+
+    #[test]
+    fn test_remove_drops_idle_pauses() {
+        let (tmp, reg) = isolated_registry(EntityKind::Browser);
+        let me = self_ref();
+        reg.register(make_new("b-gone", "claude", me)).expect("register");
+        reg.pause_idle("b-gone", me).expect("pause");
+        assert!(reg.remove("b-gone").expect("remove"));
+        let leftovers = std::fs::read_dir(tmp.path().join(EntityKind::Browser.dir_name()))
+            .expect("dir")
+            .flatten()
+            .count();
+        assert_eq!(leftovers, 0);
+        // Resuming after the entity went away is not an error.
+        assert_eq!(reg.resume_idle("b-gone", me).expect("resume"), 0);
     }
 
     #[test]

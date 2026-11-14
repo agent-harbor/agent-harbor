@@ -1,0 +1,44 @@
+#+TITLE: SessionStatus::resources_released says a stopped or interrupted session gave its resources back
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-13
+  :observed_in: agent-harbor @ 11b4bb712d4 (agents)
+  :area: crates/ah-rest-api-contract/src/types.rs (=SessionStatus::resources_released=, the =holding= assertion of =test_both_terminal_states_round_trip_and_are_terminal=)
+  :END:
+
+* Observed
+
+  =SessionStatus::resources_released= is =is_terminal() && status != Finished=, and
+  =is_terminal()= includes =Stopped= and =Interrupted=, so both answer =true= ("nothing of
+  this session's is still allocated"). The test beside it asserts that =finished= is the
+  one terminal status whose resources are still held, and
+  =test_ni_od5_interrupted_is_appended_dormant_and_terminal= pins =Interrupted= to read like
+  =Stopped= on this axis. Nothing in production calls =resources_released= today
+  (=grep -rn resources_released crates= finds only these tests), so no behaviour is wrong
+  yet.
+
+* Expected
+
+  =specs/Agent-Session-Supervision.md= §2.1: both =stopped= and =interrupted= "are
+  =Dormant= and resumable; neither releases the session's resources nor claims an
+  outcome." The predicate should answer =false= for both. The in-use guards in
+  =ah-local-db= were corrected for the same reason (supervision M1 item 4, SS-6); this
+  predicate would otherwise be the next guard to be written wrong.
+
+* Evidence
+
+  Read, not run: the two functions and the assertions named above.
+
+* Suggested direction
+
+  Make =resources_released= answer =false= for =Stopped= and =Interrupted=, and change
+  the two assertions so the holding set is =finished=, =stopped= and =interrupted=. The
+  trade-off is that the doc comment's "the one terminal status that still holds" must
+  be reworded; the wire and SSZ tags do not change.
+
+* Related
+
+  =specs/Session-Activity-States.md= § How an execution ends (operator decisions,
+  2026-11-12). =milestones/Agent-Session-Supervision.milestones.org= M1 item 4.

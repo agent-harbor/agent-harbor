@@ -9,6 +9,19 @@
 //! agent invocation, marks `chat_user_bindings.delivery_failed_at` on
 //! the failed recipient row (hard bounces + complaints), and logs.
 //!
+//! ## Formats
+//!
+//! - RFC 3464, delivery status notifications:
+//!   <https://www.rfc-editor.org/rfc/rfc3464> (`Action` is § 2.3.3, `Status` § 2.3.4,
+//!   `Final-Recipient` § 2.3.2).
+//! - RFC 3463, enhanced status codes: <https://www.rfc-editor.org/rfc/rfc3463>
+//!   (class 2 success, class 4 persistent transient failure, class 5 permanent
+//!   failure).
+//! - RFC 5965, abuse feedback reports (ARF):
+//!   <https://www.rfc-editor.org/rfc/rfc5965>.
+//! - RFC 6522, the `multipart/report` container of both:
+//!   <https://www.rfc-editor.org/rfc/rfc6522>.
+//!
 //! ## Detection heuristics (RFC 3464 + RFC 5965)
 //!
 //! - **From address**: most MTAs set DSNs' `From:` to
@@ -37,13 +50,14 @@ use super::mime::ParsedEmail;
 /// Classification of a bounce / complaint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BounceKind {
-    /// 5.x.x DSN status code (RFC 3463) — permanent delivery failure.
+    /// 5.x.x DSN status code (RFC 3463 § 3.2, class 5 "permanent failure") —
+    /// the address will not accept the message and a retry cannot help.
     /// Also covers complaint feedback loops (Feedback-Type: abuse / fraud
     /// / virus).
     Hard,
-    /// 4.x.x DSN status code — transient failure (server busy, mailbox
-    /// full).  M2 records but does not suppress; M3 may surface in the
-    /// operator UI.
+    /// 4.x.x DSN status code (RFC 3463 § 3.2, class 4 "persistent transient
+    /// failure": server busy, mailbox full) — a retry may succeed, so a soft
+    /// bounce never suppresses an address.
     Soft,
 }
 
@@ -90,16 +104,24 @@ pub fn parse_bounce(parsed: &ParsedEmail) -> Option<BounceInfo> {
     // arbitrary `complaints@isp.example.com` addresses that don't
     // match the MAILER-DAEMON heuristic but DO carry the canonical
     // RFC 5965 fields.
+    // The report parts of a real `multipart/report` (RFC 6522) are read
+    // together with the human-readable body: a standard DSN carries `Action`,
+    // `Status` and `Final-Recipient` only in its `message/delivery-status`
+    // part.
+    let text = if parsed.report_text.is_empty() {
+        std::borrow::Cow::Borrowed(parsed.text_body.as_str())
+    } else {
+        std::borrow::Cow::Owned(format!("{}\n{}", parsed.text_body, parsed.report_text))
+    };
     let is_bounce_signal = is_bounce_sender(&parsed.from)
         || subject_signals_bounce(&parsed.subject)
-        || body_signals_bounce(&parsed.text_body);
+        || body_signals_bounce(&text);
     if !is_bounce_signal {
         return None;
     }
-    // Scan the text body for DSN fields.  Real DSNs carry these
-    // verbatim in the human-readable part too (the MTA includes them
-    // for the operator to inspect by eye).
-    parse_dsn_text(&parsed.text_body)
+    // Scan for the DSN fields.  Some MTAs also include them verbatim in the
+    // human-readable part (for the operator to inspect by eye).
+    parse_dsn_text(&text)
 }
 
 /// True when the body carries the canonical DSN or ARF field
@@ -248,6 +270,7 @@ mod tests {
             text_body: body.to_string(),
             html_body: None,
             date: String::new(),
+            report_text: String::new(),
         }
     }
 
@@ -296,6 +319,79 @@ mod tests {
         let info = parse_bounce(&parsed).expect("ARF detected");
         assert_eq!(info.failed_recipient, "charlie@example.com");
         assert_eq!(info.kind, BounceKind::Hard);
+    }
+
+    /// A standard DSN: the machine-readable fields are in the
+    /// `message/delivery-status` part, not in the human-readable body.
+    /// <https://www.rfc-editor.org/rfc/rfc3464#section-2>
+    fn raw_dsn(status: &str, action: &str) -> Vec<u8> {
+        format!(
+            "From: MAILER-DAEMON@mta.example.test\r\n\
+             To: bot@acme.test\r\n\
+             Subject: Undelivered Mail Returned to Sender\r\n\
+             Message-ID: <dsn-1@mta.example.test>\r\n\
+             MIME-Version: 1.0\r\n\
+             Content-Type: multipart/report; report-type=delivery-status; boundary=\"b\"\r\n\
+             \r\n\
+             --b\r\n\
+             Content-Type: text/plain\r\n\
+             \r\n\
+             Your message could not be delivered.\r\n\
+             \r\n\
+             --b\r\n\
+             Content-Type: message/delivery-status\r\n\
+             \r\n\
+             Reporting-MTA: dns; mta.example.test\r\n\
+             \r\n\
+             Final-Recipient: rfc822; Dealer@Example.Test\r\n\
+             Action: {action}\r\n\
+             Status: {status}\r\n\
+             \r\n\
+             --b\r\n\
+             Content-Type: text/rfc822-headers\r\n\
+             \r\n\
+             Message-ID: <original-1@acme.test>\r\n\
+             Subject: Quote\r\n\
+             \r\n\
+             --b--\r\n"
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn parse_real_multipart_report_dsn() {
+        let parsed = ParsedEmail::parse(&raw_dsn("5.1.1", "failed")).expect("parse");
+        assert!(
+            !parsed.text_body.contains("Status:"),
+            "the fields are not in the body"
+        );
+        assert!(parsed.report_text.contains("Status: 5.1.1"));
+        let info = parse_bounce(&parsed).expect("DSN detected");
+        assert_eq!(info.failed_recipient, "dealer@example.test");
+        assert_eq!(info.code, "5.1.1");
+        assert_eq!(info.kind, BounceKind::Hard);
+        assert_eq!(info.original_message_id, "original-1@acme.test");
+    }
+
+    #[test]
+    fn a_multipart_report_with_a_4xx_status_is_soft_and_a_delay_is_no_failure() {
+        let soft = ParsedEmail::parse(&raw_dsn("4.2.2", "failed")).expect("parse");
+        assert_eq!(parse_bounce(&soft).expect("DSN").kind, BounceKind::Soft);
+        // RFC 3464 `Action: delayed` reports that delivery is still being
+        // attempted: not a failure at all.
+        let delayed = ParsedEmail::parse(&raw_dsn("4.4.1", "delayed")).expect("parse");
+        assert!(parse_bounce(&delayed).is_none());
+    }
+
+    #[test]
+    fn report_text_is_bounded() {
+        let mut raw = raw_dsn("5.1.1", "failed");
+        // Pad the delivery-status part far beyond the limit.
+        let filler = "X-Filler: ".to_string() + &"a".repeat(40_000) + "\r\n";
+        let at = String::from_utf8_lossy(&raw).find("Final-Recipient").unwrap();
+        raw.splice(at..at, filler.into_bytes());
+        let parsed = ParsedEmail::parse(&raw).expect("parse");
+        assert!(parsed.report_text.len() <= 16 * 1024);
     }
 
     #[test]
