@@ -282,6 +282,34 @@ and the episode's start, end and how it ended stay visible for a month.
   the metrics and the Grafana table, and the alert fires while it is
   refused.
 
+### RLP-AREQ8: Luna fallback is a user setting the proxy applies only at exhaustion
+
+✗ Not met. Not designed yet; the decision came out of
+[Credentials-Management.md § Operator decisions](Credentials-Management.md#mas-operator-decisions) (OD-30).
+`[status:proposed]` until the operator confirms the wording.
+
+Operator, 2026-11-14: "this feature sounds like something that the user of agent harbor should control with a
+separate knob (whether they want to be switched to luna when all OpenAI accounts are exhausted). In the proxy, we
+should remove it until all accounts are really exhausted and add it back then if the user configuration asks for
+it. The user configuration should obviously be consulted as well when launching codex in the first place. This
+makes the enabled case a bit tricky to handle as codex will think the feature is enabled while our proxy will
+actively drop it from the requests until it's really necessary."
+
+Whether a Codex session falls back to OpenAI's Luna Reserve once its ordinary usage is blocked is a setting of the
+user of Agent Harbor. When the setting is off, no Codex request reaches the provider with the Luna Reserve opt-in
+(`x-openai-codex-luna-reserve: 1`). When it is on, Codex is launched with the feature enabled, and the proxy
+withholds the opt-in from every Codex request while any OpenAI account of the fleet can still serve, and passes it
+only once every OpenAI account is really exhausted.
+
+- _Rationale:_ the opt-in makes the provider record an experiment exposure for the account and moves a session onto
+  a different model, which the user should choose; an account's own limit is not "every account exhausted", so
+  sending the opt-in while another account could serve spends the fallback early and records the exposure for
+  nothing. The selection and reset-credit mechanisms of Credentials-Management.md never send it from a passive read.
+- _Observed:_ against a fixture provider, with the setting on, a Codex session on a fleet with one serving account
+  carries no opt-in header on any request, the same session carries it on the first request after the last
+  account is exhausted, and with the setting off it never carries it; Codex's own state shows the feature enabled in
+  the first two cases; the decision to pass or strip is an audit event and a metric.
+
 ## Documents
 
 | Document                                                                           | Holds                                                                                                                                                      |

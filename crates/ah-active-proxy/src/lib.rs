@@ -63,6 +63,7 @@ mod pipeline;
 mod plain_json;
 mod release;
 mod rewriter;
+mod settlement;
 pub mod shield;
 mod sse;
 #[cfg(feature = "otel")]
@@ -97,6 +98,7 @@ pub use pipeline::{
 };
 pub use release::ReleaseGate;
 pub use rewriter::{ReleasedFrame, ResponseRewriter};
+pub use settlement::{DeliveredTurn, TurnSettlement, deliver_settled_turn, settle_turn_usage};
 pub use transaction::{
     AppliedRule, CandidateRevision, CandidateSnapshot, CommittedCorrection, ItemTransaction,
     Proposal, ProposalRejection, Replacement, RuleRevision, StageOrdinal,

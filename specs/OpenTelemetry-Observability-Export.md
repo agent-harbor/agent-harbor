@@ -1,7 +1,7 @@
 ---
 title: Native OpenTelemetry (OTel) Span & Metric Export Bridge
 status: Draft
-last_updated: 2026-11-12
+last_updated: 2026-11-14
 ---
 
 <!-- cspell:ignore semconv forwardable rehydrator Langfuse llmobs Datadog Honeycomb OTLP otlp traceparent tracestate Mimir Arize datadoghq langfuse exemplars microdollar microdollars orgid ahcanary glc XDG LOCALAPPDATA honeycombio -->
@@ -15,13 +15,23 @@ last_updated: 2026-11-12
 > metrics and the analytics bridge) and M4 (vendor presets, the
 > `ah telemetry status` and `test-export` commands, backpressure, and the
 > per-process exporter lifecycle loaded from layered configuration)
-> implemented; M5 partially implemented (the REST and WebUI health surface
-> and the `ah.campaign` span are implemented; its end-to-end campaign trace
-> cannot yet include the Active Proxy's transaction spans, which wait on
-> [Active-Proxy milestone M5](../milestones/Active-Proxy.milestones.org)
-> bringing the Active Proxy into `llm-api-proxy`'s request path).
-> M6 (the export settings honoured only from trusted layers) implemented.
-> Milestones M0–M6 in
+> implemented; M5 (the REST and WebUI health surface, the `ah.campaign`
+> span, and the end-to-end multi-agent campaign trace verified at an OTLP
+> collector) implemented; M6 (the export settings honoured only from trusted
+> layers) implemented. Three things this specification describes are not
+> yet in production traces, or not yet shown to be. They were dropped from M5's verification by operator
+> decision on 2026-11-12, and are tracked by open issues: the Active Proxy's
+> `ah.active_proxy.transaction` spans (the Active Proxy is not in
+> `llm-api-proxy`'s request path until
+> [Active-Proxy milestone M5](../milestones/Active-Proxy.milestones.org);
+> `issues/2026-11-14-no-production-trace-carries-an-active-proxy-transaction-span.org`),
+> credential rotation in a REST session's trace
+> (`issues/2026-11-10-credential-rotation-never-reaches-a-rest-sessions-trace.org`)
+> and snapshot ids on a REST session's `ah.command_exec` spans
+> (`issues/2026-11-14-no-test-shows-a-rest-sessions-command-spans-carry-snapshot-ids.org`).
+> M7 (the recorder samples a session's CPU and I/O, the producer the
+> resource metrics lack) planned.
+> Milestones M0–M7 in
 > [2026-10-22-OpenTelemetry-Observability-Export.milestones.org](../milestones/2026-10-22-OpenTelemetry-Observability-Export.milestones.org).
 
 ## Overview
@@ -288,6 +298,11 @@ How the attributes are computed (`crates/llm-api-proxy/src/metrics/mod.rs`,
   interval, with `ah.wait_phase` (`proxy_credential` / `proxy_rate_limit`) and
   `ah.proxy.wait_ms`. A credential wait is a credential switch or refresh; a
   rate-limit wait is a held 429/529/overload or an account limit waited out.
+  Only the base-URL proxy rotates credentials; the transparent capture every
+  REST session uses does not, and no REST launch puts the base-URL proxy in a
+  session's trace, so no REST session's trace carries an
+  `ah.proxy.credential_wait` span yet
+  (`issues/2026-11-10-credential-rotation-never-reaches-a-rest-sessions-trace.org`).
 - **`ah.active_proxy.transaction`** (`SpanKind::Internal`): one per item transaction
   the Active Proxy runs, from the start of the decision pipeline to the settle (its
   duration is the correction latency). `crates/ah-active-proxy` (feature `otel`,
@@ -296,7 +311,9 @@ How the attributes are computed (`crates/llm-api-proxy/src/metrics/mod.rs`,
   Active Proxy mode is `off` runs no transaction and emits no such span.
   `llm-api-proxy` does not run the Active Proxy yet — that integration is
   [Active-Proxy milestone M5](../milestones/Active-Proxy.milestones.org) — so no
-  production trace carries this span until it lands. Attributes:
+  production trace carries this span until it lands
+  (`issues/2026-11-14-no-production-trace-carries-an-active-proxy-transaction-span.org`).
+  Attributes:
   - `ah.active_proxy.status`: `corrected` (a committed correction was delivered),
     `validated` (every stage accepted the item unchanged), `passthrough` (`observe`
     mode delivered the original although a stage proposed a correction or a block),
@@ -366,11 +383,11 @@ The recorder (`ah agent record`) emits three span kinds through its session's
   `SpawnRequest` does, the local shim's `CommandStart` event does not),
   `process.command_args` (content: exported only with `include_command_args`) and the
   snapshot attributes below. A non-zero exit or a signal sets an error status.
-  Known limitation: the passthrough recorder takes the process it spawned as
-  the agent, which on a REST launch is the `ah <agent>` launcher, so there its
-  command spans are the launcher's children (the agent CLI and the capture
-  wrapper) rather than the agent's commands, and they carry no snapshot ids
-  (`issues/2026-11-10-the-recorder-takes-the-launcher-for-the-agent-so-commands-an-ah-launched-agent-runs-trigger-no-snapshots.org`).
+  On a REST launch the passthrough recorder spans the agent's own commands, as
+  the Anti-Halting Monitor places them. A REST session's command spans are
+  not yet shown to carry snapshot ids. An `in_place` session takes no
+  snapshots. No test checks a copy-on-write REST session's command spans
+  (`issues/2026-11-14-no-test-shows-a-rest-sessions-command-spans-carry-snapshot-ids.org`).
 
 Snapshot association happens in the event fusion buffer
 (`EventFusionBuffer::attach_telemetry`), which sees every snapshot the recorder
@@ -753,6 +770,8 @@ exists between them.
   next daemon (the executor that observes the root's end emits it). The loop
   driver emits no campaign span: it neither propagates a trace context to the
   sessions it launches nor runs an exporter.
+  Ownership: M4 left the campaign span to M5's campaign trace, and the operator
+  confirmed on 2026-11-12 that M5 owns it (implemented there).
 - **Recorder**: `ah agent record` (foreground and headless passthrough) and the
   direct launchers' in-process recorder set `RecordArgs::otel`
   (`ah_cli::telemetry::recorder_otel_setup`): an exporter of their own (component

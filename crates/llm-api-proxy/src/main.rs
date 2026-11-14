@@ -3909,6 +3909,8 @@ async fn run_raw_tls_mitm_launch(
         .then(|| out_dir.join(ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE));
 
     let mitm_config = TlsMitmConfig {
+        // The spend gate is installed per session, not per listener (M3).
+        spend_gate: None,
         listen_addr: SocketAddr::new(bind_host, 0),
         ca_cert_path: ca_cert_path.clone(),
         // Unused by `bind_with_ca`: the key is passed in memory below.
@@ -4876,6 +4878,7 @@ async fn run_raw_tls_mitm(config: RawTlsMitmRunConfig) -> Result<(), Box<dyn std
         capture_attribution: Default::default(),
         account_cache: Default::default(),
         monitor_bootstrap: None,
+        spend_gate: None,
         notification_injector: None,
         task_tracker: None,
         collection_mode: None,
@@ -6046,6 +6049,7 @@ data: [DONE]\n\n"
             sse_data: Some(sse_data),
             serving_credential_account: None,
             provider_original: None,
+            spend_signals: Vec::new(),
             rate_limit_absorbed: None,
         };
     }
@@ -6075,6 +6079,7 @@ data: [DONE]\n\n"
         sse_data: None,
         serving_credential_account: None,
         provider_original: None,
+        spend_signals: Vec::new(),
         rate_limit_absorbed: None,
     }
 }
@@ -8334,6 +8339,7 @@ async fn handle_antigravity_stream_generate_content(
             ),
             serving_credential_account: None,
             provider_original: None,
+            spend_signals: Vec::new(),
             rate_limit_absorbed: None,
         });
     }
@@ -8452,6 +8458,7 @@ async fn handle_gemini_generate_content_inner(
                     sse_data: Some(response_envelope.sse_payload(&gemini_payload)),
                     serving_credential_account: None,
                     provider_original: None,
+                    spend_signals: Vec::new(),
                     rate_limit_absorbed: None,
                 });
             }
@@ -8462,6 +8469,7 @@ async fn handle_gemini_generate_content_inner(
                 sse_data: None,
                 serving_credential_account: None,
                 provider_original: None,
+                spend_signals: Vec::new(),
                 rate_limit_absorbed: None,
             });
         }
@@ -8500,6 +8508,7 @@ async fn handle_gemini_generate_content_inner(
                     sse_data: Some(response_envelope.sse_payload(&gemini_payload)),
                     serving_credential_account: None,
                     provider_original: None,
+                    spend_signals: Vec::new(),
                     rate_limit_absorbed: None,
                 })
             } else {
@@ -8510,6 +8519,7 @@ async fn handle_gemini_generate_content_inner(
                     sse_data: None,
                     serving_credential_account: None,
                     provider_original: None,
+                    spend_signals: Vec::new(),
                     rate_limit_absorbed: None,
                 })
             }
@@ -9374,6 +9384,7 @@ async fn handle_openai_responses(
                     &request_id,
                     tx,
                 );
+                llm_api_proxy::spend_gate::send_signals(tx, &response.spend_signals);
             }
             proxy_response_to_axum_response(response)
         }
@@ -9638,6 +9649,7 @@ async fn handle_openai_responses_websocket(
                         &request_id,
                         tx,
                     );
+                    llm_api_proxy::spend_gate::send_signals(tx, &response.spend_signals);
                     if let Some(sse_data) = response.provider_sse_data() {
                         extract_and_broadcast_openai_responses_sse_events(
                             sse_data,
@@ -12143,6 +12155,213 @@ timeline:
             axum::serve(listener, app).await.expect("serve websocket test app");
         });
         addr
+    }
+
+    /// The session key the gated base-URL WebSocket tests send.
+    const GATED_WS_KEY: &str = "sk-ws-spend-gate";
+
+    /// A scenario of one served turn per entry of `texts`, each carrying the
+    /// same usage: 100,000 uncached input and 20,000 output tokens.
+    fn gated_ws_scenario(texts: &[&str]) -> String {
+        let mut yaml = String::from("name: ws-gated\ntimeline:\n");
+        for text in texts {
+            yaml.push_str(&format!(
+                "  - llmResponse:\n      - assistant:\n          - relativeTime: 0\n            content: '{text}'\n      - usage:\n          inputTokens: 100000\n          outputTokens: 20000\n"
+            ));
+        }
+        yaml
+    }
+
+    /// A ledger and a spend gate capping the implementer role's per-branch spend
+    /// at `cap` microdollars. The database is returned so it outlives the gate.
+    async fn gated_ws_spend_gate(
+        dir: &std::path::Path,
+        cap: u64,
+    ) -> (ah_local_db::Database, ah_spend_gate::SpendGate) {
+        let database = ah_local_db::Database::open_sqlite_path(
+            &dir.join("daemon.sqlite"),
+            &ah_local_db::PoolConfig::default(),
+        )
+        .await
+        .expect("the spend ledger opens and migrates");
+        let gate = ah_spend_gate::SpendGate::new(
+            database.pool().clone(),
+            Arc::new(ah_llm_cost::PriceTable::builtin().expect("the built-in price table")),
+            ah_llm_cost::SpendEnforcerPolicy::default(),
+            vec![ah_llm_cost::SpendLimit {
+                scope_kind: ah_domain_types::spend::SpendScopeKind::Role,
+                scope_id: "implementer".to_string(),
+                window: ah_domain_types::spend::SpendWindowKind::PerBranch,
+                usd_microdollars: Some(cap),
+                tokens: None,
+                soft_warn_percent: 80,
+                hard_limit_percent: 100,
+            }],
+            ah_local_db::SpendTurnScopes {
+                org_id: "org-ws-gate".to_string(),
+                team_id: None,
+                campaign_id: None,
+                session_id: "ses-ws-gate".to_string(),
+                role: "implementer".to_string(),
+            },
+        );
+        (database, gate)
+    }
+
+    /// The base-URL WebSocket route of [`start_responses_ws_test_server`] with
+    /// `gate` installed for [`GATED_WS_KEY`], the key a client sends in its
+    /// `authorization` header on the upgrade.
+    async fn start_gated_responses_ws_test_server(
+        scenario_path: &std::path::Path,
+        gate: ah_spend_gate::SpendGate,
+    ) -> SocketAddr {
+        let mut config = ProxyConfig::default();
+        config.scenario.enabled = true;
+        config.scenario.scenario_file = Some(scenario_path.to_string_lossy().to_string());
+        config.scenario.agent_type = Some("codex".to_string());
+        let proxy = Arc::new(tokio::sync::RwLock::new(
+            LlmApiProxy::new(config).await.expect("create proxy"),
+        ));
+        proxy.read().await.install_session_spend_gate(GATED_WS_KEY, Some(gate)).await;
+        let proxy_for_ws = proxy.clone();
+        let app = Router::new().route(
+            "/v1/responses",
+            get(
+                move |headers: HeaderMap, ws: axum::extract::WebSocketUpgrade| {
+                    let request_headers = extract_session_headers_for_proxy(&headers);
+                    let proxy = proxy_for_ws.clone();
+                    async move {
+                        ws.on_upgrade(move |socket| {
+                            handle_openai_responses_websocket(proxy, socket, request_headers, None)
+                        })
+                    }
+                },
+            ),
+        );
+        let listener =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind test server");
+        let addr = listener.local_addr().expect("local addr");
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve gated websocket test app");
+        });
+        addr
+    }
+
+    /// Upgrade `/v1/responses` on `addr` as the session [`GATED_WS_KEY`].
+    async fn gated_ws_connect(
+        addr: SocketAddr,
+    ) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>
+    {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut request = format!("ws://{addr}/v1/responses")
+            .into_client_request()
+            .expect("websocket request");
+        request.headers_mut().insert(
+            "authorization",
+            format!("Bearer {GATED_WS_KEY}").parse().expect("authorization header"),
+        );
+        let (socket, _) =
+            tokio_tungstenite::connect_async(request).await.expect("connect websocket");
+        socket
+    }
+
+    /// Send one `response.create` for the implementer's model and return every
+    /// frame the server sends back for it, up to and including its terminal
+    /// `response.completed` or `error` frame.
+    async fn gated_ws_turn(
+        socket: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        request_id: &str,
+    ) -> Vec<serde_json::Value> {
+        let create = serde_json::json!({
+            "type": "response.create",
+            "model": "claude-sonnet-5-5",
+            "input": [{"role": "user", "content": [{"type": "input_text", "text": request_id}]}],
+        });
+        socket
+            .send(WsMessage::Text(create.to_string()))
+            .await
+            .expect("send response.create frame");
+        let mut frames = Vec::new();
+        loop {
+            let message = tokio::time::timeout(std::time::Duration::from_secs(10), socket.next())
+                .await
+                .expect("the turn answers within ten seconds")
+                .expect("the websocket stays open until the turn ends")
+                .expect("websocket frame should be ok");
+            let WsMessage::Text(text) = message else {
+                continue;
+            };
+            let payload: serde_json::Value =
+                serde_json::from_str(&text).expect("websocket event should be JSON");
+            let terminal = matches!(
+                payload.get("type").and_then(|value| value.as_str()),
+                Some("response.completed") | Some("error")
+            );
+            frames.push(payload);
+            if terminal {
+                return frames;
+            }
+        }
+    }
+
+    /// Spend Circuit-Breakers M3, Deliverable 2 on the base-URL WebSocket
+    /// (`handle_openai_responses_websocket`): a turn that crosses 100% of its
+    /// cap streams every frame to `response.completed`, and the next
+    /// `response.create` is answered with one wrapped 429 `error` frame, with no
+    /// turn served by the provider.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn responses_ws_turn_over_the_cap_streams_then_next_turn_is_refused() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let scenario_path = temp.path().join("scenario.yaml");
+        std::fs::write(&scenario_path, gated_ws_scenario(&["done", "never served"]))
+            .expect("write scenario");
+        // 10,000 microdollars: the 400,000-microdollar turn crosses it many times over.
+        let (_database, gate) = gated_ws_spend_gate(temp.path(), 10_000).await;
+        let addr = start_gated_responses_ws_test_server(&scenario_path, gate).await;
+        let mut socket = gated_ws_connect(addr).await;
+
+        let first = gated_ws_turn(&mut socket, "ws-gated-1").await;
+        assert_eq!(
+            first.last().and_then(|f| f.get("type")).and_then(|t| t.as_str()),
+            Some("response.completed"),
+            "the admitted turn streams to response.completed: {first:?}"
+        );
+
+        let second = gated_ws_turn(&mut socket, "ws-gated-2").await;
+        assert_eq!(
+            second.len(),
+            1,
+            "the refused turn is one error frame: {second:?}"
+        );
+        assert_eq!(second[0]["type"], "error");
+        assert_eq!(second[0]["status"], 429, "wrapped 429: {}", second[0]);
+        assert_eq!(
+            second[0]["error"]["type"], "budget_circuit_breaker_tripped",
+            "structured error: {}",
+            second[0]
+        );
+    }
+
+    /// Negative control: under the cap both turns stream to completion.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn responses_ws_turn_under_the_cap_is_admitted_twice() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let scenario_path = temp.path().join("scenario.yaml");
+        std::fs::write(&scenario_path, gated_ws_scenario(&["done", "again"]))
+            .expect("write scenario");
+        let (_database, gate) = gated_ws_spend_gate(temp.path(), 10_000_000).await;
+        let addr = start_gated_responses_ws_test_server(&scenario_path, gate).await;
+        let mut socket = gated_ws_connect(addr).await;
+        for request_id in ["ws-wide-1", "ws-wide-2"] {
+            let frames = gated_ws_turn(&mut socket, request_id).await;
+            assert_eq!(
+                frames.last().and_then(|f| f.get("type")).and_then(|t| t.as_str()),
+                Some("response.completed"),
+                "{request_id} is admitted and completes: {frames:?}"
+            );
+        }
     }
 
     #[test]

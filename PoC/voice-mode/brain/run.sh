@@ -16,10 +16,14 @@
 #                                             adapter (agent-harbor specs/ACP.md, "Credentials")
 #   ./run.sh --agent-command CMD ...          run this ACP agent command instead of --agent's (brain.py)
 #
-# --ah-acp-server starts `ah agent access-point` on a private socket as this
-# script's child (no daemon: it ends with the brain, and the bench stops the
-# whole process group), and gives brain.py
-# `--agent-command "ah acp server --endpoint <socket> --daemonize disabled"`.
+# --ah-acp-server gives brain.py `--agent-command "ah-acp-agent.sh <ah> <adapter>"`:
+# brain.py starts that script as its agent, and it starts `ah agent
+# access-point` on a private socket and relays the brain's ACP to it through
+# `ah acp server --endpoint <socket> --daemonize disabled` (no daemon). The
+# access point is the brain's descendant, so it inherits the environment the
+# brain gives its agent (with --trace, Claude Code's telemetry export to the
+# brain's receiver) and passes it to the adapter it spawns; it ends with the
+# brain, and the bench stops the whole process group.
 # AH_BIN names the `ah` to use (default: `ah` on PATH); AH_ACP_ADAPTER the
 # adapter the server runs (default: claude-code-acp, the brain's own).
 # The environment is ../flake.nix layered on the repository's shell (the ACP
@@ -51,40 +55,22 @@ if [[ $ah_acp_server == 0 ]]; then
   exec uv run --quiet python brain.py "$@"
 fi
 
-# Agent Harbor's foreground ACP server, owned by this script.
-ah_bin="${AH_BIN:-ah}"
-command -v "$ah_bin" >/dev/null || {
+# Agent Harbor's foreground ACP server, started by the brain (ah-acp-agent.sh).
+# Resolved here: brain.py starts its agent in the agent's own --cwd.
+ah_bin=$(command -v "${AH_BIN:-ah}") || {
   echo "run.sh: --ah-acp-server needs Agent Harbor's ah (AH_BIN, or ah on PATH)" >&2
   exit 1
 }
-sock_dir=$(mktemp -d "${TMPDIR:-/tmp}/brain-ah-acp.XXXXXX")
-sock="$sock_dir/acp.sock"
-"$ah_bin" agent access-point --acp-uds "$sock" --acp-standard-agents false \
-  --fs-snapshots disable --acp-agent-cmd "${AH_ACP_ADAPTER:-claude-code-acp}" &
-server=$!
+# brain.py splits the command with shlex, which reads bash's %q quoting.
+agent_command=$(printf '%q ' "$here/ah-acp-agent.sh" "$ah_bin" "${AH_ACP_ADAPTER:-claude-code-acp}")
 brain=""
 stop() {
   if [[ -n "$brain" ]]; then kill "$brain" 2>/dev/null || true; fi
-  kill "$server" 2>/dev/null || true
   wait 2>/dev/null || true
-  rm -rf "$sock_dir"
 }
 trap stop EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT
-for _ in $(seq 1 600); do
-  [[ -S "$sock" ]] && break
-  kill -0 "$server" 2>/dev/null || {
-    echo "run.sh: the Agent Harbor ACP server exited before listening" >&2
-    exit 1
-  }
-  sleep 0.1
-done
-[[ -S "$sock" ]] || {
-  echo "run.sh: no Agent Harbor ACP server socket at $sock after 60s" >&2
-  exit 1
-}
-uv run --quiet python brain.py ${args[@]+"${args[@]}"} \
-  --agent-command "$ah_bin acp server --endpoint $sock --daemonize disabled" &
+uv run --quiet python brain.py ${args[@]+"${args[@]}"} --agent-command "${agent_command% }" &
 brain=$!
 wait "$brain"
