@@ -159,11 +159,22 @@ DESCRIPTION
                        `forbidden_tools` is `["*"]` for everything it does not
                        list as read-only
 
-  The server's output reaches the agent unchanged. A line that is not JSON, or
+  The server's output reaches the agent unchanged, except its answers to the
+  agent's `tools/list` requests: those list only the tools the policy
+  classifies read-only or write-gated (forbidden and unclassified tools, and
+  under `forbidden_tools = ["*"]` everything not read-only, are removed), on
+  every page, with `nextCursor` kept and each kept tool object as the server
+  wrote it. An answer the gateway cannot filter (not JSON, over 16 MiB, no
+  `result.tools` array) is replaced by a JSON-RPC error and none of it is
+  relayed; at most 32 `tools/list` requests may be pending, and a batch
+  containing one is refused (the full rules are in
+  `specs/Department-SaaS-Connectors.md`, "The interceptor"). A server line over
+  16 MiB is not relayed. A call to a hidden tool is still refused when made.
+  An agent line that is not JSON, or
   not UTF-8, gets a parse error and is not forwarded; a line over 16 MiB is
   refused while it is read, without being buffered; the proxy goes on with the
-  next line after each; a batch that contains a `tools/call` is
-  refused; a `tools/call` without an id is dropped. The gateway refuses to start
+  next line after each; a batch that contains a `tools/call` or a
+  `tools/list` is refused; a `tools/call` without an id is dropped. The gateway refuses to start
   when the Extension is not installed, is not a `saas-connector` or declares no
   `[connector_policy]`: a gateway without a policy would be no gateway. It only
   interposes on a stdio MCP server; a connector that declares an `http` or `sse`

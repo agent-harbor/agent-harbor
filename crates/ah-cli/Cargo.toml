@@ -689,7 +689,9 @@ sandbox-seccomp = { workspace = true }
 schemars = "0.8"
 scopeguard = "1.2.0"
 serde = { workspace = true }
-serde_json = { workspace = true }
+# `raw_value` lets the connector gateway relay each tool object of a filtered
+# `tools/list` answer exactly as the connector wrote it (extras/gateway.rs).
+serde_json = { workspace = true, features = ["raw_value"] }
 serde_yaml = { workspace = true }
 # `security delete-certificate -Z` names a certificate by its SHA-1
 # (`health::proxy_trust::system_trust`).

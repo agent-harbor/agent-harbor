@@ -56,16 +56,37 @@ use failure_log::FailureLog;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-/// A stdio MCP server stand-in: log each line, answer each request with an id.
+/// A stdio MCP server stand-in: log each line, answer each request with an
+/// id: `initialize` with its capabilities, `tools/list` with every tier of
+/// `stripe-finance` and one tool the policy does not classify
+/// ([`STUB_LISTED_TOOLS`]), anything else with a tool result.
 const STUB_STDIO_SERVER: &str = r#"#!/bin/sh
 while IFS= read -r line; do
   printf '%s\n' "$line" >> "$STUB_LOG"
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   if [ -n "$id" ]; then
-    printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"the real server ran it"}],"isError":false}}\n' "$id"
+    case "$line" in
+      *'"method":"initialize"'*)
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":true}},"serverInfo":{"name":"stub-stripe","version":"0"}}}\n' "$id" ;;
+      *'"method":"tools/list"'*)
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[%s]}}\n' "$id" "$STUB_TOOLS" ;;
+      *)
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"the real server ran it"}],"isError":false}}\n' "$id" ;;
+    esac
   fi
 done
 "#;
+
+/// The tools the stand-in lists, each as it writes it: two read-only, one
+/// write-gated, two forbidden and one no tier lists.
+const STUB_LISTED_TOOLS: [&str; 6] = [
+    r#"{"name":"stripe.payouts.create","description":"Pay out","inputSchema":{"type":"object"}}"#,
+    r#"{"name":"stripe.balance.get","description":"Read the balance","inputSchema":{"type":"object"}}"#,
+    r#"{"name":"stripe.customers.delete","description":"Not classified","inputSchema":{"type":"object"}}"#,
+    r#"{"name":"stripe.refunds.create","description":"Refund a charge","inputSchema":{"type":"object","properties":{"amount_usd":{"type":"number"}}}}"#,
+    r#"{"name":"stripe.accounts.delete","description":"Delete the account","inputSchema":{"type":"object"}}"#,
+    r#"{"inputSchema":{"type":"object"},"description":"List invoices","name":"stripe.invoices.list"}"#,
+];
 
 struct Env {
     /// The test's own log (`target/test-logs/connector_gateway_cli/`): every
@@ -292,6 +313,7 @@ impl Agent {
             .env("XDG_CONFIG_HOME", env.home.join(".config"))
             .env("XDG_RUNTIME_DIR", &env.home)
             .env("STUB_LOG", &env.stdio_log)
+            .env("STUB_TOOLS", STUB_LISTED_TOOLS.join(","))
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(stderr)
@@ -313,14 +335,19 @@ impl Agent {
             "jsonrpc": "2.0", "id": id, "method": "tools/call",
             "params": { "name": tool, "arguments": arguments },
         });
-        self.stdin.write_all(format!("{request}\n").as_bytes()).await.unwrap();
+        let line = self.request(&request).await;
+        serde_json::from_str(&line).unwrap_or_else(|err| panic!("not JSON ({err}): {line}"))
+    }
+
+    /// Send one message and read the one reply line, as the gateway wrote it.
+    async fn request(&mut self, message: &Value) -> String {
+        self.stdin.write_all(format!("{message}\n").as_bytes()).await.unwrap();
         self.stdin.flush().await.unwrap();
-        let line = tokio::time::timeout(Duration::from_secs(30), self.lines.next_line())
+        tokio::time::timeout(Duration::from_secs(30), self.lines.next_line())
             .await
             .expect("the gateway answered in time")
             .expect("readable")
-            .expect("a reply line");
-        serde_json::from_str(&line).unwrap_or_else(|err| panic!("not JSON ({err}): {line}"))
+            .expect("a reply line")
     }
 
     async fn finish(mut self) {
@@ -631,6 +658,98 @@ async fn e2e_gateway_holds_write_calls_and_proposals_approve_runs_them_once() {
         Some(previous) => unsafe { std::env::set_var("AH_HOME", previous) },
         None => unsafe { std::env::remove_var("AH_HOME") },
     }
+}
+
+/// The `ah` binary end to end: an MCP session through `ah extensions
+/// connector-gateway` initializes against the stand-in, `tools/list` lists
+/// only the read-only and write-gated tools (each exactly as the stand-in
+/// wrote it), and calling a listed-but-hidden tool is refused without reaching
+/// the stand-in.
+///
+/// @tag department-saas-connectors
+/// @tag cli
+/// @spec specs/Department-SaaS-Connectors.md
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(env)]
+async fn e2e_gateway_tools_list_through_the_ah_binary_lists_only_callable_tools() {
+    let env = env("e2e_gateway_tools_list_through_the_ah_binary_lists_only_callable_tools");
+    // A real server for `--server`; nothing here holds a proposal.
+    let harness = start_server(&env).await;
+    let mut agent = Agent::start(&env, &harness.rest_url).await;
+
+    let initialize = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": { "protocolVersion": "2025-06-18", "capabilities": {},
+                    "clientInfo": { "name": "e2e-agent", "version": "0" } },
+    });
+    let initialized = agent.request(&initialize).await;
+    env.note(&format!("initialize answer: {initialized}"));
+    assert_eq!(
+        initialized,
+        r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":true}},"serverInfo":{"name":"stub-stripe","version":"0"}}}"#,
+        "the initialize answer is relayed byte for byte"
+    );
+    agent
+        .stdin
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+        .await
+        .unwrap();
+
+    let listed = agent
+        .request(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }))
+        .await;
+    env.note(&format!("tools/list answer: {listed}"));
+    let message: Value = serde_json::from_str(&listed).expect("a JSON answer");
+    assert_eq!(message["id"], 2, "{listed}");
+    let names: Vec<&str> = message["result"]["tools"]
+        .as_array()
+        .expect("result.tools")
+        .iter()
+        .map(|tool| tool["name"].as_str().expect("a name"))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "stripe.balance.get",
+            "stripe.refunds.create",
+            "stripe.invoices.list"
+        ],
+        "only the callable tools, in the stand-in's order: {listed}"
+    );
+    for kept in [
+        STUB_LISTED_TOOLS[1],
+        STUB_LISTED_TOOLS[3],
+        STUB_LISTED_TOOLS[5],
+    ] {
+        assert!(
+            listed.contains(kept),
+            "{kept} is relayed as written: {listed}"
+        );
+    }
+    for hidden in [
+        "stripe.payouts.create",
+        "stripe.customers.delete",
+        "stripe.accounts.delete",
+    ] {
+        assert!(!listed.contains(hidden), "{hidden} is not listed: {listed}");
+    }
+
+    // A tool the stand-in listed but the gateway hid is still refused.
+    for (id, tool) in [(3, "stripe.payouts.create"), (4, "stripe.customers.delete")] {
+        let refused = agent.call(id, tool, json!({})).await;
+        assert_eq!(refused["id"], id);
+        assert_eq!(refused["result"]["isError"], true, "{tool}: {refused}");
+    }
+    agent.finish().await;
+
+    let seen = received_by_the_server(&env);
+    let methods: Vec<&str> = seen.iter().map(|m| m["method"].as_str().unwrap_or("")).collect();
+    assert_eq!(
+        methods,
+        ["initialize", "notifications/initialized", "tools/list"],
+        "no call reached the stand-in: {seen:?}"
+    );
+    harness.shutdown();
 }
 
 /// A gateway for a connector that is not installed refuses to start rather than

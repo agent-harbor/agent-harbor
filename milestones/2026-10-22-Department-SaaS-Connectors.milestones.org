@@ -921,7 +921,7 @@
 
 ** M7a: Connector Gateway tools/list Filtering
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: M3
    :complexity: small
    :END:
@@ -933,37 +933,57 @@
    § The interceptor that says `tools/list` is not rewritten changes.
 
 *** Deliverables
-    - [ ] In `crates/ah-cli/src/extras/gateway.rs`, rewrite the connector's answer to every `tools/list` request the agent sent (matched by the agent's request id, on every page of a paginated list, `nextCursor` kept) so it advertises only the tools `evaluate_connector_tool` classifies `read_only` or `write_gated`; forbidden tools, unclassified tools and, under `forbidden_tools = ["*"]`, everything outside `read_only_tools` are removed. A call to a hidden tool is still refused exactly as today.
-    - [ ] Read the connector's output with the same bounded reader the agent side uses (`read_bounded_line`), parse only lines that answer a pending `tools/list`, forward every other line unchanged, and fail closed: an answer to a pending `tools/list` that is not JSON, over the limit, or whose `result.tools` is not an array is replaced by a JSON-RPC error to the agent, never relayed unfiltered. `notifications/tools/list_changed` passes through, and the agent's re-list is filtered again.
-    - [ ] Amend `specs/Department-SaaS-Connectors.md` § The interceptor ("`tools/list` is not rewritten: a forbidden tool stays listed and is refused when called" becomes the filtering rule above) and `specs/CLI/proposals.md` § ah extensions connector-gateway ("The server's output reaches the agent unchanged" gains the `tools/list` exception), in the same commit as the code; record a `*** Spec Changes` entry with `approval: pending` (decision D approved the item, not its text).
+    - [x] In `crates/ah-cli/src/extras/gateway.rs`, rewrite the connector's answer to every `tools/list` request the agent sent (matched by the agent's request id, on every page of a paginated list, `nextCursor` kept) so it advertises only the tools `evaluate_connector_tool` classifies `read_only` or `write_gated`; forbidden tools, unclassified tools and, under `forbidden_tools = ["*"]`, everything outside `read_only_tools` are removed. A call to a hidden tool is still refused exactly as today.
+    - [x] Read the connector's output with the same bounded reader the agent side uses (`read_bounded_line`), parse only lines that answer a pending `tools/list`, forward every other line unchanged, and fail closed: an answer to a pending `tools/list` that is not JSON, over the limit, or whose `result.tools` is not an array is replaced by a JSON-RPC error to the agent, never relayed unfiltered. `notifications/tools/list_changed` passes through, and the agent's re-list is filtered again.
+    - [x] Amend `specs/Department-SaaS-Connectors.md` § The interceptor ("`tools/list` is not rewritten: a forbidden tool stays listed and is refused when called" becomes the filtering rule above) and `specs/CLI/proposals.md` § ah extensions connector-gateway ("The server's output reaches the agent unchanged" gains the `tools/list` exception), in the same commit as the code; record a `*** Spec Changes` entry with `approval: pending` (decision D approved the item, not its text).
+
+*** Spec Changes
+    - spec: specs/Department-SaaS-Connectors.md
+      sections: The interceptor; Key Integration Tests
+      summary: tools/list is now filtered instead of relayed unchanged: the connector's answer to each agent tools/list lists only read-only and write-gated tools (every page, nextCursor kept, kept tool objects as written); at most 32 lists pending, a duplicate or non-string/integer id, a batched tools/list and an id-less one are refused or dropped; ids match by numeric value; an answer that cannot be filtered (not JSON, over 16 MiB, no result.tools array, both or neither of result and error, inside a batch) becomes a -32603 error and an unreadable line counts as the oldest pending list's answer, whose late real answer is dropped; the connector's output is read with the 16 MiB bounded reader and an over-limit line with nothing pending becomes a null-id error.
+      commits: <uncommitted>
+      approval: pending
+    - spec: specs/CLI/proposals.md
+      sections: ah extensions connector-gateway
+      summary: "The server's output reaches the agent unchanged" gains the tools/list exception (only callable tools listed, unfilterable answers replaced by an error, at most 32 pending), a batch containing tools/list is refused like one containing tools/call, and a server line over 16 MiB is not relayed.
+      commits: <uncommitted>
+      approval: pending
 
 *** Verification
     - test_name: test_gateway_tools_list_hides_forbidden_and_unclassified_tools
       file: crates/ah-cli/src/extras/gateway.rs
       description: Verifies that tools/list through the connector gateway omits forbidden and unclassified tools and that calling a hidden tool is still refused. Drives run_proxy in front of a recording stdio connector that advertises read-only, write-gated, forbidden and unclassified tools: the agent's answer lists exactly the read-only and write-gated ones, each tool object otherwise byte-for-byte the connector's, and a call to a hidden tool gets the tool error and never reaches the connector
-      status: pending
+      status: passing 2026-11-14 (falsifying mutation applied: fails)
       falsifying_mutation: Relaying the connector's tools/list answer unchanged (today's behaviour) leaves the forbidden and unclassified names in the agent's list
     - test_name: a_catch_all_forbidden_connector_lists_only_its_read_only_tools
       file: crates/ah-cli/src/extras/gateway.rs
       description: A treasury-style policy with forbidden_tools = ["*"] whose connector advertises reads and a wire transfer: only the read_only_tools are listed
-      status: pending
+      status: passing 2026-11-14 (falsifying mutation applied: fails)
     - test_name: every_page_of_a_paginated_tools_list_is_filtered
       file: crates/ah-cli/src/extras/gateway.rs
       description: A connector answering in three pages (cursor/nextCursor): every page is filtered, nextCursor is passed through unchanged, and a page whose tools are all hidden is an empty array, not an error
-      status: pending
+      status: passing 2026-11-14 (falsifying mutation applied: fails)
     - test_name: only_answers_to_the_agents_tools_list_requests_are_rewritten
       file: crates/ah-cli/src/extras/gateway.rs
       description: A tools/call result, a notification and a response to an id the agent never used for tools/list pass through byte-identical even when they contain a "tools" array; list_changed passes through and the following re-list is filtered
-      status: pending
+      status: passing 2026-11-14 (falsifying mutation applied: fails)
       negative_control: Responses that are not tools/list answers are compared byte-for-byte with what the connector wrote
     - test_name: an_unparseable_tools_list_answer_fails_closed
       file: crates/ah-cli/src/extras/gateway.rs
       description: An answer to a pending tools/list that is not JSON, over the line limit, or has a non-array result.tools reaches the agent as a JSON-RPC error and none of its bytes are relayed; the proxy goes on with the next line
-      status: pending
+      status: passing 2026-11-14 (falsifying mutation applied: fails)
     - test_name: e2e_gateway_tools_list_through_the_ah_binary_lists_only_callable_tools
       file: crates/ah-cli/tests/connector_gateway_cli.rs
       description: The ah binary end to end (ah extensions connector-gateway in front of the stand-in MCP server): initialize, tools/list returns only read-only and write-gated tools, and a call to a hidden tool is refused without reaching the stand-in
-      status: pending
+      status: passing 2026-11-14 (falsifying mutation applied: fails)
+    - test_name: an_error_answer_is_relayed_and_a_respelled_id_is_still_filtered
+      file: crates/ah-cli/src/extras/gateway.rs
+      description: The connector's own error answer to a tools/list is relayed byte for byte; answers whose id respells the pending integer ("21", 22.0) are still filtered
+      status: passing 2026-11-14 (falsifying mutation applied: fails)
+    - test_name: tools_list_requests_are_bounded_and_need_a_matchable_id
+      file: crates/ah-cli/src/extras/gateway.rs
+      description: Duplicate pending ids (also respelled), non-string/integer ids, a batched tools/list and the 33rd pending list are refused, an id-less list is dropped, an answer frees its slot, an unreadable line is taken as the oldest pending list's answer and that list's late answer is dropped, and with nothing pending a line is relayed unparsed
+      status: passing 2026-11-14 (falsifying mutation applied: fails)
 
 *** Modules to Study & Entry Points
     - `crates/ah-cli/src/extras/gateway.rs`: `run_proxy` (the server-to-agent relay task is the one to change), `Interceptor::on_agent_line` (where agent request ids are seen), `read_bounded_line`.
@@ -977,6 +997,58 @@
     `tools/list` answer is re-serialized, which matches the rule that the
     gateway forwards what it parsed. M7f reuses this response-path parsing if
     decision E puts shielding in the gateway.
+
+    As built (2026-11-14, uncommitted):
+    - `ToolsListFilter` (in `gateway.rs`), shared through an `Arc` by the
+      `Interceptor` (agent side, `on_tools_list` registers the id) and the relay
+      task of `run_proxy` (`on_server_line`). A tool is advertised exactly when
+      `evaluate_connector_tool` says `ReadOnly` or `WriteGated`, so the list and
+      the call decision cannot disagree. `MAX_PENDING_TOOLS_LISTS` = 32.
+    - The relay reads the connector with `read_bounded_line` (renamed
+      `AgentLine` to `BoundedLine`, since both sides use it). With nothing
+      pending the line is not parsed and is written as read. Otherwise it is
+      parsed; a response-shaped object (result or error, or no method) whose id
+      is pending is filtered. The answer is parsed into
+      `BTreeMap<String, Box<RawValue>>` (serde_json `raw_value`, enabled for
+      `ah-cli`), so each kept tool object is relayed exactly as written and a
+      duplicate top-level key cannot smuggle a second, unfiltered `result`: what
+      is written is the one map the filter saw. A tool entry is kept only if it
+      is an object whose derived `ListedTool { name }` parses (a duplicate
+      `name` fails it).
+    - Ids are matched by `request_id_key`, which gives `1`, `1.0`, `"1"`,
+      `" 1 "`, `"0x1"` one key because the MCP TypeScript SDK matches
+      responses by `Number(response.id)` (a string is trimmed as `Number()`
+      trims it, U+FEFF included: added in review); the agent may not have two pending
+      lists that one answer could satisfy.
+    - Decision taken during implementation (recorded in the spec text): a line
+      the gateway cannot read while lists are pending is taken as the OLDEST
+      pending list's answer (servers answer in order in practice) and that list
+      moves to a bounded "withheld" set, so its real answer, if it comes
+      later, is dropped instead of relayed unfiltered. The first draft errored
+      every pending list and then relayed their later answers unfiltered; the
+      unparseable-answer test caught it.
+    - Also beyond the planned text, each to fail closed: a batched
+      `tools/list` is refused (a batch answer is not filtered), a `tools/list`
+      without an id is dropped, a duplicate pending id is refused, and a
+      connector line over 16 MiB is no longer relayed (before, the relay read
+      lines unbounded, and a non-UTF-8 line ended the relay).
+    - Tests: the M7a unit tests drive `run_proxy` in front of a second scripted
+      shell connector that writes test-chosen bytes per request id; each logs to
+      `target/test-logs/ah-cli/unit/<test>-*.log`. The e2e stand-in in
+      `tests/connector_gateway_cli.rs` now also answers `initialize` and
+      `tools/list`. Falsifying mutation (relay every line unchanged): all eight
+      M7a tests fail; restored.
+    - Completion is held at `partially_completed` only by the two pending spec
+      approvals (the per-entry approval gate of Milestones-Files.md refuses a
+      completed milestone with a pending entry).
+
+*** Key Source Files
+    - crates/ah-cli/src/extras/gateway.rs - `ToolsListFilter`, `request_id_key`, the bounded server-to-agent relay in `run_proxy`, and the M7a tests
+    - crates/ah-cli/tests/connector_gateway_cli.rs - `e2e_gateway_tools_list_through_the_ah_binary_lists_only_callable_tools`; the stand-in answers `initialize` and `tools/list`
+    - crates/ah-cli/Cargo.toml - serde_json `raw_value` for byte-exact tool objects
+
+*** Outstanding Tasks
+    - [ ] Operator approval of the two M7a Spec Changes entries (Department-SaaS-Connectors.md § The interceptor, CLI/proposals.md § ah extensions connector-gateway); then set `:status: completed`.
 
 ** M7b: Proposal Decisions Resolve Principals Through the Org Identity Chain
    :PROPERTIES:
