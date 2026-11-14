@@ -1,0 +1,47 @@
+#+TITLE: The Department SaaS Connectors architecture diagram claims contract dollar figures are tokenized, which the shield registry does not do
+
+* Issue
+  :PROPERTIES:
+  :status: filed
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor @ 2e1e79179
+  :area: specs/Department-SaaS-Connectors.md
+  :END:
+
+* Observed
+
+  The Architecture diagram of `specs/Department-SaaS-Connectors.md` says of the
+  Active Proxy & Outbound Secret Shielding box:
+
+  #+begin_example
+  │ • Tokenizes bank acct #, EIN/SSN, PII,    │
+  │   and contract dollar figures before LLM  │
+  #+end_example
+
+* Expected
+
+  The same document's § Outbound Secret Shielding for Department Data states the
+  coverage, "so they are not assumed": "bank **account** numbers that are not
+  IBANs, SWIFT/BIC codes, VAT numbers, wire instructions and contract dollar
+  figures (`shield_pricing_terms`) have no pattern in the registry and are not
+  shielded by M2. A connector that handles them must not claim shielding for
+  them." § Goals says the same ("contract dollar figures are not covered"). The
+  diagram claims both an uncovered class (contract dollar figures) and, as "bank
+  acct #", more than the `iban` and `routing_number` patterns detect.
+
+* Evidence
+
+  `grep -n 'dollar' specs/Department-SaaS-Connectors.md`: lines 76 (Goals, not
+  covered), 105 (diagram, covered) and 544 (coverage boundaries, not covered).
+  The registry is `crates/ah-active-proxy/src/shield/`; it has no pricing-terms
+  pattern.
+
+* Suggested direction
+
+  Make the box name the registry's classes (IBANs and routing numbers, EIN/SSN,
+  CRM contact PII, signatories, live Stripe keys). M7f's spec amendment already
+  lists this correction; it is editorial and need not wait for decision E.
+
+* Related
+
+  M7f in [[file:../milestones/2026-10-22-Department-SaaS-Connectors.milestones.org][the Department SaaS Connectors milestones]].
