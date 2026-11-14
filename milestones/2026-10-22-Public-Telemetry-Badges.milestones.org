@@ -370,6 +370,11 @@
       summary: Implementation of what the approved class B entry already states ("It holds the badge relations alone"; "the role holds nothing on sessions or tasks"), not a behaviour change: the boot check now also verifies the badge service role has no table, view, sequence, column or default privilege on anything but the five badge relations, in any schema, and the enforcement list says so.
       commits: 5ecb9a6dc
       approval: approved 2026-11-08 by operator (relayed by fm-mgr), as part of the class B mechanics entry it implements
+    - spec: specs/Public-Telemetry-Badges.md
+      sections: Session-Level Git & PR Attribution in .ahr Recordings (item 4, patch_id_sha256)
+      summary: Operator decision 2026-11-14 ("Fix: raw bytes"; issues/2026-11-13-badge-patch-ids-of-non-utf-8-patches-are-computed-from-a-lossily-converted-patch.org). The patch reaches git patch-id byte for byte, with no text conversion, so a non-UTF-8 patch gets the id Git gives the commit (the code had converted it lossily to UTF-8, so invalid bytes became U+FFFD and changes differing only in them shared an id). Ids of non-UTF-8 patches recorded before 2026-11-14 used the lossy conversion; a change recorded before that date and rebased or cherry-picked after it may count twice, once, which the operator accepted.
+      commits: not yet committed
+      approval: approved 2026-11-14 by operator (relayed by fm-mgr)
 
 *** Implementation Details
     - Materialize =badge_user_rollups= on a 5-minute bucket boundary and invalidate immediately on =PUT /api/v1/user/telemetry-badge-config=.
