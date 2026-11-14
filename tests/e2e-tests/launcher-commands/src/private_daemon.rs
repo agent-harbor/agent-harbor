@@ -24,21 +24,44 @@
 //!
 //! `ah` has no `daemon stop` command (`ah daemon --help`), so the daemon is
 //! stopped by the pid it published in the test's own pid file. That pid is
-//! signalled only after its command line has been checked to name the test's
-//! `AH_HOME`, so a pid the operating system has since reused for an unrelated
-//! process is never signalled. Nothing here selects a process by name or
-//! pattern.
+//! signalled only while the process holds the entry `AH_HOME=<the test's
+//! AH_HOME>` in its environment (the auto-daemonization spawner passes the
+//! caller's environment on) or names that directory on its command line, so a
+//! pid the operating system has since reused for an unrelated process is never
+//! signalled. Nothing here selects a process by name or pattern.
+//!
+//! A daemon writes its pid file only once it has bound its sockets, so a test
+//! that ends while its daemon is still starting (a launch signalled before the
+//! agent spawns) would find no pid to stop. The daemon takes its instance lock
+//! (`server.pid.instance-lock`, `ah_server::pidfile::acquire_instance_lock`)
+//! and the client that starts it the spawn lock (`server.pid.lock`) before
+//! that, so while either is held and no live pid is published, the stop waits
+//! for the pid file ([`PUBLISH_GRACE`]).
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use ah_process_output::ReliableOutput;
 
+/// The `ps` to run: the system's on macOS, whose `-E` a `procps` `ps` from a
+/// Nix dev shell does not have.
+#[cfg(unix)]
+const PS: &str = if cfg!(target_os = "macos") {
+    "/bin/ps"
+} else {
+    "ps"
+};
+
 /// How long a daemon has to exit after `SIGTERM` before it is killed.
 const STOP_GRACE: Duration = Duration::from_secs(10);
 
 /// How long a killed daemon has to disappear.
 const KILL_GRACE: Duration = Duration::from_secs(5);
+
+/// How long a daemon that is still starting (its instance lock or the
+/// spawning client's lock is held) has to publish its pid. A debug build's
+/// cold start on a loaded host takes most of a minute.
+const PUBLISH_GRACE: Duration = Duration::from_secs(60);
 
 /// An environment change for one child process: `Some` sets the variable,
 /// `None` removes it.
@@ -106,6 +129,68 @@ pub fn published_daemon(ah_home: &Path) -> Option<PublishedDaemon> {
     Some(PublishedDaemon { pid, log_file })
 }
 
+/// Whether some process holds a `flock(2)` lock on `path` that excludes a
+/// shared one; `None` when the file cannot be opened (nobody ever took that
+/// lock) or the platform offers no such probe.
+///
+/// `ah_server::pidfile::daemon_instance_running` and the spawn lock of
+/// `ah_server::client` probe the same way (`fs2`, which is `flock` on Unix).
+/// The probe holds a shared lock for an instant; the daemon's own acquisition
+/// retries on contention, so it cannot be turned away by it.
+fn lock_is_held(path: &Path) -> Option<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let file = std::fs::File::open(path).ok()?;
+        let fd = file.as_raw_fd();
+        // SAFETY: `fd` is open for the duration of both calls (`file` lives
+        // until the end of this block); `flock` touches no memory.
+        if unsafe { libc::flock(fd, libc::LOCK_SH | libc::LOCK_NB) } == 0 {
+            // SAFETY: as above.
+            unsafe { libc::flock(fd, libc::LOCK_UN) };
+            return Some(false);
+        }
+        let error = std::io::Error::last_os_error();
+        Some(error.raw_os_error() == Some(libc::EWOULDBLOCK))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// The live daemon `ah_home`'s pid file names, waiting up to [`PUBLISH_GRACE`]
+/// for one that is still starting to publish itself (see the module
+/// documentation). Returns at once when no daemon is running or starting.
+pub fn await_published_daemon(ah_home: &Path) -> Option<PublishedDaemon> {
+    let pid_file = pid_file(ah_home);
+    let instance_lock = pid_file.with_extension("pid.instance-lock");
+    let spawn_lock = pid_file.with_extension("pid.lock");
+    let deadline = std::time::Instant::now() + PUBLISH_GRACE;
+    loop {
+        let published = published_daemon(ah_home);
+        if let Some(daemon) = &published {
+            if process_is_alive(daemon.pid) {
+                return published;
+            }
+        }
+        let starting =
+            lock_is_held(&instance_lock) == Some(true) || lock_is_held(&spawn_lock) == Some(true);
+        if !starting {
+            return published;
+        }
+        if std::time::Instant::now() >= deadline {
+            tracing::warn!(
+                ah_home = %ah_home.display(),
+                "a daemon is starting but published no live pid within {PUBLISH_GRACE:?}"
+            );
+            return published;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Whether process `pid` exists (a zombie counts as gone where that can be
 /// told apart).
 pub fn process_is_alive(pid: u32) -> bool {
@@ -137,7 +222,7 @@ pub fn process_is_alive(pid: u32) -> bool {
 /// remains while its parent (possibly this test) has not waited for it.
 #[cfg(unix)]
 fn is_zombie(pid: u32) -> bool {
-    std::process::Command::new("ps")
+    std::process::Command::new(PS)
         .args(["-o", "stat=", "-p", &pid.to_string()])
         .reliable_output()
         .map(|out| String::from_utf8_lossy(&out.stdout).trim_start().starts_with('Z'))
@@ -154,7 +239,7 @@ fn command_line(pid: u32) -> Option<String> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let out = std::process::Command::new("ps")
+        let out = std::process::Command::new(PS)
             .args(["-ww", "-o", "command=", "-p", &pid.to_string()])
             .reliable_output()
             .ok()?;
@@ -162,6 +247,64 @@ fn command_line(pid: u32) -> Option<String> {
             .success()
             .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
     }
+}
+
+/// The environment of `pid` as `ps -E` prints it: the command line followed by
+/// the environment, space-separated and unquoted.
+#[cfg(target_os = "macos")]
+fn command_line_and_environment(pid: u32) -> Option<String> {
+    let out = std::process::Command::new(PS)
+        .args(["-E", "-ww", "-o", "command=", "-p", &pid.to_string()])
+        .reliable_output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+}
+
+/// Whether `pid`'s environment holds the entry `wanted` (a whole `NAME=value`).
+#[cfg(unix)]
+fn environment_holds(pid: u32, wanted: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read(format!("/proc/{pid}/environ")).is_ok_and(|environ| {
+            environ.split(|byte| *byte == 0).any(|entry| entry == wanted.as_bytes())
+        })
+    }
+    #[cfg(target_os = "macos")]
+    {
+        command_line_and_environment(pid).is_some_and(|line| holds_environment_entry(&line, wanted))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (pid, wanted);
+        false
+    }
+}
+
+/// Whether `ps -E` output holds the entry `wanted`, which may itself contain
+/// spaces: an occurrence preceded by a space and followed by whitespace or the
+/// end, so `AH_HOME=/a/b` does not match `AH_HOME=/a/bc`. (The same rule as
+/// `holds_environment_entry` in `crates/ah-cli/tests/common/private_daemon.rs`.)
+#[cfg(any(target_os = "macos", test))]
+fn holds_environment_entry(ps_output: &str, wanted: &str) -> bool {
+    let line = ps_output.trim_end();
+    line.match_indices(wanted).any(|(at, _)| {
+        line[..at].ends_with(' ')
+            && line[at + wanted.len()..].chars().next().is_none_or(char::is_whitespace)
+    })
+}
+
+/// Whether `pid` is the daemon of `ah_home`: its environment holds
+/// `AH_HOME=<ah_home>`, or its command line names `ah_home` (the auto-started
+/// daemon's `--log-file <AH_HOME>/daemon.log`, an explicitly started one's
+/// `--pid-file`). A process neither can be read for is not taken for it.
+#[cfg(unix)]
+fn is_daemon_of(pid: u32, ah_home: &Path) -> bool {
+    let homes = spellings(ah_home);
+    homes.iter().any(|home| environment_holds(pid, &format!("AH_HOME={home}")))
+        || command_line(pid)
+            .is_some_and(|line| homes.iter().any(|home| line.contains(home.as_str())))
 }
 
 /// The spellings of `path` a daemon's command line may carry: as given, and
@@ -179,13 +322,12 @@ fn spellings(path: &Path) -> Vec<String> {
 
 /// Stop the daemon `ah_home`'s pid file names and wait for it to exit.
 ///
+/// A daemon that is still starting is waited for ([`await_published_daemon`]).
 /// Returns the pid it stopped, or `None` when no daemon was published or the
-/// published pid is no longer a process of this `ah_home` (on Unix its command
-/// line must name `ah_home`: the auto-started daemon's `--log-file
-/// <AH_HOME>/daemon.log` does, and so does an explicitly started one's
-/// `--pid-file`).
+/// published pid is no longer a process of this `ah_home` (on Unix it must
+/// pass [`is_daemon_of`]).
 pub fn stop_private_daemon(ah_home: &Path) -> Option<u32> {
-    let daemon = published_daemon(ah_home)?;
+    let daemon = await_published_daemon(ah_home)?;
     let pid = daemon.pid;
     if !process_is_alive(pid) {
         return None;
@@ -194,16 +336,13 @@ pub fn stop_private_daemon(ah_home: &Path) -> Option<u32> {
     {
         use nix::sys::signal::{Signal, kill};
         use nix::unistd::Pid;
-        let owned = || {
-            command_line(pid).is_some_and(|line| {
-                spellings(ah_home).iter().any(|spelling| line.contains(spelling.as_str()))
-            })
-        };
+        let owned = || is_daemon_of(pid, ah_home);
         if !owned() {
             tracing::warn!(
                 pid,
                 ah_home = %ah_home.display(),
-                "not stopping the published daemon: its command line does not name its AH_HOME"
+                "not stopping the published daemon: neither its environment nor its command \
+                 line names its AH_HOME"
             );
             return None;
         }
@@ -362,17 +501,21 @@ impl PrivateDaemonStop {
     /// `daemon.log` did not change.
     ///
     /// The last check compares only size and modification time (the content is
-    /// the operator's), and is skipped while another process — the operator's
-    /// own daemon — holds that file or its `daemon.log.lock` open, because that
-    /// daemon writes it at any time, and where open files cannot be listed
-    /// (neither Linux nor macOS). The open-files check covers this test's
-    /// daemon in that case.
+    /// the operator's and is never read). It is skipped while another process
+    /// (the operator's own daemon) holds that file or its `daemon.log.lock`
+    /// open, because that daemon writes it at any time, and on a platform where
+    /// open files cannot be listed (anything but Linux and macOS). On a
+    /// developer machine with a running daemon it is therefore usually
+    /// skipped; the published `log_file` and open-files checks still cover
+    /// this test's daemon then, and the size/mtime check bites on a host
+    /// without one (CI).
     ///
     /// Returns every violation found, one line each.
     pub fn stop_and_verify(&mut self) -> Result<(), String> {
         let mut problems = Vec::new();
         let real_dir = real_log_dir();
-        let published = published_daemon(&self.ah_home);
+        // Waits for a daemon that is still starting, so the checks below see it.
+        let published = await_published_daemon(&self.ah_home);
 
         if let Some(daemon) = &published {
             if let Some(log_file) = &daemon.log_file {
@@ -445,5 +588,29 @@ impl PrivateDaemonStop {
 impl Drop for PrivateDaemonStop {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::holds_environment_entry;
+
+    #[test]
+    fn an_environment_entry_matches_only_whole() {
+        let ps = "/x/ah server start --log-file /h/a/daemon.log HOME=/h AH_HOME=/h/a PATH=/bin\n";
+        assert!(holds_environment_entry(ps, "AH_HOME=/h/a"));
+        assert!(
+            !holds_environment_entry(ps, "AH_HOME=/h"),
+            "a prefix of the value"
+        );
+        assert!(
+            !holds_environment_entry(ps, "HOME=/h/a"),
+            "a suffix of the name"
+        );
+        assert!(holds_environment_entry(
+            "ah AH_HOME=/with space/a",
+            "AH_HOME=/with space/a"
+        ));
+        assert!(!holds_environment_entry("ah AH_HOME=/h/ab", "AH_HOME=/h/a"));
     }
 }
