@@ -26,7 +26,8 @@ guard cannot tell from the real thing.
 
 WHAT COUNTS AS ROUTED
 ---------------------
-A cargo test call is routed when `run-test-suite.sh` is one of the wrappers in
+A cargo test call -- `cargo test`, `cargo nextest run` or `cargo insta test` --
+is routed when `run-test-suite.sh` is one of the wrappers in
 front of it on the same command -- directly (`run-test-suite.sh cargo test`),
 through other `"$@"` wrappers (`with-ephemeral-postgres.sh -- run-test-suite.sh
 ...`) or with the call inside a shell string it runs (`run-test-suite.sh bash -c
@@ -93,21 +94,60 @@ class Bypass(NamedTuple):
     command: str
 
 
+#: Options that may precede a cargo subcommand (or a nextest/insta verb) and
+#: take their value as the next word: cargo's global `--color`, `--config`,
+#: `-C` and `-Z`, and nextest's `--manifest-path` / `--config-file` /
+#: `--tool-config-file`, which it accepts before `run`. Skipping the value keeps
+#: `cargo --config k=v test` from reading `k=v` as the subcommand.
+#: https://doc.rust-lang.org/cargo/commands/cargo.html#options
+#: https://nexte.st/docs/running/
+_FLAGS_WITH_VALUES = frozenset(
+    {"--color", "--config", "-C", "-Z", "--manifest-path", "--config-file", "--tool-config-file"}
+)
+
+
+def _leading_words(arguments: list[str], count: int) -> list[str]:
+    """The first ``count`` non-option words of ``arguments``.
+
+    Options and a `+toolchain` are skipped, and so is the value of an option in
+    :data:`_FLAGS_WITH_VALUES` given as a separate word (`--config k=v`, not
+    `--config=k=v`).
+    """
+
+    words: list[str] = []
+    skip_value = False
+    for token in arguments:
+        if len(words) == count:
+            break
+        if skip_value:
+            skip_value = False
+            continue
+        if token.startswith(("-", "+")):
+            skip_value = token in _FLAGS_WITH_VALUES
+            continue
+        words.append(token)
+    return words
+
+
 def _is_test_run(argv: list[str]) -> bool:
-    """True for `cargo test ...` and `cargo nextest run ...`.
+    """True for `cargo test`, `cargo nextest run` and `cargo insta test`.
 
     Global flags and a `+toolchain` before the subcommand are skipped, as cargo
-    itself does. `cargo nextest list` and `cargo nextest archive` run no test.
+    itself does. `cargo nextest list` and `cargo nextest archive` run no test,
+    and neither do `cargo insta accept` / `review` / `reject`; `cargo insta
+    test` runs the suite through `cargo test` or nextest, so it counts.
+    https://insta.rs/docs/cli/
     """
 
     if _program_name(argv[0]) != "cargo":
         return False
-    words = [token for token in argv[1:] if not token.startswith(("-", "+"))]
+    words = _leading_words(argv[1:], 2)
     if not words:
         return False
     if words[0] == "test":
         return True
-    return words[0] == "nextest" and len(words) > 1 and words[1] == "run"
+    verbs = {"nextest": "run", "insta": "test"}
+    return words[0] in verbs and len(words) > 1 and words[1] == verbs[words[0]]
 
 
 def _strip_line_prefixes(body: str) -> str:

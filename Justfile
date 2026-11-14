@@ -2831,7 +2831,7 @@ insta-reject:
 # This verifies that current snapshots match expected state. Use this in CI
 # or when you want to ensure no unexpected snapshot changes occurred.
 insta-test:
-    cargo insta test
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo insta test
 
 # Show all pending snapshots that need to be reviewed
 # Useful for getting an overview of what snapshots have changed without
@@ -2842,7 +2842,7 @@ insta-pending:
 # Run snapshot tests for specific packages (useful for focused testing)
 # Example: just insta-test-pkg ah-mux
 insta-test-pkg pkg:
-    cargo insta test -p {{pkg}}
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo insta test -p {{pkg}}
 
 # Accept snapshots for specific packages (useful when only one package changed)
 # Example: just insta-accept-pkg ah-mux
@@ -2854,7 +2854,7 @@ insta-accept-pkg pkg:
 # Note: Some snapshots (like tmux golden snapshots) capture dynamic terminal output
 # and may need periodic acceptance due to timing/environment differences.
 insta-check:
-    ./scripts/insta-test.sh
+    "{{root-dir}}/scripts/run-test-suite.sh" ./scripts/insta-test.sh
 
 # The commercial platform workspace gets its own clippy pass: this workspace
 # COMPILES its crates as path dependencies but `cargo clippy --workspace` only

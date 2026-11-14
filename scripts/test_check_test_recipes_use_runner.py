@@ -41,6 +41,16 @@ class BareCallsAreReported(unittest.TestCase):
     def test_toolchain_and_global_flags_are_skipped(self) -> None:
         self.assertEqual(recipes_flagged("t:\n    cargo +nightly -q test -p foo\n"), ["t"])
 
+    def test_global_options_with_values_are_skipped(self) -> None:
+        self.assertEqual(recipes_flagged("t:\n    cargo --config net.offline=true test\n"), ["t"])
+        self.assertEqual(recipes_flagged("t:\n    cargo -Z unstable-options test -p foo\n"), ["t"])
+        justfile = "t:\n    cargo nextest --manifest-path x/Cargo.toml run\n"
+        self.assertEqual(recipes_flagged(justfile), ["t"])
+
+    def test_bare_cargo_insta_test(self) -> None:
+        # `cargo insta test` runs the suite (through cargo test or nextest).
+        self.assertEqual(recipes_flagged("t:\n    cargo insta test -p foo\n"), ["t"])
+
     def test_shebang_recipe(self) -> None:
         justfile = "t:\n    #!/usr/bin/env bash\n    set -euo pipefail\n    cargo test -p foo\n"
         self.assertEqual(recipes_flagged(justfile), ["t"])
@@ -102,6 +112,10 @@ class RoutedCallsPass(unittest.TestCase):
 
     def test_nextest_commands_that_run_no_test(self) -> None:
         justfile = "t:\n    cargo nextest list -p foo\n    cargo nextest archive --archive-file x\n"
+        self.assertEqual(recipes_flagged(justfile), [])
+
+    def test_insta_commands_that_run_no_test(self) -> None:
+        justfile = "t:\n    cargo insta accept -p foo\n    cargo insta review\n    cargo insta pending-snapshots\n"
         self.assertEqual(recipes_flagged(justfile), [])
 
     def test_mentions_in_comments_and_strings(self) -> None:
