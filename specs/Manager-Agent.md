@@ -388,7 +388,18 @@ that Agent Harbor can build, combining the options and techniques of
 § How a Manager Session Is Made (forks, proxy feeding, proxy prefix normalization,
 account pinning) rather than settling for the agent's native behaviour. An agent whose
 measured mechanism still rewrites its seed per event is an open problem, not an
-accepted result. Observed (☐ not yet): the per-agent recommendation table of
+accepted result.
+
+Operator decisions (2026-11-14, part 3), as relayed by the Manager's upgrade agent:
+"Every mechanism must get equal caching results; any shortfall is a defect to fix at
+the proxy or in ah. [...] don't choose a per-agent mechanism on cost." And: descriptive
+names replace the letters: fresh spawn (A), native fork (B), session-file seeding (C),
+agy in-process fork and agy rewind (D), proxy-fed baseline (E), prefix normalization
+(G). Stated as an outcome: a mechanism that caches less than another for the same
+agent is a defect in the proxy or in Agent Harbor, recorded and fixed there, not a
+reason to prefer the other; an agent's choice among mechanisms that reach parity is
+made on other grounds (what can be built, concurrency, start-up), after the
+cache-parity measurements report. Observed (☐ not yet): the per-agent recommendation table of
 § How a Manager Session Is Made lists, for every agent, live cache figures for each
 technique that applies to it, and no agent's recommendation is "A" while a technique
 that could keep its prefix is unmeasured.
@@ -692,11 +703,12 @@ last**, and only ever appends to it between two rolling restarts.
 
 **The seed says what the prefix holds, not how a session gets it.** A spawned
 session may be a fresh session given the seed, a native fork of a session already
-holding it, a reconstructed session, one made through an agent's RPC, or one forked
-from a baseline the LLM proxy holds in memory. **The mechanism is chosen per agent**
-(`FM-AREQ34`, operator decision 2026-11-14): each agent gets the most efficient mechanism that can be
-built for it, using every technique, so the Manager's agent decides which mechanism
-makes its sessions. The candidates and their measurements are in [How a Manager
+holding it (native fork), a session written from the agent's own session file
+(session-file seeding), one made through agy's RPC (agy in-process fork, agy rewind),
+or one forked from a baseline the LLM proxy holds in memory (proxy-fed baseline).
+**The mechanism is chosen per agent** (`FM-AREQ34`, operator decisions 2026-11-14), so
+the Manager's agent decides which mechanism makes its sessions. Every mechanism must
+reach the same caching results, so the choice is not made on cost. The candidates and their measurements are in [How a Manager
 Session Is Made: Candidates Under
 Evaluation](#how-a-manager-session-is-made-candidates-under-evaluation), where the
 mechanism each agent gets is to be recorded. The order and
@@ -717,29 +729,51 @@ agent's prefix.
 
 ☐ Proposed: **which mechanism an agent uses** (`crates/ah-manager-agent/src/mechanism.rs`).
 Each agent declares its mechanisms in order of preference, and the server uses the first
-one built for that agent. The order is the recommendation, then the fallback, of the
-latest per-agent table in [How a Manager Session Is
+one built for that agent. Every mechanism must reach the same caching results (operator,
+2026-11-14, part 3), so the order is not a choice on cost, and each agent's choice is
+made after the cache-parity measurements report. Until then the order is provisional:
+the order of the latest per-agent table in [How a Manager Session Is
 Made](#how-a-manager-session-is-made-candidates-under-evaluation) (2026-11-14, part 2),
-then **A** (spawn per event) as the last resort for every agent (operator, 2026-11-14:
-A is "the fallback for everyone"), since any agent that takes a prompt can run it. An
-agent the table does not list declares A alone. Where a row offers two recommendations,
-the one it names first comes first: for Claude Code they are equal on tokens; for agy
-the `ForkConversation` fork is recommended on Claude and named first on Gemini, where
-the rewind measured about 6% cheaper, because it allows concurrent forks and a rewind
-serves one event at a time. agy's Gemini and Claude rows declare the same order, so
-agy is one agent here. A declaration names mechanisms, not their implementations: a
-native fork (B) is a process fork for one agent and an ACP `session/fork` for another,
-each built and registered for its own agent. An agent is the one its launch names; an
-ACP launch (claude-code-acp, `opencode acp`) is the agent its command bridges.
+then a **fresh spawn** as the last resort for every agent (operator, 2026-11-14: "the
+fallback for everyone"), since any agent that takes a prompt can run it. An agent the
+table does not list declares a fresh spawn alone. agy's in-process fork comes before
+its rewind because it allows concurrent forks, and a rewind serves one event at a
+time. agy's Gemini and Claude rows declare the same order, so agy is one agent here. A
+declaration names mechanisms, not their implementations: a native fork is a process
+fork for one agent and an ACP `session/fork` for another, each built and registered for
+its own agent. An agent is the one its launch names; an ACP launch (claude-code-acp,
+`opencode acp`) is the agent its command bridges.
 
-| Agent           | Declared order                               |
-| --------------- | -------------------------------------------- |
-| Claude Code     | C-seed, E, B, A                              |
-| claude-code-acp | E, B, A                                      |
-| Codex           | B, A                                         |
-| agy             | D (`ForkConversation`) with G, D (rewind), A |
-| goose, opencode | B, A                                         |
-| any other agent | A                                            |
+| Agent           | Declared order (provisional)                                           |
+| --------------- | ---------------------------------------------------------------------- |
+| Claude Code     | session-file seeding, proxy-fed baseline, native fork, fresh spawn     |
+| claude-code-acp | proxy-fed baseline, native fork, fresh spawn                           |
+| Codex           | native fork, fresh spawn                                               |
+| agy             | agy in-process fork with prefix normalization, agy rewind, fresh spawn |
+| goose, opencode | native fork, fresh spawn                                               |
+| any other agent | fresh spawn                                                            |
+
+☐ Proposed: **the fresh spawn host** (`crates/ah-rest-server/src/manager_fresh_spawn.rs`).
+A fresh spawn is built for every agent. Each evaluation launches an ordinary task in
+process, through admission as `POST /api/v1/tasks` launches one, under the launch caller
+`manager` ([Execution Profiles](Execution-Profiles.md), "Callers"). The task has the
+seed and then the event part as its prompt, no repository, and the agent and model that
+`manager.agent` and `manager.model` resolve to. It carries the label
+`ah.manager.role = evaluation` and runs in the default organization, as its owner on a
+single-user deployment. Every session runs in one fixed directory outside any git
+repository, so the agent's start-up puts the same context ahead of the seed each time.
+A directory inside a repository is refused, because the agent would add the
+repository's changing status there. Ending a session cancels its task. Its events and
+status are the server's own sessions'.
+
+The server starts this Manager when its configuration resolves a Manager agent and
+names where the Manager's sessions are made from: the workspace whose journal seeds
+them and the directory they run in. Without the second, it reports
+`manager_session_unavailable`. An ACP launch of the Manager counts as an agent the
+table does not list, because `manager.agent` names no ACP command for the server to
+read. ☐ Open, for the operator: which workspace the per-user daemon's Manager reads
+its seed from, since one machine may enroll several. Until that is decided, the daemon
+names none and starts no Manager.
 
 ☐ Proposed, for the operator: **the order.**
 
@@ -2067,9 +2101,10 @@ These points the decisions above leave to the implementation:
   including while the session is still being spawned. It carries the task
   label `ah.manager.role = evaluation`. The scheduler evaluates a Manager
   session's ended turn, but no question, permission prompt or login of a
-  session with a Manager role, which go to the operator. No host that
-  spawns with the seed is built yet; until one is, no server installs this
-  Manager. The host to be built must also end, at the server's start, every
+  session with a Manager role, which go to the operator. The fresh spawn
+  host is built (§ The seed, "the fresh spawn host"); a server installs
+  this Manager when it is told where its sessions are made from. The host
+  must also end, at the server's start, every
   running session labelled `evaluation` that a previous run left (an
   evaluation does not survive a restart), and retry an end that failed:
   such a session would otherwise outlive its hold, and its turn end would

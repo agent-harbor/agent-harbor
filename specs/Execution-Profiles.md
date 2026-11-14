@@ -288,7 +288,8 @@ revision (`sha256:` of the admission rules and the configuration pins in
 force) — content-addressed by `digest`
 (`sha256:` of its RFC 8785 canonical JSON). Caller-owned facts are outside the
 contract: who launched (`caller.kind`: `manual`, `schedule`,
-`delegated-agent`, `sub-session`, `operation`, and its `reference`), the
+`delegated-agent`, `sub-session`, `operation`, `conversation`, `manager`, and its
+`reference`), the
 field origins, the idempotency key, the task, session and parent contract. So
 **equivalent settings from any caller have the same digest**.
 `GET /api/v1/tasks/{id}/execution-contract` and
@@ -333,6 +334,7 @@ which is bound at launch).
 | SDK sub-session                         | narrowed from the task's contract (caller `sub-session`), `spawnSession.execution` and `launchSlot` resolved against it ([Task Orchestration SDK](Task-Orchestration-SDK.md#the-sub-sessions-execution-contract))                                                                                                                                                                                                                                                                                                                                                                                                    |
 | GW1 session operation                   | its session's contract (caller `operation`, reference the operation id); the `task_operations` record names it (`executionContract`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | Conversation dispatch                   | an inbound chat message becomes a task through the same path ([External Conversation Routing](External-Conversation-Routing.md#conversation-dispatch)): caller `conversation`, reference `<channel>/<conversation>/<message>`, the dispatch as its idempotency key and the channel (`conversation:<channel-id>`) as its binding; the settings come only from the channel's registration (`execution_profile`), never from the message text                                                                                                                                                                           |
+| Manager session                         | ☐ Proposed: a session the server spawns for one evaluation of the Manager ([Manager Agent](Manager-Agent.md#the-seed-fixed-order-append-only-fm-areq22), "the fresh spawn host") is created in process through the same path: caller `manager`, reference `evaluation`, in the default organization as its owner on a single-user deployment; its settings come only from the server's Manager configuration (`manager.agent`, `manager.model`), its prompt only from the seed and the event                                                                                                                         |
 
 ## Planned Changes
 
