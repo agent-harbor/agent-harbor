@@ -144,6 +144,94 @@ impl DirectSessions {
     }
 }
 
+/// The `direct_session_deletions` table: deletions of direct sessions that
+/// their origin has not acknowledged yet (operator decision, 2026-11-12,
+/// `specs/Session-Activity-States.md` § How an execution ends, decision 6;
+/// `specs/REST-Service/API.md` `GET /api/v1/daemon-channel`, request kind
+/// `sessionDeleted`; migration `20261114000200_direct_session_deletions`).
+///
+/// Deleting a direct session removes its `sessions` row and, by cascade, its
+/// [`DirectSessions`] row, so the deletion keeps the origin in a row of its
+/// own. The server sends the origin a `sessionDeleted` request for every row
+/// of that origin, at the deletion when the origin's reverse stream is live
+/// and on every later stream, and removes the row once the origin answers
+/// that it holds no copy ([`Self::acknowledge`]). The rows outlive a restart
+/// of the server because they are in its database.
+pub struct DirectSessionDeletions;
+
+impl DirectSessionDeletions {
+    /// Record that `session_id`, registered by `origin_device_id`, was deleted
+    /// and its origin has not been told yet. Recording one deletion twice
+    /// keeps the first row.
+    pub async fn record(
+        conn: &mut sqlx::AnyConnection,
+        org_id: &str,
+        session_id: &str,
+        origin_device_id: &str,
+    ) -> crate::Result<()> {
+        let now = crate::db_time::db_now_conn(conn).await?;
+        let sql = portable_conn(
+            conn,
+            "INSERT INTO direct_session_deletions \
+             (org_id, session_id, origin_device_id, deleted_at) VALUES (?, ?, ?, ?) \
+             ON CONFLICT (org_id, session_id) DO NOTHING",
+        );
+        sqlx::query(&sql)
+            .bind(org_id)
+            .bind(session_id)
+            .bind(origin_device_id)
+            .bind(&now)
+            .execute(&mut *conn)
+            .await?;
+        Ok(())
+    }
+
+    /// The deleted sessions `origin_device_id` has not acknowledged, oldest
+    /// deletion first.
+    pub async fn unacknowledged(
+        conn: &mut sqlx::AnyConnection,
+        org_id: &str,
+        origin_device_id: &str,
+    ) -> crate::Result<Vec<String>> {
+        let sql = portable_conn(
+            conn,
+            "SELECT session_id FROM direct_session_deletions \
+             WHERE org_id = ? AND origin_device_id = ? ORDER BY deleted_at, session_id",
+        );
+        let rows = sqlx::query(&sql)
+            .bind(org_id)
+            .bind(origin_device_id)
+            .fetch_all(&mut *conn)
+            .await?;
+        rows.iter()
+            .map(|row| row.try_get::<String, _>("session_id").map_err(Into::into))
+            .collect()
+    }
+
+    /// Forget the deletion of `session_id`: its origin `origin_device_id`
+    /// answered that it holds no copy. Returns `false` when no such deletion
+    /// of that origin is recorded (another origin's answer forgets nothing).
+    pub async fn acknowledge(
+        conn: &mut sqlx::AnyConnection,
+        org_id: &str,
+        session_id: &str,
+        origin_device_id: &str,
+    ) -> crate::Result<bool> {
+        let sql = portable_conn(
+            conn,
+            "DELETE FROM direct_session_deletions \
+             WHERE org_id = ? AND session_id = ? AND origin_device_id = ?",
+        );
+        let result = sqlx::query(&sql)
+            .bind(org_id)
+            .bind(session_id)
+            .bind(origin_device_id)
+            .execute(&mut *conn)
+            .await?;
+        Ok(result.rows_affected() == 1)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,6 +311,78 @@ mod tests {
         assert!(DirectSessions::touch(tx.as_mut(), &org, "s-1", "device-a", None).await.unwrap());
         assert!(!DirectSessions::touch(tx.as_mut(), &org, "s-1", "device-b", None).await.unwrap());
         assert!(DirectSessions::get(tx.as_mut(), &org, "s-2").await.unwrap().is_none());
+        tx.commit().await.unwrap();
+    }
+
+    /// NI-M7 item 6: a deletion is kept per origin until that origin
+    /// acknowledges it, across connections (a new transaction stands for a
+    /// restart: the rows are in the database), and only its own origin's
+    /// answer forgets it.
+    #[tokio::test]
+    async fn test_ni_m7_6_a_deletion_is_kept_until_its_origin_acknowledges_it() {
+        let db = Database::open_in_memory().await.expect("database");
+        let org = TenantContext::default().org_id().as_str().to_string();
+
+        let mut tx = db.begin_tenant_tx(&org).await.expect("tx");
+        DirectSessionDeletions::record(tx.as_mut(), &org, "s-1", "device-a")
+            .await
+            .unwrap();
+        DirectSessionDeletions::record(tx.as_mut(), &org, "s-2", "device-a")
+            .await
+            .unwrap();
+        DirectSessionDeletions::record(tx.as_mut(), &org, "s-3", "device-b")
+            .await
+            .unwrap();
+        // The same deletion recorded again (a retried DELETE) keeps one row
+        // and its origin.
+        DirectSessionDeletions::record(tx.as_mut(), &org, "s-1", "device-b")
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        let mut tx = db.begin_tenant_tx(&org).await.expect("tx");
+        assert_eq!(
+            DirectSessionDeletions::unacknowledged(tx.as_mut(), &org, "device-a")
+                .await
+                .unwrap(),
+            vec!["s-1".to_string(), "s-2".to_string()]
+        );
+        assert_eq!(
+            DirectSessionDeletions::unacknowledged(tx.as_mut(), &org, "device-b")
+                .await
+                .unwrap(),
+            vec!["s-3".to_string()]
+        );
+        assert!(
+            DirectSessionDeletions::unacknowledged(tx.as_mut(), "another-org", "device-a")
+                .await
+                .unwrap()
+                .is_empty(),
+            "another organization's origin of the same name is not told"
+        );
+        // Another origin's answer forgets nothing.
+        assert!(
+            !DirectSessionDeletions::acknowledge(tx.as_mut(), &org, "s-1", "device-b")
+                .await
+                .unwrap()
+        );
+        assert!(
+            DirectSessionDeletions::acknowledge(tx.as_mut(), &org, "s-1", "device-a")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !DirectSessionDeletions::acknowledge(tx.as_mut(), &org, "s-1", "device-a")
+                .await
+                .unwrap(),
+            "an acknowledged deletion is forgotten"
+        );
+        assert_eq!(
+            DirectSessionDeletions::unacknowledged(tx.as_mut(), &org, "device-a")
+                .await
+                .unwrap(),
+            vec!["s-2".to_string()]
+        );
         tx.commit().await.unwrap();
     }
 }

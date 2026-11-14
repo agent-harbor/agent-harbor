@@ -82,6 +82,10 @@ path = "tests/launcher_resume_carry.rs"
 harness = true
 
 [dependencies]
+# `private_daemon` resolves the caller's real log directory the way `ah` does.
+ah-logging = { workspace = true }
+# `private_daemon` runs `ps`/`lsof` with the workspace's pipe-safe output capture.
+ah-process-output = { workspace = true }
 ah-test-paths = { workspace = true }
 anyhow = { workspace = true }
 # `signal-counting-agent` installs its own `sigaction(2)` handlers.
@@ -90,6 +94,8 @@ nix = { version = "0.29", features = ["signal"] }
 reqwest = { version = "0.12", default-features = false, features = [
   "rustls-tls",
 ] }
+# `private_daemon` reads the daemon's JSON pid file.
+serde_json = { workspace = true }
 tokio = { version = "1", features = ["full"] }
 tracing = { workspace = true }
 

@@ -60,6 +60,12 @@ local function define_commands()
     nargs = "?",
   })
 
+  vim.api.nvim_create_user_command("AgentHarborResume", function(opts)
+    panel.resume_session(opts.args ~= "" and opts.args or nil)
+  end, {
+    nargs = "?",
+  })
+
   vim.api.nvim_create_user_command("AgentHarborGoto", function(opts)
     uri.open(opts.args)
   end, {
@@ -143,6 +149,7 @@ function M.setup(opts)
 end
 
 M.config = config
+M.define_commands = define_commands
 M.daemon = daemon
 M.rest = require("agent-harbor.rest")
 M.sse = require("agent-harbor.sse")

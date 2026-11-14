@@ -334,7 +334,7 @@ pub use connector_proposals::{
 pub use conversation_dispatches::{
     APPROVALS as DISPATCH_APPROVALS, ConversationDispatches, NewDispatch, StoredDispatch,
 };
-pub use direct_sessions::{DirectSessionRecord, DirectSessions};
+pub use direct_sessions::{DirectSessionDeletions, DirectSessionRecord, DirectSessions};
 pub use email_agent_messages::{
     EmailAgentMessages, EmailThreadOwner, EmailThreadOwnerKind, NewAgentMessage,
     StoredAgentMessage, normalize_message_id,

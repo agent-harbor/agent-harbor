@@ -2425,6 +2425,17 @@ pub struct AppState {
     /// absent, the session browser routes answer 503.
     pub browser_hosts: Option<Arc<dyn crate::browser_hosts::SessionBrowserHosts>>,
 
+    /// The live browser sessions of directly launched sandboxed agents
+    /// (`crate::direct_sessions`): admitted by the session-token checks as a
+    /// live session is, for as long as their launcher's control connection
+    /// lasts.
+    pub direct_sessions: Arc<crate::direct_sessions::DirectSessions>,
+
+    /// The browser helpers this daemon is running and the person's one-time
+    /// view tickets (`crate::handoff_hosts`): the handoff-view proxy forwards
+    /// only for a handoff one of them raised.
+    pub handoff_hosts: Arc<crate::handoff_hosts::HandoffHosts>,
+
     /// The shared onboarding backend (Fleet-Connect M6).
     ///
     /// `ah-rest-server` cannot reach the autostart engine, the enrollment
@@ -2468,6 +2479,9 @@ pub struct AppState {
     /// The remote proxy's usage records, per session, for the sessions'
     /// event streams (`crate::proxy_usage`, LRC-AREQ1).
     pub proxy_usage: Arc<crate::proxy_usage::ProxyUsageBus>,
+    /// The queue of context-breakdown asks for the remote proxies that hold the
+    /// sessions' request bodies (`crate::context_asks`, LRC-AREQ4).
+    pub context_asks: Arc<crate::context_asks::ContextAskBroker>,
     /// What each session waits on, for `GET /api/v1/inbox`
     /// ([`crate::inbox::InboxTracker`]), with the selector's settings. The
     /// production dependencies wire it to the session store's events; the

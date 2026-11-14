@@ -1,0 +1,18 @@
+#+TITLE: Parity Wiki Index
+
+* Document
+  :PROPERTIES:
+  :next_steps: Implement M0
+  :last_updated: 26-11-13
+  :current_milestone: m0
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :related_specs: ah-lib/specs/Milestones-Files.md
+  :END:
+
+* Milestone Index
+  | Milestone | Title | Status | Depends on | Page |
+  |---+---+---+---+---|
+  | M0 | Bootstrap | in_progress | | [[./M000.milestones.org][M0]] |

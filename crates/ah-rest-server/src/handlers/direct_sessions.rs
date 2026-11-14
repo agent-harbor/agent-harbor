@@ -75,7 +75,7 @@ const NOT_APPLICABLE: &str = "-";
 /// length or a token. Only an id of 1-128 ASCII letters, digits, `.`, `_` or
 /// `-` that does not look like an Agent Harbor token is echoed; any other is
 /// logged as `invalid`.
-pub(crate) fn loggable_id(session_id: &str) -> &str {
+pub fn loggable_id(session_id: &str) -> &str {
     let plain = !session_id.is_empty()
         && session_id.len() <= MAX_DEVICE_ID_LEN
         && session_id
@@ -877,6 +877,11 @@ pub async fn daemon_channel_stream(
     let org_id = tenant_ctx.org_id().as_str().to_string();
     let opened = state.daemon_channels.open(&org_id, &origin);
     let generation = opened.guard.generation();
+    // Every deletion this origin has not acknowledged goes down the new
+    // stream (decision 6); the stream is registered first, so a deletion
+    // made meanwhile is sent at least once.
+    crate::session_deletion::tell_the_origin_what_it_missed(&state, &org_id, &origin, generation)
+        .await;
     info!(
         component = "daemon-channel",
         event = "daemon_channel_opened",

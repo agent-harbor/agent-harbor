@@ -1,0 +1,90 @@
+#+TITLE: Spec Refinement Ledger — product
+
+* Document
+:PROPERTIES:
+:next_steps: Continue refinement for subsystem(s): full-suite
+:last_updated: 2026-07-13
+:current_milestone: M1
+:status: in_progress
+:project: product
+:spec_dir: /tmp/.tmphJ4mRR/product
+:generated_by: ah spec refine
+:END:
+
+* Introduction
+:PROPERTIES:
+:initiative_goals: Track durable per-subsystem spec refinement rounds until convergence
+:related_specs: [[file:/tmp/.tmphJ4mRR/product/Spec-Index.md][Spec Index]] ; [[file:/tmp/.tmphJ4mRR/product/Authoritative-Requirements.md][Authoritative Requirements]]
+:END:
+
+This ledger persists subsystem-by-subsystem refinement progress so `ah spec refine`
+can resume from durable state and later surface status dashboards off the same file.
+
+* Milestones
+
+** M0: Initial refinement bootstrap
+:PROPERTIES:
+:status: completed
+:depends_on:
+:END:
+
+*** Deliverables
+- [x] Run the first refinement round
+- [x] Create tracked subsystem milestones in this ledger
+
+*** Verification
+- test_name: refinement_ledger_bootstrap_created
+  description: The durable refinement ledger exists in milestone-file format.
+  status: pending
+
+*** Implementation Details
+The generation pipeline completed and handed control to `ah spec refine`.
+
+*** Outstanding Tasks
+- [x] Start subsystem review rounds and persist them here
+
+** M1: full-suite
+:PROPERTIES:
+:status: in_progress
+:depends_on: M0
+:subsystem: full-suite
+:latest_round: 1
+:latest_reviewers: mock:alpha, mock:beta
+:latest_new_must_fix_count: 3
+:latest_contradictions_introduced: 0
+:latest_rounds_since_new_must_fix: 0
+:latest_consolidation_passes: 0
+:latest_convergence_verdict: needs_changes
+:END:
+
+*** Deliverables
+- [ ] Reach convergence for subsystem `full-suite`
+
+*** Verification
+- test_name: refinement_rounds_recorded_full-suite
+  description: Durable refinement ledger captures per-round review metrics for subsystem `full-suite`.
+  status: pending
+
+*** Implementation Details
+Round history for subsystem `full-suite`.
+
+*** Key Source Files
+    - Overview.md - Included in the subsystem refinement bundle
+
+**** Round 1
+:PROPERTIES:
+:reviewers: mock:alpha, mock:beta
+:new_must_fix_count: 3
+:contradictions_introduced: 0
+:frame_challenge_open_count: 1
+:rounds_since_new_must_fix: 0
+:consolidation_passes: 0
+:convergence_verdict: needs_changes
+:checkpoint_commit: cafef00d
+:END:
+
+Accepted finding summaries:
+     - Bound retries.
+
+*** Outstanding Tasks
+- [ ] Continue refinement rounds until the convergence gate marks this subsystem completed

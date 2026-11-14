@@ -101,6 +101,7 @@ async fn spawn_m6_server(host_memory_bytes: u64) -> anyhow::Result<M6Server> {
         ah_rest_server::dependencies::build_default_chat_room_binding_store(Arc::clone(&db));
 
     let state = AppState {
+        context_asks: Default::default(),
         marketplace_catalog: ah_rest_server::state::MarketplaceCatalogState::new().into(),
         credentials: None,
         chat_history_keys: ah_rest_server::state::unconfigured_chat_history_keys(),
@@ -140,6 +141,8 @@ async fn spawn_m6_server(host_memory_bytes: u64) -> anyhow::Result<M6Server> {
         task_context_files: Arc::new(TaskContextFileRegistry::new()),
         pdf_renderer: None,
         browser_hosts: None,
+        direct_sessions: Default::default(),
+        handoff_hosts: Default::default(),
         onboarding: None,
         sdk_tokens: Arc::new(ah_rest_server::sdk_auth::SdkTokenIssuer::new_ephemeral()),
         ui_auth: Default::default(),

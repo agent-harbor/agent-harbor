@@ -34,9 +34,11 @@
      the daemon's whole lifetime, so it is unbounded. (Introduced by 254c4639e36, 2026-06-11,
      M14. A /failed/ handshake returns early and drops its endpoint, so only connections that
      get established leak: exactly the "hub accepts, then drops" outage shape.)
-  2. The supervisor's =ConnectionOutcome::Disconnected= and =HandshakeFailed= arms set
-     =attempt = 1=, so after a connection that lived a moment the next wait is the first step
-     (1 s, jittered 0.5-1.5 s) and never escalates. A hub that flaps at the accept-then-close
+  2. The supervisor's =ConnectionOutcome::Disconnected= arm set =attempt = 1=, so after a
+     connection that lived a moment the next wait is the first step (1 s, jittered 0.5-1.5 s)
+     and never escalates. (The =HandshakeFailed= arm has its own rule since f5490b311aa:
+     a persistent refusal climbs, one about the attempt retries at the first step. That is
+     deliberate and unchanged.) A hub that flaps at the accept-then-close
      level therefore costs about one leaked socket per second.
 
 * Expected

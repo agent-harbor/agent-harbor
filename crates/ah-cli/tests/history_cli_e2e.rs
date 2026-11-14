@@ -96,7 +96,11 @@ impl Daemon {
             let bound = server.bind().await.expect("bind");
             let base = format!("http://{}", bound.local_addr());
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("listener");
-            let session_url = format!("http://{}", listener.local_addr().expect("addr"));
+            // The value a launched session really gets (`SessionCapabilities`):
+            // `http://<addr>/api/v1`.
+            let session_url = ah_rest_server::data_auth::session_listener_url(
+                listener.local_addr().expect("addr"),
+            );
             let bound = bound.with_session_listener(listener);
             tokio::spawn(async move {
                 let _ = bound.serve().await;

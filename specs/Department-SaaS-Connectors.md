@@ -640,10 +640,45 @@ differently (a duplicate `"method"` key) cannot pass as something else; a line
 that is not JSON is refused, a batch containing a `tools/call` is refused, and a
 `tools/call` without an id is dropped. A connector that declares an `http` or
 `sse` MCP server cannot be proxied, so launching it is **refused** rather than
-left direct. `tools/list` is not rewritten: a forbidden tool stays listed and is
-refused when called. When a launch cannot name an `ah` executable to run the
+left direct. When a launch cannot name an `ah` executable to run the
 gateway (a server binary shipped without `ah`), it is refused too
 (`AH_CONNECTOR_GATEWAY_EXE` names one explicitly).
+
+**`tools/list` advertises only callable tools.** The connector's answer to every
+`tools/list` request the agent sent is rewritten so that `result.tools` lists
+only the tools `evaluate_connector_tool` classifies read-only or write-gated: a
+forbidden tool, a tool no tier lists, and under `forbidden_tools = ["*"]` every
+tool outside `read_only_tools` are removed, as is an entry without exactly one
+string `name`. Every page of a paginated list is filtered and its `nextCursor`
+is kept; a page whose tools are all hidden is an empty array. Each kept tool
+object is relayed exactly as the connector wrote it; the rest of the answer is
+re-serialized from what the gateway parsed. The list is not the enforcement: a
+call to a hidden tool is refused exactly as above. The connector's other output
+reaches the agent as it wrote it, including `notifications/tools/list_changed`
+(the agent's re-list is filtered again), and it is parsed only while a
+`tools/list` is pending:
+
+- The gateway records the id of each pending `tools/list`, at most 32 at once; a
+  further one, one whose id is already pending, and one whose id is not a string
+  or an integer are answered with a JSON-RPC error and not forwarded. A
+  `tools/list` without an id is dropped, and a batch containing one is refused
+  like a batch containing a `tools/call`. An answer is matched by the id's
+  numeric value as well as its spelling (`1`, `1.0` and `"1"` are one id),
+  because an MCP client may match it that way.
+- A response whose id is pending (one with a `result` or an `error`, or without
+  a `method`) is that list's answer; a server request or notification that reuses
+  the id is not. The connector's own error answer is relayed as written. An
+  answer that is not a JSON object, has both or neither of `result` and `error`,
+  or whose `result.tools` is not an array is replaced by a JSON-RPC error
+  (`-32603`) with the request's id, and none of its bytes are relayed.
+- A line the gateway cannot read while a list is pending (not UTF-8, not JSON,
+  or over the 16 MiB limit) is dropped and taken as the oldest pending list's
+  answer, which gets that error; if the real answer comes afterwards it is
+  dropped too. A batch carrying a pending list's answer is dropped and the list
+  gets the error. An unfiltered list therefore never reaches the agent.
+- The connector's output is read with the same bounded reader as the agent's: a
+  line over 16 MiB is consumed without being buffered and, when no list is
+  pending, replaced by a JSON-RPC error with a null id.
 
 The line limit (16 MiB) is enforced **while a line is read**: a longer line is
 consumed to its end without being buffered, answered with a JSON-RPC error and
@@ -1097,6 +1132,8 @@ packaged connectors are later milestones):
 - [`destination.rs`](../crates/ah-credential-broker/src/destination.rs) `test_egress_broker_refuses_credential_substitution_on_non_allowlisted_host`, and the SNI/Host, case, trailing-dot, punycode, userinfo and redirect tables beside it
 - [`escape.rs`](../crates/ah-credential-broker/src/escape.rs) `test_department_shield_patterns_tokenize_iban_ein_and_crm_pii`: department data is tokenized before the outbound LLM request and cannot be rehydrated in a `third_party_no_store` session
 - [`gateway.rs`](../crates/ah-cli/src/extras/gateway.rs) `test_connector_gateway_allows_read_only_and_rejects_forbidden_tools`: drives the production stdio proxy (`run_proxy`, which decides on `evaluate_connector_tool`) in front of a recording stdio connector. Read-only tools reach the connector and its answers (an error included) reach the agent unchanged; forbidden tools (Stripe payouts, transfers, account deletion, a treasury connector's catch-all) and unclassified names are refused and never reach it; a write-gated tool is held, not forwarded
+- [`gateway.rs`](../crates/ah-cli/src/extras/gateway.rs) `test_gateway_tools_list_hides_forbidden_and_unclassified_tools` (with `every_page_of_a_paginated_tools_list_is_filtered`, `only_answers_to_the_agents_tools_list_requests_are_rewritten` and `an_unparseable_tools_list_answer_fails_closed`): `tools/list` through the production proxy lists exactly the read-only and write-gated tools, each byte for byte the connector's, on every page; other connector output is relayed byte-identical; an answer that cannot be filtered becomes an error; a hidden tool is still refused when called
+- [`connector_gateway_cli.rs`](../crates/ah-cli/tests/connector_gateway_cli.rs) `e2e_gateway_tools_list_through_the_ah_binary_lists_only_callable_tools`: the same through the `ah` binary
 - [`lib.rs`](../crates/ah-org-context/src/lib.rs) `test_write_gated_tool_creates_proposal_artifact_and_routes_to_escalation_chain`: a held refund and a CMS post write their artifacts under `departments/<dept>/outbox/`, check the role spend envelope, escalate past an envelope to the next chain level and notify the chain, with the connector never called
 - [`workspace_cmd.rs`](../crates/ah-cli/src/workspace_cmd.rs) `test_approving_proposal_executes_effect_once_with_idempotency_receipt`: `ah proposals approve` executes the held call once under the proposal id, appends the receipt, and refuses a replay
 - [`connector_gateway_cli.rs`](../crates/ah-cli/tests/connector_gateway_cli.rs) `e2e_gateway_holds_write_calls_and_proposals_approve_runs_them_once`: the same through the `ah` binary, with the stdio gateway in front of a stand-in MCP server

@@ -46,7 +46,7 @@ use ah_rest_api_contract::{
 };
 use ah_rest_server::browser_hosts::{
     BrowserHostCaller, BrowserHostError, BrowserInstanceRequest, BrowserRunRequest,
-    SessionBrowserHosts,
+    SessionBrowserHosts, SessionBrowserNetwork,
 };
 use ah_rest_server::data_auth::UiCredentialKind;
 use ah_rest_server::{Server, ServerConfig, dependencies::DefaultServerDependencies};
@@ -98,6 +98,12 @@ struct HostCalls {
     runs: Vec<(String, String)>,
     instances: Vec<(String, String)>,
     cancelled: usize,
+    /// The sessions that created instances and have not been ended.
+    kept: Vec<BrowserHostCaller>,
+    /// The sessions the reaper ended.
+    ended: Vec<String>,
+    /// The network of each call that reached the host.
+    networks: Vec<SessionBrowserNetwork>,
 }
 
 /// A stand-in for `ah daemon`'s browser hosts: answers at once, or, for a
@@ -120,6 +126,7 @@ impl SessionBrowserHosts for FakeHosts {
             .unwrap()
             .runs
             .push((caller.session_id.clone(), request.profile.clone()));
+        self.calls.lock().unwrap().networks.push(caller.network);
         if request.script == "wait" {
             cancel.cancelled().await;
             self.calls.lock().unwrap().cancelled += 1;
@@ -143,6 +150,13 @@ impl SessionBrowserHosts for FakeHosts {
             .unwrap()
             .instances
             .push((caller.session_id.clone(), request.profile.clone()));
+        {
+            let mut calls = self.calls.lock().unwrap();
+            calls.networks.push(caller.network);
+            if !calls.kept.iter().any(|kept| kept.session_id == caller.session_id) {
+                calls.kept.push(caller.clone());
+            }
+        }
         Ok(json!({ "id": "b-fake", "profile": request.profile }))
     }
 
@@ -161,6 +175,17 @@ impl SessionBrowserHosts for FakeHosts {
             .instances
             .push((caller.session_id.clone(), format!("kill:{profile}")));
         Ok(json!({ "killed": [profile] }))
+    }
+
+    fn sessions_with_instances(&self) -> Vec<BrowserHostCaller> {
+        self.calls.lock().unwrap().kept.clone()
+    }
+
+    async fn end_session(&self, caller: &BrowserHostCaller) -> Result<(), BrowserHostError> {
+        let mut calls = self.calls.lock().unwrap();
+        calls.kept.retain(|kept| kept.session_id != caller.session_id);
+        calls.ended.push(caller.session_id.clone());
+        Ok(())
     }
 }
 
@@ -197,6 +222,8 @@ impl Daemon {
         state.data_access = Arc::new(ah_rest_server::data_access::DataAccess::with_policy(policy));
         let hosts = FakeHosts::default();
         state.browser_hosts = Some(Arc::new(hosts.clone()));
+        // As `ah daemon` does: an ended session's kept instances stop.
+        let _ = ah_rest_server::browser_hosts::spawn_session_reaper(state.clone());
         let cloned = state.clone();
         let server = Server::with_state(config, state).await.expect("server");
         let bound = server.bind().await.expect("bind");
@@ -235,10 +262,21 @@ impl Daemon {
 
     /// A live session and its capability token listing `sources`.
     async fn session(&self, sources: &[&str]) -> (String, String) {
+        self.session_with_sandbox(sources, None).await
+    }
+
+    /// [`Self::session`] for a session launched with `sandbox`.
+    async fn session_with_sandbox(
+        &self,
+        sources: &[&str],
+        sandbox: Option<ah_config_types::sandbox::SandboxConfig>,
+    ) -> (String, String) {
+        let mut request = task_request();
+        request.sandbox = sandbox;
         let id = self
             .state
             .session_store
-            .create_session(&task_request())
+            .create_session(&request)
             .await
             .expect("session")
             .pop()
@@ -250,6 +288,14 @@ impl Daemon {
             .mint_session_capability_token(&id, &sources)
             .expect("token");
         (id, token)
+    }
+
+    /// End session `id`, as its launch's end records it.
+    async fn end_session(&self, id: &str) {
+        let mut session =
+            self.state.session_store.get_session(id).await.expect("get").expect("session");
+        session.session.status = ah_rest_api_contract::SessionStatus::Completed;
+        self.state.session_store.update_session(id, &session).await.expect("update");
     }
 
     fn gui_token(&self) -> String {
@@ -274,8 +320,33 @@ impl Daemon {
     }
 
     /// Raise a handoff as the daemon's browser host does: person-answered,
-    /// for `session`, with `view_url` (the host's own remote view).
-    async fn raise_as_host(&self, session: &str, view_url: &str) -> uuid::Uuid {
+    /// for `session`, with `view_url` (the host's own remote view), attested
+    /// by a helper the daemon registered (`ah_rest_server::handoff_hosts`).
+    /// The returned registration keeps the helper running.
+    async fn raise_as_host(
+        &self,
+        session: &str,
+        view_url: &str,
+    ) -> (
+        uuid::Uuid,
+        ah_rest_server::handoff_hosts::HelperRegistration,
+    ) {
+        let helper = self.state.handoff_hosts.register_helper(ORG, session);
+        let key = hex::decode(helper.key_hex.as_str()).expect("key");
+        let attestation = json!({
+            "id": helper.id,
+            "mac": ah_notification_routing::session_handoff::host_attestation(&key, ORG, session, view_url),
+        });
+        (
+            self.raise(session, view_url, Some(attestation)).await,
+            helper,
+        )
+    }
+
+    /// Raise a handoff of `session` with `view_url` and, when given, the
+    /// `raised_by_host` attestation, through the notification library: what
+    /// any process that reaches the store or the loopback REST port can do.
+    async fn raise(&self, session: &str, view_url: &str, attestation: Option<Value>) -> uuid::Uuid {
         let store = self.store();
         let registry = SinkRegistry::new();
         registry.register(Arc::new(WebUiInboxSink::new(store.clone())));
@@ -298,6 +369,12 @@ impl Daemon {
         body.expect_response = true;
         let extras = body.payload.extras.as_object_mut().expect("extras");
         extras.insert(RAISED_BY_SESSION_EXTRAS_KEY.to_string(), json!(session));
+        if let Some(attestation) = attestation {
+            extras.insert(
+                ah_notification_routing::session_handoff::RAISED_BY_HOST_EXTRAS_KEY.to_string(),
+                attestation,
+            );
+        }
         extras.insert(
             "handoff".to_string(),
             json!({ "schema_version": 1, "handoff_id": format!("hra-{session}"), "profile": GRANTED, "outcome": "pending" }),
@@ -774,7 +851,7 @@ async fn start_view(token: String) -> (u16, Arc<Mutex<ViewSeen>>) {
                                 format!("default-src 'none'; script-src 'nonce-Tm9uY2U='; style-src 'unsafe-inline'; img-src data:; connect-src ws://{authority} http://{authority}; frame-ancestors 'none'"),
                             ),
                         ],
-                        "<!doctype html><canvas id=view></canvas><script nonce=\"Tm9uY2U=\">/* view */</script>",
+                        "<!doctype html><html><head><title>view</title></head><body><canvas id=view></canvas><script nonce=\"Tm9uY2U=\">/* view */</script></body></html>",
                     )
                         .into_response()
                 }
@@ -831,7 +908,7 @@ async fn the_person_opens_the_live_page_only_through_the_authenticated_proxy() {
     let view_token = "ef".repeat(32);
     let (view_port, seen) = start_view(view_token.clone()).await;
     let view_url = format!("http://127.0.0.1:{view_port}/handoff/{view_token}");
-    let id = daemon.raise_as_host(&session_id, &view_url).await;
+    let (id, _helper) = daemon.raise_as_host(&session_id, &view_url).await;
     let page = format!("{}/api/v1/notifications/{id}/remote-view", daemon.base);
     let gui = format!("AhUiToken {}", daemon.gui_token());
     let http = reqwest::Client::new();
@@ -1073,5 +1150,445 @@ async fn the_person_opens_the_live_page_only_through_the_authenticated_proxy() {
     log.check(
         response.status() == reqwest::StatusCode::NOT_FOUND,
         format!("an ended handoff has no live page: {}", response.status()),
+    );
+}
+
+/// The page of `id` through the daemon with the person's credential: its
+/// status, its policy and its body.
+async fn person_page(daemon: &Daemon, id: uuid::Uuid) -> (reqwest::StatusCode, String, String) {
+    let response = reqwest::Client::new()
+        .get(format!(
+            "{}/api/v1/notifications/{id}/remote-view",
+            daemon.base
+        ))
+        .header("authorization", format!("AhUiToken {}", daemon.gui_token()))
+        .send()
+        .await
+        .expect("page");
+    let status = response.status();
+    let csp = response
+        .headers()
+        .get("content-security-policy")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    (status, csp, response.text().await.unwrap_or_default())
+}
+
+/// The one-time socket ticket the daemon put in a proxied page.
+fn page_ticket(page: &str) -> Option<String> {
+    let marker = r#"<meta name="ah-view-ticket" content=""#;
+    let rest = &page[page.find(marker)? + marker.len()..];
+    Some(rest[..rest.find('"')?].to_string())
+}
+
+/// Issue 2026-11-14 (local network), the proxy half: the daemon serves a
+/// handoff's live page only for a request one of its running browser
+/// helpers raised, and serves it in an opaque origin. A person-answered
+/// request with a view-shaped URL that no helper attested (inserted through
+/// the notification library, or by an unauthenticated caller through the
+/// loopback `POST /api/v1/notifications`), one attested for another view,
+/// and one whose helper has ended get no page. The page served for a real
+/// one runs under CSP `sandbox allow-scripts` and carries a one-time ticket
+/// its socket presents with `Origin: null`.
+#[tokio::test]
+async fn the_proxy_serves_only_a_handoff_a_running_helper_raised() {
+    let log = TestLog::new("the_proxy_serves_only_a_handoff_a_running_helper_raised");
+    let daemon = Daemon::start().await;
+    let (session_id, _) = daemon.session(&[&format!("browser-profile:{GRANTED}")]).await;
+    let view_token = "ab".repeat(32);
+    let (view_port, seen) = start_view(view_token.clone()).await;
+    let view_url = format!("http://127.0.0.1:{view_port}/handoff/{view_token}");
+
+    // Forged: no attestation, through the library.
+    let forged = daemon.raise(&session_id, &view_url, None).await;
+    // Forged: the loopback REST port, no credential.
+    let opts = RequestHumanAttentionOpts {
+        session_id: "b-forged".to_string(),
+        script: "forged".to_string(),
+        kind: AttentionKind::Captcha,
+        title: "Bot check".to_string(),
+        body: None,
+        body_format: ContentFormat::Text,
+        urgency: Urgency::High,
+        expect_response: true,
+        response_schema: None,
+        expires_in_secs: Some(600),
+        visual_handoff_url: Some(view_url.clone()),
+        answer_by_person: true,
+    };
+    let mut body = build_new_notification(&handoff_recipient(ORG), &opts);
+    body.payload
+        .extras
+        .as_object_mut()
+        .expect("extras")
+        .insert(RAISED_BY_SESSION_EXTRAS_KEY.to_string(), json!(session_id));
+    let posted = reqwest::Client::new()
+        .post(format!("{}/api/v1/notifications", daemon.base))
+        .json(&body)
+        .send()
+        .await
+        .expect("post");
+    let posted_status = posted.status();
+    let posted: Value = posted.json().await.unwrap_or(Value::Null);
+    log.line(format!("loopback POST: {posted_status} {posted}"));
+    // Attested, but for another view than the request names.
+    let helper = daemon.state.handoff_hosts.register_helper(ORG, &session_id);
+    let key = hex::decode(helper.key_hex.as_str()).expect("key");
+    let other_view = format!("http://127.0.0.1:{}/handoff/{view_token}", view_port + 1);
+    let misattested = daemon
+        .raise(
+            &session_id,
+            &view_url,
+            Some(json!({
+                "id": helper.id,
+                "mac": ah_notification_routing::session_handoff::host_attestation(&key, ORG, &session_id, &other_view),
+            })),
+        )
+        .await;
+    let mut refused = vec![("library", forged), ("mis-attested", misattested)];
+    if let Some(id) = posted["id"].as_str().and_then(|id| uuid::Uuid::parse_str(id).ok()) {
+        refused.push(("loopback POST", id));
+    }
+    for (label, id) in refused {
+        let (status, _, body) = person_page(&daemon, id).await;
+        log.line(format!("{label}: {status} {body:.120}"));
+        log.check(
+            status == reqwest::StatusCode::NOT_FOUND && !body.contains("canvas"),
+            format!("{label}: a handoff no running helper raised has no live page ({status})"),
+        );
+    }
+    log.check(
+        seen.lock().unwrap().hosts.is_empty(),
+        "no unattested request reached the view",
+    );
+
+    // The real one: served, sandboxed, with a ticket.
+    let (id, helper) = daemon.raise_as_host(&session_id, &view_url).await;
+    let (status, csp, page) = person_page(&daemon, id).await;
+    log.line(format!("attested: {status} {csp} {page}"));
+    log.check(
+        status.is_success()
+            && page.contains("<canvas")
+            && csp.starts_with("sandbox allow-scripts;")
+            && !csp.contains("allow-same-origin"),
+        format!("the attested handoff is served in an opaque origin: {status} {csp}"),
+    );
+    let ticket = page_ticket(&page);
+    log.check(ticket.is_some(), "the page carries its socket's ticket");
+    let ticket = ticket.unwrap_or_default();
+    let open = |query: String, origin: &'static str| {
+        let url = format!(
+            "ws://{}/api/v1/notifications/{id}/remote-view/ws{query}",
+            daemon.main_authority
+        );
+        async move {
+            use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+            let mut request = url.into_client_request().unwrap();
+            request.headers_mut().insert("origin", origin.parse().unwrap());
+            tokio_tungstenite::connect_async(request).await
+        }
+    };
+    log.check(
+        open(String::new(), "null").await.is_err(),
+        "an opaque origin's socket without a ticket is refused",
+    );
+    log.check(
+        open("?ticket=00".to_string(), "null").await.is_err(),
+        "a wrong ticket is refused",
+    );
+    log.check(
+        open(format!("?ticket={ticket}"), "http://evil.example").await.is_err(),
+        "a ticket from a foreign Origin is refused",
+    );
+    let (mut socket, _) =
+        open(format!("?ticket={ticket}"), "null").await.expect("the page's own socket");
+    let first = tokio::time::timeout(Duration::from_secs(10), socket.next())
+        .await
+        .expect("frame")
+        .expect("frame")
+        .expect("frame");
+    log.check(
+        first.to_text().unwrap_or_default().contains("\"frame\""),
+        format!("the page's socket is relayed: {first:?}"),
+    );
+    drop(socket);
+    log.check(
+        open(format!("?ticket={ticket}"), "null").await.is_err(),
+        "a ticket opens one socket",
+    );
+    // The helper ends: its handoff is no longer served.
+    drop(helper);
+    let (status, _, _) = person_page(&daemon, id).await;
+    log.check(
+        status == reqwest::StatusCode::NOT_FOUND,
+        format!("a handoff whose helper has ended has no live page: {status}"),
+    );
+}
+
+/// Issue 2026-11-14 (local network), the no-network half: a session whose
+/// sandbox has no network (`--allow-network false`) drives no browser: a run
+/// and a new instance are refused (`403`) and the host is never asked, so the
+/// session never gains the web through the daemon. A session with the
+/// network gets the public network (`SessionBrowserNetwork::Public`), which
+/// the host is told.
+#[tokio::test]
+async fn a_session_without_network_drives_no_browser() {
+    let log = TestLog::new("a_session_without_network_drives_no_browser");
+    let daemon = Daemon::start().await;
+    let grant = format!("browser-profile:{GRANTED}");
+    let sandbox = |allow_network: bool| ah_config_types::sandbox::SandboxConfig {
+        allow_network: Some(allow_network),
+        ..Default::default()
+    };
+    let (_, offline) = daemon.session_with_sandbox(&[&grant], Some(sandbox(false))).await;
+    for (path, body) in [
+        (
+            "/api/v1/browser-runs",
+            json!({ "profile": GRANTED, "script": "return 1", "timeout_ms": 1000 }),
+        ),
+        ("/api/v1/browser-instances", json!({ "profile": GRANTED })),
+    ] {
+        let response = reqwest::Client::new()
+            .post(format!("{}{path}", daemon.session_base))
+            .header("authorization", bearer(&offline))
+            .json(&body)
+            .send()
+            .await
+            .expect("call");
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        log.line(format!("offline {path}: {status} {text}"));
+        log.check(
+            status == reqwest::StatusCode::FORBIDDEN && text.contains("--allow-network"),
+            format!("{path}: a session without network is refused: {status}"),
+        );
+    }
+    log.check(
+        daemon.hosts.calls.lock().unwrap().networks.is_empty(),
+        "the host was never asked for a session without network",
+    );
+    let (_, online) = daemon.session_with_sandbox(&[&grant], Some(sandbox(true))).await;
+    let (_, unsandboxed) = daemon.session(&[&grant]).await;
+    for token in [&online, &unsandboxed] {
+        let response = reqwest::Client::new()
+            .post(format!("{}/api/v1/browser-instances", daemon.session_base))
+            .header("authorization", bearer(token))
+            .json(&json!({ "profile": GRANTED }))
+            .send()
+            .await
+            .expect("call");
+        log.check(
+            response.status().is_success(),
+            format!(
+                "a session with network drives its profile: {}",
+                response.status()
+            ),
+        );
+    }
+    log.check(
+        daemon.hosts.calls.lock().unwrap().networks
+            == vec![SessionBrowserNetwork::Public, SessionBrowserNetwork::Public],
+        "the host is told the session's network is the public one",
+    );
+}
+
+/// Issue 2026-11-14 (instances outlive the session): a run whose session
+/// ends while its connection stays open is stopped promptly (the route
+/// watches the session, not only the call's start), and the instances an
+/// ended session kept are stopped by the daemon's reaper.
+#[tokio::test]
+async fn an_ended_session_stops_its_runs_and_its_kept_instances() {
+    let log = TestLog::new("an_ended_session_stops_its_runs_and_its_kept_instances");
+    let daemon = Daemon::start().await;
+    let grant = format!("browser-profile:{GRANTED}");
+    let (session_id, token) = daemon.session(&[&grant]).await;
+    let created = reqwest::Client::new()
+        .post(format!("{}/api/v1/browser-instances", daemon.session_base))
+        .header("authorization", bearer(&token))
+        .json(&json!({ "profile": GRANTED }))
+        .send()
+        .await
+        .expect("instance");
+    log.check(
+        created.status().is_success(),
+        "the session keeps an instance",
+    );
+    let response = reqwest::Client::new()
+        .post(format!("{}/api/v1/browser-runs", daemon.session_base))
+        .header("authorization", bearer(&token))
+        .json(&json!({ "profile": GRANTED, "script": "wait", "timeout_ms": 600000 }))
+        .send()
+        .await
+        .expect("run");
+    log.check(response.status().is_success(), "the run started");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while daemon.hosts.calls.lock().unwrap().runs.is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the run never reached the host"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // The session ends; its connection stays open (`response` is held).
+    let ended_at = tokio::time::Instant::now();
+    daemon.end_session(&session_id).await;
+    while daemon.hosts.calls.lock().unwrap().cancelled == 0 {
+        log.check(
+            ended_at.elapsed() < Duration::from_secs(5),
+            "the run went on after its session ended, with its connection open",
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    log.line(format!(
+        "run stopped {:?} after the session ended",
+        ended_at.elapsed()
+    ));
+    let text = tokio::time::timeout(Duration::from_secs(10), response.text())
+        .await
+        .expect("the stream ends")
+        .unwrap_or_default();
+    log.line(format!("stream: {text}"));
+    log.check(
+        text.contains("\"error\""),
+        "the run's stream ends with an error",
+    );
+    while !daemon.hosts.calls.lock().unwrap().ended.contains(&session_id) {
+        log.check(
+            ended_at.elapsed() < Duration::from_secs(15),
+            "the ended session's kept instance was never stopped",
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    log.check(
+        daemon.hosts.calls.lock().unwrap().kept.is_empty(),
+        "the reaper forgets an ended session",
+    );
+}
+
+/// Issue 2026-11-14 (direct launches): a direct launch's browser session
+/// (`ah_rest_server::direct_sessions`) is a live session for its token while
+/// its lease lives, carries the launch's network, is granted only the
+/// browser profiles the configuration offers, cannot take over a stored
+/// session's id, and ends with its lease: its token is refused and its
+/// running run stopped.
+#[tokio::test]
+async fn a_direct_launchs_browser_session_lives_as_long_as_its_lease() {
+    let log = TestLog::new("a_direct_launchs_browser_session_lives_as_long_as_its_lease");
+    let daemon = Daemon::start().await;
+    let url = ah_rest_server::data_auth::session_listener_url(
+        daemon.session_base.trim_start_matches("http://").parse().expect("addr"),
+    );
+    let sessions = Arc::clone(&daemon.state.direct_sessions);
+    let grant = format!("browser-profile:{GRANTED}");
+    let unoffered = format!("browser-profile:{UNOFFERED}");
+    // Refused: no offered profile, a source that is not a browser profile,
+    // and a stored session's id.
+    for (label, sources, id) in [
+        ("unoffered", vec![unoffered.clone()], String::new()),
+        (
+            "not a browser profile",
+            vec!["llm-chat-history".to_string()],
+            String::new(),
+        ),
+        (
+            "a stored session",
+            vec![grant.clone()],
+            daemon.session(&[]).await.0,
+        ),
+    ] {
+        let started = sessions.start(&daemon.state, &url, &id, &sources, true).await;
+        log.line(format!("{label}: {:?}", started.as_ref().err()));
+        log.check(started.is_err(), format!("{label} is refused"));
+    }
+    let started = sessions
+        .start(
+            &daemon.state,
+            &url,
+            "",
+            &[grant.clone(), unoffered.clone()],
+            false,
+        )
+        .await
+        .expect("a direct session");
+    let env: HashMap<_, _> = started.env.iter().cloned().collect();
+    log.check(
+        env.get("AH_DAEMON_SESSION_URL") == Some(&url)
+            && env.get("AH_SESSION_ID") == Some(&started.session_id)
+            && env.get("AH_DATA_SOURCE_GRANT").map(String::as_str)
+                == Some(format!("[\"{grant}\"]").as_str()),
+        format!(
+            "the agent's environment: {:?}",
+            env.keys().collect::<Vec<_>>()
+        ),
+    );
+    let token = env["AH_SESSION_TOKEN"].clone();
+    // Its launch had no network: its browser has none.
+    let (status, text) = call(
+        &daemon,
+        false,
+        reqwest::Method::POST,
+        "/api/v1/browser-instances",
+        Some(&bearer(&token)),
+        Some(json!({ "profile": GRANTED })),
+    )
+    .await;
+    log.check(
+        status == reqwest::StatusCode::FORBIDDEN,
+        format!("an offline direct session drives no browser: {status} {text}"),
+    );
+    drop(started);
+    let started = sessions
+        .start(&daemon.state, &url, "", std::slice::from_ref(&grant), true)
+        .await
+        .expect("a direct session with network");
+    let token = started
+        .env
+        .iter()
+        .find(|(key, _)| key == "AH_SESSION_TOKEN")
+        .map(|(_, value)| value.clone())
+        .expect("token");
+    let response = reqwest::Client::new()
+        .post(format!("{}/api/v1/browser-runs", daemon.session_base))
+        .header("authorization", bearer(&token))
+        .json(&json!({ "profile": GRANTED, "script": "wait", "timeout_ms": 600000 }))
+        .send()
+        .await
+        .expect("run");
+    log.check(
+        response.status().is_success(),
+        format!("the run started: {}", response.status()),
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while daemon.hosts.calls.lock().unwrap().runs.is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the run never reached the host"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // The launcher's connection closes: the lease goes.
+    let ended_at = tokio::time::Instant::now();
+    drop(started);
+    while daemon.hosts.calls.lock().unwrap().cancelled == 0 {
+        log.check(
+            ended_at.elapsed() < Duration::from_secs(5),
+            "the direct session's run went on after its lease ended",
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(response);
+    let (status, _) = call(
+        &daemon,
+        false,
+        reqwest::Method::GET,
+        "/api/v1/browser-instances",
+        Some(&bearer(&token)),
+        None,
+    )
+    .await;
+    log.check(
+        status == reqwest::StatusCode::UNAUTHORIZED,
+        format!("an ended direct session's token is refused: {status}"),
     );
 }
