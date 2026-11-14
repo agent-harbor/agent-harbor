@@ -24,8 +24,8 @@ with the milestones that implement them.
 
 | Host              | Queue, in order | Why there                                        |
 |-------------------+-----------------+--------------------------------------------------|
-| nixos-ci-bare-004 | AQ1, AQ3, AQ5   | Email chain; Linux, Mailpit tests                |
-| home-pc           | AQ2, AQ4, AQ8, AQ9 | Approval chain; Linux                            |
+| nixos-ci-bare-004 | AQ1, AQ3, AQ5, AQ9 | Email chain; Linux, Mailpit tests                |
+| home-pc           | AQ2, AQ4, AQ8   | Approval chain; Linux                            |
 | m3                | AQ6, AQ7        | Browser and desktop on a real Mac (macOS)        |
 
 Before starting a milestone, pull this file and check its =:depends_on:=

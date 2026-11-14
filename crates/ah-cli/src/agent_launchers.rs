@@ -3164,6 +3164,18 @@ impl AgentLaunch {
             self.common.output_format = ah_domain_types::OutputFormat::Json;
         }
 
+        // `--account` as `ah accounts list` prints it (`<agent>:<name>`) or
+        // bare, checked HERE — before the detach decision, so a detached and
+        // a foreground launch refuse alike, and before a recorded launch
+        // sends it to a remote LLM proxy, which would refuse a label only
+        // after a round trip. The flag keeps the label: `AgentStartArgs::run`
+        // (the server target's, and the re-exec'd child's) reads its agent
+        // to look up exactly that account; only the capture session below is
+        // sent the bare name.
+        if let Some(given) = &self.common.account {
+            crate::agent::account_resolution::launch_account_name(given, self.agent)?;
+        }
+
         // Agentic-UX M9's capability gate, and it runs HERE — before the
         // detach decision, before the recorder, before any workspace is
         // prepared — because "fails before provisioning" is the deliverable
@@ -3681,6 +3693,13 @@ impl AgentLaunch {
         // Remote LLM proxy (milestone M5, decision Q15): the capture session
         // is opened before the recorder starts, so the recording's session
         // metadata names it, and the inner launch joins it.
+        // The proxy host takes the bare name (checked against `agent` above).
+        let capture_account = self
+            .common
+            .account
+            .as_deref()
+            .map(|given| crate::agent::account_resolution::launch_account_name(given, agent))
+            .transpose()?;
         let llm_proxy = crate::agent::remote_llm_proxy::prepare_recorded_launch(
             self.common.cwd.as_deref(),
             self.common.llm_api_proxy_url.as_deref(),
@@ -3694,7 +3713,7 @@ impl AgentLaunch {
             )
             .as_ref(),
             &session_id,
-            self.common.account.as_deref(),
+            capture_account.as_deref(),
             crate::agent::remote_llm_proxy::continued_native_session(agent, &self.extra_args),
         )
         .await?;
