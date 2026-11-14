@@ -163,6 +163,17 @@ impl SessionSpawnManagerLlm {
         }
     }
 
+    /// The Manager on `agent`, through `agent`'s mechanism in `mechanisms`;
+    /// refused when it has none.
+    pub fn for_agent(
+        mechanisms: &ManagerMechanisms,
+        agent: AgentSoftware,
+        claims: InboxClaims,
+        context: Arc<ManagerContextSource>,
+    ) -> Result<Self, NoManagerMechanism> {
+        Ok(Self::new(mechanisms.for_agent(agent)?, claims, context))
+    }
+
     /// How `session`'s turn went: its events once the turn ended (its
     /// reply), or the wait it parked on to ask the operator. A session that
     /// ends without parking did not reply. The wait is read as the inbox

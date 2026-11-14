@@ -68,10 +68,23 @@ impl ManagerContextSource {
     pub fn spawn(&self, event: &str) -> Result<ManagerSpawn, SeedSourceError> {
         let source = read_seed_source(&self.root, &self.context, self.role_prompt.clone())?;
         let standing_state = read_standing_state(&self.root, &self.context)?;
-        let event = event
+        let event = match event
             .strip_prefix(self.role_prompt.as_str())
             .and_then(|rest| rest.strip_prefix("\n\n"))
-            .unwrap_or(event);
+        {
+            Some(rest) => rest,
+            None => {
+                // Every assembled prompt starts with the role prompt, so a
+                // mismatch means the seed's and the assembler's role prompts
+                // differ (another ah-lib, an edited template): the session
+                // then reads two role prompts.
+                tracing::warn!(
+                    "the Manager's event prompt does not start with the seed's role prompt; \
+                     it is kept whole"
+                );
+                event
+            }
+        };
         Ok(ManagerSpawn {
             seed: build_seed(&source, self.window),
             event_part: render_event_part(

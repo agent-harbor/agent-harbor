@@ -1594,29 +1594,34 @@ impl ManagerSessionHost for ScriptedSpawnHost {
 /// A server whose Manager evaluates in sessions spawned by `host`, with claims
 /// lasting `claims`.
 async fn start_with_spawn_host(host: Arc<ScriptedSpawnHost>, claims: InboxClaims) -> Fixture {
-    start_with_mechanism(host.clone(), &[&host], claims).await
+    let workspace = journal_workspace();
+    let manager = manager_session::SessionSpawnManagerLlm::new(
+        host.clone(),
+        claims.clone(),
+        context_of(&workspace),
+    );
+    start_with_manager(manager, workspace, &[&host], claims).await
 }
 
-/// A server whose Manager evaluates in sessions spawned by `mechanism`,
-/// seeded from a workspace with one committed journal entry, with each of
-/// `hosts` wired to the server's store and clock.
-async fn start_with_mechanism(
-    mechanism: Arc<dyn ManagerSessionHost>,
-    hosts: &[&Arc<ScriptedSpawnHost>],
-    claims: InboxClaims,
-) -> Fixture {
-    let workspace = journal_workspace();
-    let context = Arc::new(ManagerContextSource {
+/// Where a Manager seeded from `workspace` reads its seed.
+fn context_of(workspace: &tempfile::TempDir) -> Arc<ManagerContextSource> {
+    Arc::new(ManagerContextSource {
         root: workspace.path().to_path_buf(),
         context: ManagerContextConfig::default(),
         role_prompt: role_prompt(),
         window: JournalWindow::default(),
-    });
-    let manager = Arc::new(manager_session::SessionSpawnManagerLlm::new(
-        mechanism,
-        claims.clone(),
-        context,
-    ));
+    })
+}
+
+/// A server whose Manager is `manager`, seeded from `workspace`, with each
+/// of `hosts` wired to the server's store and clock.
+async fn start_with_manager(
+    manager: manager_session::SessionSpawnManagerLlm,
+    workspace: tempfile::TempDir,
+    hosts: &[&Arc<ScriptedSpawnHost>],
+    claims: InboxClaims,
+) -> Fixture {
+    let manager = Arc::new(manager);
     let mut fixture = Fixture::start_configured(
         manager,
         Arc::new(ScriptedManagerLlm::new()),
@@ -1693,8 +1698,17 @@ async fn e2e_the_manager_spawns_through_its_agents_mechanism() {
     let mechanisms = ManagerMechanisms::default()
         .with(AgentSoftware::Claude, claude.clone())
         .with(AgentSoftware::Codex, codex.clone());
-    let mechanism = mechanisms.for_agent(AgentSoftware::Codex).expect("Codex has one");
-    let fixture = start_with_mechanism(mechanism, &[&claude, &codex], InboxClaims::default()).await;
+    let claims = InboxClaims::default();
+    let workspace = journal_workspace();
+    let Ok(manager) = manager_session::SessionSpawnManagerLlm::for_agent(
+        &mechanisms,
+        AgentSoftware::Codex,
+        claims.clone(),
+        context_of(&workspace),
+    ) else {
+        panic!("Codex has a mechanism");
+    };
+    let fixture = start_with_manager(manager, workspace, &[&claude, &codex], claims).await;
     let (session_id, _item) = fixture.ended_turn().await;
 
     fixture.at(ChronoDuration::minutes(54));
@@ -1728,6 +1742,18 @@ fn an_agent_without_a_mechanism_cannot_run_the_manager() {
     assert_eq!(refused.agent, AgentSoftware::Codex);
     assert!(refused.to_string().contains("codex"), "{refused}");
     assert!(mechanisms.for_agent(AgentSoftware::Claude).is_ok());
+
+    let workspace = journal_workspace();
+    let refused = match manager_session::SessionSpawnManagerLlm::for_agent(
+        &mechanisms,
+        AgentSoftware::Codex,
+        InboxClaims::default(),
+        context_of(&workspace),
+    ) {
+        Ok(_) => panic!("a Manager on Codex was made without a Codex mechanism"),
+        Err(refused) => refused,
+    };
+    assert_eq!(refused.agent, AgentSoftware::Codex);
 }
 
 /// An evaluation runs in a spawned Manager session: the session is given the

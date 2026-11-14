@@ -666,9 +666,10 @@ holding it, a reconstructed session, one made through an agent's RPC, or one for
 from a baseline the LLM proxy holds in memory. **The mechanism is chosen per agent**
 (operator decision, 2026-11-14): each agent gets the most efficient mechanism that can be
 built for it, using every technique, so the Manager's agent decides which mechanism
-makes its sessions. The candidates, their measurements and the mechanism each agent
-gets are in [How a Manager Session Is Made: Candidates Under
-Evaluation](#how-a-manager-session-is-made-candidates-under-evaluation). The order and
+makes its sessions. The candidates and their measurements are in [How a Manager
+Session Is Made: Candidates Under
+Evaluation](#how-a-manager-session-is-made-candidates-under-evaluation), where the
+mechanism each agent gets is to be recorded. The order and
 the append-only rule below hold for every mechanism: they define the prefix each must
 produce.
 
@@ -814,7 +815,10 @@ prefix; at a restart the next spawn pays one uncached read of the new seed.
    item 5. The new seed is parts 1 and 2, parts 3 and 4 as folded, then the kept
    entries, then every item after the restart's. The baseline never moves back:
    an entry that left did not fit the retain budget with the entries after it,
-   and they are all still there.
+   and they are all still there. The retain budget must be less than the
+   window: a configuration with it at or above the window is refused, since
+   the journal a restart kept would cross the window again within an item or
+   two, and nearly every spawn would restart.
 3. **How often.** Retaining half the window leaves the other half for new entries,
    so a restart comes once per about 20000 tokens of new journal: with entries of
    2 to 6 lines (FM-AREQ26), every 100 to 200 entries. Edits to the index or the

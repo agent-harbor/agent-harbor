@@ -16,7 +16,7 @@ use std::path::Path;
 use std::process::Command;
 
 use ah_config_types::manager::ManagerContextConfig;
-use ah_manager_agent::seed::{JournalWindow, build_seed, render_uncommitted};
+use ah_manager_agent::seed::{InvalidJournalWindow, JournalWindow, build_seed, render_uncommitted};
 use ah_manager_agent::seed_source::read_seed_source;
 use ah_manager_agent::spawn::{ManagerContextSource, render_event_part};
 
@@ -194,4 +194,43 @@ fn the_event_part_is_laid_out_in_order() {
         "# Standing state\n\n* state\n\n# Uncommitted Manager context\n\nx\n\nDecide."
     );
     assert_eq!(render_event_part(None, "", "Decide."), "Decide.");
+}
+
+#[test]
+fn a_standing_state_that_is_not_utf8_does_not_stop_the_spawn() {
+    let dir = workspace();
+    let root = dir.path();
+    std::fs::write(
+        root.join(format!("{J}/standing-state.org")),
+        b"* state \xff\n",
+    )
+    .unwrap();
+
+    let spawn = source(root, JournalWindow::default()).spawn("Decide.").unwrap();
+
+    assert!(
+        spawn.event_part.starts_with("# Standing state\n\n* state \u{fffd}\n\n"),
+        "{}",
+        spawn.event_part
+    );
+}
+
+#[test]
+fn a_retain_budget_at_or_above_the_window_is_refused() {
+    for retain in [200, 300] {
+        assert_eq!(
+            JournalWindow::new(200, retain),
+            Err(InvalidJournalWindow {
+                window_tokens: 200,
+                retain_tokens: retain
+            })
+        );
+    }
+    assert_eq!(
+        JournalWindow::new(200, 199),
+        Ok(JournalWindow {
+            window_tokens: 200,
+            retain_tokens: 199
+        })
+    );
 }
