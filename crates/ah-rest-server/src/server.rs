@@ -3853,6 +3853,26 @@ impl Server {
     pub fn badge_store_pool(&self) -> sqlx::AnyPool {
         self.pending_state.badge_store_pool().clone()
     }
+
+    /// Write the badge ledger for `session_id`'s attribution `events`
+    /// received in `org_id`'s tenant context, as the recording routes do at
+    /// ingest ([`crate::telemetry_badges::record_session_attribution`]): the
+    /// owner is read through the instance's request database and the ledger
+    /// written on [`Self::badge_store_pool`].
+    pub async fn record_session_badge_attribution(
+        &self,
+        org_id: &str,
+        session_id: &str,
+        events: &[ah_rest_api_contract::SessionEvent],
+    ) -> anyhow::Result<crate::telemetry_badges::BadgeIngestOutcome> {
+        crate::telemetry_badges::record_session_attribution(
+            crate::telemetry_badges::BadgeIngest::of(&self.pending_state),
+            org_id,
+            session_id,
+            events,
+        )
+        .await
+    }
 }
 
 /// Build the front-door policy used by the real unified hosted server.
