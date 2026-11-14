@@ -511,4 +511,57 @@ Tenth session (ux-hunt11, on m1, pin 21, 2026-11-14): the macOS UX hunt
 - **Pushes** went through `$TMPDIR/push.sh` (fetch, merge, platform
   submodule update, push, retry) under `nix develop`; no record-store trouble
   this time. The tmux session I used is gone.
-- **Next:** the tasks-listing issue, then the usage-feed gap; g37 stays parked.
+- **Then (same day, the manager's order):**
+  - **Tasks listing, landed:** f6c24ed0b7 (fix), ec9c39a855 (close).
+    An unfiltered `GET /api/v1/tasks` pages before projecting. Left:
+    `session_records_by_task` and `list_sessions_for_team` still read
+    every session row of the tenant (rows only, no events or recordings).
+  - **macOS clippy:** 28a82fc004 gates a Linux-only test import
+    (`context_breakdown_counting.rs`). It had refused every macOS push.
+  - **Usage-feed gap, device side, root cause found:**
+    `issues/2026-11-14-a-held-recorder-lease-that-never-names-its-agent-...`.
+    A recorder that holds the workspace's Claude lease and never names its
+    agent (here an `ah claude` running since 2026-11-13) makes
+    `other_recordings` report `unknown` forever. Every other recording of
+    the checkout then reads its own sessions as `Unmapped`, follows no
+    transcript, and gets no transcript usage, so the row shows `$0.00` and
+    `0% ctx`. The fix gives an unnamed held lease a 30 s grace
+    (`AGENTLESS_LEASE_GRACE`). **It did not land.** It is the patch
+    `~/ah-lease-grace.patch` on m1 (sha256 `e8afd48ce00d…`, against
+    28a82fc004). It adds the fix and the test
+    `test_a_lease_that_never_names_its_agent_stops_blocking_others_after_the_grace`
+    (red with the decision reverted, green with it, 13 nearby tests green).
+    Its reviewer found two safety defects to fix first:
+    1. First-seen times are keyed by path and never cleared. A later
+       recording at the same lease path, or the empty instant inside
+       `record_agent`'s truncate-then-write, is passed over without a
+       grace. Clear the entry when the lease reads unheld or named, or key
+       it by (path, inode).
+    2. After the grace, an outer recording takes the sessions of a nested
+       recording whose lease never names its agent. Before, it refused.
+       The better shape: write the recorder's own pid into the lease when
+       taking it. An unnamed lease whose recorder is not a descendant of
+       this recording's agent can then be passed over at once; one whose
+       recorder is a descendant stays `unknown`. Keep the grace only for
+       leases that name nothing.
+       Also: make the grace injectable (not `cfg!(test)`), add a negative
+       nested test and a "nothing before the grace" check, and amend
+       `specs/AHR-Event-Fusion.md` rule 3 in its own commit first (the
+       reviewer's suggested text: "...for at most 30 s after this recording
+       first sees that lease unnamed; past that, the lease is taken to belong
+       to a recording that will never name its agent ... a recording that
+       later holds the same lease gets a fresh grace"). The hub side of the gap (the proxy sent only an auxiliary
+       record) stays in the 2026-11-13 issue.
+  - **Lessons:**
+    - `just test-rust-package-focused <crate> <filter>` builds every test
+      binary of the crate and filled the disk (60 GB). Pass
+      `--test <binary>` or `--lib`.
+    - Never signal a process without walking the ppid chain from `$$`
+      first. I SIGTERMed my own `ah claude` wrapper. Report leftover
+      sessions to the manager instead.
+  - **Leftover sessions to report, not touched:** many `ah claude`
+    processes from 2026-11-07/08 and one from 2026-11-13 (it holds the
+    empty lease) still run on m1.
+- **Next:** the lease fix per the reviewer's two points above, then
+  `ah session cost <id>`: it takes a path, and an id gives "No such file".
+  g37 stays parked.
