@@ -882,12 +882,12 @@
     - spec: specs/Configuration.md
       sections: Security-critical keys and the monotonic policy floor; [telemetry] Section
       summary: The [telemetry.otel] export settings become security-critical keys honoured only from trusted layers (preset, protocol, endpoint, credential references, headers_env entries, tenant_id, dataset); a repository may only turn content switches off and account-name hashing on, and may still switch export on or off, which exports only to a trusted endpoint. The loader applies the rule for every reader, and ah config --explain-security reports each headers_env entry as its own row. Replaces the "ordinary preference / open policy question" text.
-      commits: pending (uncommitted; the review agent commits)
+      commits: c97c30117
       approval: approved 2026-11-12 by the operator, relayed by fm-mgr
     - spec: specs/OpenTelemetry-Observability-Export.md
       sections: Status; Goals; Turnkey Vendor Presets & Configuration; Trusted-layer export settings (new); Exporter Lifecycle
       summary: The configuration example is a trusted layer's (user, system or org fragment), not a repository's .agents/config.toml; a new section states which keys are trusted-only, narrow-only or the repository's, that a repository's enabled = true exports only to a trusted endpoint, that ignored values are warnings, not errors, and that ah config --explain-security reports each headers_env entry as its own row; the lifecycle's ah and per-session resolutions take the export settings from trusted layers only.
-      commits: pending (uncommitted; the review agent commits)
+      commits: c97c30117
       approval: approved 2026-11-12 by the operator, relayed by fm-mgr
 
 *** Verification
