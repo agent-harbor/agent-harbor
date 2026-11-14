@@ -308,6 +308,60 @@ async fn stop_before_sandbox(
     crate::agent::launch_wait::die_by(signal)
 }
 
+/// The sandboxed command ran and ended unsuccessfully: `ah sandbox` exits
+/// with [`Self::exit_code`], the command's own code, or `128 + N` when
+/// signal `N` ended it (`specs/CLI/sandbox.md` § Exit Codes;
+/// MACSB-AREQ1 in `specs/Sandboxing/Local-Sandboxing-on-macOS.md`), as if
+/// the command had replaced the launcher.
+///
+/// [`SandboxRunArgs::run`] returns it as its error once the launch has
+/// cleaned up after the command, and the `ah` binary exits with its code
+/// instead of the generic failure status `1`. Only the macOS arm reports a
+/// failed command this way; the Linux arm keeps its `0`/`1` status
+/// (`specs/REST-Service/Direct-Sandbox-Launch.md` § Exit codes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxCommandFailed {
+    exit_code: i32,
+    description: String,
+}
+
+impl SandboxCommandFailed {
+    /// The command, which this process waited for, ended with `status`.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn from_status(status: std::process::ExitStatus) -> Self {
+        Self {
+            exit_code: ah_proc_contain::forward_signals::stand_in_exit_code(status),
+            description: format!(
+                "Failed to execute command inside sandbox: the command ended with {status}"
+            ),
+        }
+    }
+
+    /// The command the privileged daemon ran ended with `code`, the daemon's
+    /// shell-convention status (the command's code, or `128 + N`). A code
+    /// outside `1..=255`, which a process cannot exit with (`exit(256)`
+    /// would read as success), is reported as `1`.
+    pub fn from_daemon_code(code: i32) -> Self {
+        Self {
+            exit_code: if (1..=255).contains(&code) { code } else { 1 },
+            description: format!("daemon-launched process exited with status {code}"),
+        }
+    }
+
+    /// The status `ah sandbox` exits with.
+    pub fn exit_code(&self) -> i32 {
+        self.exit_code
+    }
+}
+
+impl std::fmt::Display for SandboxCommandFailed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.description)
+    }
+}
+
+impl std::error::Error for SandboxCommandFailed {}
+
 fn combine_sandbox_execution_and_workspace_cleanup<T>(
     execution: Result<T>,
     cleanup: Result<()>,
@@ -6389,9 +6443,7 @@ async fn launch_locally(
     if status.success() {
         Ok(())
     } else {
-        Err(anyhow::anyhow!(
-            "Failed to execute command inside sandbox: the command ended with {status}"
-        ))
+        Err(SandboxCommandFailed::from_status(status).into())
     }
 }
 
@@ -6446,59 +6498,153 @@ pub(crate) async fn run_seatbelt_stand_in(
             });
         }
     }
+    // The forwarder is registered before the command is spawned, so a
+    // `SIGHUP`/`SIGTERM` that arrives while it starts is held and passed on
+    // once its PID is known instead of taking the default action and ending
+    // this process (and with it the clean-up it stands in for). The guard is
+    // dropped on every way out of this function — the command's end, a
+    // failed spawn or wait, and a caller that drops this future — and
+    // dropping it unregisters the handlers and joins the thread, so nothing
+    // is left forwarding to a PID that is no longer this command's.
+    let target = std::sync::Arc::new(std::sync::Mutex::new(StandInTarget::default()));
+    let forwarder_target = std::sync::Arc::clone(&target);
+    let _forwarding = SignalForwarder::start(
+        "ah-stand-in-signals",
+        &[SIGHUP, SIGINT, SIGTERM],
+        move |signal| {
+            if signal == SIGINT {
+                return;
+            }
+            forwarder_target
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .deliver(signal);
+        },
+    )
+    .context("failed to install the stand-in's signal handlers")?;
     let mut child = tokio::process::Command::from(command)
         .spawn()
         .context("failed to spawn the sandboxed command")?;
-    let pid = child.id().map(|pid| pid as libc::pid_t);
-    let mut signals = Signals::new([SIGHUP, SIGINT, SIGTERM])
-        .context("failed to install the stand-in's signal handlers")?;
-    let handle = signals.handle();
-    let forwarder = std::thread::spawn(move || {
-        for signal in signals.forever() {
-            if signal == SIGINT {
-                continue;
-            }
-            if let Some(pid) = pid {
-                // SAFETY: a plain signal to the child this launch spawned.
-                unsafe { libc::kill(pid, signal) };
-            }
+    if let Some(pid) = child.id() {
+        target
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .spawned(pid as libc::pid_t);
+    }
+    child.wait().await.context("failed to wait for the sandboxed command")
+}
+
+/// Where the stand-in's forwarder sends a signal: the command, once it has
+/// been spawned; until then the signal is held ([`run_seatbelt_stand_in`]).
+#[cfg(target_os = "macos")]
+#[derive(Debug, Default)]
+struct StandInTarget {
+    /// The command's PID, once spawned.
+    pid: Option<libc::pid_t>,
+    /// The last signal that arrived before the command existed.
+    pending: Option<libc::c_int>,
+}
+
+#[cfg(target_os = "macos")]
+impl StandInTarget {
+    /// Pass `signal` on to the command, or hold it until it is spawned.
+    fn deliver(&mut self, signal: libc::c_int) {
+        match self.pid {
+            // SAFETY: a plain signal to the child this launch spawned, which
+            // the stand-in has not reaped (it is still waiting for it while
+            // the forwarder that calls this is registered).
+            Some(pid) => unsafe {
+                libc::kill(pid, signal);
+            },
+            None => self.pending = Some(signal),
         }
-    });
-    let status = child.wait().await.context("failed to wait for the sandboxed command");
-    handle.close();
-    let _ = forwarder.join();
-    status
-}
+    }
 
-/// The exit code a stand-in launcher reports for its command's `status`: the
-/// command's own code, or `128 + N` for a command killed by signal `N`, the
-/// shell convention, as if the command had replaced the launcher. (The same
-/// rule as `ah_proc_contain::forward_signals::stand_in_exit_code`, which is
-/// built on Linux only.)
-#[cfg(target_os = "macos")]
-pub(crate) fn stand_in_exit_code(status: std::process::ExitStatus) -> i32 {
-    use std::os::unix::process::ExitStatusExt as _;
-    status
-        .code()
-        .or_else(|| status.signal().map(|signal| 128 + signal))
-        .unwrap_or(1)
-}
-
-#[cfg(target_os = "macos")]
-fn spawn_signal_forwarder(sender: SessionSender) {
-    std::thread::spawn(move || {
-        if let Ok(mut signals) = Signals::new([SIGINT, SIGTERM, SIGQUIT]) {
-            for sig in signals.forever() {
-                sender.send(ah_core::task_manager_wire::TaskManagerMessage::Signal(
-                    sig as u32,
-                ));
-            }
+    /// The command is `pid`: deliver the signal held for it, if any.
+    fn spawned(&mut self, pid: libc::pid_t) {
+        self.pid = Some(pid);
+        if let Some(signal) = self.pending.take() {
+            self.deliver(signal);
         }
-    });
+    }
+}
+
+/// A thread that runs `on_signal` for each of a set of signals this process
+/// receives, for as long as the guard lives (`signal_hook`'s iterator).
+///
+/// Dropping the guard closes the iterator, joins the thread and unregisters
+/// the handlers, so a launch that forwarded signals to its workload stops
+/// doing so once the workload has ended, whichever way the launch returns.
+/// After that the signals are ignored by this process rather than taking
+/// their default action: `signal-hook` keeps its handler installed with no
+/// action left (`signal_hook::low_level::unregister`, "Warning").
+#[cfg(target_os = "macos")]
+struct SignalForwarder {
+    handle: signal_hook::iterator::Handle,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 #[cfg(target_os = "macos")]
-fn spawn_resize_forwarder(sender: SessionSender) {
+impl SignalForwarder {
+    /// Register `signals` and start the thread (named `name`) that runs
+    /// `on_signal` for each delivery.
+    fn start(
+        name: &str,
+        signals: &[libc::c_int],
+        mut on_signal: impl FnMut(libc::c_int) + Send + 'static,
+    ) -> std::io::Result<Self> {
+        let mut signals = Signals::new(signals)?;
+        let handle = signals.handle();
+        // A failed spawn drops `signals` with the closure, and `handle`
+        // below, which unregisters the handlers again.
+        let thread = std::thread::Builder::new().name(name.to_owned()).spawn(move || {
+            for signal in signals.forever() {
+                on_signal(signal);
+            }
+        })?;
+        Ok(Self {
+            handle,
+            thread: Some(thread),
+        })
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for SignalForwarder {
+    fn drop(&mut self) {
+        // `close` ends `forever()`; the handlers are unregistered once the
+        // thread's `Signals` and this guard's `handle` are both dropped.
+        self.handle.close();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Forward `SIGINT`, `SIGTERM` and `SIGQUIT` to the daemon-launched
+/// workload over its session, while the returned guard lives (`None` when the
+/// handlers could not be installed, which leaves the signals' defaults).
+#[cfg(target_os = "macos")]
+fn spawn_signal_forwarder(sender: SessionSender) -> Option<SignalForwarder> {
+    SignalForwarder::start(
+        "ah-sandbox-session-signals",
+        &[SIGINT, SIGTERM, SIGQUIT],
+        move |signal| {
+            sender.send(ah_core::task_manager_wire::TaskManagerMessage::Signal(
+                signal as u32,
+            ));
+        },
+    )
+    .inspect_err(|error| {
+        tracing::warn!(error = %error, "could not forward signals to the daemon-launched command");
+    })
+    .ok()
+}
+
+/// Forward this terminal's size to the daemon-launched workload over its
+/// session: once now, and on every `SIGWINCH` while the returned guard lives.
+#[cfg(target_os = "macos")]
+fn spawn_resize_forwarder(sender: SessionSender) -> Option<SignalForwarder> {
     // Send an initial size eagerly so the daemon can configure the PTY.
     if let Some((cols, rows)) = current_winsize() {
         sender.send(ah_core::task_manager_wire::TaskManagerMessage::PtyResize((
@@ -6506,17 +6652,17 @@ fn spawn_resize_forwarder(sender: SessionSender) {
         )));
     }
 
-    std::thread::spawn(move || {
-        if let Ok(mut signals) = Signals::new([SIGWINCH]) {
-            for _ in signals.forever() {
-                if let Some((cols, rows)) = current_winsize() {
-                    sender.send(ah_core::task_manager_wire::TaskManagerMessage::PtyResize((
-                        cols, rows,
-                    )));
-                }
-            }
+    SignalForwarder::start("ah-sandbox-session-resize", &[SIGWINCH], move |_| {
+        if let Some((cols, rows)) = current_winsize() {
+            sender.send(ah_core::task_manager_wire::TaskManagerMessage::PtyResize((
+                cols, rows,
+            )));
         }
-    });
+    })
+    .inspect_err(|error| {
+        tracing::warn!(error = %error, "could not forward terminal resizes to the daemon-launched command");
+    })
+    .ok()
 }
 
 #[cfg(target_os = "macos")]
@@ -7051,8 +7197,8 @@ const DAEMON_LAUNCH_ACCEPT_BOUND: std::time::Duration = std::time::Duration::fro
 /// `daemon_launch` blocks until the daemon-run workload has exited (it runs
 /// on the blocking pool, unbounded: the workload's duration is not this
 /// launcher's to cut short). Its exit status becomes the result: `Ok` for
-/// zero, an error naming the status otherwise — the same way the local
-/// launcher reports a failed command.
+/// zero, otherwise a [`SandboxCommandFailed`] carrying the status, the same
+/// way the local launcher reports a failed command.
 #[cfg(target_os = "macos")]
 async fn run_daemon_launch_or_fall_back<D, L, Fut>(daemon_launch: D, local_launch: L) -> Result<()>
 where
@@ -7067,9 +7213,11 @@ where
     });
     match outcome {
         DaemonLaunchOutcome::Exited(0) => Ok(()),
-        DaemonLaunchOutcome::Exited(status) => Err(anyhow::anyhow!(
-            "daemon-launched process exited with status {status}"
-        )),
+        // The daemon reports the status as a shell would
+        // (`session_exit_code`: the code, or `128 + N` for signal `N`).
+        DaemonLaunchOutcome::Exited(code) => {
+            Err(SandboxCommandFailed::from_daemon_code(code).into())
+        }
         DaemonLaunchOutcome::NotStarted(error) => {
             tracing::warn!(
                 error = %ErrorChain(&error),
@@ -7106,11 +7254,13 @@ fn launch_via_daemon(
     }
 
     // Forward terminal signals and resizes to the daemon so the child sees
-    // Ctrl+C/Ctrl+\\ and window size changes just like a local process.
-    let signal_session = session_server.clone_for_send();
-    spawn_signal_forwarder(signal_session);
-    let resize_session = session_server.clone_for_send();
-    spawn_resize_forwarder(resize_session);
+    // Ctrl+C/Ctrl+\\ and window size changes just like a local process. The
+    // guards end the forwarding when this function returns, on every path:
+    // after the workload's exit status, and before a launch the daemon
+    // refused falls back to the local launcher, whose stand-in installs its
+    // own forwarding for its own child.
+    let _signal_forwarding = spawn_signal_forwarder(session_server.clone_for_send());
+    let _resize_forwarding = spawn_resize_forwarder(session_server.clone_for_send());
 
     let stdio_mode = request.stdio_mode;
 
@@ -10939,6 +11089,14 @@ mod tests {
                 "the daemon-run workload's status was not reported: {error:#}; log={}",
                 log.display()
             );
+            assert_eq!(
+                error
+                    .downcast_ref::<SandboxCommandFailed>()
+                    .map(SandboxCommandFailed::exit_code),
+                Some(7),
+                "`ah sandbox` would not exit with the daemon-run workload's status; log={}",
+                log.display()
+            );
             assert!(
                 elapsed >= run_for,
                 "returned before the workload ended; log={}",
@@ -11100,6 +11258,194 @@ mod tests {
                 !attached,
                 "the late daemon could still attach to an abandoned session; log={}",
                 log.display()
+            );
+        }
+    }
+
+    /// The status `ah sandbox` exits with for a failed command is the
+    /// command's (`specs/CLI/sandbox.md` § Exit Codes): its code, `128 + N`
+    /// for signal `N`, and the daemon's shell-convention code as reported,
+    /// except one no process can exit with.
+    ///
+    /// @tag sandbox
+    /// @spec specs/CLI/sandbox.md
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_sandbox_command_exits_with_its_own_status() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let exited = SandboxCommandFailed::from_status(std::process::ExitStatus::from_raw(7 << 8));
+        assert_eq!(exited.exit_code(), 7, "{exited}");
+        let killed =
+            SandboxCommandFailed::from_status(std::process::ExitStatus::from_raw(libc::SIGTERM));
+        assert_eq!(killed.exit_code(), 128 + libc::SIGTERM, "{killed}");
+        assert_eq!(SandboxCommandFailed::from_daemon_code(137).exit_code(), 137);
+        assert_eq!(SandboxCommandFailed::from_daemon_code(256).exit_code(), 1);
+        assert_eq!(SandboxCommandFailed::from_daemon_code(-1).exit_code(), 1);
+        // `main` finds it under the context the workspace clean-up adds.
+        let wrapped = anyhow::Error::new(exited).context("workspace cleanup failed");
+        assert_eq!(
+            wrapped
+                .downcast_ref::<SandboxCommandFailed>()
+                .map(SandboxCommandFailed::exit_code),
+            Some(7)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    mod signal_forwarding {
+        //! The forwarders `ah sandbox`'s macOS arm installs for its workload
+        //! — the stand-in's (`run_seatbelt_stand_in`) and the daemon
+        //! session's (`launch_via_daemon`) — end with the launch.
+        //!
+        //! Each test runs in its own process (nextest), so the signals it
+        //! sends to itself reach no other test. Once a `signal-hook`
+        //! registration is gone its handler stays installed with no action,
+        //! so such a signal is then ignored rather than ending the test.
+        use super::*;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        /// Sets its flag when dropped: the forwarder's closure is dropped
+        /// only when its thread has ended.
+        struct DroppedWithThread(Arc<AtomicBool>);
+
+        impl Drop for DroppedWithThread {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        fn wait_until(bound: Duration, mut done: impl FnMut() -> bool) -> bool {
+            let started = Instant::now();
+            while started.elapsed() < bound {
+                if done() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            done()
+        }
+
+        /// A dropped [`SignalForwarder`] has joined its thread and no longer
+        /// runs its action for the signal it registered.
+        ///
+        /// Ablation: empty `SignalForwarder`'s `Drop`, and the second signal
+        /// is still handled and the thread still runs.
+        ///
+        /// @tag sandbox
+        /// @spec specs/Sandboxing/Local-Sandboxing-on-macOS.md
+        #[test]
+        fn a_dropped_signal_forwarder_is_unregistered_and_joined() {
+            let handled = Arc::new(AtomicUsize::new(0));
+            let thread_ended = Arc::new(AtomicBool::new(false));
+            let sentinel = DroppedWithThread(Arc::clone(&thread_ended));
+            let counter = Arc::clone(&handled);
+            let forwarder = SignalForwarder::start("test-forwarder", &[libc::SIGUSR2], move |_| {
+                let _ = &sentinel;
+                counter.fetch_add(1, Ordering::SeqCst);
+            })
+            .expect("register SIGUSR2");
+
+            // SAFETY: a signal to this test's own process, which handles it.
+            unsafe { libc::kill(libc::getpid(), libc::SIGUSR2) };
+            assert!(
+                wait_until(Duration::from_secs(5), || handled.load(Ordering::SeqCst)
+                    == 1),
+                "the forwarder did not handle the first signal"
+            );
+
+            drop(forwarder);
+            assert!(
+                thread_ended.load(Ordering::SeqCst),
+                "dropping the forwarder did not end its thread"
+            );
+            // SAFETY: as above; with the registration gone it is ignored.
+            unsafe { libc::kill(libc::getpid(), libc::SIGUSR2) };
+            std::thread::sleep(Duration::from_millis(300));
+            assert_eq!(
+                handled.load(Ordering::SeqCst),
+                1,
+                "a dropped forwarder still handled a signal"
+            );
+        }
+
+        /// A stand-in whose wait is abandoned (its future dropped, as a
+        /// library caller's timeout or `select!` does) stops forwarding to
+        /// its command: a `SIGHUP` this process receives afterwards no
+        /// longer reaches the command.
+        ///
+        /// Ablation: hold the forwarder without a guard (the thread and
+        /// handle closed only after `child.wait()` returns, as before), and
+        /// the `SIGHUP` is passed on and ends the command.
+        ///
+        /// @tag sandbox
+        /// @spec specs/Sandboxing/Local-Sandboxing-on-macOS.md
+        #[tokio::test]
+        async fn an_abandoned_stand_in_stops_forwarding_to_its_command() {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let dir = temp.path().canonicalize().expect("canonical tempdir");
+            let pid_file = dir.join("pid");
+            // The production profile of `ah sandbox`, with the test's
+            // directory as its read-write workspace.
+            let config = configure_macos_launcher(
+                vec![
+                    "/bin/sh".to_owned(),
+                    "-c".to_owned(),
+                    r#"echo $$ > "$0.tmp" && mv "$0.tmp" "$0" && exec /bin/sleep 60"#.to_owned(),
+                    pid_file.to_string_lossy().into_owned(),
+                ],
+                false,
+                Some(&dir),
+                None,
+                &[],
+                ah_macos_launcher::MmapExecPolicy::Allow,
+                &[],
+                std::slice::from_ref(&dir),
+                &[],
+                &[],
+            );
+
+            let stand_in = tokio::spawn(run_seatbelt_stand_in(config, &[]));
+            let mut pid: Option<libc::pid_t> = None;
+            let started = Instant::now();
+            while pid.is_none() && started.elapsed() < Duration::from_secs(20) {
+                pid = std::fs::read_to_string(&pid_file)
+                    .ok()
+                    .and_then(|text| text.trim().parse().ok());
+                if pid.is_none() {
+                    if stand_in.is_finished() {
+                        let result = stand_in.await;
+                        panic!("the stand-in ended before its command wrote its PID: {result:?}");
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+            let pid = pid.expect("the sandboxed command wrote its PID");
+            stand_in.abort();
+            let _ = stand_in.await;
+
+            // SAFETY: a signal to this test's own process; the stand-in's
+            // registration, gone, would have passed it on to `pid`.
+            unsafe { libc::kill(libc::getpid(), libc::SIGHUP) };
+            std::thread::sleep(Duration::from_millis(500));
+            let mut status = 0;
+            // SAFETY: `pid` is this test's own child (the abandoned
+            // command); `WNOHANG` answers 0 while it runs.
+            let waited = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+            let still_running = waited == 0;
+            // Clean up the command this test started, by the PID it learned.
+            if still_running {
+                // SAFETY: as above.
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                    libc::waitpid(pid, &mut status, 0);
+                }
+            }
+            assert!(
+                still_running,
+                "the abandoned stand-in still forwarded SIGHUP to its command \
+                 (waitpid={waited}, status={status:#x})"
             );
         }
     }
