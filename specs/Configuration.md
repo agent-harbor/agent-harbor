@@ -3188,11 +3188,18 @@ The session viewer's status row (`TuiSection`, `crates/ah-config-types/src/ui.rs
 specified in [Session-Viewer-Status-Bar.md § Configuration](Session-Viewer-Status-Bar.md#configuration):
 `tui.status-bar.cost` (`"real"` | `"api-equivalent"`, default `"real"`; the cost
 popup's **Show real cost** checkbox writes it), `tui.status-bar.cost-rate-window`
-(`"1m"` to `"5m"`, default `"5m"`) and `tui.status-bar.gutter` (`"auto"` |
+(`"1m"` to `"5m"`, default `"5m"`), `tui.status-bar.gutter` (`"auto"` |
 `<n>` | `[<left>, <right>]`, each count 0 to 4, default `"auto"`: the native
 views' gutter measured from the third-party agent's own screen,
-[SVSB-AREQ5](Session-Viewer-Status-Bar.md#svsb-areq5)). The viewer reads them
-from the user file only.
+[SVSB-AREQ5](Session-Viewer-Status-Bar.md#svsb-areq5)), the templates
+`tui.status-bar.template`, `template-native-live`, `template-post-record` and
+`template-activity` (strings of widget names in braces; unset: each view's
+default template) and `tui.status-bar.drop-order` (an array of widget names),
+[SVSB-AREQ8](Session-Viewer-Status-Bar.md#svsb-areq8). A template naming an
+unknown widget, naming `{spacer}` twice or with text outside braces, and a
+`drop-order` entry naming no widget, are faults of their layer, reported with
+the key, the file and the widget ([A layer that does not load](#a-layer-that-does-not-load)).
+The viewer reads them from the user file only.
 
 ### Behavior
 

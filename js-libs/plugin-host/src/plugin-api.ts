@@ -92,6 +92,14 @@ export interface PluginContext {
    */
   pushSlotFrame(contributionId: string, slot: SlotFrame): void;
   /**
+   * Upsert the typed content of one of this plugin's `slots[]` whose location
+   * fits and degrades it like its own widgets (`session-viewer.status-bar`):
+   * protocol 1.1 `slot/upsert`. `slotId` is the manifest slot's `id`; the
+   * contribution id is `<pluginId>:<slotId>`. The host sanitizes the text and
+   * drops this plugin's updates beyond 4 per second.
+   */
+  upsertSlot(slotId: string, content: SlotContent): void;
+  /**
    * React to interactions the container forwards (action/input/key/scope/
    * timeRange/theme). The handler runs **in the worker** — never in the browser
    * — and typically updates state and pushes a new frame (the LiveView loop).
@@ -169,6 +177,28 @@ export interface SlotFrame {
   box: { w: number; h: number };
 }
 
+/** One form of a `slot/upsert` widget, widest first. */
+export interface SlotForm {
+  text: string;
+  /** A theme role: `text`, `muted`, `accent`, `success`, `warning`, `error`. */
+  style?: string;
+}
+
+/** What a click on a `slot/upsert` widget does. */
+export type SlotAction =
+  | { kind: 'panel'; panel: string }
+  | { kind: 'command'; command: string }
+  | { kind: 'link'; href: string };
+
+/** The typed content of a `slot/upsert` (protocol 1.1). */
+export interface SlotContent {
+  /** Whether the widget is shown at the moment (a hidden one takes no space). */
+  visible: boolean;
+  /** Its forms, widest first; the host shows the widest that fits. */
+  forms: SlotForm[];
+  action?: SlotAction;
+}
+
 /** A plugin module exports `activate(ctx)`. */
 export interface PluginModule {
   activate(ctx: PluginContext): void | Promise<void>;
@@ -187,6 +217,7 @@ export type WorkerToHost =
       tui?: string;
       box: { w: number; h: number };
     }
+  | ({ type: 'slotUpsert'; contributionId: string } & SlotContent)
   | { type: 'ready' }
   | { type: 'error'; message: string }
   // X5 — services & composition:

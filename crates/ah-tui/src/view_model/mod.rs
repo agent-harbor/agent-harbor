@@ -65,6 +65,7 @@ pub mod branch_creation_model;
 pub mod branch_selector_model;
 pub mod changes_modal;
 pub mod context_breakdown;
+pub mod contributed_widgets;
 pub mod cost_popup;
 pub mod credentials_model;
 pub mod dashboard_inbox;
