@@ -505,7 +505,13 @@ responsibilities, in priority order:
 5. **Keeping the fleet used.** When the capacity signals say there is room or token
    surplus and ready work exists, it starts more work, or tells the campaign
    managers they may widen. When the backlog outgrows the fleet, it tells the
-   operator which resource is the bottleneck.
+   operator which resource is the bottleneck. It acts on the
+   [fleet balance](Fleet-Balance/Fleet-Balance.md): it carries out the remedies
+   its grants allow, which include growing the backlog when ready work is the
+   short side ([Backlog-Remedies.md](Fleet-Balance/Backlog-Remedies.md)), and
+   offers the operator the rest, such as adding accounts, renting executors and,
+   when the fleet economics favour it, buying a machine
+   ([Remedies.md](Fleet-Balance/Remedies.md)).
 6. **Reorganizing management.** It may assign a campaign manager to several sibling
    plans, merge or split campaigns between managers, retire a manager whose campaign
    ended, and start **ad-hoc oracles**: persistent agents that build expertise in
@@ -2750,9 +2756,24 @@ results.
   request may end in a `system`-role message of its own (Claude Code announces
   newly available tools). The stage therefore matches a continuation before
   it treats a request as a new baseline.
-- **E with G.** G does not help E's first fork. E's baseline never reaches the
-  provider, so nothing is cached to read. G does help E's warm variant and
-  B, whenever the baseline's first request was forwarded.
+- **E with G, live (2026-11-14, local proxy, one run each, E first):**
+
+  | Option   | Events: read / written | Read share | First fork: read / written | Equivalent, total |
+  | -------- | ---------------------- | ---------- | -------------------------- | ----------------- |
+  | E        | 78,230 / 28,498        | 73%        | 0 / 26,045                 | 60,922            |
+  | E with G | 83,570 / 14,501        | 85%        | 10,763 / 13,117            | 33,196            |
+
+  E with G is the cheapest Claude Code row measured. Most of the gap is not G,
+  however. The E run went first and found even the 10,763-token system prompt
+  cold, and E with G then read it warm. With a warm system prompt E would cost
+  about 40,000, close to the 2026-11-13 E run (37,773). G's own share is
+  smaller:
+  - the first fork wrote 13,117 tokens against about 15,300 for E;
+  - later forks wrote 466 tokens against 1,535.
+
+  A Manager that runs continuously keeps the system prompt warm, so E with G
+  at about 33,000 is the expected steady state.
+
 - **Wall time of the B with G run** (18 s per event) is not comparable. A
   build was running on the same host during that run.
 
@@ -2760,12 +2781,12 @@ results.
 operator to decide.** Each mechanism is the most efficient one measured for
 the agent (`FM-AREQ34`). Every one keeps its baseline and forks on one account.
 
-| Agent                            | Recommendation                                                                                                                                      | Fallback                                                             |
-| -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
-| Claude Code                      | **E with G**: feeds answered by the proxy, process forks, and the environment message normalized whenever a baseline request reached the provider.  | **B with G** (14% below B; G removes the first fork's seed rewrite). |
-| Codex                            | **B**: `exec fork --ephemeral` (forks read 94%; the fork matches its parent on the mock, so G has nothing to rewrite yet).                          | A                                                                    |
-| agy                              | **D, `ForkConversation` with G**: 78% read, forks can run concurrently. Risk: the fork is told the parent's conversation ID and artifact directory. | **D, rewind**: 80% read, no rewriting, one event at a time.          |
-| goose, opencode, claude-code-acp | B over ACP `session/fork` (prefix verified on the mock), pending a live run.                                                                        | A                                                                    |
+| Agent                            | Recommendation                                                                                                                                              | Fallback                                                             |
+| -------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| Claude Code                      | **E with G**: feeds answered by the proxy, process forks, the environment message normalized. 33,196 equivalents over four events, the cheapest Claude row. | **B with G** (14% below B; G removes the first fork's seed rewrite). |
+| Codex                            | **B**: `exec fork --ephemeral` (forks read 94%; the fork matches its parent on the mock, so G has nothing to rewrite yet).                                  | A                                                                    |
+| agy                              | **D, `ForkConversation` with G**: 78% read, forks can run concurrently. Risk: the fork is told the parent's conversation ID and artifact directory.         | **D, rewind**: 80% read, no rewriting, one event at a time.          |
+| goose, opencode, claude-code-acp | B over ACP `session/fork` (prefix verified on the mock), pending a live run.                                                                                | A                                                                    |
 
 Still not measured live: the ACP agents (goose, opencode and claude-code-acp),
 option C, Codex with E, and agy with A or with a Claude model.
