@@ -434,6 +434,11 @@
    =just start-ah-fs-snapshots-daemon= runs (both need root), and the
    path-class test on macOS and Windows.
 
+   *Hand-over.* 2026-11-14: the first nixos-ci-bare-003 driver session was
+   OOM-killed at 01:52 EET; the second session inherited the uncommitted WA3
+   work (both halves), landed the session-view half in =c14887cd6b=, and
+   continues the server-preparation half.
+
 *** Deliverables
     - [X] Starting-point descriptor for a workspace: source revision, commit map, closure, materializer/version, build recipe, platform/toolchain; cache keys include the tenant.
       =WorkspaceStartingPointDescriptor= with =cache_key()= (=wsp1-= + SHA-256 of the canonical JSON of the derivation version, tenant and =DescriptorKeyInputs=; incidental paths in =IncidentalPaths=, never hashed) in [[file:../crates/ah-domain-types/src/workspace_starting_point.rs][workspace_starting_point.rs]].
