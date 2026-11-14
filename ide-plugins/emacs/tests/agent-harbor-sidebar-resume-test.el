@@ -12,6 +12,16 @@
 
 ;;; Code:
 
+;; Refuse to run outside tests/run-isolated.sh, before any plugin code loads:
+;; HOME must be inside the runner's isolated root, AH_IDE_TEST_ISOLATED, so
+;; nothing a test or a library it loads writes under ~ reaches the real home.
+(let ((root (getenv "AH_IDE_TEST_ISOLATED")))
+  (unless (and root (> (length root) 0)
+               (string-prefix-p (file-name-as-directory root)
+                                (file-name-as-directory (expand-file-name "~"))))
+    (error "Refusing to run: HOME=%s is not inside an isolated test root; run ide-plugins/emacs/tests/run-isolated.sh"
+           (expand-file-name "~"))))
+
 (require 'cl-lib)
 (require 'ert)
 (require 'agent-harbor-sidebar)
@@ -219,23 +229,35 @@ is nil (the request is then left in flight).  Binds `messages' and
         (should (eq (cdr row) 'agent-harbor-status-stopped))))))
 
 (ert-deftest agent-harbor-sidebar-resume-timeout-says-it-stopped-waiting ()
-  ;; The REST layer's own timer: the daemon never answers.
-  (let (outcomes deleted)
-    (cl-letf (((symbol-function 'url-retrieve)
-               (lambda (&rest _)
-                 (let ((buffer (generate-new-buffer " *resume-stub*")))
-                   buffer)))
-              ((symbol-function 'delete-process)
-               (lambda (process) (push process deleted))))
-      (let ((agent-harbor-rest-base-url "http://127.0.0.1:9")
-            (agent-harbor-rest-resume-timeout 0.05))
-        (agent-harbor-rest-resume-session-async
-         "s-1" (lambda (outcome) (push outcome outcomes)))
-        (should-not outcomes)
-        (let ((deadline (+ (float-time) 5)))
-          (while (and (null outcomes) (< (float-time) deadline))
-            (accept-process-output nil 0.02)))))
-    (agent-harbor-sidebar-resume-test--log "rest-timeout" outcomes)
+  ;; The REST layer against a real local server that accepts the connection
+  ;; and never answers.  Deleting the request's network process runs url.el's
+  ;; sentinel, which calls the request's callback with no error: the outcome
+  ;; must still be `timeout', exactly once.
+  (let* ((connections nil)
+         (server (make-network-process
+                  :name "ah-hanging-daemon" :server t :host 'local :service t
+                  :family 'ipv4 :noquery t
+                  :log (lambda (_server connection _message)
+                         (push connection connections))))
+         (port (process-contact server :service))
+         outcomes)
+    (unwind-protect
+        (let ((agent-harbor-rest-base-url (format "http://127.0.0.1:%d" port))
+              (agent-harbor-rest-resume-timeout 1))
+          (agent-harbor-rest-resume-session-async
+           "s-1" (lambda (outcome) (push outcome outcomes)))
+          (should-not outcomes)
+          (let ((deadline (+ (float-time) 10)))
+            (while (and (null outcomes) (< (float-time) deadline))
+              (accept-process-output nil 0.05)))
+          ;; Anything the sentinel delivers late must not add a second outcome.
+          (accept-process-output nil 0.2))
+      (dolist (connection connections)
+        (when (process-live-p connection)
+          (delete-process connection)))
+      (delete-process server))
+    (agent-harbor-sidebar-resume-test--log "rest-timeout" (list outcomes connections))
+    (should connections)
     (should (equal outcomes '(timeout))))
   ;; The command's report of it: no promise that the resume will happen.
   (agent-harbor-sidebar-resume-test--with-task '(((id . "s-1") (status . "stopped")))
@@ -269,6 +291,31 @@ is nil (the request is then left in flight).  Binds `messages' and
       (should (agent-harbor-sidebar-resume-test--said messages "could not resume session s-1"))
       (should-not (agent-harbor-sidebar-resume-test--said messages "stopped waiting"))
       (should (= refreshes 1)))))
+
+(ert-deftest agent-harbor-sidebar-resume-with-no-endpoint-leaves-no-resume-in-flight ()
+  (let ((agent-harbor-daemon-endpoint nil) requests messages)
+    (agent-harbor-sidebar-resume-test--with-task '(((id . "s-1") (status . "stopped")))
+      (cl-letf (((symbol-function 'url-retrieve)
+                 (lambda (url &rest _)
+                   (push url requests)
+                   (generate-new-buffer " *resume-stub*")))
+                ((symbol-function 'agent-harbor-sidebar-refresh) #'ignore)
+                ((symbol-function 'agent-harbor-sidebar-render) #'ignore)
+                ((symbol-function 'message)
+                 (lambda (format-string &rest args)
+                   (push (apply #'format format-string args) messages))))
+        ;; The daemon endpoint is not known: a message, and no resume left in
+        ;; flight.
+        (let ((agent-harbor-rest-base-url nil))
+          (let ((err (should-error (agent-harbor-sidebar-resume-session "task-1")
+                                   :type 'user-error)))
+            (should (string-match-p "cannot resume task task-1" (error-message-string err))))
+          (should-not (gethash "task-1" agent-harbor-sidebar--resuming)))
+        ;; Once it is known, the next resume goes through.
+        (should (equal (agent-harbor-sidebar-resume-session "task-1") "s-1"))
+        (agent-harbor-sidebar-resume-test--log "no-endpoint" (list requests messages))
+        (should (equal requests '("http://127.0.0.1:9/api/v1/sessions/s-1/resume")))
+        (clrhash agent-harbor-sidebar--resuming)))))
 
 (ert-deftest agent-harbor-sidebar-action-line-end-still-shares ()
   (with-temp-buffer

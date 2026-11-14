@@ -34,7 +34,35 @@ if [ "$#" -eq 0 ]; then
 fi
 
 root="$(cd "$(mktemp -d "${TMPDIR:-/tmp}/ah-ide-test.XXXXXX")" && pwd -P)"
-trap 'rm -rf "$root"' EXIT
+
+# The editor runs as a background child so a SIGTERM or SIGINT to this
+# script reaches it: the handler forwards the signal, waits for the editor to
+# exit, and only then removes the root it runs in.
+child=""
+remove_root() {
+  rm -rf "$root"
+}
+on_signal() {
+  local signal="$1"
+  if [ -n "$child" ]; then
+    kill "-$signal" "$child" 2>/dev/null || true
+    wait "$child" 2>/dev/null || true
+  fi
+  trap - EXIT "$signal"
+  remove_root
+  kill "-$signal" "$$"
+}
+run_child() {
+  "$@" &
+  child=$!
+  local child_status=0
+  wait "$child" || child_status=$?
+  child=""
+  return "$child_status"
+}
+trap remove_root EXIT
+trap 'on_signal TERM' TERM
+trap 'on_signal INT' INT
 mkdir -p "$root/home" "$root/config" "$root/data" "$root/state" "$root/cache"
 
 export AH_IDE_TEST_ISOLATED="$root"
@@ -52,7 +80,7 @@ status=0
 for target in "$@"; do
   case "$target" in
   *.lua)
-    "$nvim_bin" --clean --headless --cmd "set rtp^=$plugin_dir" -l "$target" || status=1
+    run_child "$nvim_bin" --clean --headless --cmd "set rtp^=$plugin_dir" -l "$target" || status=1
     echo
     ;;
   *.vim)
@@ -62,7 +90,7 @@ for target in "$@"; do
       continue
     fi
     log="$(mktemp "${TMPDIR:-/tmp}/ah-vim9-$(basename "$target" .vim).XXXXXX.log")"
-    if AH_VIM9_LOG="$log" "$vim_bin" -es -u NONE -N -S "$target" && grep -q '^vim9 OK$' "$log"; then
+    if run_child env AH_VIM9_LOG="$log" "$vim_bin" -es -u NONE -N -S "$target" && grep -q '^vim9 OK$' "$log"; then
       echo "$(grep -c '^ok' "$log") checks passed: $target"
       rm -f "$log"
     else

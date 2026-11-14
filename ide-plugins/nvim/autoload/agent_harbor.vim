@@ -1417,8 +1417,12 @@ function! agent_harbor#resume_session(...) abort
         \ 'in_io': 'null',
         \ 'out_cb': {_, line -> add(l:context.output, line)},
         \ 'err_cb': {_, line -> add(l:context.output, line)},
-        \ 'exit_cb': function('s:ResumeExited', [l:context]),
+        \ 'exit_cb': function('s:ResumeJobExited', [l:context]),
+        \ 'close_cb': function('s:ResumeChannelClosed', [l:context]),
         \ })
+  " On Unix job_start() forks and reports a failed exec through exit_cb, so
+  " this branch is only for platforms where it fails synchronously (Windows,
+  " or a missing curl there).
   if job_status(l:job) ==# 'fail'
     echohl ErrorMsg
     echom printf('Agent Harbor could not resume session %s: curl did not start', l:session_id)
@@ -1429,6 +1433,23 @@ function! agent_harbor#resume_session(...) abort
   echom 'Agent Harbor: resuming ' .. l:session_id .. '…'
   call s:Render()
   return l:session_id
+endfunction
+
+" The resume request's process exited, or its output channel closed. Vim may
+" report the exit before it has read all of the output, so the outcome is
+" reported once both have happened and the error text is complete.
+function! s:ResumeJobExited(context, job, status) abort
+  let a:context.status = a:status
+  if get(a:context, 'closed', v:false)
+    call s:ResumeExited(a:context, a:job, a:status)
+  endif
+endfunction
+
+function! s:ResumeChannelClosed(context, channel) abort
+  let a:context.closed = v:true
+  if has_key(a:context, 'status')
+    call s:ResumeExited(a:context, v:null, a:context.status)
+  endif
 endfunction
 
 " The resume request of CONTEXT exited with STATUS (curl's exit code). Exit 28

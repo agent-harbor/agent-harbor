@@ -10,17 +10,19 @@
 --
 --   ide-plugins/nvim/tests/run-isolated.sh ide-plugins/nvim/tests/panel_resume_spec.lua
 --
--- The REST client is stubbed at `rest.bytes_request`, the one call the resume
--- action makes, so no daemon is needed. Each check writes its own log under
+-- The resume request's process start, `vim.system`, is stubbed, so no daemon
+-- is needed; the stub completes it from a fast event, as `vim.system` does. Each check writes its own log under
 -- $TMPDIR/agent-harbor-nvim-tests/; a failure prints the log's path.
 
 -- Refuse to run outside ide-plugins/nvim/tests/run-isolated.sh, before any
--- plugin code loads. `nvim -l` itself loads neither init.lua nor plugin/
--- directories (checked with Neovim 0.12.2), but nothing stops this file from
--- being started another way (`nvim -c 'luafile ...'` does load the user's
--- config, and a plugin manager in it installs into the real data directory),
--- so the runner's isolated root is required: every stdpath must be under
--- AH_IDE_TEST_ISOLATED.
+-- plugin code of this repository loads: every stdpath must be under the
+-- runner's isolated root, AH_IDE_TEST_ISOLATED. Only the runner (`--clean` in
+-- an isolated HOME and XDG directories) keeps the user's configuration out.
+-- This guard cannot: `nvim -l` itself loads neither init.lua nor plugin/
+-- directories (checked with Neovim 0.12.2), but a start such as
+-- `nvim -c 'luafile ...'` loads the user's config, and whatever plugin
+-- manager it runs, before this file is read. The guard only stops the
+-- checks from running, and writing their state, outside the runner.
 do
   local isolated = vim.env.AH_IDE_TEST_ISOLATED
   local function inside(path)
@@ -113,29 +115,48 @@ local function render_row()
   return row and lines[row] or nil, groups, lines
 end
 
---- Run `fn` with the REST call and the follow-up refresh stubbed; return the
---- requests made and the notifications shown.
-local stub = { calls = {}, refreshes = 0 }
+local stub = { calls = {}, refreshes = 0, fast_calls = 0 }
 
--- Let callbacks `vim.schedule`d by the code under test run.
+-- Let the stub's timers and the callbacks `vim.schedule`d by the code under
+-- test run.
 local function drain()
-  vim.wait(50, function()
+  vim.wait(100, function()
     return false
   end)
 end
 
+-- Complete a stubbed `vim.system` call the way the real one does: `on_exit`
+-- runs from a libuv callback, a fast event, where `vim.notify` and most of
+-- the API raise E5560.
+function stub.deliver(on_exit, result)
+  local timer = vim.uv.new_timer()
+  timer:start(0, 0, function()
+    timer:close()
+    on_exit(result)
+  end)
+end
+
+-- The stubbed notify and refresh refuse a fast event, as the real ones do.
+local function refuse_fast_event(what)
+  if vim.in_fast_event() then
+    stub.fast_calls = stub.fast_calls + 1
+    error("E5560: " .. what .. " must not be called in a fast event context")
+  end
+end
+
 --- Run `fn` with the async primitive (`vim.system`), the follow-up refresh and
 --- `vim.notify` stubbed; return the requests made and the notifications shown.
---- Each `vim.system` call completes at once with `result` (default: curl's
---- exit 0) unless `result` is false, which leaves it in flight; its `on_exit`
---- is kept in `stub.calls`. Calling `:wait()` on it fails the check: the
---- resume must not block the editor.
+--- Each `vim.system` call completes, from a fast event, with `result`
+--- (default: curl's exit 0) unless `result` is false, which leaves it in
+--- flight; its `on_exit` is kept in `stub.calls`. Calling `:wait()` on it
+--- fails the check: the resume must not block the editor. So does a notify
+--- or refresh from a fast event.
 local function with_stubbed_rest(fn, result)
   if result == nil then
     result = { code = 0, stdout = "", stderr = "" }
   end
   local requests, notices = {}, {}
-  stub.calls, stub.refreshes = {}, 0
+  stub.calls, stub.refreshes, stub.fast_calls = {}, 0, 0
   local saved_system, saved_refresh, saved_notify = vim.system, panel.refresh, vim.notify
   vim.system = function(args, _, on_exit)
     local method
@@ -147,7 +168,7 @@ local function with_stubbed_rest(fn, result)
     table.insert(requests, { method, args[#args] })
     table.insert(stub.calls, { args = args, on_exit = on_exit })
     if result then
-      on_exit(result)
+      stub.deliver(on_exit, result)
     end
     return {
       wait = function()
@@ -156,14 +177,19 @@ local function with_stubbed_rest(fn, result)
     }
   end
   panel.refresh = function()
+    refuse_fast_event("refresh")
     stub.refreshes = stub.refreshes + 1
   end
   vim.notify = function(message, level)
+    refuse_fast_event("vim.notify")
     table.insert(notices, { message, level })
   end
   local ok, value = pcall(function()
     local returned = fn()
     drain()
+    if stub.fast_calls > 0 then
+      error(("%d notify/refresh call(s) from a fast event (E5560)"):format(stub.fast_calls))
+    end
     return returned
   end)
   vim.system, panel.refresh, vim.notify = saved_system, saved_refresh, saved_notify
@@ -322,7 +348,8 @@ check("resume does not block, shows resuming and refuses a second", function(log
     assert_eq(panel.resume_session("task-1"), nil, "a second resume is refused")
     assert_eq(stub.refreshes, 0, "no refresh before the answer")
     -- Its completion drives the message and the refresh.
-    stub.calls[1].on_exit({ code = 0, stdout = "", stderr = "" })
+    stub.deliver(stub.calls[1].on_exit, { code = 0, stdout = "", stderr = "" })
+    drain()
   end, false)
   log({ requests = requests, notices = notices, refreshes = stub.refreshes })
   assert_eq(#requests, 1, "one request")
@@ -398,6 +425,31 @@ check("<CR> on [Resume] resumes, not shares", function(log)
   log({ requests = requests, shared = shared, line = lines[resume_row] })
   assert_eq(shared, false, "did not share")
   assert_eq(requests, { { "POST", "http://127.0.0.1:9/api/v1/sessions/s-1/resume" } }, "resumed")
+end)
+
+check("resume with no daemon endpoint leaves no resume in flight", function(log)
+  with_task({ { id = "s-1", status = "stopped" } })
+  daemon.endpoint = nil
+  local requests, notices, result = with_stubbed_rest(function()
+    return panel.resume_session("task-1")
+  end)
+  log({ requests = requests, notices = notices, result = result })
+  assert_eq(result, nil, "nothing resumed")
+  assert_eq(requests, {}, "no request")
+  assert_true(notified(notices, "cannot resume task task-1"), "endpoint message")
+  assert_eq(panel.side_panel_state().focusedResuming, nil, "no resume in flight")
+  -- Once the endpoint is known, the next resume goes through.
+  daemon.endpoint = "http://127.0.0.1:9"
+  local later = with_stubbed_rest(function()
+    return panel.resume_session("task-1")
+  end)
+  assert_eq(later, { { "POST", "http://127.0.0.1:9/api/v1/sessions/s-1/resume" } }, "later resume")
+end)
+
+check("a curl killed by a signal is a failure", function(log)
+  local outcome = rest.resume_outcome({ code = 0, signal = 15, stdout = "", stderr = "" })
+  log(outcome)
+  assert_true(outcome.ok == nil and outcome.error ~= nil, "signal 15 is not success")
 end)
 
 check("resume is bound in the panel and as a command", function(log)

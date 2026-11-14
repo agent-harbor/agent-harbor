@@ -634,6 +634,9 @@ M.resume_timeout_ms = 90000
 -- exit code, never a substring: an HTTP 500 whose body says "timed out" is a
 -- failure.
 function M.resume_outcome(result)
+  if (result.signal or 0) ~= 0 then
+    return { error = "curl was killed by signal " .. tostring(result.signal) }
+  end
   if result.code == 0 then
     return { ok = true }
   end
@@ -653,6 +656,17 @@ end
 function M.resume_session_async(base_url, session_id, callback, opts)
   opts = opts or {}
   local timeout_ms = opts.timeout_ms or M.resume_timeout_ms
+  local ok, err = pcall(function()
+    M._start_resume(base_url, session_id, callback, timeout_ms)
+  end)
+  if not ok then
+    vim.schedule(function()
+      callback({ error = tostring(err) })
+    end)
+  end
+end
+
+function M._start_resume(base_url, session_id, callback, timeout_ms)
   local args = {
     "curl",
     "--noproxy",
@@ -669,16 +683,13 @@ function M.resume_session_async(base_url, session_id, callback, opts)
     "Accept: application/json",
     M.api_base_url(base_url) .. "/sessions/" .. path_escape(session_id) .. "/resume",
   }
-  local ok, err = pcall(vim.system, args, { text = true }, function(result)
+  -- `on_exit` runs in a fast event, where most of the API is off limits:
+  -- the callback is scheduled back onto the main loop.
+  vim.system(args, { text = true }, function(result)
     vim.schedule(function()
       callback(M.resume_outcome(result))
     end)
   end)
-  if not ok then
-    vim.schedule(function()
-      callback({ error = tostring(err) })
-    end)
-  end
 end
 
 function M.create_task(base_url, payload, opts)

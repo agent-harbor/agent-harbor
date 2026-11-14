@@ -645,9 +645,7 @@ is this timer, never a substring of an error message.
 It is not `agent-harbor-rest-json-request': the daemon answers with an
 empty body, which is not JSON, and a resume must not be retried, since a
 retry after a slow success would ask for a second one."
-  (let* ((url (concat (agent-harbor-rest-api-base-url
-                       (agent-harbor-rest--base-url base-url))
-                      "/sessions/" (url-hexify-string session-id) "/resume"))
+  (let* ((url nil)
          (url-request-method "POST")
          (url-request-extra-headers '(("Accept" . "application/json")))
          (url-request-data nil)
@@ -662,7 +660,10 @@ retry after a slow success would ask for a second one."
                        (cancel-timer timer))
                      (funcall callback outcome)))))
     (condition-case err
-        (setq buffer
+        (setq url (concat (agent-harbor-rest-api-base-url
+                           (agent-harbor-rest--base-url base-url))
+                          "/sessions/" (url-hexify-string session-id) "/resume")
+              buffer
               (url-retrieve url
                             (lambda (status)
                               (let ((response (current-buffer)))
@@ -676,11 +677,15 @@ retry after a slow success would ask for a second one."
             (run-at-time
              agent-harbor-rest-resume-timeout nil
              (lambda ()
+               ;; Finish first: deleting a network process runs url.el's
+               ;; sentinel synchronously, which calls the callback above with
+               ;; no error, and a finish from there would read as `ok'.
+               (funcall finish 'timeout)
                (when (buffer-live-p buffer)
                  (when-let ((process (get-buffer-process buffer)))
                    (delete-process process))
-                 (kill-buffer buffer))
-               (funcall finish 'timeout)))))
+                 (when (buffer-live-p buffer)
+                   (kill-buffer buffer)))))))
     buffer))
 
 (defun agent-harbor-rest-sandbox-diff (task-id from-branch-id to-branch-id &optional base-url)

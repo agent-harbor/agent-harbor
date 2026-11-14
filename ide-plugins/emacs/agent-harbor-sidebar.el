@@ -1730,6 +1730,13 @@ specs/Session-Activity-States.md § How an execution ends, decision 5)."
       (unless session
         (user-error "Agent Harbor task %s (%s) is not resumable"
                     task-id (agent-harbor-sidebar--task-status task)))
+      ;; Resolve the daemon endpoint before marking the task as resuming, so
+      ;; an unknown endpoint is a message and leaves no resume in flight.
+      (condition-case err
+          (agent-harbor-rest--base-url nil)
+        (agent-harbor-rest-error
+         (user-error "Agent Harbor cannot resume task %s: %s"
+                     task-id (error-message-string err))))
       (let ((session-id (agent-harbor-sidebar--session-id session)))
         ;; The request runs asynchronously: the daemon answers only once the
         ;; session is forked and launched, which can take a long time.  Until

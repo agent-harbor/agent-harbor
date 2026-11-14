@@ -14,12 +14,14 @@
 -- wire shape between the two sides.
 
 -- Refuse to run outside ide-plugins/nvim/tests/run-isolated.sh, before any
--- plugin code loads. `nvim -l` itself loads neither init.lua nor plugin/
--- directories (checked with Neovim 0.12.2), but nothing stops this file from
--- being started another way (`nvim -c 'luafile ...'` does load the user's
--- config, and a plugin manager in it installs into the real data directory),
--- so the runner's isolated root is required: every stdpath must be under
--- AH_IDE_TEST_ISOLATED.
+-- plugin code of this repository loads: every stdpath must be under the
+-- runner's isolated root, AH_IDE_TEST_ISOLATED. Only the runner (`--clean` in
+-- an isolated HOME and XDG directories) keeps the user's configuration out.
+-- This guard cannot: `nvim -l` itself loads neither init.lua nor plugin/
+-- directories (checked with Neovim 0.12.2), but a start such as
+-- `nvim -c 'luafile ...'` loads the user's config, and whatever plugin
+-- manager it runs, before this file is read. The guard only stops the
+-- checks from running, and writing their state, outside the runner.
 do
   local isolated = vim.env.AH_IDE_TEST_ISOLATED
   local function inside(path)

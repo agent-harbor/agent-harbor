@@ -25,7 +25,27 @@ if [ "$#" -eq 0 ]; then
 fi
 
 root="$(cd "$(mktemp -d "${TMPDIR:-/tmp}/ah-ide-test.XXXXXX")" && pwd -P)"
-trap 'rm -rf "$root"' EXIT
+
+# Emacs runs as a background child, not through `exec`: the EXIT trap must
+# run to remove the root, and a SIGTERM or SIGINT to this script is forwarded
+# to Emacs and waited for before the root it runs in is removed.
+child=""
+remove_root() {
+  rm -rf "$root"
+}
+on_signal() {
+  local signal="$1"
+  if [ -n "$child" ]; then
+    kill "-$signal" "$child" 2>/dev/null || true
+    wait "$child" 2>/dev/null || true
+  fi
+  trap - EXIT "$signal"
+  remove_root
+  kill "-$signal" "$$"
+}
+trap remove_root EXIT
+trap 'on_signal TERM' TERM
+trap 'on_signal INT' INT
 mkdir -p "$root/home" "$root/config" "$root/data" "$root/state" "$root/cache"
 export AH_IDE_TEST_ISOLATED="$root"
 export HOME="$root/home"
@@ -39,4 +59,9 @@ for file in "$@"; do
   args+=(-l "$(cd "$(dirname "$file")" && pwd -P)/$(basename "$file")")
 done
 cd "$plugin_dir"
-exec "$emacs_bin" -Q --batch -L . -L tests -l ert "${args[@]}" -f ert-run-tests-batch-and-exit
+"$emacs_bin" -Q --batch -L . -L tests -l ert "${args[@]}" -f ert-run-tests-batch-and-exit &
+child=$!
+status=0
+wait "$child" || status=$?
+child=""
+exit "$status"

@@ -48,7 +48,8 @@ endfunction
 " A stub curl that logs its arguments, one request per line. It answers 200
 " with an empty body, as the daemon's resume route does, unless the mode file
 " says `timeout` (curl's --max-time firing: exit 28), `fail` (HTTP 500 whose
-" body says "timed out") or `slow` (answers after a second).
+" body says "timed out"), `slow` (answers after a second) or `late` (a 500
+" whose output outlives the process).
 let s:stub_dir = tempname()
 call mkdir(s:stub_dir, 'p')
 let s:requests = s:stub_dir . '/requests.log'
@@ -60,6 +61,7 @@ call writefile(['#!/bin/sh',
       \ '  timeout) echo "curl: (28) Operation timed out after 90000 milliseconds" >&2; exit 28 ;;',
       \ '  fail) echo "upstream timed out"; echo "curl: (22) The requested URL returned error: 500" >&2; exit 22 ;;',
       \ '  slow) sleep 1 ;;',
+      \ '  late) echo "curl: (22) HTTP 500" >&2; (sleep 0.3; echo END-OF-BODY) & exit 22 ;;',
       \ 'esac'], s:stub_dir . '/curl')
 call setfperm(s:stub_dir . '/curl', 'rwxr-xr-x')
 let $PATH = s:stub_dir . ':' . $PATH
@@ -239,6 +241,14 @@ call s:WithTask([{'id': 's-1', 'status': 'stopped'}])
 call s:Resume('task-1')
 call s:Check('failure: message', execute('messages') =~# 'could not resume session s-1')
 call s:Check('failure: not read as a timeout', execute('messages') !~# 'stopped waiting')
+" The error text is complete: reported once the output channel has closed,
+" not when the process exits. The `late` stub exits at once and leaves a
+" child holding its stdout that writes the body's last line 0.3 s later.
+messages clear
+call s:CurlMode('late')
+call s:WithTask([{'id': 's-1', 'status': 'stopped'}])
+call s:Resume('task-1')
+call s:Check('failure: the whole error text', execute('messages') =~# 'END-OF-BODY')
 call s:CurlMode('ok')
 
 " 5. The rendered split panel highlights the status words in their groups.

@@ -1982,6 +1982,15 @@ function M.resume_session(id)
     )
     return nil
   end
+  -- Resolve the daemon endpoint before marking the task as resuming, so an
+  -- unknown endpoint is a message and leaves no resume in flight.
+  if type(daemon.endpoint) ~= "string" or daemon.endpoint == "" then
+    vim.notify(
+      ("Agent Harbor cannot resume task %s: the daemon endpoint is not known"):format(target_task_id),
+      vim.log.levels.ERROR
+    )
+    return nil
+  end
   local sid = session_id(session)
   -- The request runs asynchronously: the daemon answers only once the session
   -- is forked and launched, which can take a long time. Until it answers the
