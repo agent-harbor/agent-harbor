@@ -27,15 +27,17 @@
   |--------------------------------+--------------------+---------------------------------------------------------------------------------------------------------------------------------------|
   | nixos-ci-bare-004 (ews-a)      | EWS3, EWS4, EWS5   | the selection-code chain; capacity gate ok on 2026-11-14 (home-pc had no room: load 46 on 32 cores, disk 95% full; xps-nixos unreachable) |
   | nixos-ci-bare-002 (ews-b)      | EWS2, then EWS6    | the data export and the backtest; EWS6 starts once ews-a has completed EWS4 on agents; capacity gate ok on 2026-11-14                |
-  | (manager)                      | EWS1, EWS7         | spec text and the deployment, which the operator approves                                                                             |
+  | (manager)                      | EWS1, EWS7         | spec text; EWS7 (landing on agents, bumping the dotfiles agent-harbor pin, applying it) without operator approval (operator, 2026-11-14) |
 
   The admission stage (MAS-AREQ2, MAS-INV1 stage 2) is separate work with its own
   milestones: until it lands, the boost ranks the candidates the shipped hard
   exclusions and the per-account cap of 2 leave, and the dynamic cap and the
   no-5-hour-limit rule apply as that stage ships.
 
-  EWS7 (landing the pin bump and applying it to macbook-2012) is the manager's and
-  needs the operator's approval; both drivers stop after EWS6 and ask.
+  EWS7 (landing the pin bump and applying it to macbook-2012) is the manager's. Both
+  drivers stop after EWS6 and hand over to the manager window
+  (management:account-selection-issues), which performs EWS7 on its own authority;
+  they do not ask the operator.
 
 * Milestones
 
@@ -218,7 +220,9 @@
 *** Deliverables
     - [ ] Landed on =agents= by fast-forward, then the dotfiles =agent-harbor= pin
       bumped, and applied to macbook-2012 (the hub and proxy host) and the workstations
-      together, as the deployment guide says. The operator approves this step. The
+      together, as the deployment guide says. The manager does this without operator
+      approval (operator, 2026-11-14); applying follows the deployment guide, beefiest
+      hosts first (m4, home-pc) when rolling out across the fleet. The
       mechanisms ship enforcing, not through an off or advise ladder.
     - [ ] After one full weekly cycle, the live measures (a) to (d) are read from
       the fleet's Prometheus and compared with the baseline; the result is recorded
