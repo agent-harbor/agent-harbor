@@ -2399,6 +2399,453 @@ async fn a_session_the_server_keeps_losing_at_finalize_is_given_up_after_the_bou
     pool.shutdown();
 }
 
+/// A real hub: the REST server in this process, as `ah server start` builds
+/// it (its store, its recordings directory and the AHR writer the recording
+/// routes write through), with no task executor, since nothing here runs on
+/// the hub. Stops serving when dropped.
+struct RealHub {
+    url: String,
+    db: Arc<ah_local_db::Database>,
+    task: tokio::task::JoinHandle<()>,
+    background: Vec<tokio::task::AbortHandle>,
+}
+
+impl RealHub {
+    async fn start(dir: &Path) -> Self {
+        let config = ah_rest_server::ServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            database_path: dir.join("hub.sqlite").to_string_lossy().to_string(),
+            recordings_dir: Some(dir.join("recordings")),
+            acp: ah_rest_server::config::AcpConfig {
+                enabled: false,
+                bind_addr: "127.0.0.1:0".parse().unwrap(),
+                ..ah_rest_server::config::AcpConfig::default()
+            },
+            ..ah_rest_server::ServerConfig::default()
+        };
+        let (state, background) =
+            ah_rest_server::dependencies::DefaultServerDependencies::new_read_only(config.clone())
+                .await
+                .expect("the hub's state")
+                .into_state_with_abort_handles();
+        let db = state.db.clone();
+        let bound = Box::pin(ah_rest_server::Server::with_state(config, state))
+            .await
+            .expect("the hub")
+            .bind()
+            .await
+            .expect("bind the hub");
+        let url = format!("http://{}", bound.local_addr());
+        let task = tokio::spawn(async move {
+            let _ = bound.serve().await;
+        });
+        Self {
+            url,
+            db,
+            task,
+            background,
+        }
+    }
+
+    /// The deletions the hub keeps for `origin` until it acknowledges them.
+    async fn unacknowledged(&self, origin: &str) -> Vec<String> {
+        let org = ah_local_db::TenantContext::default().org_id().as_str().to_string();
+        let mut tx = self.db.begin_tenant_tx(&org).await.expect("tx");
+        let pending =
+            ah_local_db::DirectSessionDeletions::unacknowledged(tx.as_mut(), &org, origin)
+                .await
+                .expect("read the hub's unacknowledged deletions");
+        tx.commit().await.expect("commit");
+        pending
+    }
+
+    async fn delete(&self, session_id: &str) {
+        let deleted = reqwest::Client::new()
+            .delete(format!("{}/api/v1/sessions/{session_id}", self.url))
+            .send()
+            .await
+            .expect("DELETE");
+        assert!(
+            deleted.status().is_success(),
+            "DELETE {session_id}: {}",
+            deleted.status()
+        );
+    }
+}
+
+impl Drop for RealHub {
+    fn drop(&mut self) {
+        self.task.abort();
+        for handle in &self.background {
+            handle.abort();
+        }
+    }
+}
+
+/// Sessions with one status that the daemon can delete: records each
+/// deletion it is asked for, and fails the first deletion of each session
+/// named in `fail_once`, as a daemon whose store is briefly unavailable does.
+struct DeletingSessions {
+    status: SessionStatus,
+    deleted: Mutex<Vec<String>>,
+    fail_once: Mutex<std::collections::HashSet<String>>,
+}
+
+impl DeletingSessions {
+    fn new(status: SessionStatus) -> Self {
+        Self {
+            status,
+            deleted: Mutex::new(Vec::new()),
+            fail_once: Mutex::new(Default::default()),
+        }
+    }
+
+    fn deleted(&self) -> Vec<String> {
+        self.deleted.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl LocalSessions for DeletingSessions {
+    async fn describe(&self, _session_id: &str) -> Option<DirectSessionRegistration> {
+        Some(DirectSessionRegistration {
+            agent: Some("codex".to_string()),
+            ..DirectSessionRegistration::bare(self.status.clone())
+        })
+    }
+    async fn diff(&self, session_id: &str) -> DaemonDiffAnswer {
+        RunningSessions.diff(session_id).await
+    }
+    async fn logs(
+        &self,
+        session_id: &str,
+        query: &ah_rest_api_contract::LogQuery,
+    ) -> DaemonDiffAnswer {
+        RunningSessions.logs(session_id, query).await
+    }
+    async fn files(
+        &self,
+        session_id: &str,
+        query: &ah_rest_api_contract::ListSessionFilesQuery,
+    ) -> DaemonDiffAnswer {
+        RunningSessions.files(session_id, query).await
+    }
+    async fn file_metadata(
+        &self,
+        session_id: &str,
+        path: &str,
+        query: &ah_rest_api_contract::SessionFileQuery,
+    ) -> DaemonDiffAnswer {
+        RunningSessions.file_metadata(session_id, path, query).await
+    }
+    async fn file_content(
+        &self,
+        session_id: &str,
+        path: &str,
+        query: &ah_rest_api_contract::SessionFileQuery,
+    ) -> DaemonDiffAnswer {
+        RunningSessions.file_content(session_id, path, query).await
+    }
+    async fn file_diff(
+        &self,
+        session_id: &str,
+        path: &str,
+        query: &ah_rest_api_contract::SessionFileDiffQuery,
+    ) -> DaemonDiffAnswer {
+        RunningSessions.file_diff(session_id, path, query).await
+    }
+    async fn subscribe_pty(
+        &self,
+        session_id: &str,
+    ) -> Result<
+        (
+            Vec<TaskManagerMessage>,
+            tokio::sync::broadcast::Receiver<TaskManagerMessage>,
+        ),
+        String,
+    > {
+        RunningSessions.subscribe_pty(session_id).await
+    }
+    async fn inject_bytes(&self, _session_id: &str, _bytes: &[u8]) {}
+    async fn inject_resize(&self, _session_id: &str, _cols: u16, _rows: u16) {}
+    async fn delete_session(&self, session_id: &str) -> Result<(), String> {
+        if self.fail_once.lock().unwrap().remove(session_id) {
+            return Err("the store is briefly unavailable".to_string());
+        }
+        self.deleted.lock().unwrap().push(session_id.to_string());
+        Ok(())
+    }
+}
+
+/// NI-M7 item 6 (`specs/Session-Activity-States.md` § How an execution
+/// ends, decision 6; `specs/REST-Service/API.md` `GET /api/v1/daemon-channel`,
+/// `sessionDeleted`): a session whose upload ended, deleted on a real hub,
+/// is deleted on its origin through the reverse stream, and the origin's
+/// answer acknowledges it, so the hub forgets it. A deletion the hub recorded
+/// for a session this daemon never sent it is acknowledged without deleting
+/// anything: the hub may delete only what it was given.
+#[tokio::test(flavor = "current_thread")]
+async fn test_ni_m7_6_a_hub_deletion_reaches_the_origin_over_the_reverse_stream() {
+    let log = TestLog::new("ni-m7-6-reverse-stream");
+    let daemon_dir = tempfile::tempdir().unwrap();
+    let hub_dir = tempfile::tempdir().unwrap();
+    let hub = RealHub::start(hub_dir.path()).await;
+    let session = "s-ended-then-deleted";
+    {
+        // A deletion of a session this daemon never held, recorded while the
+        // daemon was away.
+        let org = ah_local_db::TenantContext::default().org_id().as_str().to_string();
+        let mut tx = hub.db.begin_tenant_tx(&org).await.unwrap();
+        ah_local_db::DirectSessionDeletions::record(tx.as_mut(), &org, "s-never-here", "device-a")
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    write_events(daemon_dir.path(), session, 3);
+    let pool = pool_for(Some(&hub.url));
+    let sessions = Arc::new(DeletingSessions::new(SessionStatus::Completed));
+    let upstream = DirectUpstream::start(
+        pool.clone(),
+        daemon_dir.path().to_path_buf(),
+        "device-a".to_string(),
+        sessions.clone(),
+        fast_config(),
+    );
+    assert!(wait_until(Duration::from_secs(10), || !pool.status().is_empty()).await);
+    upstream.session_started(session);
+    upstream.session_disconnected(session);
+    let finished = wait_until(Duration::from_secs(20), || {
+        read_outbox(daemon_dir.path(), session, "hub").is_some_and(|outbox| outbox.finalized)
+    })
+    .await;
+    assert!(finished, "premise: the upload ended\n{}", log.contents());
+    let never_here_settled = async {
+        for _ in 0..200 {
+            if hub.unacknowledged("device-a").await.is_empty() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        false
+    }
+    .await;
+    assert!(
+        never_here_settled,
+        "a deletion of a session the daemon never held is acknowledged on its stream: {:?}\n{}",
+        hub.unacknowledged("device-a").await,
+        log.contents()
+    );
+
+    hub.delete(session).await;
+    let deleted = wait_until(Duration::from_secs(10), || {
+        sessions.deleted().contains(&session.to_string())
+    })
+    .await;
+    assert!(
+        deleted,
+        "the origin deletes its copy: {:?}\n{}",
+        sessions.deleted(),
+        log.contents()
+    );
+    let mut acknowledged = false;
+    for _ in 0..200 {
+        if hub.unacknowledged("device-a").await.is_empty() {
+            acknowledged = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        acknowledged,
+        "the hub forgets an acknowledged deletion: {:?}\n{}",
+        hub.unacknowledged("device-a").await,
+        log.contents()
+    );
+    assert_eq!(
+        sessions.deleted(),
+        vec![session.to_string()],
+        "only the session sent to that hub is deleted here"
+    );
+    upstream.shutdown();
+    pool.shutdown();
+}
+
+/// NI-M7 item 6: a deletion the origin fails to apply is not acknowledged,
+/// and the hub sends it again on the origin's next stream (here, after the
+/// daemon restarts), where it is applied and acknowledged.
+#[tokio::test(flavor = "current_thread")]
+async fn test_ni_m7_6_a_deletion_the_origin_failed_is_sent_on_its_next_stream() {
+    let log = TestLog::new("ni-m7-6-retry");
+    let daemon_dir = tempfile::tempdir().unwrap();
+    let hub_dir = tempfile::tempdir().unwrap();
+    let hub = RealHub::start(hub_dir.path()).await;
+    let session = "s-delete-fails-once";
+    write_events(daemon_dir.path(), session, 2);
+    let pool = pool_for(Some(&hub.url));
+    let sessions = Arc::new(DeletingSessions::new(SessionStatus::Completed));
+    sessions.fail_once.lock().unwrap().insert(session.to_string());
+    let start = || {
+        DirectUpstream::start(
+            pool.clone(),
+            daemon_dir.path().to_path_buf(),
+            "device-a".to_string(),
+            sessions.clone(),
+            fast_config(),
+        )
+    };
+    let upstream = start();
+    assert!(wait_until(Duration::from_secs(10), || !pool.status().is_empty()).await);
+    upstream.session_started(session);
+    upstream.session_disconnected(session);
+    assert!(
+        wait_until(Duration::from_secs(20), || {
+            read_outbox(daemon_dir.path(), session, "hub").is_some_and(|outbox| outbox.finalized)
+        })
+        .await,
+        "premise: the upload ended\n{}",
+        log.contents()
+    );
+
+    hub.delete(session).await;
+    // The failed attempt leaves the deletion with the hub.
+    assert!(
+        wait_until(Duration::from_secs(10), || sessions
+            .fail_once
+            .lock()
+            .unwrap()
+            .is_empty())
+        .await,
+        "premise: the daemon was asked\n{}",
+        log.contents()
+    );
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        hub.unacknowledged("device-a").await,
+        vec![session.to_string()],
+        "a failed deletion is not acknowledged\n{}",
+        log.contents()
+    );
+    assert!(sessions.deleted().is_empty());
+
+    upstream.shutdown();
+    let upstream = start();
+    let deleted = wait_until(Duration::from_secs(20), || {
+        sessions.deleted().contains(&session.to_string())
+    })
+    .await;
+    assert!(
+        deleted,
+        "the next stream carries it again\n{}",
+        log.contents()
+    );
+    let mut acknowledged = false;
+    for _ in 0..200 {
+        if hub.unacknowledged("device-a").await.is_empty() {
+            acknowledged = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(acknowledged, "then acknowledged\n{}", log.contents());
+    upstream.shutdown();
+    pool.shutdown();
+}
+
+/// NI-M7 item 6: a session this machine no longer holds (its recording
+/// carries the deletion marker a local deletion leaves) is not uploaded to
+/// any server again: the origin does not forward a deletion, it stops
+/// uploading (decision 6).
+#[tokio::test(flavor = "current_thread")]
+async fn test_ni_m7_6_a_session_deleted_here_is_not_uploaded_anywhere() {
+    let log = TestLog::new("ni-m7-6-not-uploaded");
+    let daemon_dir = tempfile::tempdir().unwrap();
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let url = start_recording_server(bodies.clone()).await;
+    let session = "s-deleted-here";
+    write_events(daemon_dir.path(), session, 2);
+    std::fs::write(
+        daemon_dir.path().join(session).join("deleted.json"),
+        r#"{"deleted_at":"2026-11-14T00:00:00Z","reason":null}"#,
+    )
+    .unwrap();
+    let pool = pool_for(Some(&url));
+    let upstream = DirectUpstream::start(
+        pool.clone(),
+        daemon_dir.path().to_path_buf(),
+        "device-a".to_string(),
+        Arc::new(RunningSessions),
+        fast_config(),
+    );
+    assert!(wait_until(Duration::from_secs(10), || !pool.status().is_empty()).await);
+    upstream.session_started(session);
+    let settled = wait_until(Duration::from_secs(10), || {
+        read_outbox(daemon_dir.path(), session, "hub").is_some_and(|o| o.abandoned.is_some())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let registrations = bodies.lock().unwrap().len();
+    assert_eq!(
+        registrations,
+        0,
+        "a deleted session is not registered\n{}",
+        log.contents()
+    );
+    assert!(
+        settled,
+        "its upload is settled, saying why: {:?}\n{}",
+        read_outbox(daemon_dir.path(), session, "hub"),
+        log.contents()
+    );
+    upstream.shutdown();
+    pool.shutdown();
+}
+
+/// NI-M7 item 6: a bare `410` (one without the `session_deleted` code, as a
+/// proxy or a server that is not an Agent Harbor one may answer) ends the
+/// upload as a refusal and deletes nothing on this machine: only the hub's
+/// own deletion answer may delete the origin's copy.
+#[tokio::test(flavor = "current_thread")]
+async fn test_ni_m7_6_a_bare_410_deletes_nothing_here() {
+    let log = TestLog::new("ni-m7-6-bare-410");
+    let tmp = tempfile::tempdir().unwrap();
+    let counts = Arc::new(Counts::default());
+    let url = start_server(StatusCode::GONE, counts.clone()).await;
+    let pool = pool_for(Some(&url));
+    let sessions = Arc::new(DeletingSessions::new(SessionStatus::Running));
+    let upstream = DirectUpstream::start(
+        pool.clone(),
+        tmp.path().to_path_buf(),
+        "device-a".to_string(),
+        sessions.clone(),
+        DirectUpstreamConfig {
+            reverse_stream: false,
+            ..fast_config()
+        },
+    );
+    write_events(tmp.path(), "s-bare-410", 2);
+    assert!(wait_until(Duration::from_secs(10), || !pool.status().is_empty()).await);
+    upstream.session_started("s-bare-410");
+    let settled = wait_until(Duration::from_secs(20), || {
+        read_outbox(tmp.path(), "s-bare-410", "hub").is_some_and(|o| o.abandoned.is_some())
+    })
+    .await;
+    assert!(
+        settled,
+        "premise: the append was answered 410 and the upload ended\n{}",
+        log.contents()
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        sessions.deleted().is_empty(),
+        "a bare 410 deletes nothing here: {:?}\n{}",
+        sessions.deleted(),
+        log.contents()
+    );
+    upstream.shutdown();
+    pool.shutdown();
+}
+
 /// Whether the hub's store holds a row for `session_id`.
 async fn hub_row_exists(db: &ah_local_db::Database, session_id: &str) -> bool {
     ah_local_db::SessionStore::for_database(db, &ah_local_db::TenantContext::default())
@@ -2424,47 +2871,26 @@ async fn a_session_deleted_on_the_hub_is_not_replicated_again() {
     let log = TestLog::new("deleted-on-the-hub");
     let daemon_dir = tempfile::tempdir().unwrap();
     let hub_dir = tempfile::tempdir().unwrap();
-    // The hub as `ah server start` builds it (its store, its recordings
-    // directory and the AHR writer the recording routes write through), with
-    // no task executor: nothing here runs on the hub.
-    let config = ah_rest_server::ServerConfig {
-        bind_addr: "127.0.0.1:0".parse().unwrap(),
-        database_path: hub_dir.path().join("hub.sqlite").to_string_lossy().to_string(),
-        recordings_dir: Some(hub_dir.path().join("recordings")),
-        acp: ah_rest_server::config::AcpConfig {
-            enabled: false,
-            bind_addr: "127.0.0.1:0".parse().unwrap(),
-            ..ah_rest_server::config::AcpConfig::default()
-        },
-        ..ah_rest_server::ServerConfig::default()
-    };
-    let (state, _hub_tasks) =
-        ah_rest_server::dependencies::DefaultServerDependencies::new_read_only(config.clone())
-            .await
-            .expect("the hub's state")
-            .into_state_with_abort_handles();
-    let db = state.db.clone();
-    let bound = Box::pin(ah_rest_server::Server::with_state(config, state))
-        .await
-        .expect("the hub")
-        .bind()
-        .await
-        .expect("bind the hub");
-    let hub = format!("http://{}", bound.local_addr());
-    let hub_task = tokio::spawn(async move {
-        let _ = bound.serve().await;
-    });
+    let real_hub = RealHub::start(hub_dir.path()).await;
+    let hub = real_hub.url.clone();
+    let db = real_hub.db.clone();
     let http = reqwest::Client::new();
     let session = "s-deleted-on-hub";
 
     write_events(daemon_dir.path(), session, 3);
     let pool = pool_for(Some(&hub));
+    // The reverse stream is off, so the hub can reach the daemon only by its
+    // `410`: what the daemon deletes here, it learnt from that answer.
+    let sessions = Arc::new(DeletingSessions::new(SessionStatus::Running));
     let upstream = DirectUpstream::start(
         pool.clone(),
         daemon_dir.path().to_path_buf(),
         "device-a".to_string(),
-        Arc::new(RunningSessions),
-        fast_config(),
+        sessions.clone(),
+        DirectUpstreamConfig {
+            reverse_stream: false,
+            ..fast_config()
+        },
     );
     assert!(wait_until(Duration::from_secs(10), || !pool.status().is_empty()).await);
     upstream.session_started(session);
@@ -2540,6 +2966,12 @@ async fn a_session_deleted_on_the_hub_is_not_replicated_again() {
         outbox.abandoned.as_deref().is_some_and(|reason| reason.contains("deleted")),
         "the daemon stopped replicating it, saying why: {report}"
     );
+    // NI-M7 item 6: and it deleted its own copy.
+    assert_eq!(
+        sessions.deleted(),
+        vec![session.to_string()],
+        "the 410 deletes the origin's copy: {report}"
+    );
     assert_eq!(detail.status(), reqwest::StatusCode::NOT_FOUND, "{report}");
     assert!(!listed.to_string().contains(session), "{report}");
 
@@ -2595,5 +3027,4 @@ async fn a_session_deleted_on_the_hub_is_not_replicated_again() {
     assert!(!hub_row_exists(&db, session).await, "{report}");
     upstream.shutdown();
     pool.shutdown();
-    hub_task.abort();
 }

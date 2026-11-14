@@ -1492,7 +1492,7 @@ pub fn continued_native_session(agent: AgentSoftware, args: &[String]) -> Option
 fn refused_as_invalid_request(error: &crate::llm_proxy_client::RemoteProxyClientError) -> bool {
     matches!(
         error,
-        crate::llm_proxy_client::RemoteProxyClientError::ProxyRefused { status: 400, code }
+        crate::llm_proxy_client::RemoteProxyClientError::ProxyRefused { status: 400, code, .. }
             if code == INVALID_CAPTURE_SESSION_REQUEST_CODE
     )
 }
@@ -3137,6 +3137,7 @@ mod tests {
         let refused = |code: &str| RemoteProxyClientError::ProxyRefused {
             status: 502,
             code: code.to_string(),
+            message: None,
         };
         assert!(falls_back_when_unserved(&refused(NO_ACCOUNT_CODE)));
         for code in [
@@ -3910,6 +3911,7 @@ mod tests {
         let refused = |status: u16, code: &str| RemoteProxyClientError::ProxyRefused {
             status,
             code: code.to_string(),
+            message: None,
         };
         assert!(refused_as_invalid_request(&refused(
             400,

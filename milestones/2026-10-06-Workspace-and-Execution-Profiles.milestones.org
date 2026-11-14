@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: WA3 (full workspace baselines and parked-repo session views) is next; it needs only WA2. WA5b waits for GW2, GW8, EP5 and EP11 to deliver their callers, which then admit through =ah_rest_server::admission= with pinned revisions (a trigger binding becomes a ledger binding like =schedule:<id>= and =conversation:<channel-id>=). WA6 needs WA1 and WA4 and can proceed in parallel. WA2b still waits for the upstream reprobuild-pm commands, must pass the WA2 conformance suite unchanged (=ah-materializer-conformance=), reports each repository's =track= as its repo fragment's =branch=, and makes the server plan through the materializer a workspace names. Open follow-ups recorded as issues: the channel store's update under concurrent writes (=issues/2026-10-16-a-channel-update-fails-with-busy-snapshot-under-concurrent-writes.org=), the ACP agent a cancelled session left running (issue =2026-10-17-a-cancelled-sessions-acp-agent-keeps-running=, fixed in =77196a6b3a=, retired: the ACP client retires its agent's process group when it is told to terminate) and the shared e2e harnesses whose =test-model= sessions =mock-agent= fails at startup (=issues/2026-10-17-mock-agent-rejects-set-model-so-test-model-harnesses-fail-at-startup.org=). WA3 owns wiring server-side preparation through the confined preparer with the admitted contract's credential release and closure (its last deliverable; no server path calls =resolve= or =materialize= yet).
-  :last_updated: 2026-10-17
-  :current_milestone: WA3
+  :next_steps: WA3 is in progress (2026-11-14, nixos-ci-bare-003). Its session-view half is landed: the workspace starting-point descriptor (=ah_domain_types::workspace_starting_point=) and the =ah-session-view= store (baselines, copy-on-write instances, parking, verification, publication, cleanup, abort points, the =selection_isolation= decision and the Git layouts). Remaining: the server-side preparation deliverable (in progress, not landed); running the two root-gated ZFS tests (=sudo zfs mount zfs_root/AH_test_zfs/test_dataset=, =just start-ah-fs-snapshots-daemon=) and the parked-directory path-class test (agentharborfs-fuse, served by that daemon) here and on macOS/Windows; and a decision on =test_preparation_abort_points_absent_from_release_builds=, which compiles the abort-point module alone instead of a release build of the preparer. WA5b waits for GW2, GW8, EP5 and EP11 to deliver their callers, which then admit through =ah_rest_server::admission= with pinned revisions (a trigger binding becomes a ledger binding like =schedule:<id>= and =conversation:<channel-id>=). WA6 needs WA1 and WA4 and can proceed in parallel. WA2b still waits for the upstream reprobuild-pm commands, must pass the WA2 conformance suite unchanged (=ah-materializer-conformance=), reports each repository's =track= as its repo fragment's =branch=, and makes the server plan through the materializer a workspace names. Open follow-ups recorded as issues: the channel store's update under concurrent writes (=issues/2026-10-16-a-channel-update-fails-with-busy-snapshot-under-concurrent-writes.org=), the ACP agent a cancelled session left running (issue =2026-10-17-a-cancelled-sessions-acp-agent-keeps-running=, fixed in =77196a6b3a=, retired: the ACP client retires its agent's process group when it is told to terminate) and the shared e2e harnesses whose =test-model= sessions =mock-agent= fails at startup (=issues/2026-10-17-mock-agent-rejects-set-model-so-test-model-harnesses-fail-at-startup.org=).
+  :last_updated: 2026-11-14
+  :current_milestone: WA3 (in progress; server-side preparation and the root-gated ZFS and path-class runs remain)
   :executive_summary: Enrolled workspace identity and sources, project materializers with tracked branches and confined fetches, execution profiles with intersected grants, immutable revisions and a pure preview; one admission path for every existing caller (conversation dispatch included) persists each launch's execution contract before dispatch, re-checks its grants at dispatch and enforces binding-level budgets.
   :END:
 
@@ -419,14 +419,41 @@
    extends the existing three-platform path-class test, which CI runs on Linux,
    macOS and Windows.
 
+   *2026-11-14 (nixos-ci-bare-003).* No WA3 test skips as a pass any more: the
+   session-sandbox tests fail when the host cannot create the sandbox's
+   namespaces (=require_sandbox=), the two real-ZFS tests fail when the ZFS
+   test dataset or this checkout's snapshots daemon is missing, and the
+   parked-directory path-class test fails when its provider is unavailable.
+   They are not gated into a separate nextest group, as the real-ZFS =ah-cli=
+   tests are not: the normal test task runs them, and they fail where the
+   environment is not provisioned. *Remaining:* run
+   =e2e_wa3_two_subsets_from_one_baseline=, the ZFS control of
+   =e2e_wa3_fallback_without_cow_reports_slower_path= and
+   =test_parked_directory_is_hidden_on_every_platform= once
+   =zfs_root/AH_test_zfs/test_dataset= is mounted and
+   =just start-ah-fs-snapshots-daemon= runs (both need root), and the
+   path-class test on macOS and Windows.
+
+   *Hand-over.* 2026-11-14: the first nixos-ci-bare-003 driver session was
+   OOM-killed at 01:52 EET; the second session inherited the uncommitted WA3
+   work (both halves), landed the session-view half in =c14887cd6b=, and
+   continues the server-preparation half.
+
 *** Deliverables
-    - [ ] Starting-point descriptor for a workspace: source revision, commit map, closure, materializer/version, build recipe, platform/toolchain; cache keys include the tenant.
-    - [ ] Session instance as a copy-on-write clone of the baseline; excluded repos renamed into =<session-root>/.ah-parked/=; parking directory added to the session's hidden paths (=SessionSandboxConfig::hidden_paths=; =FilesystemPolicy.hidden_paths= in the Sandbox Spec). Parking, verification and publication complete before the first sandboxed command starts.
-    - [ ] Fallback for providers without copy-on-write clones: materialize only the selected closure, and report the slower path.
-    - [ ] =selection_isolation= recorded per session: =enforced= on hosted executors, whose hidden paths also cover the baseline, snapshot directories and the excluded repos' clones-cache directories; =focus= on developer machines. =enforced= needs a sandbox backend whose path-class cell in the Sandbox Spec's capability matrix is measured (the =local= backends today); =devcontainer= and =vm= refuse it until SBP-M4 measures them.
-    - [ ] Per-tenant clones cache on hosted executors; both supported Git layouts (absolute alternates, legacy =.repo/=); refuse other layouts.
-    - [ ] Cleanup removes instances and baselines only when no active session references them, and never prunes, moves or deletes the clones cache or a =.repo/= object store.
-    - [ ] Test-only abort points in preparation, compiled out of release builds.
+    - [X] Starting-point descriptor for a workspace: source revision, commit map, closure, materializer/version, build recipe, platform/toolchain; cache keys include the tenant.
+      =WorkspaceStartingPointDescriptor= with =cache_key()= (=wsp1-= + SHA-256 of the canonical JSON of the derivation version, tenant and =DescriptorKeyInputs=; incidental paths in =IncidentalPaths=, never hashed) in [[file:../crates/ah-domain-types/src/workspace_starting_point.rs][workspace_starting_point.rs]].
+    - [X] Session instance as a copy-on-write clone of the baseline; excluded repos renamed into =<session-root>/.ah-parked/=; parking directory added to the session's hidden paths (=SessionSandboxConfig::hidden_paths=; =FilesystemPolicy.hidden_paths= in the Sandbox Spec). Parking, verification and publication complete before the first sandboxed command starts.
+      =SessionViewStore::publish_baseline= / =prepare= / =prepare_and_launch= in [[file:../crates/ah-session-view/src/view.rs][ah-session-view view.rs]]: instance recorded =preparing= with its planned provider handle before the clone, parked with =park_repository_at=, verified (each selected =HEAD=, each excluded parked), published by an atomic record rewrite; =PublishedSessionView::launch_first_command= is the only way to the first command. Production provider =ZfsDaemonProvider= (owned snapshot + owned clone through the snapshots daemon, [[file:../crates/ah-session-view/src/provider.rs][provider.rs]]).
+    - [X] Fallback for providers without copy-on-write clones: materialize only the selected closure, and report the slower path.
+      A store without a =CowProvider= hands only the selected repositories to the request's =ClosureMaterializer= into =fallback/<instance>/= and records =PreparationPath::Fallback { reason }=.
+    - [X] =selection_isolation= recorded per session: =enforced= on hosted executors, whose hidden paths also cover the baseline, snapshot directories and the excluded repos' clones-cache directories; =focus= on developer machines. =enforced= needs a sandbox backend whose path-class cell in the Sandbox Spec's capability matrix is measured (the =local= backends today); =devcontainer= and =vm= refuse it until SBP-M4 measures them.
+      =decide_selection_isolation= ([[file:../crates/ah-session-view/src/isolation.rs][isolation.rs]]) over =ah_domain_types::sandbox::path_class_cell= (the matrix row); hosted hidden paths add the baseline, the provider's private copies (=.zfs/snapshot=, the instances directory), fallback instances and the excluded repositories' shared Git stores. SBP-M3 is not needed (recorded under SBP-M3).
+    - [X] Per-tenant clones cache on hosted executors; both supported Git layouts (absolute alternates, legacy =.repo/=); refuse other layouts.
+      =classify_repository= and =TenantClonesCache= ([[file:../crates/ah-session-view/src/layout.rs][layout.rs]]); self-contained repositories (plain Git materializer output) are also supported (spec amended).
+    - [X] Cleanup removes instances and baselines only when no active session references them, and never prunes, moves or deletes the clones cache or a =.repo/= object store.
+      =SessionViewStore::cleanup(retire)=: ended and crashed (=preparing=, lock free) instances destroyed through the provider; a retired baseline is released only when no published or preparing instance references it.
+    - [X] Test-only abort points in preparation, compiled out of release builds.
+      [[file:../crates/ah-session-view/src/abort_points.rs][abort_points.rs]] (=cloned=, =parked=, =verified=; =#[cfg(debug_assertions)]=, std-only so the guard test compiles it with =rustc=).
     - [ ] Server-side preparation materializes through the confined preparer WA5 built, under the session's admitted contract: =PreparerOptions::credentials= is the contract's materialization credential release (=CredentialRelease=), =resolve_scoped= gets the contract's closure as its =ResolveScope=, and =fetch_isolation= stays =Sandbox= (only the interactive =ah workspace materialize= may run unconfined). No server path calls =resolve= or =materialize= yet: the server plans purely from recorded snapshots, so until this lands the confinement, the broker and the scoping are exercised only by =ah workspace materialize= and the WA5 tests.
 
 *** Verification
@@ -437,46 +464,67 @@
       negative_control: The same session with the reference released prepares both repositories.
     - test_name: e2e_wa3_two_subsets_from_one_baseline
       description: Real ZFS or Btrfs provider. Two sessions with different selections derive from one baseline; selected repos keep warm build artifacts (incremental build performs no rebuild); the baseline is checksum-identical afterwards.
-      status: pending
+      file: crates/ah-session-view/tests/wa3_session_views_e2e.rs
+      status: pending (not run 2026-11-14: the ZFS test dataset is not mounted on nixos-ci-bare-003 and this checkout's snapshots daemon is not running; the test now FAILS (exit 100), never skips, naming =sudo zfs mount zfs_root/AH_test_zfs/test_dataset= / =just start-ah-fs-snapshots-daemon=. It uses the production =ZfsDaemonProvider= through the worktree's own daemon (=ah_domain_types::test_harness::isolated_snapshots_socket=, the machine-wide socket refused), a run-unique baseline id, and ends by asserting no =ah_wa3_<baseline>= dataset or snapshot is left and no =@ah_snapshot_branch=/=@ah_wa3_= snapshot appeared outside the test dataset (=HostSnapshots=, ported from =crates/ah-cli/tests/common/host_zfs_isolation.rs=))
+      evidence: The same scenario on the copy stand-in (=wa3_two_subsets_logic_on_copy_stand_in=, same file) passes: warm outputs present, every selected repository up to date, one build line each, baseline checksum unchanged.
       vacuity_guard: The baseline build is asserted to have produced artifacts before deriving.
     - test_name: e2e_wa3_crash_before_publish_discards_instance
       description: Kills preparation at each abort point; no session root is ever published from a partial instance, and the next attempt succeeds from the baseline.
-      status: pending
+      file: crates/ah-session-view/tests/wa3_session_views_e2e.rs
+      status: passing 2026-11-14
+      evidence: Each of the three stages kills the re-executed test binary with SIGABRT; no record is published, cleanup removes exactly the crashed instance, the retry clones once more and publishes; baseline checksum unchanged.
       allowed_mocks: Abort points are test-only hooks that inject process death at deterministic stages, which a real crash cannot reach reproducibly.
     - test_name: e2e_wa3_hosted_selection_hides_every_copy
       description: Hosted-mode session probes parked repos through direct paths, symlinks, Git alternates, =/proc/self/root=, the baseline path, snapshot directories and the clones cache; all are unreadable. Git works in the selected repos.
-      status: pending
+      file: crates/ah-session-view/tests/wa3_session_views_e2e.rs
+      status: passing 2026-11-14 (clone step by the copy stand-in, justified in the file header)
+      evidence: 14 probes (original, parked, listing, output, two symlinks, two =/proc/self/root= paths, baseline, baseline output, snapshot store, cache HEAD and objects, an alternates entry added by the session) are all denied in =enforced=; the focus control reads the baseline, store, cache and alternates and finds the excluded marker.
       negative_control: The same probes in a =focus=-mode session read the developer checkout and cache, and the session reports =selection_isolation = "focus"=.
     - test_name: test_parked_directory_is_hidden_on_every_platform
       description: Extends =crates/ah-cli/tests/sandbox_path_classes.rs= with a parking directory inside the writable workspace; unreadable and unlistable on Linux, macOS and Windows.
-      status: pending
+      file: crates/ah-cli/tests/sandbox_path_classes.rs
+      status: pending (not run 2026-11-14: needs =ah sandbox --fs-snapshots agentharborfs-fuse=, served by this checkout's snapshots daemon, which is not running on nixos-ci-bare-003; not yet run on macOS or Windows (CI). The test now fails rather than records a skip when the provider is unavailable (=require_provider=); the file's other eight path-class tests keep their skip. The Linux session-sandbox behaviour it pins is covered by =e2e_wa3_hosted_selection_hides_every_copy=)
     - test_name: test_enforced_selection_refused_on_unmeasured_backend
       description: A hosted session that needs =selection_isolation = "enforced"= on the =devcontainer= or =vm= backend is refused before preparation, with a diagnostic naming the backend and the unmeasured path-class cell.
-      status: pending
+      file: crates/ah-session-view/tests/wa3_session_views_e2e.rs
+      status: passing 2026-11-14
+      evidence: =devcontainer= and =vm= refused with =EnforcedIsolationUnavailable= naming the backend and the path-class cell, zero clones, no record; Linux =local= reports =enforced=.
       negative_control: The same session on Linux =local= is admitted and reports =enforced=.
     - test_name: e2e_wa3_parking_completes_before_first_sandboxed_command
       description: Real Linux sandbox. A long-running probe, started as the session's first sandboxed command, checks at start and again after preparation reports done that no excluded repository is readable at its original path or under =.ah-parked/=. Order matters because hidden paths are applied by path when each sandboxed command starts, and a path absent at that moment is skipped (=hide_carrying()=). Renaming children of the session root leaves the root's device/inode pin intact, so pins cannot detect a late rename.
-      status: pending
+      file: crates/ah-session-view/tests/wa3_session_views_e2e.rs
+      status: passing 2026-11-14
+      evidence: Falsifying mutation demonstrated 2026-11-13 and again 2026-11-14: skipping parking in =prepare= (and its check in =verify_instance=) and parking after =launch_first_command= made the probe read =lib= and =tools= at their original paths at start and under the uncovered =.ah-parked/= afterwards; the test went red. On 2026-11-14 the mutation was red only with a pause (1.5 s) between the launch and the renames: parked at once, the renames won the race against the sandbox applying its hidden paths, so =.ah-parked/= existed when it was hidden and the test stayed green. That ordering hides correctly; the test detects a late rename that lands after the sandboxed command has started, which is the hazard.
       vacuity_guard: The probe reads files of a selected repository.
       falsifying_mutation: Launching the first command before the renames leaves the excluded repository readable, first at its original path and then in the uncovered parking directory, which turns the test red.
     - test_name: e2e_wa3_fallback_without_cow_reports_slower_path
       description: On a provider without same-filesystem copy-on-write clones, only the selected closure is materialized into a fresh directory, no excluded repository is ever copied, and the session reports the fallback path.
-      status: pending
+      file: crates/ah-session-view/tests/wa3_session_views_e2e.rs
+      status: pending (fallback half passing; ZFS negative control not run 2026-11-14: the test as a whole fails, exit 100, until the ZFS test dataset is mounted and this checkout's snapshots daemon runs; the control prepares a real-ZFS session through the production provider and asserts =PreparationPath::Clone { provider: "zfs" }=, with the same host guard and teardown as =e2e_wa3_two_subsets_from_one_baseline=)
+      evidence: Only the selected ids reached the materializer; no file of the excluded repository (marker grep) under the fresh root.
       negative_control: A ZFS or Btrfs session reports the clone path.
     - test_name: e2e_wa3_git_layouts_prepared_or_refused
       description: Workspaces in both supported layouts (absolute alternates into the clones cache; legacy =.repo/= symlinks) prepare, and Git works in the selected repos. In hosted mode the excluded repos' =.repo/projects/<name>.git= directories are unreadable. A fixture in neither layout is refused with a diagnostic and left unmodified.
-      status: pending
+      file: crates/ah-session-view/tests/wa3_session_views_e2e.rs
+      status: passing 2026-11-14
+      evidence: Both layouts prepare with Git working in the sandbox; excluded =.repo/projects/lib.git= and =project-objects/lib.git= denied while the selected project stays readable; a =.git= file fixture is refused with its tree checksum unchanged; alternates into the cache of another tenant are refused, the own tenant cache accepted.
     - test_name: e2e_wa3_shared_object_stores_and_active_baselines_survive_cleanup
       description: Checksums the clones cache (objects, refs, borrower list) and a =.repo/= store before and after preparation, teardown and cleanup; nothing is pruned, moved or deleted. Cleanup keeps a baseline that an active session references.
-      status: pending
+      file: crates/ah-session-view/tests/wa3_session_views_e2e.rs
+      status: passing 2026-11-14
+      evidence: Cache (with a borrower list) and =.repo/= checksums unchanged after preparation, teardown and two cleanups; the referenced baseline kept, the unreferenced one released, ended instances removed.
       vacuity_guard: The same cleanup run removes an unreferenced session instance.
     - test_name: test_starting_point_cache_key_inputs
       description: Property test. Changing any semantic preparation input (source revision, commit map, closure, materializer version, build recipe, platform/toolchain) or the tenant changes the cache key; changing only incidental paths does not.
-      status: pending
+      file: crates/ah-session-view/tests/wa3_cache_key.rs
+      status: passing 2026-11-14
+      evidence: Falsifying mutation demonstrated 2026-11-13 and again 2026-11-14: hashing an empty tenant in =cache_key= turned the property red. =semantic_change_table_covers_every_keyed_field= guards the change table against new fields.
       falsifying_mutation: Dropping the tenant from the key turns the test red.
     - test_name: test_preparation_abort_points_absent_from_release_builds
       description: A release build of the preparer contains none of the abort-point hooks and ignores the control that triggers them in test builds.
-      status: pending
+      file: crates/ah-session-view/tests/wa3_abort_points_release.rs
+      status: pending (2026-11-14: the test passes, but it compiles =src/abort_points.rs= alone, not a release build of the preparer as the description designs; a release build of =ah-session-view= needs about 830 crates under the workspace's thin-LTO release profile, so whether to build it (for example as a nextest setup script) is an open decision. Making the hook unconditional (=cfg(all())= for both =cfg(debug_assertions)=) turned it red on 2026-11-14.)
+      evidence: Module build (=rustc -C opt-level=3 -C debug-assertions=off= of =src/abort_points.rs=) contains no control name and survives every stage; the test build (negative control) contains it and dies with SIGABRT at each stage.
       negative_control: A test build stops at the requested abort point.
 
 *** Modules to Study & Entry Points

@@ -6,11 +6,25 @@
 //! This module implements the validation rules specified in
 //! `specs/Milestones-Files.md` (also applied to legacy `.status.org`
 //! and `.plan.org` files).
+//!
+//! Document structure — title, top-level sections, the `* Document` and
+//! `* Introduction` drawers, milestone status and subsections, prohibited
+//! sections — is not Rust code: it is declared in
+//! `ah-lib/specs/milestones-file.schema.toml` and evaluated by the oq engine
+//! (`oq_core`), so an `--ah-lib-overlay` can change it without a rebuild. The
+//! rules here are the Agent Harbor policy the schema does not express: the
+//! `#+PROPERTY:` prohibition with its literal-example exemption, Verification
+//! entries (pointer forms, uniqueness, `--check-tests`), Key Source Files paths
+//! (`--check-paths`) and the issue-file rule set.
 
 use super::parser::{StatusFile, VerificationEntry};
+use anyhow::Context;
 use regex::Regex;
 use std::collections::HashSet;
 use std::path::Path;
+
+/// The ah-lib asset that declares the milestone-file structure.
+pub const MILESTONES_SCHEMA_ASSET: &str = "specs/milestones-file.schema.toml";
 
 /// Result of linting a status file.
 #[derive(Debug, Default)]
@@ -24,6 +38,9 @@ pub struct LintResult {
 pub struct LintError {
     pub message: String,
     pub line: Option<usize>,
+    /// The declarative schema rule that reported it; `None` for rules
+    /// implemented in this module.
+    pub rule_id: Option<String>,
 }
 
 /// A lint warning (informational, doesn't cause failure).
@@ -31,6 +48,9 @@ pub struct LintError {
 pub struct LintWarning {
     pub message: String,
     pub line: Option<usize>,
+    /// The declarative schema rule that reported it; `None` for rules
+    /// implemented in this module.
+    pub rule_id: Option<String>,
 }
 
 impl LintResult {
@@ -38,6 +58,7 @@ impl LintResult {
         self.errors.push(LintError {
             message: message.into(),
             line,
+            rule_id: None,
         });
     }
 
@@ -45,42 +66,60 @@ impl LintResult {
         self.warnings.push(LintWarning {
             message: message.into(),
             line,
+            rule_id: None,
         });
+    }
+
+    /// Record one diagnostic of a declarative (oq) schema under its severity.
+    pub(crate) fn push_schema_diagnostic(&mut self, diagnostic: oq_core::Diagnostic) {
+        let oq_core::Diagnostic {
+            rule_id,
+            severity,
+            line,
+            message,
+        } = diagnostic;
+        match severity {
+            oq_core::Severity::Error => self.errors.push(LintError {
+                message,
+                line,
+                rule_id: Some(rule_id),
+            }),
+            oq_core::Severity::Warning => self.warnings.push(LintWarning {
+                message,
+                line,
+                rule_id: Some(rule_id),
+            }),
+        }
     }
 }
 
+/// Compile the milestone-file schema (the text of [`MILESTONES_SCHEMA_ASSET`]
+/// as resolved through ah-lib). A malformed schema is a configuration error.
+pub fn load_milestones_schema(schema_toml: &str) -> anyhow::Result<oq_core::Schema> {
+    oq_core::Schema::from_toml(schema_toml)
+        .with_context(|| format!("invalid ah-lib {MILESTONES_SCHEMA_ASSET}"))
+}
+
 /// Run all lint rules on a status file.
+///
+/// `Err` means the schema could not be evaluated (a configuration fault in an
+/// overlay), never that the document was judged.
 pub fn lint(
     file: &StatusFile,
     file_path: &Path,
     check_tests: bool,
     check_paths: bool,
-) -> LintResult {
+    schema: &oq_core::Schema,
+) -> anyhow::Result<LintResult> {
     let mut result = LintResult::default();
 
     // Get repository root (parent of the file's directory structure)
     let repo_root = find_repo_root(file_path);
 
-    // Rule: Must have #+TITLE
-    check_title(file, &mut result);
-
-    // Rule: No #+PROPERTY: syntax allowed (must use :PROPERTIES: blocks)
-    check_no_inline_properties(file, &mut result);
-
-    // Rule: Required top-level sections
-    check_required_sections(file, &mut result);
-
-    // Rule: Document section has required properties
-    check_document_properties(file, &mut result);
-
-    // Rule: Introduction section has required properties
-    check_introduction_properties(file, &mut result);
-
-    // Rule: Milestone structure
-    check_milestones(file, &mut result);
-
-    // Rule: No prohibited sections
-    check_no_prohibited_sections(file, &mut result);
+    // Rules: title, required sections, Document/Introduction properties,
+    // milestone structure and prohibited sections (declarative schema), with
+    // the `#+PROPERTY:` prohibition reported after the title rules.
+    check_structure(file, schema, &mut result)?;
 
     // Rule: Verification entries
     check_verification_entries(file, &mut result, check_tests, repo_root.as_deref());
@@ -90,7 +129,35 @@ pub fn lint(
         check_file_paths(file, &mut result, repo_root.as_deref());
     }
 
-    result
+    Ok(result)
+}
+
+/// Evaluate the declarative milestone-file schema and the `#+PROPERTY:` rule.
+///
+/// Diagnostics keep the order `ah lint` has always printed: the title rules,
+/// then the `#+PROPERTY:` prohibition, then the schema's remaining rules in
+/// declaration order (`ah-lib/specs/Milestones-Files.md` § "Declarative
+/// Org-Document Schema & oq"). The title rules are recognised by their
+/// `title.` rule-ID prefix, which is part of that section's contract.
+fn check_structure(
+    file: &StatusFile,
+    schema: &oq_core::Schema,
+    result: &mut LintResult,
+) -> anyhow::Result<()> {
+    let validation = schema
+        .validate(&file.source)
+        .with_context(|| format!("evaluating ah-lib {MILESTONES_SCHEMA_ASSET}"))?;
+    let (title, rest): (Vec<_>, Vec<_>) = validation
+        .diagnostics
+        .into_iter()
+        .partition(|diagnostic| diagnostic.rule_id.starts_with("title."));
+    title
+        .into_iter()
+        .for_each(|diagnostic| result.push_schema_diagnostic(diagnostic));
+    check_no_inline_properties(file, result);
+    rest.into_iter()
+        .for_each(|diagnostic| result.push_schema_diagnostic(diagnostic));
+    Ok(())
 }
 
 /// Run *only* the Key Source Files path-existence rule.
@@ -117,27 +184,6 @@ fn find_repo_root(file_path: &Path) -> Option<std::path::PathBuf> {
     }
 }
 
-fn check_title(file: &StatusFile, result: &mut LintResult) {
-    if file.title.is_none() {
-        result.error("Missing #+TITLE", Some(1));
-    } else if let Some(ref title) = file.title {
-        // `.milestones.org` titles end with "Milestones", `.plan.org` with
-        // "Plan", legacy `.status.org` with "Status". Split wiki detail
-        // pages use the milestone heading itself as the title.
-        let ok = ["Milestones", "Plan", "Status"].iter().any(|s| title.ends_with(s))
-            || is_split_detail_page(file);
-        if !ok {
-            result.warning(
-                format!(
-                    "Title '{}' should end with 'Milestones', 'Plan', or 'Status'",
-                    title
-                ),
-                file.title_line,
-            );
-        }
-    }
-}
-
 fn check_no_inline_properties(file: &StatusFile, result: &mut LintResult) {
     for prop in &file.inline_properties {
         result.error(
@@ -147,264 +193,6 @@ fn check_no_inline_properties(file: &StatusFile, result: &mut LintResult) {
             ),
             Some(prop.line),
         );
-    }
-}
-
-fn check_required_sections(file: &StatusFile, result: &mut LintResult) {
-    if is_split_detail_page(file) {
-        if !has_any_section(
-            file,
-            &["Split Milestone Page", "Milestone Page", "Document"],
-        ) {
-            result.error(
-                "Missing required split-page metadata section: * Split Milestone Page",
-                None,
-            );
-        }
-        if file.find_section("Milestone Content").is_none() {
-            result.error("Missing required section: * Milestone Content", None);
-        }
-        return;
-    }
-
-    let required = ["Document", "Introduction"];
-
-    for section_name in required {
-        if file.find_section(section_name).is_none() {
-            result.error(
-                format!("Missing required section: * {}", section_name),
-                None,
-            );
-        }
-    }
-
-    if !has_any_section(file, &["Milestones", "Milestone Index", "Milestone Groups"]) {
-        result.error(
-            "Missing required section: * Milestones, * Milestone Index, or * Milestone Groups",
-            None,
-        );
-    }
-}
-
-fn check_document_properties(file: &StatusFile, result: &mut LintResult) {
-    if is_split_detail_page(file) && file.find_section("Document").is_none() {
-        return;
-    }
-
-    if let Some(doc) = file.find_section("Document") {
-        let required_props = ["next_steps", "last_updated", "current_milestone"];
-
-        for prop in required_props {
-            if !doc.properties.contains_key(prop) {
-                result.error(
-                    format!("Document section missing required property: :{}: ", prop),
-                    Some(doc.line),
-                );
-            }
-        }
-
-        // Validate last_updated format
-        if let Some(prop) = doc.properties.get("last_updated") {
-            let date_re = Regex::new(r"^\d{4}-\d{2}-\d{2}$").unwrap();
-            if !date_re.is_match(&prop.value) {
-                result.error(
-                    format!("Invalid date format '{}', expected YYYY-MM-DD", prop.value),
-                    Some(prop.line),
-                );
-            }
-        }
-
-        // Validate current_milestone format. Accepts phase-letter milestone
-        // IDs (M0, F.13, S.2, A.1, E.4, M0b) with an optional workflow prefix
-        // such as `IP-M1`.
-        if let Some(prop) = doc.properties.get("current_milestone") {
-            // Only the leading token is significant; a trailing annotation
-            // such as "M7 (completed)" is allowed.
-            let token = prop.value.split_whitespace().next().unwrap_or("");
-            let milestone_re =
-                Regex::new(r"^([A-Z]+-)?[A-Z][A-Za-z0-9_.]*\d[A-Za-z0-9_.]*$").unwrap();
-            if !milestone_re.is_match(token) {
-                result.error(
-                    format!(
-                        "Invalid milestone format '{}', expected an ID like M0, F.13, S.2, or IP-M1",
-                        prop.value
-                    ),
-                    Some(prop.line),
-                );
-            }
-        }
-    }
-}
-
-fn check_introduction_properties(file: &StatusFile, result: &mut LintResult) {
-    if is_split_detail_page(file) && file.find_section("Introduction").is_none() {
-        return;
-    }
-
-    if let Some(intro) = file.find_section("Introduction") {
-        let required_props = ["initiative_goals", "related_specs"];
-
-        for prop in required_props {
-            if !intro.properties.contains_key(prop) {
-                result.error(
-                    format!(
-                        "Introduction section missing required property: :{}: ",
-                        prop
-                    ),
-                    Some(intro.line),
-                );
-            }
-        }
-    }
-}
-
-fn check_milestones(file: &StatusFile, result: &mut LintResult) {
-    let milestones = match executable_milestone_section(file) {
-        Some(m) => m,
-        None => return,
-    };
-
-    // Accepts phase-letter milestone IDs with an optional workflow prefix:
-    // `M0:`, `M8B:`, `F.13:`, `S.2:`, `A.1:`, `E.4:`, `M0.a1:`,
-    // `M0b:`, `IP-M1:`, etc.
-    let milestone_re =
-        Regex::new(r"^([A-Z]+-)?[A-Z][A-Za-z0-9_.]*\d[A-Za-z0-9_.]*:\s*.+$").unwrap();
-
-    for milestone in &milestones.subsections {
-        // Check milestone title format
-        if !milestone_re.is_match(&milestone.title) {
-            result.warning(
-                format!(
-                    "Milestone title '{}' should match an ID like 'M0: <Name>' or 'F.13: <Name>'",
-                    milestone.title
-                ),
-                Some(milestone.line),
-            );
-        }
-
-        // Check required :status: property
-        if !milestone.properties.contains_key("status") {
-            result.error(
-                format!("Milestone '{}' missing :status: property", milestone.title),
-                Some(milestone.line),
-            );
-        } else if let Some(prop) = milestone.properties.get("status") {
-            // Canonical milestone statuses plus the accepted `done` alias
-            // (≡ completed). Truly ad-hoc values are rejected so files get
-            // normalized to the canonical vocabulary.
-            //
-            // `superseded` is terminal like `completed`/`blocked` — see
-            // `ah-lib/specs/Milestones-Files.md` §"Terminal statuses". It is
-            // absent from every INCOMPLETE_MILESTONE_STATUSES list in the
-            // toolchain, so it is excluded from default work selection without
-            // any further change: a retired product path must never be handed
-            // back to `ah implement`.
-            let valid_statuses = [
-                "planned",
-                "in_progress",
-                "partially_completed",
-                "completed",
-                "blocked",
-                "superseded",
-                "done",
-            ];
-            if !valid_statuses.contains(&prop.value.as_str()) {
-                result.error(
-                    format!(
-                        "Invalid milestone status '{}', must be one of: {}",
-                        prop.value,
-                        valid_statuses.join(", ")
-                    ),
-                    Some(prop.line),
-                );
-            }
-        }
-
-        if is_wiki_stub(milestone) {
-            continue;
-        }
-
-        // Check required subsections
-        let subsection_titles: HashSet<_> =
-            milestone.subsections.iter().map(|s| s.title.as_str()).collect();
-
-        let required_subsections = ["Deliverables", "Verification"];
-        for subsection in required_subsections {
-            if !subsection_titles.contains(subsection) {
-                result.error(
-                    format!(
-                        "Milestone '{}' missing required subsection: *** {}",
-                        milestone.title, subsection
-                    ),
-                    Some(milestone.line),
-                );
-            }
-        }
-
-        // Check for disallowed subsections. The spec's core set plus the
-        // additional sections in established use across milestone files
-        // (Goal/Current Reality framing, scope notes, references, etc.).
-        // Matched by prefix so parenthetical qualifiers are accepted
-        // (e.g. "Verification (E.3)", "Out of scope (later milestones)",
-        // "Deferred work (closed by S.4 follow-on)").
-        let allowed_subsection_prefixes = [
-            "Spec Changes",
-            "Deliverables",
-            "Verification",
-            "Implementation Details",
-            "Implementation Notes",
-            "Key Source Files",
-            "Modules to Study",
-            "Outstanding Tasks",
-            "Goal",
-            "Current Reality",
-            "Out of scope",
-            "References",
-            "Notes",
-            "Follow-up Tasks",
-            "Deferred work",
-            "Deferred",
-            "Deviations",
-            "Manual steps required",
-            "Required Test Roots",
-            "Supplementary verification",
-        ];
-        for subsection in &milestone.subsections {
-            let title = subsection.title.as_str();
-            if !allowed_subsection_prefixes.iter().any(|p| title.starts_with(p)) {
-                result.warning(
-                    format!(
-                        "Unexpected subsection '{}' in milestone '{}'",
-                        subsection.title, milestone.title
-                    ),
-                    Some(subsection.line),
-                );
-            }
-        }
-    }
-}
-
-fn check_no_prohibited_sections(file: &StatusFile, result: &mut LintResult) {
-    let prohibited = [
-        "Overview",
-        "Approach",
-        "Timeline",
-        "Dependencies",
-        "Future Work",
-    ];
-
-    for section in &file.sections {
-        for prohibited_name in prohibited {
-            if section.title.starts_with(prohibited_name) {
-                result.error(
-                    format!(
-                        "Prohibited section '{}' found - see Status-Files.md for allowed sections",
-                        section.title
-                    ),
-                    Some(section.line),
-                );
-            }
-        }
     }
 }
 
@@ -1227,21 +1015,9 @@ fn check_file_paths(file: &StatusFile, result: &mut LintResult, repo_root: Optio
     }
 }
 
-fn is_split_detail_page(file: &StatusFile) -> bool {
-    file.find_section("Milestone Content").is_some()
-}
-
-fn has_any_section(file: &StatusFile, names: &[&str]) -> bool {
-    names.iter().any(|name| file.find_section(name).is_some())
-}
-
 fn executable_milestone_section(file: &StatusFile) -> Option<&super::parser::Section> {
     file.find_section("Milestones")
         .or_else(|| file.find_section("Milestone Content"))
-}
-
-fn is_wiki_stub(section: &super::parser::Section) -> bool {
-    section.properties.contains_key("milestone_file")
 }
 
 // ---------------------------------------------------------------------------
@@ -2093,14 +1869,96 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    /// The shipped milestone-file schema, resolved the way `ah lint` resolves
+    /// it without an overlay.
+    fn shipped_schema() -> oq_core::Schema {
+        let text = ah_lib_loader::AhLib::embedded()
+            .load_path(MILESTONES_SCHEMA_ASSET)
+            .expect("the shipped milestone-file schema resolves");
+        load_milestones_schema(&text).expect("the shipped milestone-file schema compiles")
+    }
+
     fn lint_content(content: &str) -> LintResult {
         let file = StatusFile::parse(content, &PathBuf::from("test.status.org")).unwrap();
-        lint(&file, &PathBuf::from("test.status.org"), false, false)
+        lint(
+            &file,
+            &PathBuf::from("test.status.org"),
+            false,
+            false,
+            &shipped_schema(),
+        )
+        .unwrap()
     }
 
     fn lint_content_with_tests(content: &str) -> LintResult {
         let file = StatusFile::parse(content, &PathBuf::from("test.status.org")).unwrap();
-        lint(&file, &PathBuf::from("test.status.org"), true, false)
+        lint(
+            &file,
+            &PathBuf::from("test.status.org"),
+            true,
+            false,
+            &shipped_schema(),
+        )
+        .unwrap()
+    }
+
+    /// FM1: the schema-backed lint reproduces the pre-oq lint suite exactly.
+    ///
+    /// `legacy-diagnostics.json` was written by the hand-written rule functions
+    /// (`check_title` … `check_no_prohibited_sections`, plus the unchanged
+    /// `#+PROPERTY:` and Verification rules) before they were removed, over
+    /// inline, wiki-root, split-page and refinement-ledger fixtures, each in an
+    /// LF and a CRLF variant. Every error and warning — rule ID, line and
+    /// message — must come back in the same order from the declarative schema.
+    ///
+    /// @tag milestones-lint
+    /// @tag unit
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_milestone_lint_reproduces_the_legacy_baseline() {
+        let dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/milestone-lint-parity");
+        let baseline: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join("legacy-diagnostics.json")).unwrap(),
+        )
+        .unwrap();
+        let schema = shipped_schema();
+        let as_json = |rule_id: &Option<String>, line: Option<usize>, message: &str| serde_json::json!({"rule_id": rule_id, "line": line, "message": message});
+        let mut checked = 0;
+        let mut diagnostics = 0;
+        for (key, expected) in baseline.as_object().unwrap() {
+            let (name, variant) = key.split_once('#').unwrap_or((key.as_str(), ""));
+            let path = dir.join(name);
+            let mut content = std::fs::read_to_string(&path).unwrap();
+            if variant == "crlf" {
+                content = content.replace('\n', "\r\n");
+            }
+            let file = StatusFile::parse(&content, &path).unwrap();
+            let result = lint(&file, &path, false, false, &schema).unwrap();
+            let errors: Vec<_> =
+                result.errors.iter().map(|e| as_json(&e.rule_id, e.line, &e.message)).collect();
+            let warnings: Vec<_> = result
+                .warnings
+                .iter()
+                .map(|w| as_json(&w.rule_id, w.line, &w.message))
+                .collect();
+            assert_eq!(
+                serde_json::Value::from(errors),
+                expected["errors"],
+                "{key} errors"
+            );
+            assert_eq!(
+                serde_json::Value::from(warnings),
+                expected["warnings"],
+                "{key} warnings"
+            );
+            diagnostics += result.errors.len() + result.warnings.len();
+            checked += 1;
+        }
+        // Vacuity guard: twelve fixtures in two line-ending variants, with
+        // diagnostics from every schema rule and the Rust-side rules.
+        assert_eq!(checked, 24);
+        assert_eq!(diagnostics, 104);
     }
 
     /// Verifies that linter reports missing #+TITLE error.
@@ -2315,6 +2173,58 @@ mod tests {
 "#;
         let result = lint_content(content);
         assert!(result.errors.iter().any(|e| e.message.contains("Invalid date format")));
+    }
+
+    /// The optional `* Document` `:manager:` property names the campaign
+    /// manager as `@<alias>` (`ah-lib/specs/Milestones-Files.md` "Mandatory
+    /// Properties"). One document, one mutated value per case: a well-formed
+    /// alias, an empty value and an absent key are accepted; a bare name and
+    /// a multi-token value are each rejected with exactly one
+    /// `document.manager` diagnostic on the property's line.
+    ///
+    /// @tag milestones-lint
+    /// @tag unit
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_document_manager_alias_is_validated() {
+        let with_manager = |line: &str| {
+            format!(
+                "#+TITLE: Test Milestones\n\n* Document\n  :PROPERTIES:\n  :next_steps: x\n  \
+                 :last_updated: 2026-11-14\n  :current_milestone: M0\n{line}  :END:\n\n\
+                 * Introduction\n  :PROPERTIES:\n  :initiative_goals: x\n  :related_specs: x\n  \
+                 :END:\n\n* Milestones\n"
+            )
+        };
+        for accepted in ["  :manager: @fm-mgr\n", "  :manager:\n", ""] {
+            let result = lint_content(&with_manager(accepted));
+            assert!(
+                result.errors.is_empty() && result.warnings.is_empty(),
+                "{accepted:?}: {:?} {:?}",
+                result.errors,
+                result.warnings
+            );
+        }
+        for (value, line) in [("fm-mgr", 8), ("@fm-mgr @other", 8)] {
+            let result = lint_content(&with_manager(&format!("  :manager: {value}\n")));
+            let found: Vec<_> = result
+                .errors
+                .iter()
+                .map(|e| (e.rule_id.as_deref(), e.line, e.message.as_str()))
+                .collect();
+            let message = format!(
+                "Invalid :manager: alias '{value}', expected @<alias> such as @fleet-manager or @<plan-slug>"
+            );
+            assert_eq!(
+                found,
+                [(Some("document.manager"), Some(line), message.as_str())],
+                "{value:?}"
+            );
+            assert!(
+                result.warnings.is_empty(),
+                "{value:?}: {:?}",
+                result.warnings
+            );
+        }
     }
 
     /// Verifies that linter rejects invalid milestone status values.
@@ -2902,7 +2812,7 @@ describe('the reviewer roster', () => {
         let lint_in_repo = |content: &str| {
             let path = repo.path().join("test.milestones.org");
             let file = StatusFile::parse(content, &path).unwrap();
-            lint(&file, &path, true, false)
+            lint(&file, &path, true, false, &shipped_schema()).unwrap()
         };
 
         let good = lint_in_repo(&doc("crates/sandbox-core/tests/egress_allowlist_e2e.rs"));
@@ -3037,7 +2947,7 @@ describe('the reviewer roster', () => {
         let lint_in_repo = |content: &str| {
             let path = repo.path().join("test.milestones.org");
             let file = StatusFile::parse(content, &path).unwrap();
-            lint(&file, &path, true, false)
+            lint(&file, &path, true, false, &shipped_schema()).unwrap()
         };
 
         for pointer in [

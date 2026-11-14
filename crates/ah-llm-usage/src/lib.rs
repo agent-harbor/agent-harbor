@@ -121,6 +121,10 @@ pub struct CapturedUsage<'a> {
     /// When its response's first usage event arrived, ns since the Unix
     /// epoch (0: unknown).
     pub first_usage_at_ns: u64,
+    /// The context window the request ran with, which the holder decided
+    /// (`ah_llm_cost::occupancy::effective_context_window`); `None` or 0 when
+    /// it did not say.
+    pub context_window_tokens: Option<u64>,
 }
 
 /// The record's request id: the provider's, else one the capture derives
@@ -173,6 +177,7 @@ pub fn usage_event(captured: &CapturedUsage<'_>, source: UsageSource) -> Session
         completed_at_ms,
         timestamp: completed_at_ms / 1_000,
         first_usage_at_ms: captured.first_usage_at_ns / 1_000_000,
+        context_window_tokens: captured.context_window_tokens.filter(|tokens| *tokens > 0),
     }
 }
 
@@ -482,6 +487,7 @@ mod tests {
                 started_at_ns: 1_000_000_000,
                 completed_at_ns: 3_500_000_000,
                 first_usage_at_ns: 2_250_000_000,
+                context_window_tokens: None,
             },
             UsageSource::LocalProxy,
         );

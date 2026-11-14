@@ -339,6 +339,105 @@ fn resolve_location_value(value: &str) -> Option<PathBuf> {
     }
 }
 
+/// The environment variable naming the **managed** configuration file
+/// (`specs/Configuration.md` §"The managed layer").
+pub const MANAGED_CONFIG_ENV: &str = "AH_MANAGED_CONFIG";
+
+/// The directory, beside the system file, that holds one managed file per
+/// account (`<system dir>/users/<account>.toml`).
+pub const MANAGED_CONFIG_DIR: &str = "users";
+
+/// Where the managed layer was resolved from, for `ah config --explain`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManagedConfigSource {
+    /// The [`MANAGED_CONFIG_ENV`] environment variable.
+    EnvVar,
+    /// The per-account file beside the system file.
+    PerAccountDefault,
+}
+
+impl std::fmt::Display for ManagedConfigSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::EnvVar => f.write_str(MANAGED_CONFIG_ENV),
+            Self::PerAccountDefault => f.write_str("the per-account file beside the system file"),
+        }
+    }
+}
+
+/// The **managed** configuration file of the invoking account, when one can be
+/// named (`specs/Configuration.md` §"The managed layer").
+///
+/// The managed layer is a read-only file a deployment tool writes for one OS
+/// account (NixOS for a named user, Home Manager for its own user), loaded
+/// between the system and the user layers. It exists so that such a tool never
+/// has to own the user file, which `ah config set`, `ah servers add` and
+/// onboarding write.
+///
+/// 1. [`MANAGED_CONFIG_ENV`], when set and non-empty, names the file. It must
+///    be absolute; a relative value is rejected (warned about once) and no
+///    managed layer is loaded, rather than reading a file relative to whatever
+///    directory the process happened to start in.
+/// 2. Otherwise the file is `<directory of system_path>/users/<account>.toml`
+///    (`/etc/agent-harbor/users/<account>.toml` on Linux), keyed by the
+///    invoking account's login name. Deriving it from `system_path` keeps a
+///    test that points the system file into a temporary tree away from the
+///    machine's real per-account files. An account name that could escape the
+///    directory (a path separator, `.`/`..`) names no file.
+///
+/// The file not existing is the ordinary case; the loader treats it like an
+/// absent user file.
+pub fn managed_config_path(system_path: &Path) -> Option<PathBuf> {
+    managed_config_path_with_source(system_path).map(|(path, _)| path)
+}
+
+/// [`managed_config_path`] with the source it came from, for `--explain`.
+pub fn managed_config_path_with_source(
+    system_path: &Path,
+) -> Option<(PathBuf, ManagedConfigSource)> {
+    if let Some(value) = std::env::var_os(MANAGED_CONFIG_ENV).filter(|value| !value.is_empty()) {
+        let path = PathBuf::from(value);
+        if path.is_absolute() {
+            return Some((path, ManagedConfigSource::EnvVar));
+        }
+        warn_rejected_managed_path_once(&path);
+        return None;
+    }
+    let account = whoami::username().ok()?;
+    if !is_safe_account_file_stem(&account) {
+        return None;
+    }
+    let dir = system_path.parent()?;
+    Some((
+        dir.join(MANAGED_CONFIG_DIR).join(format!("{account}.toml")),
+        ManagedConfigSource::PerAccountDefault,
+    ))
+}
+
+/// Whether `account` can name a file inside the managed directory without
+/// leaving it.
+fn is_safe_account_file_stem(account: &str) -> bool {
+    !account.is_empty()
+        && account != "."
+        && account != ".."
+        && !account.contains(['/', '\\', '\0', ':'])
+}
+
+/// Report a relative [`MANAGED_CONFIG_ENV`] once per process, on standard
+/// error for the reason [`warn_rejected_location_once`] gives.
+fn warn_rejected_managed_path_once(path: &Path) {
+    use std::io::Write as _;
+    static REPORTED: std::sync::Once = std::sync::Once::new();
+    REPORTED.call_once(|| {
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "warning: {MANAGED_CONFIG_ENV} = \"{}\" is not an absolute path; no managed \
+             configuration layer is loaded",
+            path.display()
+        );
+    });
+}
+
 /// Read the top-level `user-config-location` key out of the system file, if the
 /// file exists, parses, and carries the key as a string. Independent of schema
 /// validation: resolution must happen before any layer is loaded.

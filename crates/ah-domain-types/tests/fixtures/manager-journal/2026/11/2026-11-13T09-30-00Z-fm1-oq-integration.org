@@ -1,0 +1,10 @@
+* FM1 oq integration landed for review
+:PROPERTIES:
+:SCOPE: campaign
+:CAMPAIGN: fleet-and-campaign-manager
+:REPOS: agent-harbor, oq
+:REFS: milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org (FM1), specs/Manager-Agent.md#fm-areq26, oq@fb039741
+:END:
+The FM1 Rust lint now evaluates ah-lib/specs/milestones-file.schema.toml
+through oq-core; see milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org (FM1).
+Review is pending at agent-harbor@fm-campaign.

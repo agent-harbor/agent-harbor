@@ -96,8 +96,33 @@ export function classifyListFailure(error: unknown): StaleReason {
   return 'unknown';
 }
 
-/** The sentence the sidebar shows for a stale list. */
-export function staleMessage(reason: StaleReason): string {
+/** The longest server-supplied reason the sidebar repeats. */
+const MAX_SERVER_DETAIL = 500;
+
+/**
+ * The `detail` of a 5xx problem document (RFC 9457), made safe to show: control
+ * characters become spaces, whitespace collapses, and an overlong text is cut.
+ * `undefined` when the error carries no usable detail.
+ */
+function serverDetail(error: unknown): string | undefined {
+  if (!(error instanceof ApiClientError) || error.status < 500) return undefined;
+  const detail = (error.apiError as { detail?: unknown } | undefined)?.detail;
+  if (typeof detail !== 'string') return undefined;
+  const text = detail
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (text === '') return undefined;
+  return text.length > MAX_SERVER_DETAIL ? `${text.slice(0, MAX_SERVER_DETAIL)}…` : text;
+}
+
+/**
+ * The sentence the sidebar shows for a stale list. A server that answered with
+ * a reason (a 503 saying the Keychain must be approved, say) is quoted rather
+ * than reported as not answering: the reason is the operator's next step.
+ */
+export function staleMessage(reason: StaleReason, error?: unknown): string {
   switch (reason) {
     case 'rate_limited':
       return 'Too many requests. Showing the last list.';
@@ -109,8 +134,12 @@ export function staleMessage(reason: StaleReason): string {
       return 'Not allowed to refresh this list. Showing the last list.';
     case 'network':
       return 'Offline. Showing the last list.';
-    case 'server':
-      return 'The server did not answer. Showing the last list.';
+    case 'server': {
+      const detail = serverDetail(error);
+      return detail
+        ? `The server says: ${detail} Showing the last list.`
+        : 'The server did not answer. Showing the last list.';
+    }
     default:
       return 'Could not refresh. Showing the last list.';
   }

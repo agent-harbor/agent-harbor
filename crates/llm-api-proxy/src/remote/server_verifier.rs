@@ -431,6 +431,70 @@ impl super::usage_feed::UsagePoster for ServerClient {
     }
 }
 
+/// The remote proxy's context-breakdown asks (`specs/LLM-Request-Capture.md`
+/// LRC-AREQ4): the proxy long-polls `GET /api/v1/llm-proxy/context-requests`
+/// with its service token and answers each ask on `POST
+/// /api/v1/llm-proxy/context-requests/{id}`; the server takes both only with
+/// the `llm-usage:write` scope, and answers `404`/`405` when it predates the
+/// route.
+impl crate::context_breakdown::hub::ContextAskSource for ServerClient {
+    fn poll(
+        &self,
+        wait_secs: u64,
+    ) -> BoxFuture<'_, anyhow::Result<crate::context_breakdown::hub::PollOutcome>> {
+        use crate::context_breakdown::hub::PollOutcome;
+        use anyhow::Context as _;
+        Box::pin(async move {
+            let mut url = self.url(ah_rest_api_contract::LLM_PROXY_CONTEXT_REQUESTS_PATH);
+            url.query_pairs_mut().append_pair("wait", &wait_secs.to_string());
+            let response = self
+                .http
+                .get(url)
+                .header(reqwest::header::AUTHORIZATION, self.service_token.bearer())
+                // The server holds the request for `wait_secs`: the client's own
+                // timeout must outlast it.
+                .timeout(Duration::from_secs(wait_secs.saturating_add(15)))
+                .send()
+                .await
+                .context("poll the Agent Harbor server for context breakdown asks")?;
+            let status = response.status();
+            match status.as_u16() {
+                200 => {
+                    let asks = response
+                        .json::<ah_rest_api_contract::LlmProxyContextRequests>()
+                        .await
+                        .context("the context breakdown asks are malformed")?;
+                    Ok(PollOutcome::Requests(asks.requests))
+                }
+                401 | 403 => Ok(PollOutcome::Refused(status.as_u16())),
+                404 | 405 => Ok(PollOutcome::Unsupported(status.as_u16())),
+                other => {
+                    anyhow::bail!("the server answered HTTP {other} to a context breakdown poll")
+                }
+            }
+        })
+    }
+
+    fn answer<'a>(
+        &'a self,
+        id: &'a str,
+        answer: &'a ah_rest_api_contract::LlmProxyContextAnswer,
+    ) -> BoxFuture<'a, anyhow::Result<u16>> {
+        use anyhow::Context as _;
+        Box::pin(async move {
+            let response = self
+                .http
+                .post(self.url(&ah_rest_api_contract::llm_proxy_context_answer_path(id)))
+                .header(reqwest::header::AUTHORIZATION, self.service_token.bearer())
+                .json(answer)
+                .send()
+                .await
+                .context("post a context breakdown answer to the Agent Harbor server")?;
+            Ok(response.status().as_u16())
+        })
+    }
+}
+
 /// Parse an introspection answer. A JSON object whose `active` is `false`
 /// is the server's answer that the token is not active whatever its other
 /// fields hold: a `reason` this proxy does not know (a newer server) is

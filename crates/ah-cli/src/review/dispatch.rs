@@ -228,7 +228,17 @@ fn resolve(
     validate_reviewers(&reviewers)?;
     validate_review_configuration(common)?;
     validate_review_loop_mode(common.loop_mode)?;
-    launcher_for_agent(common.agent)?;
+    let launcher = launcher_for_agent(common.agent)?;
+    // `--account` as `ah accounts list` prints it (`<agent>:<name>`) or bare,
+    // checked against the agent every reviewer's launcher runs (`ah codex
+    // --cloud` for a cloud variant runs codex), here, before a detached
+    // launch registers a session: each reviewer's launcher would otherwise
+    // refuse a label of another agent's account on its own, after the review
+    // was under way.
+    if let Some(account) = &common.account {
+        let launched = launcher.subcommand.parse().unwrap_or(common.agent);
+        crate::agent::account_resolution::launch_account_name(account, launched)?;
+    }
     let subject = review_subject(request.mode, request.target.as_deref(), &request.paths)?;
     if subject.is_empty_changeset() {
         return Ok(None);

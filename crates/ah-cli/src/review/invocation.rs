@@ -283,7 +283,10 @@ pub(crate) async fn resolve_per_reviewer_accounts(
     // Rule 1: explicit --account pins every reviewer — if the reviewed
     // repositories permit it.
     if let Some(account) = common.account.as_ref() {
-        if let Some(policy) = repo_policy.filter(|policy| !policy.permits_token(account)) {
+        // A label (checked in `dispatch::resolve`, before the run starts) is
+        // matched by policy in its canonical spelling.
+        let token = crate::agent::account_resolution::LaunchAccount::parse(account)?.lookup_key();
+        if let Some(policy) = repo_policy.filter(|policy| !policy.permits_token(&token)) {
             anyhow::bail!(
                 "{}: --account {account} is not permitted by the reviewed repositories [{}]; \
                  permitted accounts: [{}]",
