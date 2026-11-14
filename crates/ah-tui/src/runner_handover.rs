@@ -935,6 +935,10 @@ struct TreeMember {
 #[derive(Debug)]
 pub struct SuccessorTree {
     root: u32,
+    /// The root's start time, when the root is not this process's child
+    /// ([`Self::for_unit`]): its pid is then looked at only while it still
+    /// names that process.
+    root_start: Option<u64>,
     members: Vec<TreeMember>,
     ticks: u32,
 }
@@ -947,8 +951,19 @@ impl SuccessorTree {
     pub fn new(root: u32) -> Self {
         Self {
             root,
+            root_start: None,
             members: Vec::new(),
             ticks: 0,
+        }
+    }
+
+    /// The tree of a runner that is a unit of its own. Its main process is the
+    /// user manager's child, reaped as soon as it exits, so its pid may name
+    /// another process later: the children of that one are not the runner's.
+    pub fn for_unit(unit: &UnitSuccessor) -> Self {
+        Self {
+            root_start: Some(unit.start_ticks),
+            ..Self::new(unit.pid)
         }
     }
 
@@ -963,7 +978,13 @@ impl SuccessorTree {
     /// Add the processes now descending from the runner, or from a member
     /// already seen (the agent's own children outlive a runner that was killed).
     pub fn refresh(&mut self) {
-        let mut roots: Vec<u32> = vec![self.root];
+        let mut roots: Vec<u32> = Vec::new();
+        if self
+            .root_start
+            .is_none_or(|start| process_start_ticks(self.root) == Some(start))
+        {
+            roots.push(self.root);
+        }
         roots.extend(self.members.iter().map(|member| member.pid));
         for found in descendants_of(&roots) {
             if !self
@@ -1094,27 +1115,194 @@ pub enum StopEnd {
 #[cfg(unix)] // Used only by the Unix stop paths.
 const KILL_VERIFY: Duration = Duration::from_secs(3);
 
+/// A runner started as a transient user service of its own (`record/
+/// upgrade_stop.rs`, `spawn_successor`), identified so that what the old runner
+/// signals is that unit and nothing else.
+///
+/// The unit's main process is the user manager's child, and the manager reaps
+/// it as soon as it exits, so its pid can be handed to another process at once
+/// (unlike a child of this runner, which stays a zombie until this runner
+/// reaps it). The pid never stands for the runner alone: it is paired with the
+/// process's start time, and signals go to the unit, by name, through the user
+/// manager.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnitSuccessor {
+    /// The unit's name, without `.service`.
+    pub unit: String,
+    /// Its main process when it started.
+    pub pid: u32,
+    /// That process's start time (`/proc/<pid>/stat` field 22).
+    pub start_ticks: u64,
+    /// The unit's cgroup directory, whose `cgroup.procs` lists what is left of
+    /// it; `None` where the unit's cgroup v2 path is not known.
+    pub cgroup: Option<PathBuf>,
+}
+
+impl UnitSuccessor {
+    /// Identify the main process `pid` of `unit` just after the unit started:
+    /// `None` unless the process is alive and is in that unit's cgroup. The
+    /// cgroup is read again after the start time, so a process that ended and
+    /// whose pid was taken between the two reads is not mistaken for it.
+    pub fn observe(unit: &str, pid: u32) -> Option<Self> {
+        let cgroup = || std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok();
+        let first = unit_cgroup(&cgroup()?, unit)?;
+        let start_ticks = process_start_ticks(pid)?;
+        unit_cgroup(&cgroup()?, unit)?;
+        Some(Self {
+            unit: unit.to_string(),
+            pid,
+            start_ticks,
+            cgroup: first
+                .v2_path
+                .map(|path| Path::new("/sys/fs/cgroup").join(path.trim_start_matches('/'))),
+        })
+    }
+
+    /// Whether the unit's main process is still the one that started.
+    pub fn running(&self) -> bool {
+        process_start_ticks(self.pid) == Some(self.start_ticks)
+    }
+
+    /// Whether any process is left in the unit (its cgroup lists one). A unit
+    /// whose cgroup is not known is taken to be occupied while its main
+    /// process runs.
+    #[cfg(unix)]
+    fn occupied(&self) -> bool {
+        match &self.cgroup {
+            Some(dir) => std::fs::read_to_string(dir.join("cgroup.procs"))
+                .is_ok_and(|procs| !procs.trim().is_empty()),
+            None => self.running(),
+        }
+    }
+
+    /// Send `signal` (a name `systemctl kill --signal=` takes) to the unit's
+    /// main process (`whom` = `main`) or to every process of it (`all`),
+    /// through the user manager
+    /// (<https://www.freedesktop.org/software/systemd/man/latest/systemctl.html#kill%20PATTERN%E2%80%A6>).
+    /// The manager resolves the unit's processes itself, so a pid that now
+    /// names another process is never signalled. A unit that is gone makes
+    /// `systemctl` fail, which is ignored.
+    #[cfg(unix)]
+    fn signal(&self, whom: &str, signal: &str) {
+        let _ = std::process::Command::new("systemctl")
+            .args(["--user", "kill", "--quiet"])
+            .arg(format!("--kill-whom={whom}"))
+            .arg(format!("--signal={signal}"))
+            .arg(format!("{}.service", self.unit))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+}
+
+/// Where a process is in a unit's service cgroup ([`unit_cgroup`]).
+#[derive(Debug, PartialEq, Eq)]
+struct UnitCgroup {
+    /// The cgroup v2 path (the `0::` line), when the v2 hierarchy names it.
+    v2_path: Option<String>,
+}
+
+/// Whether a `/proc/<pid>/cgroup` listing puts the process in `unit`'s
+/// service, and where; `None` when it is not in the unit.
+fn unit_cgroup(listing: &str, unit: &str) -> Option<UnitCgroup> {
+    let leaf = format!("{unit}.service");
+    let mut found = None;
+    for line in listing.lines() {
+        let mut fields = line.splitn(3, ':');
+        let (Some(id), Some(_), Some(path)) = (fields.next(), fields.next(), fields.next()) else {
+            continue;
+        };
+        if path.rsplit('/').next() != Some(leaf.as_str()) {
+            continue;
+        }
+        if id == "0" {
+            return Some(UnitCgroup {
+                v2_path: Some(path.to_string()),
+            });
+        }
+        found = Some(UnitCgroup { v2_path: None });
+    }
+    found
+}
+
+/// What the old runner signals to stop a runner it started.
+#[derive(Debug, Clone)]
+pub enum SuccessorTarget {
+    /// A `setsid` child of this runner: its process group, whose id is its
+    /// pid. The kernel does not give that number to another process while a
+    /// member of the group, or the unreaped runner, still holds it; the runner
+    /// is this process's child, so it holds it until `exited` reaps it, and
+    /// the window in which the number could name another group is the few
+    /// milliseconds between that reaping and the last signal.
+    Group(u32),
+    /// A transient user service of its own ([`UnitSuccessor`]): signalled
+    /// through the user manager, never by pid or process group.
+    Unit(UnitSuccessor),
+}
+
+#[cfg(unix)]
+impl SuccessorTarget {
+    /// Whether any process of it is left.
+    fn exists(&self) -> bool {
+        match self {
+            Self::Group(pid) => i32::try_from(*pid).is_ok_and(|group| {
+                // SAFETY: signal 0 only checks that the group can be signalled.
+                unsafe { libc::kill(-group, 0) == 0 }
+            }),
+            Self::Unit(unit) => unit.occupied(),
+        }
+    }
+
+    /// Ask the runner alone to stand down (`SIGUSR1`).
+    fn ask_to_stand_down(&self) {
+        match self {
+            Self::Group(pid) => {
+                if let Ok(runner) = i32::try_from(*pid) {
+                    // SAFETY: signals the runner this process started (the
+                    // group's leader); a runner that is gone is `ESRCH`.
+                    unsafe { libc::kill(runner, libc::SIGUSR1) };
+                }
+            }
+            Self::Unit(unit) => {
+                if unit.running() {
+                    unit.signal("main", "SIGUSR1");
+                }
+            }
+        }
+    }
+
+    /// Send `signal` (`number` for a group, `name` for a unit) to all of it.
+    fn signal_all(&self, number: i32, name: &str) {
+        match self {
+            Self::Group(pid) => {
+                if let Ok(group) = i32::try_from(*pid) {
+                    // SAFETY: the process group of the runner this process
+                    // started; a group that is gone is `ESRCH`, which is ignored.
+                    unsafe { libc::kill(-group, number) };
+                }
+            }
+            Self::Unit(unit) => unit.signal("all", name),
+        }
+    }
+}
+
 /// Kill what is left of the new runner's tree and check that it is gone:
-/// the runner's group, then every member seen ([`SuccessorTree`]), repeatedly
-/// until none runs or [`KILL_VERIFY`] has passed.
+/// the runner's group or unit, then every member seen ([`SuccessorTree`]),
+/// repeatedly until none runs or [`KILL_VERIFY`] has passed.
 #[cfg(unix)] // Called only from the Unix stop paths.
 async fn kill_and_verify(
-    group: i32,
+    target: &SuccessorTarget,
     tree: &mut SuccessorTree,
     exited: &mut impl FnMut() -> bool,
 ) -> StopEnd {
-    let group_exists = || {
-        // SAFETY: signal 0 only checks that the group can be signalled.
-        unsafe { libc::kill(-group, 0) == 0 }
-    };
     // Looked at once more while the runner may still be alive: its last
     // children are found before it is killed.
     tree.refresh();
     let started = std::time::Instant::now();
     loop {
-        if group_exists() {
-            // SAFETY: the process group of the runner this process started.
-            unsafe { libc::kill(-group, libc::SIGKILL) };
+        if target.exists() {
+            target.signal_all(libc::SIGKILL, "SIGKILL");
         }
         tree.kill_all();
         // The runner's own end is observed (and so reaped, when it is this
@@ -1122,7 +1310,7 @@ async fn kill_and_verify(
         // keeps its group "existing".
         let _ = exited();
         let left = tree.alive();
-        if left.is_empty() && !group_exists() {
+        if left.is_empty() && !target.exists() {
             return StopEnd::Gone;
         }
         if started.elapsed() >= KILL_VERIFY {
@@ -1138,46 +1326,45 @@ async fn kill_and_verify(
 /// is left of the group **and of the tree seen** ([`SuccessorTree`]: the agent
 /// is not in the group); `exited` says whether the new runner itself has ended.
 /// The group is checked as a whole: a leader that obeys `SIGTERM` does not make
-/// the members that ignore it safe to leave.
-///
-/// The group id is the runner's pid, which the kernel does not hand out again
-/// while a member of the group is alive; with no member left the signals go
-/// nowhere, and the window in which that pid could belong to another process
-/// is the few milliseconds between the runner's reaping and this call.
+/// the members that ignore it safe to leave. [`stop_successor_target`] with
+/// [`SuccessorTarget::Group`], whose doc says when the group id is safe to
+/// signal.
 pub async fn stop_successor(
     pid: u32,
+    grace: Duration,
+    exited: impl FnMut() -> bool,
+    tree: &mut SuccessorTree,
+) -> StopEnd {
+    stop_successor_target(&SuccessorTarget::Group(pid), grace, exited, tree).await
+}
+
+/// [`stop_successor`] of a runner that is a group or a unit of its own.
+pub async fn stop_successor_target(
+    target: &SuccessorTarget,
     grace: Duration,
     mut exited: impl FnMut() -> bool,
     tree: &mut SuccessorTree,
 ) -> StopEnd {
     #[cfg(unix)]
     {
-        let Ok(group) = i32::try_from(pid) else {
-            return StopEnd::Gone;
-        };
-        let group_exists = || {
-            // SAFETY: signal 0 only checks that the group can be signalled.
-            unsafe { libc::kill(-group, 0) == 0 }
-        };
         tree.refresh();
-        if !group_exists() && tree.alive().is_empty() {
+        if !target.exists() && tree.alive().is_empty() {
             return StopEnd::Gone;
         }
-        if group_exists() {
-            // SAFETY: signals the process group of the runner this process
-            // started; a group that is gone is `ESRCH`, which is ignored.
-            unsafe { libc::kill(-group, libc::SIGTERM) };
+        if target.exists() {
+            target.signal_all(libc::SIGTERM, "SIGTERM");
         }
         let started = std::time::Instant::now();
-        while (!exited() || group_exists() || !tree.alive().is_empty()) && started.elapsed() < grace
+        while (!exited() || target.exists() || !tree.alive().is_empty())
+            && started.elapsed() < grace
         {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        kill_and_verify(group, tree, &mut exited).await
+        kill_and_verify(target, tree, &mut exited).await
     }
     #[cfg(not(unix))]
     {
-        let _ = (pid, grace, &mut exited, tree);
+        let _ = (target, grace, &mut exited, tree);
         StopEnd::Gone
     }
 }
@@ -1196,36 +1383,37 @@ pub async fn stop_successor(
 pub async fn stand_down_successor(
     pid: u32,
     grace: Duration,
+    exited: impl FnMut() -> bool,
+    resumed: impl FnMut() -> bool,
+    tree: &mut SuccessorTree,
+) -> StopEnd {
+    stand_down_successor_target(&SuccessorTarget::Group(pid), grace, exited, resumed, tree).await
+}
+
+/// [`stand_down_successor`] of a runner that is a group or a unit of its own.
+pub async fn stand_down_successor_target(
+    target: &SuccessorTarget,
+    grace: Duration,
     mut exited: impl FnMut() -> bool,
     mut resumed: impl FnMut() -> bool,
     tree: &mut SuccessorTree,
 ) -> StopEnd {
     #[cfg(unix)]
     {
-        let Ok(group) = i32::try_from(pid) else {
-            return StopEnd::Gone;
-        };
-        // The runner leads its group, so its pid is the group's id.
-        let runner = group;
-        let group_exists = || {
-            // SAFETY: signal 0 only checks that the group can be signalled.
-            unsafe { libc::kill(-group, 0) == 0 }
-        };
         tree.refresh();
         if resumed() {
             return StopEnd::Resumed;
         }
-        if !group_exists() && tree.alive().is_empty() {
+        if !target.exists() && tree.alive().is_empty() {
             return StopEnd::Gone;
         }
         if !exited() {
-            // SAFETY: signals the runner this process started; a runner that is
-            // gone is `ESRCH`, which is ignored.
-            unsafe { libc::kill(runner, libc::SIGUSR1) };
+            target.ask_to_stand_down();
         }
         let started = std::time::Instant::now();
         let mut looks = 0u32;
-        while (!exited() || group_exists() || !tree.alive().is_empty()) && started.elapsed() < grace
+        while (!exited() || target.exists() || !tree.alive().is_empty())
+            && started.elapsed() < grace
         {
             if resumed() {
                 return StopEnd::Resumed;
@@ -1241,11 +1429,11 @@ pub async fn stand_down_successor(
         if resumed() {
             return StopEnd::Resumed;
         }
-        kill_and_verify(group, tree, &mut exited).await
+        kill_and_verify(target, tree, &mut exited).await
     }
     #[cfg(not(unix))]
     {
-        let _ = (pid, grace, &mut exited, &mut resumed, tree);
+        let _ = (target, grace, &mut exited, &mut resumed, tree);
         StopEnd::Gone
     }
 }

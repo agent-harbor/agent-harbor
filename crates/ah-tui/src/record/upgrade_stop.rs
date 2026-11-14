@@ -630,16 +630,17 @@ pub(super) async fn run_passthrough_upgrade_driver(mut driver: PassthroughUpgrad
 pub(super) enum StartedRunner {
     /// A `setsid` child of this runner.
     Child(ah_server::spawn::DetachedChild),
-    /// The main process of a transient user service of its own, a child of the
-    /// user manager.
-    Unit(u32),
+    /// A transient user service of its own, whose main process is the user
+    /// manager's child: known by its unit and its main process's start time,
+    /// since the manager reaps that process at once and its pid can be reused.
+    Unit(crate::runner_handover::UnitSuccessor),
 }
 
 impl StartedRunner {
     fn pid(&self) -> u32 {
         match self {
             Self::Child(child) => child.id(),
-            Self::Unit(pid) => *pid,
+            Self::Unit(unit) => unit.pid,
         }
     }
 
@@ -647,15 +648,23 @@ impl StartedRunner {
     fn running(&mut self) -> bool {
         match self {
             Self::Child(child) => matches!(child.try_wait(), Ok(None)),
-            // The user manager reaps its own child, so a pid that cannot be
-            // signalled any more has ended.
-            #[cfg(unix)]
-            Self::Unit(pid) => i32::try_from(*pid).is_ok_and(|pid| {
-                // SAFETY: signal 0 only checks that the process exists.
-                unsafe { libc::kill(pid, 0) == 0 }
-            }),
-            #[cfg(not(unix))]
-            Self::Unit(_) => false,
+            Self::Unit(unit) => unit.running(),
+        }
+    }
+
+    /// What a stop of it signals: its group, or its unit.
+    fn target(&self) -> crate::runner_handover::SuccessorTarget {
+        match self {
+            Self::Child(child) => crate::runner_handover::SuccessorTarget::Group(child.id()),
+            Self::Unit(unit) => crate::runner_handover::SuccessorTarget::Unit(unit.clone()),
+        }
+    }
+
+    /// Its tree, as the stop paths keep it.
+    fn tree(&self) -> crate::runner_handover::SuccessorTree {
+        match self {
+            Self::Child(child) => crate::runner_handover::SuccessorTree::new(child.id()),
+            Self::Unit(unit) => crate::runner_handover::SuccessorTree::for_unit(unit),
         }
     }
 }
@@ -688,14 +697,26 @@ pub(super) fn spawn_successor(
         let working_dir = std::env::current_dir()
             .context("could not read the directory the new runner starts in")?;
         let env_file = context.manifest_dir().join(format!("{unit}.env"));
-        return ah_server::spawn::spawn_in_user_unit(&ah_server::spawn::UserUnitSpawn {
+        let pid = ah_server::spawn::spawn_in_user_unit(&ah_server::spawn::UserUnitSpawn {
             unit: &unit,
             args: argv,
             log: &log,
             working_dir: &working_dir,
             env_file: &env_file,
-        })
-        .map(StartedRunner::Unit);
+        })?;
+        // A main process that is gone already, or is not in the unit, is not a
+        // runner this one can wait for: the unit is stopped, so no runner is
+        // left holding the session while a rollback starts another.
+        return match crate::runner_handover::UnitSuccessor::observe(&unit, pid) {
+            Some(started) => Ok(StartedRunner::Unit(started)),
+            None => {
+                ah_server::spawn::stop_user_unit(&unit);
+                Err(anyhow::anyhow!(
+                    "the new runner's unit `{unit}` has no running main process; its output is in {}",
+                    log.display()
+                ))
+            }
+        };
     }
     ah_server::spawn::spawn_detached_with_output(
         argv,
@@ -757,7 +778,14 @@ pub(super) async fn run_successor(
         |child: &mut Option<StartedRunner>| child.as_mut().is_some_and(StartedRunner::running);
     // What descends from the new runner, kept while it is waited on: its agent
     // is in a session of its own, not in the runner's process group.
-    let mut tree = crate::runner_handover::SuccessorTree::new(successor.pid);
+    let mut tree = child.as_ref().map_or_else(
+        || crate::runner_handover::SuccessorTree::new(successor.pid),
+        StartedRunner::tree,
+    );
+    let target = child.as_ref().map_or(
+        crate::runner_handover::SuccessorTarget::Group(successor.pid),
+        StartedRunner::target,
+    );
     let waited = crate::runner_handover::wait_resumed(
         &successor.manifest,
         &expected,
@@ -780,8 +808,8 @@ pub(super) async fn run_successor(
                 pid = successor.pid,
                 "the new runner did not confirm the resume in time; asking it to stand down"
             );
-            let ended = crate::runner_handover::stand_down_successor(
-                successor.pid,
+            let ended = crate::runner_handover::stand_down_successor_target(
+                &target,
                 crate::runner_handover::STAND_DOWN_GRACE,
                 || !running(&mut child),
                 || crate::runner_handover::successor_has_resumed(&successor.manifest, &expected),
@@ -808,8 +836,8 @@ pub(super) async fn run_successor(
         ResumeWait::SuccessorExited => {
             // The new runner started an agent in a session of its own, which
             // outlives it and holds the conversation.
-            let left = match crate::runner_handover::stop_successor(
-                successor.pid,
+            let left = match crate::runner_handover::stop_successor_target(
+                &target,
                 crate::runner_handover::SUCCESSOR_STOP_GRACE,
                 || !running(&mut child),
                 &mut tree,
@@ -906,7 +934,14 @@ pub(super) async fn roll_back(
     };
     let running =
         |child: &mut Option<StartedRunner>| child.as_mut().is_some_and(StartedRunner::running);
-    let mut tree = crate::runner_handover::SuccessorTree::new(started.pid);
+    let mut tree = child.as_ref().map_or_else(
+        || crate::runner_handover::SuccessorTree::new(started.pid),
+        StartedRunner::tree,
+    );
+    let target = child.as_ref().map_or(
+        crate::runner_handover::SuccessorTarget::Group(started.pid),
+        StartedRunner::target,
+    );
     let waited = crate::runner_handover::wait_resumed(
         &started.manifest,
         &expected,
@@ -924,8 +959,8 @@ pub(super) async fn roll_back(
             Ok(())
         }
         ResumeWait::Deadline => {
-            match crate::runner_handover::stand_down_successor(
-                started.pid,
+            match crate::runner_handover::stand_down_successor_target(
+                &target,
                 crate::runner_handover::STAND_DOWN_GRACE,
                 || !running(&mut child),
                 || crate::runner_handover::successor_has_resumed(&started.manifest, &expected),
@@ -942,8 +977,8 @@ pub(super) async fn roll_back(
             }
         }
         ResumeWait::SuccessorExited => {
-            crate::runner_handover::stop_successor(
-                started.pid,
+            crate::runner_handover::stop_successor_target(
+                &target,
                 crate::runner_handover::SUCCESSOR_STOP_GRACE,
                 || !running(&mut child),
                 &mut tree,

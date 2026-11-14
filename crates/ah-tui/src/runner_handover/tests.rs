@@ -1565,3 +1565,78 @@ async fn a_new_runner_that_confirms_during_the_grace_is_not_killed() {
     unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
     let _ = runner.wait();
 }
+
+/// A unit successor's main process is reaped by the user manager as soon as it
+/// exits, so its pid can name another process: here a process of this test,
+/// in a group of its own, stands for that other process (its start time is not
+/// the one the successor was seen with). It is not taken for the runner, and
+/// stopping the successor signals neither it nor its group: a unit is signalled
+/// through the user manager, by name (this unit name names no unit).
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_unit_successor_whose_pid_was_reused_is_not_running_and_is_not_signalled() {
+    use std::os::unix::process::CommandExt as _;
+    let mut other = std::process::Command::new("sleep")
+        .arg("30")
+        .process_group(0)
+        .spawn()
+        .expect("a process standing for the one the pid was given to");
+    let pid = other.id();
+    let start_ticks = process_start_ticks(pid).expect("its start time");
+    let successor = UnitSuccessor {
+        unit: format!("ah-runner-test-reused-pid-{pid}"),
+        pid,
+        start_ticks: start_ticks + 1,
+        cgroup: None,
+    };
+    assert!(!successor.running(), "a reused pid is not the runner");
+
+    let ended = stop_successor_target(
+        &SuccessorTarget::Unit(successor.clone()),
+        Duration::from_millis(200),
+        || true,
+        &mut SuccessorTree::for_unit(&successor),
+    )
+    .await;
+    assert_eq!(ended, StopEnd::Gone);
+    let ended = stand_down_successor_target(
+        &SuccessorTarget::Unit(successor.clone()),
+        Duration::from_millis(200),
+        || true,
+        || false,
+        &mut SuccessorTree::for_unit(&successor),
+    )
+    .await;
+    assert_eq!(ended, StopEnd::Gone);
+    assert!(
+        matches!(other.try_wait(), Ok(None)),
+        "the process the pid now names was not signalled"
+    );
+    let _ = other.kill();
+    let _ = other.wait();
+}
+
+/// A unit's main process is identified by its cgroup: only the unit's own
+/// service leaf counts, and the cgroup v2 path is kept to read what is left
+/// of the unit.
+#[test]
+fn a_unit_successor_is_known_by_its_own_service_cgroup() {
+    let v2 = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/ah-runner-s-2.service\n";
+    assert_eq!(
+        unit_cgroup(v2, "ah-runner-s-2"),
+        Some(UnitCgroup {
+            v2_path: Some(
+                "/user.slice/user-1000.slice/user@1000.service/app.slice/ah-runner-s-2.service"
+                    .to_string()
+            )
+        })
+    );
+    assert_eq!(unit_cgroup(v2, "ah-runner-s-1"), None);
+    assert_eq!(unit_cgroup(v2, "ah-runner-s"), None);
+    let v1 = "1:name=systemd:/user.slice/user@1000.service/app.slice/ah-runner-s-2.service\n";
+    assert_eq!(
+        unit_cgroup(v1, "ah-runner-s-2"),
+        Some(UnitCgroup { v2_path: None })
+    );
+    assert_eq!(unit_cgroup("", "ah-runner-s-2"), None);
+}

@@ -464,12 +464,18 @@ pub fn write_systemd_environment_file(path: &Path, env: &[(OsString, OsString)])
             path.display()
         )
     })?;
-    file.write_all(body.as_bytes()).with_context(|| {
-        format!(
-            "failed to write the runner's environment file {}",
-            path.display()
-        )
-    })
+    // A file written only in part still holds secrets: it goes on failure.
+    if let Err(error) = file.write_all(body.as_bytes()) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(error).with_context(|| {
+            format!(
+                "failed to write the runner's environment file {}",
+                path.display()
+            )
+        });
+    }
+    Ok(())
 }
 
 /// Create `path` exclusively (`O_EXCL`) with mode `0600`, so only this user can
@@ -606,9 +612,50 @@ fn user_unit_command(spawn: &UserUnitSpawn<'_>) -> Vec<OsString> {
 #[cfg(unix)]
 pub fn spawn_in_user_unit(spawn: &UserUnitSpawn<'_>) -> Result<u32> {
     write_systemd_environment_file(spawn.env_file, &user_unit_environment(std::env::vars_os()))?;
-    let started = start_user_unit(spawn);
+    let started = start_user_unit_with(spawn, &UnitTools::default());
     let _ = std::fs::remove_file(spawn.env_file);
     started
+}
+
+/// Stop the user unit `unit` (`systemctl --user stop <unit>.service`). Best
+/// effort: a unit that already ended needs no stopping.
+#[cfg(unix)]
+pub fn stop_user_unit(unit: &str) {
+    stop_user_unit_with(OsStr::new("systemctl"), unit);
+}
+
+/// [`stop_user_unit`] through `systemctl`.
+#[cfg(unix)]
+fn stop_user_unit_with(systemctl: &OsStr, unit: &str) {
+    let _ = std::process::Command::new(systemctl)
+        .args(["--user", "stop", "--quiet"])
+        .arg(format!("{unit}.service"))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+/// Off Unix no unit is ever started.
+#[cfg(not(unix))]
+pub fn stop_user_unit(_unit: &str) {}
+
+/// The programs [`spawn_in_user_unit`] runs, named so a test can stand in for
+/// them.
+#[cfg(unix)]
+struct UnitTools<'a> {
+    systemd_run: &'a OsStr,
+    systemctl: &'a OsStr,
+}
+
+#[cfg(unix)]
+impl Default for UnitTools<'_> {
+    fn default() -> Self {
+        Self {
+            systemd_run: OsStr::new("systemd-run"),
+            systemctl: OsStr::new("systemctl"),
+        }
+    }
 }
 
 /// Off Unix there is no systemd user manager to host a unit.
@@ -622,13 +669,13 @@ pub fn spawn_in_user_unit(spawn: &UserUnitSpawn<'_>) -> Result<u32> {
 
 /// [`spawn_in_user_unit`] once the environment file is written.
 #[cfg(unix)]
-fn start_user_unit(spawn: &UserUnitSpawn<'_>) -> Result<u32> {
+fn start_user_unit_with(spawn: &UserUnitSpawn<'_>, tools: &UnitTools<'_>) -> Result<u32> {
     use ah_process_output::ReliableOutput as _;
     if let Some(parent) = spawn.log.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating the unit's log directory {}", parent.display()))?;
     }
-    let output = std::process::Command::new("systemd-run")
+    let output = std::process::Command::new(tools.systemd_run)
         .args(user_unit_command(spawn))
         .stdin(std::process::Stdio::null())
         .reliable_output()
@@ -640,27 +687,111 @@ fn start_user_unit(spawn: &UserUnitSpawn<'_>) -> Result<u32> {
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
-    let shown = std::process::Command::new("systemctl")
+    // From here the unit is started. Unless its main process is known, it is
+    // stopped again before this fails: a caller that takes the failure for "no
+    // runner started" (and starts a rollback runner) must not leave one running.
+    let shown = std::process::Command::new(tools.systemctl)
         .args(["--user", "show", "--property=MainPID", "--value"])
         .arg(format!("{}.service", spawn.unit))
         .stdin(std::process::Stdio::null())
-        .reliable_output()
-        .context("failed to ask the user manager for the unit's main process")?;
-    match String::from_utf8_lossy(&shown.stdout).trim().parse::<u32>() {
-        Ok(pid) if pid != 0 => Ok(pid),
-        _ => anyhow::bail!(
-            "the unit `{}` has no main process: it ended as it started; its output is in {}",
-            spawn.unit,
-            spawn.log.display()
-        ),
+        .reliable_output();
+    let main_pid = match &shown {
+        Ok(shown) if shown.status.success() => String::from_utf8_lossy(&shown.stdout)
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|pid| *pid != 0),
+        _ => None,
+    };
+    match main_pid {
+        Some(pid) => Ok(pid),
+        None => {
+            stop_user_unit_with(tools.systemctl, spawn.unit);
+            let why = match shown {
+                Err(error) => format!("the user manager could not be asked for it: {error}"),
+                Ok(shown) if !shown.status.success() => format!(
+                    "`systemctl show` failed ({}): {}",
+                    shown.status,
+                    String::from_utf8_lossy(&shown.stderr).trim()
+                ),
+                Ok(_) => "it ended as it started".to_string(),
+            };
+            anyhow::bail!(
+                "the unit `{}` has no main process ({why}); it was stopped, and its output is in {}",
+                spawn.unit,
+                spawn.log.display()
+            )
+        }
     }
 }
 
 #[cfg(all(test, unix))]
 mod user_unit_tests {
-    use super::{UserUnitSpawn, user_unit_command, user_unit_environment};
+    //! Stand-ins, and why each is allowed here: `systemd-run` and `systemctl`
+    //! are scripts a test writes that log their arguments, because the
+    //! failure under test (the user manager starts the unit and then cannot
+    //! name its main process) cannot be produced on demand with a real
+    //! manager, and a real unit would be started on the host.
+    use super::{
+        UnitTools, UserUnitSpawn, start_user_unit_with, user_unit_command, user_unit_environment,
+    };
     use std::ffi::OsString;
     use std::path::Path;
+
+    /// An executable shell script at `path`.
+    fn script(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, format!("#!/bin/sh\n{body}\n")).expect("the script");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+            .expect("make it executable");
+    }
+
+    /// When the user manager started the unit but its main process cannot be
+    /// read (`systemctl show` fails, or names none), the unit is stopped before
+    /// the start fails, so no runner is left behind a failure the caller
+    /// answers by starting another.
+    #[test]
+    fn a_started_unit_whose_main_process_is_not_known_is_stopped() {
+        for show in ["echo 0", "exit 1"] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let calls = dir.path().join("calls.log");
+            let systemd_run = dir.path().join("systemd-run");
+            let systemctl = dir.path().join("systemctl");
+            script(
+                &systemd_run,
+                &format!("echo \"run $*\" >> {}", calls.display()),
+            );
+            script(
+                &systemctl,
+                &format!(
+                    "echo \"ctl $*\" >> {}\ncase \"$*\" in *show*) {show};; esac",
+                    calls.display()
+                ),
+            );
+            let spawn = UserUnitSpawn {
+                unit: "ah-runner-sess-9-2",
+                args: vec![OsString::from("/bin/ah")],
+                log: &dir.path().join("r.log"),
+                working_dir: dir.path(),
+                env_file: &dir.path().join("r.env"),
+            };
+            let tools = UnitTools {
+                systemd_run: systemd_run.as_os_str(),
+                systemctl: systemctl.as_os_str(),
+            };
+            let error = start_user_unit_with(&spawn, &tools).expect_err("no main process");
+            assert!(
+                format!("{error:#}").contains("was stopped"),
+                "{show}: {error:#}"
+            );
+            let log = std::fs::read_to_string(&calls).expect("the calls");
+            assert!(
+                log.lines()
+                    .any(|line| line == "ctl --user stop --quiet ah-runner-sess-9-2.service"),
+                "{show}: the unit is stopped: {log}"
+            );
+        }
+    }
 
     fn os_pair(key: &str, value: &str) -> (OsString, OsString) {
         (OsString::from(key), OsString::from(value))

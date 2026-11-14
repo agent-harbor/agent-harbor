@@ -334,6 +334,8 @@ impl Daemon {
 }
 
 struct Fixture {
+    /// The session's id: [`SESSION`], unless a test needs one of its own.
+    session: String,
     world: ScratchWorld,
     log: FailureLog,
     daemon: Daemon,
@@ -436,6 +438,7 @@ impl Fixture {
         std::fs::create_dir_all(&runners).unwrap();
         let daemon = Daemon::start(&root.join("tm.sock"));
         Self {
+            session: SESSION.to_string(),
             session_socket: root.join("ses.sock"),
             runners,
             world,
@@ -453,8 +456,8 @@ impl Fixture {
 
     fn manifest(&self, generation: Option<u64>) -> PathBuf {
         match generation {
-            None => self.runners.join(format!("{SESSION}.json")),
-            Some(generation) => self.runners.join(format!("{SESSION}.{generation}.json")),
+            None => self.runners.join(format!("{}.json", self.session)),
+            Some(generation) => self.runners.join(format!("{}.{generation}.json", self.session)),
         }
     }
 
@@ -474,7 +477,7 @@ impl Fixture {
             command.arg("--passthrough");
         }
         command
-            .args(["--session-id", SESSION, "--agent-software", "claude"])
+            .args(["--session-id", &self.session, "--agent-software", "claude"])
             .args(["--agent-version", "2.1.312"])
             .arg("--session-socket")
             .arg(&self.session_socket)
@@ -1157,10 +1160,23 @@ fn start_in_unit(command: &std::process::Command, unit: &str, dir: &Path, log: &
         let value = value.replace('\\', "\\\\").replace('"', "\\\"");
         body.push_str(&format!("{name}=\"{value}\"\n"));
     }
-    let env_file = dir.join(format!("{unit}.env"));
-    std::fs::write(&env_file, body).unwrap();
+    // The values are the test's environment: the file is this user's alone,
+    // created exclusively, and deleted once the unit has read it (`Type=exec`
+    // makes `systemd-run` return only after the program is executed).
+    let env_file = log.with_extension("env");
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&env_file)
+            .expect("the unit's environment file");
+        file.write_all(body.as_bytes()).expect("write the environment file");
+    }
     let status = std::process::Command::new("systemd-run")
-        .args(["--user", "--quiet", "--collect"])
+        .args(["--user", "--quiet", "--collect", "--property=Type=exec"])
         .arg(format!("--unit={unit}"))
         .arg(format!("--working-directory={}", dir.display()))
         .arg(format!(
@@ -1174,7 +1190,58 @@ fn start_in_unit(command: &std::process::Command, unit: &str, dir: &Path, log: &
         .args(command.get_args())
         .status()
         .expect("systemd-run");
+    let _ = std::fs::remove_file(&env_file);
     assert!(status.success(), "systemd-run could not start {unit}");
+}
+
+/// The prefix of the session ids, and so of the unit names
+/// (`ah-runner-<session>-<generation>`), of the unit-hosted test: followed by
+/// the test process's pid, so a run never touches another's units and a later
+/// run can find the units a killed run left.
+const UNIT_TEST_SESSION_PREFIX: &str = "utest";
+
+/// A session id no other run of the unit-hosted test shares, on this host or
+/// in another checkout: `utest-<pid>-<nanoseconds>`.
+fn unit_test_session() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.subsec_nanos());
+    format!("{UNIT_TEST_SESSION_PREFIX}-{}-{nanos}", std::process::id())
+}
+
+/// Stop the units an earlier run of the unit-hosted test left behind (it was
+/// killed before its `Units` were dropped): those whose session names a test
+/// process that is gone. A unit of a run that is still going is left alone.
+fn stop_units_left_by_dead_runs() {
+    let prefix = format!("ah-runner-{UNIT_TEST_SESSION_PREFIX}-");
+    let Ok(listed) = std::process::Command::new("systemctl")
+        .args([
+            "--user",
+            "list-units",
+            "--all",
+            "--plain",
+            "--no-legend",
+            "--no-pager",
+        ])
+        .arg(format!("{prefix}*"))
+        .reliable_output()
+    else {
+        return;
+    };
+    for line in String::from_utf8_lossy(&listed.stdout).lines() {
+        let Some(unit) = line.split_whitespace().next() else {
+            continue;
+        };
+        let Some(pid) = unit.strip_prefix(&prefix).and_then(|rest| rest.split('-').next()) else {
+            continue;
+        };
+        if pid.parse::<u32>().is_ok() && !Path::new("/proc").join(pid).exists() {
+            let _ = std::process::Command::new("systemctl")
+                .args(["--user", "stop", "--quiet"])
+                .arg(unit)
+                .status();
+        }
+    }
 }
 
 /// A runner hosted as its own transient user service, as `ah <agent>` hosts a
@@ -1197,20 +1264,24 @@ async fn a_runner_hosted_as_its_own_unit_hands_over_to_a_unit_of_its_own() {
         );
         return;
     }
-    let old_unit = format!("ah-runner-{SESSION}-1");
-    let new_unit = format!("ah-runner-{SESSION}-2");
-    // Declared first, so dropped last: after the runners are stopped by pid.
+    stop_units_left_by_dead_runs();
+    let mut fixture = Fixture::new("unit-hosted");
+    fixture.session = unit_test_session();
+    let session = fixture.session.clone();
+    let old_unit = format!("ah-runner-{session}-1");
+    let new_unit = format!("ah-runner-{session}-2");
+    // Every unit of this run, the rollback's included, is stopped by name when
+    // the test ends; none is signalled by pid.
     let _units = Units(vec![
         old_unit.clone(),
         new_unit.clone(),
-        format!("ah-runner-{SESSION}-3"),
+        format!("ah-runner-{session}-3"),
     ]);
-    let fixture = Fixture::new("unit-hosted");
     let log = fixture.world.path().join("recorder.log");
     start_in_unit(&fixture.recorder(true), &old_unit, &fixture.repo, &log);
     let running = Running {
         tree: ah_test_process_tree::ProcessTree::new("unit-hosted"),
-        successor_manifests: vec![fixture.manifest(Some(2)), fixture.manifest(Some(3))],
+        successor_manifests: Vec::new(),
     };
     let Started {
         fixture,

@@ -1650,11 +1650,22 @@ from, to }`. From this frame on, viewers draw the placeholder
      everything in a unit when its main process exits
      (`KillMode=control-group`), which the old runner does once the new one
      has resumed. The unit is `Type=exec`, so `systemd-run` returns once the
-     new runner is executed; its environment is the old runner's, without
+     new runner is executed. Its environment is the old runner's, without
      the variables a detached spawn drops and without those the user manager
-     sets for the old unit (`INVOCATION_ID`, `JOURNAL_STREAM`, …), through an
-     owner-only environment file (rule 2) that the old runner deletes once
-     `systemd-run` has returned.
+     sets for the old unit (`INVOCATION_ID`, `JOURNAL_STREAM`, …). It is
+     passed as the unit's `EnvironmentFile`, in systemd's format, written
+     `0600` and exclusively into the runner manifests directory and deleted
+     by the old runner once `systemd-run` has returned. That is what the
+     first launch does too (`ah-cli`, `launch_detached_run_in_user_unit`),
+     and it **diverges from rule 2**: the file is not NUL-separated, not in
+     the session's run directory, not read and deleted by the runner, and a
+     value with a line break, or one that is not UTF-8, is left out. The
+     unit's name is not recorded in the runner manifest either (rule 5).
+     Both are open: `issues/2026-11-14-runner-units-pass-their-environment-and-name-against-rules-2-and-5.org`.
+     The old runner knows the new one by its unit and its main process's
+     start time, and stops it through the user manager (`systemctl --user
+kill`), never by pid or process group: the manager reaps a unit's main
+     process at once, so its pid can name another process.
    - **What is removed from the argv.** The launch is parsed with the `ah
 <agent>` command's own definition: its positional prompt and
      `--prompt-file <path>` are removed; every argument after `--` stays; the
