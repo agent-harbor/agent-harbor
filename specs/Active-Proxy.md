@@ -1204,7 +1204,7 @@ local or remote, which differ only in where a forwarded request goes
   `origin: agent_harbor_synthesized`. The baseline's history is therefore the
   journal, the notification events and these fixed replies.
 - **Agents.** This needs an agent that runs `ah agent monitor` as a stream
-  tool, which today is Claude Code (`Monitor`, 2.1.140–2.1.300). For an agent
+  tool, which today is Claude Code (`Monitor`, 2.1.140–2.1.312). For an agent
   without one, the server delivers each entry as a prompt carrying a feed
   marker, read from the last user message only, and the proxy answers it in the
   same way.
