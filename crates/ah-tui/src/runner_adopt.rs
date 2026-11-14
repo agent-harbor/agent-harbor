@@ -69,6 +69,73 @@ pub struct Adopted {
     /// Its `NAME=value` entries are in the launch environment and are left
     /// out of the environment this runner hands on.
     pub agent_pin: Option<ah_agents::runner_handoff::AgentPin>,
+    /// Claude Code's task ledger as the recording the runner continues holds
+    /// it (`specs/Session-Activity-States.md` T10): read before this runner
+    /// writes to the recording. `None` for an agent without the ledger.
+    pub ledger_rebuild: Option<LedgerRebuild>,
+}
+
+/// The ledger projections a runner that continues a recording read from it
+/// (`specs/Session-Activity-States.md` T10).
+#[derive(Debug, Clone)]
+pub enum LedgerRebuild {
+    /// Every projection the recording holds, in recorded order, each with the
+    /// time the recorder applied its line.
+    Read(Vec<(serde_json::Value, u64)>),
+    /// The projections could not all be read: why. The ledger's classes stay
+    /// unobservable for this runner's lifetime.
+    Unreadable(String),
+}
+
+impl LedgerRebuild {
+    /// The projections `recording` holds: every `session.activity.ledger-line`
+    /// observation, in recorded order. A record that names the event and does
+    /// not decode, and a recording that cannot be read to its end, make it
+    /// [`LedgerRebuild::Unreadable`]: a rebuild from part of the ledger
+    /// would count what the missing part ended. Only the agent-event records
+    /// are decoded, and only those that name the event.
+    pub fn read(recording: &std::path::Path) -> Self {
+        match read_ledger_projections(recording) {
+            Ok(projections) => Self::Read(projections),
+            Err(error) => Self::Unreadable(format!("{}: {error:#}", recording.display())),
+        }
+    }
+}
+
+fn read_ledger_projections(recording: &std::path::Path) -> Result<Vec<(serde_json::Value, u64)>> {
+    use ah_rest_api_contract::SessionEvent;
+    let needle = ah_agent_activity::LEDGER_LINE_EVENT.as_bytes();
+    let mut reader = ah_recorder::AhrReader::new(recording)?;
+    let mut projections = Vec::new();
+    reader.visit_agent_event_records(|_, _, _, payload| {
+        if !payload.windows(needle.len()).any(|window| window == needle) {
+            return Ok(());
+        }
+        // A record that only mentions the name (a tool call's text, an event
+        // this build cannot decode) is no projection: every projection is an
+        // observation this build's types decode.
+        let Ok(SessionEvent::SessionActivityObservation(observed)) =
+            serde_json::from_slice::<SessionEvent>(payload)
+        else {
+            return Ok(());
+        };
+        if observed.name != needle {
+            return Ok(());
+        }
+        let projection =
+            serde_json::from_slice(&observed.payload).map_err(std::io::Error::other)?;
+        projections.push((projection, observed.timestamp));
+        Ok(())
+    })?;
+    Ok(projections)
+}
+
+/// Whether the recorded agent is Claude Code, the one agent with the task
+/// ledger.
+fn runs_claude_code(agent_software: Option<&str>) -> bool {
+    agent_software
+        .and_then(ah_agent_activity::declaration_for_software)
+        .is_some_and(|declaration| declaration.agent == "claude-code")
 }
 
 /// Apply the recorder settings the old runner handed over to `args`: the
@@ -202,6 +269,25 @@ pub fn apply(args: &mut RecordArgs) -> Result<()> {
         )
     }));
     let previous_manifest = handoff.predecessor_manifest.clone();
+    // The ledger's projections, read before this runner appends to the
+    // recording (Session-Activity-States.md T10), for the agent that has the
+    // ledger.
+    // A Claude Code runner that continues a session always rebuilds, whatever
+    // its argv resumes: until it has, its ledger's classes are unobservable,
+    // and one with no recording to read stays so.
+    let ledger_rebuild = runs_claude_code(args.agent_software.as_deref()).then(|| {
+        args.out_file.as_deref().map_or_else(
+            || LedgerRebuild::Unreadable("the session has no recording to read".into()),
+            LedgerRebuild::read,
+        )
+    });
+    if let Some(LedgerRebuild::Unreadable(why)) = &ledger_rebuild {
+        tracing::warn!(
+            %why,
+            "the task ledger's projections could not all be read from the recording; its \
+             classes stay unobservable for this runner"
+        );
+    }
     args.adoption.adopted = Some(Adopted {
         runner_generation: handoff.runner_generation,
         predecessor_manifest: handoff.predecessor_manifest,
@@ -218,6 +304,7 @@ pub fn apply(args: &mut RecordArgs) -> Result<()> {
         previous_manifest,
         rollback_reason: handoff.rollback_reason,
         agent_pin: handoff.agent_pin,
+        ledger_rebuild,
     });
     Ok(())
 }
