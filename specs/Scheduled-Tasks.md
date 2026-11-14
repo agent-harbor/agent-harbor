@@ -692,12 +692,20 @@ What this changes for a schedule with `notify_on_failure`:
   recorder that vanished, or a daemon restart that finds the session still
   running (the daemon's startup mark; these since NI-OD5, 2026-11-10, and
   `stopped` before it) records `interrupted`, which ended the run
-  `Cancelled` and now fails it. This holds for a restart the operator ran
-  on purpose too: a restart is not a decision to stop the session.
+  `Cancelled` and now fails it.
 - A run is read once. A run that failed because its session was
   interrupted stays `Failed`, and its alert stands, when the session is
   resumed later and then completes; the resumed execution does not reopen
   the run.
+
+_Operator decision, 2026-11-14:_ **a daemon restart that ends an
+in-flight scheduled run fails it and alerts, the same as a crash.** The
+daemon's startup mark records the session it finds still running
+`interrupted`, and the run takes that outcome like any other: `Failed`,
+with `ScheduledTaskFailed` when the task has `notify_on_failure`. This
+holds for a restart the operator ran on purpose too, because a restart
+is not a decision to stop the session. Only the operator's own stop or
+cancel of the session or the run ends it silently.
 
 ### Convenience endpoints
 
@@ -1170,11 +1178,13 @@ Berlin")` returns the cron `0 9 * * 1-5` with
     Notification Routing.
 26. A scheduled run that exceeds its own `timeout_secs` is cancelled
     and recorded as `Failed(reason = "Timeout")`.
-27. A scheduled run whose task's agent crashes (its session ends
-    `interrupted`) records `state = Failed` and, with
+27. A scheduled run whose task's agent crashes, or whose session a
+    daemon restart's startup mark ends (either way the session ends
+    `interrupted`), records `state = Failed` and, with
     `notify_on_failure`, publishes `ScheduledTaskFailed`; a run whose
     session the operator stopped or cancelled records `Cancelled` and
-    publishes nothing (§ Run history, operator decision of 2026-11-13).
+    publishes nothing (§ Run history, operator decisions of 2026-11-13
+    and 2026-11-14).
 
 ## Cross-references
 
