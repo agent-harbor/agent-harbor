@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M7 assigned 2026-11-14 and broken into M7a-M7f plus the closing M7 (operator order: before M4). Start with M7a (tools/list filtering, unblocked). M7b-M7f wait on human decisions E-J (briefs given to the operator 2026-11-14; listed in M7's Notes): E shielding surface (M7f), F broker process and routing (M7c, M7d), G which credentials are brokered (M7d), H the service a placeholder names (M7c, M7d), I stdio executor and http/sse (M7e), J chat-binding reachability (M7b). M7d lifts operator decision C and must complete before M4, whose credentialed write-gated connectors are refused until then; M4 also needs M7e (or an HTTP endpoint per connector) for approved calls. The M7 block now sits before M4 so M4 may depend on M7d/M7e (its :depends_on: is not changed here). A live check of the seven OAuth providers needs registered OAuth applications (human step).
+  :next_steps: M7 assigned 2026-11-14 and broken into M7a-M7f plus the closing M7 (operator order: before M4). M7a (tools/list filtering) is implemented and its tests pass; it waits only on approval of its two spec amendments. Open decisions E-J and the scope approvals are M7's Outstanding Tasks. M7b-M7f wait on human decisions E-J (briefs given to the operator 2026-11-14; listed in M7's Notes): E shielding surface (M7f), F broker process and routing (M7c, M7d), G which credentials are brokered (M7d), H the service a placeholder names (M7c, M7d), I stdio executor and http/sse (M7e), J chat-binding reachability (M7b). M7d lifts operator decision C and must complete before M4, whose credentialed write-gated connectors are refused until then; M4 also needs M7e (or an HTTP endpoint per connector) for approved calls. The M7 block sits before M4, and M4's :depends_on: is now M2, M3, M7d, M7e. A live check of the seven OAuth providers needs registered OAuth applications (human step).
   :last_updated: 2026-11-14
   :current_milestone: M7
   :executive_summary: Turnkey SaaS connectors and extension presets (--with <connector>) for Finance & Billing (Stripe, QuickBooks, Xero, Mercury/Brex), Marketing & CRM (HubSpot, Salesforce, GA4/Search Console, CMS/Social), and Legal & Knowledge (Google Workspace, Notion, DocuSign/PandaDoc), with vault OAuth/credential brokering, outbound secret shielding, write-gated tool approval proposals, and webhook triggers.
@@ -1295,10 +1295,26 @@
     - crates/ah-active-proxy/src/shield/ - Department shield
     - crates/ah-rest-server/src/handlers/proposals.rs - Principal-to-person mapping for decisions (`approver_for`)
 
+*** Outstanding Tasks
+    Open operator decisions. Each was relayed to the operator by fm-mgr on
+    2026-11-14 with the recommendation below; the answer is pending. The
+    blocked deliverables wait for it.
+    - [ ] Decision E (blocks M7f): where connector `shield_patterns` are applied and what restores a token the agent passes back. (a) Tokenize in the Connector Tool Gateway. (b) Tokenize in the session's LLM proxy: the launcher passes the union of the effective connectors' patterns, `llm-api-proxy` links the `ah-active-proxy` department detectors into its one `PlaceholderMap`, a launch whose connectors declare `shield_patterns` is refused without a shielding proxy, and in a `third_party_no_store` session the gateway refuses a tool call whose arguments carry a token. (c) Both. Recommended: (b).
+    - [ ] Decision F (blocks M7c, M7d): which process terminates TLS for SaaS hosts and runs `ConnectorRelay`. F1: the out-of-uid TPWI credential broker (needs a platform spec change). F2: the per-session LLM MITM proxy. F3: a per-session connector broker run by the `ah` launcher outside the sandbox, holding the vault the launcher unlocks; the connector gets `HTTPS_PROXY` and the session CA; the CA/CONNECT code is factored out of `llm-api-proxy`; `third_party_no_store` sessions with credentialed connectors stay refused. F4: the local daemon. Recommended: F3.
+    - [ ] Decision G (blocks M7d): which connector credentials are brokered. (a) Every saas-connector credential; `broker_only` is deleted. (b) Brokering is mandatory for write-gated connectors and in `third_party_no_store` sessions, and `broker_only` stays optional for read-only connectors. (c) A per-credential flag. Recommended: (a).
+    - [ ] Decision H (blocks M7c, M7d): the service a placeholder `ah_broker_ref:<svc>:<cred>` names. (a) An optional `service` on `[[credentials]]`, required for a saas-connector, and the `--service {extension}` hint in `ah-workspace-template` fixed to print it (`issues/2026-11-14-workspace-template-credential-hints-name-the-extension-as-the-vault-service.org`). (b) The service of the single vault entry whose credential name matches. (c) The Extension name. Recommended: (a).
+    - [ ] Decision I (blocks M7e): transports for approved calls. (a) A server-side stdio executor: the daemon runs the command its own Extension store declares, with brokered credentials; a lost answer is ambiguous unless the connector is declared idempotent; this runs third-party code in the daemon and needs explicit approval, and where it runs and whether it is sandboxed are part of the decision. (b) HTTP only: the M4-M6 connectors also ship a streamable HTTP endpoint. (c) Also proxy `http`/`sse` connector servers on the agent side. Recommended: (a).
+    - [ ] Decision J (blocks M7b): whether to implement the chat-binding fallback for proposal decisions now, although no proposal-serving server reaches it (proposals answer 404 on multi-tenant servers, and single-user mode has no JWT claims). (a) Implement it through one function shared with `DefaultGranteeResolver`, stated as not reachable today. (b) Defer it. (c) Map single-user per-user API key user ids to people (widens the scope). Recommended: (a).
+    Scope items that need a human's approval before the work they gate:
+    - [ ] Approve the text of every M7 spec amendment (each sub-milestone's `*** Spec Changes` entries, `approval: pending`): decision D approved the items, not the spec text.
+    - [ ] F1 needs a change to the private platform spec (Third-Party-Web-Integration.md, the out-of-uid broker serving connector hosts); only a human can approve it.
+    - [ ] I-(a) runs third-party Extension code in the daemon with the operator's authority: explicit approval, including where it runs and whether it is sandboxed.
+    - [ ] Feeding `allowed_egress_hosts` into the sandbox egress allowlist is not planned: it would widen the sandbox's egress. It stays unspecified until a human decides otherwise.
+
 ** M4: Built-In Finance & Billing Connectors (Stripe, QuickBooks, Xero, Mercury/Brex)
    :PROPERTIES:
    :status: planned
-   :depends_on: M2, M3
+   :depends_on: M2, M3, M7d, M7e
    :complexity: medium
    :END:
 
