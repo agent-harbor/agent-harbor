@@ -204,9 +204,9 @@ All sandbox parameters may be configured or overridden using `AH_SANDBOX_*` envi
 | `N`       | When `<COMMAND>` exits with non-zero status `N`, `ah sandbox` propagates `N` verbatim. |
 
 A `<COMMAND>` killed by signal `N` makes `ah sandbox` exit with `128 + N`, as a
-shell reports it; `ah sandbox` is not itself killed. Its clean-up (the private
-temporary directory, the notification drain endpoints, a launch-owned
-workspace) is done before it exits, whatever the status.
+shell reports it; `ah sandbox` is not itself killed. It finishes its own
+clean-up (on macOS: the private temporary directory, the notification drain
+endpoints and a launch-owned workspace) before it exits, whatever the status.
 
 Implementation status: the macOS launcher propagates the command's status as
 above (both of its approaches). The Linux launcher still exits `1` for any

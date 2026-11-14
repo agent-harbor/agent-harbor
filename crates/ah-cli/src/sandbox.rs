@@ -7197,8 +7197,8 @@ const DAEMON_LAUNCH_ACCEPT_BOUND: std::time::Duration = std::time::Duration::fro
 /// `daemon_launch` blocks until the daemon-run workload has exited (it runs
 /// on the blocking pool, unbounded: the workload's duration is not this
 /// launcher's to cut short). Its exit status becomes the result: `Ok` for
-/// zero, an error naming the status otherwise — the same way the local
-/// launcher reports a failed command.
+/// zero, otherwise a [`SandboxCommandFailed`] carrying the status, the same
+/// way the local launcher reports a failed command.
 #[cfg(target_os = "macos")]
 async fn run_daemon_launch_or_fall_back<D, L, Fut>(daemon_launch: D, local_launch: L) -> Result<()>
 where

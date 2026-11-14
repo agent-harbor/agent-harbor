@@ -24,10 +24,14 @@
   relaunch reproduces the inner launcher's =1=.
 
   =specs/REST-Service/Direct-Sandbox-Launch.md= § Exit codes documents this
-  =0=/=1= status as a "stable CLI contract" that a sandbox job's =exitCode=
-  reports, with the command's own status in =commandExitCode= /
+  =0=/=1= status as what a =local-sandbox= job's =exitCode= reports on
+  Linux, with the command's own status in =commandExitCode= /
   =commandSignal=, and =crates/ah-cli/tests/sandbox_jobs_rest.rs= pins it.
-  So the two specs disagree on Linux.
+  Until 2026-11-14 that section called =0=/=1= =ah sandbox='s "stable CLI
+  contract" on every platform; it now scopes it to Linux and states the
+  macOS status. So the two specs disagree on Linux: § Exit Codes of
+  =specs/CLI/sandbox.md= propagates =N=, § Exit codes of
+  =Direct-Sandbox-Launch.md= reports =1=.
 
 * Decision needed
 
