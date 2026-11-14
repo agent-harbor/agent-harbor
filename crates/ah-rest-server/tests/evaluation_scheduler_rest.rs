@@ -1698,10 +1698,10 @@ async fn e2e_the_manager_spawns_through_its_agents_mechanism() {
     let mechanisms = ManagerMechanisms::default()
         .with(
             ManagerAgent::ClaudeCode,
-            Mechanism::SpawnPerEvent,
+            Mechanism::FreshSpawn,
             claude.clone(),
         )
-        .with(ManagerAgent::Codex, Mechanism::SpawnPerEvent, codex.clone());
+        .with(ManagerAgent::Codex, Mechanism::FreshSpawn, codex.clone());
     let claims = InboxClaims::default();
     let workspace = journal_workspace();
     let Ok(manager) = manager_session::SessionSpawnManagerLlm::for_agent(
@@ -1731,7 +1731,7 @@ async fn e2e_the_manager_spawns_through_its_agents_mechanism() {
 }
 
 /// The first mechanism an agent declares that is built is the one used:
-/// Codex declares a native fork, then spawn per event.
+/// Codex declares a native fork, then a fresh spawn.
 #[test]
 fn an_agent_uses_the_first_declared_mechanism_that_is_built() {
     let fork = Arc::new(ScriptedSpawnHost::replying("{}"));
@@ -1741,11 +1741,11 @@ fn an_agent_uses_the_first_declared_mechanism_that_is_built() {
 
     let only_spawn = ManagerMechanisms::default().with(
         ManagerAgent::Codex,
-        Mechanism::SpawnPerEvent,
+        Mechanism::FreshSpawn,
         spawn.clone(),
     );
     let (mechanism, host) = only_spawn.for_agent(ManagerAgent::Codex).expect("A is built");
-    assert_eq!(mechanism, Mechanism::SpawnPerEvent);
+    assert_eq!(mechanism, Mechanism::FreshSpawn);
     assert!(Arc::ptr_eq(&host, &spawn_host));
 
     let both = only_spawn.with(ManagerAgent::Codex, Mechanism::NativeFork, fork.clone());
@@ -1768,7 +1768,7 @@ fn an_agent_without_a_mechanism_cannot_run_the_manager() {
     let mechanisms = ManagerMechanisms::default()
         .with(
             ManagerAgent::ClaudeCode,
-            Mechanism::SpawnPerEvent,
+            Mechanism::FreshSpawn,
             claude.clone(),
         )
         // agy declares no native fork.
