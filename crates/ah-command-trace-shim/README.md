@@ -62,15 +62,17 @@ closed.
 
 ## Environment Variables
 
-| Variable                        | Description                                                                                                                                                                                                                               | Default   |
-| ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------- |
-| `AH_CMDTRACE_SOCKET`            | Path to the recorder's Unix-domain socket. When unset, tracing self-disables (connect redirection still works if configured).                                                                                                             | _(unset)_ |
-| `AH_CMDTRACE_LOG`               | Set to `1`/`true`/`yes`/`on` to write shim diagnostics to the stderr of each process the shim is loaded into. Unset or any other value keeps the shim silent: that stream belongs to the traced process (an agent's output).              | _(unset)_ |
-| `AH_CMDTRACE_CONNECT_REDIRECTS` | Optional comma-separated TCP connect redirect rules. Syntax: `DEST_HOST:DEST_PORT=REDIRECT_HOST:REDIRECT_PORT`. Hosts must be literal IP addresses, except `localhost` maps to `127.0.0.1`. Example: `93.184.216.34:443=127.0.0.1:18080`. | _(unset)_ |
+| Variable                                   | Description                                                                                                                                                                                                                                                                                                                                                                                | Default   |
+| ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------- |
+| `AH_CMDTRACE_SOCKET`                       | Path to the recorder's Unix-domain socket. When unset, tracing self-disables (connect redirection still works if configured).                                                                                                                                                                                                                                                              | _(unset)_ |
+| `AH_CMDTRACE_LOG`                          | Set to `1`/`true`/`yes`/`on` to write shim diagnostics to the stderr of each process the shim is loaded into. Unset or any other value keeps the shim silent: that stream belongs to the traced process (an agent's output).                                                                                                                                                               | _(unset)_ |
+| `AH_CMDTRACE_CONNECT_REDIRECTS`            | Optional comma-separated TCP connect redirect rules. Syntax: `DEST_HOST:DEST_PORT=REDIRECT_HOST:REDIRECT_PORT`. Hosts must be literal IP addresses, except `localhost` maps to `127.0.0.1`. Example: `93.184.216.34:443=127.0.0.1:18080`.                                                                                                                                                  | _(unset)_ |
+| `AH_CMDTRACE_CONNECT_REDIRECT_FAIL_CLOSED` | Set to `1`/`true`/`yes`/`on` to refuse (`ECONNREFUSED`) every TCP connect to a destination outside the host (not loopback, not the unspecified address) that matches no redirect rule, with or without rules configured. Only `connect()`/`connectx()` are hooked: UDP, Linux TCP Fast Open `sendto()` and direct syscalls are not covered. For hermetic runs; production leaves it unset. | _(unset)_ |
 
 Malformed connect redirect configuration fails open: no redirection is applied
-and normal `connect()` behavior is preserved. macOS `connectx()` is not hooked
-yet; only `connect()` is redirected in this prototype.
+and normal `connect()` behavior is preserved, unless fail-closed mode is on, in
+which case every non-local connect is refused. On macOS `connectx()` takes the
+same decisions as `connect()`.
 
 ## Development
 

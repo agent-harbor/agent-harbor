@@ -3076,6 +3076,80 @@ async fn e2e_remote_proxy_launch_account_choice() {
         provider.accepted() == before && capture_session_count(&proxy) == sessions_before,
         "the refused launch caused no provider request and opened no capture session",
     );
+
+    // ---- the account as `ah accounts list` prints it (`<agent>:<name>`) ----
+    // Issue 2026-11-14 (a launch with the label `ah accounts list` prints
+    // fails with an opaque remote-proxy 400): the label reaches the proxy
+    // host as the bare name, and the capture session is bound to it.
+    let labelled = launch(
+        &mut device,
+        &provider,
+        LaunchOptions {
+            launch_account_args: vec![
+                "--account".to_string(),
+                format!("claude:{HOST_TEAM_ACCOUNT}"),
+            ],
+            ..LaunchOptions::default()
+        },
+        &mut log,
+    )
+    .await;
+    log.check(
+        labelled.status.success() && labelled.report()["request"]["status"] == 200,
+        format!(
+            "the launch naming the account by its label succeeds: {}",
+            labelled.describe()
+        ),
+    );
+    log.check(
+        last_key(&mut provider) == vec![HOST_TEAM_KEY.to_string()],
+        format!(
+            "the provider saw the labelled account's credential: {:?}",
+            last_key(&mut provider)
+        ),
+    );
+    let (record, selected) =
+        capture_session_of(&proxy, &format!("ses-remote-e2e-{}", device.launches));
+    log.check(
+        record["account"] == HOST_TEAM_ACCOUNT
+            && selected["account"] == HOST_TEAM_ACCOUNT
+            && selected["reason"] == "named",
+        format!("the capture session is bound to the bare name: {record} {selected}"),
+    );
+
+    // A label of an account that cannot serve the launched agent is refused
+    // on the device, saying why, before any capture session is opened.
+    let before = provider.accepted();
+    let sessions_before = capture_session_count(&proxy);
+    let foreign = launch(
+        &mut device,
+        &provider,
+        LaunchOptions {
+            launch_account_args: vec![
+                "--account".to_string(),
+                format!("gemini:{HOST_TEAM_ACCOUNT}"),
+            ],
+            ..LaunchOptions::default()
+        },
+        &mut log,
+    )
+    .await;
+    log.check(
+        !foreign.status.success()
+            && foreign.stderr.contains("names a gemini account")
+            && foreign.stderr.contains("needs a claude account"),
+        format!(
+            "a label of another agent's account is refused, naming both agents: {}",
+            foreign.stderr
+        ),
+    );
+    sleep(Duration::from_millis(200)).await;
+    log.check(
+        foreign.report.is_none()
+            && provider.accepted() == before
+            && capture_session_count(&proxy) == sessions_before,
+        "the refused label caused no provider request and opened no capture session",
+    );
 }
 
 /// RLP-AREQ6 (`specs/Remote-LLM-Proxy-Account-Selection.md` § The portable
