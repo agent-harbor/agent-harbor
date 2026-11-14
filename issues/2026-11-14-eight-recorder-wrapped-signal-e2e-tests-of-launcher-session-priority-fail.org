@@ -1,0 +1,57 @@
+#+TITLE: Eight recorder-wrapped signal e2e tests of launcher_session_priority fail on macOS
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor =agents= =94d9217563f= on m3 (macOS), debug =ah= built from it; =cold_start_…= and =sigterm_to_the_launch_alone_…= also on the unmodified tree, the others with the uncommitted launcher-commands daemon-isolation work of that day (which changes only how the fixture's daemon is stopped)
+  :area: =tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs= (the =e2e_cli_recorder_wrapped_agent_start_*= cases)
+  :related: [[file:2026-10-23-an-adopted-session-row-is-not-settled-by-a-macos-sandbox-launch.org]]
+  :END:
+
+* Observed
+
+  =just test-rust-package-focused launcher-commands-e2e -E 'binary(launcher_session_priority)'=:
+  24 run, 8 fail.
+
+  Expectation predates the 2026-11-12 operator decisions (see Expected):
+
+  - =…_sigterm_to_the_launch_alone_stops_its_agent= and
+    =…_sighup_to_the_launch_alone_stops_its_agent= (=:1920=): the row
+    settles =("high", "interrupted")=; the test asserts =stopped=.
+
+  Not explained:
+
+  - =…_cold_start_keeps_the_recorders_daemon= (=:1412=): "exactly one
+    daemon starts on a cold recorded launch: []". The case counts
+    "daemon PID file written" lines in =daemon*.log= files under the
+    fixture and finds none, although the launch ran and the fixture's
+    teardown stopped a daemon.
+  - =…_recorder_sigterm_reaches_the_agent_once= (=:729=): the agent counts
+    =SignalCounts { term: 2 }= where one tree-wide =SIGTERM= was sent; the
+    launch exits 1 with "Process exited with non-zero status: 137".
+  - =…_sigint_to_the_launch_alone_interrupts_its_agent= (=:1363=) and
+    =…_sigint_to_the_launch_alone_reaches_the_agent_once= (=:810=): the
+    launch sent =SIGINT= alone exits 0 rather than by the signal its agent
+    died of, and the agent does not count one =SIGINT=.
+  - =…_sigterm_before_the_agent_spawns_settles_stopped= (=:1293=): vacuity,
+    "the probe … runs under =ah agent start=" does not hold.
+  - =…_sigterm_stops_agent_and_settles_row= (=:561=): vacuity, of the agent,
+    mock-agent and the turn's tool command only the agent is running when
+    the signal is to be sent.
+
+  Every recorded child prints =[stackable-hooks] resolved …= /
+  =dispatch …= lines to its stdout on this host, which may disturb the
+  cases that read the launch's output.
+
+* Expected
+
+  =specs/Session-Activity-States.md= § "How an execution ends (operator
+  decisions, 2026-11-12)", decision 1: every =SIGTERM= a recorder or launch
+  receives is read as a lost execution (=interrupted=) unless a stop record
+  exists, =SIGHUP= stays =interrupted=, =SIGINT= stays =stopped=. The two
+  "stops its agent" cases should expect =interrupted= (and be renamed). The
+  remaining six expectations (one daemon per cold launch, one forwarded
+  signal, a launch exiting as its agent did) are the tests' own, from the
+  recorder signal-forwarding work they cover; each needs investigation to
+  tell a regression from a stale test.

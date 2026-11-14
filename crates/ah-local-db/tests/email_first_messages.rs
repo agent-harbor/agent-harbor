@@ -195,6 +195,7 @@ async fn outbound(log: &mut TestLog, db: &Database) {
             to_address: "sales@dealer.example.test",
             subject: "Quote",
             owner: &who,
+            reply_to: None,
         },
     )
     .await
@@ -265,6 +266,7 @@ async fn outbound(log: &mut TestLog, db: &Database) {
             to_address: "orders@dealer2.example.test",
             subject: "Quote",
             owner: &who,
+            reply_to: None,
         },
     )
     .await
@@ -296,6 +298,7 @@ async fn outbound(log: &mut TestLog, db: &Database) {
                 to_address: "x@y.example.test",
                 subject: "Dup",
                 owner: &who,
+                reply_to: None,
             },
         )
         .await

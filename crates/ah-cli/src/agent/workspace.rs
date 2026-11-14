@@ -401,7 +401,33 @@ pub(crate) fn owner_death_teardown_decision_for(
     }
 }
 
-/// Read the ledger and apply [`owner_death_teardown_decision_for`].
+/// [`owner_death_teardown_decision_for`] with the session supervision ledger's
+/// answer: while an open session obligation names the branch, the death of the
+/// process that owned the workspace is not authority to destroy it.
+///
+/// A session-owned workspace is bound to the launcher (or the daemon that ran
+/// `ah branch create`), but the session it belongs to is bound to its
+/// obligation, which outlives any process: supervision recovers the session
+/// into this very workspace (`specs/Agent-Session-Supervision.md` SS-2 and
+/// section 3.1, rule 7). Only the obligation becoming terminal returns the
+/// workspace to the ordinary owner-death rule.
+pub(crate) fn owner_death_teardown_decision_with_obligation(
+    branch_id: &str,
+    intents: &[ResourceIntent],
+    open_obligation: bool,
+) -> OwnerDeathTeardown {
+    if open_obligation {
+        return OwnerDeathTeardown::Preserve {
+            reason: format!(
+                "an open session obligation names branch {branch_id}; the session is \
+                 recoverable, so the death of the workspace's owner process does not release it"
+            ),
+        };
+    }
+    owner_death_teardown_decision_for(branch_id, intents)
+}
+
+/// Read the ledger and apply [`owner_death_teardown_decision_with_obligation`].
 ///
 /// An unreadable ledger preserves. That is not timidity: destroying a workspace
 /// is irreversible and may take the only copy of someone's work with it, while
@@ -419,8 +445,25 @@ async fn owner_death_teardown_decision(branch_id: &str) -> OwnerDeathTeardown {
         }
     };
     let store = ResourceIntentStore::new(db.pool());
+    let open_obligation = match ah_local_db::SessionObligationStore::open_obligation_names_branch(
+        db.pool(),
+        branch_id,
+    )
+    .await
+    {
+        Ok(open) => open,
+        Err(error) => {
+            return OwnerDeathTeardown::Preserve {
+                reason: format!(
+                    "the session obligations naming this branch could not be read ({error})"
+                ),
+            };
+        }
+    };
     match store.list_for_branch(branch_id).await {
-        Ok(intents) => owner_death_teardown_decision_for(branch_id, &intents),
+        Ok(intents) => {
+            owner_death_teardown_decision_with_obligation(branch_id, &intents, open_obligation)
+        }
         Err(error) => OwnerDeathTeardown::Preserve {
             reason: format!("this branch's resource intents could not be read ({error})"),
         },
@@ -3005,6 +3048,37 @@ mod tests {
             owner_death_teardown_decision_for("b1", &[]),
             OwnerDeathTeardown::Release,
             "no durable intent at all is the pre-existing behaviour"
+        );
+    }
+
+    /// A session-owned workspace whose session still has an open obligation is
+    /// kept when its owner dies; once the obligation is closed the ordinary
+    /// rule releases it again (specs/Agent-Session-Supervision.md section 3.1,
+    /// rule 7).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_session_supervision_owner_death_keeps_a_workspace_while_obligation_open() {
+        use ah_local_db::ResourceIntentState::Running;
+        let intents = [zfs_intent("b1", "workspace-closure", Running)];
+
+        assert!(
+            matches!(
+                owner_death_teardown_decision_with_obligation("b1", &intents, true),
+                OwnerDeathTeardown::Preserve { .. }
+            ),
+            "an open obligation must outlive the launcher that owned the workspace"
+        );
+        assert_eq!(
+            owner_death_teardown_decision_with_obligation("b1", &intents, false),
+            OwnerDeathTeardown::Release,
+            "with no open obligation the session-owned workspace is released as before"
+        );
+        assert!(
+            matches!(
+                owner_death_teardown_decision_with_obligation("b1", &[], true),
+                OwnerDeathTeardown::Preserve { .. }
+            ),
+            "the obligation protects the branch even before any resource intent exists"
         );
     }
 

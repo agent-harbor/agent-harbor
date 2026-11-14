@@ -1,0 +1,37 @@
+#+TITLE: The pre-push lint takes longer than agents stays at one commit, so a push keeps losing the race
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor agents, nixos-ci-bare-002:sup-side (Agent Session Supervision M2 P5), repro 0.2.24 hooks
+  :area: scripts/hooks/clippy-push-gate.py, .pre-commit-config.yaml (clippy-push-gate, remote-tip-current)
+  :severity: medium (every session that lands code on agents pays it; measured at hours per push)
+  :END:
+
+* Observed
+
+  A session landing one change on =agents= needs a pre-push lint that takes 12 to
+  20 minutes (710 s measured for the clippy run of one attempt). Other sessions
+  push crate code to =agents= about every 10 minutes (about twelve pushes and
+  merges in three hours on 2026-11-14), so the remote tip moves while the lint
+  runs. The push is then rejected by =remote-tip-current= (before any lint, when
+  the tip moved before the push started) or by GitHub at the ref update
+  ("cannot lock ref 'refs/heads/agents': is at X but expected Y") after the lint
+  passed. A retry that merges the new tip brings in other crates' code, so the
+  gate lints the workspace again. =sup-side= lost more than ten attempts in about
+  seven hours, each a full lint on a shared host that was already at load 40 to 80.
+
+* Expected
+
+  A push that passed the gate on its own tree lands unless the merge with the new
+  tip changes something that tree's lint covers. For instance the retry could
+  lint only the packages the change touches and their dependents (what the commit
+  hook does), or a lint pass could be reused when the files the merge brought in
+  belong to crates the change does not depend on.
+
+* Related
+
+  =scripts/hooks/clippy-push-gate.py= (the pass reuse for a clean merge applies
+  only when the merge changed nothing a crate compiles). Recorded by
+  =supervision-mgr=, from =nixos-ci-bare-002:sup-side=.

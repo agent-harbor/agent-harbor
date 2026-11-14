@@ -20,6 +20,8 @@
  * Server-side rendering is untouched: SSR has no browser to navigate.
  */
 
+import { fetchWebSession, type WebSessionStatus } from './webui-session';
+
 /** The route that hosts the hosted platform's sign-in form. */
 export const LOGIN_ROUTE = '/auth/login';
 
@@ -86,6 +88,42 @@ let loginRedirectPolicy: LoginRedirectPolicy = 'unknown';
 /** Whether a redirect was requested while the policy was still `unknown`. */
 let loginRedirectPending = false;
 
+/** Asks the hub whether this browser's web session is live. */
+export type WebSessionCheck = () => Promise<WebSessionStatus>;
+
+/**
+ * On a single-user hub, how a 401 is confirmed before it navigates; `null` on
+ * every other deployment, where a 401 navigates at once as before.
+ *
+ * WHY: the hub admits its sign-in cookie on a request that is not GET or HEAD
+ * only with `Sec-Fetch-Site: same-origin` (specs/Self-Hosted-Fleet.md § 3.9),
+ * and a browser sends that header only to a potentially trustworthy origin
+ * (HTTPS or localhost;
+ * <https://www.w3.org/TR/fetch-metadata/#sec-fetch-site-header>). On a hub
+ * served over plain HTTP every cookie mutation, such as the task page's viewing
+ * heartbeat, is therefore refused with 401 while the session is live. That 401
+ * means "this request was refused", not "you are signed out": sending the
+ * operator to the password page would not help (the next mutation is refused
+ * the same way) and asked for the password on every task page (2026-11-14).
+ * So a 401 navigates only once `GET /api/v1/auth/webui/session` does not report
+ * a live session (WSIGN-AREQ1 sends a *signed-out* visit to sign-in).
+ */
+let webSessionCheck: WebSessionCheck | null = null;
+
+/** The session check in flight, shared by a burst of parallel 401s. */
+let webSessionCheckInFlight: Promise<WebSessionStatus> | null = null;
+
+/**
+ * How long a `signed-in` answer stands for later 401s. On a plain-HTTP hub the
+ * viewing heartbeat is refused every 20 s per visible task tab; without this,
+ * each refusal would ask the hub again (and slide a kept session's cookie).
+ * A signed-out or unknown answer is never kept: it navigates.
+ */
+export const LIVE_SESSION_ANSWER_TTL_MS = 60_000;
+
+/** The last `signed-in` answer and when it came (`Date.now()`), if any. */
+let liveSessionAnswer: { status: WebSessionStatus; at: number } | null = null;
+
 /** The current {@link LoginRedirectPolicy}. */
 export function getLoginRedirectPolicy(): LoginRedirectPolicy {
   return loginRedirectPolicy;
@@ -98,6 +136,7 @@ export function getLoginRedirectPolicy(): LoginRedirectPolicy {
  */
 export function setHostedLoginRedirectEnabled(enabled: boolean): void {
   loginRoute = LOGIN_ROUTE;
+  webSessionCheck = null;
   applyLoginRedirectPolicy(enabled);
 }
 
@@ -106,10 +145,18 @@ export function setHostedLoginRedirectEnabled(enabled: boolean): void {
  * (`required: true` from `GET /api/v1/auth/webui/sign-in`, WSIGN-AREQ1), with
  * `route` (the password or the passkey page) as its target. `PlatformProvider`
  * calls it, instead of {@link setHostedLoginRedirectEnabled}, once it knows. A
- * redirect requested while that was unknown is performed now.
+ * redirect requested while that was unknown is performed now, after the same
+ * session check every later 401 gets (see {@link webSessionCheck}).
+ *
+ * @param checkSession how a 401 is confirmed; the hub's session route by
+ *   default, replaceable so tests need not stub the global `fetch`.
  */
-export function enableSingleUserLoginRedirect(route: string): void {
+export function enableSingleUserLoginRedirect(
+  route: string,
+  checkSession: WebSessionCheck = fetchWebSession,
+): void {
   loginRoute = route;
+  webSessionCheck = checkSession;
   applyLoginRedirectPolicy(true);
 }
 
@@ -118,7 +165,7 @@ function applyLoginRedirectPolicy(enabled: boolean): void {
   const pending = loginRedirectPending;
   loginRedirectPending = false;
   if (enabled && pending) {
-    redirectToLogin();
+    void handleUnauthorized();
   }
 }
 
@@ -133,6 +180,9 @@ export function resetLoginRedirectLatch(): void {
   loginRedirectPolicy = 'unknown';
   loginRedirectPending = false;
   loginRoute = LOGIN_ROUTE;
+  webSessionCheck = null;
+  webSessionCheckInFlight = null;
+  liveSessionAnswer = null;
 }
 
 /**
@@ -327,7 +377,63 @@ export function redirectToLogin(): boolean {
 }
 
 /**
- * Wraps `fetch` so every 401 from the API starts the login redirect.
+ * This browser's web session as the hub reports it (`GET
+ * /api/v1/auth/webui/session`), asked once for every caller at a time: a burst
+ * of 401s, a 401 replayed when capabilities resolve, and `PlatformContext`'s
+ * own start-up check share one request. A `signed-in` answer is reused for
+ * {@link LIVE_SESSION_ANSWER_TTL_MS}; any other answer is asked afresh. A
+ * check that throws is `unknown`. Off a single-user hub (no check configured)
+ * it asks the hub's route directly.
+ */
+export function checkWebSession(): Promise<WebSessionStatus> {
+  if (
+    liveSessionAnswer !== null &&
+    Date.now() - liveSessionAnswer.at < LIVE_SESSION_ANSWER_TTL_MS
+  ) {
+    return Promise.resolve(liveSessionAnswer.status);
+  }
+  if (webSessionCheckInFlight === null) {
+    const check = webSessionCheck ?? fetchWebSession;
+    const inFlight: Promise<WebSessionStatus> = check()
+      .catch((): WebSessionStatus => ({ kind: 'unknown' }))
+      .then(status => {
+        liveSessionAnswer = status.kind === 'signed-in' ? { status, at: Date.now() } : null;
+        return status;
+      })
+      .finally(() => {
+        if (webSessionCheckInFlight === inFlight) webSessionCheckInFlight = null;
+      });
+    webSessionCheckInFlight = inFlight;
+  }
+  return webSessionCheckInFlight;
+}
+
+/**
+ * Reacts to an unauthenticated response: starts the login redirect, except on
+ * a single-user hub whose session is still live (see {@link webSessionCheck}).
+ * On a hub the navigation, if any, follows the session check
+ * ({@link checkWebSession}). A check that fails, or cannot tell, navigates:
+ * the hub's sign-in page then says whether the hub can be reached (fail
+ * closed, as before).
+ *
+ * @returns whether the session was found live, so nothing navigated and the
+ *   401 refused only that request; `false` everywhere else.
+ */
+export function handleUnauthorized(): Promise<boolean> {
+  if (webSessionCheck === null || loginRedirectPolicy !== 'enabled' || loginRedirectStarted) {
+    redirectToLogin();
+    return Promise.resolve(false);
+  }
+  return checkWebSession().then(status => {
+    const live = status.kind === 'signed-in';
+    if (!live) redirectToLogin();
+    return live;
+  });
+}
+
+/**
+ * Wraps `fetch` so every 401 from the API starts the login redirect
+ * ({@link handleUnauthorized}).
  *
  * The response is returned untouched, so the REST client still produces its
  * normal typed rejection and nothing downstream changes shape.
@@ -341,7 +447,7 @@ export function createAuthAwareFetch(baseFetch?: typeof fetch): typeof fetch {
   return async (...args: Parameters<typeof fetch>): Promise<Response> => {
     const response = baseFetch ? await baseFetch(...args) : await fetch(...args);
     if (response.status === 401) {
-      redirectToLogin();
+      void handleUnauthorized();
     }
     return response;
   };

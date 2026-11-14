@@ -1928,6 +1928,7 @@ mod session_metadata_tests {
             command: "echo".to_string(),
             adoption: Default::default(),
             resume_launch: None,
+            launch_sandbox: None,
             direct_events: false,
             args: Vec::new(),
             env_vars: Vec::new(),
@@ -4028,6 +4029,8 @@ fn usage_event_from_llm_api_call(
             started_at_ns: data.request_started_at_ns,
             completed_at_ns: data.received_at_ns,
             first_usage_at_ns: data.usage_facts.first_usage_at_ns,
+            // The SSZ call carries no window (LRC-AREQ1 is JSON-only): the price table stands in.
+            context_window_tokens: None,
         },
         ah_llm_usage::UsageSource::LocalProxy,
     ))
@@ -4761,6 +4764,13 @@ pub struct RecordArgs {
     /// it a runner cannot be replaced and refuses the preparation.
     #[arg(skip)]
     pub resume_launch: Option<crate::runner_handover::ResumeLaunchFn>,
+
+    /// Says whether this launch runs in a sandbox, which an agent upgrade
+    /// cannot adopt yet (`specs/Live-Upgrades.md` § Stop and resume, step 4).
+    /// Set by the CLI with [`Self::resume_launch`]; without it a runner
+    /// cannot tell and refuses the preparation.
+    #[arg(skip)]
+    pub launch_sandbox: Option<crate::runner_handover::LaunchSandboxFn>,
 
     /// Deliver events on the task manager's socket directly, as
     /// `AH_TASK_MANAGER_DIRECT_SOCKET=1` asks. Set by `--adopt` from the old
@@ -9149,7 +9159,9 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
 
     // The recording's control connection to the task manager, which carries
     // its terminal to the task manager's followers (the WebUI terminal panel,
-    // `/pty`) and their input back (`passthrough_control_bridge`).
+    // `/pty`) and their input back (`passthrough_control_bridge`). The stop
+    // is said when the session is handed over (see where the bridge ends).
+    let (control_bridge_stop, control_bridge_stop_rx) = tokio::sync::watch::channel(false);
     let control_bridge = match (
         args.task_manager_socket.as_ref(),
         args.session_id.as_ref(),
@@ -9167,6 +9179,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                         frames: upgrade_frames_rx,
                     }
                 }),
+                stop: control_bridge_stop_rx,
             })
         }
         _ => None,
@@ -9937,13 +9950,20 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
             context.discard_transition();
         }
     }
-    if let Some(task) = control_bridge_task {
+    if let Some(mut task) = control_bridge_task {
         if handed_over {
             // The session socket is the next runner's now: a bridge that
             // reconnected to it would forward the next runner's terminal over
-            // this runner's link.
-            task.abort();
-            let _ = task.await;
+            // this runner's link. Stop it rather than abort it, so it still
+            // ends the way a recording's end does: its forwarders stop, and
+            // its link delivers what is queued (the driver's last upgrade
+            // frames) and closes, giving up this session's recorder role.
+            // Only a bridge that overruns that is aborted.
+            let _ = control_bridge_stop.send(true);
+            if tokio::time::timeout(Duration::from_secs(10), &mut task).await.is_err() {
+                task.abort();
+                let _ = task.await;
+            }
         } else {
             // The bridge ends with the session socket; give its link the time
             // to deliver what is queued, but never hold the recording's exit
@@ -12810,6 +12830,12 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         let facts = recorded_status_row_facts(&args);
         switchable.set_status_row_agent(facts.agent_software);
         switchable.set_fs_snapshot_mode(facts.fs_snapshot_mode);
+        if let Some(source) = crate::local_context_source::breakdown_source_for_recording(
+            args.session_id.as_deref(),
+            args.remote_usage.as_ref(),
+        ) {
+            switchable.set_context_source(source);
+        }
 
         Some((switchable, viewer_config, terminal))
     } else {
@@ -15320,6 +15346,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                 live_agent_mouse_tracking(&recording_terminal_state, exited),
             );
         }
+
+        // A context breakdown answer arrived (LRC-AREQ4): redraw what shows it.
+        needs_redraw |=
+            viewer_setup.as_ref().is_some_and(|(s, _, _)| s.context_breakdown_changed());
 
         if needs_redraw {
             if let Some((switchable, viewer_config, terminal)) = &mut viewer_setup {
@@ -20166,6 +20196,7 @@ mod daemon_session_client_migration_tests {
             software: "claude".into(),
             recorder: Default::default(),
             resume_launch: None,
+            launch_sandbox: None,
             own_exe: None,
             rollback: false,
         };

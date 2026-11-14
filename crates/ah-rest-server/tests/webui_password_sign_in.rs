@@ -325,6 +325,108 @@ async fn the_password_session_cookie_is_refused_from_another_site_and_for_change
     assert_eq!(change_no_metadata.status(), StatusCode::UNAUTHORIZED);
 }
 
+/// The plain-HTTP fallback of `specs/Self-Hosted-Fleet.md` § 3.9 (the
+/// operator's decision of 2026-11-14, "Both: Origin now, HTTPS next"). The
+/// hub's WebUI is served on plain HTTP, where a browser sends no Fetch
+/// Metadata, so a change the WebUI makes there carries no `Sec-Fetch-Site`
+/// but does carry `Origin`. Such a change is admitted only when `Origin` is
+/// exactly the hub's own origin; a missing, `null` or different one (another
+/// host, port or scheme) is refused, and a request that does carry
+/// `Sec-Fetch-Site` is judged by that header alone. The server is reached on
+/// loopback over plain HTTP, as the hub is on the LAN, and the test sends the
+/// headers a browser would (reqwest sends no Fetch Metadata of its own).
+#[tokio::test]
+async fn a_change_without_fetch_metadata_is_admitted_only_from_the_hubs_own_origin() {
+    let server = start_server().await;
+    server.set_password(PASSWORD);
+    let cookie =
+        session_cookie(&server.sign_in(PASSWORD, Some("same-origin")).await).expect("a session");
+    let http = reqwest::Client::new();
+    let own_origin = server.base.clone();
+    let port: u16 = own_origin.rsplit(':').next().and_then(|p| p.parse().ok()).expect("a port");
+    let change = |origin: Option<String>, sec_fetch_site: Option<&'static str>| {
+        let mut request = http
+            .put(format!("{}{GUARDED_ROUTE}", server.base))
+            .header(header::COOKIE, format!("ah_ui_session={cookie}"))
+            .json(&serde_json::json!({ "preferences": {} }));
+        if let Some(origin) = origin {
+            request = request.header(header::ORIGIN, origin);
+        }
+        if let Some(site) = sec_fetch_site {
+            request = request.header("sec-fetch-site", site);
+        }
+        request.send()
+    };
+
+    // The WebUI's own change over plain HTTP: its own origin, no Fetch Metadata.
+    let own = change(Some(own_origin.clone()), None).await.expect("request");
+    assert_eq!(
+        own.status(),
+        StatusCode::OK,
+        "a change from the hub's own origin over plain HTTP is admitted"
+    );
+
+    // Everything else is refused.
+    let refused: Vec<(&str, Option<String>, Option<&'static str>)> = vec![
+        ("no Origin", None, None),
+        ("Origin: null", Some("null".to_string()), None),
+        (
+            "another host",
+            Some("http://evil.example".to_string()),
+            None,
+        ),
+        (
+            "another port",
+            Some(format!("http://127.0.0.1:{}", port.wrapping_add(1).max(1))),
+            None,
+        ),
+        (
+            "another scheme",
+            Some(format!("https://127.0.0.1:{port}")),
+            None,
+        ),
+        (
+            "a longer origin",
+            Some(format!("{own_origin}.evil.example")),
+            None,
+        ),
+        (
+            "Fetch Metadata says same-site",
+            Some(own_origin.clone()),
+            Some("same-site"),
+        ),
+        (
+            "Fetch Metadata says none",
+            Some(own_origin.clone()),
+            Some("none"),
+        ),
+    ];
+    for (what, origin, site) in refused {
+        let response = change(origin, site).await.expect("request");
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "{what}: a change is refused"
+        );
+    }
+
+    // The fallback covers the routes beyond the data endpoints only: a data
+    // endpoint's change (a step-up) still needs `Sec-Fetch-Site: same-origin`.
+    let step_up = http
+        .post(format!("{}/api/v1/auth/step-up", server.base))
+        .header(header::COOKIE, format!("ah_ui_session={cookie}"))
+        .header(header::ORIGIN, own_origin.clone())
+        .json(&serde_json::json!({ "method": "history-passphrase", "passphrase": "x" }))
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(
+        step_up.status(),
+        StatusCode::UNAUTHORIZED,
+        "a data endpoint's change keeps requiring Fetch Metadata"
+    );
+}
+
 #[tokio::test]
 async fn the_api_key_and_the_ui_login_code_still_work_and_the_login_session_reaches_the_webui() {
     let server = start_server().await;

@@ -76,9 +76,11 @@ describe('AppErrorBoundary', () => {
     expect(screen.getByRole('link', { name: 'Sign in' }).getAttribute('href')).toBe(LOGIN_ROUTE);
   });
 
-  it("sends a 401 to the hub's own sign-in page on a hub that requires sign-in (WSIGN-AREQ1)", () => {
+  it("sends a 401 to the hub's own sign-in page on a hub that requires sign-in (WSIGN-AREQ1)", async () => {
     resetLoginRedirectLatch();
-    enableSingleUserLoginRedirect('/auth/password');
+    // On a hub a 401 navigates once the session check finds it signed out
+    // (`handleUnauthorized`); this case's session is gone.
+    enableSingleUserLoginRedirect('/auth/password', async () => ({ kind: 'signed-out' }));
     render(() => (
       <AppErrorBoundary>
         <Boom error={unauthorizedError()} />
@@ -88,10 +90,30 @@ describe('AppErrorBoundary', () => {
     expect(screen.getByTestId('app-error-unauthenticated')).toBeTruthy();
     expect(screen.queryByTestId('app-error-unknown')).toBeNull();
     expect(screen.queryByText('Something went wrong')).toBeNull();
-    expect(replaceSpy).toHaveBeenCalledWith('/auth/password');
+    await vi.waitFor(() => expect(replaceSpy).toHaveBeenCalledWith('/auth/password'));
     expect(screen.getByRole('link', { name: 'Sign in' }).getAttribute('href')).toBe(
       '/auth/password',
     );
+  });
+
+  it('says the hub refused the request, not "not signed in", when the session is live', async () => {
+    // A hub over plain HTTP can refuse one request with 401 while the session
+    // is live; the panel must not tell a signed-in operator to sign in.
+    resetLoginRedirectLatch();
+    enableSingleUserLoginRedirect('/auth/password', async () => ({
+      kind: 'signed-in',
+      session: { method: 'password', keepSignedIn: false, expiresAt: 0 },
+    }));
+    render(() => (
+      <AppErrorBoundary>
+        <Boom error={unauthorizedError()} />
+      </AppErrorBoundary>
+    ));
+
+    await vi.waitFor(() => expect(screen.getByTestId('app-error-refused')).toBeTruthy());
+    expect(screen.queryByTestId('app-error-unauthenticated')).toBeNull();
+    expect(screen.queryByText(/not signed in/i)).toBeNull();
+    expect(replaceSpy).not.toHaveBeenCalled();
   });
 
   it('reports a 401 as a failure, without redirecting, when there is no hosted sign-in', () => {

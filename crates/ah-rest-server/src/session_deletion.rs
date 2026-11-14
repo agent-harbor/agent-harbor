@@ -27,6 +27,14 @@
 //! - **It leaves the session index.** Its entry, which session search and the
 //!   chat history read, is removed ([`forget_index_entry`]), and the index's
 //!   catch-up does not build it again from the recording.
+//! - **Its origin is told.** A direct session (one another machine's daemon
+//!   registered here) is also deleted on that machine: the deletion is kept
+//!   for the origin ([`record_for_origin`], before the session's row and its
+//!   origin with it go), sent down the origin's reverse stream at once when
+//!   it is live ([`tell_the_origin`]) and on every later stream
+//!   ([`tell_the_origin_what_it_missed`]), and forgotten once the origin
+//!   answers `204` (operator decision, 2026-11-12,
+//!   `specs/Session-Activity-States.md` § How an execution ends, decision 6).
 //! - **A sub-session's parent is told.** The parent (the first of the row's
 //!   `parent_session_ids`) receives the sub-session's `session.finished`,
 //!   "deleted", with the reason quoted as unverified text, when the deleting
@@ -38,11 +46,180 @@ use ah_rest_api_contract::{DeleteSessionRequest, Session, SessionStatus};
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::ahr_events;
 use crate::error::{ServerError, ServerResult};
 use crate::state::AppState;
+
+/// Record that the origin of `session_id` must be told of its deletion, when
+/// `session_id` is a direct session; returns that origin. Called before the
+/// session's row is deleted, because its origin is deleted with it (the
+/// `direct_sessions` row cascades). `None` for any other session, and on a
+/// multi-tenant server, which holds no direct sessions.
+pub(crate) async fn record_for_origin(
+    state: &AppState,
+    tenant: &ah_local_db::TenantContext,
+    session_id: &str,
+) -> ServerResult<Option<String>> {
+    let Some(direct) =
+        crate::handlers::direct_sessions::direct_session(state, tenant, session_id).await?
+    else {
+        return Ok(None);
+    };
+    let org_id = tenant.org_id().as_str();
+    let mut tx = state.db.begin_tenant_tx(org_id).await?;
+    ah_local_db::DirectSessionDeletions::record(
+        tx.as_mut(),
+        org_id,
+        session_id,
+        &direct.origin_device_id,
+    )
+    .await?;
+    tx.commit().await.map_err(ah_local_db::Error::from)?;
+    Ok(Some(direct.origin_device_id))
+}
+
+/// How many `sessionDeleted` requests to one origin wait for answers at
+/// once. A daemon that predates the kind never answers one, so each costs a
+/// full answer timeout: in turn, a backlog of deletions would take that many
+/// timeouts to get through.
+const DELETIONS_IN_FLIGHT: usize = 8;
+
+/// Send `origin` a `sessionDeleted` request for each of `session_ids`, in a
+/// task of its own, at most [`DELETIONS_IN_FLIGHT`] awaiting answers at once,
+/// and forget each deletion the origin answers `204`. Any other answer, or
+/// none, leaves it for the origin's next stream.
+///
+/// With `stream` (the generation of the stream the requests are meant for),
+/// a request is not sent once that stream is gone or replaced: the newer
+/// stream sends every deletion still unacknowledged itself, so carrying on
+/// would only send the origin each one twice.
+pub(crate) fn tell_the_origin(
+    state: &AppState,
+    org_id: &str,
+    origin: &str,
+    session_ids: Vec<String>,
+    stream: Option<u64>,
+) {
+    use futures::StreamExt as _;
+    if session_ids.is_empty() {
+        return;
+    }
+    let state = state.clone();
+    let org_id = org_id.to_string();
+    let origin = origin.to_string();
+    tokio::spawn(async move {
+        let (state, org_id, origin) = (&state, &org_id, &origin);
+        let tell = |session_id: String| async move {
+            if stream.is_some_and(|generation| {
+                state.daemon_channels.generation_of(org_id, origin) != Some(generation)
+            }) {
+                return;
+            }
+            let answer =
+                state.daemon_channels.request_session_deleted(org_id, origin, &session_id).await;
+            let loggable = crate::handlers::direct_sessions::loggable_id(&session_id);
+            match answer {
+                Ok(answer) if answer.status == 204 => {
+                    acknowledge(state, org_id, origin, &session_id).await;
+                    info!(
+                        component = "daemon-channel",
+                        event = "direct_session_deletion_acknowledged",
+                        origin_device_id = %origin,
+                        session_id = %loggable,
+                        "the origin of a deleted direct session deleted its copy"
+                    );
+                }
+                Ok(answer) => warn!(
+                    component = "daemon-channel",
+                    event = "direct_session_deletion_not_acknowledged",
+                    origin_device_id = %origin,
+                    session_id = %loggable,
+                    status = answer.status,
+                    "the origin of a deleted direct session did not delete its copy; it is \
+                     asked again on its next stream"
+                ),
+                Err(crate::daemon_channel::ChannelError::OriginUnreachable) => {}
+                Err(error) => warn!(
+                    component = "daemon-channel",
+                    event = "direct_session_deletion_not_acknowledged",
+                    origin_device_id = %origin,
+                    session_id = %loggable,
+                    reason = %error,
+                    "the origin of a deleted direct session did not answer; it is asked again \
+                     on its next stream"
+                ),
+            }
+        };
+        futures::stream::iter(session_ids)
+            .for_each_concurrent(DELETIONS_IN_FLIGHT, tell)
+            .await;
+    });
+}
+
+/// Send `origin`, whose reverse stream of generation `stream` just opened,
+/// every deletion it has not acknowledged ([`tell_the_origin`]). A store
+/// that cannot be read is logged; the next stream tries again.
+pub(crate) async fn tell_the_origin_what_it_missed(
+    state: &AppState,
+    org_id: &str,
+    origin: &str,
+    stream: u64,
+) {
+    let pending: anyhow::Result<Vec<String>> = async {
+        let mut tx = state.db.begin_tenant_tx(org_id).await?;
+        let pending =
+            ah_local_db::DirectSessionDeletions::unacknowledged(tx.as_mut(), org_id, origin)
+                .await?;
+        tx.commit().await.map_err(ah_local_db::Error::from)?;
+        Ok(pending)
+    }
+    .await;
+    match pending {
+        Ok(pending) => tell_the_origin(state, org_id, origin, pending, Some(stream)),
+        Err(error) => warn!(
+            component = "daemon-channel",
+            origin_device_id = %origin,
+            "cannot read the deletions this origin has not acknowledged: {error:#}"
+        ),
+    }
+}
+
+/// Forget the deletion of `session_id` recorded for `origin`
+/// ([`record_for_origin`]) because the session's row was not deleted after
+/// all: its origin must not delete its copy. A failure is logged; the origin
+/// would then be told of a session this server still holds.
+pub(crate) async fn forget_for_origin(
+    state: &AppState,
+    org_id: &str,
+    origin: &str,
+    session_id: &str,
+) {
+    acknowledge(state, org_id, origin, session_id).await;
+}
+
+/// Forget the deletion of `session_id` that `origin` acknowledged. A failure
+/// is logged: the deletion is then sent again, which the origin answers
+/// `204` again, holding no copy.
+async fn acknowledge(state: &AppState, org_id: &str, origin: &str, session_id: &str) {
+    let result: anyhow::Result<()> = async {
+        let mut tx = state.db.begin_tenant_tx(org_id).await?;
+        ah_local_db::DirectSessionDeletions::acknowledge(tx.as_mut(), org_id, session_id, origin)
+            .await?;
+        tx.commit().await.map_err(ah_local_db::Error::from)?;
+        Ok(())
+    }
+    .await;
+    if let Err(error) = result {
+        warn!(
+            component = "daemon-channel",
+            origin_device_id = %origin,
+            session_id = %crate::handlers::direct_sessions::loggable_id(session_id),
+            "cannot forget an acknowledged deletion: {error:#}"
+        );
+    }
+}
 
 /// The file that marks a recording directory as a deleted session's.
 const DELETION_MARKER: &str = "deleted.json";
@@ -89,7 +266,7 @@ fn marker_path(recordings_dir: &Path, session_id: &str) -> Option<PathBuf> {
 /// Consulted only where a session is found by its recording alone, never for
 /// a session the store holds. No route creates a row under a deleted id (see
 /// the module docs), so a marked id has none.
-pub(crate) fn recording_marked_deleted(recordings_dir: &Path, session_id: &str) -> bool {
+pub fn recording_marked_deleted(recordings_dir: &Path, session_id: &str) -> bool {
     marker_path(recordings_dir, session_id).is_some_and(|marker| {
         std::fs::symlink_metadata(marker).is_ok_and(|metadata| metadata.is_file())
     })

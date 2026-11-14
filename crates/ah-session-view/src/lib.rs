@@ -1,0 +1,106 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Full workspace baselines and parked-repository session views (milestone
+//! WA3 of `milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org`).
+//!
+//! `specs/Workspace-Repositories.md` § "Full workspace starting points and
+//! session views" is the normative text. In short:
+//!
+//! 1. A **baseline** is a prepared (materialized and built) workspace,
+//!    captured immutably by a copy-on-write provider
+//!    ([`provider::CowProvider`]) and recorded with its descriptor's cache key
+//!    ([`ah_domain_types::workspace_starting_point`]).
+//! 2. A **session instance** is a copy-on-write clone of the baseline, so the
+//!    warm build outputs of every repository are present at their original
+//!    paths. Each repository outside the session's selection is renamed into
+//!    `<session-root>/.ah-parked/<repo-id>`, one `rename(2)` each.
+//! 3. The parking directory is one of the session sandbox's hidden paths; on a
+//!    hosted executor the hidden paths also cover the baseline, the
+//!    provider's private copies and the excluded repositories' shared Git
+//!    stores ([`isolation`]).
+//! 4. The layout is verified and the instance **published** before the
+//!    session's first sandboxed command can start
+//!    ([`view::PublishedSessionView`] is the only way to that command). A
+//!    crash before publication leaves an unpublished instance that cleanup
+//!    discards; the next attempt clones the baseline again
+//!    ([`abort_points`]).
+//!
+//! Without a copy-on-write provider, preparation materializes only the
+//! selected closure into a fresh directory and reports the slower path.
+
+pub mod abort_points;
+pub mod isolation;
+pub mod layout;
+pub mod provider;
+pub mod view;
+
+pub use isolation::{ExecutorPlacement, SelectionIsolation, decide_selection_isolation};
+pub use layout::{RepositoryLayout, TenantClonesCache, classify_repository};
+pub use provider::{ClonedInstance, CowProvider, ZfsDaemonProvider};
+pub use view::{
+    BaselineRecord, CleanupReport, ClosureMaterializer, InstancePhase, InstanceRecord,
+    PreparationPath, PublishedSessionView, SessionViewRequest, SessionViewStore, ViewRepository,
+};
+
+/// Why preparing or cleaning up a session view failed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SessionViewError {
+    /// The request is malformed (an unknown repository, a bad id).
+    #[error("invalid session view request: {0}")]
+    InvalidRequest(String),
+    /// A repository's Git layout is neither supported layout; the workspace
+    /// is refused and left as it is.
+    #[error("repository {repository} has an unsupported Git layout: {reason}")]
+    UnsupportedLayout {
+        /// The repository's path in the workspace.
+        repository: String,
+        /// What is wrong with it.
+        reason: String,
+    },
+    /// A hosted session needs `enforced` isolation and the backend cannot
+    /// give it.
+    #[error(
+        "selection_isolation = \"enforced\" needs a sandbox backend whose `filesystem` path-class \
+         cell is measured; the {backend} backend's path-class cell on {host_os} is unmeasured \
+         (\"☐ measure\" in the Sandbox Spec's backend admission matrix until SBP-M4 measures it)"
+    )]
+    EnforcedIsolationUnavailable {
+        /// The backend (`devcontainer`, `vm`, ...).
+        backend: String,
+        /// The host OS.
+        host_os: String,
+    },
+    /// No baseline has this id.
+    #[error("no baseline {0}")]
+    UnknownBaseline(String),
+    /// The copy-on-write provider failed.
+    #[error("copy-on-write provider: {0}")]
+    Provider(String),
+    /// The prepared instance does not have the layout its record promises.
+    #[error("session view verification failed: {0}")]
+    Verification(String),
+    /// The build recipe failed.
+    #[error("build recipe failed: {0}")]
+    Recipe(String),
+    /// The session sandbox refused the view.
+    #[error("session sandbox: {0}")]
+    Sandbox(String),
+    /// A filesystem operation failed.
+    #[error("{context}: {error}")]
+    Io {
+        /// What was being done.
+        context: String,
+        /// The error.
+        error: String,
+    },
+}
+
+impl SessionViewError {
+    pub(crate) fn io(context: impl Into<String>, error: impl std::fmt::Display) -> Self {
+        Self::Io {
+            context: context.into(),
+            error: error.to_string(),
+        }
+    }
+}

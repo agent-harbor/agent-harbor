@@ -131,6 +131,10 @@ impl UsageSource {
 /// `x-claude-code-request-class` constant and the function that derives it
 /// from the request's `querySource`).
 pub const CLAUDE_REQUEST_CLASS_HEADER: &str = "x-claude-code-request-class";
+
+/// Anthropic's beta header, whose `context-1m-*` value asks for the 1M window
+/// ([`crate::occupancy::effective_context_window`]).
+pub const ANTHROPIC_BETA_HEADER: &str = "anthropic-beta";
 /// The sub-agent id Claude Code 2.1.312 sends on every request of a
 /// sub-agent context (never on the main thread's), whether or not the hint
 /// headers are on.
@@ -481,6 +485,11 @@ pub struct UsageRecord {
     /// When the response's first usage event arrived, Unix milliseconds; 0
     /// when unknown (`SessionLlmUsageEvent::first_usage_at_ms`).
     pub first_usage_at_ms: u64,
+    /// The context window the request ran with, which the holder of the
+    /// request decided (LRC-AREQ1, "The effective context window"); `None`
+    /// for a record that carries none, which a reader measures against the
+    /// price table instead.
+    pub context_window_tokens: Option<u64>,
 }
 
 /// The typed record of an in-process usage record (the form session events
@@ -503,6 +512,7 @@ impl From<&ah_domain_types::LlmUsageRecord> for UsageRecord {
             started_at_ms: record.started_at_ms,
             completed_at_ms: record.completed_at_ms,
             first_usage_at_ms: record.first_usage_at_ms,
+            context_window_tokens: record.context_window_tokens,
         }
     }
 }

@@ -572,6 +572,16 @@ and filesystem-provider semantics; dirty state is captured per repo under the
 existing cross-environment rules. Cache keys exclude incidental paths but include
 semantic preparation inputs and the tenant.
 
+The descriptor is `WorkspaceStartingPointDescriptor`
+(`crates/ah-domain-types/src/workspace_starting_point.rs`). Its cache key is
+`wsp1-` and the SHA-256 of the canonical JSON of a derivation version, the tenant
+and the semantic inputs: the workspace source (`ws_<ULID>` or canonical URL) and
+its commit, each repository's commit and path, the closure as a set, the
+materializer id, version and protocol version, the recipe's commands and
+environment, and the OS, architecture and toolchain identities. Incidental
+locations (the checkout, the preparer cache, the materializer executable) are
+stored beside the inputs and never hashed.
+
 This extends the single-repository starting-point layer, whose own launch
 integration is still partial (M7, M8, M15, M23 and M52 in
 [the Session Starting Points plan](../milestones/Session-Starting-Points.plan.org)).
@@ -608,9 +618,21 @@ publication discards the instance and re-clones it from the baseline, which is
 cheap by construction. Cleanup respects active references. Never move files in a
 developer's live checkout or mutate a shared baseline.
 
+Publication is a record, not a path (`crates/ah-session-view`). Each instance is
+recorded as `preparing`, with the handle its clone will have, before the clone
+exists; it is rewritten as `published` (atomically) only after parking and
+verification, and as `ended` at teardown. A preparation holds an exclusive lock on
+its instance while it runs, so cleanup discards exactly the ended instances and the
+`preparing` ones whose lock is free (a crashed preparation). A baseline is released
+only when no published or still-preparing instance references it. Test builds stop
+preparation at three abort points (after the clone, after parking, after
+verification); a build without debug assertions contains no abort point and ignores
+the control variable.
+
 On a provider without same-filesystem copy-on-write clones, fall back to
 materializing only the selected closure into a fresh directory and report the
-slower path; never copy and then delete excluded repositories.
+slower path; never copy and then delete excluded repositories. The session reports
+the path it took (`clone`, with the provider, or `fallback`, with the reason).
 
 **What a narrowed selection guarantees** depends on where the session runs. The
 sandbox model is that the filesystem is readable by default and sensitive paths are
@@ -623,7 +645,12 @@ hidden, so the parking directory is not the only place excluded code exists:
   never spans tenants. Full baseline preparation does not authorize a narrower
   session to read every repository. This needs a sandbox backend whose path-class
   cell in the [Sandbox Spec](Sandboxing/Sandbox-Spec.md) capability matrix is
-  measured; until SBP-M4 measures `devcontainer` and `vm`, they refuse it.
+  measured; until SBP-M4 measures `devcontainer` and `vm`, they refuse it, before
+  anything is prepared, with a diagnostic naming the backend and its unmeasured
+  path-class cell. The hidden paths also cover the directory that holds the other
+  sessions' instances (fallback instances included), since another session's
+  instance may hold this session's excluded repositories not parked; the session's own
+  root, a writable path below it, stays reachable.
 - **A developer's own machine — a focus and speed aid, not a boundary.** Only the
   parking directory is hidden. The developer's live checkout and the shared clones
   cache stay readable, as everything else on the machine does. The session records
@@ -634,8 +661,13 @@ hidden, so the parking directory is not the only place excluded code exists:
 cache; that cache stays readable so Git works inside the session. This exposes
 other branches of repositories the session may already see, which is accepted. In
 the legacy `.repo/` layout, the selected repositories' `.repo/projects/<name>.git`
-directories stay readable; others are hidden on hosted executors. Unsupported
-layouts are refused rather than repaired.
+directories stay readable; others are hidden on hosted executors. A self-contained
+repository (a `.git` directory without alternates, as the plain Git materializer
+produces) borrows no shared store and is supported as well. Unsupported layouts —
+a `.git` file (a worktree or submodule link), a relative alternates entry, a `.git`
+symlink that leaves `.repo/projects/`, and on a hosted executor an alternates entry
+outside the tenant's clones cache — are refused rather than repaired, before the
+recipe runs or anything is written.
 
 Use logical workspace identity plus an explicit session view/commit map in task,
 search, notification, and Coordinator routing. Local discovery and indexing use

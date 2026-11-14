@@ -1708,17 +1708,22 @@ stackable_hooks::hook! {
 
 stackable_hooks::hook! {
     unsafe fn connect(fd: libc::c_int, addr: *const libc::sockaddr, addrlen: libc::socklen_t) -> libc::c_int => my_connect {
-        if let Some((redirected, redirected_len)) =
-            unsafe { crate::net_redirect::redirected_sockaddr(fd, addr, addrlen) }
-        {
-            return stackable_hooks::call_next!(
-                fd,
-                redirected.as_ptr() as *const libc::sockaddr,
-                redirected_len
-            );
+        match unsafe { crate::net_redirect::connect_action(fd, addr, addrlen) } {
+            crate::net_redirect::ConnectAction::Redirect(redirected, redirected_len) => {
+                stackable_hooks::call_next!(
+                    fd,
+                    redirected.as_ptr() as *const libc::sockaddr,
+                    redirected_len
+                )
+            }
+            crate::net_redirect::ConnectAction::Refuse => {
+                crate::net_redirect::set_errno(libc::ECONNREFUSED);
+                -1
+            }
+            crate::net_redirect::ConnectAction::Proceed => {
+                stackable_hooks::call_next!(fd, addr, addrlen)
+            }
         }
-
-        stackable_hooks::call_next!(fd, addr, addrlen)
     }
 }
 
@@ -1736,31 +1741,38 @@ stackable_hooks::hook! {
     ) -> libc::c_int => my_connectx {
         if !endpoints.is_null() {
             let endpoints_ref = unsafe { &*endpoints };
-            if let Some((redirected, redirected_len)) = unsafe {
-                crate::net_redirect::redirected_sockaddr(
+            match unsafe {
+                crate::net_redirect::connect_action(
                     socket,
                     endpoints_ref.sae_dstaddr,
                     endpoints_ref.sae_dstaddrlen,
                 )
             } {
-                let redirected_endpoints = libc::sa_endpoints_t {
-                    sae_srcif: endpoints_ref.sae_srcif,
-                    sae_srcaddr: endpoints_ref.sae_srcaddr,
-                    sae_srcaddrlen: endpoints_ref.sae_srcaddrlen,
-                    sae_dstaddr: redirected.as_ptr() as *const libc::sockaddr,
-                    sae_dstaddrlen: redirected_len,
-                };
+                crate::net_redirect::ConnectAction::Redirect(redirected, redirected_len) => {
+                    let redirected_endpoints = libc::sa_endpoints_t {
+                        sae_srcif: endpoints_ref.sae_srcif,
+                        sae_srcaddr: endpoints_ref.sae_srcaddr,
+                        sae_srcaddrlen: endpoints_ref.sae_srcaddrlen,
+                        sae_dstaddr: redirected.as_ptr() as *const libc::sockaddr,
+                        sae_dstaddrlen: redirected_len,
+                    };
 
-                return stackable_hooks::call_next!(
-                    socket,
-                    &redirected_endpoints as *const libc::sa_endpoints_t,
-                    associd,
-                    flags,
-                    iov,
-                    iovcnt,
-                    len,
-                    connid
-                );
+                    return stackable_hooks::call_next!(
+                        socket,
+                        &redirected_endpoints as *const libc::sa_endpoints_t,
+                        associd,
+                        flags,
+                        iov,
+                        iovcnt,
+                        len,
+                        connid
+                    );
+                }
+                crate::net_redirect::ConnectAction::Refuse => {
+                    crate::net_redirect::set_errno(libc::ECONNREFUSED);
+                    return -1;
+                }
+                crate::net_redirect::ConnectAction::Proceed => {}
             }
         }
 

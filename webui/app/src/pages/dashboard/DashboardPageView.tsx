@@ -8,7 +8,7 @@
  */
 
 import { Meta, Title } from '@solidjs/meta';
-import { For, Show, type JSX } from 'solid-js';
+import { For, Show, Suspense, type JSX } from 'solid-js';
 
 import { DashboardLoading } from '../../components/dashboard/DashboardLoading';
 import { BrowserHandoffInbox } from '../../components/inbox/BrowserHandoffInbox';
@@ -75,18 +75,24 @@ export function DashboardPageView(props: { vm: DashboardPageVM }) {
           <BrowserHandoffInbox fetcher={handoffs().list} responder={handoffs().respond} />
         )}
       </Show>
-      <Show when={vm.ready()} fallback={<DashboardLoading />}>
-        <SessionCardServices vm={vm}>
-          <TaskFeed
-            initialTasks={vm.tasks()!}
-            initialSessions={vm.sessions()!}
-            initialDrafts={vm.drafts()!}
-            {...(vm.availableModels() ? { availableModels: vm.availableModels()! } : {})}
-            {...(vm.repositoryCatalog ? { repositoryCatalog: vm.repositoryCatalog } : {})}
-            onDraftTaskCreated={vm.onDraftTaskCreated}
-          />
-        </SessionCardServices>
-      </Show>
+      {/* `vm.ready()` reads the routes' async resources, and a pending read suspends
+          the nearest boundary. Without this one that is the app's root boundary,
+          which has no fallback: the whole page, header included, stayed blank
+          until the slowest read (the task list) settled. Here only the feed waits. */}
+      <Suspense fallback={<DashboardLoading />}>
+        <Show when={vm.ready()} fallback={<DashboardLoading />}>
+          <SessionCardServices vm={vm}>
+            <TaskFeed
+              initialTasks={vm.tasks()!}
+              initialSessions={vm.sessions()!}
+              initialDrafts={vm.drafts()!}
+              {...(vm.availableModels() ? { availableModels: vm.availableModels()! } : {})}
+              {...(vm.repositoryCatalog ? { repositoryCatalog: vm.repositoryCatalog } : {})}
+              onDraftTaskCreated={vm.onDraftTaskCreated}
+            />
+          </SessionCardServices>
+        </Show>
+      </Suspense>
     </>
   );
 }

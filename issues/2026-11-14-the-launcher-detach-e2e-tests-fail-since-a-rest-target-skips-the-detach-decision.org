@@ -1,0 +1,63 @@
+#+TITLE: The launcher detach e2e tests fail: a REST target now skips the detach decision, and the coordinate child runs the ambient claude
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor =agents= =94d9217563f= on m3 (macOS), debug =ah= built from it, with and without the uncommitted launcher-commands daemon-isolation work of that day
+  :area: =tests/e2e-tests/launcher-commands/tests/launcher_detach.rs= (=test_every_launching_command_resolves_detach_through_one_helper=, =a_detached_child_settles_the_session_its_launcher_printed=); =crates/ah-cli/src/agent_launchers.rs= (=run=, =run_on_server=)
+  :END:
+
+* Observed
+
+  =just test-rust-package-focused launcher-commands-e2e -E 'binary(launcher_detach)'=
+  fails both cases, on the unmodified tree as well.
+
+** =test_every_launching_command_resolves_detach_through_one_helper=
+
+  "24 of 108 (command, chain row) pairs disagreed with the one shared
+  resolver": for each of the six direct launchers (=ah claude=, =codex=,
+  =goose=, =grok=, =opencode=, =agy=), the four rows that expect a detach
+  (=--detach=, a truthy =AH_DETACH_AGENTS=, an unusable value falling
+  through, =agents.detach = "always"= in repository config) observe the
+  foreground, every one with
+
+  : Error: failed to read prompt file /nonexistent/prompt.md: No such file or directory (os error 2)
+
+  The harness points eleven commands at a dead REST base URL
+  (=AH_API_BASE_URL=http://127.0.0.1:1=, module docs "No agent, no LLM, no
+  daemon") so a foreground launch fails fast. Since Self-Hosted-Fleet M14
+  (=cb9e9b274d9=, 2026-11-01) a direct launch with a server target returns
+  into =run_on_server= before the detach decision ("There is no local agent
+  to record or to detach from, so neither the recorder nor the detach
+  decision below applies"), and =run_on_server= reads the prompt file first.
+  So for the direct launchers the harness no longer reaches the resolver.
+
+** =a_detached_child_settles_the_session_its_launcher_printed=
+
+  The detached child of =ah claude --detach --no-record --no-sandbox
+  --non-interactive "a detached coordinate check"= never settles within
+  120 s; its report stays =running= and the launch printed
+  "Not logged in · Please run /login". The fixture puts only a slow =git=
+  shim in front of the ambient =PATH= (=Fixture::slow_path=), so the child
+  runs whatever =claude= the test runner's =PATH= has (with the fixture's
+  =HOME=, hence not logged in) instead of a stand-in, and that =claude= does
+  not exit. A test must not depend on, or start, a real agent binary from
+  the runner's environment.
+
+* Expected
+
+  =specs/Auto-Daemonization.md= § "Choosing foreground or detached" (the
+  precedence table; "=--api-base-url= *should be* always detached … This
+  rule is not implemented") and § "Implementation gap" item 3 (one resolver
+  shared by every launching command): every launching command is measured
+  against that chain. Whether a server-target launch should consult it
+  (the spec's unimplemented "always detached" rule) or legitimately bypasses
+  it (SHF M14's comment) is not decided by the spec; either way the test's
+  fail-fast harness for the six direct launchers must not be a server
+  target, or the spec must say these launches are out of the chain.
+
+  =a_detached_child_settles_…= expects a detached child to settle the
+  session it printed (=specs/Auto-Daemonization.md=, =specs/Task-Resource-Management.md=);
+  it needs a stand-in =claude= (=AH_CLAUDE_BINARY= or a =PATH= entry of the
+  fixture's own) that exits.

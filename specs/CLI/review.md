@@ -100,7 +100,10 @@ OPTIONS
                            copilot, gemini, opencode, qwen, cursor, antigravity, goose, amp,
                            and supported cloud variants. ACP is not supported.
   --model <MODEL>         Model override
-  --account <NAME>        Credential account for the selected agent launcher
+  --account <NAME>        Credential account for the selected agent launcher:
+                           its name, or the `<agent>:<name>` label
+                           `ah accounts list` prints. A label is checked
+                           against every reviewer before the review starts.
   --no-sandbox            Disable the launcher sandbox for review agents
   --allow-network <BOOL>  Allow or deny network access in the launcher sandbox
   --web                   Enable web search for agents that support it
