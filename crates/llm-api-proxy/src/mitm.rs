@@ -6208,6 +6208,11 @@ async fn apply_monitor_bootstrap(
     headers: &[(String, String)],
     body: Vec<u8>,
 ) -> BootstrapStage {
+    // TEST-ONLY (feature `manager-feed-poc`, Manager technique G measurement):
+    // rewrite a fork's unstable prefix details back to its baseline's, on any
+    // endpoint (agy's Cloud Code requests are not Messages requests).
+    #[cfg(feature = "manager-feed-poc")]
+    let body = normalize_prefix_poc(target, headers, body);
     let Some(endpoint) = monitor_bootstrap::messages_endpoint(method, target) else {
         return BootstrapStage::Forward(body);
     };
@@ -6254,6 +6259,26 @@ async fn apply_monitor_bootstrap(
             body,
             "monitor_bootstrap",
         )),
+    }
+}
+
+/// TEST-ONLY (feature `manager-feed-poc`): the technique G stage of
+/// [`crate::manager_prefix_norm_poc`], applied to a body this proxy can decode
+/// and parse; anything else is returned untouched.
+#[cfg(feature = "manager-feed-poc")]
+fn normalize_prefix_poc(target: &str, headers: &[(String, String)], body: Vec<u8>) -> Vec<u8> {
+    let Some(stage) = crate::manager_prefix_norm_poc::stage() else {
+        return body;
+    };
+    let parsed = decode_request_body(headers, &body)
+        .and_then(|(codec, decoded)| Some((codec, serde_json::from_slice(&decoded).ok()?)));
+    let Some((codec, mut payload)) = parsed else {
+        return body;
+    };
+    if stage.normalize(target, &mut payload).changed() {
+        reencode_request_body(codec, &payload, body, "manager_prefix_norm_poc")
+    } else {
+        body
     }
 }
 

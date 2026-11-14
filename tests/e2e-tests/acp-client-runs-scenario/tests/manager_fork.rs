@@ -439,6 +439,45 @@ async fn e2e_agy_fork_conversation_prefix() -> Result<()> {
             system.contains(&format!("Conversation ID: {fork}")),
             "agy {version}: the fork's system prompt names its own conversation"
         );
+
+        // Technique G (specs/Manager-Agent.md § G. Proxy prefix normalization):
+        // the TEST-ONLY normalizer of the proxy, applied to the requests agy
+        // really sent, as the proxy applies it before forwarding, puts the
+        // parent's conversation ID back, and the parent's last request is then
+        // a prefix of the fork's first. The live cache is measured by
+        // scripts/measure_manager_fork_agy.py --normalize. Checked with the
+        // crate's TEST-ONLY `manager-feed-poc` feature.
+        #[cfg(feature = "manager-feed-poc")]
+        {
+            use llm_api_proxy::manager_prefix_norm_poc::{AGY_CONVERSATION_ID, Normalizer};
+            let mut normalizer = Normalizer::default();
+            let mut parent_body = parent_last.body.clone();
+            let mut fork_body = fork_first.body.clone();
+            let recorded = normalizer.normalize(&mut parent_body);
+            ensure!(
+                recorded.recorded == [AGY_CONVERSATION_ID] && !recorded.changed(),
+                "the parent is the baseline and is forwarded unchanged: {recorded:?}"
+            );
+            let rewritten = normalizer.normalize(&mut fork_body);
+            ensure!(
+                rewritten.rewrote == [AGY_CONVERSATION_ID]
+                    && rewritten.replaced_id.as_ref().is_some_and(|(from, _)| *from == fork),
+                "the fork's own ID is replaced: {rewritten:?}"
+            );
+            let normalized = compare_fork_prefix(
+                format,
+                &parent_body,
+                "PARENT-ANSWER-2",
+                question,
+                &fork_body,
+            );
+            ensure!(
+                normalized.parent_prefix_reproduced
+                    && normalized.carries_parent_response
+                    && normalized.ends_with_question,
+                "agy {version}: with G the parent's prefix is reproduced: {normalized:#?}"
+            );
+        }
         Ok(())
     }
     .await;
