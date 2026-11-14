@@ -3,10 +3,13 @@
 
 # nix-darwin integration for Nix-managed Agent Harbor installs.
 #
-# The module performs Nix GC-root orchestration during `darwin-rebuild switch`
-# and installs a LaunchAgent for the user daemon. The LaunchAgent intentionally
-# does not declare launchd Sockets yet because `ah server start` does not check
-# in with launchd to consume inherited descriptors.
+# The module installs a LaunchAgent for the user daemon and, through
+# darwin-modules/ah-user-daemon.nix, a run-once LaunchAgent that hands the
+# primary user's daemon over to this package whenever the package changes. The
+# handoff is NOT run from the root activation: root can reach neither a user's
+# daemon nor their GUI session (see that file). The daemon LaunchAgent
+# intentionally does not declare launchd Sockets yet because `ah server start`
+# does not check in with launchd to consume inherited descriptors.
 
 {
   config,
@@ -21,25 +24,10 @@ let
   defaultUser = if configuredPrimaryUser == null then "agent-harbor" else configuredPrimaryUser;
   defaultUserConfig = if builtins.hasAttr defaultUser users then users.${defaultUser} else { };
   defaultUserHome = defaultUserConfig.home or "/Users/${defaultUser}";
-  daemonGcRoot = "${cfg.gcRootsDir}/daemon-${builtins.baseNameOf "${cfg.package}"}";
-  doubleQuote =
-    value:
-    "\"${
-      builtins.replaceStrings
-        [
-          "\\"
-          "\""
-          "`"
-        ]
-        [
-          "\\\\"
-          "\\\""
-          "\\`"
-        ]
-        value
-    }\"";
 in
 {
+  imports = [ ./darwin-modules/ah-user-daemon.nix ];
+
   options.services.agent-harbor = {
     enable = lib.mkEnableOption "Agent Harbor";
 
@@ -128,32 +116,28 @@ in
   config = lib.mkIf cfg.enable {
     environment.systemPackages = [ cfg.package ];
 
-    system.activationScripts.launchd.text = lib.mkBefore ''
-      mkdir -p ${doubleQuote cfg.activationStore} ${doubleQuote cfg.gcRootsDir} ${doubleQuote cfg.logDir}
-      if id -u ${lib.escapeShellArg cfg.user} >/dev/null 2>&1; then
-        chown -R ${lib.escapeShellArg cfg.user}:${lib.escapeShellArg cfg.group} ${doubleQuote cfg.activationStore} ${doubleQuote cfg.gcRootsDir} ${doubleQuote cfg.logDir}
-      fi
-      rm -f ${doubleQuote daemonGcRoot}
-      ${lib.escapeShellArg cfg.nixStoreBin} --add-root ${doubleQuote daemonGcRoot} --indirect --realise ${lib.escapeShellArg "${cfg.package}"}
-      if id -u ${lib.escapeShellArg cfg.user} >/dev/null 2>&1; then
-        chown -h ${lib.escapeShellArg cfg.user}:${lib.escapeShellArg cfg.group} ${doubleQuote daemonGcRoot}
-      fi
-      export AH_ACTIVATION_STORE=${doubleQuote cfg.activationStore}
-      export AH_RUNTIME_ROOT=${lib.escapeShellArg "${cfg.package}"}
-      export AH_RUNTIME_ROOT_CHANNEL=nix
-      export AH_RUNTIME_GC_ROOT=${doubleQuote daemonGcRoot}
-      export AH_NIX_GC_ROOTS_DIR=${doubleQuote cfg.gcRootsDir}
-      export AH_NIX_STORE_BIN=${lib.escapeShellArg cfg.nixStoreBin}
-      export AH_BIN=${lib.escapeShellArg "${cfg.package}/bin/ah"}
-      export AH_DAEMON_PID_FILE=${doubleQuote cfg.pidFile}
-      ${lib.escapeShellArg "${cfg.package}/bin/ah"} server activate-installed-version \
-        --installed-version-dir ${lib.escapeShellArg "${cfg.package}"} \
-        --storage-mode external-immutable \
-        --runtime-channel nix \
-        --activation-store ${doubleQuote cfg.activationStore} \
-        --runtime-pin ${doubleQuote daemonGcRoot} \
-        --pid-file ${doubleQuote cfg.pidFile}
-    '';
+    assertions = [
+      {
+        assertion = cfg.user == config.system.primaryUser;
+        message = "services.agent-harbor.user must be system.primaryUser: nix-darwin loads user agents for the primary user only, so no other user's daemon can be handed over.";
+      }
+    ];
+
+    # The GC root, the activation-store directories and the handoff agent.
+    services.agent-harbor.user-daemon = {
+      enable = true;
+      inherit (cfg)
+        package
+        group
+        userHome
+        applicationSupportDir
+        activationStore
+        gcRootsDir
+        pidFile
+        logDir
+        nixStoreBin
+        ;
+    };
 
     # The per-user startup service, under the label `ah server autostart` uses
     # (com.agent-harbor.daemon), so launchd holds one job and the CLI's status

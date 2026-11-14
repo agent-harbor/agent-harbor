@@ -46,6 +46,10 @@
     darwinModules = {
       agent-harbor = import ./darwin-module.nix;
       default = import ./darwin-module.nix;
+      # The per-user daemon handoff alone (services.agent-harbor.user-daemon),
+      # for hosts whose services.agent-harbor options come from another module
+      # (infra's nix-darwin fork).
+      ah-user-daemon = import ./darwin-modules/ah-user-daemon.nix;
     };
 
     homeManagerModules = {

@@ -1355,9 +1355,45 @@ because the package store path changed. The NixOS system module path uses
 `system.userActivationScripts` for the same per-user activation contract and
 sets `restartIfChanged = false` on the systemd user service.
 
-The current nix-darwin module uses the same installed-version activation command
-and a LaunchAgent that starts the stable system-profile `ah` launcher with
-runtime metadata. The LaunchAgent plist avoids concrete Nix store paths so
+A system-level activation (NixOS `switch-to-configuration`, `darwin-rebuild
+switch`) runs as root. A root process can neither hand over a user's daemon,
+which, with its activation store and session, belongs to that user, nor start a
+daemon in the user's GUI session (macOS charges a daemon's Local Network access
+to the session that started it). So the per-user handoff of a system-managed
+host is always run **as the user, from the user's own session**, and the system
+only arranges for it to run:
+
+- **NixOS.** `nixosModules.ah-user-daemon` puts the activation command in
+  `system.userActivationScripts`. On every switch, `switch-to-configuration`
+  runs, for each user logind lists (logged in or lingering), a process as that
+  user that restarts `nixos-activation.service` in the user's manager, which
+  runs those scripts; a user with no manager is handed over at the next login.
+  The activation keeps a live daemon only when its `AH_RUNTIME_ROOT` and
+  `AH_ACTIVATION_STORE` name the installed version and store being activated
+  (`daemon_runs_installed_version`), so a system must export the same
+  `AH_*` activation variables to login shells as the Home Manager module's
+  `home.sessionVariables` do, or every switch replaces a healthy daemon.
+- **nix-darwin.** `darwinModules.ah-user-daemon`
+  (`services.agent-harbor.user-daemon`) does as root only what needs root: the
+  activation-store and log directories and the daemon's indirect Nix GC root,
+  owned by the primary user. The handoff is a run-once LaunchAgent,
+  `com.agent-harbor.activate-installed-version`, with `RunAtLoad`, the package
+  root in its arguments, `AbandonProcessGroup` (launchd kills what a finished job
+  leaves in its process group, which is exactly the successor daemon) and a
+  `NumberOfFiles` soft limit of 4096 (the macOS default of 256 let a handed-over
+  daemon die with "Too many open files"). nix-darwin installs it in the primary
+  user's `~/Library/LaunchAgents` and, only when the plist changed, loads it with
+  `launchctl asuser <uid> sudo --user=<user> -- launchctl load -w`, in the
+  user's GUI session. A new pin changes the plist, so the handoff runs once per
+  pin change, as the user; a switch that moves nothing reloads nothing, and the
+  agent also runs at the next login when nobody was logged in. Only the primary
+  user is served, because nix-darwin manages no other user's agents.
+  `darwinModules.agent-harbor` delegates to it and no longer runs the activation
+  command from the root activation. `scripts/check-darwin-user-activation.sh`
+  holds this against the real nix-darwin.
+
+The daemon's own nix-darwin LaunchAgent starts the stable system-profile `ah`
+launcher with runtime metadata. Its plist avoids concrete Nix store paths so
 Darwin activation does not unload the live daemon merely because the package
 store path changed; the package wrapper supplies the concrete runtime root and
 daemon GC root when the daemon is launched. The module does not yet configure
