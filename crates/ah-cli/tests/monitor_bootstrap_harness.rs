@@ -307,6 +307,7 @@ impl Proxy {
         let (ca_cert_path, ca_key_path) = write_ca_to_dir(&ca, dir.path()).expect("write CA");
         let bootstrap = MonitorBootstrap::new(spec.clone()).expect("bootstrap");
         let mitm = TlsMitmProxy::bind(TlsMitmConfig {
+            spend_gate: None,
             listen_addr: "127.0.0.1:0".parse().expect("address"),
             ca_cert_path: ca_cert_path.clone(),
             ca_key_path,

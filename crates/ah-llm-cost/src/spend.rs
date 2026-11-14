@@ -26,6 +26,7 @@ pub use ah_domain_types::spend::{
 };
 
 use crate::prices::PriceTable;
+use crate::usage::UsageBreakdown;
 
 /// One effective cap of one scope over one window, as the resolved policy
 /// states it. Either unit may be absent; a limit with neither caps nothing.
@@ -254,6 +255,38 @@ impl TurnAdmission {
     }
 }
 
+/// One limit a settled turn brought to its soft threshold or beyond
+/// ([`SpendEnforcer::commit_turn_spend`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpendCrossing {
+    /// The index of the limit in [`SpendEnforcer::limits`].
+    pub limit_index: usize,
+    /// The limit's utilization after the turn, in the unit that crossed.
+    pub utilization: SpendUtilization,
+    /// Whether utilization is at or above the limit's `hard_limit_percent`:
+    /// the breaker is armed. A crossing that is not `breaker` reached the
+    /// soft threshold only.
+    pub breaker: bool,
+}
+
+/// What settling one completed turn priced and crossed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TurnSettlement {
+    /// The turn's API-equivalent cost, microdollars; `None` when unpriced.
+    pub cost_microdollars: Option<u64>,
+    /// Every limit the turn brought to its soft threshold or beyond.
+    pub crossings: Vec<SpendCrossing>,
+}
+
+/// The committed spend of `limit`'s scope in its window, if any row holds it.
+fn spend_row<'s>(spend: &'s [ScopeSpend], limit: &SpendLimit) -> Option<&'s ScopeSpend> {
+    spend.iter().find(|row| {
+        row.scope_kind == limit.scope_kind
+            && row.scope_id == limit.scope_id
+            && row.window == limit.window
+    })
+}
+
 /// The pre-turn spend gate over one session's hierarchy: its effective limits
 /// on every scope, the policy modes, and the price table that decides whether
 /// a model is priced.
@@ -311,11 +344,7 @@ impl<'a> SpendEnforcer<'a> {
         let mut tripped: Option<SpendUtilization> = None;
 
         for limit in &self.limits {
-            let spent = spend.iter().find(|row| {
-                row.scope_kind == limit.scope_kind
-                    && row.scope_id == limit.scope_id
-                    && row.window == limit.window
-            });
+            let spent = spend_row(spend, limit);
             let units = [
                 (
                     SpendUnit::Usd,
@@ -390,6 +419,70 @@ impl<'a> SpendEnforcer<'a> {
         }
 
         TurnAdmission::Admitted { notices }
+    }
+
+    /// Settle a turn that was admitted and has completed
+    /// (`specs/Spend-Circuit-Breakers.md` §"Boundary 1", item 3, "Post-turn
+    /// settlement").
+    ///
+    /// The turn is priced once with [`PriceTable::cost_microdollars`] from its
+    /// provider-reported `usage`. `spend_after` is the committed spend of the
+    /// scopes the turn falls under, read after the turn's entry was recorded,
+    /// so it already includes the turn. Each limit at or above its
+    /// `soft_warn_percent` is reported as a [`SpendCrossing`], and one at or
+    /// above its `hard_limit_percent` also has its breaker armed.
+    ///
+    /// The function is pure. The caller persists the crossings with the
+    /// ledger's conditional updates, which decide whether a crossing is the
+    /// first one of its window, so a warning is emitted once per crossing.
+    pub fn commit_turn_spend(
+        &self,
+        request: &TurnRequest<'_>,
+        usage: &UsageBreakdown,
+        spend_after: &[ScopeSpend],
+    ) -> TurnSettlement {
+        let cost_microdollars = self.prices.cost_microdollars(request.model, usage, request.on);
+        let usd_applies = request
+            .subscription
+            .is_none_or(|_| self.policy.subscription_accounting.enforces_usd());
+        let mut crossings = Vec::new();
+        for (limit_index, limit) in self.limits.iter().enumerate() {
+            let spent = spend_row(spend_after, limit);
+            let units = [
+                (
+                    SpendUnit::Usd,
+                    limit.usd_microdollars.filter(|_| usd_applies),
+                    spent.map_or(0, |row| row.spent_microdollars),
+                ),
+                (
+                    SpendUnit::Tokens,
+                    limit.tokens,
+                    spent.map_or(0, |row| row.spent_tokens),
+                ),
+            ];
+            for (unit, cap, spent) in units {
+                let Some(cap) = cap else { continue };
+                let utilization = SpendUtilization {
+                    scope_kind: limit.scope_kind,
+                    scope_id: limit.scope_id.clone(),
+                    window: limit.window,
+                    unit,
+                    limit: cap,
+                    spent,
+                };
+                if utilization.reached(limit.soft_warn_percent) {
+                    crossings.push(SpendCrossing {
+                        limit_index,
+                        breaker: utilization.reached(limit.hard_limit_percent),
+                        utilization,
+                    });
+                }
+            }
+        }
+        TurnSettlement {
+            cost_microdollars,
+            crossings,
+        }
     }
 
     /// The USD-capped limit that refuses an unpriced request, if any:

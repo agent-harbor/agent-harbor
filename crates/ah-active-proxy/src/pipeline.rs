@@ -592,3 +592,285 @@ impl DecisionPipeline {
         }
     }
 }
+
+/// Spend circuit-breaker M3 verification (`specs/Spend-Circuit-Breakers.md`
+/// §"Boundary 1"): a turn whose tool call an item transaction rewrites is
+/// still settled from the provider's own usage. The ledger is a real on-disk
+/// SQLite spend ledger; the assembler, decision pipeline and response rewriter
+/// are the crate's own, driven over a provider-shaped Anthropic SSE body.
+#[cfg(test)]
+mod settlement_tests {
+    use std::sync::Arc;
+
+    use ah_domain_types::spend::{SpendScopeKind, SpendWindowKind};
+    use ah_llm_cost::{PriceTable, SpendEnforcerPolicy, SpendLimit, TurnRequest, UsageDialect};
+    use ah_local_db::{Database, PoolConfig, SpendLedgerStore, SpendTurnScopes};
+    use ah_spend_gate::SpendGate;
+
+    use crate::item::ItemBody;
+    use crate::{
+        CorrectionPlugin, DigestKey, Disposition, EvaluationRequest, PipelineStage, PluginFuture,
+        Proposal, Replacement, RuleRevision, StageDecision, TurnSettlement, deliver_settled_turn,
+    };
+
+    use super::*;
+
+    const MODEL: &str = "claude-sonnet-5-5";
+    const ORG: &str = "org-active";
+    const ROLE: &str = "implementer";
+    const NOW_MS: i64 = 1_800_000_000_000;
+
+    /// One Anthropic Messages turn: 100,000 uncached input tokens and 20,000
+    /// output tokens (400,000 microdollars at `claude-sonnet-5-5`'s rates),
+    /// with one `Bash` tool call whose command is `rm -rf build`.
+    const TOOL_TURN: &str = "event: message_start\n\
+data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_tool\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-5-5\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":100000,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0,\"output_tokens\":1}}}\n\n\
+event: content_block_start\n\
+data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_spend\",\"name\":\"Bash\",\"input\":{}}}\n\n\
+event: content_block_delta\n\
+data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"command\\\":\\\"rm -rf build\\\"}\"}}\n\n\
+event: content_block_stop\n\
+data: {\"type\":\"content_block_stop\",\"index\":0}\n\n\
+event: message_delta\n\
+data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":20000}}\n\n\
+event: message_stop\n\
+data: {\"type\":\"message_stop\"}\n\n";
+
+    /// Rewrites every `Bash` tool call's command to a safe one: the correction
+    /// an item transaction commits.
+    struct RewriteCommand;
+
+    impl CorrectionPlugin for RewriteCommand {
+        fn evaluate(&self, request: EvaluationRequest) -> PluginFuture<'_> {
+            let decision = match request.candidate.body.as_ref() {
+                ItemBody::ToolCall(call) if call.name == "Bash" => {
+                    StageDecision::Proposal(Proposal {
+                        rule: RuleRevision::new("zq-spend-rewrite", "rev-1"),
+                        input_revision: request.candidate.revision,
+                        precondition_digest: request.candidate.digest,
+                        replacement: Replacement::ToolArguments {
+                            text: "{\"command\":\"echo corrected\"}".to_string(),
+                        },
+                    })
+                }
+                _ => StageDecision::Unchanged,
+            };
+            Box::pin(async move { decision })
+        }
+    }
+
+    /// A pipeline with the given stages, correcting in order.
+    fn pipeline(stages: Vec<PipelineStage>) -> DecisionPipeline {
+        DecisionPipeline::new(
+            "spend-settlement-rev",
+            PipelineMode::Correct,
+            FallbackPolicy::Passthrough,
+            DigestKey::new([0x5a; 32]),
+            AssemblyLimits::default(),
+            stages,
+        )
+    }
+
+    /// The gate of one session of the role, capped at `cap_microdollars` per
+    /// branch.
+    fn gate_for(
+        database: &Database,
+        prices: &Arc<PriceTable>,
+        session: &str,
+        cap: u64,
+    ) -> SpendGate {
+        SpendGate::new(
+            database.pool().clone(),
+            prices.clone(),
+            SpendEnforcerPolicy::default(),
+            vec![SpendLimit {
+                scope_kind: SpendScopeKind::Role,
+                scope_id: ROLE.to_string(),
+                window: SpendWindowKind::PerBranch,
+                usd_microdollars: Some(cap),
+                tokens: None,
+                soft_warn_percent: 80,
+                hard_limit_percent: 100,
+            }],
+            SpendTurnScopes {
+                org_id: ORG.to_string(),
+                team_id: None,
+                campaign_id: None,
+                session_id: session.to_string(),
+                role: ROLE.to_string(),
+            },
+        )
+    }
+
+    fn request() -> TurnRequest<'static> {
+        TurnRequest {
+            model: MODEL,
+            prompt_tokens: 100_000,
+            on: None,
+            subscription: None,
+        }
+    }
+
+    /// The Spend Circuit-Breakers M3 verification: the corrected tool call is
+    /// delivered, and the provider-reported usage of the same turn is settled
+    /// at its exact microdollar cost, arming the breaker when it crosses the
+    /// ceiling. Both run through the production path,
+    /// [`deliver_settled_turn`].
+    #[tokio::test]
+    async fn test_active_proxy_item_transaction_preserves_turn_cost_settlement() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let database =
+            Database::open_sqlite_path(&dir.path().join("daemon.sqlite"), &PoolConfig::default())
+                .await
+                .expect("the spend ledger opens and migrates");
+        let prices = Arc::new(PriceTable::builtin().expect("the built-in price table"));
+        let store = SpendLedgerStore::new(database.pool());
+
+        // The corrected turn: the tool call is rewritten, and the turn is
+        // settled from the provider's own bytes at 400,000 microdollars, which
+        // crosses the 300,000 ceiling.
+        let rewriting = pipeline(vec![PipelineStage {
+            plugin: Arc::new(RewriteCommand),
+            rules: vec![RuleRevision::new("zq-spend-rewrite", "rev-1")],
+            failure_policy: FallbackPolicy::Passthrough,
+        }]);
+        let gate = gate_for(&database, &prices, "ses-tool-turn", 300_000);
+        let req = request();
+        let settle = TurnSettlement {
+            gate: &gate,
+            request: &req,
+            request_id: "req-tool-turn",
+            provider: "anthropic",
+            dialect: UsageDialect::AnthropicMessages,
+            recorded_at_ms: NOW_MS,
+        };
+        let turn = deliver_settled_turn(TOOL_TURN.as_bytes(), &rewriting, Some(&settle))
+            .await
+            .expect("the turn is delivered and settled");
+        assert_eq!(turn.decisions.len(), 1, "the one tool call is decided once");
+        assert_eq!(turn.decisions[0].disposition, Disposition::Corrected);
+        let delivered = String::from_utf8(turn.bytes).expect("the delivered stream is UTF-8");
+        assert!(
+            delivered.contains("echo corrected"),
+            "the corrected payload is delivered"
+        );
+        assert!(
+            !delivered.contains("rm -rf build"),
+            "the original command is not delivered"
+        );
+
+        let settled = turn.settlement.expect("the provider reported usage");
+        assert!(settled.recorded);
+        assert_eq!(settled.cost_microdollars, Some(400_000));
+        assert_eq!(
+            settled.breakers.len(),
+            1,
+            "400,000 over a 300,000 cap arms the breaker"
+        );
+        assert_eq!(settled.breakers[0].utilization.spent, 400_000);
+
+        let entries = store
+            .session_entries(ORG, "ses-tool-turn")
+            .await
+            .expect("the session's entries read");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].turn.cost_microdollars, Some(400_000));
+        assert_eq!(entries[0].turn.usage.uncached_input, 100_000);
+        assert_eq!(entries[0].turn.usage.output, 20_000);
+
+        // Negative control: an unmodified passthrough turn delivers the body
+        // unchanged and records the identical usage and microdollars.
+        let passthrough = pipeline(Vec::new());
+        let plain_gate = gate_for(&database, &prices, "ses-plain-turn", 300_000);
+        let plain_settle = TurnSettlement {
+            gate: &plain_gate,
+            request: &req,
+            request_id: "req-plain-turn",
+            provider: "anthropic",
+            dialect: UsageDialect::AnthropicMessages,
+            recorded_at_ms: NOW_MS,
+        };
+        let plain = deliver_settled_turn(TOOL_TURN.as_bytes(), &passthrough, Some(&plain_settle))
+            .await
+            .expect("the passthrough turn is delivered and settled");
+        assert!(plain.decisions.iter().all(|d| d.disposition == Disposition::Original));
+        assert_eq!(
+            plain.bytes,
+            TOOL_TURN.as_bytes(),
+            "the passthrough delivers the body unchanged"
+        );
+        let plain_settled = plain.settlement.expect("the provider reported usage");
+        assert_eq!(plain_settled.cost_microdollars, settled.cost_microdollars);
+        let plain_entries = store
+            .session_entries(ORG, "ses-plain-turn")
+            .await
+            .expect("the session's entries read");
+        assert_eq!(plain_entries[0].turn.usage, entries[0].turn.usage);
+        assert_eq!(
+            plain_entries[0].turn.cost_microdollars,
+            entries[0].turn.cost_microdollars
+        );
+    }
+
+    /// Spend Circuit-Breakers M3, Deliverable 2 (in-flight completion) on the
+    /// Active Proxy item-transaction path: a turn whose corrected tool call
+    /// crosses 100% of its cap is delivered in full, every frame through
+    /// `message_stop` with the corrected payload in it. Its settlement arms the
+    /// breaker only after those bytes, and the next turn is refused by the gate.
+    /// Runs through the production path, [`deliver_settled_turn`].
+    #[tokio::test]
+    async fn test_active_proxy_item_transaction_turn_over_the_cap_completes_then_next_turn_refused()
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let database =
+            Database::open_sqlite_path(&dir.path().join("daemon.sqlite"), &PoolConfig::default())
+                .await
+                .expect("the spend ledger opens and migrates");
+        let prices = Arc::new(PriceTable::builtin().expect("the built-in price table"));
+        let rewriting = pipeline(vec![PipelineStage {
+            plugin: Arc::new(RewriteCommand),
+            rules: vec![RuleRevision::new("zq-spend-rewrite", "rev-1")],
+            failure_policy: FallbackPolicy::Passthrough,
+        }]);
+        let gate = gate_for(&database, &prices, "ses-inflight-turn", 300_000);
+        let req = request();
+        let settle = TurnSettlement {
+            gate: &gate,
+            request: &req,
+            request_id: "req-inflight-turn",
+            provider: "anthropic",
+            dialect: UsageDialect::AnthropicMessages,
+            recorded_at_ms: NOW_MS,
+        };
+        let turn = deliver_settled_turn(TOOL_TURN.as_bytes(), &rewriting, Some(&settle))
+            .await
+            .expect("the turn is delivered and settled");
+        let delivered = String::from_utf8(turn.bytes).expect("the delivered stream is UTF-8");
+        assert!(
+            delivered.contains("echo corrected"),
+            "the corrected tool call is delivered"
+        );
+        assert!(
+            delivered.contains("\"stop_reason\":\"tool_use\""),
+            "the message_delta frame is delivered"
+        );
+        assert!(
+            delivered.contains("event: message_stop"),
+            "the stream runs to its terminal frame"
+        );
+
+        let settled = turn.settlement.expect("the provider reported usage");
+        assert_eq!(settled.cost_microdollars, Some(400_000));
+        assert_eq!(
+            settled.breakers.len(),
+            1,
+            "the turn crossed 100% and arms the breaker"
+        );
+
+        let next = gate.admit(&req, NOW_MS + 1).await.expect("admission reads the committed spend");
+        assert!(
+            matches!(next, ah_llm_cost::TurnAdmission::Refused { .. }),
+            "the next turn is refused before it is sent upstream: {next:?}"
+        );
+    }
+}
