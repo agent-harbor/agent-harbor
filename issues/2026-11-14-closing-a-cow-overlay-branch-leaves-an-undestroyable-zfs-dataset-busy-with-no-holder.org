@@ -2,11 +2,29 @@
 
 * Issue
   :PROPERTIES:
-  :status: open -- reproduced repeatedly on one host; one instance leaked for 35+ min with no holder
+  :status: open -- reproduced repeatedly; CORRECTED: each leak is ~1.7 GB (not 48 GB) and the daemon reaper DOES clear it (~40 min). See Correction.
   :recorded: 2026-11-14
   :observed_in: agent-harbor-cli 0.6.16 branch provider (zfs, cow-overlay) on nixos-ci-bare-002; driven via `fleet-campaign close --ah-branch` which calls `ah branch rm`
   :area: ZFS cow-overlay branch teardown (`ah branch rm` / the fs-snapshots daemon's snapshot cleanup) — the `zfs:cow-v2` cleanup token path
   :END:
+
+* Correction (2026-11-14, same day, by the filing agent)
+
+  Two figures in the first draft (below) were wrong; corrected here:
+
+  - **Space per leak is ~1.7 GB, not ~48 GB.** The 48 GB was the origin snapshot's =REFER=
+    (the whole home dataset's referenced size), not its =USED=. Measured with
+    =zfs list -o name,used,refer=: branch-49c3f471's snapshot =USED= 1.32 GB, its clone 421 MB.
+  - **The leak is not indefinite — the daemon reaper clears it, just slowly.** branch-79122ea9,
+    called "still leaked at the fourth check" below, was gone from =zfs list= and =ah branch list=
+    ~40 min after close (reaped by the daemon). No privileged =zfs destroy= is needed to reclaim it.
+
+  So the real defect is narrower than the draft implies: =ah branch rm= / =fleet-campaign close
+  --ah-branch= returns FAILURE and leaves the branch "terminating" on a ZFS "busy" that is transient
+  (often clears within a minute) to ~40 min, an immediate retry frequently still fails, and the
+  reaper that does clean it up is slow. It is a misleading-failure + slow-reap UX bug consuming
+  ~1.7 GB transiently per occurrence, not a permanent 48 GB leak. The Impact section below should be
+  read with that correction.
 
 * Observed
 
