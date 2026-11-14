@@ -1413,8 +1413,8 @@ from, to }`. From this frame on, viewers draw the placeholder
    step 3 does about it is for that step to say. `RunnerReplacing` goes to the
    followers connected at the fence and is not kept in the backlog replayed to
    later attachers.
-   _Amendment (LU-M6 viewer gap, proposed by the LU-M6 session; awaiting
-   approval):_ the viewer's side of the fence, for a viewer of the runner's own
+   _Amendment (LU-M6 viewer gap, approved by the operator (Zahary) on 2026-11-14, via the manager agent-upgrades):_ the viewer's side of the
+   fence, for a viewer of the runner's own
    session socket (the local route), is this:
    - **Placeholder.** On `RunnerReplacing` it holds the agent's output off the
      terminal (the screen model keeps following it) and draws the placeholder
