@@ -9,21 +9,63 @@
 // patches Node's net.Socket.connect path before TLS is established, so the
 // child still emits ordinary HTTPS traffic and TLS validation remains handled
 // by the agent runtime through NODE_EXTRA_CA_CERTS.
+//
+// Every TCP client in Node core ends in `net.Socket.prototype.connect`:
+// `net.connect`/`net.createConnection` (which pass it one pre-normalized
+// argument array), `tls.connect` (its TLSSocket inherits the method),
+// `http`/`https` agents, `http2.connect` and the global `fetch` (undici, which
+// calls `net.connect`/`tls.connect`; checked against Node 24.14 / undici 7.24).
+// `tls.connect` is patched as well only so that a redirect keeps the original
+// host as the TLS servername.
+//
+// Fail-closed mode. A connect that matches no rule normally proceeds to its
+// own destination. With AH_CMDTRACE_CONNECT_REDIRECT_FAIL_CLOSED set (the same
+// variable, and the same decision, as the native command-trace shim's
+// `net_redirect.rs`, so one setting makes a whole capture chain fail closed
+// whichever shim each process carries), a TCP connect to a destination outside
+// the host that matches no rule is refused instead: the socket is destroyed
+// with an ECONNREFUSED error on the next tick, as Node reports a refused
+// connect, and no handle is created and no DNS lookup is made. A hermetic run
+// whose provider traffic is redirected to a local MITM then cannot fall through
+// to a real host it did not redirect (specs/SSH-Remote-Sessions.md SRS-AREQ1).
+//
+// What counts as local: a literal loopback address (127.0.0.0/8, ::1, and an
+// IPv4-mapped loopback such as ::ffff:127.0.0.1), the unspecified address
+// (0.0.0.0, ::, and its IPv4-mapped form), which connect treats as this host,
+// and the name `localhost`. Link-local addresses leave the host. Any other
+// hostname is refused: whether it names this host is known only after DNS,
+// and the lookup itself already leaves the host, so the shim does not resolve
+// it. A redirect rule keyed on that hostname still applies first.
+//
+// Limits, as for the native shim: only TCP connects through net.Socket are
+// covered. UDP (`dgram`), a socket wrapped around an inherited descriptor
+// (`fd`/`handle` options) and native addons are not, and a non-Node
+// subprocess does not load this file (it is covered only if it carries the
+// native shim). IPC and Unix-domain `path` connects pass through unchanged.
 
 const net = require('node:net');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const tls = require('node:tls');
 
+const FAIL_CLOSED_ENV = 'AH_CMDTRACE_CONNECT_REDIRECT_FAIL_CLOSED';
+
 const redirects = parseRedirects(process.env.AH_NODE_CONNECT_REDIRECTS || '');
+const failClosed = isTruthy(process.env[FAIL_CLOSED_ENV]);
+const localAddresses = buildLocalAddresses();
 const debugLog = debugLogPath();
 
 debug('loaded', {
   pid: process.pid,
   redirects: [...redirects.entries()],
+  failClosed,
 });
 
-if (redirects.size > 0 && !net.Socket.prototype.__ahConnectRedirectPatched) {
+// With no rules and fail-closed off the shim changes nothing, so it leaves
+// Node's functions untouched. Fail-closed needs the connect hook even with no
+// rules: then every non-local connect is refused.
+if ((redirects.size > 0 || failClosed) && !net.Socket.prototype.__ahConnectRedirectPatched) {
   const originalConnect = net.Socket.prototype.connect;
 
   Object.defineProperty(net.Socket.prototype, '__ahConnectRedirectPatched', {
@@ -34,7 +76,12 @@ if (redirects.size > 0 && !net.Socket.prototype.__ahConnectRedirectPatched) {
   });
 
   net.Socket.prototype.connect = function ahConnectRedirectConnect(...args) {
-    return Reflect.apply(originalConnect, this, redirectConnectArgs(args));
+    const decision = connectDecision(args);
+    if (decision.refuse) {
+      refuseConnect(this, decision.host, decision.port);
+      return this;
+    }
+    return Reflect.apply(originalConnect, this, decision.args);
   };
 }
 
@@ -99,50 +146,134 @@ function endpointKey(host, port) {
   return `${String(host).trim().replace(/\.$/, '').toLowerCase()}:${port}`;
 }
 
-function redirectConnectArgs(args) {
-  const callback =
-    args.length > 0 && typeof args[args.length - 1] === 'function'
-      ? args[args.length - 1]
-      : undefined;
-  const positional = callback ? args.slice(0, -1) : args.slice();
-  if (positional.length === 0) return args;
+// The truthy spellings of the native shim (`net_redirect.rs` `is_truthy`).
+function isTruthy(value) {
+  return ['1', 'true', 'yes', 'on'].includes(
+    String(value ?? '')
+      .trim()
+      .toLowerCase(),
+  );
+}
+
+function buildLocalAddresses() {
+  const list = new net.BlockList();
+  list.addSubnet('127.0.0.0', 8, 'ipv4');
+  list.addAddress('0.0.0.0', 'ipv4');
+  list.addAddress('::1', 'ipv6');
+  list.addAddress('::', 'ipv6');
+  return list;
+}
+
+// Whether a connect to `host` stays on this host (see the header comment).
+// BlockList checks an IPv4-mapped IPv6 address against the IPv4 rules.
+function isLocalHost(host) {
+  const text = String(host).trim().replace(/\.$/, '').toLowerCase();
+  if (text === 'localhost') return true;
+  const family = net.isIP(text);
+  if (family === 0) return false;
+  try {
+    return localAddresses.check(text, family === 4 ? 'ipv4' : 'ipv6');
+  } catch {
+    // An address BlockList cannot parse (a zone-scoped IPv6 literal) is not a
+    // loopback or unspecified address.
+    return false;
+  }
+}
+
+// Decide what one `Socket.prototype.connect(...args)` call does: connect with
+// `args` (unchanged or redirected), or be refused (fail-closed mode only).
+function connectDecision(args) {
+  const target = connectTarget(args);
+  if (!target) return { args };
+
+  const redirected = lookupRedirect(target.host, target.port);
+  if (redirected) {
+    debug('net.connect', {
+      host: target.host,
+      port: target.port,
+      redirected: true,
+      target: redirected,
+    });
+    return { args: redirectedConnectArgs(target, redirected) };
+  }
+
+  if (failClosed && !isLocalHost(target.host)) {
+    debug('net.connect', { host: target.host, port: target.port, refused: true });
+    return { refuse: true, host: target.host, port: target.port };
+  }
+
+  debug('net.connect', { host: target.host, port: target.port, redirected: false });
+  return { args };
+}
+
+// The TCP destination of a connect call, or null when it is not one (an IPC
+// or Unix-domain `path`) or its arguments are not a form Node accepts, which
+// the original connect then rejects itself. Three forms reach this method:
+// `connect(options[, cb])`, `connect(port[, host][, cb])`, and the single
+// pre-normalized `[options, cb]` array that `net.connect` and `tls.connect`
+// pass (Node marks it with an internal symbol and skips re-normalizing it).
+function connectTarget(args) {
+  const { positional, callback } = splitTrailingCallback(args);
+  if (positional.length === 0) return null;
 
   const first = positional[0];
-  if (first && typeof first === 'object') {
-    if (first.path) return args;
-
-    const port = Number(first.port);
-    const host = first.host || first.hostname || 'localhost';
-    const target = lookupRedirect(host, port);
-    debug('net.connect', { host, port, redirected: Boolean(target), target });
-    if (!target) return args;
-
-    const redirected = {
-      ...first,
-      host: target.host,
-      hostname: target.host,
-      port: target.port,
-    };
-    if (redirected.servername === undefined && host) {
-      redirected.servername = String(host);
-    }
-
-    return callback ? [redirected, callback] : [redirected];
+  if (Array.isArray(first)) {
+    const options = first[0];
+    if (!options || typeof options !== 'object') return null;
+    const normalizedCallback = typeof first[1] === 'function' ? first[1] : undefined;
+    return optionsTarget(options, normalizedCallback);
   }
-
-  if (typeof first === 'number') {
-    const port = first;
+  if (first && typeof first === 'object') return optionsTarget(first, callback);
+  if (typeof first === 'number' || typeof first === 'string') {
+    // Node reads a string that is not a non-negative number as a Unix-domain
+    // socket or named pipe path (`isPipeName` in lib/net.js).
+    if (typeof first === 'string' && !(Number(first) >= 0)) return null;
     const host = typeof positional[1] === 'string' ? positional[1] : 'localhost';
-    const target = lookupRedirect(host, port);
-    debug('net.connect', { host, port, redirected: Boolean(target), target });
-    if (!target) return args;
-
-    const redirected = [target.port, target.host];
-    if (callback) redirected.push(callback);
-    return redirected;
+    return { options: null, host, port: first, callback };
   }
+  return null;
+}
 
+function optionsTarget(options, callback) {
+  if (options.path) return null;
+  // Node connects to `localhost` when no host is given.
+  const host = options.host || options.hostname || 'localhost';
+  return { options, host, port: options.port, callback };
+}
+
+function redirectedConnectArgs(target, redirected) {
+  let args;
+  if (target.options) {
+    const options = {
+      ...target.options,
+      host: redirected.host,
+      hostname: redirected.host,
+      port: redirected.port,
+    };
+    if (options.servername === undefined && target.host) {
+      options.servername = String(target.host);
+    }
+    args = [options];
+  } else {
+    args = [redirected.port, redirected.host];
+  }
+  if (target.callback) args.push(target.callback);
   return args;
+}
+
+// Fail `socket`'s connect the way Node fails a refused one: asynchronously,
+// through destroy(), which emits 'error' then 'close'. The error carries the
+// fields of Node's own (`exceptionWithHostPort`): code, errno, syscall,
+// address, port.
+function refuseConnect(socket, host, port) {
+  const errno = os.constants.errno.ECONNREFUSED;
+  const err = new Error(`connect ECONNREFUSED ${host}:${port}`);
+  err.errno = -errno;
+  err.code = 'ECONNREFUSED';
+  err.syscall = 'connect';
+  err.address = String(host);
+  err.port = Number(port);
+  process.nextTick(() => socket.destroy(err));
 }
 
 function redirectTlsConnectArgs(args) {
