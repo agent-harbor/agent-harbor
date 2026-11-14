@@ -335,7 +335,7 @@ pub(crate) fn session_capability_minter_for(
     issuer: Arc<ah_rest_server::sdk_auth::SdkTokenIssuer>,
     session_listener: SocketAddr,
 ) -> ah_server::rpc::server::SessionCapabilityMinter {
-    let session_url = format!("http://{session_listener}/api/v1");
+    let session_url = ah_rest_server::data_auth::session_listener_url(session_listener);
     let releaser = Arc::clone(&issuer);
     ah_server::rpc::server::SessionCapabilityMinter::new(
         move |session_id, accounts, binding| {
@@ -350,6 +350,34 @@ pub(crate) fn session_capability_minter_for(
         },
         move |lease| releaser.release_limit_ingest_lease(lease),
     )
+}
+
+/// AQ6: the control socket's starter of a directly launched sandboxed
+/// agent's browser session (`MintBrowserSession`;
+/// `ah_rest_server::direct_sessions`): the session is recorded in the REST
+/// server's state, its token signed by the issuer the session listener
+/// verifies, and it lives as long as the lease, which the control socket
+/// holds for the launcher's connection. Called only for a peer
+/// `ah_server::rpc::server::authorize_ui_credential_peer` accepted.
+pub(crate) fn browser_session_minter_for(
+    state: ah_rest_server::state::AppState,
+    session_listener: SocketAddr,
+) -> ah_server::rpc::server::BrowserSessionMinter {
+    let session_url = ah_rest_server::data_auth::session_listener_url(session_listener);
+    ah_server::rpc::server::BrowserSessionMinter::new(move |session_id, sources, allow_network| {
+        let state = state.clone();
+        let session_url = session_url.clone();
+        async move {
+            let started = std::sync::Arc::clone(&state.direct_sessions)
+                .start(&state, &session_url, &session_id, &sources, allow_network)
+                .await?;
+            Ok(ah_server::rpc::server::MintedBrowserSession {
+                session_id: started.session_id,
+                env: started.env,
+                lease: Box::new(started.lease),
+            })
+        }
+    })
 }
 
 /// Best-effort removal of a stale on-disk socket file before rebinding it.
@@ -1672,6 +1700,8 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // capability, signed by the issuer the session listener verifies.
         let session_capability_minter =
             session_capability_minter_for(std::sync::Arc::clone(&state.sdk_tokens), session_bound);
+        // AQ6: and a directly launched sandboxed agent's browser session.
+        let browser_session_minter = browser_session_minter_for(state.clone(), session_bound);
         recording_index_pool = Some(state.db.pool().clone());
         prompt_subscriber_controller = state.task_controller.clone();
         state.tray_metrics = Some(tray_metrics.clone());
@@ -1687,11 +1717,21 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                     ah_binary,
                     std::path::PathBuf::from(&lease_db_path),
                 )
-                .with_daemon_ports([bound.port(), session_bound.port()]);
+                .with_daemon_ports([bound.port(), session_bound.port()])
+                // The proxy of a handoff's view forwards only for a handoff
+                // one of these helpers raised (`ah_rest_server::handoff_hosts`).
+                .with_handoff_hosts(std::sync::Arc::clone(&state.handoff_hosts))
+                // A session's kept instances are stopped when it ends, also
+                // across a restart of this daemon.
+                .with_ledger(
+                    std::path::Path::new(&lease_db_path)
+                        .with_file_name("browser-session-instances.json"),
+                );
                 if let Some(store) = state.notification_routes.clone() {
                     hosts = hosts.with_store(store);
                 }
                 state.browser_hosts = Some(std::sync::Arc::new(hosts));
+                let _ = ah_rest_server::browser_hosts::spawn_session_reaper(state.clone());
             }
             Err(error) => tracing::warn!(
                 %error,
@@ -2673,7 +2713,11 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             }),
             Some(join),
             Some(started_at),
-            Some((ui_credential_minter, session_capability_minter)),
+            Some((
+                ui_credential_minter,
+                session_capability_minter,
+                browser_session_minter,
+            )),
         )
     };
 
@@ -2954,11 +2998,15 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 let queue_writer = queue_writer.clone();
                 let upstream = upstream_for_control.clone();
                 let desktop = desktop_service_for_loop.clone();
-                let (ui_credential_minter, session_capability_minter) =
-                    credential_minters.clone().unzip();
+                let (ui_credential_minter, session_capability_minter, browser_session_minter) =
+                    match credential_minters.clone() {
+                        Some((ui, session, browser)) => (Some(ui), Some(session), Some(browser)),
+                        None => (None, None, None),
+                    };
                 let control_peer =
                     ah_server::rpc::server::ControlPeer::new(peer, ui_credential_minter)
                         .with_session_capability_minter(session_capability_minter)
+                        .with_browser_session_minter(browser_session_minter)
                         .with_desktop_service(desktop)
                         .with_fleet_status(Some(fleet_status))
                         .with_queue_writer(Some(queue_writer));

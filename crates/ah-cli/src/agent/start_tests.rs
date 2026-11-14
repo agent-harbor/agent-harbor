@@ -17487,3 +17487,16 @@ async fn a_resumed_conversation_keeps_its_id_in_the_monitor_bootstrap() {
     .expect("bootstrapped");
     assert_eq!(launch.conversation_id.as_deref(), Some(resumed.as_str()));
 }
+
+/// AQ6 review: a direct launch's browser gets the public network only when
+/// its sandbox reaches the public network; a sandbox without the network, or
+/// whose network an egress allowlist restricts, gives its browser none.
+#[test]
+fn a_direct_launchs_browser_network_is_never_wider_than_its_sandbox() {
+    assert!(direct_browser_session_network(true, &[]));
+    assert!(!direct_browser_session_network(false, &[]));
+    assert!(!direct_browser_session_network(
+        true,
+        &["mcp.example.invalid".to_string()]
+    ));
+}

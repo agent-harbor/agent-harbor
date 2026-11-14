@@ -37,6 +37,19 @@ fn a_session_token_without_a_listener_fails_closed() {
     .expect("inside");
     assert_eq!(base, "http://10.0.2.2:41000/");
     assert_eq!(token.as_str(), "fixture-token");
+    // The value a launched session really gets is the listener's `/api/v1`
+    // (`SessionCapabilities`); its root is the same, so a call's `api/v1/…`
+    // path is never doubled
+    // (issues/2026-11-14-ah-history-in-a-daemon-launched-session-doubles-the-api-prefix.org,
+    // closed).
+    let real = ah_rest_server::data_auth::session_listener_url("10.0.2.2:41000".parse().unwrap());
+    assert_eq!(real, "http://10.0.2.2:41000/api/v1");
+    for spelling in [real.clone(), format!("{real}/")] {
+        let (base, _) = session_credentials_from(Some("fixture-token".into()), Some(spelling))
+            .expect("parse")
+            .expect("inside");
+        assert_eq!(base, "http://10.0.2.2:41000/");
+    }
     for bad in [
         "https://x.invalid",
         "http://user:pw@127.0.0.1:1",
