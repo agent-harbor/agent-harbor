@@ -41,8 +41,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ah_config_types::manager::ManagerContextConfig;
-use ah_domain_types::AgentSoftware;
 use ah_manager_agent::decision::{ManagerSituation, ScriptedManagerLlm};
+use ah_manager_agent::mechanism::{ManagerAgent, Mechanism};
 use ah_manager_agent::seed::{JournalWindow, build_seed};
 use ah_manager_agent::seed_source::read_seed_source;
 use ah_manager_agent::spawn::{ManagerContextSource, ManagerSpawn};
@@ -1682,10 +1682,10 @@ fn journal_workspace() -> tempfile::TempDir {
     dir
 }
 
-/// The Manager's sessions are made by its agent's mechanism: with one
-/// registered for Claude Code and another for Codex, a Manager on Codex
-/// spawns through Codex's, and Claude Code's makes nothing
-/// (`specs/Manager-Agent.md` § The seed, "how a mechanism gets its seed").
+/// The Manager's sessions are made by its agent's mechanism: with a
+/// mechanism registered for Claude Code and another for Codex, a Manager on
+/// Codex spawns through Codex's, and Claude Code's makes nothing
+/// (`specs/Manager-Agent.md` § The seed, "which mechanism an agent uses").
 ///
 /// @tag inbox-prioritization
 /// @spec specs/Manager-Agent.md#the-seed-fixed-order-append-only
@@ -1696,13 +1696,17 @@ async fn e2e_the_manager_spawns_through_its_agents_mechanism() {
     let claude = Arc::new(ScriptedSpawnHost::replying(decision.clone()));
     let codex = Arc::new(ScriptedSpawnHost::replying(decision));
     let mechanisms = ManagerMechanisms::default()
-        .with(AgentSoftware::Claude, claude.clone())
-        .with(AgentSoftware::Codex, codex.clone());
+        .with(
+            ManagerAgent::ClaudeCode,
+            Mechanism::SpawnPerEvent,
+            claude.clone(),
+        )
+        .with(ManagerAgent::Codex, Mechanism::SpawnPerEvent, codex.clone());
     let claims = InboxClaims::default();
     let workspace = journal_workspace();
     let Ok(manager) = manager_session::SessionSpawnManagerLlm::for_agent(
         &mechanisms,
-        AgentSoftware::Codex,
+        ManagerAgent::Codex,
         claims.clone(),
         context_of(&workspace),
     ) else {
@@ -1726,34 +1730,71 @@ async fn e2e_the_manager_spawns_through_its_agents_mechanism() {
     );
 }
 
+/// The first mechanism an agent declares that is built is the one used:
+/// Codex declares a native fork, then spawn per event.
+#[test]
+fn an_agent_uses_the_first_declared_mechanism_that_is_built() {
+    let fork = Arc::new(ScriptedSpawnHost::replying("{}"));
+    let spawn = Arc::new(ScriptedSpawnHost::replying("{}"));
+    let fork_host: Arc<dyn ManagerSessionHost> = fork.clone();
+    let spawn_host: Arc<dyn ManagerSessionHost> = spawn.clone();
+
+    let only_spawn = ManagerMechanisms::default().with(
+        ManagerAgent::Codex,
+        Mechanism::SpawnPerEvent,
+        spawn.clone(),
+    );
+    let (mechanism, host) = only_spawn.for_agent(ManagerAgent::Codex).expect("A is built");
+    assert_eq!(mechanism, Mechanism::SpawnPerEvent);
+    assert!(Arc::ptr_eq(&host, &spawn_host));
+
+    let both = only_spawn.with(ManagerAgent::Codex, Mechanism::NativeFork, fork.clone());
+    let (mechanism, host) = both.for_agent(ManagerAgent::Codex).expect("B is built");
+    assert_eq!(
+        mechanism,
+        Mechanism::NativeFork,
+        "B comes before A for Codex"
+    );
+    assert!(Arc::ptr_eq(&host, &fork_host));
+}
+
 /// An agent with no mechanism cannot run the Manager, and no other agent's
 /// mechanism stands in for it: that one could not produce this agent's
-/// prefix. The refusal names the agent.
+/// prefix. Nor does a mechanism the agent does not declare. The refusal
+/// names the agent.
 #[test]
 fn an_agent_without_a_mechanism_cannot_run_the_manager() {
     let claude = Arc::new(ScriptedSpawnHost::replying("{}"));
-    let mechanisms = ManagerMechanisms::default().with(AgentSoftware::Claude, claude);
+    let mechanisms = ManagerMechanisms::default()
+        .with(
+            ManagerAgent::ClaudeCode,
+            Mechanism::SpawnPerEvent,
+            claude.clone(),
+        )
+        // agy on Claude declares no native fork.
+        .with(ManagerAgent::AgyClaude, Mechanism::NativeFork, claude);
 
-    let refused = mechanisms
-        .for_agent(AgentSoftware::Codex)
-        .err()
-        .expect("no mechanism for Codex");
-
-    assert_eq!(refused.agent, AgentSoftware::Codex);
-    assert!(refused.to_string().contains("codex"), "{refused}");
-    assert!(mechanisms.for_agent(AgentSoftware::Claude).is_ok());
+    for agent in [ManagerAgent::Codex, ManagerAgent::AgyClaude] {
+        let refused = mechanisms.for_agent(agent).err().expect("no mechanism");
+        assert_eq!(refused.agent, agent);
+        assert!(
+            refused.to_string().contains(&agent.to_string()),
+            "{refused}"
+        );
+    }
+    assert!(mechanisms.for_agent(ManagerAgent::ClaudeCode).is_ok());
 
     let workspace = journal_workspace();
     let refused = match manager_session::SessionSpawnManagerLlm::for_agent(
         &mechanisms,
-        AgentSoftware::Codex,
+        ManagerAgent::Codex,
         InboxClaims::default(),
         context_of(&workspace),
     ) {
         Ok(_) => panic!("a Manager on Codex was made without a Codex mechanism"),
         Err(refused) => refused,
     };
-    assert_eq!(refused.agent, AgentSoftware::Codex);
+    assert_eq!(refused.agent, ManagerAgent::Codex);
 }
 
 /// An evaluation runs in a spawned Manager session: the session is given the
