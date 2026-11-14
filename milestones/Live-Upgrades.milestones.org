@@ -1283,7 +1283,10 @@
       end with their stream (their handling is not built).
     - Open from reviews / issues filed: a dim suggestion in Claude's empty composer may read as a draft;
       a runner hosted as its own systemd unit refuses (=unit-hosted-runner=);
-      the hand-off's sandbox, mounts and account fields stay empty; the
+      the hand-off's sandbox, mounts and account fields stay empty (a
+      sandboxed launch now refuses the hand-over, =sandbox-not-adoptable=,
+      proposed amendment awaiting the operator; the account is
+      =issues/2026-11-14-a-live-upgrade-hand-off-carries-no-account-selection-and-the-successor-may-switch-accounts.org=); the
       =drain()= frame-sequence undercount (=last_emitted_frame_seq=) was
       real and is fixed in slice 3a (events are numbered at queue time); non-Linux cannot walk parentage for a launcher that
       does not exec the runner. =ah-tui= =forced_recorded_stop_signals_only_supervisor=

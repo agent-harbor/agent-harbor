@@ -942,6 +942,14 @@ impl CommonAgentFlags {
             || ah_agents::passthrough_args::disables_native_sandbox(agent, extra_args)
     }
 
+    /// Whether this launch runs its agent in a sandbox: on unless
+    /// `--no-sandbox` or a native bypass flag turns it off, as
+    /// `AgentLaunch::run` and [`Self::into_agent_start_args`] decide it.
+    #[must_use]
+    pub fn launches_sandboxed(&self, agent: AgentSoftware, extra_args: &[String]) -> bool {
+        !self.no_sandbox && !self.disables_native_sandbox(agent, extra_args)
+    }
+
     pub fn into_agent_start_args(self, agent: AgentSoftware) -> anyhow::Result<AgentStartArgs> {
         // 1. Resolve --cloud first: map to cloud variant of the agent
         let agent_after_cloud = if self.cloud {
