@@ -1,0 +1,243 @@
+#+TITLE: Expiry-Weighted Account Selection Milestones
+
+* Document
+  :PROPERTIES:
+  :manager: @expiry-weighted-selection
+  :next_steps: Running since 2026-11-14. Manager: the window `management:account-selection-issues` on m4 (session m4:claude:06bd36cf). Drivers: `ews-a@account-selection-issues` on nixos-ci-bare-004 (EWS3, then EWS4, EWS5) and `ews-b@account-selection-issues` on nixos-ci-bare-002 (EWS2, then EWS6 once EWS4 is completed on agents). EWS2 first reads the Prometheus snapshot the manager copied to ~/.local/state/ews-b/prom-export/ on nixos-ci-bare-002 and re-exports fresh data too, before the proxy's 15-day Prometheus retention ages out the earliest of it (2026-11-17). Both drivers stop after EWS6; EWS7 is the manager's and needs the operator's approval.
+  :last_updated: 2026-11-14
+  :current_milestone: EWS2 EWS3
+  :executive_summary: Accounts whose weekly limit resets sooner are used first, almost always, bounded by admission (MAS-AREQ7, proposed 2026-11-14 after the operator approved MAS-AREQ1..MAS-AREQ6). The shipped scored policy leaves the fleet's load flat across days-to-reset (6.9 live sessions per account-hour with under a day left against 6.4 with four to seven days left, Prometheus 2026-11-02..14, proxy-hosted sessions only). This plan adds the exponential overdue boost (the OD-26 boost, grown exponentially with the time past the N-day depletion target on a scale that dominates the other score terms, so that it yields the weekly-reset order) and the load-fallback tie-break behind one library used by the local launcher and the proxy host, and proves them against the recorded series. Each mechanism ships enforcing; there is no off or advise ladder.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: A new session is bound to the admitted account whose weekly window resets soonest and still holds unspent quota, almost always; load spills in reset order when 5-hour admission or the concurrency cap blocks; nothing is admitted that admission refused; local and proxy sites agree.
+  :related_specs: [[file:../specs/Credentials-Management.md][Credentials-Management.md]] (MAS-AREQ7, MAS-INV28, E28, X14; MAS-CON3), [[file:../specs/Account-Selection-Test-Strategy.md][Account-Selection-Test-Strategy.md]] (SEL-P-S31, SEL-P-L22, SEL-T-515..522), [[file:../specs/Remote-LLM-Proxy-Account-Selection.md][Remote-LLM-Proxy-Account-Selection.md]] (step 4 and the load fallback, step 5)
+  :END:
+
+  The specs are the authority; this file is the delivery ledger and defines no
+  product behavior. The requirement is MAS-AREQ7 and its design is
+  Credentials-Management.md § Expiry-weighted ordering.
+
+  *Executors.* Every milestone is platform-neutral Rust or data work, so Linux
+  executors run them and no macOS or Windows host is needed. EWS2 and EWS3 do not
+  depend on each other, so two hosts run in parallel.
+
+  | Executor (window)              | Milestones         | Why                                                                                                                                   |
+  |--------------------------------+--------------------+---------------------------------------------------------------------------------------------------------------------------------------|
+  | nixos-ci-bare-004 (ews-a)      | EWS3, EWS4, EWS5   | the selection-code chain; capacity gate ok on 2026-11-14 (home-pc had no room: load 46 on 32 cores, disk 95% full; xps-nixos unreachable) |
+  | nixos-ci-bare-002 (ews-b)      | EWS2, then EWS6    | the data export and the backtest; EWS6 starts once ews-a has completed EWS4 on agents; capacity gate ok on 2026-11-14                |
+  | (manager)                      | EWS1, EWS7         | spec text and the deployment, which the operator approves                                                                             |
+
+  The admission stage (MAS-AREQ2, MAS-INV1 stage 2) is separate work with its own
+  milestones: until it lands, the boost ranks the candidates the shipped hard
+  exclusions and the per-account cap of 2 leave, and the dynamic cap and the
+  no-5-hour-limit rule apply as that stage ships.
+
+  EWS7 (landing the pin bump and applying it to macbook-2012) is the manager's and
+  needs the operator's approval; both drivers stop after EWS6 and ask.
+
+* Milestones
+
+** EWS1: Approve MAS-AREQ1..6 and add MAS-AREQ7, its design and its tests to the specs
+   :PROPERTIES:
+   :status: done
+   :depends_on:
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [X] MAS-AREQ1..MAS-AREQ6 are =[status:approved]= (the operator, 2026-11-14) in
+      =specs/Credentials-Management.md=; MAS-AREQ7, MAS-INV28, E28 and X14 are added
+      there, proposed.
+    - [X] =specs/Account-Selection-Test-Strategy.md= gains the expiry-ordering
+      section (SEL-P-S31, SEL-P-L22, SEL-T-515..522, FM-23, MUT-89..92).
+
+*** Verification
+    - test_name: spec review
+      file: specs/Credentials-Management.md
+      description: The operator reads MAS-AREQ7 and confirms or changes its numbers (90% ordering share, 10% quota floor, 6 h reset gap, factor 2 load ratio, half the baseline unspent) and its wording.
+      status: pending
+      allowed_mocks: none
+
+** EWS2: Export the recorded weekly series and the backtest baseline (X14 input)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: EWS1
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+*** Deliverables
+    - [ ] The proxy's =ah_llm_proxy_account_window_utilization_ratio=,
+      =ah_llm_proxy_account_window_reset_timestamp_seconds=,
+      =ah_llm_proxy_account_live_sessions= and =ah_llm_proxy_account_limited= series
+      (labels =account=, =agent=, =window=) from 2026-11-02 on, queried from the
+      fleet's Prometheus (=high-mem-server=, 15-day retention) and stored as a
+      metadata-only fixture with invented account names (MAS-CON2): no credential
+      and no content. Run it before 2026-11-17, when the earliest samples age out.
+    - [ ] A reader in the simulator's replay layer (=#sel-replay= of the test
+      strategy) that feeds the series as limit readings and live loads.
+    - [ ] The baseline numbers of MAS-AREQ7 recomputed from the fixture by a
+      script in the repository, so the measures (b) and (d) have a checked baseline
+      (47 completed weekly windows, 7 unlimited below 100%, 6.9 against 6.4).
+
+*** Verification
+    - test_name: test_ews2_replay_reproduces_the_recorded_baseline
+      file: crates/ah-credentials/tests/expiry_backtest_baseline.rs
+      description: Replaying the fixture reproduces the baseline counts and the live-session ratio of the spec within the stated tolerance.
+      status: pending
+      allowed_mocks: none (a recorded fixture, no live Prometheus)
+      falsifying_mutation: the reader drops the =window= label and merges the 5-hour and weekly series: the completed-window count is wrong.
+
+** EWS3: The exponential overdue boost in the scored selection
+   :PROPERTIES:
+   :status: planned
+   :depends_on: EWS1
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+*** Deliverables
+    - [ ] The overdue boost =B * (exp(o / τ) - 1) / (exp(O / τ) - 1)= for an account
+      past its N-day depletion target (default 2 days of the 7-day weekly window,
+      set per account or per agent) while it still holds unspent quota (above the
+      2% floor), in =crates/ah-credentials/src/selection.rs=; =B= in
+      =PolicyWeights= above the combined spread of the other score terms over the
+      admitted candidates, and finite (MAS-INV10, MAS-INV28).
+    - [ ] The boost ranks only the candidates the earlier stages of MAS-INV1
+      admitted. It is neutral with no weekly reading, before the target and below
+      the floor (MAS-INV4). An account with no 5-hour limit is neither refused nor
+      given an invented 5-hour window: admission reads its weekly window as the
+      binding one, as AL48-SEL does, and the boost orders it by its weekly reset.
+    - [ ] No fixed concurrency ceiling is added: the shipped cap of 2 stays as the
+      no-telemetry fallback and the admission stage determines the dynamic cap.
+    - [ ] The existing =weekly_pressure=, =new_window_bonus= and =five_hour_risk=
+      tests keep passing unchanged (AL-AREQ8).
+
+*** Verification
+    - test_name: test_overdue_boost_orders_by_reset_is_exponential_dominant_and_never_adds_a_candidate
+      file: crates/ah-credentials/src/selection.rs
+      description: SEL-T-515, SEL-T-516, SEL-T-517, SEL-T-521 and SEL-T-523 over the fixtures of the test strategy (acct-a, acct-b, acct-c, acct-d): the earlier reset has the larger boost, the boost is exponential, zero before the target and bounded by B, it exceeds the other terms' spread, a candidate refused by admission is never chosen however large its boost, a missing reading and a window with no 5-hour limit behave as specified.
+      status: pending
+      allowed_mocks: none (pure functions)
+      falsifying_mutation: MUT-89, MUT-90, MUT-92 and MUT-93 of the test strategy each turn one of these red.
+
+** EWS4: The load-fallback tie-break and the proxy site, through the same library
+   :PROPERTIES:
+   :status: planned
+   :depends_on: EWS3
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+*** Deliverables
+    - [ ] Step 5 of the proxy's selection breaks ties among the least-loaded
+      accounts by preference tier, then earliest weekly reset, then name, where no boost applies.
+    - [ ] The proxy host's scored selection (step 4) and the local launcher call
+      the one ranking entry point (MAS-INV7, MAS-CON1); the capture-session answer's
+      =selection_reason= is unchanged and the decision reason says when the reset
+      ordering decided.
+    - [ ] A configured preference tier still ranks above the boost, as shipped.
+
+*** Verification
+    - test_name: test_load_fallback_ties_break_by_tier_then_reset_then_name
+      file: crates/llm-api-proxy/tests/remote_account_selection_expiry.rs
+      description: SEL-T-518, SEL-T-519 and SEL-T-520: spill in reset order when the cap is reached, the tie-break order, and the same decision and reason from the local launcher and the proxy host on one fixture.
+      status: pending
+      allowed_mocks: none (the real proxy selection over a recorded registry and limit book)
+      falsifying_mutation: MUT-91 (the name before the reset) turns the tie-break test red.
+
+** EWS5: Metrics and the status surfaces for the reset ordering
+   :PROPERTIES:
+   :status: planned
+   :depends_on: EWS4
+   :complexity: small
+   :requires: os.linux
+   :END:
+
+*** Deliverables
+    - [ ] A metric of new bindings by days-to-reset, and the decision's
+      reason exported (today the 201 answer's =selection_reason= is not exported,
+      which the 2026-11-14 analysis could not do without).
+    - [ ] =ah credentials status= and the WebUI show the weekly reset, the unspent
+      share and whether the ordering decided a binding.
+
+*** Verification
+    - test_name: test_binding_metrics_count_by_days_to_reset_bucket
+      file: crates/llm-api-proxy/tests/remote_account_selection_metrics.rs
+      description: Bindings made on fixtures with known resets are counted in the right bucket and labelled by reason; no account name beyond the existing account label appears.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: the days-to-reset label is computed from the 5-hour window: the test is red.
+
+** EWS6: Backtest and simulation against the MAS-AREQ7 measures
+   :PROPERTIES:
+   :status: planned
+   :depends_on: EWS2 EWS4
+   :complexity: large
+   :requires: os.linux
+   :END:
+
+*** Deliverables
+    - [ ] X14: the recorded series replayed with and without the boost, over N of 1 to 3 days and τ of 0.5 to 2 days; the
+      measures (a), (b) and (d) and FM-23 reported, and (c) checked against the
+      MAS-AREQ2 bound (SEL-T-522).
+    - [ ] The simulator property runs for SEL-P-S31 and SEL-P-L22, and the five
+      mutations (MUT-89..MUT-93) are killed.
+    - [ ] If a measure is missed, the report names it and the numbers; the spec's
+      thresholds are the operator's to change, not this file's.
+
+*** Verification
+    - test_name: test_expiry_backtest_meets_the_areq7_measures
+      file: crates/ah-credentials/tests/expiry_backtest.rs
+      description: SEL-T-522 over the EWS2 fixture and the simulator: (a) at least 90% of the bindings with two or more admitted candidates holding at least 10% unspent quota and resets at least 6 h apart go to the earliest reset, (b) unspent quota at most half the baseline, (c) the 5-hour limit rate within the MAS-AREQ2 bound, (d) the load ratio at least 2.
+      status: pending
+      allowed_mocks: none (recorded fixture and the in-repo simulator)
+      falsifying_mutation: the boost neutral gives measures (a) and (d) at the baseline and the test is red.
+
+** EWS7: Land, pin, deploy and compare on the fleet
+   :PROPERTIES:
+   :status: planned
+   :depends_on: EWS6
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] Landed on =agents= by fast-forward, then the dotfiles =agent-harbor= pin
+      bumped, and applied to macbook-2012 (the hub and proxy host) and the workstations
+      together, as the deployment guide says. The operator approves this step. The
+      mechanisms ship enforcing, not through an off or advise ladder.
+    - [ ] After one full weekly cycle, the live measures (a) to (d) are read from
+      the fleet's Prometheus and compared with the baseline; the result is recorded
+      in MAS-AREQ7's status note.
+
+*** Verification
+    - test_name: fleet comparison after one weekly cycle
+      file: specs/Credentials-Management.md
+      description: Live bindings by days-to-reset and the unspent share per completed window are within the MAS-AREQ7 measures, proxy-hosted sessions only (local launches are not visible).
+      status: pending
+      allowed_mocks: none (the live fleet)
+
+* Decisions that shape later campaigns
+
+  The operator decided the open rows of [[file:../specs/Credentials-Management.md][Credentials-Management.md]]
+  § Operator decisions (OD-1 to OD-35) on 2026-11-14. None of them is built by this campaign, which ships only
+  the weekly-reset ordering of MAS-AREQ7. The rows that bind the rest of MAS, and so a second milestones file
+  that this campaign does not write, are:
+
+  - Admission (MAS-AREQ2): OD-5 (the binding window of 24 hours or less, never an invented 5-hour limit, AL48-SEL),
+    OD-10 (no fixed ceiling: a dynamic cap from admission, a very conservative hard cap only as a fail-safe),
+    OD-11 (one provider-neutral reading rule), OD-13 (a single admission owner), OD-15, OD-17 (the request fields).
+  - Enforcement: OD-16 and OD-22 (enforce at once, Codex entitlement in advise until probed, OD-4).
+  - Entitlement (MAS-AREQ6): OD-19 to OD-24, OD-27.
+  - Reserve planner (MAS-AREQ1): OD-3, OD-9, OD-14, OD-18 (the hub is the planner owner; hub redundancy is open, see the issue
+    on it), OD-6 (description words as features, configurable).
+  - Queue and interactive launches (MAS-AREQ4): OD-12 (backfill across classes), OD-25 (the interactive gate).
+  - Banked resets: OD-28 to OD-35 (automatic claims after one supervised claim, Claude advisory, consume more while a
+    credit exists); the policy is in the banked-reset section of the spec.
+  - Not selection: OD-30 became RLP-AREQ8 in Remote-LLM-Proxy.md (Luna fallback as a user setting) and has its own issue.
+
+  That second file needs the executor table, the dependency order (admission before entitlement and the reserve planner, banked
+  resets last) and the tests for the interactive gate, the automatic claim policy and the uniform reading rule, none of which
+  are in the test strategy yet.

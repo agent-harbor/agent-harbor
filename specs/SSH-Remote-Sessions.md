@@ -325,6 +325,13 @@ recorder uses a new `PtySource::Remote` instead of spawning a local PTY:
 - The daemon streams `PtyEvent::{Data,Resize,Exit}` back; the local recorder
   feeds them into the existing event loop (the same loop `run_external_pty`
   drives), writing `.ahr` records and broadcasting to the session socket.
+  The exit is a `PtyExit` frame (the code) followed by a `PtyExitSignal`
+  frame (whether the child died by a signal; the daemon's PTY backend does
+  not report which, so its signal number is `0`), after
+  which the daemon closes the channel; a recorder that predates the second
+  frame stops at `PtyExit` and never reads it
+  ([Session-Activity-States.md § How an execution ends](Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12),
+  decision 4).
 - Local follower input and resize (`inject_rx`, `resize_rx`, `TaskManagerMessage::
 {InjectInput,PtyResize}`) are forwarded to the remote PTY.
 

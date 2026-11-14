@@ -2909,7 +2909,8 @@ fn should_fanout_terminal_message(msg: &TaskManagerMessage) -> bool {
         | TaskManagerMessage::PrepareUpgrade(_)
         | TaskManagerMessage::RunnerReplacing(_)
         | TaskManagerMessage::UpgradePrepared(_)
-        | TaskManagerMessage::RunnerReplacingAborted(_) => false,
+        | TaskManagerMessage::RunnerReplacingAborted(_)
+        | TaskManagerMessage::PtyExitSignal(_) => false,
     }
 }
 
@@ -2973,7 +2974,8 @@ fn terminal_to_params(session_id: &str, msg: &TaskManagerMessage) -> Value {
         | TaskManagerMessage::PrepareUpgrade(_)
         | TaskManagerMessage::RunnerReplacing(_)
         | TaskManagerMessage::UpgradePrepared(_)
-        | TaskManagerMessage::RunnerReplacingAborted(_) => json!({}),
+        | TaskManagerMessage::RunnerReplacingAborted(_)
+        | TaskManagerMessage::PtyExitSignal(_) => json!({}),
     }
 }
 

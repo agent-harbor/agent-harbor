@@ -2518,6 +2518,11 @@ pub struct LlmApiProxy {
     /// OpenTelemetry export of this proxy's LLM spans, when configured
     /// ([`Self::set_telemetry`]).
     telemetry: Option<Arc<crate::otel::ProxyTelemetry>>,
+    /// Spend circuit-breaker: each prepared session's turn gate, keyed by the
+    /// session's API key (`specs/Spend-Circuit-Breakers.md` §"Boundary 1").
+    /// Installed by [`Self::install_session_spend_gate`]; a session without one
+    /// is not gated.
+    spend_gates: Arc<RwLock<HashMap<String, Arc<ah_spend_gate::SpendGate>>>>,
 }
 
 impl LlmApiProxy {
@@ -2586,6 +2591,7 @@ impl LlmApiProxy {
             limit_recorders: Arc::new(RwLock::new(HashMap::new())),
             limit_windows: Arc::new(RwLock::new(HashMap::new())),
             note_injectors: Arc::new(RwLock::new(HashMap::new())),
+            spend_gates: Arc::new(RwLock::new(HashMap::new())),
             overload_policy,
             account_health: Arc::default(),
             monitors: crate::traffic_capture::ExchangeMonitors::default(),
@@ -2692,6 +2698,7 @@ impl LlmApiProxy {
         self.limit_recorders.write().await.remove(api_key);
         self.limit_windows.write().await.remove(api_key);
         self.note_injectors.write().await.remove(api_key);
+        self.spend_gates.write().await.remove(api_key);
         self.session_manager.end_session(api_key).await
     }
 
@@ -2753,6 +2760,33 @@ impl LlmApiProxy {
 
     /// Install (or, with `None`, remove) the passive limit-header recorder of
     /// the session whose API key is `api_key` (Account Limits Dashboard AL2).
+    /// Install (or, with `None`, remove) the spend gate of the session whose
+    /// API key is `api_key` (spec §"Boundary 1").
+    pub async fn install_session_spend_gate(
+        &self,
+        api_key: &str,
+        gate: Option<ah_spend_gate::SpendGate>,
+    ) {
+        let mut gates = self.spend_gates.write().await;
+        match gate {
+            Some(gate) => {
+                gates.insert(api_key.to_string(), Arc::new(gate));
+            }
+            None => {
+                gates.remove(api_key);
+            }
+        }
+    }
+
+    /// The spend gate of the session `request` belongs to, if one is installed.
+    async fn session_spend_gate(
+        &self,
+        request: &ProxyRequest,
+    ) -> Option<Arc<ah_spend_gate::SpendGate>> {
+        let api_key = self.extract_api_key_from_request(request).ok().flatten()?;
+        self.spend_gates.read().await.get(&api_key).cloned()
+    }
+
     pub async fn install_account_limit_recorder(
         &self,
         api_key: &str,
@@ -3046,6 +3080,21 @@ impl LlmApiProxy {
         // history, and decide whether the response may carry one.
         let note = self.note_request_stage(&mut request).await;
 
+        // Spend circuit-breaker (`specs/Spend-Circuit-Breakers.md` §"Boundary
+        // 1"): a refused turn never reaches a provider, so it is answered
+        // before the request metrics, as a synthesized bootstrap turn is.
+        let spend_gate = self.session_spend_gate(&request).await;
+        if let Some(gate) = &spend_gate {
+            let model = request
+                .payload
+                .get("model")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            if let Some(refusal) = crate::spend_gate::admit(gate, model).await? {
+                return Ok(crate::spend_gate::refusal_response(refusal));
+            }
+        }
+
         // OpenTelemetry: the LLM span parents under the request's internal
         // `ah-traceparent` (the recorder's current turn) or the session
         // context. The header itself never leaves: `forwardable_client_headers`
@@ -3131,6 +3180,34 @@ impl LlmApiProxy {
             };
             self.metrics.export(telemetry, span, &exchange);
         }
+
+        // Settlement reads the provider's response, so it runs before a note
+        // is added: the usage recorded is the provider's own.
+        let result = match (result, spend_gate) {
+            (Ok(mut response), Some(gate)) => {
+                let body = match response.provider_sse_data() {
+                    Some(sse) => sse.as_bytes().to_vec(),
+                    None => serde_json::to_vec(response.provider_payload()).unwrap_or_default(),
+                };
+                let model = request
+                    .payload
+                    .get("model")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                let turn = crate::spend_gate::WireTurn {
+                    request_id: &request.request_id,
+                    dialect: crate::spend_gate::dialect_of(request.client_format),
+                    provider: crate::spend_gate::provider_of(request.client_format),
+                    model,
+                    credential_account: response.serving_credential_account.as_deref(),
+                    body: &body,
+                };
+                let signals = crate::spend_gate::settle(&gate, &turn, response.status).await;
+                response.spend_signals = signals;
+                Ok(response)
+            }
+            (result, _) => result,
+        };
 
         // The metrics above describe the provider's response; the note is
         // added after them.
@@ -5300,6 +5377,12 @@ pub struct ProxyResponse {
     /// when there were none. The transport handler turns it into the
     /// prevented-halt notification the recorder writes to the AHR file.
     pub rate_limit_absorbed: Option<RateLimitAbsorbed>,
+    /// The spend signals of the turn this response settled
+    /// (`specs/Spend-Circuit-Breakers.md` §"Boundary 1", item 3): a warning
+    /// at the soft threshold, a breaker trip at the hard one. Empty when the
+    /// session is not gated or nothing crossed. The transport forwards them
+    /// to the session's recorder and supervisor.
+    pub spend_signals: Vec<crate::spend_gate::SpendSignal>,
 }
 
 /// The provider's own response beside a noted one
@@ -5330,6 +5413,7 @@ impl ProxyResponse {
             sse_data,
             serving_credential_account: None,
             provider_original: None,
+            spend_signals: Vec::new(),
             rate_limit_absorbed: None,
         }
     }
@@ -8401,5 +8485,286 @@ mod otel_trace_propagation_tests {
             env.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())
         })?
         .ok()
+    }
+}
+
+/// Spend circuit-breaker M3 verification (`specs/Spend-Circuit-Breakers.md`
+/// §"Boundary 1"). The proxy is a real prepared session; the upstream is a
+/// local TCP server that answers with a provider-shaped Anthropic SSE stream
+/// and counts the requests it receives. The spend ledger is a real on-disk
+/// SQLite database migrated by `ah_local_db`, read back through its own
+/// `SpendLedgerStore`.
+#[cfg(test)]
+mod spend_turn_tests {
+    use super::*;
+    use crate::converters::ApiFormat;
+    use crate::spend_gate::SpendSignal;
+    use std::net::SocketAddr;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    const MODEL: &str = "claude-sonnet-5-5";
+    const SESSION: &str = "ses-spend-turn";
+    const ROLE: &str = "implementer";
+
+    /// One Anthropic turn: 100,000 uncached input tokens (`message_start`) and
+    /// 20,000 output tokens (`message_delta`). At `claude-sonnet-5-5`'s $2 and
+    /// $10 per million tokens that is exactly 400,000 microdollars.
+    const TURN_STREAM: &str = "event: message_start\n\
+data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_spend\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-5-5\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":100000,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0,\"output_tokens\":1}}}\n\n\
+event: content_block_start\n\
+data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n\
+event: content_block_delta\n\
+data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Done.\"}}\n\n\
+event: content_block_stop\n\
+data: {\"type\":\"content_block_stop\",\"index\":0}\n\n\
+event: message_delta\n\
+data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":20000}}\n\n\
+event: message_stop\n\
+data: {\"type\":\"message_stop\"}\n\n";
+
+    /// A local upstream that streams [`TURN_STREAM`] for every request and
+    /// counts them.
+    struct SseUpstream {
+        addr: SocketAddr,
+        requests: Arc<AtomicUsize>,
+    }
+
+    impl SseUpstream {
+        async fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind upstream");
+            let addr = listener.local_addr().expect("upstream address");
+            let requests = Arc::new(AtomicUsize::new(0));
+            let counter = requests.clone();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut socket, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let counter = counter.clone();
+                    tokio::spawn(async move {
+                        // Read the request head, then its declared body.
+                        let mut buffer = Vec::new();
+                        let mut chunk = [0u8; 8192];
+                        let header_end = loop {
+                            let read = match socket.read(&mut chunk).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(read) => read,
+                            };
+                            buffer.extend_from_slice(&chunk[..read]);
+                            if let Some(at) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break at + 4;
+                            }
+                        };
+                        let head = String::from_utf8_lossy(&buffer[..header_end]).into_owned();
+                        let length: usize = head
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse().ok())?
+                            })
+                            .unwrap_or(0);
+                        while buffer.len() < header_end + length {
+                            match socket.read(&mut chunk).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+                            }
+                        }
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                             content-length: {}\r\nconnection: close\r\n\r\n{TURN_STREAM}",
+                            TURN_STREAM.len()
+                        );
+                        let _ = socket.write_all(response.as_bytes()).await;
+                        let _ = socket.shutdown().await;
+                    });
+                }
+            });
+            Self { addr, requests }
+        }
+
+        fn upstream_requests(&self) -> usize {
+            self.requests.load(Ordering::SeqCst)
+        }
+    }
+
+    /// A proxy session whose turns are gated by one role-per-branch USD cap of
+    /// `cap_microdollars`, over a fresh ledger in `dir`. The returned database
+    /// keeps the ledger open for the test's duration.
+    async fn gated_session(
+        dir: &std::path::Path,
+        upstream: &SseUpstream,
+        cap_microdollars: u64,
+    ) -> (LlmApiProxy, ah_local_db::Database, String) {
+        let database = ah_local_db::Database::open_sqlite_path(
+            &dir.join("daemon.sqlite"),
+            &ah_local_db::PoolConfig::default(),
+        )
+        .await
+        .expect("the spend ledger database opens");
+        let proxy = LlmApiProxy::new(ProxyConfig::default()).await.expect("proxy");
+        let api_key = format!("sk-spend-{cap_microdollars}");
+        proxy
+            .prepare_session_extended(
+                api_key.clone(),
+                vec![ExtendedProviderDefinition {
+                    provider: ProviderDefinition {
+                        name: "anthropic".into(),
+                        base_url: format!("http://{}", upstream.addr),
+                        headers: HashMap::from([("x-api-key".into(), "sk-ant-upstream".into())]),
+                        auth_mode: Default::default(),
+                        cloaking: false,
+                        browser_backend: None,
+                    },
+                    alternate_credentials: vec![],
+                    dynamic_credential_source: None,
+                }],
+                vec![],
+                "anthropic".into(),
+                false,
+            )
+            .await
+            .expect("prepare the session");
+        let gate = ah_spend_gate::SpendGate::new(
+            database.pool().clone(),
+            Arc::new(ah_llm_cost::PriceTable::builtin().expect("the built-in price table")),
+            ah_llm_cost::SpendEnforcerPolicy::default(),
+            vec![ah_llm_cost::SpendLimit {
+                scope_kind: ah_domain_types::spend::SpendScopeKind::Role,
+                scope_id: ROLE.to_string(),
+                window: ah_domain_types::spend::SpendWindowKind::PerBranch,
+                usd_microdollars: Some(cap_microdollars),
+                tokens: None,
+                soft_warn_percent: 80,
+                hard_limit_percent: 100,
+            }],
+            ah_local_db::SpendTurnScopes {
+                org_id: "org-spend-turn".to_string(),
+                team_id: None,
+                campaign_id: None,
+                session_id: SESSION.to_string(),
+                role: ROLE.to_string(),
+            },
+        );
+        proxy.install_session_spend_gate(&api_key, Some(gate)).await;
+        (proxy, database, api_key)
+    }
+
+    /// A streaming Anthropic turn of the session `api_key`.
+    fn turn(api_key: &str, request_id: &str) -> ProxyRequest {
+        ProxyRequest {
+            client_format: ApiFormat::Anthropic,
+            mode: ProxyMode::Live,
+            streaming: true,
+            payload: serde_json::json!({
+                "model": MODEL,
+                "stream": true,
+                "max_tokens": 1024,
+                "messages": [{ "role": "user", "content": "run the next step" }],
+            }),
+            headers: HashMap::from([("x-api-key".to_string(), api_key.to_string())]),
+            request_id: request_id.to_string(),
+        }
+    }
+
+    /// The Spend Circuit-Breakers M3 verification: a streaming turn that
+    /// pushes the role's per-branch spend past its cap streams to completion,
+    /// and the next turn is refused before it reaches the upstream.
+    #[tokio::test]
+    async fn test_proxy_finishes_in_flight_turn_then_trips_breaker_on_next_turn() {
+        // 300,000 microdollars: turn 1 costs 400,000 (133%), so it trips.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let upstream = SseUpstream::start().await;
+        let (proxy, database, api_key) = gated_session(dir.path(), &upstream, 300_000).await;
+
+        // Turn 1 is admitted (nothing committed yet) and streams fully.
+        let first = proxy
+            .proxy_request(turn(&api_key, "req-turn-1"))
+            .await
+            .expect("turn 1 is served");
+        assert_eq!(first.status, 200, "turn 1 is admitted and answered");
+        let streamed = first.sse_data.as_deref().expect("turn 1 streams SSE");
+        assert_eq!(
+            streamed, TURN_STREAM,
+            "the client receives every chunk of turn 1"
+        );
+        assert!(
+            first.spend_signals.iter().any(|signal| matches!(
+                signal,
+                SpendSignal::BreakerTripped { event, .. } if event.utilization.spent == 400_000
+                    && event.utilization.limit == 300_000
+            )),
+            "turn 1 arms the breaker: {:?}",
+            first.spend_signals
+        );
+        assert_eq!(
+            upstream.upstream_requests(),
+            1,
+            "turn 1 reached the upstream once"
+        );
+
+        // Turn 2 is refused before it is sent: the upstream sees no second request.
+        let second = proxy
+            .proxy_request(turn(&api_key, "req-turn-2"))
+            .await
+            .expect("turn 2 is answered");
+        assert_eq!(second.status, 429, "turn 2 is refused with 429");
+        assert_eq!(
+            upstream.upstream_requests(),
+            1,
+            "turn 2 never reached the upstream"
+        );
+        let error = &second.payload["error"];
+        assert_eq!(error["type"], "budget_circuit_breaker_tripped");
+        assert_eq!(error["code"], "budget_exhausted");
+        assert_eq!(error["scope"], "role:implementer");
+        assert_eq!(error["window"], "per_branch");
+        assert_eq!(error["unit"], "usd");
+        assert_eq!(error["limit"], 0.3);
+        assert_eq!(error["spent"], 0.4);
+        assert_eq!(error["sessionId"], SESSION);
+
+        // The ledger holds exactly turn 1, at its exact microdollar cost.
+        let store = ah_local_db::SpendLedgerStore::new(database.pool());
+        let entries = store
+            .session_entries("org-spend-turn", SESSION)
+            .await
+            .expect("the session's entries read");
+        assert_eq!(entries.len(), 1, "only the admitted turn is recorded");
+        assert_eq!(entries[0].turn.cost_microdollars, Some(400_000));
+        assert_eq!(entries[0].turn.usage.uncached_input, 100_000);
+        assert_eq!(entries[0].turn.usage.output, 20_000);
+        assert_eq!(entries[0].turn.request_id, "req-turn-1");
+    }
+
+    /// Negative control: a cap above turn 1 and turn 2 combined admits both
+    /// turns, and neither raises a signal.
+    #[tokio::test]
+    async fn test_proxy_finishes_in_flight_turn_then_trips_breaker_on_next_turn_negative_control() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let upstream = SseUpstream::start().await;
+        let (proxy, _database, api_key) = gated_session(dir.path(), &upstream, 10_000_000).await;
+        for request_id in ["req-wide-1", "req-wide-2"] {
+            let response = proxy
+                .proxy_request(turn(&api_key, request_id))
+                .await
+                .expect("the turn is served");
+            assert_eq!(
+                response.status, 200,
+                "{request_id} is admitted under the cap"
+            );
+            assert!(
+                response.spend_signals.is_empty(),
+                "{request_id} raises no signal"
+            );
+        }
+        assert_eq!(
+            upstream.upstream_requests(),
+            2,
+            "both turns reached the upstream"
+        );
     }
 }

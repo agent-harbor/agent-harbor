@@ -3238,6 +3238,31 @@ fn session_event_from_rate_limit_absorbed(
     )
 }
 
+/// The AHR spend event of one soft-threshold spend signal
+/// (`specs/Spend-Circuit-Breakers.md` §"Boundary 1"): `SpendWarning`.
+///
+/// The breaker-armed signal (`kind == 1`) has no AHR session event in M3; its
+/// `BudgetCircuitBreakerTripped` event belongs to M5 and is not in the
+/// contract yet, so this returns `None` for it.
+fn session_event_from_spend_signal(
+    data: &ah_core::expected_events_client::SpendSignalData,
+) -> Option<SessionEvent> {
+    if data.kind != 0 {
+        return None;
+    }
+    Some(SessionEvent::SpendWarning(
+        ah_rest_api_contract::SessionSpendWarningEvent {
+            scope: data.scope.clone(),
+            window: data.window.clone(),
+            unit: data.unit.clone(),
+            limit: data.limit,
+            spent: data.spent,
+            soft_warn_percent: data.soft_warn_percent,
+            timestamp: data.recorded_at_ms / 1_000,
+        },
+    ))
+}
+
 /// The Class 1 publisher a session-silence incident is delivered through,
 /// wrapped so it can ride on [`RecordArgs`] beside the anti-halting setup.
 ///
@@ -11729,6 +11754,11 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         Ok(ah_core::expected_events_client::ExpectedEventRequest::RateLimitAbsorbed(data)) => {
                             let _ = llm_request_event_tx
                                 .send(session_event_from_rate_limit_absorbed(&data));
+                        }
+                        Ok(ah_core::expected_events_client::ExpectedEventRequest::SpendSignal(data)) => {
+                            if let Some(event) = session_event_from_spend_signal(&data) {
+                                let _ = llm_request_event_tx.send(event);
+                            }
                         }
                         Ok(ah_core::expected_events_client::ExpectedEventRequest::LlmTraffic(data)) => {
                             if let Some(event) = llm_traffic_policy.session_event(&data) {
@@ -21585,5 +21615,51 @@ mod deep_research_event_tests {
                 "{missing:?}"
             );
         }
+    }
+}
+
+/// The recorder's mapping of spend signals to session events (Spend
+/// Circuit-Breakers M3, Deliverable 3): a soft-threshold signal becomes
+/// `SessionEvent::SpendWarning` with the signal's fields, and the breaker-armed
+/// signal writes no session event until M5 adds its event.
+#[cfg(test)]
+mod spend_signal_tests {
+    use super::*;
+    use ah_core::expected_events_client::SpendSignalData;
+
+    fn signal(kind: u8) -> SpendSignalData {
+        SpendSignalData {
+            session_id: b"ses-recorder".to_vec(),
+            kind,
+            scope: b"role:implementer".to_vec(),
+            window: b"per_branch".to_vec(),
+            unit: b"usd".to_vec(),
+            limit: 300_000,
+            spent: 240_000,
+            soft_warn_percent: 80,
+            hard_limit_percent: 100,
+            recorded_at_ms: 1_800_000_000_999,
+        }
+    }
+
+    #[test]
+    fn a_soft_threshold_signal_maps_to_spend_warning() {
+        match session_event_from_spend_signal(&signal(0)) {
+            Some(SessionEvent::SpendWarning(event)) => {
+                assert_eq!(event.scope, b"role:implementer".to_vec());
+                assert_eq!(event.window, b"per_branch".to_vec());
+                assert_eq!(event.unit, b"usd".to_vec());
+                assert_eq!(event.limit, 300_000);
+                assert_eq!(event.spent, 240_000);
+                assert_eq!(event.soft_warn_percent, 80);
+                assert_eq!(event.timestamp, 1_800_000_000, "ms are recorded in seconds");
+            }
+            other => panic!("expected SpendWarning, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_breaker_armed_signal_writes_no_session_event_before_m5() {
+        assert!(session_event_from_spend_signal(&signal(1)).is_none());
     }
 }
