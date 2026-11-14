@@ -310,6 +310,7 @@ impl MockServerDependencies {
         let state = AppState {
             db,
             background_db: Arc::clone(&db_for_m2),
+            badge_service_pool: None,
             config,
             chat_history_keys: crate::state::unconfigured_chat_history_keys(),
             session_index: Default::default(),
@@ -349,6 +350,8 @@ impl MockServerDependencies {
             task_context_files: std::sync::Arc::new(crate::state::TaskContextFileRegistry::new()),
             pdf_renderer: None,
             browser_hosts: None,
+            direct_sessions: Arc::default(),
+            handoff_hosts: Arc::default(),
             onboarding: None,
             daemon_channels: Default::default(),
             session_presence: Default::default(),
@@ -2209,6 +2212,7 @@ impl RealAgentDependencies {
         let state = AppState {
             db,
             background_db: Arc::clone(&db_for_m2),
+            badge_service_pool: None,
             config,
             chat_history_keys: crate::state::unconfigured_chat_history_keys(),
             session_index: Default::default(),
@@ -2248,6 +2252,8 @@ impl RealAgentDependencies {
             task_context_files: std::sync::Arc::new(crate::state::TaskContextFileRegistry::new()),
             pdf_renderer: None,
             browser_hosts: None,
+            direct_sessions: Arc::default(),
+            handoff_hosts: Arc::default(),
             onboarding: None,
             daemon_channels: Default::default(),
             session_presence: Default::default(),

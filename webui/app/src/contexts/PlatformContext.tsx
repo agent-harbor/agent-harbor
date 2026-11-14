@@ -17,11 +17,12 @@ import { apiClient } from '~/lib/api';
 import {
   PASSKEY_SIGN_IN_ROUTE,
   PASSWORD_SIGN_IN_ROUTE,
+  checkWebSession,
   enableSingleUserLoginRedirect,
   setHostedLoginRedirectEnabled,
 } from '~/lib/auth-redirect';
 import { fetchSignInMethods } from '~/lib/passkey-sign-in';
-import { fetchWebSession, type WebSession } from '~/lib/webui-session';
+import type { WebSession } from '~/lib/webui-session';
 
 const ACTIVE_TEAM_STORAGE_KEY = 'ah.active-team';
 
@@ -491,7 +492,9 @@ export function PlatformProvider(props: { children: JSX.Element }) {
       methods.mode === 'passkey' ? PASSKEY_SIGN_IN_ROUTE : PASSWORD_SIGN_IN_ROUTE,
     );
     setSingleUserRequired(true);
-    const status = await fetchWebSession();
+    // The same request a 401 replayed by enabling the redirect makes, not a
+    // second one (`checkWebSession` shares it).
+    const status = await checkWebSession();
     setWebSession(status.kind === 'signed-in' ? status.session : null);
   };
 

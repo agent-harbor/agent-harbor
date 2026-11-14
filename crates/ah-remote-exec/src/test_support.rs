@@ -316,6 +316,13 @@ impl LocalSshd {
         self.port
     }
 
+    /// PID of the listening `sshd` process. Every session it serves runs in
+    /// a process forked from it, on this host, so a test that must watch
+    /// what its "remote" side does can root a process-tree walk here.
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
     /// The username key auth is configured for (the current user).
     pub fn username(&self) -> &str {
         &self.username

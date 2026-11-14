@@ -1928,6 +1928,7 @@ mod session_metadata_tests {
             command: "echo".to_string(),
             adoption: Default::default(),
             resume_launch: None,
+            launch_sandbox: None,
             direct_events: false,
             args: Vec::new(),
             env_vars: Vec::new(),
@@ -4763,6 +4764,13 @@ pub struct RecordArgs {
     /// it a runner cannot be replaced and refuses the preparation.
     #[arg(skip)]
     pub resume_launch: Option<crate::runner_handover::ResumeLaunchFn>,
+
+    /// Says whether this launch runs in a sandbox, which an agent upgrade
+    /// cannot adopt yet (`specs/Live-Upgrades.md` § Stop and resume, step 4).
+    /// Set by the CLI with [`Self::resume_launch`]; without it a runner
+    /// cannot tell and refuses the preparation.
+    #[arg(skip)]
+    pub launch_sandbox: Option<crate::runner_handover::LaunchSandboxFn>,
 
     /// Deliver events on the task manager's socket directly, as
     /// `AH_TASK_MANAGER_DIRECT_SOCKET=1` asks. Set by `--adopt` from the old
@@ -20188,6 +20196,7 @@ mod daemon_session_client_migration_tests {
             software: "claude".into(),
             recorder: Default::default(),
             resume_launch: None,
+            launch_sandbox: None,
             own_exe: None,
             rollback: false,
         };

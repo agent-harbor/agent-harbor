@@ -1,0 +1,45 @@
+#+TITLE: An executor-launched session's daemon-hosted browser takes its network from the stored request, not from the Extras clamp its sandbox ran under
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor @ origin/agents with the AQ6 follow-up 4 change on top
+  :area: crates/ah-rest-server/src/browser_hosts.rs (session_browser_network), crates/ah-cli/src/agent/extras_launch.rs (ExtrasSandboxPosture), crates/ah-cli/src/agent/start.rs
+  :END:
+
+* Observed
+
+  Inferred from the code, not measured. =session_browser_network= gives a
+  stored session's browser the public network when the session's stored
+  =sandbox= configuration allows the network
+  (=SandboxConfig::effective_allow_network=). The launched =ah agent start=
+  can narrow that network further: a third-party Extra set clamps it
+  (=ExtrasSandboxPosture::clamp_network=), or, on Linux, restricts it to a
+  host allowlist (=egress_hosts=, EX8b). Neither narrowing is written back
+  to the stored session, so the daemon-hosted browser of such a session
+  reaches the whole public network while the agent's own sandbox reaches
+  none, or only the listed hosts.
+
+  A directly launched session (=MintBrowserSession=) is not affected: the
+  launcher passes the narrowed value
+  (=direct_browser_session_network=).
+
+* Expected
+
+  =specs/Browser-Automation/Browser-Command.md= § "From inside a sandbox",
+  "The session's network, no wider than its sandbox's": a session whose
+  sandbox has no network drives no browser, and one with it gets the public
+  network only. Not specified: which value wins when the launch narrows the
+  stored request.
+
+* Suggested direction
+
+  Have the launch report its effective network to the daemon (as the direct
+  launch does), or record the narrowed value on the stored session, and read
+  that in =session_browser_network=; treat a host allowlist as no network
+  for the browser.
+
+* Related
+
+  - specs/Browser-Automation/Browser-Command.md § "From inside a sandbox"

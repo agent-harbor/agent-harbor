@@ -324,7 +324,14 @@ pub async fn tenant_middleware(
         if matches!(config.deployment_mode, DeploymentMode::SingleUser)
             && config.auth_config.requires_auth()
             && req.headers().get(header::AUTHORIZATION).is_none()
-            && crate::data_auth::password_session_admits(ui_auth, req.headers(), req.method())
+            && crate::data_auth::password_session_admits(
+                ui_auth,
+                req.headers(),
+                req.method(),
+                req.extensions()
+                    .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+                    .map(|axum::extract::ConnectInfo(addr)| addr.ip()),
+            )
         {
             return admit_password_session(req, next).await;
         }

@@ -2741,7 +2741,14 @@ impl Server {
                     // `hub.mode=subscribe&hub.challenge=<token>&hub.verify_token=<configured>`
                     // and expects the bare challenge string in the
                     // response body.  All other networks 405 on GET.
-                    .get(handlers::chat_webhook::handle_webhook_verification),
+                    .get(handlers::chat_webhook::handle_webhook_verification)
+                    // The body cap every network's delivery is read under
+                    // (axum's default, stated so it is reviewed here): the
+                    // forge merge confirmation of the telemetry badges reads
+                    // GitHub and GitLab deliveries through this route.
+                    .layer(DefaultBodyLimit::max(
+                        handlers::chat_webhook::CHAT_WEBHOOK_BODY_LIMIT_BYTES,
+                    )),
             )
             // M5: branded-bot admin endpoints — profile / commands /
             // privacy.  Each wraps a Bot API admin call against the
@@ -3844,6 +3851,13 @@ impl Server {
     /// [`crate::side_effects`].
     pub fn side_effects(&self) -> std::sync::Arc<crate::side_effects::SideEffectCounters> {
         self.pending_state.side_effects.clone()
+    }
+
+    /// The pool the instance's badge stores run on
+    /// ([`crate::state::AppState::badge_store_pool`]): on the real-hosted
+    /// plane, the badge service's own pool.
+    pub fn badge_store_pool(&self) -> sqlx::AnyPool {
+        self.pending_state.badge_store_pool().clone()
     }
 }
 

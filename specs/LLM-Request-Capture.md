@@ -182,7 +182,12 @@ The production-grade path is transparent capture:
    global `fetch`); UDP, sockets wrapped around inherited descriptors and
    native addons do not pass through it. A non-Node subprocess of such an
    agent carries the native shim instead, which propagates to it from the
-   capture wrapper.
+   capture wrapper. The hermetic remote agent matrix does not rely on the
+   hooks alone: it also samples the internet sockets of the processes a cell
+   started and fails the cell on any that is neither loopback nor
+   unspecified (`crates/ah-cli/tests/common/socket_watcher.rs`). Sampling
+   misses a connection that opens and closes between two samples, so the
+   watcher is a backstop to the hooks, not a replacement for them.
 3. The agent trusts the MITM leaf certificate through process-scoped trust
    injection when supported by the runtime.
 4. The MITM terminates TLS, observes plaintext HTTP/1.1 or HTTP/2 traffic, and

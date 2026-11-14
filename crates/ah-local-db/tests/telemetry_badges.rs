@@ -26,7 +26,7 @@ mod test_log;
 use std::path::Path;
 
 use ah_domain_types::telemetry_badge::{
-    BADGE_MESSAGE_MATCH_WINDOW_SECS, BadgeCommitObservation, BadgeOrgExclusions,
+    BADGE_MESSAGE_MATCH_WINDOW_SECS, BadgeCommitObservation, BadgeForgeMerge, BadgeOrgExclusions,
     BadgePullRequestAction, BadgePullRequestObservation, BadgePullRequestStatus, BadgeTheme,
     BadgeWindow, TelemetryBadgeConfig, fold_message_duplicates,
 };
@@ -578,6 +578,149 @@ async fn request_ledger(log: &mut TestLog, db: &Database) {
     );
 }
 
+/// A forge's signed merge confirmation (§ "Optional Forge Webhook
+/// Verification", `BadgeLedgerStore::confirm_forge_merge`): it confirms a
+/// request row whose user produced or last saw the merged head (the row's
+/// latest head, or a commit of that user's ledger in the repository), keeps
+/// the earliest merge time, drops the confirmed users' rollups, never
+/// inserts a row, and changes nothing on a repeat. The scenario's repository
+/// is fresh, because a confirmation speaks for every user's row of a request
+/// and scenarios share the PostgreSQL database.
+async fn forge_merge_confirmation(log: &mut TestLog, db: &Database) {
+    use BadgePullRequestAction::{Merged, Opened};
+    let ledger = BadgeLedgerStore::new(db.pool());
+    let rollups = BadgeUserRollupStore::new(db.pool());
+    let repo = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let (alice, bob, carol) = (user(), user(), user());
+    let observe = |session: &str, action, head: Option<char>, at| BadgePullRequestObservation {
+        repo_fingerprint: repo.clone(),
+        ..request(session, 7, action, head, at)
+    };
+    // alice saw head '1' and merged it in a session at 300; bob opened the
+    // request without a head but committed '2' in the repository; carol
+    // saw only head '3'.
+    for (who, observation) in [
+        (&alice, observe("a1", Opened, Some('1'), 100)),
+        (&alice, observe("a2", Merged, None, 300)),
+        (&bob, observe("b1", Opened, None, 100)),
+        (&carol, observe("c1", Opened, Some('3'), 100)),
+    ] {
+        ledger.record_pull_request(&by(who), &observation).await.unwrap();
+    }
+    let bobs_commit = BadgeCommitObservation {
+        repo_fingerprint: repo.clone(),
+        ..commit("b1", 'a', '2', None, (1, 0), 150)
+    };
+    ledger.record_commit(&by(&bob), &bobs_commit).await.unwrap();
+    for who in [&alice, &bob, &carol] {
+        rollups
+            .put(
+                who,
+                &MaterializedBadgeRollup {
+                    bucket_start: 0,
+                    config_revision: 0,
+                    rollup: "{}".into(),
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let merge = |number: u64, head: char, at: u64| BadgeForgeMerge {
+        repo_fingerprint: repo.clone(),
+        forge_kind: "github".into(),
+        pr_number: number,
+        head_sha: sha(head),
+        merged_at: at,
+    };
+
+    // Matches nothing: another number, another head, another forge.
+    let gitlab = BadgeForgeMerge {
+        forge_kind: "gitlab".into(),
+        ..merge(7, '1', 2_000)
+    };
+    for unmatched in [merge(9, '1', 2_000), merge(7, '9', 2_000), gitlab] {
+        assert_eq!(
+            ledger.confirm_forge_merge(&unmatched).await.unwrap(),
+            Vec::<String>::new(),
+            "{unmatched:?}"
+        );
+    }
+    // Head '1' is alice's latest head: her row alone; the session merge time
+    // (300) is earlier than the forge's and stays.
+    assert_eq!(
+        ledger.confirm_forge_merge(&merge(7, '1', 2_000)).await.unwrap(),
+        vec![alice.clone()]
+    );
+    // Head '2' is a commit of bob's ledger: his row alone.
+    assert_eq!(
+        ledger.confirm_forge_merge(&merge(7, '2', 2_000)).await.unwrap(),
+        vec![bob.clone()]
+    );
+    // Repeats change nothing.
+    for head in ['1', '2'] {
+        assert!(
+            ledger.confirm_forge_merge(&merge(7, head, 2_000)).await.unwrap().is_empty(),
+            "repeat of head {head}"
+        );
+    }
+    // An earlier forge time than the stored one moves the merge time back.
+    assert_eq!(
+        ledger.confirm_forge_merge(&merge(7, '1', 200)).await.unwrap(),
+        vec![alice.clone()]
+    );
+
+    let (alices, bobs, carols) = (
+        ledger.pull_requests(&alice).await.unwrap(),
+        ledger.pull_requests(&bob).await.unwrap(),
+        ledger.pull_requests(&carol).await.unwrap(),
+    );
+    log.record(format!(
+        "alice: {alices:#?}\nbob: {bobs:#?}\ncarol: {carols:#?}"
+    ));
+    for rows in [&alices, &bobs, &carols] {
+        assert_eq!(rows.len(), 1, "a confirmation never inserts: {rows:?}");
+    }
+    assert_eq!(
+        (
+            alices[0].status,
+            alices[0].forge_verified,
+            alices[0].merged_at
+        ),
+        (BadgePullRequestStatus::Merged, true, Some(200))
+    );
+    assert_eq!(
+        (bobs[0].status, bobs[0].forge_verified, bobs[0].merged_at),
+        (BadgePullRequestStatus::Merged, true, Some(2_000))
+    );
+    assert_eq!(
+        (
+            carols[0].status,
+            carols[0].forge_verified,
+            carols[0].merged_at
+        ),
+        (BadgePullRequestStatus::Opened, false, None),
+        "carol never saw a merged head"
+    );
+    assert_eq!(
+        rollups.get(&alice).await.unwrap(),
+        None,
+        "alice's rollup dropped"
+    );
+    assert_eq!(
+        rollups.get(&bob).await.unwrap(),
+        None,
+        "bob's rollup dropped"
+    );
+    assert!(
+        rollups.get(&carol).await.unwrap().is_some(),
+        "carol's rollup kept"
+    );
+}
+
 /// Insert a task (with its creator, or none) in `org` and two sessions of it.
 async fn task_with_sessions(db: &Database, task: &str, owner: Option<&str>, org: &str) {
     // `org_id` is a UUID column on PostgreSQL and text on SQLite.
@@ -965,6 +1108,7 @@ async fn all(log: &mut TestLog, db: &Database) {
     message_digests(log, db).await;
     concurrent_commit_writers(log, db).await;
     request_ledger(log, db).await;
+    forge_merge_confirmation(log, db).await;
     owned_sessions(db).await;
     ledger_organizations(log, db).await;
     organization_settings(db).await;

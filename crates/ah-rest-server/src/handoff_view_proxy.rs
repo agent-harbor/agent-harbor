@@ -36,21 +36,40 @@
 //!    `none`), on a single-user daemon. No credential, an agent's session or
 //!    SDK token, or the cookie on a cross-site request is `401`. A session
 //!    therefore never reaches a view, its own or another's.
-//! 4. **An open person-answered request with a remote view**: the
-//!    notification is a handoff (`answer_by = "person"`), not terminal, and its
+//! 4. **An open person-answered request with a remote view that one of this
+//!    daemon's own browser helpers raised**: the notification is a handoff
+//!    (`answer_by = "person"`), not terminal, its
 //!    `payload.extras.visual_handoff_url` is a remote view's loopback URL
-//!    ([`ah_notification_routing::session_handoff::remote_view_endpoint`]);
-//!    otherwise `404`. The daemon forwards only to `127.0.0.1:<port>`
-//!    with that token; nothing in the request chooses where.
+//!    ([`ah_notification_routing::session_handoff::remote_view_endpoint`]),
+//!    and its `payload.extras.raised_by_host` attestation verifies against a
+//!    helper the daemon is running now, for the session and the view URL the
+//!    request names ([`crate::handoff_hosts`]); otherwise `404`. A request
+//!    inserted any other way (the loopback `POST /api/v1/notifications`
+//!    takes one from an unauthenticated caller) is never proxied, so no
+//!    process can put a page of its own in front of the person through the
+//!    daemon. The daemon forwards only to `127.0.0.1:<port>` with that token;
+//!    nothing in the request chooses where.
 //!
 //! The page is fetched from the view and served with the daemon's own
-//! Content-Security-Policy: the view's script nonce, `connect-src` limited to
-//! this origin (the view's own names its loopback address, which the
-//! person's browser cannot reach), `frame-ancestors 'none'`, no referrer, no
-//! caching. The upstream WebSocket is opened without an `Origin` (which the
-//! view accepts, as it does from a non-browser client); the browser's
-//! `Origin` was checked here. The view's token never reaches the person's
-//! browser: it is not in any URL, header or body the daemon sends.
+//! Content-Security-Policy: `sandbox allow-scripts`, so the page runs in an
+//! opaque origin and no script of it ever runs in the daemon's origin (it
+//! cannot read the daemon's cookies or storage, and its requests to the
+//! daemon are cross-site, which the person's cookie credential refuses;
+//! <https://www.w3.org/TR/CSP3/#directive-sandbox>,
+//! <https://html.spec.whatwg.org/multipage/browsers.html#sandboxing>), the
+//! view's script nonce, `connect-src` limited to this host (the view's own
+//! names its loopback address, which the person's browser cannot reach),
+//! `frame-ancestors 'none'`, no referrer, no caching. An opaque origin's
+//! WebSocket presents `Origin: null` and no cookie, so the page carries a
+//! one-time ticket the daemon issued with it (`<meta name="ah-view-ticket">`,
+//! [`crate::handoff_hosts::HandoffHosts::issue_ticket`]) and its socket
+//! presents it (`?ticket=`). A socket is admitted with a valid ticket for
+//! this notification, or, for a non-browser client such as the desktop app,
+//! with the person's credential and this host's own `Origin`. The upstream
+//! WebSocket is opened without an `Origin` (which the view accepts, as it
+//! does from a non-browser client); the browser's was checked here. The
+//! view's token never reaches the person's browser: it is not in any URL,
+//! header or body the daemon sends.
 
 use std::net::IpAddr;
 use std::time::Duration;
@@ -58,7 +77,7 @@ use std::time::Duration;
 use axum::{
     Extension,
     body::Body,
-    extract::{Path, State, ws::WebSocketUpgrade},
+    extract::{Path, Query, State, ws::WebSocketUpgrade},
     http::{HeaderMap, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -83,6 +102,8 @@ enum Refusal {
     Origin,
     Credential,
     NoView,
+    /// A handoff no helper of this daemon raised (module docs, check 4).
+    NotRaisedByHost,
     Upstream,
 }
 
@@ -93,6 +114,7 @@ impl Refusal {
             Self::Origin => "origin",
             Self::Credential => "credential",
             Self::NoView => "no_view",
+            Self::NotRaisedByHost => "not_raised_by_host",
             Self::Upstream => "upstream",
         }
     }
@@ -108,7 +130,9 @@ impl Refusal {
                 StatusCode::UNAUTHORIZED,
                 "sign in to the Agent Harbor inbox to open the live page",
             ),
-            Self::NoView => (StatusCode::NOT_FOUND, "no live page for this request"),
+            Self::NoView | Self::NotRaisedByHost => {
+                (StatusCode::NOT_FOUND, "no live page for this request")
+            }
             Self::Upstream => (StatusCode::BAD_GATEWAY, "the live page is not reachable"),
         };
         let mut response = (status, text).into_response();
@@ -181,12 +205,8 @@ fn origin_matches(origin: &str, authority: &str) -> bool {
     origin == format!("http://{authority}") || origin == format!("https://{authority}")
 }
 
-/// Checks 1–3 of the module docs; the `Host` value on success.
-fn check_request(
-    state: &AppState,
-    headers: &HeaderMap,
-    require_origin: bool,
-) -> Result<String, Refusal> {
+/// Check 1 of the module docs; the `Host` value on success.
+fn check_host<'a>(state: &AppState, headers: &'a HeaderMap) -> Result<&'a str, Refusal> {
     let host = headers
         .get(header::HOST)
         .and_then(|value| value.to_str().ok())
@@ -194,6 +214,16 @@ fn check_request(
     if !host_is_allowed(state, host) {
         return Err(Refusal::Host);
     }
+    Ok(host)
+}
+
+/// Checks 1–3 of the module docs; the `Host` value on success.
+fn check_request(
+    state: &AppState,
+    headers: &HeaderMap,
+    require_origin: bool,
+) -> Result<String, Refusal> {
+    let host = check_host(state, headers)?;
     match headers.get(header::ORIGIN).map(|value| value.to_str()) {
         Some(Ok(origin)) if origin_matches(origin, host) => {}
         Some(_) => return Err(Refusal::Origin),
@@ -205,30 +235,54 @@ fn check_request(
     Ok(host.to_string())
 }
 
-/// Check 4: the open handoff's view endpoint.
-async fn view_of(
-    state: &AppState,
-    tenant: Option<Extension<TenantContext>>,
-    id: &str,
-) -> Result<RemoteViewEndpoint, Refusal> {
+/// The organization a request is made in.
+fn org_of(tenant: Option<&Extension<TenantContext>>) -> String {
+    tenant
+        .map(|Extension(tenant)| tenant.clone())
+        .unwrap_or_default()
+        .org_id()
+        .as_str()
+        .to_string()
+}
+
+/// Check 4: the open handoff's view endpoint, when one of this daemon's
+/// running helpers raised it.
+async fn view_of(state: &AppState, org: &str, id: &str) -> Result<RemoteViewEndpoint, Refusal> {
     let id = uuid::Uuid::parse_str(id).map_err(|_| Refusal::NoView)?;
     let store = state.notification_routes.clone().ok_or(Refusal::NoView)?;
-    let tenant = tenant.map(|Extension(tenant)| tenant).unwrap_or_default();
     let notification = store
-        .get_notification(tenant.org_id().as_str(), id)
+        .get_notification(org, id)
         .await
         .map_err(|_| Refusal::NoView)?
         .ok_or(Refusal::NoView)?;
     if !requires_person_answer(&notification) || notification.state.is_terminal() {
         return Err(Refusal::NoView);
     }
-    notification
-        .payload
-        .extras
+    let extras = &notification.payload.extras;
+    let url = extras
         .get(VISUAL_HANDOFF_URL_EXTRAS_KEY)
         .and_then(serde_json::Value::as_str)
-        .and_then(remote_view_endpoint)
-        .ok_or(Refusal::NoView)
+        .ok_or(Refusal::NoView)?;
+    let endpoint = remote_view_endpoint(url).ok_or(Refusal::NoView)?;
+    if !state.handoff_hosts.attests(org, extras, url) {
+        return Err(Refusal::NotRaisedByHost);
+    }
+    Ok(endpoint)
+}
+
+/// The `<meta>` carrying the page's one-time socket ticket, put right after
+/// the upstream page's `<head>`; `None` when the page has no `<head>`.
+fn with_ticket(page: &[u8], ticket: &str) -> Option<Vec<u8>> {
+    const HEAD: &[u8] = b"<head>";
+    let at = page.windows(HEAD.len()).position(|window| window == HEAD)? + HEAD.len();
+    // The ticket is hex, so it needs no escaping in an attribute.
+    debug_assert!(ticket.bytes().all(|b| b.is_ascii_hexdigit()));
+    let meta = format!("<meta name=\"ah-view-ticket\" content=\"{ticket}\">");
+    let mut out = Vec::with_capacity(page.len() + meta.len());
+    out.extend_from_slice(&page[..at]);
+    out.extend_from_slice(meta.as_bytes());
+    out.extend_from_slice(&page[at..]);
+    Some(out)
 }
 
 /// The script nonce of the view's Content-Security-Policy.
@@ -246,13 +300,21 @@ fn script_nonce(csp: &str) -> Option<String> {
     })
 }
 
-/// The page's policy, from the daemon's origin `host` (module docs).
+/// The page's policy, from the daemon's origin `host` (module docs). The
+/// `sandbox` directive without `allow-same-origin` puts the page in an
+/// opaque origin; `allow-scripts` lets its own (nonce'd) script run there.
 fn page_policy(nonce: &str, host: &str) -> String {
     format!(
-        "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; \
-         img-src data:; connect-src 'self' ws://{host} wss://{host}; frame-ancestors 'none'; \
-         base-uri 'none'; form-action 'none'"
+        "sandbox allow-scripts; default-src 'none'; script-src 'nonce-{nonce}'; \
+         style-src 'unsafe-inline'; img-src data:; connect-src 'self' ws://{host} wss://{host}; \
+         frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
     )
+}
+
+/// The query of the view's socket.
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct SocketQuery {
+    ticket: Option<String>,
 }
 
 /// `GET /api/v1/notifications/{id}/remote-view`.
@@ -266,7 +328,8 @@ pub async fn page(
         Ok(host) => host,
         Err(refusal) => return refuse(refusal, &id),
     };
-    let view = match view_of(&state, tenant, &id).await {
+    let org = org_of(tenant.as_ref());
+    let view = match view_of(&state, &org, &id).await {
         Ok(view) => view,
         Err(refusal) => return refuse(refusal, &id),
     };
@@ -301,6 +364,9 @@ pub async fn page(
         Ok(body) if body.len() <= MAX_PAGE_BYTES => body,
         _ => return refuse(Refusal::Upstream, &id),
     };
+    let Some(body) = with_ticket(&body, &state.handoff_hosts.issue_ticket(&org, &id)) else {
+        return refuse(Refusal::Upstream, &id);
+    };
     tracing::info!(
         target: "ah_audit",
         event = "handoff_view_opened",
@@ -325,13 +391,33 @@ pub async fn socket(
     tenant: Option<Extension<TenantContext>>,
     headers: HeaderMap,
     Path(id): Path<String>,
+    Query(query): Query<SocketQuery>,
     upgrade_activity: Option<Extension<crate::request_activity::UpgradeActivity>>,
     upgrade: WebSocketUpgrade,
 ) -> Response {
-    if let Err(refusal) = check_request(&state, &headers, true) {
+    let org = org_of(tenant.as_ref());
+    // The page's own socket: the ticket its page request was issued, from
+    // the page's opaque origin (`Origin: null`) or this host's. Otherwise a
+    // non-browser client's: the person's credential and this host's Origin.
+    let admitted = match query.ticket.as_deref() {
+        Some(ticket) => check_host(&state, &headers).and_then(|host| {
+            match headers.get(header::ORIGIN).map(|value| value.to_str()) {
+                Some(Ok("null")) => Ok(()),
+                Some(Ok(origin)) if origin_matches(origin, host) => Ok(()),
+                _ => Err(Refusal::Origin),
+            }?;
+            if state.handoff_hosts.redeem_ticket(ticket, &org, &id) {
+                Ok(())
+            } else {
+                Err(Refusal::Credential)
+            }
+        }),
+        None => check_request(&state, &headers, true).map(|_| ()),
+    };
+    if let Err(refusal) = admitted {
         return refuse(refusal, &id);
     }
-    let view = match view_of(&state, tenant, &id).await {
+    let view = match view_of(&state, &org, &id).await {
         Ok(view) => view,
         Err(refusal) => return refuse(refusal, &id),
     };
@@ -379,8 +465,22 @@ mod tests {
         assert_eq!(script_nonce("script-src 'nonce-a\"b'"), None);
         assert_eq!(script_nonce("default-src 'none'"), None);
         let policy = page_policy("AbC+/9==", "127.0.0.1:8080");
+        assert!(policy.starts_with("sandbox allow-scripts;"), "{policy}");
+        assert!(!policy.contains("allow-same-origin"), "{policy}");
         assert!(policy.contains("connect-src 'self' ws://127.0.0.1:8080 wss://127.0.0.1:8080;"));
         assert!(!policy.contains("5555"));
         assert!(policy.contains("frame-ancestors 'none'"));
+    }
+
+    #[test]
+    fn the_ticket_is_put_in_the_pages_head() {
+        let page =
+            b"<!doctype html>\n<html><head><meta charset=\"utf-8\"></head><body></body></html>";
+        let out = String::from_utf8(with_ticket(page, "abc123").unwrap()).unwrap();
+        assert!(
+            out.contains("<head><meta name=\"ah-view-ticket\" content=\"abc123\"><meta charset"),
+            "{out}"
+        );
+        assert!(with_ticket(b"<html><body></body></html>", "abc123").is_none());
     }
 }
