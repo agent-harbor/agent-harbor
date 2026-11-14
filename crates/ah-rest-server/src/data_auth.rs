@@ -938,6 +938,10 @@ async fn authorize_session_token(
         ServerError::Internal(format!("look up the token's session: {error:#}"))
     })?;
     match session {
+        // A direct launch's browser session (`crate::direct_sessions`) is
+        // live while its launcher's control connection is open; it is never
+        // a row of the session store.
+        None if state.direct_sessions.is_live(&claims.sid) => {}
         None => {
             return Err(ServerError::DataAuthRequired(
                 "the session capability token's session does not exist".to_string(),
@@ -1786,6 +1790,28 @@ pub async fn ui_login(
     response
 }
 
+/// The value of [`SESSION_URL_ENV`] for the session listener at `addr`, as
+/// every launch the daemon gives a session receives it:
+/// `http://<addr>/api/v1`. A client takes the listener's root from it with
+/// [`session_listener_root`].
+pub fn session_listener_url(addr: std::net::SocketAddr) -> String {
+    format!("http://{addr}/api/v1")
+}
+
+/// The root (`http://<addr>/`, ending with `/`) of the session listener a
+/// [`SESSION_URL_ENV`] value names: the value is the listener's `…/api/v1`
+/// ([`session_listener_url`]), and a bare origin is accepted too. A client
+/// appends `api/v1/…` paths to it, so neither spelling doubles the prefix.
+pub fn session_listener_root(base: &str) -> Result<String, url::ParseError> {
+    let mut url = url::Url::parse(base.trim())?;
+    let path = url.path().trim_end_matches('/').to_string();
+    let path = path.strip_suffix("/api/v1").unwrap_or(&path).to_string();
+    url.set_path(&format!("{path}/"));
+    url.set_query(None);
+    url.set_fragment(None);
+    Ok(url.to_string())
+}
+
 /// Mints the session capability environment of a session the executor
 /// launches: [`SESSION_TOKEN_ENV`] and, when the daemon runs a session
 /// listener, [`SESSION_URL_ENV`].
@@ -1818,7 +1844,7 @@ impl SessionCapabilities {
     ) -> Self {
         Self {
             issuer,
-            session_url: session_listener.map(|addr| format!("http://{addr}/api/v1")),
+            session_url: session_listener.map(session_listener_url),
             policy: std::sync::Arc::default(),
             endpoint_brokers: None,
         }

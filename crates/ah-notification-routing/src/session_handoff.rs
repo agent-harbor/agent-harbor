@@ -38,6 +38,58 @@ pub const HANDOFF_EXTRAS_KEY: &str = "handoff";
 /// gives the session's id; never by the session.
 pub const RAISED_BY_SESSION_EXTRAS_KEY: &str = "raised_by_session";
 
+/// `payload.extras` key binding a handoff to the daemon-started browser
+/// helper that raised it: `{ "id": <helper id>, "mac": <hex> }`, where `mac`
+/// is [`host_attestation`] over the organization, the session and the view
+/// URL with a key the daemon gave that helper alone (in its environment, for
+/// the helper's lifetime). The daemon's proxy of the view forwards only for
+/// a request whose attestation verifies against a helper it is running
+/// (`ah_rest_server::handoff_hosts`): a request inserted any other way (the
+/// loopback `POST /api/v1/notifications`, a row written into the store) names
+/// no live helper's key, so its view is never served in the daemon's origin.
+pub const RAISED_BY_HOST_EXTRAS_KEY: &str = "raised_by_host";
+
+/// The HMAC of a handoff's helper attestation ([`RAISED_BY_HOST_EXTRAS_KEY`]).
+type HostMac = hmac::Hmac<sha2::Sha256>;
+
+fn host_attestation_mac(key: &[u8], org: &str, session: &str, view_url: &str) -> HostMac {
+    use hmac::Mac as _;
+    // Any key length is valid for HMAC (RFC 2104 §3), so this cannot fail.
+    let mut mac = <HostMac as hmac::Mac>::new_from_slice(key).expect("HMAC accepts any key length");
+    mac.update(b"ah-handoff-view-host-v1\0");
+    // Length-prefixed, so no field's bytes can be moved into another.
+    for field in [org, session, view_url] {
+        mac.update(&(field.len() as u64).to_be_bytes());
+        mac.update(field.as_bytes());
+    }
+    mac
+}
+
+/// The attestation (lowercase hex) a helper holding `key` writes for the
+/// handoff of `session` in `org` whose view is `view_url`.
+pub fn host_attestation(key: &[u8], org: &str, session: &str, view_url: &str) -> String {
+    use hmac::Mac as _;
+    hex::encode(host_attestation_mac(key, org, session, view_url).finalize().into_bytes())
+}
+
+/// Whether `mac_hex` is the attestation of `key` for `(org, session,
+/// view_url)`, compared in constant time.
+pub fn host_attestation_matches(
+    key: &[u8],
+    org: &str,
+    session: &str,
+    view_url: &str,
+    mac_hex: &str,
+) -> bool {
+    use hmac::Mac as _;
+    let Ok(expected) = hex::decode(mac_hex) else {
+        return false;
+    };
+    host_attestation_mac(key, org, session, view_url)
+        .verify_slice(&expected)
+        .is_ok()
+}
+
 /// The kinds a browser handoff is published as.
 pub const HANDOFF_KINDS: [NotificationKind; 4] = [
     NotificationKind::AutomationTwoFactor,
@@ -175,6 +227,32 @@ pub async fn open_session_handoffs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_host_attestation_binds_its_key_organization_session_and_view() {
+        let key = [7u8; 32];
+        let view = "http://127.0.0.1:4000/handoff/abc";
+        let mac = host_attestation(&key, "org", "s", view);
+        assert!(host_attestation_matches(&key, "org", "s", view, &mac));
+        assert!(!host_attestation_matches(
+            &[8u8; 32], "org", "s", view, &mac
+        ));
+        assert!(!host_attestation_matches(&key, "other", "s", view, &mac));
+        assert!(!host_attestation_matches(&key, "org", "t", view, &mac));
+        assert!(!host_attestation_matches(
+            &key,
+            "org",
+            "s",
+            "http://127.0.0.1:4001/handoff/abc",
+            &mac
+        ));
+        assert!(!host_attestation_matches(&key, "org", "s", view, "not hex"));
+        // Bytes cannot be moved across the field boundaries.
+        assert_ne!(
+            host_attestation(&key, "or", "gs", view),
+            host_attestation(&key, "org", "s", view)
+        );
+    }
 
     const VIEW: &str = "http://127.0.0.1:45678/handoff/aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899";
 
