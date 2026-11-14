@@ -1636,9 +1636,15 @@ fn request_capture_node_connect_shim(agent: AgentSoftware) -> Option<PathBuf> {
     // Qwen Coding Plan endpoint (coding[-intl].dashscope.aliyuncs.com); without the
     // Node shim its connect escapes to the real provider. AntiGravity's static
     // Go frontend uses the explicit HTTP proxy configured below. Selecting the
-    // Node shim for it deliberately prevents LD_PRELOAD from reaching its
-    // dynamically linked helper, where connect interposition corrupts SQLite
-    // opens; it also covers any Node helper the frontend may launch.
+    // Node shim for it means the capture wrapper neither injects the native
+    // shim nor sets a native connect-redirect rule (`Redirector::Node` in
+    // llm-api-proxy), so the native shim redirects none of the connects of its
+    // dynamically linked helper, where connect interposition was reported to corrupt
+    // SQLite opens; it also covers any Node helper the frontend may launch.
+    // It does not keep the native shim out of the helper: the wrapper does not
+    // strip it, so in a recorded session, where `ah agent start` merges the
+    // command-trace shim into the agent's preload variable, auto-propagation
+    // still loads it there, with no redirect rule.
     matches!(
         agent,
         AgentSoftware::AntiGravity

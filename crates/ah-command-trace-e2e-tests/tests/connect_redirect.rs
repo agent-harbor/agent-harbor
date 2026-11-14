@@ -10,7 +10,19 @@ use tokio::net::TcpListener;
 use tokio::process::Command;
 
 const ACCEPT_TIMEOUT: Duration = Duration::from_millis(800);
-const CHILD_TIMEOUT: Duration = Duration::from_secs(10);
+/// A hang guard for the whole probe process, not a measurement: it includes
+/// the probe's start-up under the injected shim, which takes seconds on a
+/// loaded host. Nothing here asserts on how long the process took; a test
+/// that needs a duration reads the probe's own connect report
+/// ([`probe_connect_report`]).
+const CHILD_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long a connect the hook refuses may take, as the probe measures it
+/// around the call alone. A refusal is decided in-process before any packet
+/// is sent, so it takes microseconds; the bound is a third of the probe's
+/// 3 s connect timeout, so a connect that reached the network and timed out
+/// cannot pass it, while scheduler delay on a loaded host stays far below it.
+const REFUSAL_BOUND: Duration = Duration::from_secs(1);
 
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
 #[tokio::test]
@@ -122,7 +134,6 @@ async fn assert_fail_closed_refusal(extra_args: &[&str]) {
     let log_dir = tempfile::tempdir().expect("log dir");
     let log = log_dir.path().join("connect.log");
     let log_value = log.to_str().expect("UTF-8 log path");
-    let started = std::time::Instant::now();
     let output = run_probe_with_env(
         UNROUTED_DESTINATION.parse().unwrap(),
         "must-not-leave",
@@ -143,12 +154,19 @@ async fn assert_fail_closed_refusal(extra_args: &[&str]) {
         stderr.contains("ConnectionRefused") || stderr.contains("Connection refused"),
         "the refusal is ECONNREFUSED: stderr={stderr}"
     );
-    // Refused in the hook, not timed out on the network (the probe's own
-    // connect timeout is 3 s).
+    // Refused in the hook, not timed out on the network: the probe times the
+    // connect call alone, so process start-up does not count, and reports
+    // the error kind the call returned (`TimedOut` for a network timeout).
+    let report = probe_connect_report(&stderr)
+        .unwrap_or_else(|| panic!("connect_probe reports its connect: stderr={stderr}"));
+    assert_eq!(
+        report.outcome, "ConnectionRefused",
+        "the connect call itself is refused: stderr={stderr}"
+    );
     assert!(
-        started.elapsed() < Duration::from_secs(3),
-        "refused immediately, took {:?}",
-        started.elapsed()
+        report.elapsed < REFUSAL_BOUND,
+        "refused immediately, the connect took {:?}: stderr={stderr}",
+        report.elapsed
     );
     let log = std::fs::read_to_string(&log).unwrap_or_default();
     assert!(
@@ -208,6 +226,45 @@ async fn fail_closed_shim_lets_an_unmatched_loopback_connect_through() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(dest_capture.await.as_deref(), Some(payload.as_bytes()));
+}
+
+/// What `connect_probe` reports about its connect call (see the probe's
+/// module docs for the line format).
+#[derive(Debug, PartialEq, Eq)]
+struct ConnectReport {
+    /// How long the connect call took, start-up excluded.
+    elapsed: Duration,
+    /// `ok`, or the `std::io::ErrorKind` the call failed with.
+    outcome: String,
+}
+
+/// Finds and parses the probe's connect report in its stderr.
+fn probe_connect_report(stderr: &str) -> Option<ConnectReport> {
+    let rest = stderr
+        .lines()
+        .find_map(|line| line.strip_prefix("connect_probe: connect_elapsed_us="))?;
+    let (micros, outcome) = rest.split_once(" outcome=")?;
+    Some(ConnectReport {
+        elapsed: Duration::from_micros(micros.parse().ok()?),
+        outcome: outcome.trim().to_string(),
+    })
+}
+
+#[test]
+fn probe_connect_report_parses_the_probe_line() {
+    let stderr = "noise\nconnect_probe: connect_elapsed_us=1234 outcome=ConnectionRefused\nError: Os { code: 61 }\n";
+    assert_eq!(
+        probe_connect_report(stderr),
+        Some(ConnectReport {
+            elapsed: Duration::from_micros(1234),
+            outcome: "ConnectionRefused".to_string(),
+        })
+    );
+    assert_eq!(probe_connect_report("Error: no report"), None);
+    assert_eq!(
+        probe_connect_report("connect_probe: connect_elapsed_us=x outcome=ok"),
+        None
+    );
 }
 
 /// What one connection to `listener` sent, or `None` when nothing connected.
