@@ -562,6 +562,17 @@ Tenth session (ux-hunt11, on m1, pin 21, 2026-11-14): the macOS UX hunt
   - **Leftover sessions to report, not touched:** many `ah claude`
     processes from 2026-11-07/08 and one from 2026-11-13 (it holds the
     empty lease) still run on m1.
+- **The manager's decisions (2026-11-14):**
+  - The empty lease was the finished ux-hunt10 session (pids 79103/81458),
+    and the manager closed it. After that the lease had no holder, and a
+    fresh `ai --ah-lite claude` showed `~$0.08 • ~$4.80/h` and `5% ctx`
+    after one turn: the transcript fallback works.
+  - **Keep the lease-grace fix with both reviewer points:**
+    - clear the first-seen-unnamed time;
+    - never let an outer recording take a nested recording's sessions.
+  - An unnamed lease can still come from any session.
+  - The Nov 7 and 8 `ah claude` processes are the manager's to handle;
+    leave them alone.
 - **Next:** the lease fix per the reviewer's two points above, then
   `ah session cost <id>`: it takes a path, and an id gives "No such file".
   g37 stays parked.
