@@ -2,26 +2,34 @@
 
 * Issue
   :PROPERTIES:
-  :status: filed
+  :status: open
   :recorded: 2026-11-14
-  :observed_in: agent-harbor @ 6736447b24a (=agents=); source read, not run
+  :observed_in: agent-harbor @ da38a0fb209 (=agents=); source read, not run
   :area: crates/ah-rest-server/src/handlers/user.rs (multi_tenant_preferences_path), specs/REST-Service/API.md § User Preferences
   :END:
 
 * Observed
 
-  =specs/REST-Service/API.md= § User Preferences calls them "Per-user
-  preferences stored server-side". In =handlers/user.rs=,
-  =multi_tenant_preferences_path= returns
+  In =handlers/user.rs=, =multi_tenant_preferences_path= returns
   =<root>/<tenant_ctx.org_id()>/preferences.json=: the key is the organization,
-  and the file has no user in its path, so every user of an organization
-  reads and writes the same document.
+  and the file has no user in its path, so every user of an organization reads
+  and writes the same document. The handlers take only the =TenantContext=
+  (the organization), not the authenticated user. The existing test
+  =test_user_preferences_are_isolated_by_authenticated_tenant= in
+  =crates/ah-rest-server/tests/tenant_isolation.rs= covers isolation between
+  organizations only.
 
 * Expected
 
-  Not yet investigated. It matters because the WebUI's Show real cost choice
-  (WebUI-PRD.md § Where the figures come from) is specified as a per-user
-  preference stored there.
+  =specs/REST-Service/API.md= § User Preferences: preferences are per user
+  (approved by the operator on 2026-11-14). In multi-tenant mode each user of an
+  organization holds a document of their own, keyed by the organization and the
+  authenticated user (the JWT =sub=, or the =user_id= of a per-user API key; a
+  caller with no user identity is the deployment owner), and one user's update
+  is never seen by another. The WebUI's Show real cost choice
+  (=show_real_cost=, WebUI-PRD.md § Where the figures come from) is one of those
+  preferences. Planned as milestone M12e of
+  =milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org=.
 
 * Evidence
 
@@ -31,3 +39,13 @@
 * Related
 
   - =specs/WebUI-PRD.md= WPAR-AREQ1.
+  - =milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org= M12e.
+
+* Open question
+
+  Existing organization-level files (=<root>/<org>/preferences.json=) belong to
+  no user. When a user who has no document of their own first reads, does the
+  server start them from the organization's file (copying it into their own
+  document on their first write, and leaving the organization's file untouched),
+  or from an empty document? The operator decides; M12e's migration deliverable
+  implements the answer.
