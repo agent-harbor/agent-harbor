@@ -941,10 +941,16 @@ pub async fn record_response(
                 notification_id,
             )))?;
     // Idempotency: if the notification is already in a terminal state,
-    // tell the caller to surface 409 (the handler also looks at this).
+    // tell the caller to surface 409 (the handler also looks at this). A
+    // retracted notification was withdrawn by its source (nobody waits for
+    // the answer any more), so a late answer must not revive it as
+    // `Completed`.
     if matches!(
         notif.state,
-        NotificationState::Completed | NotificationState::Failed | NotificationState::Expired
+        NotificationState::Completed
+            | NotificationState::Failed
+            | NotificationState::Expired
+            | NotificationState::Retracted
     ) {
         return Ok(None);
     }
@@ -1093,6 +1099,147 @@ pub async fn publish_with(
 ) -> Result<Notification, RouterError> {
     let router = BasicNotificationRouter::new(store.clone(), registry.clone(), org_id.to_string());
     router.publish(body).await
+}
+
+/// How often [`await_response_in_store`] re-reads the notification.
+pub const DEFAULT_STORE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Wait for notification `id` to be answered, reading its state from the
+/// **store** rather than from an in-process awaiter.
+///
+/// [`BasicNotificationRouter::publish_and_await`] is resolved by the
+/// in-process [`PendingAwaitRegistry`], which only the process serving
+/// `POST /notifications/{id}/respond` holds. A source in another process
+/// that shares the store (an `ah browser run-script` publishing into the
+/// local daemon's database while the person answers through the daemon's
+/// REST API or WebUI) never sees that oneshot fire, so it observes the
+/// durable outcome instead: the parent notification's state, and the
+/// response payload recorded on its responded delivery.
+///
+/// - `Completed` with a responded delivery: `Ok` with that response.
+/// - `Expired`, or `deadline` passed while still open: `Timeout` (the row is
+///   marked `Expired` when this call is the one noticing the deadline).
+/// - `Failed`, `Retracted`, or `Completed` without a recorded response:
+///   `Cancelled` with the reason.
+pub async fn await_response_in_store(
+    store: &NotificationStore,
+    org_id: &str,
+    id: uuid::Uuid,
+    deadline: Option<DateTime<Utc>>,
+    poll_interval: std::time::Duration,
+) -> Result<ResolvedNotification, RouterError> {
+    let poll_interval = poll_interval.max(std::time::Duration::from_millis(10));
+    loop {
+        let notif = store
+            .get_notification(org_id, id)
+            .await?
+            .ok_or(RouterError::Store(StoreError::NotificationNotFound(id)))?;
+        match notif.state {
+            NotificationState::Completed => {
+                return match resolved_from_deliveries(store, &notif).await? {
+                    Some(resolved) => Ok(resolved),
+                    None => Err(RouterError::Cancelled(
+                        "completed without a recorded response".to_string(),
+                    )),
+                };
+            }
+            NotificationState::Expired => return Err(RouterError::Timeout(id)),
+            NotificationState::Failed => {
+                return Err(RouterError::Cancelled("failed".to_string()));
+            }
+            NotificationState::Retracted => {
+                return Err(RouterError::Cancelled("retracted".to_string()));
+            }
+            NotificationState::Pending
+            | NotificationState::Routing
+            | NotificationState::Delivering
+            | NotificationState::AwaitingResponse => {}
+        }
+        let now = Utc::now();
+        let wait = match deadline {
+            Some(deadline) if deadline <= now => {
+                // Expire the row so the inbox stops offering it, unless a
+                // response won the race in the meantime (the guarded
+                // update leaves a terminal row alone).
+                store.expire_if_open(org_id, id).await?;
+                if let Some(fresh) = store.get_notification(org_id, id).await? {
+                    if fresh.state == NotificationState::Completed {
+                        continue;
+                    }
+                }
+                return Err(RouterError::Timeout(id));
+            }
+            Some(deadline) => (deadline - now).to_std().unwrap_or_default().min(poll_interval),
+            None => poll_interval,
+        };
+        tokio::time::sleep(wait).await;
+    }
+}
+
+/// Source-initiated withdrawal of open notification `id` by its id: the
+/// parent moves to [`NotificationState::Retracted`] (unless it already
+/// reached a terminal state, e.g. a response won the race), then every
+/// non-terminal [`Delivery`] is moved to `Superseded` and
+/// `Sink::retract`ed best-effort, as `specs/Notification-Routing.md`
+/// describes for a source-initiated retraction (sinks that support it, the
+/// WebUI inbox among them, drop the item). The parent moves first so a
+/// concurrent [`record_response`] already sees it terminal.
+///
+/// Returns whether this call withdrew it. Used by a requester that stops
+/// waiting (an `ah browser` run that ended while its handoff was open).
+pub async fn retract_open_notification(
+    store: &NotificationStore,
+    registry: &SinkRegistry,
+    org_id: &str,
+    id: uuid::Uuid,
+) -> Result<bool, RouterError> {
+    if !store.retract_if_open(org_id, id).await? {
+        return Ok(false);
+    }
+    for d in store.list_deliveries(id).await? {
+        if is_terminal_delivery(d.state) {
+            continue;
+        }
+        if let Err(err) = store.update_delivery_state(d.id, DeliveryState::Superseded, None).await {
+            tracing::warn!(
+                delivery_id = %d.id,
+                error = %err,
+                "failed to supersede delivery of a withdrawn notification",
+            );
+            continue;
+        }
+        if let Some(sink) = registry.get(&d.sink_id) {
+            if let Err(err) = sink.retract(&d).await {
+                tracing::debug!(
+                    sink_id = %d.sink_id,
+                    delivery_id = %d.id,
+                    error = %err,
+                    "sink retract returned an error; superseded state already recorded",
+                );
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// The response recorded on `notif`'s responded delivery, if any.
+async fn resolved_from_deliveries(
+    store: &NotificationStore,
+    notif: &Notification,
+) -> Result<Option<ResolvedNotification>, RouterError> {
+    for delivery in store.list_deliveries(notif.id).await? {
+        if delivery.state == DeliveryState::Responded {
+            if let (Some(payload), Some(at)) = (delivery.response_payload, delivery.responded_at) {
+                return Ok(Some(ResolvedNotification {
+                    notification: notif.clone(),
+                    response: payload,
+                    responded_via_sink: delivery.sink_id,
+                    responded_at: at,
+                }));
+            }
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(test)]

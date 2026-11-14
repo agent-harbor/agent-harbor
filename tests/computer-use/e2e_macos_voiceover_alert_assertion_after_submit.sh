@@ -892,15 +892,24 @@ fi
 # so this separates "VoiceOver never received the command" from "VoiceOver
 # received it and had nothing to say", which no amount of reading the capture
 # log can do.
-vm "sudo pkill -f 'VoiceOver Utility' >/dev/null 2>&1; true" >/dev/null 2>&1
-sleep 2
+#
+# Only the VoiceOver Utility this keystroke opened is closed afterwards: the
+# PIDs that appear after VO-F8 and were not there before it, killed by PID.
+# Nothing is killed by name or command-line pattern (this used to
+# `pkill -f 'VoiceOver Utility'`). `[V]` keeps the remote shell's own command
+# line, which contains the pattern, from matching it.
+voiceover_utility_pids() {
+  vm "pgrep -f '[V]oiceOver Utility' || true" 2>/dev/null | tr -d '\r' | grep -E '^[0-9]+$' | sort -u || true
+}
+vo_utility_before="$(voiceover_utility_pids)"
 vo_ah "key ctrl+alt+f8" >/dev/null 2>&1
 sleep 8
-if vm "pgrep -f 'VoiceOver Utility' >/dev/null" 2>/dev/null; then
+vo_utility_opened="$(comm -13 <(printf '%s\n' "$vo_utility_before") <(voiceover_utility_pids) | grep -E '^[0-9]+$' || true)"
+if [[ -n "$vo_utility_opened" ]]; then
   vo_accepts_commands=1
   ok "whether VoiceOver acts on a synthetic VO-modified keystroke is recorded" \
     "yes — VO-F8 opened VoiceOver Utility"
-  vm "sudo pkill -f 'VoiceOver Utility' >/dev/null 2>&1; true" >/dev/null 2>&1
+  vm "sudo kill ${vo_utility_opened//$'\n'/ } >/dev/null 2>&1; true" >/dev/null 2>&1
   sleep 3
   vm "sudo launchctl asuser $account_uid sudo -u $account open -a '$fixture_app'" >/dev/null 2>&1
   sleep 4

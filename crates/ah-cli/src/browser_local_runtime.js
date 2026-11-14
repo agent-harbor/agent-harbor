@@ -515,7 +515,13 @@ async function main() {
         ? Math.max(viewport.height, pageHeightFromHtml(currentHtml))
         : viewport.height;
       const image = createPng(viewport.width, height);
-      const path = name || (opts.type === 'jpeg' ? 'screenshot.jpg' : 'screenshot.png');
+      const extension = opts.type === 'jpeg' ? '.jpg' : '.png';
+      // As the Electron host: a bare name gets the image's extension.
+      const path = !name
+        ? `screenshot${extension}`
+        : opts.keepName || /\.[A-Za-z0-9]{1,5}$/.test(name)
+          ? name
+          : `${name}${extension}`;
       return recordArtifact(path, image, opts.type === 'jpeg' ? 'image/jpeg' : 'image/png');
     },
     evaluate(jsExprOrFn, ...args) {

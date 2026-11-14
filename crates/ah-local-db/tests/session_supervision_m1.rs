@@ -3998,6 +3998,546 @@ async fn test_session_supervision_legacy_migration_fail_closed() -> Result<()> {
     result.with_context(|| log.hint())
 }
 
+/// NI-OD5 / SS-2: a `stopped` or `interrupted` session is DORMANT, not over.
+/// Both are in `SessionStatus::is_terminal`'s set because no further event of
+/// that execution arrives, but "neither ends the session or closes the
+/// obligation" (`specs/Agent-Session-Supervision.md` §2.1; SS-6), so
+/// the legacy classifier must not turn either into a closed
+/// (`legacy_terminal`, `desired_progress = terminal`) obligation: that is a
+/// status string standing in for completion proof, which SS-2 forbids. The
+/// outcome statuses and both resource-axis statuses stay closed.
+///
+/// Real SQLite and PostgreSQL databases and the real classifier; no mocks.
+#[tokio::test]
+async fn test_session_supervision_lost_execution_legacy_classification_never_closes() -> Result<()>
+{
+    let log =
+        TestLog::new("test_session_supervision_lost_execution_legacy_classification_never_closes");
+    let result: Result<()> = async {
+        // (status, the obligation is closed)
+        let statuses = [
+            ("running", false),
+            ("paused", false),
+            ("stopping", false),
+            ("stopped", false),
+            ("interrupted", false),
+            ("completed", true),
+            ("failed", true),
+            ("cancelled", true),
+            ("finished", true),
+            ("reclaimed", true),
+        ];
+        for (backend, db) in databases(&log).await? {
+            let tenant = owned_org(&db, backend).await?;
+            let sessions = SessionStore::new(db.pool(), &tenant);
+            let mut ids = Vec::new();
+            for (status, closed) in statuses {
+                let id = unique(&format!("legacy-{status}-{backend}"));
+                sessions.insert(&legacy_session(&id, status)).await?;
+                ids.push((id, status, closed));
+            }
+            let obligations = SessionObligationStore::new(db.pool(), &tenant);
+            assert_eq!(
+                obligations.classify_legacy_sessions().await?,
+                statuses.len() as u64
+            );
+            for (id, status, closed) in ids {
+                let row = obligations.get(&id).await?.expect("classified obligation");
+                if closed {
+                    assert_eq!(
+                        row.management_mode,
+                        ObligationManagementMode::LegacyTerminal,
+                        "{backend}: `{status}` is an outcome or resource-axis end"
+                    );
+                    assert_eq!(row.desired_progress(), DesiredProgress::Terminal);
+                } else {
+                    assert_eq!(
+                        row.management_mode,
+                        ObligationManagementMode::LegacyUnmanaged,
+                        "{backend}: `{status}` must leave the obligation open"
+                    );
+                    assert_ne!(
+                        row.desired_progress(),
+                        DesiredProgress::Terminal,
+                        "{backend}: `{status}` must not be read as completion proof"
+                    );
+                    // Open, but never blindly respawned: there is no capsule
+                    // or identity to recover from yet.
+                    assert!(!row.is_automatic_recovery_candidate());
+                    assert!(
+                        !obligations
+                            .claim_recovery(&id, 0, "must-not-claim", 60, RecoveryCause::AgentCrash)
+                            .await?
+                            .claimed()
+                    );
+                }
+                assert_eq!(row.legacy_status.as_deref(), Some(status));
+            }
+            log.record(format!(
+                "{backend}: stopped/interrupted legacy rows stay open"
+            ));
+        }
+        Ok(())
+    }
+    .await;
+    result.with_context(|| log.hint())
+}
+
+/// What a lost-or-stopped execution does to the session row, as the store
+/// receives it.
+#[derive(Clone, Copy)]
+enum SessionEnd {
+    /// A recorder or launch publishes a terminal status
+    /// (`SessionStore::publish_terminal_status`).
+    Publish(&'static str),
+    /// The daemon's startup or a host reboot's reconciliation interrupts the
+    /// rows it left `running`
+    /// (`SessionStore::mark_running_sessions_interrupted`).
+    RestartMark,
+}
+
+/// Admit a managed, open, pinned obligation for `session_id`, whose session
+/// row reads `row_status`, in the org `tenant`.
+async fn open_pinned_session(
+    db: &Database,
+    tenant: &TenantContext,
+    activation: &TestActivation,
+    session_id: &str,
+    row_status: &str,
+) -> Result<SessionObligationStore> {
+    let sessions = SessionStore::new(db.pool(), tenant);
+    sessions.insert(&legacy_session(session_id, "running")).await?;
+    if row_status != "running" {
+        sessions.update_status(session_id, row_status, None).await?;
+    }
+    let obligations = SessionObligationStore::new(db.pool(), tenant);
+    let launch = activation.bind(admission(
+        session_id,
+        nonterminal_state(
+            session_id,
+            0,
+            DesiredProgress::Progressing,
+            ObservedExecution::Absent,
+        ),
+    ));
+    obligations.admit_start(&launch).await?;
+    obligations
+        .pin_persisted_payloads(&activation.store, session_id, &activation.payloads)
+        .await?;
+    Ok(obligations)
+}
+
+fn pins_held_for(activation: &TestActivation, session_id: &str) -> Result<usize> {
+    Ok(activation
+        .store
+        .live_references()?
+        .iter()
+        .filter(|reference| {
+            reference.metadata.get("session_id").map(String::as_str) == Some(session_id)
+        })
+        .count())
+}
+
+/// Everything SS-2 says must survive a lost or deliberately stopped
+/// execution: the row is byte-for-byte what it was, nothing is closed, the
+/// activation payload pins are still held and cannot be released, and the
+/// store holds no completion proof.
+async fn assert_obligation_still_open(
+    obligations: &SessionObligationStore,
+    activation: &TestActivation,
+    session_id: &str,
+    before: &ah_local_db::SessionObligation,
+    what: &str,
+) -> Result<()> {
+    let after = obligations.get(session_id).await?.context("obligation row")?;
+    assert_eq!(
+        &after, before,
+        "{what}: the ledger row must not change at all"
+    );
+    assert_eq!(
+        after.desired_progress(),
+        DesiredProgress::Progressing,
+        "{what}"
+    );
+    assert!(
+        after.state.as_ref().is_some_and(|state| state.terminal_evidence().is_none()),
+        "{what}: no terminal evidence may exist"
+    );
+    assert_eq!(after.payload_pin_state, PayloadPinState::Pinned, "{what}");
+    assert_eq!(
+        pins_held_for(activation, session_id)?,
+        activation.payloads.len(),
+        "{what}: every activation pin stays held"
+    );
+    assert!(
+        obligations
+            .release_terminal_payloads(&activation.store, session_id)
+            .await
+            .is_err(),
+        "{what}: pins are released only on persisted terminal evidence"
+    );
+    assert_eq!(
+        pins_held_for(activation, session_id)?,
+        activation.payloads.len(),
+        "{what}: a refused release removes nothing"
+    );
+    Ok(())
+}
+
+/// SS-2 and NI-OD5 (SS-6): a LOST execution is `interrupted`, a
+/// DELIBERATE stop is `stopped`, and neither closes, completes or releases the
+/// obligation.
+///
+/// Every lost cause of `specs/Agent-Session-Supervision.md` §2.1 reaches the
+/// store as one of two writes, so each is driven through the real
+/// `SessionStore` against a managed obligation with real activation pins:
+/// a recorder's or launch's `interrupted` status (a crash by signal, a
+/// non-zero exit no stop explains, a vanished recorder, a launch that lost its
+/// terminal, a reboot's or logout's `SIGTERM`), and the startup reconciliation
+/// of a row a daemon restart or host reboot left `running`. The CLASSIFICATION
+/// of a signal or exit code into that status is the recorder's
+/// (`crates/ah-tui/src/record/terminal_status.rs`, NI-M7), not the ledger's;
+/// what the ledger owes is that none of these writes touches the obligation.
+/// The distinguishing evidence the store reads is the `stopping` row a daemon
+/// writes before it signals anything: an `interrupted` that reaches it is
+/// written `stopped`, with or without a non-zero exit.
+///
+/// The obligation is admitted `progressing` + `absent`, the observed state of
+/// a execution the supervisor knows is gone (the demotion of a row that still
+/// reads `live` is the reconciliation of M5). No mocks: real SQLite and
+/// PostgreSQL, the real session and obligation stores, a real activation
+/// store on disk.
+#[tokio::test]
+async fn test_session_supervision_lost_execution_never_closes_obligation() -> Result<()> {
+    let log = TestLog::new("test_session_supervision_lost_execution_never_closes_obligation");
+    let result: Result<()> = async {
+        // (cause, row before, what reaches the store, status after, recovery cause or
+        // None for a deliberate stop, whose resumption is the operator's)
+        let cases: [(&str, &str, SessionEnd, &str, Option<RecoveryCause>); 11] = [
+            (
+                "crash-by-signal",
+                "running",
+                SessionEnd::Publish("interrupted"),
+                "interrupted",
+                Some(RecoveryCause::AgentCrash),
+            ),
+            (
+                "nonzero-exit-no-explaining-stop",
+                "running",
+                SessionEnd::Publish("interrupted"),
+                "interrupted",
+                Some(RecoveryCause::UnexpectedTermination),
+            ),
+            (
+                "recorder-vanished",
+                "running",
+                SessionEnd::Publish("interrupted"),
+                "interrupted",
+                Some(RecoveryCause::RunnerLoss),
+            ),
+            (
+                "launch-lost-its-terminal",
+                "running",
+                SessionEnd::Publish("interrupted"),
+                "interrupted",
+                Some(RecoveryCause::UnexpectedTermination),
+            ),
+            (
+                "sigterm-at-reboot-or-logout",
+                "running",
+                SessionEnd::Publish("interrupted"),
+                "interrupted",
+                Some(RecoveryCause::SystemRestart),
+            ),
+            (
+                "daemon-restart-left-running",
+                "running",
+                SessionEnd::RestartMark,
+                "interrupted",
+                Some(RecoveryCause::SupervisorRestart),
+            ),
+            (
+                "host-reboot-left-running",
+                "running",
+                SessionEnd::RestartMark,
+                "interrupted",
+                Some(RecoveryCause::SystemRestart),
+            ),
+            (
+                "deliberate-stop-by-recorder",
+                "running",
+                SessionEnd::Publish("stopped"),
+                "stopped",
+                None,
+            ),
+            (
+                "deliberate-stop-sigterm-over-stopping-row",
+                "stopping",
+                SessionEnd::Publish("interrupted"),
+                "stopped",
+                None,
+            ),
+            (
+                "nonzero-exit-with-explaining-stop",
+                "stopping",
+                SessionEnd::Publish("interrupted"),
+                "stopped",
+                None,
+            ),
+            (
+                "stop-requested-before-restart-mark",
+                "stopping",
+                SessionEnd::RestartMark,
+                "stopping",
+                None,
+            ),
+        ];
+        for (backend, db) in databases(&log).await? {
+            let ended = "2026-11-13T00:00:00.000Z";
+            for (cause, row_before, end, status_after, recovery) in cases {
+                let tenant = owned_org(&db, backend).await?;
+                let activation = TestActivation::new()?;
+                let session_id = unique(&format!("lost-{cause}-{backend}"));
+                let obligations =
+                    open_pinned_session(&db, &tenant, &activation, &session_id, row_before).await?;
+                let before = obligations.get(&session_id).await?.context("admitted row")?;
+                assert_eq!(
+                    pins_held_for(&activation, &session_id)?,
+                    activation.payloads.len()
+                );
+
+                let sessions = SessionStore::new(db.pool(), &tenant);
+                match end {
+                    SessionEnd::Publish(status) => {
+                        sessions.publish_terminal_status(&session_id, status, ended).await?;
+                    }
+                    SessionEnd::RestartMark => {
+                        sessions.mark_running_sessions_interrupted(ended).await?;
+                    }
+                }
+                assert_eq!(
+                    sessions.get(&session_id).await?.context("session row")?.status,
+                    status_after,
+                    "{backend}/{cause}: the session status"
+                );
+                let what = format!("{backend}/{cause}");
+                // The ledger must refetch to the same row (revision included).
+                let refetched = obligations.get(&session_id).await?.context("row")?;
+                assert_eq!(refetched, before, "{what}: untouched by the status write");
+                assert_obligation_still_open(
+                    &obligations,
+                    &activation,
+                    &session_id,
+                    &before,
+                    &what,
+                )
+                .await?;
+
+                if let Some(recovery) = recovery {
+                    // A lost execution leaves the obligation recoverable: the
+                    // supervisor selects it and wins the claim.
+                    assert!(
+                        obligations
+                            .list_recovery_candidates(1000)
+                            .await?
+                            .iter()
+                            .any(|candidate| candidate.session_id == session_id),
+                        "{what}: a lost execution must stay a recovery candidate"
+                    );
+                    let claim = obligations
+                        .claim_recovery(
+                            &session_id,
+                            before.execution_epoch,
+                            "supervisor",
+                            60,
+                            recovery,
+                        )
+                        .await?;
+                    assert!(
+                        claim.claimed(),
+                        "{what}: the claim API must still recover it"
+                    );
+                    let claimed = obligations.get(&session_id).await?.context("claimed row")?;
+                    assert_eq!(claimed.desired_progress(), DesiredProgress::Progressing);
+                    assert_eq!(claimed.payload_pin_state, PayloadPinState::Pinned);
+                    assert_eq!(
+                        pins_held_for(&activation, &session_id)?,
+                        activation.payloads.len()
+                    );
+                }
+                log.record(format!(
+                    "{what}: session {status_after}, obligation open, pins held"
+                ));
+            }
+        }
+        Ok(())
+    }
+    .await;
+    result.with_context(|| log.hint())
+}
+
+/// SS-2 and §8 for a lost execution: the execution a recorder lost may still
+/// be alive or may report late, so a lost execution is raced by a completion
+/// proof, and the proof closes the obligation only when it is the real,
+/// current, fenced proof. A session status of `interrupted` is not one, a
+/// proof for a superseded execution epoch is stale, and the supervisor's claim
+/// and the proof are resolved by one compare-and-swap.
+///
+/// Real SQLite and PostgreSQL, real stores, real activation pins; the
+/// concurrent leg races the two real store calls.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_session_supervision_lost_execution_racing_completion_proof() -> Result<()> {
+    let log = TestLog::new("test_session_supervision_lost_execution_racing_completion_proof");
+    let result: Result<()> = async {
+        for (backend, db) in databases(&log).await? {
+            let tenant = owned_org(&db, backend).await?;
+            let sessions = SessionStore::new(db.pool(), &tenant);
+            let activation = TestActivation::new()?;
+            let session_id = unique(&format!("lost-race-{backend}"));
+            let obligations =
+                open_pinned_session(&db, &tenant, &activation, &session_id, "running").await?;
+            let ended = "2026-11-13T00:00:00.000Z";
+
+            // 1. The execution is lost and the session reads `interrupted`;
+            //    the status is not a completion proof.
+            assert!(sessions.publish_terminal_status(&session_id, "interrupted", ended).await?);
+            let open = obligations.get(&session_id).await?.context("open row")?;
+            assert_obligation_still_open(&obligations, &activation, &session_id, &open, backend)
+                .await?;
+
+            // 2. A supervisor wins recovery: execution epoch 0 is superseded.
+            let claim = obligations
+                .claim_recovery(&session_id, 0, "supervisor", 60, RecoveryCause::AgentCrash)
+                .await?;
+            assert!(claim.claimed());
+            let claimed = obligations.get(&session_id).await?.context("claimed row")?;
+            assert_eq!((claimed.execution_epoch, claimed.claim_epoch), (1, 1));
+
+            // 3. The lost execution reports late, with a proof for epoch 0.
+            assert!(
+                !obligations
+                    .commit_terminal(
+                        &terminal_state(&session_id, 0, ObservedExecution::Absent),
+                        0
+                    )
+                    .await?,
+                "{backend}: a proof for a superseded epoch must not close the obligation"
+            );
+            assert_eq!(
+                obligations.get(&session_id).await?.context("row")?,
+                claimed,
+                "{backend}: the stale proof changed nothing"
+            );
+
+            // 4. Evidence that is not a real proof cannot even be formed: each
+            //    missing fact of §8 is refused before any commit.
+            let mut broken = Vec::new();
+            for field in 0..4 {
+                let mut acceptance = completion_acceptance(&session_id, 1);
+                match field {
+                    0 => acceptance.capability_accepts_proof = false,
+                    1 => acceptance.result_and_history_writes_durable = false,
+                    2 => acceptance.no_newer_claim_or_input = false,
+                    _ => acceptance.all_publishers_fenced_or_absent = false,
+                }
+                broken.push(acceptance);
+            }
+            let mut cross_session = completion_acceptance(&session_id, 1);
+            cross_session.ah_session_id = "another-session".to_string();
+            broken.push(cross_session);
+            broken.push(completion_acceptance(&session_id, 0));
+            for acceptance in broken {
+                let mut state = nonterminal_state(
+                    &session_id,
+                    1,
+                    DesiredProgress::Progressing,
+                    ObservedExecution::Recovering,
+                );
+                assert!(
+                    state
+                        .transition_desired_progress(
+                            DesiredProgress::Terminal,
+                            Some(TerminalTransitionEvidence::Completion { acceptance }),
+                        )
+                        .is_err(),
+                    "{backend}: incomplete or foreign evidence must not form a terminal state"
+                );
+            }
+            assert_eq!(
+                pins_held_for(&activation, &session_id)?,
+                activation.payloads.len()
+            );
+
+            // 5. The real, current proof closes it, once, and only then do
+            //    the pins release.
+            let proof = terminal_state(&session_id, 1, ObservedExecution::Recovering);
+            assert!(obligations.commit_terminal(&proof, 1).await?);
+            let closed = obligations.get(&session_id).await?.context("closed row")?;
+            assert_eq!(closed.desired_progress(), DesiredProgress::Terminal);
+            assert!(closed.state.as_ref().is_some_and(|s| s.terminal_evidence().is_some()));
+            assert!(
+                !obligations
+                    .claim_recovery(
+                        &session_id,
+                        1,
+                        "late-supervisor",
+                        60,
+                        RecoveryCause::AgentCrash
+                    )
+                    .await?
+                    .claimed(),
+                "{backend}: nothing recovers a closed obligation"
+            );
+            assert_eq!(
+                obligations.release_terminal_payloads(&activation.store, &session_id).await?,
+                activation.payloads.len()
+            );
+            assert_eq!(pins_held_for(&activation, &session_id)?, 0);
+
+            // 6. The race itself: the proof of the execution epoch the
+            //    supervisor is claiming against, and that claim, issued at the
+            //    same instant. One wins, and the obligation is closed exactly
+            //    when the proof won.
+            let mut proof_wins = 0;
+            let mut claim_wins = 0;
+            for round in 0..12 {
+                let activation = TestActivation::new()?;
+                let id = unique(&format!("lost-race-{round}-{backend}"));
+                let obligations =
+                    open_pinned_session(&db, &tenant, &activation, &id, "running").await?;
+                sessions.publish_terminal_status(&id, "interrupted", ended).await?;
+                let proof = terminal_state(&id, 0, ObservedExecution::Absent);
+                let (committed, claimed) = tokio::join!(
+                    obligations.commit_terminal(&proof, 0),
+                    obligations.claim_recovery(&id, 0, "racer", 60, RecoveryCause::AgentCrash),
+                );
+                let (committed, claimed) = (committed?, claimed?.claimed());
+                assert!(
+                    committed ^ claimed,
+                    "{backend}: exactly one of proof and claim wins"
+                );
+                let row = obligations.get(&id).await?.context("raced row")?;
+                if committed {
+                    proof_wins += 1;
+                    assert_eq!(row.desired_progress(), DesiredProgress::Terminal);
+                    assert!(row.state.as_ref().is_some_and(|s| s.terminal_evidence().is_some()));
+                } else {
+                    claim_wins += 1;
+                    assert_eq!(row.desired_progress(), DesiredProgress::Progressing);
+                    assert_eq!(row.payload_pin_state, PayloadPinState::Pinned);
+                    assert_eq!(pins_held_for(&activation, &id)?, activation.payloads.len());
+                }
+            }
+            log.record(format!(
+                "{backend}: race resolved: proof {proof_wins}, claim {claim_wins}"
+            ));
+        }
+        Ok(())
+    }
+    .await;
+    result.with_context(|| log.hint())
+}
+
 fn initiator(session_id: &str) -> Initiator {
     Initiator {
         kind: InitiatorKind::Developer,

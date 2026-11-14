@@ -1,0 +1,256 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+# cspell:words nixpkgs
+
+# Test of scripts/sync-public-channels-issue.sh: one issue is opened while a
+# public release channel is not current, left alone while nothing changed,
+# updated when what lags changes, and closed when all channels are current
+# (PKG-AREQ3, specs/Packaging.md, "Release gate and daily check").
+#
+# Justification for the fake `gh`: the script talks to the GitHub API through
+# the `gh` CLI (its GH variable), and a test must not create issues in a real
+# repository nor depend on credentials and the network. The fake is a small
+# stateful stand-in that keeps the open issues in a directory, records every
+# call, and can be made to fail on a chosen subcommand. It implements only the
+# calls the script makes. What it cannot show is that the real `gh` accepts
+# these arguments and that GitHub honours them; the daily workflow's dispatch
+# run covers that against the real API. The one piece of the interface that is
+# logic rather than plumbing, the jq program that reads `gh issue list --json`,
+# is tested here with the real `jq` against a JSON sample shaped like gh's
+# output. The reports are the probe's output format, with the lines of the
+# real run of 2026-11-13.
+#
+# The log of every run goes to a unique file; on success the test prints one
+# line, on failure the path and size of the log.
+
+# The expectations are single-quoted strings that `expect` evals, so their
+# expansions are deliberate (SC2016) and the variables they read look unused
+# (SC2034). SC2012: the fake gh lists files it named itself (digits only).
+# shellcheck disable=SC2016,SC2034,SC2012
+set -uo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+script="${root}/scripts/sync-public-channels-issue.sh"
+log_dir="${AH_TEST_LOG_DIR:-${root}/.result/test-logs}"
+mkdir -p "$log_dir"
+log="$(mktemp "${log_dir}/sync-public-channels-issue.XXXXXX.log")"
+work="$(mktemp -d)"
+trap 'rm -rf "${work:?}"' EXIT
+
+failures=0
+checks=0
+fail() {
+  printf 'FAIL %s\n' "$1" >>"$log"
+  failures=$((failures + 1))
+}
+pass() { checks=$((checks + 1)); }
+expect() { # expect DESCRIPTION CONDITION
+  if eval "$2"; then pass; else fail "[$CASE] $1"; fi
+}
+command -v jq >/dev/null 2>&1 || {
+  echo 'sync_public_channels_issue: jq is required' >&2
+  exit 2
+}
+
+# --- the fake gh -------------------------------------------------------------
+# State directory $FAKE_GH_DIR: calls (one line per call), issues/<n> (the body
+# of each open issue), next (the next number). FAKE_GH_FAIL names a subcommand
+# ("issue list", "issue create", ...) that fails with exit 1.
+cat >"${work}/gh" <<'FAKE'
+#!/usr/bin/env bash
+d="${FAKE_GH_DIR:?}"
+sub="$1 $2"
+printf '%s\n' "$*" >>"$d/calls"
+if [ "${FAKE_GH_FAIL:-}" = "$sub" ]; then
+  echo "gh: simulated failure of $sub" >&2
+  exit 1
+fi
+arg_after() { # arg_after FLAG: the argument following FLAG
+  local want="$1" prev=""
+  shift
+  for a in "$@"; do
+    [ "$prev" = "$want" ] && { printf '%s' "$a"; return; }
+    prev="$a"
+  done
+}
+case "$sub" in
+"issue list")
+  # The real gh applies --jq to its JSON; the fake answers in the shape the
+  # script's jq program produces: "<number><TAB><digest>", lowest first.
+  for f in $(ls "$d/issues" 2>/dev/null | sort -n); do
+    digest="$(sed -n 's/.*public-channels-digest: \([0-9a-f]*\) -->.*/\1/p' "$d/issues/$f")"
+    printf '%s\t%s\n' "$f" "$digest"
+  done
+  ;;
+"label create") ;;
+"issue create")
+  n="$(cat "$d/next" 2>/dev/null || echo 1)"
+  echo $((n + 1)) >"$d/next"
+  cp "$(arg_after --body-file "$@")" "$d/issues/$n"
+  arg_after --title "$@" >"$d/title.$n"
+  arg_after --label "$@" >"$d/label.$n"
+  echo "https://github.com/x/y/issues/$n"
+  ;;
+"issue edit") cp "$(arg_after --body-file "$@")" "$d/issues/$3" ;;
+"issue comment") arg_after --body "$@" >>"$d/comments.$3" ;;
+"issue close") rm -f "$d/issues/$3" ;;
+*) echo "fake gh: unexpected call: $*" >&2; exit 99 ;;
+esac
+FAKE
+chmod +x "${work}/gh"
+
+# new_state: a fresh empty fake-GitHub state.
+new_state() {
+  FAKE_GH_DIR="${work}/state.$1"
+  rm -rf "${FAKE_GH_DIR:?}"
+  mkdir -p "${FAKE_GH_DIR}/issues"
+  : >"${FAKE_GH_DIR}/calls"
+  export FAKE_GH_DIR
+  unset FAKE_GH_FAIL
+}
+calls() { cat "${FAKE_GH_DIR}/calls"; }
+count() { calls | grep -c "^$1" || true; }
+open_issues() { ls "${FAKE_GH_DIR}/issues" | wc -l | tr -d ' '; }
+
+# The reports.
+report_lagging="${work}/lagging.txt"
+cat >"$report_lagging" <<'R'
+website | 0.6.17 | https://downloads.agent-harbor.com/linux/latest/agent-harbor-portable-latest-x86_64-linux.tar.gz | OK
+github-release-repo | not found | https://github.com/agent-harbor/agent-harbor-public/releases/latest | INFO: not a public channel while agent-harbor-public is internal
+install-script | 0.6.17 | https://downloads.agent-harbor.com/macos/latest/AgentHarbor-latest-arm64.dmg | MACOS: PKG-AREQ4: maps an Intel Mac to x86_64-darwin
+nixpkgs-fork | 0.6.16 | https://raw.githubusercontent.com/agent-harbor/nixpkgs/agent-harbor/pkgs/by-name/ag/agent-harbor/package.nix | LAGS: serves 0.6.16
+R
+report_one="${work}/one.txt" # only nixpkgs lags
+grep -v '^install-script' "$report_lagging" >"$report_one"
+report_current="${work}/current.txt"
+printf '%s\n' \
+  'website | 0.6.17 | https://x/website | OK' \
+  'github-release-repo | not found | https://x/repo | INFO: internal' \
+  'nixpkgs-fork | 0.6.17 | https://x/nix | OK' >"$report_current"
+report_info_only="${work}/info.txt"
+printf '%s\n' 'github-release-repo | not found | https://x/repo | INFO: internal' >"$report_info_only"
+
+# run_sync REPORT [EXTRA ARGS...]: sets out, rc.
+out="" rc=0
+run_sync() {
+  local report="$1"
+  shift
+  out="$(GH="${work}/gh" "$script" --repo agent-harbor/agent-harbor --tag v0.6.17 --report "$report" "$@" 2>&1)"
+  rc=$?
+  printf '$ sync-public-channels-issue.sh --report %s %s -> exit %s\n%s\n--- gh calls:\n%s\n' \
+    "$report" "$*" "$rc" "$out" "$(calls)" >>"$log"
+}
+
+# --- 1. lagging, no issue: open exactly one ----------------------------------
+CASE=open
+new_state open
+run_sync "$report_lagging" --probe-exit 1
+expect "exit 0" '[ "$rc" -eq 0 ]'
+expect "one issue created" '[ "$(count "issue create")" -eq 1 ] && [ "$(open_issues)" -eq 1 ]'
+expect "created with the fixed label and title" '[ "$(cat "${FAKE_GH_DIR}/label.1")" = public-channels-lag ] && grep -q "not on the latest release" "${FAKE_GH_DIR}/title.1"'
+expect "the label is created first (idempotent --force)" 'calls | grep -q "^label create public-channels-lag .*--force"'
+body="${FAKE_GH_DIR}/issues/1"
+expect "body names each failing channel with its status line and URL" \
+  'grep -q "install-script" "$body" && grep -q "MACOS: PKG-AREQ4" "$body" && grep -q "nixpkgs-fork" "$body" && grep -q "LAGS: serves 0.6.16" "$body" && grep -q "https://raw.githubusercontent.com/agent-harbor/nixpkgs/" "$body" && grep -q "https://downloads.agent-harbor.com/macos/latest/AgentHarbor-latest-arm64.dmg" "$body"'
+expect "body does not list OK or INFO channels as failing" '! grep -q "website" "$body" && ! grep -q "github-release-repo" "$body"'
+expect "body names the tag" 'grep -q "v0.6.17" "$body"'
+
+# --- 2. identical state: nothing to do, no noise ------------------------------
+CASE=identical
+run_sync "$report_lagging" --probe-exit 1
+expect "exit 0" '[ "$rc" -eq 0 ]'
+expect "no create, edit, comment or close" '[ "$(count "issue create")" -eq 1 ] && [ "$(count "issue edit")" -eq 0 ] && [ "$(count "issue comment")" -eq 0 ] && [ "$(count "issue close")" -eq 0 ]'
+expect "still one issue" '[ "$(open_issues)" -eq 1 ]'
+expect "says there is nothing to do" '[[ "$out" == *"nothing to do"* ]]'
+
+# --- 3. changed state: edit and comment, never a second issue -----------------
+CASE=changed
+run_sync "$report_one" --probe-exit 1
+expect "exit 0" '[ "$rc" -eq 0 ]'
+expect "edited and commented, not created" '[ "$(count "issue edit 1")" -eq 1 ] && [ "$(count "issue comment 1")" -eq 1 ] && [ "$(count "issue create")" -eq 1 ]'
+expect "the body no longer lists the repaired channel" '! grep -q "install-script" "$body" && grep -q "nixpkgs-fork" "$body"'
+expect "the comment says what lags now" 'grep -q "nixpkgs-fork(LAGS)" "${FAKE_GH_DIR}/comments.1"'
+run_sync "$report_one" --probe-exit 1
+expect "the new state is then stable" '[ "$(count "issue edit")" -eq 1 ] && [ "$(count "issue comment")" -eq 1 ]'
+
+# --- 4. current: close ---------------------------------------------------------
+CASE=close
+run_sync "$report_current" --probe-exit 0
+expect "exit 0 and the issue is closed" '[ "$rc" -eq 0 ] && [ "$(count "issue close 1")" -eq 1 ] && [ "$(open_issues)" -eq 0 ]'
+run_sync "$report_current" --probe-exit 0
+expect "current with nothing open: no further call but the list" '[ "$rc" -eq 0 ] && [ "$(count "issue close")" -eq 1 ] && [ "$(count "issue create")" -eq 1 ]'
+new_state info
+run_sync "$report_info_only" --probe-exit 0
+expect "an INFO-only report opens nothing" '[ "$rc" -eq 0 ] && [ "$(count "issue create")" -eq 0 ]'
+new_state reopen
+run_sync "$report_lagging" --probe-exit 1
+run_sync "$report_current" --probe-exit 0
+run_sync "$report_lagging" --probe-exit 1
+expect "lagging again after a close opens a new issue" '[ "$(count "issue create")" -eq 2 ] && [ "$(open_issues)" -eq 1 ]'
+
+# --- 5. no duplicates: several open issues, only the lowest is maintained ------
+CASE=duplicates
+new_state dup
+run_sync "$report_lagging" --probe-exit 1
+cp "${FAKE_GH_DIR}/issues/1" "${FAKE_GH_DIR}/issues/2"
+run_sync "$report_one" --probe-exit 1
+expect "the lowest-numbered issue is edited, none is created" '[ "$(count "issue edit 1")" -eq 1 ] && [ "$(count "issue edit 2")" -eq 0 ] && [ "$(count "issue create")" -eq 1 ]'
+expect "warns about the duplicate" '[[ "$out" == *"several open issues"* ]]'
+
+# --- 6. gh failures are errors, never silent success --------------------------
+for failing in "issue list" "label create" "issue create"; do
+  CASE="gh-fails:$failing"
+  new_state fail
+  FAKE_GH_FAIL="$failing" run_sync "$report_lagging" --probe-exit 1
+  expect "exit 1" '[ "$rc" -eq 1 ]'
+  expect "no issue exists afterwards" '[ "$(open_issues)" -eq 0 ]'
+done
+CASE="gh-fails:list-does-not-create"
+new_state fail2
+FAKE_GH_FAIL="issue list" run_sync "$report_lagging" --probe-exit 1
+expect "a failed list never leads to a create (it could duplicate)" '[ "$(count "issue create")" -eq 0 ]'
+for failing in "issue edit" "issue comment"; do
+  CASE="gh-fails:$failing"
+  new_state fail3
+  run_sync "$report_lagging" --probe-exit 1
+  FAKE_GH_FAIL="$failing" run_sync "$report_one" --probe-exit 1
+  expect "exit 1" '[ "$rc" -eq 1 ]'
+done
+CASE="gh-fails:issue close"
+new_state fail4
+run_sync "$report_lagging" --probe-exit 1
+FAKE_GH_FAIL="issue close" run_sync "$report_current" --probe-exit 0
+expect "exit 1 and the issue stays open" '[ "$rc" -eq 1 ] && [ "$(open_issues)" -eq 1 ]'
+
+# --- 7. a probe that did not run, or an unusable report, touches nothing -------
+CASE=probe-failed
+new_state nope
+run_sync "$report_current" --probe-exit 2
+expect "probe exit 2: exit 2 and no gh call" '[ "$rc" -eq 2 ] && [ -z "$(calls)" ]'
+: >"${work}/empty.txt"
+run_sync "${work}/empty.txt" --probe-exit 0
+expect "empty report: exit 2 and no gh call" '[ "$rc" -eq 2 ] && [ -z "$(calls)" ]'
+run_sync "${work}/empty.txt" --probe-exit 1
+expect "exit 1 with no failing channel named: exit 2 and no gh call" '[ "$rc" -eq 2 ] && [ -z "$(calls)" ]'
+run_sync "${work}/does-not-exist.txt" --probe-exit 1
+expect "missing report file: exit 2" '[ "$rc" -eq 2 ]'
+out="$("$script" --repo x/y 2>&1)"
+expect "missing arguments: usage, exit 2" '[ $? -eq 2 ] && [[ "$out" == *"Usage:"* ]]'
+
+# --- 8. the jq program reads real gh JSON --------------------------------------
+CASE=jq
+jq_program="$(sed -n "s/^readonly LIST_JQ='\(.*\)'\$/\1/p" "$script")"
+sample='[{"number":9,"body":"x\n<!-- public-channels-digest: abc123 -->\n"},{"number":3,"body":"edited by hand, no marker"},{"number":5,"body":null}]'
+got="$(printf '%s' "$sample" | jq -r "$jq_program")"
+expect "sorted by number, digest extracted, hand-written body gives an empty digest" \
+  '[ "$got" = "$(printf "3\t\n5\t\n9\tabc123")" ]'
+expect "an empty list gives no lines" '[ -z "$(printf "[]" | jq -r "$jq_program")" ]'
+
+if [ "$failures" -ne 0 ]; then
+  grep '^FAIL' "$log" | head -n 40 >&2
+  printf 'sync_public_channels_issue: %s of %s checks failed; log: %s (%s bytes)\n' \
+    "$failures" "$((checks + failures))" "$log" "$(wc -c <"$log")" >&2
+  exit 1
+fi
+printf 'sync_public_channels_issue: %s checks passed (log: %s)\n' "$checks" "$log"

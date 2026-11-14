@@ -471,6 +471,22 @@ fn series(name: &str, account: &str, extra: &[(&str, &str)]) -> String {
     format!("ah_llm_proxy_{name}{{{labels}}}")
 }
 
+/// The `outcome` label of every sample of the last re-check gauge of the
+/// account, with its value: the gauge must carry exactly one per refused
+/// account, the outcome of the latest re-check.
+fn last_recheck_samples(text: &str, account: &str) -> Vec<(String, f64)> {
+    let prefix = format!(
+        "ah_llm_proxy_account_refusal_last_recheck_timestamp_seconds{{agent=\"claude\",account=\"{account}\",outcome=\""
+    );
+    text.lines()
+        .filter_map(|line| {
+            let rest = line.strip_prefix(&prefix)?;
+            let (outcome, value) = rest.split_once("\"} ")?;
+            Some((outcome.to_string(), value.trim().parse().ok()?))
+        })
+        .collect()
+}
+
 fn now_s() -> f64 {
     chrono::Utc::now().timestamp() as f64
 }
@@ -899,15 +915,7 @@ async fn org_refusal_metrics_exported() {
         format!("refused since the first refusal ({since:?})"),
     );
     rig.log.check(
-        sample(
-            &refused,
-            &series(
-                "account_refusal_last_recheck_timestamp_seconds",
-                "main",
-                &[],
-            ),
-        )
-        .is_none(),
+        last_recheck_samples(&refused, "main").is_empty(),
         "no last re-check before one ran",
     );
     rig.log.check(
@@ -934,17 +942,11 @@ async fn org_refusal_metrics_exported() {
     rig.wait_health("claude:main", "rechecked", |record| record["rechecks"] == 1)
         .await;
     let rechecked = rig.metrics().await;
-    let last = sample(
-        &rechecked,
-        &series(
-            "account_refusal_last_recheck_timestamp_seconds",
-            "main",
-            &[],
-        ),
-    );
+    let last = last_recheck_samples(&rechecked, "main");
     rig.log.check(
-        last.is_some_and(|last| (last - (health_now_s() + 3900.0)).abs() < 120.0),
-        format!("the last re-check's time ({last:?})"),
+        matches!(last.as_slice(), [(outcome, at)]
+            if outcome == "refused" && (at - (health_now_s() + 3900.0)).abs() < 120.0),
+        format!("exactly one last re-check series: its time and outcome refused ({last:?})"),
     );
     rig.log.check(
         sample(
@@ -959,9 +961,62 @@ async fn org_refusal_metrics_exported() {
     );
     rig.log.check(sample(&rechecked, &cause) == Some(1.0), "still refused");
 
+    // An inconclusive re-check replaces the outcome label: still one series.
+    rig.set("main", Mode::Bare(503));
+    rig.clock_at(offset + 2 * HOUR_MS + 10 * MINUTE_MS);
+    rig.wait_health("claude:main", "inconclusive", |record| {
+        record["rechecks"] == 2
+    })
+    .await;
+    let inconclusive = rig.metrics().await;
+    let last = last_recheck_samples(&inconclusive, "main");
+    rig.log.check(
+        matches!(last.as_slice(), [(outcome, at)]
+            if outcome == "inconclusive" && (at - (health_now_s() + 7800.0)).abs() < 120.0),
+        format!("the series now says inconclusive, the old one is gone ({last:?})"),
+    );
+    rig.log.check(sample(&inconclusive, &cause) == Some(1.0), "still refused");
+
+    // Refused again: the series follows the latest outcome back.
+    rig.set("main", Mode::Refuse(403));
+    rig.clock_at(offset + 3 * HOUR_MS + 15 * MINUTE_MS);
+    rig.wait_health("claude:main", "refused again", |record| {
+        record["rechecks"] == 3
+    })
+    .await;
+    let again = rig.metrics().await;
+    let last = last_recheck_samples(&again, "main");
+    rig.log.check(
+        matches!(last.as_slice(), [(outcome, at)]
+            if outcome == "refused" && (at - (health_now_s() + 11700.0)).abs() < 120.0),
+        format!("refused again is the one series ({last:?})"),
+    );
+
+    // Refused once more (refused 3, inconclusive 1), then inconclusive: the
+    // latest outcome is now the minority one, so a label taken from the most
+    // counted outcome (rather than the latest) would say refused.
+    rig.set("main", Mode::Refuse(403));
+    rig.clock_at(offset + 4 * HOUR_MS + 20 * MINUTE_MS);
+    rig.wait_health("claude:main", "refused a third time", |record| {
+        record["rechecks"] == 4
+    })
+    .await;
+    rig.set("main", Mode::Bare(503));
+    rig.clock_at(offset + 5 * HOUR_MS + 25 * MINUTE_MS);
+    rig.wait_health("claude:main", "inconclusive again", |record| {
+        record["rechecks"] == 5
+    })
+    .await;
+    let minority = rig.metrics().await;
+    let last = last_recheck_samples(&minority, "main");
+    rig.log.check(
+        matches!(last.as_slice(), [(outcome, _)] if outcome == "inconclusive"),
+        format!("refused 3, inconclusive 2: the gauge still names the latest ({last:?})"),
+    );
+
     // Resolved by the next re-check.
     rig.set("main", Mode::Serve);
-    rig.clock_at(offset + 2 * HOUR_MS + 10 * MINUTE_MS);
+    rig.clock_at(offset + 6 * HOUR_MS + 30 * MINUTE_MS);
     rig.wait_health("claude:main", "restored", |record| {
         record["state"] == "healthy"
     })
@@ -988,10 +1043,14 @@ async fn org_refusal_metrics_exported() {
         ),
     );
     rig.log.check(
-        at.is_some_and(|at| (at - (health_now_s() + 7800.0)).abs() < 120.0),
+        at.is_some_and(|at| (at - (health_now_s() + 23400.0)).abs() < 120.0),
         format!("resolved by recheck, at the re-check's time ({at:?})"),
     );
-    for (outcome, count) in [("refused", 1.0), ("restored", 1.0)] {
+    rig.log.check(
+        last_recheck_samples(&resolved, "main").is_empty(),
+        "no last re-check series once the refusal ended (restored is never a label here)",
+    );
+    for (outcome, count) in [("refused", 3.0), ("inconclusive", 2.0), ("restored", 1.0)] {
         rig.log.check(
             sample(
                 &resolved,
@@ -1033,7 +1092,7 @@ async fn org_refusal_metrics_exported() {
     );
     let status = rig.status_of("main").await.expect("main in the status document");
     rig.log.check(
-        status["rechecks"] == 2
+        status["rechecks"] == 6
             && status["last_recheck_outcome"] == "restored"
             && status["resolved_by"] == "recheck"
             && status["resolved_at_ms"].is_i64(),

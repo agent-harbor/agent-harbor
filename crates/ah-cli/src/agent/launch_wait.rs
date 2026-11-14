@@ -1253,7 +1253,10 @@ impl StopSignalListener {
         let (writer, mut reader) = record_channel()?;
         let writer = std::sync::Arc::new(writer);
         let launcher = std::process::id() as libc::pid_t;
-        let tree_sender = ah_proc_contain::walk::tree_signal_sender().unwrap_or(0);
+        // Read through the launch, which keeps it past the scrub of its
+        // environment (`AH_TREE_SIGNAL_SENDER` is gone by the time a launch
+        // with an adopted row prepares its wait).
+        let tree_sender = crate::agent::start::launch_tree_signal_sender().unwrap_or(0);
         let mut actions = Vec::with_capacity(STOP_SIGNALS.len());
         let unregister = |actions: Vec<signal_hook_registry::SigId>| {
             for id in actions {

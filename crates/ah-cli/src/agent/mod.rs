@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 pub mod access_point;
+pub(crate) mod access_point_session_ids;
 pub mod account_resolution;
 pub mod agentharborfs_helpers;
 pub mod audit;
@@ -58,6 +59,7 @@ pub mod repo_llm_policy;
 #[cfg(unix)]
 pub mod request_domain;
 pub mod request_sudo;
+pub mod send_email;
 pub mod session_affinity;
 pub mod session_isolation;
 pub mod session_restart;
