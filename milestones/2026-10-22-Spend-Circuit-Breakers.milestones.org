@@ -263,7 +263,7 @@
 
 ** M3: Real-Time Proxy Turn Gate & Post-Turn Settlement in llm-api-proxy and ah-active-proxy
    :PROPERTIES:
-   :status: completed
+   :status: partially_completed
    :depends_on: M2
    :END:
 
@@ -326,6 +326,9 @@
       summary: The turn gate and settlement live in a new crate, ah-spend-gate (crates/ah-spend-gate), which the spec does not list. It wraps SpendEnforcer::check_turn_admission and commit_turn_spend and SpendLedgerStore for the proxies. No spec text was edited.
       commits: uncommitted (working tree on spend-otel at 2883ed40b04)
       approval: pending
+
+*** Outstanding Tasks
+    - Operator approval of the ah-spend-gate Spec Changes entry (approval: pending). The M3 deliverables and both Verification entries are complete; the status stays partially_completed until that entry is approved, after which it moves to completed.
 
 *** Key Source Files
     - =crates/llm-api-proxy/src/proxy.rs= — pre-turn spend gate and post-turn settlement on base-URL proxy routes
