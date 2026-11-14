@@ -1114,6 +1114,14 @@ impl Fixture {
             .env("AH_DAEMON_CONTROL_SOCK", self.ah_home.join("control.sock"))
             .env("AH_SOCKET_DIR", &self.socket_dir)
             .env("AH_DETACHED_RUNS_DIR", &detached_runs)
+            // The Git worktree `ah branch create --working-copy worktree`
+            // materializes goes under `<AH_CACHE_HOME>/ah/git-worktrees`
+            // (`crates/ah-fs-snapshots/src/git.rs`), so it lies in this
+            // fixture's directory and goes with it, on every exit path, together
+            // with the repository that registers it. Without it the worktree
+            // landed in the run's shared `XDG_CACHE_HOME`, which
+            // `scripts/check-real-git-worktrees.sh` fails the run for.
+            .env("AH_CACHE_HOME", self.root.path().join("ah-cache"))
             // The daemon logs inside AH_HOME, never in a caller's log override.
             .env_remove("AH_LOG_FILE")
             .env_remove("AH_DETACH_AGENTS")
