@@ -122,13 +122,17 @@ pub struct NoManagerMechanism {
 
 impl ManagerMechanisms {
     /// These mechanisms, with `host` as `agent`'s implementation of
-    /// `mechanism` (replacing any it had).
+    /// `mechanism` (replacing any it had). One `agent` does not declare is
+    /// never used, and is logged as the wiring mistake it is.
     pub fn with(
         mut self,
         agent: ManagerAgent,
         mechanism: Mechanism,
         host: Arc<dyn ManagerSessionHost>,
     ) -> Self {
+        if !agent.declared().contains(&mechanism) {
+            tracing::warn!(%agent, %mechanism, "a Manager mechanism the agent does not declare is never used");
+        }
         self.built.insert((agent, mechanism), host);
         self
     }

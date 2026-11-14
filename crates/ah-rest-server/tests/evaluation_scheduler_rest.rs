@@ -1771,10 +1771,10 @@ fn an_agent_without_a_mechanism_cannot_run_the_manager() {
             Mechanism::SpawnPerEvent,
             claude.clone(),
         )
-        // agy on Claude declares no native fork.
-        .with(ManagerAgent::AgyClaude, Mechanism::NativeFork, claude);
+        // agy declares no native fork.
+        .with(ManagerAgent::Agy, Mechanism::NativeFork, claude);
 
-    for agent in [ManagerAgent::Codex, ManagerAgent::AgyClaude] {
+    for agent in [ManagerAgent::Codex, ManagerAgent::Agy] {
         let refused = mechanisms.for_agent(agent).err().expect("no mechanism");
         assert_eq!(refused.agent, agent);
         assert!(

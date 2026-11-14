@@ -3,8 +3,9 @@
 
 //! Which mechanisms each agent declares for making its Manager sessions, in
 //! order of preference (`specs/Manager-Agent.md` § The seed, "which
-//! mechanism an agent uses"). Pure data, no mocks: the declarations are
-//! compared with the spec's table.
+//! mechanism an agent uses"). Pure data, no mocks: each expectation below is
+//! a row of that section's table, copied by hand, so a change to either
+//! must be made to both.
 
 use ah_domain_types::AgentSoftware;
 use ah_manager_agent::mechanism::{ManagerAgent, Mechanism};
@@ -15,7 +16,7 @@ use Mechanism::{
 
 #[test]
 fn each_agent_declares_the_tables_order_then_spawn_per_event() {
-    let table: [(ManagerAgent, &[Mechanism]); 8] = [
+    let table: [(ManagerAgent, &[Mechanism]); 7] = [
         (
             ManagerAgent::ClaudeCode,
             &[ReconstructFromSeed, ProxyFed, NativeFork, SpawnPerEvent],
@@ -26,11 +27,7 @@ fn each_agent_declares_the_tables_order_then_spawn_per_event() {
         ),
         (ManagerAgent::Codex, &[NativeFork, SpawnPerEvent]),
         (
-            ManagerAgent::AgyGemini,
-            &[ForkConversationNormalized, Rewind, SpawnPerEvent],
-        ),
-        (
-            ManagerAgent::AgyClaude,
+            ManagerAgent::Agy,
             &[ForkConversationNormalized, Rewind, SpawnPerEvent],
         ),
         (ManagerAgent::Goose, &[NativeFork, SpawnPerEvent]),
@@ -42,80 +39,78 @@ fn each_agent_declares_the_tables_order_then_spawn_per_event() {
     }
 }
 
+/// A launch is classified as Agent Harbor launches agents: Claude with
+/// `--acp` arrives as `AgentSoftware::Acp` with the adapter's command, and
+/// so does any ACP launch.
 #[test]
 fn the_launch_names_the_tables_row() {
     let cases = [
+        (AgentSoftware::Claude, None, ManagerAgent::ClaudeCode),
         (
-            AgentSoftware::Claude,
-            "opus",
-            false,
-            ManagerAgent::ClaudeCode,
-        ),
-        (
-            AgentSoftware::Claude,
-            "opus",
-            true,
+            AgentSoftware::Acp,
+            Some("claude-code-acp"),
             ManagerAgent::ClaudeCodeAcp,
         ),
-        (AgentSoftware::Codex, "", false, ManagerAgent::Codex),
-        (AgentSoftware::Codex, "", true, ManagerAgent::Codex),
-        // agy's row depends on its model.
         (
-            AgentSoftware::AntiGravity,
-            "gemini-3-pro",
-            false,
-            ManagerAgent::AgyGemini,
+            AgentSoftware::Acp,
+            Some("/usr/local/bin/claude-agent-acp"),
+            ManagerAgent::ClaudeCodeAcp,
         ),
+        (AgentSoftware::Codex, None, ManagerAgent::Codex),
+        (AgentSoftware::Acp, Some("codex-acp"), ManagerAgent::Codex),
+        (AgentSoftware::AntiGravity, None, ManagerAgent::Agy),
+        (AgentSoftware::Goose, None, ManagerAgent::Goose),
+        (AgentSoftware::Acp, Some("goose acp"), ManagerAgent::Goose),
         (
-            AgentSoftware::AntiGravity,
-            "",
-            false,
-            ManagerAgent::AgyGemini,
+            AgentSoftware::Acp,
+            Some("opencode acp"),
+            ManagerAgent::Opencode,
         ),
-        (
-            AgentSoftware::AntiGravity,
-            "claude-sonnet-5-5-medium",
-            true,
-            ManagerAgent::AgyClaude,
-        ),
-        (
-            AgentSoftware::AntiGravity,
-            "Claude-Opus-5-5",
-            false,
-            ManagerAgent::AgyClaude,
-        ),
-        (AgentSoftware::Goose, "", true, ManagerAgent::Goose),
-        (AgentSoftware::Opencode, "", true, ManagerAgent::Opencode),
         (
             AgentSoftware::Qwen,
-            "",
-            false,
+            None,
             ManagerAgent::Other(AgentSoftware::Qwen),
         ),
+        (
+            AgentSoftware::Acp,
+            Some("qwen --acp"),
+            ManagerAgent::Other(AgentSoftware::Qwen),
+        ),
+        // An ACP command that names no agent Agent Harbor knows.
+        (
+            AgentSoftware::Acp,
+            Some("my-agent --stdio"),
+            ManagerAgent::Other(AgentSoftware::Acp),
+        ),
+        (
+            AgentSoftware::Acp,
+            None,
+            ManagerAgent::Other(AgentSoftware::Acp),
+        ),
     ];
-    for (software, model, acp, row) in cases {
+    for (software, command, row) in cases {
         assert_eq!(
-            ManagerAgent::of(software, model, acp),
+            ManagerAgent::of(software, command),
             row,
-            "{software} {model:?} acp={acp}"
+            "{software} {command:?}"
         );
     }
 }
 
 #[test]
 fn every_agent_can_fall_back_to_spawn_per_event() {
-    for software in [
-        AgentSoftware::Claude,
-        AgentSoftware::Codex,
-        AgentSoftware::AntiGravity,
-        AgentSoftware::Goose,
-        AgentSoftware::Opencode,
-        AgentSoftware::Copilot,
-        AgentSoftware::CursorCli,
-    ] {
-        for acp in [false, true] {
-            let agent = ManagerAgent::of(software, "claude-x", acp);
-            assert_eq!(agent.declared().last(), Some(&SpawnPerEvent), "{agent}");
-        }
+    let launches = [
+        (AgentSoftware::Claude, None),
+        (AgentSoftware::Acp, Some("claude-code-acp")),
+        (AgentSoftware::Codex, None),
+        (AgentSoftware::AntiGravity, None),
+        (AgentSoftware::Goose, None),
+        (AgentSoftware::Acp, Some("opencode acp")),
+        (AgentSoftware::Copilot, None),
+        (AgentSoftware::Acp, Some("my-agent")),
+    ];
+    for (software, command) in launches {
+        let agent = ManagerAgent::of(software, command);
+        assert_eq!(agent.declared().last(), Some(&SpawnPerEvent), "{agent}");
     }
 }

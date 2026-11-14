@@ -13,7 +13,8 @@
 //! process fork for one agent and an ACP `session/fork` for another, each
 //! built and registered for its own agent.
 
-use ah_domain_types::AgentSoftware;
+use ah_domain_types::model_defaults::acp_agent;
+use ah_domain_types::{AcpLaunchCommand, AgentSoftware};
 
 use Mechanism::{
     ForkConversationNormalized, NativeFork, ProxyFed, ReconstructFromSeed, Rewind, SpawnPerEvent,
@@ -62,42 +63,53 @@ impl std::fmt::Display for Mechanism {
     }
 }
 
-/// An agent as the per-agent table tells agents apart: Claude Code apart
-/// from claude-code-acp, and agy by its model.
+/// An agent as the per-agent table tells agents apart: Claude Code
+/// launched directly apart from claude-code-acp. agy's two rows (Gemini,
+/// Claude) declare the same order, so they are one agent here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ManagerAgent {
     /// Claude Code, launched directly.
     ClaudeCode,
-    /// Claude Code over ACP (claude-code-acp).
+    /// Claude Code through an ACP adapter (claude-code-acp,
+    /// claude-agent-acp).
     ClaudeCodeAcp,
     /// Codex.
     Codex,
-    /// agy on a Gemini model.
-    AgyGemini,
-    /// agy on a Claude model.
-    AgyClaude,
+    /// agy, on a Gemini or a Claude model.
+    Agy,
     /// goose.
     Goose,
     /// opencode.
     Opencode,
-    /// An agent the table does not list.
+    /// An agent the table does not list: the launch's agent, or, for an ACP
+    /// launch, the agent its command bridges (`AgentSoftware::Acp` when it
+    /// names none Agent Harbor knows).
     Other(AgentSoftware),
 }
 
 impl ManagerAgent {
-    /// The table's row for `software` on `model`, launched over ACP when
-    /// `acp` is set.
-    pub fn of(software: AgentSoftware, model: &str, acp: bool) -> Self {
+    /// The table's row for a launch of `software`. An ACP launch
+    /// (`AgentSoftware::Acp`) is the agent its `acp_agent_cmd` bridges, as
+    /// Agent Harbor launches claude-code-acp (`--acp` on Claude) or
+    /// `opencode acp`.
+    pub fn of(software: AgentSoftware, acp_agent_cmd: Option<&str>) -> Self {
+        if software != AgentSoftware::Acp {
+            return Self::of_agent(software, false);
+        }
+        acp_agent_cmd
+            .and_then(|command| AcpLaunchCommand::from_command_string(command.trim()).ok())
+            .and_then(|command| acp_agent(&command))
+            .map_or(Self::Other(AgentSoftware::Acp), |agent| {
+                Self::of_agent(agent, true)
+            })
+    }
+
+    fn of_agent(software: AgentSoftware, over_acp: bool) -> Self {
         match software {
-            AgentSoftware::Claude if acp => Self::ClaudeCodeAcp,
+            AgentSoftware::Claude if over_acp => Self::ClaudeCodeAcp,
             AgentSoftware::Claude => Self::ClaudeCode,
             AgentSoftware::Codex => Self::Codex,
-            // agy names its Claude models `claude-…`; anything else, its
-            // default included, is Gemini.
-            AgentSoftware::AntiGravity if model.to_ascii_lowercase().starts_with("claude") => {
-                Self::AgyClaude
-            }
-            AgentSoftware::AntiGravity => Self::AgyGemini,
+            AgentSoftware::AntiGravity => Self::Agy,
             AgentSoftware::Goose => Self::Goose,
             AgentSoftware::Opencode => Self::Opencode,
             other => Self::Other(other),
@@ -111,9 +123,10 @@ impl ManagerAgent {
             Self::ClaudeCode => &[ReconstructFromSeed, ProxyFed, NativeFork, SpawnPerEvent],
             Self::ClaudeCodeAcp => &[ProxyFed, NativeFork, SpawnPerEvent],
             Self::Codex | Self::Goose | Self::Opencode => &[NativeFork, SpawnPerEvent],
-            Self::AgyGemini | Self::AgyClaude => {
-                &[ForkConversationNormalized, Rewind, SpawnPerEvent]
-            }
+            // Recommended on Claude, and named first on Gemini, where rewind
+            // measured about 6% cheaper: a ForkConversation fork allows
+            // concurrent forks, a rewind one event at a time.
+            Self::Agy => &[ForkConversationNormalized, Rewind, SpawnPerEvent],
             Self::Other(_) => &[SpawnPerEvent],
         }
     }
@@ -125,8 +138,7 @@ impl std::fmt::Display for ManagerAgent {
             Self::ClaudeCode => f.write_str("Claude Code"),
             Self::ClaudeCodeAcp => f.write_str("claude-code-acp"),
             Self::Codex => f.write_str("Codex"),
-            Self::AgyGemini => f.write_str("agy on Gemini"),
-            Self::AgyClaude => f.write_str("agy on Claude"),
+            Self::Agy => f.write_str("agy"),
             Self::Goose => f.write_str("goose"),
             Self::Opencode => f.write_str("opencode"),
             Self::Other(software) => write!(f, "{software}"),
