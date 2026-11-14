@@ -1,0 +1,207 @@
+{
+  "cases": {
+    "approval_bypass": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "the CLI has no bypass switch for it",
+        "setting": "approval"
+      }
+    },
+    "approval_native": {
+      "launch": {
+        "argv": [
+          "--approval-mode",
+          "on-request",
+          "--resume",
+          "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {
+          "GEMINI_API_KEY": "<redacted:agent-credential:gemini>"
+        },
+        "program": "gemini"
+      }
+    },
+    "bypass_both": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "the gemini launcher passes no sandbox flag",
+        "setting": "sandbox"
+      }
+    },
+    "cwd_relative": {
+      "refused": {
+        "error": "cwd_not_absolute"
+      }
+    },
+    "id_latest": {
+      "refused": {
+        "error": "invalid_native_id",
+        "reason": "a reserved word of the agent's CLI"
+      }
+    },
+    "id_leading_dash": {
+      "launch": {
+        "argv": [
+          "--resume=--help"
+        ],
+        "cwd": "/work/project dir",
+        "env": {
+          "GEMINI_API_KEY": "<redacted:agent-credential:gemini>"
+        },
+        "program": "gemini"
+      }
+    },
+    "id_missing": {
+      "refused": {
+        "error": "missing_native_id"
+      }
+    },
+    "id_nul": {
+      "refused": {
+        "error": "nul_byte",
+        "what": "native id"
+      }
+    },
+    "id_with_spaces": {
+      "launch": {
+        "argv": [
+          "--resume",
+          "my session name"
+        ],
+        "cwd": "/work/project dir",
+        "env": {
+          "GEMINI_API_KEY": "<redacted:agent-credential:gemini>"
+        },
+        "program": "gemini"
+      }
+    },
+    "minimal": {
+      "launch": {
+        "argv": [
+          "--resume",
+          "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {
+          "GEMINI_API_KEY": "<redacted:agent-credential:gemini>"
+        },
+        "program": "gemini"
+      }
+    },
+    "model": {
+      "launch": {
+        "argv": [
+          "--model",
+          "test-model-1",
+          "--resume",
+          "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {
+          "GEMINI_API_KEY": "<redacted:agent-credential:gemini>"
+        },
+        "program": "gemini"
+      }
+    },
+    "model_option_like": {
+      "launch": {
+        "argv": [
+          "--model=--dangerously-skip-permissions",
+          "--resume",
+          "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {
+          "GEMINI_API_KEY": "<redacted:agent-credential:gemini>"
+        },
+        "program": "gemini"
+      }
+    },
+    "no_credential_held": {
+      "launch": {
+        "argv": [
+          "--resume",
+          "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {},
+        "program": "gemini"
+      }
+    },
+    "prompt": {
+      "refused": {
+        "error": "prompt_not_supported"
+      }
+    },
+    "prompt_option_like": {
+      "refused": {
+        "error": "prompt_not_supported"
+      }
+    },
+    "sandbox_bypass": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "the gemini launcher passes no sandbox flag",
+        "setting": "sandbox"
+      }
+    },
+    "sandbox_native": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "the gemini launcher passes no sandbox flag",
+        "setting": "sandbox"
+      }
+    },
+    "store_path_missing": {
+      "launch": {
+        "argv": [
+          "--resume",
+          "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {
+          "GEMINI_API_KEY": "<redacted:agent-credential:gemini>"
+        },
+        "program": "gemini"
+      }
+    }
+  },
+  "key": "gemini/native_cli@0.40.1..=0.40.1",
+  "program": "gemini",
+  "revision_id": "gemini/native_cli@0.40.1..=0.40.1#r1+sha256:83a2301dfbd045651b6be3fd3b637c318951a46df9730a1563ce9c1943643057",
+  "version_boundaries": {
+    "above_max": {
+      "refused": {
+        "key": "gemini/native_cli@0.40.1..=0.40.1",
+        "refusal": "version_outside_range",
+        "version": "0.40.2"
+      },
+      "version": "0.40.2"
+    },
+    "at_max": {
+      "selected": "gemini/native_cli@0.40.1..=0.40.1#r1+sha256:83a2301dfbd045651b6be3fd3b637c318951a46df9730a1563ce9c1943643057",
+      "version": "0.40.1"
+    },
+    "at_min": {
+      "selected": "gemini/native_cli@0.40.1..=0.40.1#r1+sha256:83a2301dfbd045651b6be3fd3b637c318951a46df9730a1563ce9c1943643057",
+      "version": "0.40.1"
+    },
+    "below_min": {
+      "refused": {
+        "key": "gemini/native_cli@0.40.1..=0.40.1",
+        "refusal": "version_outside_range",
+        "version": "0.40.0"
+      },
+      "version": "0.40.0"
+    },
+    "below_min_prerelease": {
+      "refused": {
+        "key": "gemini/native_cli@0.40.1..=0.40.1",
+        "refusal": "version_outside_range",
+        "version": "0.40.1-rc.1"
+      },
+      "version": "0.40.1-rc.1"
+    }
+  }
+}
