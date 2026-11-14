@@ -1720,13 +1720,21 @@ which names "demand-aware, reserve-holding" planners as plug-ins, and reads the 
 store ([Account-Limits-Dashboard.md](Account-Limits-Dashboard.md)). Every account, model and
 number in this section is an invented fixture (`orion-max` is not a real model).
 
+_Approval (operator, 2026-11-14)._ The requirements `MAS-AREQ1`..`MAS-AREQ6` are approved
+(`[status:approved]`). The operator added `MAS-AREQ7` (accounts whose weekly limit resets sooner are
+used first) the same day, with a strong, near-ordering preference; its wording is
+`[status:proposed]` until the operator confirms it. Everything below the requirements (the design
+invariants, the mechanisms, the decisions `OD-1`..`OD-30`, the experiments) stays proposed and
+changes nothing in the shipped `SelectionStrategy::Auto` until approved.
+
 _How this section is organized._ Two kinds of statement live here and they are kept apart
 ([Spec-Driven-Development.md](../ah-lib/guides/Spec-Driven-Development.md#authoritative-requirements-vs-design)):
 
-1. **Authoritative requirements** (`MAS-AREQ1`..`MAS-AREQ5`, and `MAS-AREQ6`, added later and
-   approved separately), the outcomes the operator gets, each with a measure, and the
+1. **Authoritative requirements** (`MAS-AREQ1`..`MAS-AREQ5`, `MAS-AREQ6`, added later, and
+   `MAS-AREQ7`, added 2026-11-14), the outcomes the operator gets, each with a measure, and the
    **constraints** and **priority order** that bind every design. No mechanism appears in them.
-   They are `[status:proposed]`: only the developer confirms or changes them.
+   `MAS-AREQ1`..`MAS-AREQ6` are `[status:approved]` (the operator, 2026-11-14); `MAS-AREQ7` is
+   `[status:proposed]`. Only the developer confirms or changes them.
 2. **Proposed design**: the **design invariants** (structural rules that must hold in any
    implementation and that tests check directly), and the **mechanisms** (models, formulas,
    numbers), which are **hypotheses**. Each mechanism has a record in the
@@ -1758,7 +1766,10 @@ about to start will spend the account's 5-hour window.
 <a id="mas-areqs"></a>
 <a id="mas-areq1"></a>
 
-#### Authoritative Requirements (`MAS-AREQ1`..`MAS-AREQ5`) `[status:proposed]`
+#### Authoritative Requirements (`MAS-AREQ1`..`MAS-AREQ5`) `[status:approved]`
+
+_Approved by the operator on 2026-11-14 (`MAS-AREQ1`..`MAS-AREQ5`; `MAS-AREQ6` below, with the
+same approval; `MAS-AREQ7` below is added and still proposed)._
 
 `MAS` is "Multi-Account Selection"; a grep of `specs/`, `milestones/` and `docs/` found no
 existing `MAS-` identifier before `MAS-AREQ1`, and none of `MAS-AREQ2`..`MAS-AREQ5`,
@@ -1862,10 +1873,11 @@ traces exist, on recorded metadata.
 
 <a id="mas-areq6"></a>
 
-#### Added requirement: entitlement gating (`MAS-AREQ6`) `[status:proposed]`
+#### Added requirement: entitlement gating (`MAS-AREQ6`) `[status:approved]`
 
 `MAS-AREQ6` was added by the operator after `MAS-AREQ1`..`MAS-AREQ5` and changes none of them: it
-is reported and approved separately, and each of the five keeps its text, measure and status. A
+was reported separately and approved by the operator on 2026-11-14 with `MAS-AREQ1`..`MAS-AREQ5`, and
+each of the five keeps its text and measure. A
 grep of `specs/`, `milestones/` and `docs/` found no earlier `MAS-AREQ6`, `MAS-INV16`..`MAS-INV21`
 or `E21`..`E24` of this family. The requirement is an outcome with a measure; the mechanism that
 meets it is [Entitlement gating](#mas-entitlement), which is design and replaceable.
@@ -1914,6 +1926,59 @@ meets it is [Entitlement gating](#mas-entitlement), which is design and replacea
     unknown states and plan changes detected; an audit event per exclusion-set change, per
     escalation offered and per operator override.
 
+<a id="mas-areq7"></a>
+
+#### Added requirement: accounts whose weekly limit resets sooner are used first (`MAS-AREQ7`) `[status:proposed]`
+
+`MAS-AREQ7` was added by the operator on 2026-11-14, after approving `MAS-AREQ1`..`MAS-AREQ6`, and
+changes none of them. The operator's words: accounts that expire soon should end up being selected
+almost always, up to the risk of exceeding their 5-hour limit, and the policy needs an additional
+weighting that gives preference to accounts whose weekly limit expires sooner. The operator chose a
+strong, near-ordering preference over a soft score weight. The requirement is an outcome with a
+measure; the mechanism that meets it is [Expiry-weighted ordering](#mas-expiry), which is design and
+replaceable.
+
+- **`MAS-AREQ7` — Accounts whose weekly limit resets sooner are used first**:
+  - _Outcome_: Among the accounts that may serve a new session (the hard exclusions, repository
+    policy, entitlement, model access and admission of `MAS-INV1` all passed), Agent Harbor
+    binds the session to the account whose weekly window resets soonest and still holds unspent
+    quota, almost always. When that account cannot take the session (admission against its
+    binding limit window, or a hard cap), the account with the next soonest reset takes it, so
+    load spills in reset order. An account with no weekly reading, or with none of its weekly
+    quota left, is not favoured by this requirement and is not excluded by it. All accounts of
+    an agent are otherwise equally preferred: the operator holds no default accounts
+    (2026-11-14), and a configured preference (`[credentials] default-accounts`, a preference
+    tier that ranks above any score) would rank above this ordering, so the fleet configures
+    none. The preference is a depletion preference in the sense of `MAS-CON3`: it never wins
+    against the admission constraint, and a named account, a session's affinity and the
+    repository policy are never overridden by it (`MAS-AREQ4`). It takes effect as soon as it
+    ships; it has no staged introduction.
+  - _Measure_ (the numbers are proposed; the operator confirms or changes them), over simulated
+    traces and the backtest of the recorded fleet series
+    ([`X14`](#mas-expiry)): (a) in at least 90% of the bindings chosen by scored selection or the
+    load fallback, where two or more admitted candidates hold at least 10% unspent weekly quota and
+    their weekly resets differ by at least 6 hours, the session goes to the candidate with the
+    earliest reset, the remainder being bindings that admission or the cap blocked at that
+    candidate; (b) by the `MAS-AREQ3` measure, the unspent weekly quota at the window's end summed
+    over the backtest's completed windows is at most half its baseline; (c) the 5-hour limit rate
+    stays within the bound of `MAS-AREQ2`; (d) the average number of live sessions per
+    account-hour of an account with under one day to its weekly reset and unspent quota is at
+    least twice that of an account with four to seven days left.
+  - _Baseline_ (the fleet, 2026-11-14; from the proxy's Prometheus series
+    `ah_llm_proxy_account_window_utilization_ratio`, `ah_llm_proxy_account_window_reset_timestamp_seconds`
+    and `ah_llm_proxy_account_live_sessions`, 2026-11-02 to 2026-11-14; **proxy-hosted sessions
+    only**, local launches that bypass the proxy are not in it; the end-of-window readings may lag):
+    of 47 completed weekly windows with a known end, 40 ended at 100% and limited and 7 ended
+    below 100% and were never limited (utilization 0.70 to 0.99 at the end, 0.83 account-weeks
+    unspent in all); for Claude accounts with under 50% of the weekly quota spent, the average live
+    sessions per account-hour were 6.9 with under a day to the reset and 6.4 with four to seven
+    days left, so the load was flat across days-to-reset.
+  - _Rationale_: Quota left at the weekly boundary is lost, and the baseline shows no preference
+    for the accounts nearest it; a soft additive score that the 5-hour risk term can outweigh does not decide among accounts, so the requirement asks for an ordering rather than a weight.
+  - _Observation_: `ah credentials status` and the WebUI show, per account, the weekly reset, the
+    unspent share and, for a binding, whether the reset ordering decided it; a metric of bindings
+    by days-to-reset bucket; the unspent share per completed window.
+
 <a id="mas-constraints"></a>
 
 **Constraints on every design** (stated by the operator; they bind with the authority of the
@@ -1934,8 +1999,9 @@ requirements and are not mechanisms):
   bounded time ([Burn estimator](#mas-burn), privacy rules).
 - **`MAS-CON3` — Priority order when outcomes conflict.** Launch liveness and policy
   (`MAS-AREQ4`) first, then 5-hour safety (`MAS-AREQ2`), then model access (`MAS-AREQ1`), then
-  depletion speed (`MAS-AREQ3`). A preference for depletion, including a boost for an overdue
-  account, never wins against the 5-hour constraint.
+  depletion speed (`MAS-AREQ3`, and the expiry ordering of `MAS-AREQ7`). A preference for
+  depletion, including a boost for an overdue account and the reset ordering, never wins against
+  the 5-hour constraint.
 - **`MAS-CON4` — Review-bench inputs are optional.** The planner works without any review-bench
   forecast ([Extension point](#mas-extension)) and accepts it when present.
 - **`MAS-CON5` — Running sessions are not moved.** An account's prompt cache lives with the
@@ -4001,7 +4067,7 @@ stage = "off"                 # off | signals | recommend
 
 Every mechanism is a hypothesis. Each record names the requirement it serves, why it should work,
 the validation (`SEL-T-*` tests of the [test strategy](Account-Selection-Test-Strategy.md) and the
-[experiments](#mas-experiments) `X1`..`X12`; the proposed banked-reset records `E25`..`E27` and experiment `X13` are in [Banked reset credits](#mas-reset-credits)), the acceptance threshold or decision rule, and the
+[experiments](#mas-experiments) `X1`..`X12`; the proposed banked-reset records `E25`..`E27` and experiment `X13` are in [Banked reset credits](#mas-reset-credits); the proposed expiry-ordering record `E28`, invariant `MAS-INV28` and experiment `X14` are in [Expiry-weighted ordering](#mas-expiry)), the acceptance threshold or decision rule, and the
 fallback if it fails. A fallback is always the neutral behavior of `MAS-INV4`: the mechanism
 contributes nothing and the current `Auto` decides.
 
@@ -4164,6 +4230,88 @@ contributes nothing and the current `Auto` decides.
   `observed_denial` only. _Research 2026-10-25_: a re-bind caused by an entitlement loss needs its own
   lineage reason (`entitlement_lost`, S6); `credits_only` models are not supply (C2).
 
+<a id="mas-expiry"></a>
+
+#### Expiry-weighted ordering (design for `MAS-AREQ7`)
+
+Serves: MAS-AREQ7, with the admission stage (MAS-AREQ2) and MAS-CON3 as its limits.
+
+Everything here is proposed design for [`MAS-AREQ7`](#mas-areq7) and is replaceable. The shipped
+`weekly_pressure` term of `SelectionStrategy::Auto` is a bounded soft score that the 5-hour risk
+term can outweigh; the operator wants the account nearest its weekly reset to win almost always.
+The mechanism is the overdue boost of the depletion horizon ([Depletion horizon and
+pace](#mas-horizon), `OD-26`) made exponential and dominant, so that the boost itself yields the
+weekly-reset order and no separate reset-ordered band exists.
+
+- **Inputs** are the readings `weekly_pressure` already uses for the account-wide `weekly` window:
+  the window start, the reset time and the remaining quota fraction `rf` (metadata only,
+  `MAS-CON2`), and the depletion target of the account: `N` days into the window (default 2 days
+  of the 7-day weekly window, set per account or per agent by the operator,
+  [Depletion horizon and pace](#mas-horizon)).
+- **The overdue boost.** Let `o` be the time past the target, `o = max(0, now - (window_start + N
+days))`, and `O` the time from the target to the reset. While the account still holds unspent
+  quota (`rf` at or above the floor of the overdue boost, 2% as in `SEL-T-504`), the boost is
+  `B * (exp(o / τ) - 1) / (exp(O / τ) - 1)`: zero at the target, growing exponentially with `o`,
+  and `B` at the reset. It is zero before the target, for an account with no weekly reading, and
+  below the floor. For accounts with the same window length and the same `N`, an earlier weekly
+  reset means a larger `o` at any instant, so the larger boost goes to the earlier reset: the
+  boost alone gives the reset order. `τ` is a time constant (default 1 day, a hypothesis for `X14`).
+- **Dominant, finite and bounded.** `B` is set, in `PolicyWeights`, above the combined spread of every
+  other score term over the admitted candidates (`weekly_pressure`, `new_window_bonus`,
+  `five_hour_risk` at the lowest headroom admission accepts, `rotation_jitter`), so an overdue
+  account with unspent quota outranks every account that is not overdue, and exceeds any
+  other overdue account's boost only by being later in the same ordering. It is finite: `exp` is
+  evaluated on `o <= O`, so the boost never exceeds `B` (`MAS-INV10`). This replaces the draft of
+  `OD-26` (an overdue boost of 20 that saturates in 24 hours) by the operator's amendment of
+  2026-11-14: exponential growth and a scale that dominates the other terms. The `OD-26` row
+  itself is not changed here.
+- **Only reorders.** The boost ranks the candidates that every earlier stage of `MAS-INV1` admitted
+  (hard exclusions, repository policy, entitlement, model access, admission) and adds none
+  (`MAS-INV28`). Spill follows the order: when the first candidate is refused by admission or a
+  hard cap, the next candidate by score, with its boost, takes the session.
+- **Where no boost applies** (no candidate is overdue, or none has a reading), the load fallback
+  (step 5 of
+  [Remote-LLM-Proxy-Account-Selection.md § Which account a session gets](Remote-LLM-Proxy-Account-Selection.md#which-account-a-session-gets))
+  breaks ties among the least-loaded accounts by preference tier, then earliest weekly reset, then
+  name, where it broke them by tier and name. This is the fallback ordering and decides only ties.
+- **Admission is the dynamic cap.** There is no fixed concurrency ceiling: the operator rejected
+  it (2026-11-14: "We don't need such a cap. The admission rules aim to provide a more dynamically
+  determined cap. If there is a hard cap, it should be very conservative."). The admission stage
+  decides, per account, how many sessions fit; any hard cap is a very conservative fail-safe, and
+  the shipped cap of 2 (`[credentials.selection] max-concurrent-per-account`) stays as the fallback
+  when there is no telemetry (`MAS-INV4`). This design writes no ceiling number.
+- **The admission window is the binding window.** Admission tests an account against the window
+  that binds it: the 5-hour window by default, another window of 24 hours or less where the
+  provider has one (`OD-5`). An account that has **no 5-hour limit** (a provider with none, and
+  some Claude Code plan accounts) has no 5-hour window to test: admission does not invent one, and
+  the account's binding window is the weekly one, as `AL48-SEL` already reads it
+  ([AL48-SEL](#al48-sel-account-selection-reads-an-absent-5-hour-limit-account-limits-al52)). Such an
+  account is still ordered by its weekly reset by the boost above.
+- **One library, two sites** (`MAS-INV7`, `MAS-CON1`): the local launcher and the proxy host call
+  the same ranking entry point. A bound session is never moved (`MAS-CON5`).
+- **Configured preferences.** A `[credentials] default-accounts` entry ranks its account first,
+  above any score (Remote-LLM-Proxy-Account-Selection.md, step 4); that is the shipped behavior and
+  stays available. The operator holds no default accounts (2026-11-14), so a fleet that follows
+  `MAS-AREQ7` configures none.
+
+| ID          | Invariant                                                                                                                                                                                                                                                                                                                                                                                              | Serves                  |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------- |
+| `MAS-INV28` | **The expiry preference only reorders.** The overdue boost ranks the candidates that every earlier stage of `MAS-INV1` admitted. It never adds a candidate, never lifts an exclusion or an admission refusal, never changes a named, affinity or hint binding, is finite and bounded by `B` (`MAS-INV10`), and is the neutral value (0) with no weekly reading, before the target, or below the floor. | AREQ7, CON3, INV2, INV4 |
+
+- **E28 — Exponential overdue boost** ([design](#mas-expiry)). _Serves_ AREQ7. _Hypothesis_: an
+  overdue boost that grows exponentially with the time past the depletion target, on a scale that
+  dominates the other score terms, moves new bindings to the accounts nearest their weekly reset
+  without more 5-hour limit events, because admission is unchanged and the boost never admits.
+  _Validation_: SEL-T-515 to SEL-T-523, `SEL-P-S31`, `SEL-P-L22`, `X14`. _Threshold_: the four
+  measures of `MAS-AREQ7` and `FM-23`. _Fallback_: the boost contributes nothing (the neutral value
+  of `MAS-INV4`) and the current `Auto` decides, with the load-fallback tie-break above.
+
+**Experiment `X14`** (same rules as [Experiments](#mas-experiments)): replay the recorded weekly
+series of 2026-11-02 onward (about 33 accounts, proxy-hosted sessions) through the simulator with
+and without the boost, over `N` in 1 to 3 days and `τ` in 0.5 to 2 days, and report the measures
+(a), (b) and (d) of `MAS-AREQ7` and `FM-23`. The proxy's Prometheus keeps 15 days, so the series must
+be exported to the fixture store before the earliest of them ages out (2026-11-17).
+
 <a id="mas-experiments"></a>
 
 #### Experiments
@@ -4216,7 +4364,7 @@ identifier are recorded in the spec.
 The verification strategy is the separate document
 [Account-Selection-Test-Strategy.md](Account-Selection-Test-Strategy.md) (🚧 proposed, test-first,
 no milestones yet). It derives its safety and liveness properties from `MAS-AREQ1`..`MAS-AREQ5`
-and, in its [entitlement section](Account-Selection-Test-Strategy.md#sel-entitlement), from `MAS-AREQ6`,
+and, in its [entitlement section](Account-Selection-Test-Strategy.md#sel-entitlement), from `MAS-AREQ6`, and in its [expiry-ordering section](Account-Selection-Test-Strategy.md#sel-expiry) from `MAS-AREQ7`,
 specifies the deterministic simulator, the oracle fixtures, the scenario catalog and the mutation
 gate, and maps every requirement, invariant and design element to the tests that prove it
 (`SEL-T-*`). The earlier names of this section (`test_mas_sim_*`, `test_mas_forecast_*`,
@@ -5164,13 +5312,15 @@ Local files are paths in this repository at `57e007a8561` unless marked; web pag
 
 ### Known Gaps (work in progress)
 
-- **Model access, 5-hour safety and depletion planning (🚧 proposed, awaiting operator approval, `MAS-AREQ1`..`MAS-AREQ5`)**: the selector does not know which accounts reach which model, can deplete the last account for a scarce model, can hit an account's 5-hour limit by admitting too many fast sessions (which stalls every concurrent session and, after a stall longer than the cache lifetime, forces a cold re-read; research S3), and drains accounts without a target time or a report of whether it is attainable. The outcomes and constraints are [Authoritative Requirements](#mas-areqs); the proposed design, with its hypotheses, experiments and fallbacks, is [Model Access and Reserve Planning](#model-access-and-reserve-planning), and its verification is [Account-Selection-Test-Strategy.md](Account-Selection-Test-Strategy.md).
+- **Model access, 5-hour safety and depletion planning (requirements approved by the operator 2026-11-14, design 🚧 proposed, `MAS-AREQ1`..`MAS-AREQ5`)**: the selector does not know which accounts reach which model, can deplete the last account for a scarce model, can hit an account's 5-hour limit by admitting too many fast sessions (which stalls every concurrent session and, after a stall longer than the cache lifetime, forces a cold re-read; research S3), and drains accounts without a target time or a report of whether it is attainable. The outcomes and constraints are [Authoritative Requirements](#mas-areqs); the proposed design, with its hypotheses, experiments and fallbacks, is [Model Access and Reserve Planning](#model-access-and-reserve-planning), and its verification is [Account-Selection-Test-Strategy.md](Account-Selection-Test-Strategy.md).
   Research 2026-10-25 ([findings](#mas-research)): the five-hour window is not universal (C5), capacity
   units must be calibrated per model class and mode (C4), and `access` needs an `access_basis` (C2).
 
-- **Entitlement gating (🚧 proposed, awaiting operator approval, `MAS-AREQ6`)**: the selector does not read whether an account's current plan grants the agent or the model, so a downgraded or free-plan account can be chosen and a hand-written "never select" directive is the only guard. The outcome is [`MAS-AREQ6`](#mas-areq6); the signal contract, plan catalog, fail-closed rule, escalation and transition handling are [Entitlement gating](#mas-entitlement); capture, storage, refresh and display of the signal belong to account-limits ([data contract questions 33 to 47](#data-contract-questions-for-account-limits)); its verification is the [entitlement section](Account-Selection-Test-Strategy.md#sel-entitlement) of the test strategy.
+- **Entitlement gating (requirement approved by the operator 2026-11-14, design 🚧 proposed, `MAS-AREQ6`)**: the selector does not read whether an account's current plan grants the agent or the model, so a downgraded or free-plan account can be chosen and a hand-written "never select" directive is the only guard. The outcome is [`MAS-AREQ6`](#mas-areq6); the signal contract, plan catalog, fail-closed rule, escalation and transition handling are [Entitlement gating](#mas-entitlement); capture, storage, refresh and display of the signal belong to account-limits ([data contract questions 33 to 47](#data-contract-questions-for-account-limits)); its verification is the [entitlement section](Account-Selection-Test-Strategy.md#sel-entitlement) of the test strategy.
   Research 2026-10-25 ([findings](#mas-research)): the signal contract is reordered (C1), the catalog
   fixture's `free` row is contradicted (S1), and an entitlement-denial classifier is missing (C3, D1).
+
+- **Expiry-weighted selection (🚧 proposed, `MAS-AREQ7`)**: nothing in the shipped policy orders accounts by weekly reset. `weekly_pressure` is a bounded soft term that `five_hour_risk` can outweigh, the load fallback ignores it, and a configured `default-accounts` entry outranks any score; the fleet's recorded load is flat across days-to-reset ([baseline](#mas-areq7)). The outcome is [`MAS-AREQ7`](#mas-areq7); the design is [Expiry-weighted ordering](#mas-expiry); its milestones are [2026-11-14-Expiry-Weighted-Selection.milestones.org](../milestones/2026-11-14-Expiry-Weighted-Selection.milestones.org).
 
 - **Provider facts that Agent Harbor reads and drops, or misreads (found by the 2026-10-25 research;
   filed in `issues/` the same day)**: a Codex 429 `usage_not_included` is classified as a bare limit (D1);
