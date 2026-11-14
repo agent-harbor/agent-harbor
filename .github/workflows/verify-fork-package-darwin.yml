@@ -1,0 +1,127 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# One-shot verification that the agent-harbor package of the nixpkgs fork
+# (agent-harbor/nixpkgs, branch `agent-harbor`, pkgs/by-name/ag/agent-harbor)
+# builds on aarch64-darwin and that the resulting `ah` reports the release
+# version. It is the aarch64-darwin half of PRC4's verification
+# `fork_package_builds_0_6_17` (specs/Public/Packaging.md, channel 10); the
+# x86_64-linux half is run by hand on a Linux host.
+#
+# Build only: nothing is installed, no profile or system configuration changes,
+# and the output is not rooted (`--no-link`). The runner is one of the
+# organisation's own Apple-silicon CI runners, as the CI Workflow Standards
+# require for every job (a GitHub-hosted runner would need a documented
+# migration exception). Nix is already present there, so no Nix installer
+# action is used (https://nixos.org/manual/nix/stable/command-ref/new-cli/nix3-build.html).
+#
+# Dispatch from `agents` (a workflow can be dispatched only once it exists on
+# the default branch; see PRC3/PRC4 in the milestones file for the throwaway
+# registration branch).
+
+name: Verify Fork Package On aarch64-darwin
+
+on:
+  workflow_dispatch:
+    inputs:
+      rev:
+        description: 'Commit of agent-harbor/nixpkgs to build (40 hex characters)'
+        type: string
+        # Merge commit of the 0.6.17 bump (fork pull request 7).
+        default: 'dc4540222dadb35a66b63051af9a1ecc5a089709'
+      system:
+        description: 'Platform under test (fixed: the job runs on an Apple-silicon runner)'
+        type: choice
+        options:
+          - aarch64-darwin
+        default: aarch64-darwin
+      expected_version:
+        description: 'Version `ah --version` must report'
+        type: string
+        default: '0.6.17'
+
+# Verification runs are independent; never cancel one halfway through a build.
+concurrency:
+  group: verify-fork-package-darwin-${{ github.run_id }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build the fork package (${{ inputs.system }})
+    runs-on: [self-hosted, nix-darwin, aarch64-darwin]
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - name: Build and run the fork package
+        shell: /bin/bash -eo pipefail {0}
+        env:
+          # Inputs reach the shell only as environment variables, never
+          # interpolated into the script text.
+          REV: ${{ inputs.rev }}
+          SYSTEM: ${{ inputs.system }}
+          EXPECTED_VERSION: ${{ inputs.expected_version }}
+        run: |
+          # nix-darwin and the default Nix profile; the job shell has neither
+          # on PATH unless the runner service was started with them.
+          export PATH="/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/usr/bin:/bin:${PATH}"
+
+          if [[ ! "${REV}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::rev must be a 40-character lowercase commit id, got '${REV}'"
+            exit 2
+          fi
+          if [[ "${SYSTEM}" != "aarch64-darwin" ]]; then
+            echo "::error::this workflow verifies aarch64-darwin only, got '${SYSTEM}'"
+            exit 2
+          fi
+          if [[ ! "${EXPECTED_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::expected_version must look like 1.2.3, got '${EXPECTED_VERSION}'"
+            exit 2
+          fi
+
+          # The log must prove the platform: Darwin on arm64, and Nix agrees.
+          platform="$(uname -sm)"
+          echo "uname -sm: ${platform}"
+          if [[ "${platform}" != "Darwin arm64" ]]; then
+            echo "::error::runner is '${platform}', expected 'Darwin arm64'"
+            exit 1
+          fi
+          nix --version
+          nix_system="$(nix eval --impure --raw --expr builtins.currentSystem)"
+          echo "nix currentSystem: ${nix_system}"
+          if [[ "${nix_system}" != "${SYSTEM}" ]]; then
+            echo "::error::nix reports '${nix_system}', expected '${SYSTEM}'"
+            exit 1
+          fi
+
+          # Build only. `builtins.getEnv` and the fetch of a fork commit both
+          # need --impure; the commit id in the URL pins the fetched tree.
+          # allowUnfree matches how the package is consumed.
+          out="$(nix build --impure --no-link --print-out-paths --expr '
+            let
+              rev = builtins.getEnv "REV";
+              pkgs = import (builtins.fetchTree "github:agent-harbor/nixpkgs/${rev}") {
+                config.allowUnfree = true;
+              };
+            in
+            pkgs.agent-harbor
+          ')"
+          echo "store path: ${out}"
+          if [[ -z "${out}" || "${out}" == *$'\n'* || ! -x "${out}/bin/ah" ]]; then
+            echo "::error::build did not yield exactly one output with bin/ah: '${out}'"
+            exit 1
+          fi
+
+          reported="$("${out}/bin/ah" --version)"
+          echo "ah --version: ${reported}"
+          # The published tarball currently reports a dev-channel marker
+          # (`0.6.17-dev (channel dev, ...)`, a separate recorded defect), so
+          # the check is on the version number, delimited on both sides.
+          if ! grep -Eq "(^|[^0-9.])${EXPECTED_VERSION//./\\.}([^0-9.]|$)" <<<"${reported}"; then
+            echo "::error::ah reports '${reported}', expected version ${EXPECTED_VERSION}"
+            exit 1
+          fi
+          echo "OK: ${platform}; ${out}; ${reported}"

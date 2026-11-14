@@ -203,6 +203,9 @@ jobs:
       - name: Verify the nixpkgs fork package bump
         run: just test-bump-nixpkgs-package
 
+      - name: Verify the fork package aarch64-darwin verification workflow
+        run: just test-verify-fork-package-darwin-contract
+
       - name: Verify the release gate and daily check workflow structure
         run: just test-public-channels-workflow-contract
 
