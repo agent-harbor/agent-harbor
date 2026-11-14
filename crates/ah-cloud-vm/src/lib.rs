@@ -57,6 +57,7 @@
 #![deny(missing_docs)]
 
 pub mod aws;
+pub mod aws_credentials;
 pub mod azure;
 pub mod carrier;
 pub mod cloud_images;

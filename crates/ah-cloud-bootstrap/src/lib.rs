@@ -37,7 +37,9 @@ pub mod pickup_client;
 pub mod platforms;
 
 pub use adapters::*;
-pub use pickup_client::{PickupError, fetch_bootstrap_payload, parse_second_stage};
+pub use pickup_client::{
+    PickupError, fetch_bootstrap_payload, parse_second_stage, tls_leaf_pin_sha256,
+};
 pub use platforms::*;
 
 // ---------------------------------------------------------------------------
