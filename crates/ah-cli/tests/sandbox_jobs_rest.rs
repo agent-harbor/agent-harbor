@@ -122,9 +122,11 @@ impl Harness {
     /// directory, which only a launcher that fell back to defaults writes, or
     /// a new `ah_snapshot_branch` snapshot on the host.
     fn assert_no_leak(&mut self) {
-        // The daemon writes its log under the default data directory whatever
-        // its database path (issues/2026-10-25-the-daemon-log-ignores-the-
-        // daemons-isolated-state.org); that is the one file allowed there.
+        // Nothing at all: the daemon `--via-daemon` auto-starts logs inside its
+        // AH_HOME (`ah_logging::daemon_log_path`), and before it did, it wrote
+        // `daemon.log` here, the fake user's own log directory, which the
+        // test-harness guard rightly refused (issues/2026-10-25-the-daemon-
+        // log-ignores-the-daemons-isolated-state.org).
         let default_state = self.home().join(".local/share/agent-harbor");
         let listing = Command::new("find")
             .arg(&default_state)
@@ -132,13 +134,7 @@ impl Harness {
             .reliable_output()
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
             .unwrap_or_default();
-        let unexpected: Vec<&str> = listing
-            .lines()
-            .filter(|path| {
-                let name = Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or("");
-                !matches!(name, "daemon.log" | "daemon.log.lock")
-            })
-            .collect();
+        let unexpected: Vec<&str> = listing.lines().collect();
         if !unexpected.is_empty() {
             self.fail(format!(
                 "a process fell back to the default daemon state under {}: {unexpected:?}",
