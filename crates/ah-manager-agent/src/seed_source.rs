@@ -155,6 +155,28 @@ pub fn read_seed_source(
     })
 }
 
+/// The file name of the standing state in the journal directory.
+const STANDING_STATE: &str = "standing-state.org";
+
+/// The standing state (`<manager-journal-dir>/standing-state.org`) as the
+/// working tree holds it, `None` when there is none. It is rewritten in
+/// place on every spawn and goes after the seed (part 7), so it is read
+/// from the file, committed or not, and never from the history.
+pub fn read_standing_state(
+    root: &Path,
+    config: &ManagerContextConfig,
+) -> Result<Option<String>, SeedSourceError> {
+    let path = root.join(config.manager_journal_dir.trim_end_matches('/')).join(STANDING_STATE);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(SeedSourceError::Io {
+            path: path.display().to_string(),
+            source,
+        }),
+    }
+}
+
 /// A commit of the first-parent history that changed the Manager context.
 struct Commit {
     id: String,

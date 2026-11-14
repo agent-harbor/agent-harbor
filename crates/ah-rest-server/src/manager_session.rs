@@ -10,11 +10,16 @@
 //! journal entries it writes.
 //!
 //! [`SessionSpawnManagerLlm`] is that loop behind the scheduler's
-//! [`ManagerLlm`] seam. How a session is spawned with its seed, and how one
-//! is ended, is the [`ManagerSessionHost`]'s: the mechanisms (a fresh
-//! session given the seed, a native fork, a reconstruction, an agent's RPC,
-//! a baseline held by the LLM proxy) are under evaluation, and this loop
-//! does not depend on which one a host uses (§ The seed).
+//! [`ManagerLlm`] seam. It builds each spawn's seed and event part from the
+//! workspace ([`ManagerContextSource`]), the same way whatever the
+//! mechanism, and hands them to a [`ManagerSessionHost`], which decides how
+//! a session comes to hold them and how one is ended. The mechanism is
+//! chosen per agent (operator decision, 2026-11-14): a fresh session given
+//! the seed, a native fork, a reconstruction, an agent's RPC or a baseline
+//! held by the LLM proxy, whichever is the most efficient built for the
+//! Manager's agent. [`ManagerMechanisms`] holds one host per agent, and an
+//! agent with none cannot run the Manager (§ The seed, "how a mechanism gets
+//! its seed").
 //!
 //! A spawned session is ended once its reply is read or it ends without one,
 //! and also when the evaluation is cancelled: the scheduler cancels one
@@ -33,10 +38,13 @@
 //! reply over instead of evaluating it in a new spawn, however soon it
 //! would plan it.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use ah_domain_types::AgentSoftware;
 use ah_manager_agent::decision::{ManagerLlm, ManagerLlmError, ManagerSituation};
+use ah_manager_agent::spawn::{ManagerContextSource, ManagerSpawn};
 use ah_rest_api_contract::{SessionEvent, SessionStatus};
 use async_trait::async_trait;
 use tokio::sync::broadcast;
@@ -51,13 +59,16 @@ pub const MANAGER_ROLE_LABEL: &str = "ah.manager.role";
 /// evaluation.
 pub const EVALUATION_ROLE: &str = "evaluation";
 
-/// Where the Manager's sessions run: the server's sessions in production, a
-/// scripted stand-in in tests.
+/// One mechanism that makes Manager sessions for an agent: the server's
+/// sessions in production, a scripted stand-in in tests.
 #[async_trait]
 pub trait ManagerSessionHost: Send + Sync {
-    /// Spawn a Manager session seeded from the journal, with `prompt` after
-    /// the seed, labelled [`EVALUATION_ROLE`]; returns its session id.
-    async fn spawn(&self, prompt: &str) -> anyhow::Result<String>;
+    /// Spawn a Manager session whose prompt is `spawn`'s seed and then its
+    /// event part ([`ManagerSpawn::prompt`]), labelled [`EVALUATION_ROLE`];
+    /// returns its session id. A mechanism that keeps a baseline holding
+    /// the seed reads from `spawn.seed.plan` when a rolling restart has
+    /// started the prefix over.
+    async fn spawn(&self, spawn: &ManagerSpawn) -> anyhow::Result<String>;
 
     /// End `session` for good (`cancelled`: a stop leaves a turn end
     /// waiting, as a stopped session can be resumed), which ends its wait,
@@ -88,6 +99,39 @@ pub trait ManagerSessionHost: Send + Sync {
     fn now_ms(&self) -> u64;
 }
 
+/// The Manager mechanism built for each agent.
+#[derive(Clone, Default)]
+pub struct ManagerMechanisms {
+    by_agent: HashMap<AgentSoftware, Arc<dyn ManagerSessionHost>>,
+}
+
+/// The Manager's agent has no mechanism to make its sessions.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error(
+    "no Manager mechanism is built for the {agent} agent, so it cannot run the Manager; \
+     another agent's mechanism cannot produce its prefix"
+)]
+pub struct NoManagerMechanism {
+    /// The agent.
+    pub agent: AgentSoftware,
+}
+
+impl ManagerMechanisms {
+    /// These mechanisms, with `host` as `agent`'s (replacing any it had).
+    pub fn with(mut self, agent: AgentSoftware, host: Arc<dyn ManagerSessionHost>) -> Self {
+        self.by_agent.insert(agent, host);
+        self
+    }
+
+    /// `agent`'s mechanism. None stands in for an agent without one.
+    pub fn for_agent(
+        &self,
+        agent: AgentSoftware,
+    ) -> Result<Arc<dyn ManagerSessionHost>, NoManagerMechanism> {
+        self.by_agent.get(&agent).cloned().ok_or(NoManagerMechanism { agent })
+    }
+}
+
 /// How often a reply is polled for when the host has no live feed, and how
 /// long a live feed is waited on before the events are read again.
 const REPLY_POLL: Duration = Duration::from_millis(200);
@@ -96,15 +140,27 @@ const REPLY_POLL: Duration = Duration::from_millis(200);
 /// evaluation: [`ManagerLlm::respond`] spawns it with the prompt, waits until
 /// its turn ends, returns its reply ([`reply_text`]), and ends it.
 pub struct SessionSpawnManagerLlm {
+    /// The Manager's agent's mechanism.
     host: Arc<dyn ManagerSessionHost>,
     /// The server's claims, which the scheduler claims items through.
     claims: InboxClaims,
+    /// Where each spawn's seed is read from.
+    context: Arc<ManagerContextSource>,
 }
 
 impl SessionSpawnManagerLlm {
-    /// The Manager on `host`, holding a session's reply through `claims`.
-    pub fn new(host: Arc<dyn ManagerSessionHost>, claims: InboxClaims) -> Self {
-        Self { host, claims }
+    /// The Manager on `host`, seeded from `context`, holding a session's
+    /// reply through `claims`.
+    pub fn new(
+        host: Arc<dyn ManagerSessionHost>,
+        claims: InboxClaims,
+        context: Arc<ManagerContextSource>,
+    ) -> Self {
+        Self {
+            host,
+            claims,
+            context,
+        }
     }
 
     /// How `session`'s turn went: its events once the turn ended (its
@@ -164,13 +220,25 @@ impl ManagerLlm for SessionSpawnManagerLlm {
         _situation: ManagerSituation,
         prompt: &str,
     ) -> Result<String, ManagerLlmError> {
+        // Read as the workspace is now, so the entries written since the
+        // last spawn are in it; reading runs git, so off the runtime.
+        let context = self.context.clone();
+        let event = prompt.to_string();
+        let spawn = tokio::task::spawn_blocking(move || context.spawn(&event))
+            .await
+            .map_err(|error| anyhow::anyhow!("the seed task failed: {error}"))
+            .and_then(|read| read.map_err(anyhow::Error::from))
+            .map_err(|error| {
+                ManagerLlmError::Provider(format!(
+                    "could not read the Manager's seed from the workspace: {error:#}"
+                ))
+            })?;
         // The session is spawned in a task of its own, so an evaluation
         // cancelled while it is being spawned still ends it once it exists.
         let host = self.host.clone();
-        let prompt = prompt.to_string();
         let mut spawning = PendingSpawn {
             host: self.host.clone(),
-            task: Some(tokio::spawn(async move { host.spawn(&prompt).await })),
+            task: Some(tokio::spawn(async move { host.spawn(&spawn).await })),
         };
         let spawned = spawning.task.as_mut().expect("the session is being spawned").await;
         spawning.task = None;

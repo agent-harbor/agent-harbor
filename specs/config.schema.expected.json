@@ -755,6 +755,13 @@
             "null"
           ]
         },
+        "manager-journal-retain-tokens": {
+          "default": 20000,
+          "description": "The journal a rolling restart keeps in the new seed.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
         "manager-journal-window-tokens": {
           "default": 40000,
           "format": "uint64",
@@ -1305,6 +1312,7 @@
           "default": {
             "context-token-budget": 150000,
             "conversation-stickiness-secs": 1800,
+            "manager-journal-retain-tokens": 15000,
             "manager-journal-window-tokens": 30000
           },
           "description": "Persistent campaign Manager session settings.",
@@ -1317,6 +1325,13 @@
             },
             "conversation-stickiness-secs": {
               "default": 1800,
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "manager-journal-retain-tokens": {
+              "default": 15000,
+              "description": "The journal a rolling restart keeps in the new seed.",
               "format": "uint64",
               "minimum": 0.0,
               "type": "integer"
