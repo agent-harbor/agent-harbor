@@ -509,7 +509,7 @@ _Amended in LU-M4:_
   the session reports `RunnerReplacing` (the message arrives with LU-M6).
   Until then a check that overlaps an agent upgrade can fail, and that viewer
   keeps its build until the next current build. _Amendment (LU-M6 viewer gap,
-  proposed by the LU-M6 session; awaiting approval):_ the wait is built for a
+  approved by the operator (Zahary) on 2026-11-14, via the manager agent-upgrades):_ the wait is built for a
   viewer that sees the frame: while the placeholder of an agent upgrade
   stands, the viewer starts no upgrade of its own. A check that began before
   the frame can still fail, and then the rule above applies.
