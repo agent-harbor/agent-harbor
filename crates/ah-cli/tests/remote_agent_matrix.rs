@@ -1506,9 +1506,11 @@ fn request_capture_process_env(
         // command-trace shim refuses a TCP connect to a non-local destination
         // the capture's redirect does not cover, instead of reaching it. A host
         // an agent dials outside the capture then fails the cell rather than
-        // leaving the machine. Processes without the native shim (Node agents
-        // on the JS connect shim, the static grok on the MITM's proxy
-        // variables) are not covered by it.
+        // leaving the machine. The Node agents (cursor, gemini, qwen) inherit
+        // it through the capture wrapper, and their JS connect shim
+        // (`scripts/ah_node_connect_redirect.cjs`) honours it too. Processes
+        // with neither shim (the static grok, on the MITM's proxy variables)
+        // are not covered by it.
         (
             "AH_CMDTRACE_CONNECT_REDIRECT_FAIL_CLOSED".into(),
             "1".into(),
