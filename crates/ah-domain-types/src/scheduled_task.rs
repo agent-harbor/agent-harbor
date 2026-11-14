@@ -214,11 +214,15 @@ impl ScheduledTaskOwner {
 ///   carry an auto-resume timestamp.
 /// * `Disabled` -- soft-delete sentinel.  Hidden from default list
 ///   responses; preserved so the run history's FK target survives.
+/// * `Completed` -- a one-shot (`ScheduleTrigger::At`) task whose instant has
+///   been handled: it fired once (or its fire was skipped by policy) and
+///   never fires again. Kept, with its run history, until deleted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ScheduledTaskStatus {
     Enabled,
     Paused,
     Disabled,
+    Completed,
 }
 
 impl ScheduledTaskStatus {
@@ -229,6 +233,7 @@ impl ScheduledTaskStatus {
             ScheduledTaskStatus::Enabled => "Enabled",
             ScheduledTaskStatus::Paused => "Paused",
             ScheduledTaskStatus::Disabled => "Disabled",
+            ScheduledTaskStatus::Completed => "Completed",
         }
     }
 
@@ -238,6 +243,7 @@ impl ScheduledTaskStatus {
             "Enabled" => Some(Self::Enabled),
             "Paused" => Some(Self::Paused),
             "Disabled" => Some(Self::Disabled),
+            "Completed" => Some(Self::Completed),
             _ => None,
         }
     }
@@ -290,6 +296,12 @@ pub enum ScheduleTrigger {
     /// Subset of RFC 5545 RRULE (FREQ + INTERVAL + BYDAY + BYHOUR +
     /// BYMINUTE + BYMONTH + BYMONTHDAY + UNTIL + COUNT).
     RRule { rule: String },
+    /// One-shot: fires once at `at`, then the task is `Completed`
+    /// (`specs/Scheduled-Tasks.md` § "The `at` trigger"). The wire form is an
+    /// RFC 3339 timestamp with an explicit offset
+    /// (<https://www.rfc-editor.org/rfc/rfc3339#section-5.6>), so the
+    /// instant never depends on a time zone the creator did not state.
+    At { at: DateTime<Utc> },
 }
 
 // ---------------------------------------------------------------------
@@ -607,6 +619,31 @@ mod tests {
         let parsed: ScheduleTrigger = serde_json::from_str(&json_str).unwrap();
         assert_eq!(parsed, trigger);
 
+        // ScheduleTrigger: At takes an RFC 3339 instant with an offset and
+        // stores it as the UTC instant it names; one with no offset is refused.
+        let trigger: ScheduleTrigger =
+            serde_json::from_str(r#"{"kind":"at","at":"2026-12-01T09:00:00+01:00"}"#)
+                .expect("deserialize at with an offset");
+        assert_eq!(
+            trigger,
+            ScheduleTrigger::At {
+                at: DateTime::parse_from_rfc3339("2026-12-01T08:00:00Z")
+                    .unwrap()
+                    .with_timezone(&Utc),
+            }
+        );
+        let json_str = serde_json::to_string(&trigger).unwrap();
+        assert!(json_str.contains(r#""kind":"at""#), "{json_str}");
+        assert_eq!(
+            serde_json::from_str::<ScheduleTrigger>(&json_str).unwrap(),
+            trigger
+        );
+        assert!(
+            serde_json::from_str::<ScheduleTrigger>(r#"{"kind":"at","at":"2026-12-01T09:00:00"}"#)
+                .is_err(),
+            "an instant with no offset must be refused"
+        );
+
         // ScheduleTrigger: RRule.
         let trigger = ScheduleTrigger::RRule {
             rule: "FREQ=WEEKLY;BYDAY=MO,WE,FR".into(),
@@ -662,6 +699,7 @@ mod tests {
             ScheduledTaskStatus::Enabled,
             ScheduledTaskStatus::Paused,
             ScheduledTaskStatus::Disabled,
+            ScheduledTaskStatus::Completed,
         ] {
             let json_str = serde_json::to_string(&status).unwrap();
             let parsed: ScheduledTaskStatus = serde_json::from_str(&json_str).unwrap();
@@ -738,6 +776,7 @@ mod tests {
             ScheduledTaskStatus::Enabled,
             ScheduledTaskStatus::Paused,
             ScheduledTaskStatus::Disabled,
+            ScheduledTaskStatus::Completed,
         ] {
             assert_eq!(ScheduledTaskStatus::from_db_str(s.as_db_str()), Some(s));
         }
