@@ -291,28 +291,105 @@
 
 ** EWS4: The load-fallback tie-break and the proxy site, through the same library
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: EWS3
    :complexity: medium
    :requires: os.linux
    :END:
 
 *** Deliverables
-    - [ ] Step 5 of the proxy's selection breaks ties among the least-loaded
+    - [X] Step 5 of the proxy's selection breaks ties among the least-loaded
       accounts by preference tier, then earliest weekly reset, then name, where no boost applies.
-    - [ ] The proxy host's scored selection (step 4) and the local launcher call
+    - [X] The proxy host's scored selection (step 4) and the local launcher call
       the one ranking entry point (MAS-INV7, MAS-CON1); the capture-session answer's
       =selection_reason= is unchanged and the decision reason says when the reset
       ordering decided.
-    - [ ] A configured preference tier still ranks above the boost, as shipped.
+    - [X] A configured preference tier still ranks above the boost, as shipped.
 
 *** Verification
     - test_name: test_load_fallback_ties_break_by_tier_then_reset_then_name
       file: crates/llm-api-proxy/tests/remote_account_selection_expiry.rs
       description: SEL-T-518, SEL-T-519 and SEL-T-520: spill in reset order when the cap is reached, the tie-break order, and the same decision and reason from the local launcher and the proxy host on one fixture.
-      status: pending
+      status: passed
       allowed_mocks: none (the real proxy selection over a recorded registry and limit book)
       falsifying_mutation: MUT-91 (the name before the reset) turns the tie-break test red.
+
+*** Notes
+    - 2026-11-14 (implementation agent): the load-fallback order is one library
+      function, =ah_credentials::rank_load_fallback= (new, in =selection.rs=):
+      limited last, fewest live sessions, preference tier, earliest weekly reset,
+      then name. A weekly reset counts only while the account holds unspent
+      weekly quota (at or above the overdue floor); an account with no reading or
+      no unspent quota has none and ranks after every account with a reset
+      (neutral, MAS-INV4). The proxy's =candidate_order= (step 5) calls it, and
+      each entry carries a =LoadFallbackDecider=. The wire =selection_reason= is
+      unchanged (=load_fallback=); no field was added to the answer. Step 4
+      already reaches the one ranking entry point (=select_assignments_biased=,
+      by =select_assignments_with_tiers= at the proxy and
+      =select_assignments_with_repo_policy= at the local launcher), so the
+      selection itself needed no change there.
+    - 2026-11-14 (review agent): the decision reason. The implementation first
+      only logged =decided_by= and returned it from =candidate_order_explained=;
+      the local launcher produced no reason at all, so SEL-T-520's "same decision
+      and reason from the local launcher and the proxy host" was not met. Now one
+      library question serves both sites,
+      =ah_credentials::reset_ordering_decided= (=_with_tiers= for the proxy's
+      tiers): the reset ordering decided a scored pick when the same selection
+      with the overdue boost neutral would pick another account. The proxy's
+      =RankedAccount.reset_ordering_decided= (also true for a load-fallback
+      account decided by =LoadFallbackDecider::WeeklyReset=, with =decided_by=
+      carrying the key) and the local launcher's
+      =SelectionReason::Policy { reset_ordering_decided }= (shown in its
+      display text and logged) both answer it. It is off the wire: the
+      capture-session answer's =selection_reason= is unchanged. EWS5 exports it
+      as a metric and in the status surfaces; nothing is exported here.
+    - SEL-T-520 and the local fallback: the local launcher's own every-account-
+      at-the-cap fallback stays =PolicyFallbackMostRecentlyUsed= (=Credentials-
+      Management.md= and step 5 of the proxy spec call the two fallbacks the same
+      fail-open rule in kind, not the same ordering, and the design of
+      Expiry-weighted ordering changes only the proxy's step 5). So the parity
+      check compares the shared ranking (step 4) on one fixture, for the account
+      bound and the decision reason, with and without a configured tier, with
+      the boost deciding, not deciding and refused by the cap; the fallback
+      ordering is tested at the proxy (SEL-T-518/519) and at the library
+      (=test_rank_load_fallback_orders_by_limited_load_tier_reset_then_name=).
+    - 2026-11-14 spec note for the manager (not edited here):
+      =specs/Remote-LLM-Proxy-Account-Selection.md=, "Which account a session
+      gets", step 5 (Load fallback) still reads "(ties: preference tier, then
+      name)". It should read "(ties: preference tier, then earliest weekly reset,
+      then name)", as =Credentials-Management.md= (Expiry-weighted ordering,
+      "Where no boost applies") says, and may add that the decision reason says
+      when the reset decided (not on the wire). The code and tests follow the
+      design; the step 5 sentence is the one place that disagrees. This does not
+      block EWS4.
+
+    - Evidence (review agent, host nixos-ci-bare-004, CARGO_BUILD_JOBS=4
+      NEXTEST_TEST_THREADS=4, tree rebased on origin/agents c8403858946):
+      =just test-rust-package-focused llm-api-proxy test_load_fallback_ties_break_by_tier_then_reset_then_name=:
+      1 passed. MUT-91 (the name compared before the weekly reset in
+      =rank_load_fallback=) applied alone: the test is red (=zed and mid at the
+      cap: amy, then reset order=, left =[amy, mid, zed]=, right
+      =[amy, zed, mid]=). A second mutation (the unused-share floor removed from
+      the counted reset): red as well (left =[aaa, zed]=, right =[zed, aaa]=).
+      Each time the file was restored byte-identically (sha256 =9ec56224...=
+      before and after).
+    - =just test-rust-package llm-api-proxy=: 1420 run, 1420 passed, 1 skipped
+      (a nextest skip, not this milestone's), including the new test and
+      =t_m20_credential_broker_process::t_a_granted_session_runs_the_broker_under_its_own_account=.
+      =just test-rust-package ah-credentials=: 768 run, 762 passed, 6 failed:
+      the six =enrollment_m17= Chromium-launch tests, which fail the same way on
+      a clean origin/agents; the new
+      =test_rank_load_fallback_orders_by_limited_load_tier_reset_then_name=
+      passes. =cargo fmt -p ah-credentials -p llm-api-proxy -- --check=,
+      =cargo clippy --locked -p llm-api-proxy -p ah-credentials --all-targets -- -D warnings=
+      and =cargo check --locked -p ah-cli --all-targets= (the local launcher's
+      =SelectionReason::Policy= gained a field) all exit 0.
+    - The implementation run's one failure, the M20 broker-process test
+      ("ah-credential-broker-isolation-probe is not built"), is already recorded
+      as =issues/2026-10-21-the-m20-broker-process-test-needs-an-isolation-probe-no-recipe-builds.org=.
+      On a clean origin/agents (d7d781a4160) the focused recipe still fails on
+      it (evidence added to that issue); the full package recipe passed it on
+      the rebased tree.
 
 ** EWS5: Metrics and the status surfaces for the reset ordering
    :PROPERTIES:
