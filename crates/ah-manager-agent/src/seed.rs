@@ -108,6 +108,39 @@ pub struct JournalWindow {
     pub retain_tokens: usize,
 }
 
+/// A retain budget that is not below the window
+/// (`specs/Manager-Agent.md` § Zero-Compaction Rolling Session Restart,
+/// item 2): the journal a restart kept would cross the window again within
+/// an item or two, and nearly every spawn would restart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "manager-journal-retain-tokens ({retain_tokens}) must be less than \
+     manager-journal-window-tokens ({window_tokens})"
+)]
+pub struct InvalidJournalWindow {
+    /// The configured window.
+    pub window_tokens: usize,
+    /// The configured retain budget.
+    pub retain_tokens: usize,
+}
+
+impl JournalWindow {
+    /// The window of the two settings, refused when the retain budget is
+    /// not below the window.
+    pub fn new(window_tokens: usize, retain_tokens: usize) -> Result<Self, InvalidJournalWindow> {
+        if retain_tokens >= window_tokens {
+            return Err(InvalidJournalWindow {
+                window_tokens,
+                retain_tokens,
+            });
+        }
+        Ok(Self {
+            window_tokens,
+            retain_tokens,
+        })
+    }
+}
+
 impl Default for JournalWindow {
     fn default() -> Self {
         Self {
