@@ -1657,6 +1657,202 @@ async fn a_local_gateway_closes_a_revoked_svids_live_connection() {
     );
 }
 
+/// What an executor observes when it opens a connection presenting `svid` and
+/// sends `first` (raw bytes) as its first control message: the gateway's
+/// answer on the control stream (`refused: <message>`, `accepted` or `none`)
+/// and how the connection then closed, rendered by the executor's own
+/// [`ah_connectivity::quic_close`] description.
+async fn observe_first_message(
+    ca: &TestCa,
+    gateway: SocketAddr,
+    svid: &Svid,
+    first: Vec<u8>,
+) -> String {
+    let mut endpoint = Endpoint::client("127.0.0.1:0".parse().unwrap()).expect("client endpoint");
+    endpoint.set_default_client_config(executor_client_config(ca, svid));
+    let connection = endpoint
+        .connect(gateway, "localhost")
+        .expect("start the QUIC handshake")
+        .await
+        .expect("complete the mTLS handshake");
+    let (mut send, mut recv) = connection.open_bi().await.expect("open the control stream");
+    send.write_all(&first).await.expect("send the first control message");
+    send.finish().expect("finish the control stream");
+    let answer = match timeout(STEP_TIMEOUT, read_message(&mut recv)).await {
+        Ok(Ok(Some(ControlMessage::HelloAck(ack)))) if ack.authorized => "accepted".to_string(),
+        Ok(Ok(Some(ControlMessage::HelloAck(ack)))) => {
+            format!("refused: {}", ack.message.unwrap_or_default())
+        }
+        Ok(Ok(Some(other))) => format!("unexpected {other:?}"),
+        Ok(Ok(None)) | Ok(Err(_)) => "none".to_string(),
+        Err(_) => "no answer in time".to_string(),
+    };
+    let close = match timeout(STEP_TIMEOUT, connection.closed()).await {
+        Ok(error) => ah_connectivity::quic_close::describe_connection_error(&error).to_string(),
+        Err(_) => "still open".to_string(),
+    };
+    format!("{answer} | {close}")
+}
+
+/// What [`observe_first_message`] must see for `refusal`: `answer`, then the
+/// close with the refusal's own code, name and fixed reason.
+fn refused_with(answer: &str, refusal: ah_connectivity::control_messages::HelloRefusal) -> String {
+    format!(
+        "{answer} | quic application_closed code={:#x} ({}) reason=\"{}\"",
+        refusal.close_code(),
+        refusal.name(),
+        refusal.close_reason()
+    )
+}
+
+/// Regression (Executor-Enrollment §4.2.1): every way the gateway refuses a
+/// `Hello` that can be driven in-process closes the connection with the
+/// application close code naming that refusal and its fixed reason, and a
+/// refusal that answers with a `HelloAck` delivers it before the close.
+///
+/// The gateway used to answer at most with the `HelloAck`, then return an
+/// error and drop the connection, which closes it with code 0 and no reason:
+/// an executor failing its handshake thousands of times a day could not say
+/// which refusal it met. Each case runs against the production connection
+/// handler on the workstation (SQLite) access point.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::parallel(env)]
+async fn a_refused_hello_closes_with_the_code_naming_the_refusal() {
+    use ah_connectivity::control_messages::{HELLO_ACK_SVID_NOT_ACTIVE, HelloRefusal};
+    let mut log = TestLog::new("refused-hello-close-codes");
+    let ca = generate_test_ca();
+    let (database, _dir) = local_database().await;
+    let gateway = Gateway::start(&ca, database.clone(), LOCAL_TENANT).await;
+    let hello = |executor_id: &str, org: &str| {
+        serde_json::to_vec(&ControlMessage::Hello(Hello::new(
+            executor_id,
+            AuthzContext::new(org),
+        )))
+        .expect("encode Hello")
+    };
+    let now = chrono::Utc::now().timestamp();
+
+    // An SVID whose issuance row is revoked.
+    let revoked = issue_leaf(&ca, &executor_spiffe_id("exec-revoked"), &[], true);
+    ah_local_db::IssuedSvidStore::new(database.pool())
+        .record_issued(&ah_local_db::IssuedSvidRow {
+            serial_hex: revoked.serial_hex.clone(),
+            tenant: LOCAL_TENANT.to_string(),
+            team_id: None,
+            owner_user_id: None,
+            project: None,
+            vm_id: "exec-revoked".to_string(),
+            spiffe_id: executor_spiffe_id("exec-revoked"),
+            issued_at: now - 10,
+            expires_at: now + 3_600,
+            revoked_at: None,
+            session: None,
+            managed: None,
+        })
+        .await
+        .expect("record the SVID");
+    let revocations = ah_local_db::IssuedSvidStore::new(database.pool())
+        .revoke_by_serial(&revoked.serial_hex, now)
+        .await
+        .expect("revoke the SVID");
+    assert_eq!(revocations, 1, "the SVID must have been active");
+
+    // An executor whose lease another live gateway node holds.
+    let other_node = format!("other-gateway-{}", uniq());
+    ServerNodeStore::new(database.pool())
+        .register(&other_node, env!("CARGO_PKG_VERSION"), "127.0.0.1:1")
+        .await
+        .expect("register the other gateway node");
+    let held = ExecutorGatewayStore::new(database.pool())
+        .claim(DEFAULT_CELL_ID, "exec-held", LOCAL_TENANT, &other_node, 600)
+        .await
+        .expect("the other gateway claims the lease");
+    assert!(held.claimed, "the other gateway must hold the lease");
+
+    let cases: Vec<(&str, Svid, Vec<u8>, String)> = vec![
+        (
+            "tenant mismatch",
+            issue_leaf(&ca, &executor_spiffe_id("exec-tenant"), &[], true),
+            hello("exec-tenant", "other-org"),
+            refused_with(
+                &format!(
+                    "refused: tenant validation failed: tenant mismatch: expected \
+                     {LOCAL_TENANT}, got other-org"
+                ),
+                HelloRefusal::TenantMismatch,
+            ),
+        ),
+        (
+            "first message is not a Hello",
+            issue_leaf(&ca, &executor_spiffe_id("exec-heartbeat"), &[], true),
+            serde_json::to_vec(&ControlMessage::Heartbeat(Heartbeat::new(
+                AuthzContext::new(LOCAL_TENANT),
+                0,
+                1,
+            )))
+            .expect("encode Heartbeat"),
+            refused_with("none", HelloRefusal::NotHello),
+        ),
+        (
+            "unreadable first message",
+            issue_leaf(&ca, &executor_spiffe_id("exec-garbage"), &[], true),
+            b"this is not a control message".to_vec(),
+            refused_with("none", HelloRefusal::Unreadable),
+        ),
+        (
+            "impersonation",
+            issue_leaf(&ca, &executor_spiffe_id("exec-impostor"), &[], true),
+            hello("exec-victim", LOCAL_TENANT),
+            refused_with(
+                "refused: executor_id 'exec-victim' does not match verified SVID identity \
+                 'exec-impostor'",
+                HelloRefusal::Impersonation,
+            ),
+        ),
+        (
+            "inactive SVID",
+            revoked,
+            hello("exec-revoked", LOCAL_TENANT),
+            refused_with(
+                &format!("refused: {HELLO_ACK_SVID_NOT_ACTIVE}"),
+                HelloRefusal::SvidNotActive,
+            ),
+        ),
+        (
+            "gateway claim held elsewhere",
+            issue_leaf(&ca, &executor_spiffe_id("exec-held"), &[], true),
+            hello("exec-held", LOCAL_TENANT),
+            refused_with(
+                "refused: executor connection is owned by another gateway",
+                HelloRefusal::GatewayClaimHeld,
+            ),
+        ),
+    ];
+
+    let mut observed = Vec::new();
+    let mut expected = Vec::new();
+    for (label, svid, first, want) in cases {
+        let seen = observe_first_message(&ca, gateway.addr, &svid, first).await;
+        log.record(format!("{label}: {seen}"));
+        observed.push(format!("{label}: {seen}"));
+        expected.push(format!("{label}: {want}"));
+    }
+    gateway
+        .wait_finished(u32::try_from(observed.len()).expect("a handful of cases"))
+        .await;
+    let outcomes = gateway.outcomes.lock().await.clone();
+    log.record(format!("outcomes={outcomes:#?}"));
+    assert_eq!(
+        observed, expected,
+        "each refusal must deliver its HelloAck (if any) and then close with its own code"
+    );
+    assert!(
+        outcomes.iter().all(|outcome| outcome.starts_with("refused: ")),
+        "every connection must have been refused: {outcomes:?}"
+    );
+    assert!(gateway.registry.list_ids().await.is_empty());
+}
+
 /// Ask the gateway, over `connection`, for `message`'s answer on a stream of
 /// its own.
 async fn ask(connection: &quinn::Connection, message: &ControlMessage) -> Option<ControlMessage> {

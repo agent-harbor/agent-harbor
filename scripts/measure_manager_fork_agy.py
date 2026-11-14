@@ -40,6 +40,7 @@ a file and passed to `ah` only.
 
 Usage:
   measure_manager_fork_agy.py run --option D-fork [--normalize] --account-file F --out DIR
+  measure_manager_fork_agy.py run --option A --account-file F --proxy-bin BIN --out DIR
   measure_manager_fork_agy.py report DIR...
 """
 
@@ -76,7 +77,84 @@ PORT_LINE = "Language server listening on random port at "
 # --------------------------------------------------------------------------- outer
 
 
+def find_usage(value: Any) -> dict[str, Any] | None:
+    """The first object in agy's print-mode JSON that carries token counts."""
+    if isinstance(value, dict):
+        if any(k in value for k in ("cache_read_tokens", "cacheReadTokens", "input_tokens", "inputTokens")):
+            return value
+        for child in value.values():
+            found = find_usage(child)
+            if found is not None:
+                return found
+    elif isinstance(value, list):
+        for child in value:
+            found = find_usage(child)
+            if found is not None:
+                return found
+    return None
+
+
+def usage_field(usage: dict[str, Any], *names: str) -> int:
+    return next((int(usage[n] or 0) for n in names if n in usage), 0)
+
+
+def cmd_run_spawn(args: argparse.Namespace) -> int:
+    """Option A: one `agy -p` process per event, launched through `ah` with the
+    account pinned. The prompt is the preamble, the whole journal so far and the
+    event, as in measure_manager_fork_live.py's option A. agy's JSON result
+    reports the provider's usage; no local proxy is needed."""
+    out = Path(args.out).resolve()
+    (out / "work").mkdir(parents=True, exist_ok=True)
+    account = Path(args.account_file).read_text().strip()
+    journal = [journal_entry(i) for i in range(1, SEED_ENTRIES + 1)]
+    next_entry = SEED_ENTRIES + 1
+    meta = {"agent": "agy", "option": "A", "path": "fleet", "seed_entries": SEED_ENTRIES,
+            "events": EVENTS, "feeds_between": FEEDS_BETWEEN_EVENTS, "model": args.model,
+            "started": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
+    (out / "meta.json").write_text(json.dumps(meta, indent=2))
+    print(f"run A agy -> {out}", flush=True)
+    for event in range(EVENTS):
+        if event:
+            for _ in range(FEEDS_BETWEEN_EVENTS):
+                journal.append(journal_entry(next_entry))
+                next_entry += 1
+        prompt = "\n\n".join([PREAMBLE, "Journal:", *journal, event_question(event)])
+        extra = ["--model", args.model] if args.model else []
+        name = f"mfp-a-agy-{int(time.time())}-{event}"
+        started = time.time()
+        with open(out / f"event{event}.stdout.json", "wb") as stdout, \
+                open(out / f"event{event}.stderr.log", "wb") as stderr:
+            proc = subprocess.run(["ah", "agy", "--name", name, "--account", account,
+                                   "--home-isolation", "host", "--no-sandbox", "--",
+                                   "-p", prompt, "--output-format", "json", *extra],
+                                  cwd=out / "work", stdout=stdout, stderr=stderr,
+                                  stdin=subprocess.DEVNULL, timeout=TURN_TIMEOUT, check=False)
+        wall_ms = int((time.time() - started) * 1000)
+        text = (out / f"event{event}.stdout.json").read_text(errors="replace")
+        start = text.find("{")
+        data = json.loads(text[start:]) if start >= 0 else {}
+        usage = find_usage(data) or {}
+        read = usage_field(usage, "cache_read_tokens", "cacheReadTokens", "cache_read_input_tokens")
+        write = usage_field(usage, "cache_write_tokens", "cacheWriteTokens", "cache_creation_input_tokens")
+        inp = usage_field(usage, "input_tokens", "inputTokens")
+        record = {"index": event, "role": f"event{event}", "exit": proc.returncode, "wall_ms": wall_ms,
+                  "reply": str(data.get("result") or data.get("response") or "")[:200],
+                  # As in ACP's usage, agy's input count is taken as the uncached
+                  # part; the raw usage object is kept to check that reading.
+                  "input": inp, "cache_read": read, "cache_write": write,
+                  "prompt_tokens": inp + read + write, "models": [str(args.model)], "usage": usage}
+        with open(out / "calls.jsonl", "a") as ledger:
+            ledger.write(json.dumps(record) + "\n")
+        print(f"  event{event} exit={proc.returncode} wall={wall_ms}ms read={read} write={write} "
+              f"input={inp}", flush=True)
+        if proc.returncode != 0:
+            return 1
+    return 0
+
+
 def cmd_run(args: argparse.Namespace) -> int:
+    if args.option == "A":
+        return cmd_run_spawn(args)
     out = Path(args.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
     (out / "work").mkdir(exist_ok=True)
@@ -336,6 +414,10 @@ class Inner:
                 self.seen.update(r["responseId"] for r in usage_records(self.server.steps(fork)))
                 self.acp.call("session/load", {"sessionId": fork, "cwd": str(self.work), "mcpServers": []},
                               timeout=120)
+                if self.config.get("model"):
+                    # A loaded conversation starts on agy's default model, not the
+                    # one its source was set to (measured on agy 1.5.5).
+                    self.acp.call("session/set_model", {"sessionId": fork, "modelId": self.config["model"]})
                 reply = self.acp.prompt(fork, question)
                 self.record(f"fork{event}", fork, started, reply)
                 self.server.call("DeleteCascadeTrajectory", {"cascadeId": fork})
@@ -401,7 +483,7 @@ def summarize(run: Path) -> dict[str, Any]:
             call["cache_read"] = sum(int(r.get("cacheReadTokens") or 0) for r in requests)
             call["cache_write"] = sum(int(r.get("cacheWriteTokens") or 0) for r in requests)
             call["prompt_tokens"] = call["input"] + call["cache_read"] + call["cache_write"]
-    events = [c for c in calls if c["role"].startswith(("fork", "rewind"))]
+    events = [c for c in calls if c["role"].startswith(("fork", "rewind", "event"))]
     upkeep = [c for c in calls if c not in events]
     def total(rows: list[dict[str, Any]], key: str) -> int:
         return sum(row.get(key) or 0 for row in rows)
@@ -431,7 +513,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
     run = sub.add_parser("run")
-    run.add_argument("--option", choices=["D-fork", "D-rewind"], required=True)
+    run.add_argument("--option", choices=["A", "D-fork", "D-rewind"], required=True)
     run.add_argument("--normalize", action="store_true")
     run.add_argument("--account-file", required=True, help="a file naming the agy account (never printed)")
     run.add_argument("--out", required=True)

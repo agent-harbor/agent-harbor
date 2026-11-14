@@ -25,6 +25,7 @@ import type {
   SessionShareCreate,
   SessionEventsSubscribe,
 } from '../../contexts/SessionCardServicesContext';
+import type { HandoffResponseBody, RoutedNotification } from '../../viewmodel/browser-handoff-vm';
 
 /** The agents the server offers: `GET /api/v1/agents`. */
 export type AgentsResponse = Awaited<ReturnType<typeof apiClient.listAgents>>;
@@ -55,6 +56,18 @@ export interface DashboardPluginInbox {
   tenant: () => string | undefined;
 }
 
+/**
+ * The browser handoffs waiting for the person (BRW-AREQ2,
+ * specs/Browser-Automation/Browser-Command.md § "Handing the page to a
+ * person"): the operator role's notifications, and the person's answer.
+ */
+export interface DashboardBrowserHandoffs {
+  /** `GET /api/v1/notifications?recipient_role=operator`, unfiltered. */
+  list: () => Promise<RoutedNotification[]>;
+  /** `POST /api/v1/notifications/{id}/respond`; throws (with `status`) when refused. */
+  respond: (id: string, body: HandoffResponseBody) => Promise<void>;
+}
+
 export interface DashboardServices {
   /** The dashboard's reads; each is `undefined` until it settles. */
   data: {
@@ -76,6 +89,8 @@ export interface DashboardServices {
   diffSession?: SessionDiffRead;
   /** The share dialog's link minting. */
   createShare?: SessionShareCreate;
+  /** Pending browser handoffs; absent where the route shows none (stories, tests). */
+  browserHandoffs?: DashboardBrowserHandoffs;
 }
 
 /** Builds a route's services. Called once, in the route's component body. */

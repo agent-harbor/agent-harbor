@@ -155,6 +155,30 @@ pub fn read_seed_source(
     })
 }
 
+/// The file name of the standing state in the journal directory.
+const STANDING_STATE: &str = "standing-state.org";
+
+/// The standing state (`<manager-journal-dir>/standing-state.org`) as the
+/// working tree holds it, `None` when there is none. It is rewritten in
+/// place on every spawn and goes after the seed (part 7), so it is read
+/// from the file, committed or not, and never from the history. Bytes that
+/// are not UTF-8 are replaced, as in an entry, rather than stopping every
+/// spawn.
+pub fn read_standing_state(
+    root: &Path,
+    config: &ManagerContextConfig,
+) -> Result<Option<String>, SeedSourceError> {
+    let path = root.join(config.manager_journal_dir.trim_end_matches('/')).join(STANDING_STATE);
+    match std::fs::read(&path) {
+        Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(SeedSourceError::Io {
+            path: path.display().to_string(),
+            source,
+        }),
+    }
+}
+
 /// A commit of the first-parent history that changed the Manager context.
 struct Commit {
     id: String,
@@ -432,7 +456,16 @@ impl Reader<'_> {
         let output = Command::new("git")
             .arg("-C")
             .arg(self.root)
-            .args(["--literal-pathspecs", "-c", "core.quotepath=off"])
+            // `--no-optional-locks`: `git status` would otherwise refresh
+            // the index under its lock, and a Manager session committing
+            // to the same repository meanwhile would fail on it
+            // (https://git-scm.com/docs/git#Documentation/git.txt---no-optional-locks).
+            .args([
+                "--literal-pathspecs",
+                "--no-optional-locks",
+                "-c",
+                "core.quotepath=off",
+            ])
             .args(args)
             .reliable_output()
             .map_err(|error| self.failed(args, error.to_string()))?;

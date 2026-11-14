@@ -1,0 +1,52 @@
+#+TITLE: `ah goose --acp` opens an interactive Claude Code instead of goose's ACP server
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor @ 4a90eb77b (agents); ah 0.6.17-dev (channel release); goose 1.50.1, Claude Code 2.1.322 on the host; hub macbook-2012
+  :area: crates/ah-cli/src/agent/start.rs (--acp); the generic `acp` agent's binary resolution
+  :END:
+
+* Observed
+
+  =ah goose --acp= is documented as "the ACP flavour of the agent", supported
+  by goose. It launched the generic =acp= agent, which started Claude Code's
+  terminal UI, which waited at its folder-trust prompt with stdin closed
+  until the run was stopped:
+
+  #+begin_example
+  $ ah goose --acp --account <a Claude account> --home-isolation host --no-sandbox \
+      --name <run name> </dev/null
+  ah: llm-proxy: acp is listed in llm-proxy.direct-agents; it launches directly
+  with this device's own login, not through https://<hub>:18443
+  ────────────────────────────────────────────────────────────────────────────
+  Accessing workspace:
+  ...
+  Quick safety check: Is this a project you created or one you trust? ...
+  ❯ No, exit
+    Yes, I trust this folder
+  Enter to confirm · Esc to cancel
+  #+end_example
+
+  The launch also named a Claude account, so it may share its cause with
+  issues/2026-11-14-ah-goose-with-a-claude-account-launches-claude-code-instead-of-goose.org.
+  =ah goose --acp= without =--account= was not tried.
+
+* Expected
+
+  - =ah goose --acp= runs =goose acp= (goose's ACP server on stdio), and the
+    notice names goose, not =acp=.
+  - A launch in ACP mode never starts an interactive terminal UI. An ACP
+    client drives it over stdio and cannot answer a TUI prompt, so the run
+    hangs.
+
+* Repro
+
+  1. Shims named =goose= and =claude= first on =PATH=, each recording its argv.
+  2. Run the command above, with and without =--account=.
+  3. Note which shim runs and with which arguments.
+
+* Evidence
+
+  - M12 live measurement, 2026-11-14, the first ACP probe for goose.

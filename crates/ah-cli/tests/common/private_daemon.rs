@@ -183,13 +183,20 @@ impl PrivateDaemon {
                 .is_ok_and(|status| status.success())
         };
         signal(&[pid.to_string()]);
+        // Checked again before every later signal: once the daemon has exited
+        // (its environment then reads empty, so a zombie no longer matches
+        // either) its PID may be reused, and the new process is left alone.
         for _ in 0..100 {
-            if !signal(&["-0".to_string(), pid.to_string()]) {
+            if !is_namespace_daemon(pid, &self.home)
+                || !signal(&["-0".to_string(), pid.to_string()])
+            {
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        signal(&["-9".to_string(), pid.to_string()]);
+        if is_namespace_daemon(pid, &self.home) {
+            signal(&["-9".to_string(), pid.to_string()]);
+        }
     }
 }
 

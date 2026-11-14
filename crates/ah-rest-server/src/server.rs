@@ -1443,28 +1443,36 @@ impl Server {
                 "/login-requests/:id/transition",
                 post(handlers::login::transition_login_request),
             )
-            // Browser handoffs an agent session raises through the daemon
-            // (BRW-AREQ2; the notification store is hidden in its sandbox).
-            // Session capability token only (`crate::data_auth`).
+            // A session's browser, run by the daemon outside the session's
+            // sandbox, and the measurements of its handoffs (BRW-AREQ2).
+            // Session capability token only (`crate::data_auth`); a session
+            // cannot raise a handoff (`crate::browser_handoffs`).
+            .route("/browser-handoffs", get(crate::browser_handoffs::list))
             .route(
-                "/browser-handoffs",
-                post(crate::browser_handoffs::raise).get(crate::browser_handoffs::list),
+                "/browser-runs",
+                post(crate::browser_hosts::run).layer(DefaultBodyLimit::max(
+                    crate::browser_hosts::MAX_RUN_REQUEST_BYTES,
+                )),
             )
             .route(
-                "/browser-handoffs/:id",
-                get(crate::browser_handoffs::status),
+                "/browser-instances",
+                post(crate::browser_hosts::create_instance)
+                    .get(crate::browser_hosts::list_instances),
             )
             .route(
-                "/browser-handoffs/:id/remote-view-answer",
-                post(crate::browser_handoffs::remote_view_answer),
+                "/browser-instances/:profile",
+                delete(crate::browser_hosts::kill_instance),
+            )
+            // The person opens a handoff's live page through the daemon,
+            // behind their UI credential, from wherever they reach it
+            // (`crate::handoff_view_proxy`).
+            .route(
+                "/notifications/:id/remote-view",
+                get(crate::handoff_view_proxy::page),
             )
             .route(
-                "/browser-handoffs/:id/measurements",
-                put(crate::browser_handoffs::measurements).layer(DefaultBodyLimit::max(64 * 1024)),
-            )
-            .route(
-                "/browser-handoffs/:id/end",
-                post(crate::browser_handoffs::end),
+                "/notifications/:id/remote-view/ws",
+                get(crate::handoff_view_proxy::socket),
             )
             // Approval requests (APR-AREQ1, APR-AREQ2): an irreversible outward
             // step an agent prepared waits on a person holding the grant.

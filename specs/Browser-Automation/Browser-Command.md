@@ -456,9 +456,10 @@ How BRW-AREQ2 is met. When a script calls `ah.requestHumanAttention(opts)`:
 2. The host asks the `ah browser` process (a JSON-RPC request over its stdio
    link, `requestHumanAttention`) to raise the request. `ah browser`
    publishes a notification through
-   [Notification Routing](../Notification-Routing.md): outside an agent
-   session into the local daemon's notification store (`AH_DAEMON_DB_PATH`,
-   else the daemon's default database), inside one through the daemon
+   [Notification Routing](../Notification-Routing.md) into the local
+   daemon's notification store (`AH_DAEMON_DB_PATH`, else the daemon's
+   default database). Inside an agent session that `ah browser` is the
+   daemon's browser host, not the session's
    ([From inside a sandbox](#handing-the-page-to-a-person), below): kind
    `AutomationCaptcha`, `AutomationTwoFactor`,
    `AutomationLoginExpired` or `AutomationAttention`, addressed to the
@@ -478,46 +479,84 @@ How BRW-AREQ2 is met. When a script calls `ah.requestHumanAttention(opts)`:
    (`retracted`).
 
 **From inside a sandbox.** Inside an agent session (`AH_SESSION_TOKEN` is
-set) `ah browser` never opens the notification store, which the session's
-sandbox hides; it raises and follows the handoff through the daemon, on the
-token-only session listener (`AH_DAEMON_SESSION_URL`), presenting the
-session's capability token. A token without a listener fails the handoff
-(`HANDOFF_UNAVAILABLE`) rather than falling back to the store. The routes
-(`crates/ah-rest-server/src/browser_handoffs.rs`, the rules in
-`ah_notification_routing::session_handoff`) take a live session's token and
-nothing else, on a single-user daemon:
+set) `ah browser` runs no browser of its own. It never starts Electron, never
+reads the instance registry or the profile, and never opens the notification
+store; the session's sandbox may hide or refuse all of them, and a browser
+inside the sandbox would serve a remote view the agent controls. Every
+per-page command (`run-script`, `screenshot`, `dom`, `eval`, `network`)
+builds its script as outside a session and sends it, with the profile's
+name, to the daemon on the token-only session listener
+(`AH_DAEMON_SESSION_URL`), presenting the session's capability token. The
+daemon runs it in a **browser host** it starts itself, outside every
+sandbox: an `ah browser` helper (`ah browser internal-run`, started by `ah
+daemon` with the daemon's environment and database) that drives the profile
+exactly as a person's `ah browser` at the terminal does, with the profile's
+site modes, the script sandbox (Chromium's own sandbox on), the durable
+instance, the remote view and the handoff broker. The run's outcome streams
+back (NDJSON: keepalive lines while a person works, then the outcome);
+artifacts come back as bytes, and the session's `ah browser` writes them
+where it may write, inside its sandbox. A token without a listener fails
+the command rather than run anything locally.
 
-| Route                                                   | What it does                                                                                                                            |
-| ------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
-| `POST /api/v1/browser-handoffs`                         | Raise: the daemon builds the person-answered request itself and answers a 256-bit **broker key** once                                   |
-| `GET /api/v1/browser-handoffs/{id}?wait_secs=`          | Wait up to 20 s for the answer, then the status: `pending`, `answered` (with the person's proof, never the URL), `timeout`, `cancelled` |
-| `POST /api/v1/browser-handoffs/{id}/remote-view-answer` | The view's Done / Decline, with a proof of the view URL                                                                                 |
-| `PUT /api/v1/browser-handoffs/{id}/measurements`        | Replace `payload.extras.handoff`, and nothing else                                                                                      |
-| `POST /api/v1/browser-handoffs/{id}/end`                | Withdraw it if still open; the view URL leaves the store                                                                                |
-| `GET /api/v1/browser-handoffs`                          | The measurements of this session's handoffs (`ah browser handoffs list` in a session)                                                   |
+| Route (session listener, session token)      | What it does                                                                                     |
+| -------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| `POST /api/v1/browser-runs`                  | Run a script on the session's instance of a profile (created for the run, or `--new` to keep it) |
+| `POST /api/v1/browser-instances`             | Start the session's durable instance of a profile (`ah browser instance new`)                    |
+| `GET /api/v1/browser-instances`              | The session's instances (`ah browser instance list`)                                             |
+| `DELETE /api/v1/browser-instances/{profile}` | Stop the session's instance of a profile (`ah browser instance kill <profile>`)                  |
+| `GET /api/v1/browser-handoffs`               | The measurements of the handoffs raised for this session (`ah browser handoffs list`)            |
 
-The raise refuses a `visual_handoff_url` that is not shaped as a remote
-view's (`http://127.0.0.1:<port>/handoff/<64 hex>`), so a session cannot
-put a link to another host in front of the person. The check is of the
-shape only: the daemon does not know which loopback port a view serves, so
-a session that listens on a loopback port itself can name its own page
-(`issues/2026-11-14-a-session-can-raise-a-handoff-whose-view-is-its-own-loopback-server.org`).
-The raise records the raising
-session (`payload.extras.raised_by_session`) and the broker key's SHA-256
-(`payload.extras.broker_key_digest`) in the insert that creates the
-request. The view URL is sent once and never sent back. Every per-handoff
-route needs the broker key (header `X-AH-Handoff-Broker-Key`) and the
-raising session: the agent that runs `ah browser` holds the same session
-token but not the key (it lives in the `ah browser` process only), so it
-cannot read the answer, withdraw the request, rewrite its measurements or
-press Done; another session gets `404`. The view's press also carries the
-SHA-256 of a domain separator, the request id and the view URL, which the
-daemon checks against the URL it holds, so only a holder of the view's token
-relays a press, as before. `ah browser` still verifies the person's proof
-against its own copy of the URL. On macOS the session listener is reachable
-only from a profile with the network allowed (Seatbelt's network-denied
-default admits no listener port), and the profile itself does not yet run
-`ah browser` ([Not yet](#handing-the-page-to-a-person)).
+The code is `crates/ah-rest-server/src/browser_hosts.rs` (routes,
+authorization) and `crates/ah-cli/src/browser_session.rs` (the session's
+client, the daemon's hosts, the helper).
+
+- **Which profiles a session may drive.** A browser profile is a data source
+  of [Sensitive-Data-Sources](../Sensitive-Data-Sources.md),
+  `browser-profile:<name>`, governed like the others ("Session
+  availability"): the user's or organization's configuration offers it to
+  agents (`[data-sources."browser-profile:<name>"] agent-access =
+"granted"`; a repository or workspace layer cannot), and the session's
+  launch grants it (its `data-sources`, `--data-source
+browser-profile:<name>`), which puts it in the session's capability token.
+  Each route that names a profile checks both at the time of the call;
+  otherwise `403` (audited as `browser_profile_refused`), and no browser
+  starts. Nothing is offered or granted by default. Only `agent-access`
+  applies to such a source; the profile's per-site modes are in its own
+  `metadata.json`.
+- **One session's instances.** A session's instance of a profile is the
+  registry entry named `ahs-<digest of the organization and session>-<profile>`;
+  the helper finds it by that exact name or creates it with it, never by the
+  default resolution, so a session never reaches another session's instance.
+  One alive instance per profile still holds: a profile in use by another
+  session or a person's instance is `409` (`PROFILE_BUSY`). `--instance`
+  does not apply inside a session (an instance is named by its profile), nor
+  do `instance info|attach|shell`. A run that creates the instance and is
+  not `--new` removes it afterwards, so the profile is free again.
+- **The handoff.** The helper's broker raises the request into the store
+  itself, with the remote view its own Electron host started, and names the
+  session in the insert that creates it (`payload.extras.raised_by_session`,
+  from the session id the daemon gave the helper, never from the session).
+  A session cannot raise a handoff: there is no such route, so no session
+  can name a view, its own page or any other. A run whose session goes away
+  (killed, or the connection closed) is stopped, and the open request is
+  withdrawn.
+- **What a daemon-hosted run cannot do.** `browser.setInputFiles` is refused
+  (`FILE_INPUT_REFUSED`): the helper reads with the daemon's rights, outside
+  the session's sandbox, so a path the script named would be a way out of
+  it. A profile the daemon's host does not have is never created. `--service`
+  without `--profile` is refused inside a session (discovery reads the
+  daemon's profiles directory). The helper's browser refuses every request
+  to the daemon's own ports (its REST port and its session listener) on a
+  local address: a loopback, unspecified, private or link-local IP literal,
+  `localhost` and its subdomains, or a name that resolves to such an address
+  or does not resolve (`AH_BROWSER_DAEMON_PORTS`,
+  `electron-app/src/main/browser-automation/daemon-ports.ts`). The REST port
+  takes the unauthenticated single-user path on loopback, so a page there
+  would drive the whole daemon; the session's sandbox never lets the agent
+  reach it, and the browser the daemon runs for it does not either.
+- **Bounds.** A session has at most four browser calls running at once
+  (`429`, `TOO_MANY_RUNS`, beyond), and the daemon reads at most 64 MiB of a
+  helper's output.
 
 **Measurements.** Each handoff's measurements live in the request itself,
 `payload.extras.handoff`, written when the request is raised and updated as
@@ -553,7 +592,24 @@ it is answered in exactly two ways:
   port (a page that rebinds its own name to loopback is refused), serves only
   paths carrying its 256-bit token, and its WebSocket refuses a foreign
   `Origin`. `ah browser` records a press relayed from the view as the
-  person's answer.
+  person's answer. The person reaches the view either at its loopback URL
+  (on the machine that runs it) or through the daemon, from wherever the
+  daemon or its WebUI is reachable: `GET /api/v1/notifications/{id}/remote-view`
+  serves the control page and `…/remote-view/ws` relays its WebSocket
+  (`crates/ah-rest-server/src/handoff_view_proxy.rs`). The daemon admits a
+  request there only with the person's UI credential (below), only for a
+  `Host` it answers to (an IP literal, `localhost`, the host of its
+  configured public base URL or canonical origin, or one listed in
+  `AH_DAEMON_ALLOWED_HOSTS`; another is `421`, the DNS-rebinding defence),
+  only without a foreign `Origin` (the WebSocket must present its own), and
+  only for an open person-answered request whose view URL is a remote view's
+  loopback URL; it then forwards to that `127.0.0.1` port and token alone.
+  The page is served under the daemon's own Content-Security-Policy (the
+  view's script nonce, `connect-src` this origin only, `frame-ancestors
+'none'`), and the view's token never reaches the person's browser. The
+  signed-in WebUI lists the open handoffs
+  (`GET /api/v1/notifications?recipient_role=operator`) and links each to
+  this page.
 - **The inbox, signed in as the person.** `POST /api/v1/notifications/{id}/respond`
   accepts an answer to a person-answered request only with the person's UI
   credential: the desktop app's `AhUiToken`, or the WebUI's session cookie on
@@ -605,20 +661,23 @@ the daemon's database is hidden from it, it reaches the daemon only through
 its session capability token, and it cannot mint a UI credential. Defended,
 for such an agent and for the script:
 
-| Agent-side channel                                                    | Outcome                                                                                                                                                                                                                 |
-| --------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| The script (`run-script`): `browser.*`, `ah.*`, the realm it runs in  | No answer call, no Node.js, no network of its own; files only through `browser.setInputFiles`, which reads what the host process may read, so not the hidden database ([Sandboxing and safety](#sandboxing-and-safety)) |
-| The daemon's `/respond` without the person's credential               | Refused and audited; the request stays open                                                                                                                                                                             |
-| Reading the view URL from the daemon                                  | Placeholder in its place                                                                                                                                                                                                |
-| Routing or reassigning the request to a sink it reads                 | Non-inbox sinks get the placeholder; `/reassign` without the person's credential is refused                                                                                                                             |
-| Routing it away from the inbox, or acknowledging it there             | The inbox delivery stays whatever the routes say; `/acknowledge` without the person's credential is refused                                                                                                             |
-| The notification routes with its session or SDK token                 | Refused on both daemon ports (session token by the data-auth layer, SDK token by the SDK route allowlist)                                                                                                               |
-| The daemon's handoff routes with its session token alone              | Without the broker key: no answer read, no withdrawal, no measurements, no press (`403`); another session's handoff is `404`                                                                                            |
-| Raising a handoff of its own through the daemon                       | Possible (it is the session's request), but always person-answered, with a loopback URL shaped as a view's; not yet a verified view (see above)                                                                         |
-| The notification library from any `ah` process (`record_response`)    | Refused (`PersonAnswerRequired`); the request stays open                                                                                                                                                                |
-| A row written into the store around the library, without the view URL | Not the person's answer: the handoff ends `failed`                                                                                                                                                                      |
-| The view without its token                                            | `404`                                                                                                                                                                                                                   |
-| `ah browser`'s logs and output, at any log level                      | Token redacted                                                                                                                                                                                                          |
+| Agent-side channel                                                     | Outcome                                                                                                                                                                              |
+| ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| The script (`run-script`): `browser.*`, `ah.*`, the realm it runs in   | No answer call, no Node.js, no network of its own; no files in a session's run (the daemon's host refuses `browser.setInputFiles`) ([Sandboxing and safety](#sandboxing-and-safety)) |
+| The daemon's `/respond` without the person's credential                | Refused and audited; the request stays open                                                                                                                                          |
+| Reading the view URL from the daemon                                   | Placeholder in its place                                                                                                                                                             |
+| Routing or reassigning the request to a sink it reads                  | Non-inbox sinks get the placeholder; `/reassign` without the person's credential is refused                                                                                          |
+| Routing it away from the inbox, or acknowledging it there              | The inbox delivery stays whatever the routes say; `/acknowledge` without the person's credential is refused                                                                          |
+| The notification routes with its session or SDK token                  | Refused on both daemon ports (session token by the data-auth layer, SDK token by the SDK route allowlist)                                                                            |
+| Raising a handoff of its own through the daemon, with a page it serves | Not a route: only the daemon's browser host raises a handoff, with the view it started (`POST /api/v1/browser-handoffs` is `405`)                                                    |
+| Driving a browser profile it is not granted                            | `403` unless the configuration offers `browser-profile:<name>` and the launch granted it; no browser starts                                                                          |
+| Another session's browser instance or handoffs                         | Unreachable: instances are named by a digest of the session, the listing filters by the raising session                                                                              |
+| The live page through the daemon's proxy                               | Needs the person's UI credential; a session or SDK token, the cookie on a cross-site request, a foreign `Host` or `Origin` are refused                                               |
+| `browser.setInputFiles` in a run of the daemon's host                  | Refused (`FILE_INPUT_REFUSED`): the host reads outside the session's sandbox                                                                                                         |
+| The notification library from any `ah` process (`record_response`)     | Refused (`PersonAnswerRequired`); the request stays open                                                                                                                             |
+| A row written into the store around the library, without the view URL  | Not the person's answer: the handoff ends `failed`                                                                                                                                   |
+| The view without its token                                             | `404`                                                                                                                                                                                |
+| `ah browser`'s logs and output, at any log level                       | Token redacted                                                                                                                                                                       |
 
 Not defended: a process of the same OS user **outside** a sandbox (an agent
 launched with the sandbox off, or anything else the user runs) can read the
@@ -632,18 +691,17 @@ hold the URL and the broker key in memory while the handoff is open; nor a
 same-user process outside a sandbox that writes the routes or the store
 around the daemon.
 
-**Not yet.** The view cannot be reached from another machine (it is
-loopback-only; the daemon's proxy does not carry it). The WebUI inbox card
-does not show the measurements (they are in the request's
-`payload.extras.handoff`, which no WebUI view renders). A handoff request
-is a Notification Routing notification, not a session inbox item, so `ah inbox
-list` does not show it; on the command line only `ah browser handoffs list`
-does. `ah browser` does not run under Agent Harbor's macOS Seatbelt profiles
-yet: their process-info hardening refuses its lifecycle host, and
-Chromium's own sandbox does not start inside a Seatbelt-confined process
-(`issues/2026-11-14-ah-browser-cannot-run-inside-the-macos-agent-sandbox.org`);
-the daemon path is tested on macOS under the profiles' hidden-state and
-main-port rules only, with Chromium's sandbox off.
+**Not yet.** The WebUI inbox card does not show the measurements (they are
+in the request's `payload.extras.handoff`, which no WebUI view renders). A
+handoff request is a Notification Routing notification, not a session inbox
+item, so `ah inbox list` does not show it; on the command line only `ah
+browser handoffs list` does. A session's instances outlive the session until
+they are idle-reaped (30 minutes by default) or killed; the daemon does not
+stop them when the session ends. Inside a session `browser.setInputFiles` is
+refused rather than given the files the session itself may read, and
+`instance info|attach|shell` are not available. The daemon's proxy of the
+view admits the hosts listed above; a deployment reached under another name
+lists it in `AH_DAEMON_ALLOWED_HOSTS`.
 
 ### Profile resolution semantics
 
@@ -745,6 +803,9 @@ error, a promise or its value, `this` in a callback).
   agent that may not read a file must not be given `ah browser` outside its
   own sandbox, which decides what the host process can read
   ([Sensitive-Data-Sources § Session availability](../Sensitive-Data-Sources.md#session-availability-three-conditions-all-required), "The sandbox removes every other path").
+  Inside an agent session the host is the daemon's, outside the session's
+  sandbox, so it refuses `browser.setInputFiles` (`FILE_INPUT_REFUSED`)
+  ([From inside a sandbox](#handing-the-page-to-a-person)).
 - **Why a separate process.** Node.js documents that `node:vm` "is not a
   security mechanism" (<https://nodejs.org/api/vm.html>); a script that ran in
   `node:vm` beside host objects reached the host's `process` through any

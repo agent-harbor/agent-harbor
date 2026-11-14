@@ -32,8 +32,11 @@
 //! **Sources.** A source is a history kind (`llm-chat-history`,
 //! `session-history`, `messages`, `email`, `forums`), optionally partitioned by account
 //! (`<kind>:<partition>`), a directory (`directory:<name>`), or an
-//! authenticated endpoint (`endpoint:<name>`, SDS10; see [`endpoints`]). An
-//! unknown kind or key is an error, so a policy is never silently ignored.
+//! authenticated endpoint (`endpoint:<name>`, SDS10; see [`endpoints`]), or an
+//! Agent Browser Profile a session may drive through the daemon's browser
+//! host (`browser-profile:<name>`, `specs/Browser-Automation/Browser-Command.md`
+//! § "From inside a sandbox"). An unknown kind or key is an error, so a
+//! policy is never silently ignored.
 //!
 //! **Only the user's and the organization's layers may widen.** Every key here is a
 //! security-critical key of [`crate::policy_floor`] (`data-sources.*.<field>`,
@@ -98,6 +101,27 @@ pub const SCREEN_ACTIVITY_TRUST_MODES: &[&str] = &["personal", "agent-session", 
 pub const DIRECTORY_KIND: &str = "directory";
 /// The kind prefix of an authenticated endpoint (`endpoint:<name>`, SDS10).
 pub const ENDPOINT_KIND: &str = "endpoint";
+/// The kind prefix of an Agent Browser Profile (`browser-profile:<name>`): a
+/// session granted it may drive that profile through the daemon's browser
+/// host (`specs/Browser-Automation/Browser-Command.md` § "From inside a
+/// sandbox"). The profile's cookies stay in the daemon's host; the session
+/// gets only what its scripts read from the pages.
+pub const BROWSER_PROFILE_KIND: &str = "browser-profile";
+/// The names an Agent Browser Profile may have, as `agent-browser-profiles`
+/// accepts them (`PROFILE_NAME_PATTERN` there): a lowercase slug of letters,
+/// digits, `-`, `_`, `@` and `.`, at most 63 characters, without `..`.
+pub fn valid_browser_profile_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    name.len() <= 63
+        && !name.contains("..")
+        && (first.is_ascii_lowercase() || first.is_ascii_digit())
+        && chars.all(|c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '@' | '.')
+        })
+}
 /// The sources the daemon serves through its history endpoints: Agent
 /// Harbor's own two (SDS8), the adapters' three (SDS9), and the screen
 /// activity archive (SDS16).
@@ -159,6 +183,11 @@ pub enum DataSourceName {
         /// The endpoint's name (`analytics-db`).
         name: String,
     },
+    /// An Agent Browser Profile the session may drive through the daemon.
+    BrowserProfile {
+        /// The profile's name (`acme-procurement`).
+        name: String,
+    },
 }
 
 impl DataSourceName {
@@ -218,10 +247,23 @@ impl DataSourceName {
                 name: name.to_string(),
             });
         }
+        if kind == BROWSER_PROFILE_KIND {
+            let name = rest.unwrap_or_default();
+            if !valid_browser_profile_name(name) {
+                return Err(format!(
+                    "browser profile source {raw:?} must be `browser-profile:<name>` with an \
+                     Agent Browser Profile name (lowercase letters, digits, `-`, `_`, `@` and \
+                     `.`, at most 63 characters, no `..`)"
+                ));
+            }
+            return Ok(Self::BrowserProfile {
+                name: name.to_string(),
+            });
+        }
         let Some(kind) = HISTORY_KINDS.iter().copied().find(|known| *known == kind) else {
             return Err(format!(
                 "unknown data source `{raw}`; the source kinds are {}, {DIRECTORY_KIND}:<name>, \
-                 {ENDPOINT_KIND}:<name>",
+                 {ENDPOINT_KIND}:<name>, {BROWSER_PROFILE_KIND}:<name>",
                 HISTORY_KINDS.join(", ")
             ));
         };
@@ -262,6 +304,7 @@ impl DataSourceName {
             } => format!("{kind}:{partition}"),
             Self::Directory { name } => format!("{DIRECTORY_KIND}:{name}"),
             Self::Endpoint { name } => format!("{ENDPOINT_KIND}:{name}"),
+            Self::BrowserProfile { name } => format!("{BROWSER_PROFILE_KIND}:{name}"),
         }
     }
 
@@ -278,7 +321,8 @@ impl DataSourceName {
                 partition: None, ..
             }
             | Self::Directory { .. }
-            | Self::Endpoint { .. } => None,
+            | Self::Endpoint { .. }
+            | Self::BrowserProfile { .. } => None,
         }
     }
 
@@ -290,6 +334,11 @@ impl DataSourceName {
     /// Whether this is an endpoint source.
     pub fn is_endpoint(&self) -> bool {
         matches!(self, Self::Endpoint { .. })
+    }
+
+    /// Whether this is a browser profile source.
+    pub fn is_browser_profile(&self) -> bool {
+        matches!(self, Self::BrowserProfile { .. })
     }
 }
 
@@ -1349,6 +1398,29 @@ fn validate_keys_for_kind(
         return Err(format!(
             "{tag}: data-sources.{source}.{key} applies only to endpoint sources"
         ));
+    }
+    if name.is_browser_profile() {
+        // A browser profile is driven through the daemon's browser host, not
+        // read through its history endpoints or mounted: only `agent-access`
+        // applies (the profile's per-site modes live in its own
+        // metadata.json, `specs/Agent-Browsers/Agent-Browser-Profiles.md`).
+        for (set, key) in [
+            (config.human_access.is_some(), "human-access"),
+            (config.masking.is_some(), "masking"),
+            (config.read_budget.is_some(), "read-budget"),
+            (config.path.is_some(), "path"),
+            (config.writable.is_some(), "writable"),
+            (config.allowed_providers.is_some(), "allowed-providers"),
+            (config.allowed_accounts.is_some(), "allowed-accounts"),
+        ] {
+            if set {
+                return Err(format!(
+                    "{tag}: data-sources.{source}.{key} does not apply to a browser profile \
+                     source: only agent-access does"
+                ));
+            }
+        }
+        return Ok(());
     }
     if name.is_endpoint() {
         // The shared keys below (agent-access, the LLM lists) apply.
