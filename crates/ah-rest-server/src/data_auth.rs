@@ -833,13 +833,17 @@ pub(crate) fn ui_session_cookie(headers: &HeaderMap) -> Option<&str> {
 /// a web session qualifies ([`UiAuth::authenticate_browser_session`]),
 /// and only for a request the WebUI made itself: the same Fetch Metadata check
 /// the data endpoints apply ([`cookie_request_is_same_origin`]), and a request
-/// that changes state must prove `Sec-Fetch-Site: same-origin`, as
-/// [`ui_cookie_principal`] requires. With those two checks a cross-site page
-/// cannot use the cookie to change anything, which stands in for a CSRF token.
+/// that changes state must prove it is the WebUI's own: by `Sec-Fetch-Site:
+/// same-origin`, or, when the browser sent no Fetch Metadata at all, by an
+/// `Origin` that is exactly the hub's own ([`origin_is_the_hubs_own`]). With
+/// those checks a cross-site page cannot use the cookie to change anything,
+/// which stands in for a CSRF token. `peer` is the socket peer, which decides
+/// whether a trusted TLS proxy's `X-Forwarded-Proto` is believed.
 pub(crate) fn password_session_admits(
     ui_auth: &UiAuth,
     headers: &HeaderMap,
     method: &Method,
+    peer: Option<std::net::IpAddr>,
 ) -> bool {
     let Some(secret) = ui_session_cookie(headers) else {
         return false;
@@ -848,9 +852,54 @@ pub(crate) fn password_session_admits(
         return false;
     }
     let safe_method = matches!(*method, Method::GET | Method::HEAD);
-    let proven_same_origin =
-        headers.get("sec-fetch-site").and_then(|value| value.to_str().ok()) == Some("same-origin");
+    let proven_same_origin = match headers.get("sec-fetch-site") {
+        Some(value) => value.to_str().ok() == Some("same-origin"),
+        // Self-Hosted-Fleet § 3.9, "Plain-HTTP fallback" (the operator's
+        // decision of 2026-11-14): a browser sends Fetch Metadata only to a
+        // potentially trustworthy origin, so the hub's WebUI on plain HTTP
+        // sends none, but it does send `Origin` on every change
+        // (<https://fetch.spec.whatwg.org/#origin-header>). Removed once the
+        // hub is reached over HTTPS (SHF-AREQ1).
+        None => origin_is_the_hubs_own(
+            headers,
+            peer,
+            &ui_auth.web_sessions().config().trusted_proxies,
+        ),
+    };
     (safe_method || proven_same_origin) && ui_auth.authenticate_browser_session(secret)
+}
+
+/// Whether the request's `Origin` header is exactly the hub's own origin: the
+/// scheme it was reached over (`https` only through a trusted TLS proxy,
+/// [`crate::webui_session::request_origin`]) and its `Host` (host and port).
+/// Origins compare ASCII case-insensitively, as their scheme and host do
+/// (<https://www.rfc-editor.org/rfc/rfc6454#section-4>); browsers serialize
+/// both in lower case and leave out a default port in both headers. A missing
+/// `Origin` or `Host`, `Origin: null`, or anything else is not the hub's own.
+fn origin_is_the_hubs_own(
+    headers: &HeaderMap,
+    peer: Option<std::net::IpAddr>,
+    trusted_proxies: &[std::net::IpAddr],
+) -> bool {
+    let header_text = |name: header::HeaderName| {
+        headers.get(name).and_then(|value| value.to_str().ok()).map(str::trim)
+    };
+    let (Some(origin), Some(host)) = (header_text(header::ORIGIN), header_text(header::HOST))
+    else {
+        return false;
+    };
+    // A `Host` is `host[:port]`; anything that could close the authority early
+    // and smuggle in a path, user info or another URL (or two joined values) is
+    // not one.
+    if host.is_empty() || host.contains(['/', '\\', '@', '?', '#', ' ', ',']) {
+        return false;
+    }
+    let scheme = if crate::webui_session::request_origin(peer, headers, trusted_proxies).https {
+        "https"
+    } else {
+        "http"
+    };
+    origin.eq_ignore_ascii_case(&format!("{scheme}://{host}"))
 }
 
 /// Whether a cookie-carrying request came from the daemon's own origin.
@@ -2361,5 +2410,58 @@ mod tests {
         let without_listener = SessionCapabilities::new(issuer.clone(), None);
         let env = without_listener.environment("ses-7", &[]).expect("env");
         assert!(env.iter().all(|(key, _)| key != SESSION_URL_ENV));
+    }
+
+    fn origin_headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for (name, value) in pairs {
+            headers.insert(*name, HeaderValue::from_str(value).expect("header value"));
+        }
+        headers
+    }
+
+    /// Self-Hosted-Fleet § 3.9, "Plain-HTTP fallback": the hub's own origin is
+    /// its `Host` with the scheme it was reached over.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_hubs_own_origin_is_its_host_with_the_scheme_it_was_reached_over() {
+        let peer: std::net::IpAddr = "10.100.0.1".parse().expect("ip");
+        let plain = |origin: &str, host: &str| {
+            origin_is_the_hubs_own(
+                &origin_headers(&[("origin", origin), ("host", host)]),
+                Some(peer),
+                &[],
+            )
+        };
+        assert!(plain("http://hub.home.arpa:39030", "hub.home.arpa:39030"));
+        assert!(plain("HTTP://Hub.Home.Arpa:39030", "hub.home.arpa:39030"));
+        assert!(plain("http://hub.home.arpa", "hub.home.arpa"));
+        assert!(!plain("http://hub.home.arpa:39031", "hub.home.arpa:39030"));
+        assert!(!plain("https://hub.home.arpa:39030", "hub.home.arpa:39030"));
+        assert!(!plain("http://evil.example", "hub.home.arpa:39030"));
+        assert!(!plain("null", "hub.home.arpa:39030"));
+        assert!(!plain("http://hub.home.arpa:39030/", "hub.home.arpa:39030"));
+        assert!(!plain("http://a@hub", "a@hub"));
+        assert!(!plain("http://hub/x", "hub/x"));
+        assert!(!origin_is_the_hubs_own(
+            &origin_headers(&[("host", "hub.home.arpa:39030")]),
+            Some(peer),
+            &[]
+        ));
+        assert!(!origin_is_the_hubs_own(
+            &origin_headers(&[("origin", "http://hub.home.arpa:39030")]),
+            Some(peer),
+            &[]
+        ));
+
+        // Behind a trusted TLS proxy the scheme is `https`; an untrusted peer's
+        // `X-Forwarded-Proto` is not believed.
+        let proxied = origin_headers(&[
+            ("origin", "https://hub.home.arpa"),
+            ("host", "hub.home.arpa"),
+            ("x-forwarded-proto", "https"),
+        ]);
+        assert!(origin_is_the_hubs_own(&proxied, Some(peer), &[peer]));
+        assert!(!origin_is_the_hubs_own(&proxied, Some(peer), &[]));
     }
 }
