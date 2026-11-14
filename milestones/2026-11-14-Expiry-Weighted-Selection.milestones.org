@@ -217,36 +217,77 @@
 
 ** EWS3: The exponential overdue boost in the scored selection
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: EWS1
    :complexity: medium
    :requires: os.linux
    :END:
 
 *** Deliverables
-    - [ ] The overdue boost =B * (exp(o / τ) - 1) / (exp(O / τ) - 1)= for an account
+    - [X] The overdue boost =B * (exp(o / τ) - 1) / (exp(O / τ) - 1)= for an account
       past its N-day depletion target (default 2 days of the 7-day weekly window,
       set per account or per agent) while it still holds unspent quota (above the
       2% floor), in =crates/ah-credentials/src/selection.rs=; =B= in
       =PolicyWeights= above the combined spread of the other score terms over the
       admitted candidates, and finite (MAS-INV10, MAS-INV28).
-    - [ ] The boost ranks only the candidates the earlier stages of MAS-INV1
+    - [X] The boost ranks only the candidates the earlier stages of MAS-INV1
       admitted. It is neutral with no weekly reading, before the target and below
       the floor (MAS-INV4). An account with no 5-hour limit is neither refused nor
       given an invented 5-hour window: admission reads its weekly window as the
       binding one, as AL48-SEL does, and the boost orders it by its weekly reset.
-    - [ ] No fixed concurrency ceiling is added: the shipped cap of 2 stays as the
+    - [X] No fixed concurrency ceiling is added: the shipped cap of 2 stays as the
       no-telemetry fallback and the admission stage determines the dynamic cap.
-    - [ ] The existing =weekly_pressure=, =new_window_bonus= and =five_hour_risk=
+    - [X] The existing =weekly_pressure=, =new_window_bonus= and =five_hour_risk=
       tests keep passing unchanged (AL-AREQ8).
 
 *** Verification
     - test_name: test_overdue_boost_orders_by_reset_is_exponential_dominant_and_never_adds_a_candidate
       file: crates/ah-credentials/src/selection.rs
       description: SEL-T-515, SEL-T-516, SEL-T-517, SEL-T-521 and SEL-T-523 over the fixtures of the test strategy (acct-a, acct-b, acct-c, acct-d): the earlier reset has the larger boost, the boost is exponential, zero before the target and bounded by B, it exceeds the other terms' spread, a candidate refused by admission is never chosen however large its boost, a missing reading and a window with no 5-hour limit behave as specified.
-      status: pending
+      status: passed
       allowed_mocks: none (pure functions)
       falsifying_mutation: MUT-89, MUT-90, MUT-92 and MUT-93 of the test strategy each turn one of these red.
+
+*** Notes
+    - 2026-11-14 (implementation agent): =PolicyWeights= are the per-agent
+      weights, so the depletion target =N= (=overdue_target_seconds=, default 2
+      days), =τ= (=overdue_tau_seconds=, default 1 day), =B= (=w_overdue=) and the
+      2% floor are set per agent. A per-account override of =N= is not read
+      by =overdue_boost=. The deliverable and the specification say "per
+      account or per agent", so the per-agent setting satisfies them. No
+      configuration reads these settings yet (the proxy's =weights()= takes the
+      defaults), so the operator-facing setting, per agent and per account, is
+      tracked as a residual deliverable of EWS5 below (review, 2026-11-14).
+    - =admission_min_headroom= (default: the shipped at-limit fraction) stands
+      in for the lowest headroom MAS-AREQ2 admission accepts, which has not
+      shipped; =other_terms_spread= uses it for the spread =B= must exceed.
+      =overdue_scale= raises a configured =B= below that spread (or not
+      finite) to just above it.
+    - Evidence (host nixos-ci-bare-004, CARGO_BUILD_JOBS=4 NEXTEST_TEST_THREADS=4):
+      =just test-rust-package-focused ah-credentials test_overdue_boost=: 1 passed.
+      Mutations, each applied alone to =selection.rs=, the focused test run, then
+      the file restored: MUT-89 (the held-limit filter disabled, so a boosted
+      held account is chosen) red; MUT-90 (the boost grows with the time left)
+      red; MUT-92 (a missing weekly reading scores =B=) red; MUT-93 (the
+      exponent uncapped at the reset) red, and MUT-93 (=B= clamped to 1, under
+      the other terms' spread) red.
+    - Full crate run =just test-rust-package ah-credentials=: 745 passed, 7
+      failed. Six failures are in =tests/enrollment_m17.rs= and are environmental
+      (=launch Chromium over CDP: ... the browser exited=, no browser on this
+      loaded host), unrelated to selection. The seventh,
+      =test_al9_rewritten_fixtures_keep_their_scores=, pinned total scores that
+      predate the boost; the boost legitimately raises the 6-hour-reset fixture,
+      so that test builds its weights with the target beyond the window
+      (boost neutral) and keeps every pinned expectation unchanged; the review
+      added assertions that with the shipped weights the five neutral fixtures
+      still score as pinned and the 6-hour one scores the pinned value plus
+      exactly its boost. After that
+      =just test-rust-package-focused ah-credentials selection::=: 30 passed.
+      The three term tests (=weekly_pressure=, =new_window_bonus=,
+      =five_hour_risk=) pass unchanged.
+    - =cargo fmt -p ah-credentials -- --check= clean and =cargo clippy --locked -p
+      ah-credentials --all-targets -- -D warnings= clean inside =nix develop=.
+
 
 ** EWS4: The load-fallback tie-break and the proxy site, through the same library
    :PROPERTIES:
@@ -287,6 +328,11 @@
       which the 2026-11-14 analysis could not do without).
     - [ ] =ah credentials status= and the WebUI show the weekly reset, the unspent
       share and whether the ordering decided a binding.
+    - [ ] The operator can set the overdue boost's depletion target =N=, time
+      constant =τ= and scale =B= per agent, and =N= per account, in the
+      configuration (residual of EWS3, which carries them in =PolicyWeights= per
+      agent only; the proxy's =weights()= and the local launcher use the
+      defaults today). Defaults stay 2 days, 1 day and the dominant scale.
 
 *** Verification
     - test_name: test_binding_metrics_count_by_days_to_reset_bucket
