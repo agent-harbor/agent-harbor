@@ -802,12 +802,25 @@ the main one) and keeps one ledger of tasks, keyed by task id:
   without one. It then records `session.activity.ledger-rebuilt` with the number of
   projections replayed. The ledger's classes stay unobservable until the
   rebuild is complete, and once it is, they are known when T0 holds. A
-  recording whose projections cannot all be read (a projection whose payload
-  does not decode, a read error) leaves them unobservable for the runner's
-  lifetime, as does a session with no recording. They are never read as
-  empty, the runner logs why, and it records no `ledger-rebuilt`. A
   recording made before this rule holds no projections, and it rebuilds an
   empty ledger.
+
+  A recording whose projections cannot all be read (a projection whose
+  payload does not decode, a read error, a tail cut inside a block) leaves
+  the rebuild incomplete, as does a session with no recording. The runner
+  logs why, records no `ledger-rebuilt`, and never reads the classes as
+  empty. They stay unobservable only until the transcript the watcher
+  follows reaches a quiescent point (manager's answer, 2026-11-14), never
+  for the session's whole life: the first moment, once T0 holds, at which
+  the session's turn has ended and the ledger, fed only this runner's own
+  lines and the turn's boundaries, reports every class empty (no tool call,
+  sub-agent, background command, Monitor or wakeup open, and nothing
+  queued) makes them known, from then on. A turn end with any of them still
+  open leaves them unobservable until it ends or expires (T3, T7, T9) while
+  the turn stays ended, or until a later turn end. What
+  the unread projections held cannot change a count from there: the tasks
+  they described were the earlier agent's, which T6 ended, and the
+  runner's own agent starts none that the ledger does not read.
 
   What the rebuild restores is the ledger's own memory, not tasks: the tool
   calls by id, so a result read after the restart is read as its call's.
