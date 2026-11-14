@@ -127,6 +127,24 @@ CASE="edit-hash-fix"
 run_bump "${work}/p.nix" 0.6.17 "$old_linux" "$H_DARWIN"
 expect 'the same version with a different hash is a change, not "already"' '[ "$rc" = 0 ] && [ "$out" = "bumped 0.6.17 -> 0.6.17" ] && grep -qF "$old_linux" "${work}/p.nix"'
 
+# A runner without diffutils must not turn "already current" into a change: this
+# is what opened an empty pull request on 2026-11-13. The stub stands for a
+# missing `cmp` (a shell reports a missing command as exit status 127).
+CASE="edit-without-cmp"
+mkdir -p "${work}/nocmp"
+printf '#!/bin/sh\nexit 127\n' >"${work}/nocmp/cmp"
+chmod +x "${work}/nocmp/cmp"
+run_bump_without_cmp() {
+  out="$(PATH="${work}/nocmp:${PATH}" "$bump" "$@" 2>"${work}/err")"
+  rc=$?
+  err="$(cat "${work}/err")"
+}
+fresh "${work}/p.nix"
+run_bump_without_cmp "${work}/p.nix" 0.6.17 "$H_LINUX" "$H_DARWIN"
+expect 'bumps without cmp on the PATH' '[ "$rc" = 0 ] && [ "$out" = "bumped 0.6.16 -> 0.6.17" ]'
+run_bump_without_cmp "${work}/p.nix" 0.6.17 "$H_LINUX" "$H_DARWIN"
+expect 'an already-current file is still reported "already" without cmp' '[ "$rc" = 0 ] && [ "$out" = "already 0.6.17" ]'
+
 CASE="edit-downgrade"
 fresh "${work}/p.nix"
 run_bump "${work}/p.nix" 0.6.15 "$H_LINUX" "$H_DARWIN"

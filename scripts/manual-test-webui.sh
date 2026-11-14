@@ -14,19 +14,29 @@ echo ""
 echo "Note: Using development servers (not production build) for hot reload and better debugging"
 echo ""
 
-# Kill any existing server processes
-echo "Killing any existing server processes..."
-pkill -f "yarn.*dev" || true
-sleep 2
+# This script stops only the servers it starts itself. It used to begin with
+# `pkill -f "yarn.*dev"`, which also killed every other checkout's (and any
+# unrelated project's) yarn dev server. If a server from an earlier run still
+# holds port 3000 or 3001, the new one fails to bind and says so; stop that
+# run with Ctrl+C in its terminal.
+
+# Job control: each server leads a process group of its own (PGID = its PID),
+# so the cleanup signals yarn and everything it started, and nothing else.
+# Under job control a background job keeps the terminal as its stdin, and a
+# dev server that puts a TTY stdin in raw mode (Vite's key shortcuts) is
+# stopped by SIGTTOU from a background group; so stdin is /dev/null, as it is
+# for a background job without job control.
+set -m
 
 # Start mock server in background
 cd webui
-yarn workspace ah-webui-mock-server run dev &
+yarn workspace ah-webui-mock-server run dev </dev/null &
 MOCK_PID=$!
 
 # Start SSR dev server in background
-yarn workspace ah-webui-ssr-sidecar run dev &
+yarn workspace ah-webui-ssr-sidecar run dev </dev/null &
 SSR_PID=$!
+set +m
 
 # Wait a moment for servers to start
 sleep 3
@@ -38,8 +48,8 @@ echo "Press Ctrl+C to stop both servers"
 cleanup() {
   echo ""
   echo "Stopping servers..."
-  kill $MOCK_PID 2>/dev/null
-  kill $SSR_PID 2>/dev/null
+  kill -TERM -- "-$MOCK_PID" 2>/dev/null || true
+  kill -TERM -- "-$SSR_PID" 2>/dev/null || true
   exit 0
 }
 

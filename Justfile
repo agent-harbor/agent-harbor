@@ -4777,6 +4777,12 @@ test-public-channels-workflow-contract:
 test-bump-nixpkgs-package:
     @"{{root-dir}}/tests/bump-nixpkgs-package-test"
 
+# Pin the safety properties of the one-shot aarch64-darwin verification
+# workflow for the nixpkgs fork package (read-only, no secrets, own runners,
+# timeout, platform and version checks).
+test-verify-fork-package-darwin-contract:
+    @bash "{{root-dir}}/tests/verify-fork-package-darwin-contract-test"
+
 # Report the version each public release channel serves (default: latest tag).
 # Probes the live channels anonymously; exits non-zero if any lags or is unreadable.
 [positional-arguments]
@@ -5318,49 +5324,51 @@ test-fskit-test-host:
     @echo "🧪 Testing AgentHarborFSKitTestHost macOS app..."
     just build-fskit-test-host-xcode || (echo "⚠️  Xcode build failed (likely environment issue), checking for existing app..." && find ~/Library/Developer/Xcode/DerivedData/AgentHarbor-*/Build/Products/Debug -name "AgentHarborFSKitTestHost.app" -type d -exec echo "📱 Using existing built app at {}" \;)
 
-# Launch the debug build of AgentHarbor
+# Launch the debug build of AgentHarbor (its PID is recorded, so a later
+# recipe can stop exactly this instance; see scripts/macos-app-instances.sh)
 launch-fskit-test-host-debug:
     @echo "🚀 Launching AgentHarbor (debug build)..."
-    open "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarborFSKitTestHost.app"
+    ./scripts/macos-app-instances.sh open "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarborFSKitTestHost.app"
 
-# Launch the release build of AgentHarbor
+# Launch the release build of AgentHarbor (its PID is recorded)
 launch-fskit-test-host-release:
     @echo "🚀 Launching AgentHarbor (release build)..."
-    open "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app"
+    ./scripts/macos-app-instances.sh open "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app"
 
 # Install AgentHarbor to /Applications (required for FSKit extensions)
 install-fskit-test-host: build-fskit-test-host
     @echo "📦 Installing AgentHarbor to /Applications..."
-    @echo "⚠️  Killing any running instances..."
-    -pkill -9 AgentHarborFSKitTestHost 2>/dev/null || true
+    @echo "⚠️  Stopping the instance a previous install launched (refuses if another one runs)..."
+    ./scripts/macos-app-instances.sh stop /Applications/AgentHarborFSKitTestHost.app
     @echo "📋 Copying app bundle to /Applications..."
     cp -R "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarborFSKitTestHost.app" /Applications/
     @echo "✅ AgentHarbor installed to /Applications"
     @echo "🚀 Launching from /Applications..."
-    open /Applications/AgentHarborFSKitTestHost.app
+    ./scripts/macos-app-instances.sh open /Applications/AgentHarborFSKitTestHost.app
 
 # Install AgentHarbor release build to /Applications
 install-fskit-test-host-release: build-fskit-test-host-release
     @echo "📦 Installing AgentHarborFSKitTestHost (release) to /Applications..."
-    @echo "⚠️  Killing any running instances..."
-    -pkill -9 AgentHarborFSKitTestHost 2>/dev/null || true
+    @echo "⚠️  Stopping the instance a previous install launched (refuses if another one runs)..."
+    ./scripts/macos-app-instances.sh stop /Applications/AgentHarborFSKitTestHost.app
     @echo "📋 Copying app bundle to /Applications..."
     cp -R "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app" /Applications/
     @echo "✅ AgentHarborFSKitTestHost (release) installed to /Applications"
     @echo "🚀 Launching from /Applications..."
-    open /Applications/AgentHarborFSKitTestHost.app
+    ./scripts/macos-app-instances.sh open /Applications/AgentHarborFSKitTestHost.app
 
 # Deploy latest FSKit extension with development signing and provisioning profile
 deploy-fskit-extension-dev:
     @echo "🔨 Building and deploying AgentHarbor with development signing (Apple Development + provisioning profile)..."
     @just build-fskit-test-host-release-dev
     @echo "📦 Installing AgentHarbor to /Applications..."
-    @echo "⚠️  Killing any running instances..."
-    -pkill -9 AgentHarborFSKitTestHost 2>/dev/null || true
-    @# Both recipes install over /Applications/Agent Harbor.app, so this one has
-    @# to be able to stop an Electron build sitting there too. See the note in
-    @# deploy-fskit-extension for why the process name is not agent-harbor-gui.
-    -pkill -9 -f "Agent Harbor.app/Contents/" 2>/dev/null || true
+    @echo "⚠️  Checking that nothing runs from the bundles being replaced..."
+    @# Both recipes install over /Applications/Agent Harbor.app, which may be
+    @# the user's own running app (Electron or this build). Nothing here started
+    @# it, so it is never killed: the recipe refuses until the user quits it.
+    @# A test host an install recipe launched is stopped by its recorded PID.
+    ./scripts/macos-app-instances.sh stop /Applications/AgentHarborFSKitTestHost.app
+    ./scripts/macos-app-instances.sh stop "/Applications/Agent Harbor.app"
     @echo "🗑️  Removing old versions from /Applications..."
     -rm -rf "/Applications/Agent Harbor.app" 2>/dev/null || true
     -rm -rf "/Applications/AgentHarborFSKitTestHost.app" 2>/dev/null || true
@@ -5386,14 +5394,15 @@ deploy-fskit-extension:
     just build-electron-macos
     @echo ""
     @echo "📦 Installing Agent Harbor to /Applications..."
-    @echo "⚠️  Killing any running instances..."
-    @# Match the bundle path, not a process name. `productName` is "Agent Harbor",
-    @# so no process is ever called `agent-harbor-gui` (that is the npm package
-    @# name) and killing it was a silent no-op that left a running app to be
-    @# deleted underneath itself. The path also reaches the Electron helpers under
-    @# Contents/Frameworks and any copy running from the build directory.
-    -pkill -9 -f "Agent Harbor.app/Contents/" 2>/dev/null || true
-    -pkill -9 AgentHarborFSKitTestHost 2>/dev/null || true
+    @echo "⚠️  Checking that nothing runs from the bundles being replaced..."
+    @# Refuse, rather than kill, while anything runs from the bundles about to
+    @# be deleted: the Electron app there is the user's, and this recipe did
+    @# not start it. The check is by executable path inside each bundle
+    @# (including Electron's helpers under Contents/Frameworks), never by
+    @# process name or command-line pattern: `pkill -f "Agent Harbor.app/Contents/"`
+    @# used to kill the user's app and any process that merely mentioned it.
+    ./scripts/macos-app-instances.sh stop "/Applications/Agent Harbor.app"
+    ./scripts/macos-app-instances.sh stop /Applications/AgentHarborFSKitTestHost.app
     @echo "🗑️  Removing old versions from /Applications..."
     -rm -rf "/Applications/Agent Harbor.app" 2>/dev/null || true
     -rm -rf "/Applications/AgentHarborFSKitTestHost.app" 2>/dev/null || true

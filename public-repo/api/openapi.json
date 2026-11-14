@@ -9416,6 +9416,61 @@
           }
         }
       },
+      "EmailSuppressionList": {
+        "type": "object",
+        "description": "Response of `GET /api/v1/email/suppressions`.",
+        "required": [
+          "items",
+          "total"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EmailSuppressionView"
+            },
+            "description": "The suppressed addresses of the organization, newest first."
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many."
+          }
+        }
+      },
+      "EmailSuppressionView": {
+        "type": "object",
+        "description": "One suppressed address.",
+        "required": [
+          "address",
+          "reason",
+          "code",
+          "channelId",
+          "suppressedAt"
+        ],
+        "properties": {
+          "address": {
+            "type": "string",
+            "description": "The address."
+          },
+          "channelId": {
+            "type": "string",
+            "description": "The mailbox that learned of it."
+          },
+          "code": {
+            "type": "string",
+            "description": "The DSN status code that caused it; empty for a complaint."
+          },
+          "reason": {
+            "type": "string",
+            "description": "`hard_bounce` (RFC 3464 status 5.x.x) or `complaint` (RFC 5965)."
+          },
+          "suppressedAt": {
+            "type": "string",
+            "description": "When (ISO 8601)."
+          }
+        }
+      },
       "EndpointApproval": {
         "type": "object",
         "description": "A pending operation on an authenticated endpoint.",
@@ -11796,6 +11851,76 @@
               "null"
             ],
             "description": "Filter sessions by task ID."
+          }
+        }
+      },
+      "FirstEmailState": {
+        "type": "string",
+        "description": "Where a first message is.",
+        "enum": [
+          "awaiting_approval",
+          "approved",
+          "sending",
+          "sent",
+          "rejected",
+          "expired",
+          "withdrawn",
+          "refused"
+        ]
+      },
+      "FirstEmailStatus": {
+        "type": "object",
+        "description": "A first message and where it is, as the REST API serves it.",
+        "required": [
+          "requestId",
+          "state",
+          "from",
+          "to",
+          "subject",
+          "approval"
+        ],
+        "properties": {
+          "approval": {
+            "$ref": "#/components/schemas/ApprovalRequest",
+            "description": "The approval request, with its audit trail."
+          },
+          "from": {
+            "type": "string",
+            "description": "The mailbox address it leaves from."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why nothing was sent: the rejection's reason, or the refusal's cause."
+          },
+          "requestId": {
+            "type": "string",
+            "description": "The approval request that decides it (the id of this resource)."
+          },
+          "sent": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SentEmailIds",
+                "description": "Set once sent."
+              }
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/FirstEmailState",
+            "description": "Where it is."
+          },
+          "subject": {
+            "type": "string",
+            "description": "The subject."
+          },
+          "to": {
+            "type": "string",
+            "description": "The recipient."
           }
         }
       },
@@ -14361,6 +14486,13 @@
           "body": {
             "type": "string",
             "description": "The text, with `{{field}}` placeholders."
+          },
+          "subject": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The subject of an email rendered from this template, with\n`{{field}}` placeholders that must be fields of the body. An email's\nsubject is words the counterparty reads too, so a template-covered\nemail takes its subject from here and never from the agent; a template\nwithout one cannot be used to send an email."
           }
         }
       },
@@ -17550,6 +17682,106 @@
               "type": "string"
             },
             "description": "Explicit literal values or secret-store references. Inline literals are\ndiscouraged in checked-in config."
+          }
+        }
+      },
+      "SendFirstEmailRequest": {
+        "type": "object",
+        "description": "Body of `POST /api/v1/email/outbound`.\n\nThe text is either the agent's own (`text`; a grant limited to templates\nnever covers it, so it waits for a person) or rendered\nby Agent Harbor from an approved template of the workspace policy\n(`template` and `templateFields`; the subject then comes from the\ntemplate too, and `subject` and `text` must be absent).",
+        "required": [
+          "to"
+        ],
+        "properties": {
+          "channelId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The agent mailbox (a `channels` id of the organization) it leaves\nfrom. Absent: the organization's only mailbox."
+          },
+          "evidence": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ApprovalEvidence"
+            },
+            "description": "What the agent gathered to show the approver."
+          },
+          "expiresAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When the approval request expires (ISO 8601). Absent: 24 hours."
+          },
+          "sessionId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The session that owns the thread, receives its replies and whose\ngrants may cover the message (an SDK caller's own session is used)."
+          },
+          "subject": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The subject; absent when `template` is used."
+          },
+          "taskId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The task sending it (an SDK caller's own task is used)."
+          },
+          "template": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The approved template to render the message from."
+          },
+          "templateFields": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "The values for the template's fields.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The agent's own text; absent when `template` is used."
+          },
+          "to": {
+            "type": "string",
+            "description": "The recipient: one plain address (`dealer@example.test`), no display\nname."
+          }
+        }
+      },
+      "SentEmailIds": {
+        "type": "object",
+        "description": "The ids a sent message left with.",
+        "required": [
+          "messageId",
+          "threadId"
+        ],
+        "properties": {
+          "messageId": {
+            "type": "string",
+            "description": "The RFC 5322 `Message-ID`, without angle brackets."
+          },
+          "threadId": {
+            "type": "string",
+            "description": "The thread it roots (its own `Message-ID`); a reply is matched to it."
           }
         }
       },

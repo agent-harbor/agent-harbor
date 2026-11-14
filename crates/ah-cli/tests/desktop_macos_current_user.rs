@@ -49,8 +49,7 @@ use serde_json::Value;
 /// format, and `pgrep`/`pkill`/`open` have no GNU equivalent at all. Address
 /// them absolutely so the tests do not depend on PATH order.
 const SYSTEM_STAT: &str = "/usr/bin/stat";
-const SYSTEM_PGREP: &str = "/usr/bin/pgrep";
-const SYSTEM_PKILL: &str = "/usr/bin/pkill";
+const SYSTEM_PS: &str = "/bin/ps";
 const SYSTEM_OPEN: &str = "/usr/bin/open";
 const SYSTEM_KILL: &str = "/bin/kill";
 
@@ -137,8 +136,16 @@ fn require_macos_ui_automation_preconditions() {
 // ---------------------------------------------------------------------------
 
 /// A running AppKit fixture process, torn down on drop.
+///
+/// It is identified by the PID it got and that PID's start time, and only
+/// that process is ever signalled: a test kills only the PIDs it started,
+/// never by name or command-line pattern (this used to
+/// `pkill -f Fixture.app/Contents/MacOS/fixture`, which reaches every
+/// worktree's fixture and anything whose command line mentions the path).
 struct FixtureApp {
     pid: u32,
+    start: String,
+    executable: PathBuf,
 }
 
 impl FixtureApp {
@@ -187,7 +194,15 @@ impl FixtureApp {
             String::from_utf8_lossy(&registered.stderr)
         );
 
-        kill_any_running_fixture();
+        // A fixture an earlier, killed run of these tests left behind (its
+        // record is in this worktree's build directory): Mac2 resolves the
+        // bundle id to a running instance, which must be the one launched here.
+        stop_recorded_fixture();
+        let executable = app_dir
+            .canonicalize()
+            .expect("canonical fixture bundle path")
+            .join("Contents/MacOS/fixture");
+        let before = fixture_pids(&executable);
 
         let opened = Command::new(SYSTEM_OPEN)
             .arg("-n")
@@ -200,9 +215,19 @@ impl FixtureApp {
             String::from_utf8_lossy(&opened.stderr)
         );
 
-        let pid = wait_for(Duration::from_secs(30), running_fixture_pid)
-            .expect("the AppKit fixture did not appear as a running process");
-        Self { pid }
+        // The instance `open -n` started: one running this exact executable
+        // that was not running before.
+        let pid = wait_for(Duration::from_secs(30), || {
+            fixture_pids(&executable).into_iter().find(|pid| !before.contains(pid))
+        })
+        .expect("the AppKit fixture did not appear as a running process");
+        let start = start_time(pid).expect("the AppKit fixture exited right after it started");
+        fs::write(fixture_record(), format!("{pid} {start}")).expect("record the fixture's pid");
+        Self {
+            pid,
+            start,
+            executable,
+        }
     }
 
     fn pid(&self) -> u32 {
@@ -210,33 +235,85 @@ impl FixtureApp {
     }
 
     fn is_alive(&self) -> bool {
-        running_fixture_pid() == Some(self.pid)
+        start_time(self.pid).as_deref() == Some(self.start.as_str())
+    }
+
+    /// The processes running this fixture's exact executable.
+    fn instances(&self) -> Vec<u32> {
+        fixture_pids(&self.executable)
     }
 }
 
 impl Drop for FixtureApp {
     fn drop(&mut self) {
-        kill_any_running_fixture();
+        stop_process(self.pid, &self.start);
+        let _ = fs::remove_file(fixture_record());
     }
 }
 
-fn running_fixture_pid() -> Option<u32> {
-    use ah_process_output::ReliableOutput;
-    let out = Command::new(SYSTEM_PGREP)
-        .args(["-f", "Fixture.app/Contents/MacOS/fixture"])
-        .reliable_output()
-        .ok()?;
-    String::from_utf8_lossy(&out.stdout).lines().next()?.trim().parse().ok()
+/// Where a launched fixture records `<pid> <start time>`, so a later run can
+/// stop one a killed run left behind (see [`stop_recorded_fixture`]).
+fn fixture_record() -> PathBuf {
+    fixture_build_dir().join("fixture.pid")
 }
 
-fn kill_any_running_fixture() {
+/// Stop the fixture instance the record names, if that PID still has the
+/// recorded start time (and so is still that instance), then forget it.
+fn stop_recorded_fixture() {
+    let record = fixture_record();
+    let Ok(text) = fs::read_to_string(&record) else {
+        return;
+    };
+    if let Some((pid, start)) = text.trim().split_once(' ') {
+        if let Ok(pid) = pid.parse::<u32>() {
+            stop_process(pid, start);
+        }
+    }
+    let _ = fs::remove_file(record);
+}
+
+/// `pid`'s start time as `ps -o lstart=` prints it, or `None` if it is not
+/// running.
+fn start_time(pid: u32) -> Option<String> {
     use ah_process_output::ReliableOutput;
-    let _ = Command::new(SYSTEM_PKILL)
-        .args(["-f", "Fixture.app/Contents/MacOS/fixture"])
-        .reliable_output();
-    let _ = wait_for(Duration::from_secs(10), || {
-        running_fixture_pid().is_none().then_some(())
-    });
+    let out = Command::new(SYSTEM_PS)
+        .args(["-o", "lstart=", "-p", &pid.to_string()])
+        .reliable_output()
+        .ok()?;
+    let start = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success() && !start.is_empty()).then_some(start)
+}
+
+/// The PIDs of the processes whose executable is exactly `executable`
+/// (`ps -o comm=` is the full path a process was executed from on macOS).
+/// Used to find the instance `open` started and to observe it, never to pick
+/// processes to kill.
+fn fixture_pids(executable: &Path) -> Vec<u32> {
+    use ah_process_output::ReliableOutput;
+    let Ok(out) = Command::new(SYSTEM_PS).args(["-axo", "pid=,comm="]).reliable_output() else {
+        return Vec::new();
+    };
+    let wanted = executable.to_string_lossy();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let (pid, command) = line.trim_start().split_once(' ')?;
+            (command.trim() == wanted).then(|| pid.parse().ok()).flatten()
+        })
+        .collect()
+}
+
+/// Stop `pid` (SIGTERM, then SIGKILL after 10 s) while it still has start
+/// time `start`: the process a test started, never a PID reused since.
+fn stop_process(pid: u32, start: &str) {
+    let ours = || start_time(pid).as_deref() == Some(start);
+    if !ours() {
+        return;
+    }
+    let _ = Command::new(SYSTEM_KILL).args(["-TERM", &pid.to_string()]).status();
+    if wait_for(Duration::from_secs(10), || (!ours()).then_some(())).is_none() && ours() {
+        let _ = Command::new(SYSTEM_KILL).args(["-KILL", &pid.to_string()]).status();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -934,8 +1011,8 @@ fn e2e_macos_current_user_driver_restart_recovers_cleanly() {
 
     // --- 7. and none of it rebuilt the fixture session ---
     assert_eq!(
-        running_fixture_pid(),
-        Some(fixture_pid),
+        fixture.instances(),
+        vec![fixture_pid],
         "the fixture application must be the same process throughout: recovery replaces \
          the automation server, not the desktop session it automates; {}",
         harness.failure_context()

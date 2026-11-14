@@ -1,0 +1,78 @@
+#+TITLE: access_point_account_selection fails "the startup probe ran" when the server's startup probe times out under load
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor @ a25cd9a76 (=agents=) with the VMP-M5 session-id change applied, on m3; mechanism reproduced at e515c4022
+  :area: crates/ah-cli/tests/access_point_account_selection.rs (each_account_gets_its_own_adapter_and_a_session_joins_its_accounts), crates/ah-core/src/acp_probing.rs (probe_agent_models_inner, INIT_TIMEOUT)
+  :END:
+
+* Observed
+
+  =each_account_gets_its_own_adapter_and_a_session_joins_its_accounts= failed
+  twice on m3 on 2026-11-13, in the VMP-M5 implementation agent's runs, with
+  load averages between 20 and 44, at the assertion whose message begins
+  "the startup probe ran", and passed in every other run. Those runs' full
+  output was not kept; this is the agent's report. The reproduction below
+  gives:
+
+  #+begin_example
+  panicked at crates/ah-cli/tests/access_point_account_selection.rs:535:5:
+  the startup probe ran: [Object {"anthropic_api_key": Null, … "pid": Number(22048), "auth_token": String("invented-access-token-alpha")}, Object {…
+  #+end_example
+
+  — every record is a session start (it carries an =auth_token=); none is
+  the probe's. In this review it passed 14 times out of
+  14, 7 on the unfixed =agents= tree and 7 with the change, at load
+  averages between 13 and 65; the failure did not recur on demand.
+
+* Cause (reproduced)
+
+  The test reads =probe_starts = world.starts().len()= once, right after the
+  access point's socket appears, and requires it to be at least 1. The
+  stand-in adapter writes a record only when it answers =session/new=. The
+  server's startup probe (=ah_core::acp_probing::probe_agent_models=) runs
+  before the server binds, but it gives the adapter 10 s to answer
+  =initialize= (=INIT_TIMEOUT=) and 20 s to answer =session/new=
+  (=SESSION_TIMEOUT=); on a timeout it logs a warning, returns no models and
+  the server starts anyway. The probe's adapter is a cold Python start.
+  When the host is loaded enough that it does not answer =initialize= within
+  10 s, the probe never sends =session/new=, no probe record is written, and
+  the assertion fails with exactly the message above.
+
+  Reproduced deterministically: with the stand-in's =initialize= branch
+  delayed 11 s for the account-less (probe) process only, the test fails
+  with "the startup probe ran: [...]" listing the three session starts
+  (=crates/ah-cli/tests/access_point_account_selection.rs=, one temporary
+  =time.sleep(11)=, not committed).
+
+  The VMP-M5 session-id change does not touch this path: the probe talks to
+  the adapter directly from =ah-core=, before the access point's message
+  router exists.
+
+* Expected
+
+  A test passes or fails on the behaviour it is about, not on host load.
+  =specs/ACP.md= § "Credentials" makes the startup probe the one exception
+  that runs an adapter without an account; the test checks that nothing
+  else started one. That check does not need the probe to have *completed*
+  within its timeouts, only to be told apart from the session starts.
+
+* Suggested direction
+
+  - Have the stand-in record each process when it starts (with its token,
+    if any), not when it answers =session/new=, so the probe's adapter is
+    counted whether or not the probe finished; the account-less records are
+    then the probe's, and the "nothing else started it" check stays exact.
+  - Or wait, with a deadline, for the server's log line that the probe
+    finished (or timed out) before reading =probe_starts=. This keeps the
+    record format but couples the test to a log line.
+
+  Do not raise the probe's timeouts for the test's sake: they bound a real
+  server's startup.
+
+* Related
+
+  - =specs/ACP.md= § "Credentials" (the startup probe exception, approved
+    2026-11-13).

@@ -41,6 +41,7 @@ pub mod direct_sessions;
 pub mod drafts;
 pub mod editor_support;
 pub mod email_oauth;
+pub mod email_outbound;
 pub mod email_relay;
 pub mod execution_profiles;
 pub mod executor_enrollment;

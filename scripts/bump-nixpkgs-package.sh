@@ -127,7 +127,18 @@ main() {
     { print }
   ' "$file" >"$tmp"
 
-  if cmp -s "$file" "$tmp"; then
+  # Compared in the shell, not with `cmp`: the self-hosted runner has no
+  # diffutils, and a missing `cmp` made this test fail, so a current package was
+  # reported as "bumped" and an empty pull request was opened and merged
+  # (2026-11-13, dispatch of nixpkgs-package-bump.yml). The trailing `x` keeps
+  # the final newline, which command substitution would otherwise strip.
+  if [ "$(
+    cat "$file"
+    printf x
+  )" = "$(
+    cat "$tmp"
+    printf x
+  )" ]; then
     echo "already ${version}"
     return 0
   fi

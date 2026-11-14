@@ -1,0 +1,68 @@
+#+TITLE: AgentHarborFS: setxattr / removexattr on a lower-only file fails ENOENT — no copy-up (despite the ensure_overlay_copy_up comment listing them)
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor =agents= tip =6f74ebe71bb= (release host built from it), AgentHarborFS. Found with a direct =agentharborfs-fuse-host --config= overlay mount while dogfooding (Linux). Platform-independent core code; fails at the mount root AND via branch paths.
+  :area: =crates/agentharborfs-core/src/vfs.rs=, =xattr_set= and =xattr_remove=.
+  :END:
+
+* Observed
+
+  Setting an extended attribute on a file that exists only in the overlay's
+  lower layer fails, at the mount root and through a branch path:
+
+  #+begin_example
+  $ setfattr -n user.test -v hi pristine.txt     # pristine.txt is lower-only
+  setfattr: pristine.txt: No such file or directory
+  #+end_example
+
+  Measured, same mount: setfattr on a pure-upper file (freshly created)
+  succeeds and getfattr returns the value; the backstore (zfs here) supports
+  user xattrs at the host level. Only the lower-only case fails, and with
+  ENOENT (a resolution failure), not ENOTSUP.
+
+* Root cause
+
+  =xattr_set= / =xattr_remove= do =resolve_path(pid, path)?= and then require
+  the node in the branch table (=nodes.get_mut(nscope, &node_id)=, else
+  =NotFound=). A not-yet-copied-up lower file has no node there, so they return
+  NotFound -> ENOENT. They never copy up — even though the
+  =ensure_overlay_copy_up= doc comment explicitly lists "setxattr /
+  removexattr" among its callers. The comment is aspirational; the functions
+  don't call it. Same copy-up omission as the chmod/chown fix (=287d30e217f=)
+  and the hard-link fix (=7cf2beaccea=).
+
+* Impact
+
+  =setfattr=, and any tool that sets/removes xattrs on workspace files
+  (Linux "chattr"-style metadata, SELinux/Smack labels where enabled, some
+  build tools and archivers restoring xattrs, =cp --preserve=xattr=,
+  =rsync -X=, =tar --xattrs= extraction over existing lower files) fail
+  "No such file or directory" against any pristine workspace file. Reached at
+  the mount root, so user-facing for a normal Linux FUSE managed session.
+
+* Expected
+
+  setxattr / removexattr on a lower-only file copy it up into the operated
+  branch and apply the change; the lower layer is untouched. removexattr of a
+  non-existent attribute reports ENODATA (no such attribute), never ENOENT.
+
+* Fix direction
+
+  =self.ensure_overlay_copy_up(pid, path)?= at the top of =xattr_set= and
+  =xattr_remove=, before the node resolution — restoring the behaviour the
+  doc comment already describes.
+
+* Test
+
+  =crates/agentharborfs-core/src/tests/branch_create_in_lower_dir.rs= —
+  =xattr_set_copies_up_a_lower_only_file=: setxattr =/src/lib.rs= (lower-only),
+  assert getxattr returns the value and the lower file is untouched. Red before
+  (ENOENT), green after.
+
+* Cross-references
+  - =287d30e217f= (chmod/chown copy-up), =7cf2beaccea= (hard-link copy-up),
+    =26793e5d1f0= (copy_file_range), =bbc5d280c4a= (dirent) — same family.
+  - Surfaced by a direct overlay FS-stress battery during dogfooding.

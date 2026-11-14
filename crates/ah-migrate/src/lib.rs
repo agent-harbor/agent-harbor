@@ -671,6 +671,15 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 /// * `email_agent_messages`: each sent message's `Message-ID`, thread and
 ///   owner.
 ///
+/// The first messages an agent sends to a new address and the addresses a
+/// bounce or complaint suppressed (Communication-Channels.md EML-AREQ2;
+/// migration `20261113000400_email_first_messages`), kept by the same server
+/// and no other:
+///
+/// * `email_outbound_messages`: each first message, waiting on or sent after
+///   its approval request.
+/// * `email_suppressions`: the addresses an organization no longer writes to.
+///
 /// The feed log itself, `workspace_feed_events`, has hosted writers and is
 /// converged separately (see [`WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES`]),
 /// as are the commit sweep's own tables (see
@@ -678,7 +687,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 28] = [
+const UNSERVED_TENANT_TABLES: [&str; 30] = [
     "agents",
     "runtimes",
     "operations",
@@ -707,6 +716,8 @@ const UNSERVED_TENANT_TABLES: [&str; 28] = [
     "recording_summaries",
     "manager_item_evaluations",
     "email_agent_messages",
+    "email_outbound_messages",
+    "email_suppressions",
 ];
 
 /// The workspace feed's commit sweep (Coordinator-Agent.md "What it is fed";
