@@ -614,6 +614,18 @@ session_deleted` to a registration, an append or a finalize;
      later daemon; a hub that predates it sends none, and that daemon keeps
      its copy of a session it has finished uploading.
 
+   _Amended 2026-11-14 when building it:_ a server can delete only what it
+   was given. The daemon deletes its copy only for a session it uploads to
+   the server asking (under any catalog entry of the same address), and
+   acknowledges a request naming any other session with nothing deleted;
+   otherwise any server in a machine's catalog could delete that machine's
+   sessions, including ones uploaded only elsewhere. Likewise only the hub's
+   own `410` with the code `session_deleted` deletes the copy: a bare `410`
+   (a proxy's, say) ends the upload as a refusal and deletes nothing. The
+   hub records a deletion for the origin before the session's row goes, and
+   forgets it if the row is not deleted after all, so an origin is never
+   told of a session the hub still holds.
+
    This replaces the earlier rule, under which the daemon kept its copy and
    only stopped uploading. The origin does not forward the deletion to the
    other servers it uploads the session to: it stops uploading a session it
