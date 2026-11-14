@@ -8,12 +8,14 @@
 //! the mock server, production server, and REST client implementations.
 
 pub mod account_limits;
+pub mod account_picker;
 pub mod approvals;
 pub mod bindings;
 pub mod channels;
 pub mod cross_agent_messaging;
 pub mod direct_sessions;
 pub mod domain;
+pub mod email_outbound;
 pub mod endpoint;
 pub mod error;
 pub mod execution_profiles;
@@ -44,6 +46,7 @@ pub mod workflow_graph;
 pub mod workflow_run;
 
 pub use account_limits::*;
+pub use account_picker::*;
 pub use ah_domain_types::{
     AcpLaunchCommand, AgentCatalog, AgentChoice, AgentMetadata, LogLevel, SessionPriority,
 };
@@ -53,6 +56,7 @@ pub use channels::*;
 pub use cross_agent_messaging::*;
 pub use direct_sessions::*;
 pub use domain::*;
+pub use email_outbound::*;
 pub use endpoint::*;
 pub use error::*;
 pub use execution_profiles::*;
@@ -459,6 +463,11 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             ApprovalAuditEntry,
             ApprovalOutcome,
             ApprovalDecisionRecord,
+            ApprovalCompletion,
+            ApprovalSurface,
+            SurfaceAction,
+            SurfaceField,
+            SurfaceActionResult,
             ApprovalDocument,
             ApprovalRequestLinks,
             ApprovalRequest,
@@ -487,6 +496,13 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             CapabilityGrantList,
             CapabilityGrantQuery,
             RevokeCapabilityGrant,
+            // First messages from agent mailboxes (EML-AREQ2)
+            SendFirstEmailRequest,
+            FirstEmailState,
+            SentEmailIds,
+            FirstEmailStatus,
+            EmailSuppressionView,
+            EmailSuppressionList,
             // Interactive login request types
             LoginStatus,
             CreateLoginRequest,
@@ -744,6 +760,13 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             account_limits::SoftCredentialSummary,
             account_limits::HardCredentialSummary,
             account_limits::AccountLimitsList,
+            account_picker::AccountPickerQuery,
+            account_picker::AccountPickerStrategy,
+            account_picker::AccountPickerHeadroom,
+            account_picker::AccountPickerDisabledReason,
+            account_picker::AccountPickerDisabled,
+            account_picker::AccountPickerAccount,
+            account_picker::AccountPickerItems,
             account_limits::AccountLimitWindowUpdated,
             account_limits::AccountCredentialsUpdated,
             account_limits::AccountLimitObservationsBatch,

@@ -3695,6 +3695,7 @@ impl AgentLaunch {
             .as_ref(),
             &session_id,
             self.common.account.as_deref(),
+            crate::agent::remote_llm_proxy::continued_native_session(agent, &self.extra_args),
         )
         .await?;
         let (llm_proxy, remote_usage) = match llm_proxy {

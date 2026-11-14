@@ -1568,7 +1568,18 @@ from, to }`. From this frame on, viewers draw the placeholder
    (`ah claude … -- --resume <id>`), and a launch that resumes the
    conversation it pins adds neither `--session-id` nor `--fork-session`:
    Claude Code continues the session under its own id, and the launch's
-   monitor bootstrap names that id. _Amendment (LU-M6 slice 2): the original
+   monitor bootstrap names that id. The new runner takes the session the
+   resume continues from that argv (`-- --resume <id>`, as the `ah claude`
+   launcher does) and has its recorder follow it (`--resume-native-session`):
+   its transcript exists before the new runner starts, so the session watcher
+   follows it only when told to (AHR-Event-Fusion, "Native Session Ownership
+   Invariant"), and while it follows no transcript the task ledger's classes
+   are unobservable (Session-Activity-States.md T0), so the resume of an
+   agent that writes nothing on resume would never be confirmed. Reading it
+   from the argv, not from a new hand-off field, serves a hand-off written by
+   the build before.
+   _Amendment (LU-M6, proposed 2026-11-13; it follows from rule T0 and
+   changes no behaviour a person sees)._ _Amendment (LU-M6 slice 2): the original
    text had the runner remove the identity flag from its own argv, which does
    not hold for the inner-launch shape. Approved by the manager agent-upgrades
    on 2026-11-10, under the operator's delegation._
@@ -1609,6 +1620,13 @@ from, to }`. From this frame on, viewers draw the placeholder
      names where the successor writes its generation manifest. `ah agent record --adopt
 <file>` applies them before it builds its monitor, so a flag the file
      carries needs no command line.
+   - **Its ledger** (operator decision, 2026-11-13). Before it takes a
+     transcript line of its own, the successor rebuilds Claude Code's task
+     ledger from the ledger projections its predecessors recorded in the
+     `.ahr` (Session-Activity-States.md T10). The ledger's classes are
+     unobservable until the rebuild is complete and the watcher follows the
+     resumed transcript (above), and they block the next checkpoint until
+     then.
 5. **Hand over the files.** The old runner flushes and closes the `.ahr`,
    writes its manifest's final state, and releases the session socket by
    closing its listener without unlinking the path (the

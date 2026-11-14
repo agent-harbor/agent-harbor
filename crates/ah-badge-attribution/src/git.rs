@@ -14,6 +14,12 @@
 //! digests. A commit's message is read only to be reduced to its private
 //! digest ([`commit_message_digest`]) and dropped; author names, branch names
 //! and file contents are never read into a returned value.
+//!
+//! The per-commit reads are batched: listing a range carries each commit's
+//! committer date, so commits committed before the session are dropped
+//! before anything else is read about them, and the commits kept are read in
+//! a constant number of Git processes however many there are
+//! ([`range_commits`], [`commits_created_since`]).
 
 use crate::identity::{
     RepoIdentity, canonicalize_remote, commit_message_digest, is_object_id, patch_id_digest,
@@ -23,7 +29,8 @@ use crate::paths::{
     is_commit_doc_path,
 };
 use ah_process_output::ReliableWaitWithOutput;
-use std::io::Write;
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -96,6 +103,12 @@ struct Output {
     stderr: String,
 }
 
+/// Run one Git command to completion, writing `stdin` (when given) to it.
+///
+/// The input is written by a helper thread while this thread reads the
+/// command's output: `diff-tree --stdin` and `log --stdin` print as they
+/// read, so writing a long input before reading could fill the stdout pipe
+/// and deadlock both sides.
 fn run(repo: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<Output, GitError> {
     let name = args.first().copied().unwrap_or_default().to_string();
     let mut command = command(repo);
@@ -108,18 +121,34 @@ fn run(repo: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<Output, GitEr
         source,
     };
     let mut child = ah_process_output::spawn(&mut command).map_err(io)?;
-    // rev-list reads all of stdin before it prints, so writing first cannot
-    // deadlock against a full stdout pipe. A write that fails (Git exited
-    // early) is reported only if Git says it succeeded: otherwise Git's own
-    // status and stderr say why, and either way the child is waited for.
-    let wrote = match (stdin, child.stdin.take()) {
-        (Some(input), Some(mut pipe)) => pipe.write_all(input),
-        _ => Ok(()),
-    };
-    // Not `Child::wait_with_output`, which reads stdout and stderr through
-    // poll(2) and panics when poll fails with EAGAIN, as it does while the
-    // kernel is short of memory: that aborted the `ah` wrapper (#679).
-    let output = child.reliable_wait_with_output().map_err(io)?;
+    let pipe = child.stdin.take();
+    let (output, wrote) = std::thread::scope(|scope| {
+        // A writer that cannot start drops the pipe, so Git sees its input
+        // end early; that is reported as the write's failure below, and Git
+        // is still waited for.
+        let writer = match (stdin, pipe) {
+            (Some(input), Some(mut pipe)) => Some(
+                std::thread::Builder::new()
+                    .name("ah-badge-git-stdin".to_string())
+                    .spawn_scoped(scope, move || pipe.write_all(input)),
+            ),
+            _ => None,
+        };
+        // Not `Child::wait_with_output`, which reads stdout and stderr
+        // through poll(2) and panics when poll fails with EAGAIN, as it does
+        // while the kernel is short of memory: that aborted the `ah` wrapper
+        // (#679).
+        let output = child.reliable_wait_with_output();
+        let wrote = match writer {
+            None => Ok(()),
+            Some(Err(error)) => Err(error),
+            Some(Ok(handle)) => join(handle),
+        };
+        (output, wrote)
+    });
+    let output = output.map_err(io)?;
+    // A write that fails (Git exited early) is reported only if Git says it
+    // succeeded: otherwise Git's own status and stderr say why.
     if output.status.success() {
         wrote.map_err(io)?;
     }
@@ -128,6 +157,13 @@ fn run(repo: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<Output, GitEr
         status: output.status,
         stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
     })
+}
+
+/// Join a helper thread that returns an I/O result; a panic is an error.
+fn join<T>(handle: std::thread::ScopedJoinHandle<'_, std::io::Result<T>>) -> std::io::Result<T> {
+    handle
+        .join()
+        .unwrap_or_else(|_| Err(std::io::Error::other("a git I/O thread panicked")))
 }
 
 /// Run a command that must succeed.
@@ -270,60 +306,154 @@ pub struct CommitStats {
 /// without `-m`/`-c`, and diffing it against its first parent would count
 /// every line the merged branch brought in — lines its own commits already
 /// count, or lines written outside the session.
+///
+/// This is [`range_commits`]'s per-commit reading applied to one commit; it
+/// runs the same batched passes (`commits_stats`).
 pub fn commit_stats(repo: &Path, sha: &str) -> Result<CommitStats, GitError> {
     if !is_object_id(sha) {
         return Err(GitError::Parse {
-            command: "show".into(),
+            command: "log".into(),
             detail: "not an object id".into(),
         });
     }
-    let header = checked(
+    commits_stats(repo, &[sha.to_string()])?.pop().ok_or_else(|| GitError::Parse {
+        command: "log".into(),
+        detail: "commit not printed".into(),
+    })
+}
+
+/// [`commit_stats`] for each of `shas` (valid, distinct object ids), in the
+/// order given, in a constant number of Git processes however many commits
+/// there are: one `git log` for the metadata and messages
+/// ([`commit_headers`]), and — for the commits that are not merges — one
+/// `git diff-tree --stdin --numstat` for the line counts ([`line_counts`])
+/// and one `git diff-tree --stdin -p` piped into one `git patch-id` for the
+/// patch ids ([`patch_ids`]).
+///
+/// A merge is given to neither `diff-tree`: it prints nothing for a merge
+/// (see [`commit_stats`]), so a merge's counts stay zero and it has no
+/// patch id, exactly as if it had been.
+fn commits_stats(repo: &Path, shas: &[String]) -> Result<Vec<CommitStats>, GitError> {
+    if shas.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut commits = commit_headers(repo, shas)?;
+    let changes: Vec<&str> = commits
+        .iter()
+        .filter(|commit| commit.parents.len() <= 1)
+        .map(|commit| commit.sha.as_str())
+        .collect();
+    if changes.is_empty() {
+        return Ok(commits);
+    }
+    let mut counts = line_counts(repo, &changes)?;
+    let mut ids = patch_ids(repo, &changes)?;
+    for commit in commits.iter_mut().filter(|commit| commit.parents.len() <= 1) {
+        if let Some(count) = counts.remove(&commit.sha) {
+            commit.lines_added = count.added;
+            commit.lines_removed = count.removed;
+            commit.doc_lines_delta = count.doc_delta;
+        }
+        commit.patch_id_sha256 = ids.remove(&commit.sha);
+    }
+    Ok(commits)
+}
+
+/// Every commit's id, parents, dates and message digest, in the order of
+/// `shas`, from one `git log --no-walk=unsorted --stdin -z` pass. Line
+/// counts and patch ids are left zero and `None`.
+///
+/// Each record is `%H NUL %P NUL %aI NUL %ct NUL %B` followed by the NUL
+/// `-z` terminates it with. Git refuses a NUL in a commit message
+/// (<https://git-scm.com/docs/git-commit-tree>), so the raw message (`%B`)
+/// cannot split a record; a record that does not parse is an error, not a
+/// guess. The message is reduced to its digest and dropped. `-z` replaces
+/// the newline a one-commit `git show` printed after `%B`; trailing newlines
+/// are not part of the canonical message ([`commit_message_digest`]), so
+/// the digest is the same.
+fn commit_headers(repo: &Path, shas: &[String]) -> Result<Vec<CommitStats>, GitError> {
+    let input: String = shas.iter().flat_map(|sha| [sha.as_str(), "\n"]).collect();
+    let listing = checked(
         repo,
         &[
-            "show",
-            "-s",
+            "log",
+            "--no-walk=unsorted",
+            "--stdin",
+            "-z",
             "--no-show-signature",
-            // The raw message (`%B`, subject and body) last, so the split
-            // below leaves whatever it holds in one field.
             "--format=%H%x00%P%x00%aI%x00%ct%x00%B",
-            sha,
             "--",
         ],
-        None,
+        Some(input.as_bytes()),
     )?;
-    let fields: Vec<&str> = header.splitn(5, '\0').collect();
-    let [id, parents, authored_at, committed_at, message] = fields.as_slice() else {
-        return Err(GitError::Parse {
-            command: "show".into(),
-            detail: format!("{} header fields", fields.len()),
-        });
+    let parse = |detail: &str| GitError::Parse {
+        command: "log".into(),
+        detail: detail.into(),
     };
-    let committed_at = committed_at.trim().parse::<i64>().map_err(|_| GitError::Parse {
-        command: "show".into(),
-        detail: "committer date".into(),
-    })?;
-    let parents: Vec<String> = parents.split_whitespace().map(str::to_string).collect();
-    let mut stats = CommitStats {
-        sha: id.trim().to_string(),
-        parents,
-        authored_at: authored_at.trim().to_string(),
-        committed_at,
-        lines_added: 0,
-        lines_removed: 0,
-        doc_lines_delta: 0,
-        patch_id_sha256: None,
-        message_digest_sha256: commit_message_digest(message),
+    let records = listing.strip_suffix('\0').unwrap_or(&listing);
+    let fields: Vec<&str> = if records.is_empty() {
+        Vec::new()
+    } else {
+        records.split('\0').collect()
     };
-    // A merge has no patch of its own (see above): no patch id, so the
-    // ledger never matches two merges by an empty change.
-    if stats.parents.len() <= 1 {
-        stats.patch_id_sha256 = patch_id(repo, sha)?;
+    if !fields.len().is_multiple_of(5) {
+        return Err(parse(&format!("{} header fields", fields.len())));
     }
+    let mut by_id = HashMap::with_capacity(shas.len());
+    for record in fields.chunks_exact(5) {
+        let [id, parents, authored_at, committed_at, message] = record else {
+            return Err(parse("header record"));
+        };
+        let id = id.trim();
+        if !is_object_id(id) {
+            return Err(parse("commit id"));
+        }
+        let committed_at =
+            committed_at.trim().parse::<i64>().map_err(|_| parse("committer date"))?;
+        by_id.insert(
+            id.to_string(),
+            CommitStats {
+                sha: id.to_string(),
+                parents: parents.split_whitespace().map(str::to_string).collect(),
+                authored_at: authored_at.trim().to_string(),
+                committed_at,
+                lines_added: 0,
+                lines_removed: 0,
+                doc_lines_delta: 0,
+                patch_id_sha256: None,
+                message_digest_sha256: commit_message_digest(message),
+            },
+        );
+    }
+    shas.iter()
+        .map(|sha| by_id.remove(sha).ok_or_else(|| parse("commit not printed")))
+        .collect()
+}
+
+/// One commit's `--numstat` totals.
+#[derive(Debug, Default)]
+struct LineCounts {
+    added: u64,
+    removed: u64,
+    doc_delta: i64,
+}
+
+/// The `--numstat` totals of each of `shas` (non-merge commits) that
+/// changes anything, from one `git diff-tree --stdin --numstat -z` pass
+/// (see [`commit_stats`] for what is counted). A commit that changes nothing
+/// prints nothing and is absent: zero lines.
+///
+/// With `--stdin`, `diff-tree` prints each commit's id as its own
+/// NUL-terminated field before that commit's records. A record always holds
+/// two tabs and an id field none, so the two cannot be confused; the paths
+/// of a rename follow its record as two more fields and are consumed with it.
+fn line_counts(repo: &Path, shas: &[&str]) -> Result<HashMap<String, LineCounts>, GitError> {
+    let input: String = shas.iter().flat_map(|sha| [*sha, "\n"]).collect();
     let numstat = checked(
         repo,
         &[
             "diff-tree",
-            "--no-commit-id",
+            "--stdin",
             "--no-ext-diff",
             "--no-textconv",
             "--ignore-submodules=all",
@@ -332,27 +462,36 @@ pub fn commit_stats(repo: &Path, sha: &str) -> Result<CommitStats, GitError> {
             "--root",
             "--numstat",
             "-z",
-            sha,
             "--",
         ],
-        None,
+        Some(input.as_bytes()),
     )?;
-    let mut records = numstat.split('\0').filter(|part| !part.is_empty());
-    while let Some(record) = records.next() {
-        let mut columns = record.splitn(3, '\t');
+    let parse = |detail: &str| GitError::Parse {
+        command: "diff-tree".into(),
+        detail: detail.into(),
+    };
+    let requested: HashSet<&str> = shas.iter().copied().collect();
+    let mut counts: HashMap<String, LineCounts> = HashMap::new();
+    let mut current: Option<&str> = None;
+    let mut fields = numstat.split('\0').filter(|part| !part.is_empty());
+    while let Some(field) = fields.next() {
+        let mut columns = field.splitn(3, '\t');
         let (Some(added), Some(removed), Some(path)) =
             (columns.next(), columns.next(), columns.next())
         else {
-            return Err(GitError::Parse {
-                command: "diff-tree".into(),
-                detail: "numstat record".into(),
-            });
+            // No tabs: the id of the commit whose records follow.
+            if !requested.contains(field) {
+                return Err(parse("numstat record"));
+            }
+            current = Some(field);
+            continue;
         };
+        let commit = current.ok_or_else(|| parse("numstat record before a commit id"))?;
         // A rename prints an empty path, then the old and new paths as
         // separate NUL-terminated fields (`git diff --numstat -z`).
         let path = if path.is_empty() {
-            let _old = records.next();
-            records.next().unwrap_or_default()
+            let _old = fields.next();
+            fields.next().unwrap_or_default()
         } else {
             path
         };
@@ -360,15 +499,16 @@ pub fn commit_stats(repo: &Path, sha: &str) -> Result<CommitStats, GitError> {
             // `-` / `-`: a binary file, excluded from line counts.
             continue;
         };
-        stats.lines_added = stats.lines_added.saturating_add(added);
-        stats.lines_removed = stats.lines_removed.saturating_add(removed);
+        let count = counts.entry(commit.to_string()).or_default();
+        count.added = count.added.saturating_add(added);
+        count.removed = count.removed.saturating_add(removed);
         if is_commit_doc_path(path) {
             let delta = i64::try_from(added).unwrap_or(i64::MAX)
                 - i64::try_from(removed).unwrap_or(i64::MAX);
-            stats.doc_lines_delta = stats.doc_lines_delta.saturating_add(delta);
+            count.doc_delta = count.doc_delta.saturating_add(delta);
         }
     }
-    Ok(stats)
+    Ok(counts)
 }
 
 /// The blinded patch id of a non-merge commit's change:
@@ -389,11 +529,39 @@ pub fn patch_id(repo: &Path, sha: &str) -> Result<Option<String>, GitError> {
             detail: "not an object id".into(),
         });
     }
-    let patch = checked(
-        repo,
-        &[
+    Ok(patch_ids(repo, &[sha])?.remove(sha))
+}
+
+/// [`patch_id`] for each of `shas` (distinct object ids), keyed by commit
+/// id; a commit that changes nothing (or a merge) is absent. Two processes
+/// however many commits there are: `git diff-tree --stdin -p` writes every
+/// commit's patch, each preceded by a line holding only its commit id, and
+/// `git patch-id --stable` reads that stream and prints one
+/// `<patch id> <commit id>` line per patch — the stream `patch-id` is
+/// documented to take (<https://git-scm.com/docs/git-patch-id>).
+///
+/// The patches are relayed from one process to the other through this one
+/// ([`relay_patches`]) rather than piped directly, so the relay sees which
+/// commits printed a non-blank patch, and a patch Git printed but
+/// `patch-id` gave no id for is an error rather than a silent `None`. The
+/// relay copies the patch bytes unchanged: `patch-id` hashes exactly the
+/// bytes Git wrote, so a patch of non-UTF-8 text (a Latin-1 source file,
+/// say) gets the id `git patch-id --stable` gives the commit, as
+/// `specs/Public-Telemetry-Badges.md` § "Session-Level Git & PR Attribution
+/// in `.ahr` Recordings", item 4, requires. (Ids recorded before 2026-11-14
+/// came from a lossily converted patch for such commits; see
+/// `issues/2026-11-13-badge-patch-ids-of-non-utf-8-patches-are-computed-from-a-lossily-converted-patch.org`.)
+/// Patches stream through and are never held whole.
+fn patch_ids(repo: &Path, shas: &[&str]) -> Result<HashMap<String, String>, GitError> {
+    let io = |command: &str| {
+        let command = command.to_string();
+        move |source| GitError::Io { command, source }
+    };
+    let mut diff_command = command(repo);
+    diff_command
+        .args([
             "diff-tree",
-            "--no-commit-id",
+            "--stdin",
             "--no-ext-diff",
             "--no-textconv",
             "--no-color",
@@ -402,24 +570,169 @@ pub fn patch_id(repo: &Path, sha: &str) -> Result<Option<String>, GitError> {
             "-M",
             "--root",
             "-p",
-            sha,
             "--",
-        ],
-        None,
-    )?;
-    if patch.trim().is_empty() {
-        return Ok(None);
-    }
-    // `patch-id` prints one short `<patch id> <commit id>` line once its
-    // input ends, so writing the whole patch first cannot deadlock.
-    let printed = checked(repo, &["patch-id", "--stable"], Some(patch.as_bytes()))?;
-    let Some(id) = printed.split_whitespace().next().filter(|id| is_object_id(id)) else {
-        return Err(GitError::Parse {
-            command: "patch-id".into(),
-            detail: "no patch id printed".into(),
-        });
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut id_command = command(repo);
+    id_command
+        .args(["patch-id", "--stable"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut diff = ah_process_output::spawn(&mut diff_command).map_err(io("diff-tree"))?;
+    let mut ids = match ah_process_output::spawn(&mut id_command) {
+        Ok(child) => child,
+        Err(source) => {
+            let _ = diff.kill();
+            let _ = diff.wait();
+            return Err(io("patch-id")(source));
+        }
     };
-    Ok(Some(patch_id_digest(id)))
+    let input: String = shas.iter().flat_map(|sha| [*sha, "\n"]).collect();
+    let requested: HashSet<&str> = shas.iter().copied().collect();
+    let (diff_in, diff_out, diff_err) = (diff.stdin.take(), diff.stdout.take(), diff.stderr.take());
+    let ids_in = ids.stdin.take();
+    // Each pipe has its own thread, so none can fill while another is being
+    // written. A thread that cannot start drops the pipes it was given, which
+    // ends both processes (end of input, or a closed output), so every wait
+    // below still returns; the start failure is then reported.
+    let (wrote, relayed, diff_stderr, printed) = std::thread::scope(|scope| {
+        let thread = |name: &str| std::thread::Builder::new().name(name.to_string());
+        let requested = &requested;
+        let writer = thread("ah-badge-git-stdin").spawn_scoped(scope, move || match diff_in {
+            Some(mut pipe) => pipe.write_all(input.as_bytes()),
+            None => Err(std::io::Error::other("diff-tree has no stdin")),
+        });
+        let relay = thread("ah-badge-git-relay")
+            .spawn_scoped(scope, move || relay_patches(diff_out, ids_in, requested));
+        let errors = thread("ah-badge-git-stderr").spawn_scoped(scope, move || {
+            let mut stderr = Vec::new();
+            if let Some(mut pipe) = diff_err {
+                pipe.read_to_end(&mut stderr)?;
+            }
+            Ok(stderr)
+        });
+        let printed = ids.reliable_wait_with_output();
+        (
+            writer.and_then(join),
+            relay.and_then(join),
+            errors.and_then(join),
+            printed,
+        )
+    });
+    let diff_status = diff.wait().map_err(io("diff-tree"))?;
+    let printed = printed.map_err(io("patch-id"))?;
+    if !diff_status.success() {
+        return Err(GitError::Failed {
+            command: "diff-tree".into(),
+            status: diff_status.to_string(),
+            stderr: diff_stderr
+                .map(|stderr| String::from_utf8_lossy(&stderr).trim().to_string())
+                .unwrap_or_default(),
+        });
+    }
+    if !printed.status.success() {
+        return Err(GitError::Failed {
+            command: "patch-id".into(),
+            status: printed.status.to_string(),
+            stderr: String::from_utf8_lossy(&printed.stderr).trim().to_string(),
+        });
+    }
+    wrote.map_err(io("diff-tree"))?;
+    diff_stderr.map_err(io("diff-tree"))?;
+    let with_patch = relayed.map_err(io("patch-id"))?;
+    let parse = |detail: &str| GitError::Parse {
+        command: "patch-id".into(),
+        detail: detail.into(),
+    };
+    let mut printed_ids = HashMap::new();
+    for line in String::from_utf8_lossy(&printed.stdout).lines() {
+        let mut columns = line.split_whitespace();
+        let (Some(id), Some(commit)) = (columns.next(), columns.next()) else {
+            continue;
+        };
+        if !is_object_id(id) || !is_object_id(commit) {
+            return Err(parse("unexpected output line"));
+        }
+        printed_ids.insert(commit.to_string(), patch_id_digest(id));
+    }
+    with_patch
+        .into_iter()
+        .map(|commit| {
+            let id = printed_ids.remove(&commit).ok_or_else(|| parse("no patch id printed"))?;
+            Ok((commit, id))
+        })
+        .collect()
+}
+
+/// Copy `diff-tree --stdin -p` output from `source` to `patch-id`'s `sink`
+/// byte for byte (no text conversion; see [`patch_ids`]), and return the
+/// commits whose patch holds a non-blank line (one holding anything but
+/// ASCII whitespace). A line that is exactly one of `requested`, without its
+/// newline, starts that commit's patch: no patch line can be one, as every
+/// patch line starts with a marker (`diff`, `index`, `@@`, ` `, `+`, `-`,
+/// …). The comparison is on bytes, so a patch line that is not UTF-8 is
+/// simply not a commit line.
+fn relay_patches(
+    source: Option<std::process::ChildStdout>,
+    sink: Option<std::process::ChildStdin>,
+    requested: &HashSet<&str>,
+) -> std::io::Result<HashSet<String>> {
+    let (Some(source), Some(sink)) = (source, sink) else {
+        return Err(std::io::Error::other("a patch pipe is missing"));
+    };
+    let mut source = BufReader::new(source);
+    let mut sink = BufWriter::new(sink);
+    let mut line = Vec::new();
+    let mut current: Option<&str> = None;
+    let mut with_patch = HashSet::new();
+    loop {
+        line.clear();
+        if source.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        let bare = line.strip_suffix(b"\n").unwrap_or(&line);
+        // A requested id is ASCII, so a line equal to it as bytes is valid
+        // UTF-8; checking that first keeps the lookup hashed.
+        let commit = std::str::from_utf8(bare).ok().and_then(|bare| requested.get(bare).copied());
+        if let Some(commit) = commit {
+            current = Some(commit);
+        } else if !line.iter().all(u8::is_ascii_whitespace) {
+            if let Some(commit) = current {
+                with_patch.insert(commit.to_string());
+            }
+        }
+        sink.write_all(&line)?;
+    }
+    // Flushing and dropping the pipe is `patch-id`'s end of input.
+    sink.flush()?;
+    Ok(with_patch)
+}
+
+/// Parse `git rev-list --format=%H %ct` output: each commit's id and
+/// committer date (Unix seconds), in Git's order. `rev-list` precedes each
+/// formatted line with a `commit <id>` line, which is skipped.
+fn dated_listing(listing: &str) -> Result<Vec<(String, i64)>, GitError> {
+    let parse = |detail: &str| GitError::Parse {
+        command: "rev-list".into(),
+        detail: detail.into(),
+    };
+    let mut commits = Vec::new();
+    for line in listing.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with("commit ") {
+            continue;
+        }
+        let (sha, committed_at) = line.split_once(' ').ok_or_else(|| parse("listing line"))?;
+        if !is_object_id(sha) {
+            return Err(parse("commit id"));
+        }
+        let committed_at =
+            committed_at.trim().parse::<i64>().map_err(|_| parse("committer date"))?;
+        commits.push((sha.to_string(), committed_at));
+    }
+    Ok(commits)
 }
 
 /// The commits reachable from `include` and from none of `exclude`, oldest
@@ -433,6 +746,18 @@ pub fn patch_id(repo: &Path, sha: &str) -> Result<Option<String>, GitError> {
 /// started — on any branch, tag or remote-tracking ref — is ever attributed;
 /// `since` additionally drops commits another party created before the
 /// session started and the session merely fetched.
+///
+/// The listing carries each commit's committer date, so the commits
+/// `since` drops are dropped before anything else is read about them: a
+/// session that fetched and merged a busy upstream reads its own commits,
+/// not the hundreds it merged in. The bound applies to the listing, before
+/// the date filter, as it always has: the newest
+/// [`MAX_ATTRIBUTED_COMMITS`] commits of the range, of which those
+/// committed since the start. (`git rev-list --since` is not used: it stops
+/// walking a line of history at its first older commit instead of filtering,
+/// so a commit with a skewed older date would hide the session's commits
+/// behind it.) The commits kept are then read in a constant number of Git
+/// processes (`commits_stats`).
 pub fn range_commits(
     repo: &Path,
     include: &str,
@@ -451,18 +776,16 @@ pub fn range_commits(
     let max_count = format!("--max-count={MAX_ATTRIBUTED_COMMITS}");
     let listing = checked(
         repo,
-        &["rev-list", &max_count, "--stdin"],
+        &["rev-list", &max_count, "--format=%H %ct", "--stdin"],
         Some(input.as_bytes()),
     )?;
-    let mut commits = Vec::new();
-    for sha in listing.lines().map(str::trim).filter(|sha| is_object_id(sha)) {
-        let stats = commit_stats(repo, sha)?;
-        if since.is_none_or(|since| stats.committed_at >= since) {
-            commits.push(stats);
-        }
-    }
-    commits.reverse();
-    Ok(commits)
+    let mut kept: Vec<String> = dated_listing(&listing)?
+        .into_iter()
+        .filter(|(_, committed_at)| since.is_none_or(|since| *committed_at >= since))
+        .map(|(sha, _)| sha)
+        .collect();
+    kept.reverse();
+    commits_stats(repo, &kept)
 }
 
 /// The commits a single traced Git command created: `HEAD`'s first-parent
@@ -470,26 +793,38 @@ pub fn range_commits(
 /// command's start, Unix seconds), oldest first. A command that created no
 /// commit (a fast-forward `git merge`, a failed `git commit`) yields none:
 /// the commits `HEAD` moved onto were committed before the command ran.
+///
+/// The walk itself stops there: `git rev-list --first-parent
+/// --max-age=<since>` stops a line of history at its first commit committed
+/// before `since` (unlike a filter, it does not look past it), which on a
+/// first-parent chain is exactly this cut. So a traced command lists only
+/// the commits it may have created, not [`MAX_ATTRIBUTED_COMMITS`] of the
+/// branch's history; the dates are checked again here, so the result does
+/// not depend on that Git behaviour. The commits are then read in a constant
+/// number of Git processes (`commits_stats`).
 pub fn commits_created_since(repo: &Path, since: i64) -> Result<Vec<CommitStats>, GitError> {
     let Some(head) = head(repo) else {
         return Ok(Vec::new());
     };
     let max_count = format!("--max-count={MAX_ATTRIBUTED_COMMITS}");
-    let listing = checked(
-        repo,
-        &["rev-list", "--first-parent", &max_count, &head, "--"],
-        None,
-    )?;
-    let mut commits = Vec::new();
-    for sha in listing.lines().map(str::trim).filter(|sha| is_object_id(sha)) {
-        let stats = commit_stats(repo, sha)?;
-        if stats.committed_at < since {
+    let max_age = format!("--max-age={since}");
+    let mut args = vec!["rev-list", "--first-parent", &max_count, "--format=%H %ct"];
+    // Git's commit dates are never negative, so a bound at or below zero
+    // cuts nothing (and `-1` would mean "no bound" to Git anyway).
+    if since > 0 {
+        args.push(&max_age);
+    }
+    args.extend([head.as_str(), "--"]);
+    let listing = checked(repo, &args, None)?;
+    let mut created = Vec::new();
+    for (sha, committed_at) in dated_listing(&listing)? {
+        if committed_at < since {
             break;
         }
-        commits.push(stats);
+        created.push(sha);
     }
-    commits.reverse();
-    Ok(commits)
+    created.reverse();
+    commits_stats(repo, &created)
 }
 
 /// A repository's tracked size at one tree.

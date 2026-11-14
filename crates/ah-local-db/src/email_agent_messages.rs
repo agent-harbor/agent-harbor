@@ -210,4 +210,41 @@ impl EmailAgentMessages {
         }
         Ok(None)
     }
+
+    /// Whether the organization `org_id` ever sent a message to `address`
+    /// (any of its mailboxes, any `To` recipient). A bounce or a complaint
+    /// naming an address the organization never wrote to is not about this
+    /// organization's mail and must not suppress anything.
+    pub async fn sent_to(
+        conn: &mut sqlx::AnyConnection,
+        org_id: &str,
+        address: &str,
+    ) -> crate::Result<bool> {
+        let wanted = crate::email_suppressions::normalize_address(address);
+        if wanted.is_empty() {
+            return Ok(false);
+        }
+        // `recipients` is a comma-separated list: narrow with LIKE (the
+        // address's `%`, `_` and `\` escaped), then compare each element.
+        let pattern = format!(
+            "%{}%",
+            wanted.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+        );
+        let sql = portable_conn(
+            conn,
+            "SELECT recipients FROM email_agent_messages \
+             WHERE org_id = ? AND lower(recipients) LIKE ? ESCAPE '\\'",
+        );
+        let rows = sqlx::query(&sql).bind(org_id).bind(pattern).fetch_all(&mut *conn).await?;
+        for row in rows {
+            let recipients: String = row.try_get("recipients")?;
+            if recipients
+                .split(',')
+                .any(|recipient| crate::email_suppressions::normalize_address(recipient) == wanted)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }

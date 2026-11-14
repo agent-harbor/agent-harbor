@@ -10,7 +10,9 @@
 //! Three parts:
 //!
 //! 1. **[`AgentThreads`]** records every message an agent sends from an agent
-//!    mailbox (its `Message-ID`, thread and owner, in `email_agent_messages`)
+//!    mailbox (its `Message-ID`, thread and owner, in `email_agent_messages`),
+//!    refuses a send to an address a bounce or complaint suppressed
+//!    (EML-AREQ2; [`AgentSendError::Suppressed`]),
 //!    and matches an inbound message to a recorded one by its `In-Reply-To`
 //!    and `References` headers
 //!    (<https://www.rfc-editor.org/rfc/rfc5322#section-3.6.4>). A reply is
@@ -35,13 +37,17 @@ use ah_bot_manager::adapters::email::client::DkimResult;
 use ah_bot_manager::adapters::email::events::ParsedEmailEvent;
 use ah_bot_manager::adapters::email::mime::ParsedEmail;
 use ah_bot_manager::adapters::email::smtp::build_reply;
-use ah_bot_manager::{ChatOrgInstall, EmailApiClient, OutboundEmail};
+use ah_bot_manager::{
+    ChatOrgInstall, EmailApiClient, EmailBounceInfo, EmailBounceKind, EmailDkimResult,
+    OutboundEmail,
+};
 use ah_core::channel_registry::ChannelRegistration;
 use ah_core::communication::{ConversationContext, InboundMessage};
 use ah_local_db::{
     ChannelMessageDirection, ChannelMessageFilter, ChannelMessageRecord, ChannelMessageStore,
-    Database, EmailAgentMessages, EmailThreadOwner, EmailThreadOwnerKind, NewAgentMessage,
-    StoredAgentMessage, StoredDispatch, TenantContext, TenantId,
+    Database, EmailAgentMessages, EmailSuppressions, EmailThreadOwner, EmailThreadOwnerKind,
+    NewAgentMessage, StoredAgentMessage, StoredDispatch, Suppression, SuppressionReason,
+    TenantContext, TenantId,
 };
 use tracing::{debug, warn};
 
@@ -89,6 +95,53 @@ pub struct SentAgentMessage {
     /// The row recording the message's text in the thread's transcript
     /// (`channel_messages`, in the conversation of the thread).
     pub transcript_id: i64,
+}
+
+/// Why [`AgentThreads::send`] did not (or only partly) succeed. Carried in the
+/// returned [`anyhow::Error`]; recover it with `downcast_ref`.
+#[derive(Debug, thiserror::Error)]
+pub enum AgentSendError {
+    /// A recipient is suppressed after a hard bounce or a complaint
+    /// (EML-AREQ2). Nothing reached the network: the check precedes the SMTP
+    /// conversation.
+    #[error("{address} is suppressed ({reason}); nothing was sent")]
+    Suppressed {
+        /// The suppressed recipient.
+        address: String,
+        /// `hard_bounce` or `complaint`.
+        reason: &'static str,
+    },
+    /// The mail client refused or failed the send: the message did not leave,
+    /// so it may be sent again.
+    #[error("send_message: {0}")]
+    NotSent(String),
+    /// The message left as `message_id` but recording it failed: it must not
+    /// be sent again.
+    #[error("the message left as <{message_id}> but could not be recorded: {error}")]
+    NotRecorded {
+        /// The `Message-ID` it left with.
+        message_id: String,
+        /// Why recording failed.
+        error: String,
+    },
+}
+
+/// What learning of a bounce or complaint did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BounceOutcome {
+    /// The address is now suppressed for the organization.
+    Suppressed(Suppression),
+    /// A soft bounce (RFC 3463 class 4): the address stays usable.
+    Soft,
+    /// The report names no address.
+    NoRecipient,
+    /// The report does not name a message this mailbox sent to the address
+    /// (it names none, an unknown one, or one sent to someone else); it proves
+    /// nothing about the organization's mail and suppresses nothing.
+    NotOurs,
+    /// The report failed DKIM verification (RFC 6376): it is not the
+    /// reporting MTA's and suppresses nothing.
+    Unauthenticated,
 }
 
 /// The messages agents sent from their mailboxes, and the threads they
@@ -218,13 +271,115 @@ impl AgentThreads {
         Ok(found.as_ref().map(AgentThread::of))
     }
 
+    /// The suppression of `address` for the organization of `install`, when
+    /// there is one.
+    pub async fn suppression(
+        &self,
+        install: &ChatOrgInstall,
+        address: &str,
+    ) -> anyhow::Result<Option<Suppression>> {
+        let mut tx = self.db.begin_tenant_tx(&install.org_id).await?;
+        let found = EmailSuppressions::find(tx.as_mut(), &install.org_id, address).await?;
+        tx.commit().await?;
+        Ok(found)
+    }
+
+    /// Learn from a bounce or complaint that arrived at the mailbox
+    /// `install`: a hard bounce (RFC 3464 status 5.x.x,
+    /// <https://www.rfc-editor.org/rfc/rfc3464>) or an abuse complaint
+    /// (RFC 5965, <https://www.rfc-editor.org/rfc/rfc5965>) suppresses the
+    /// failed address for the organization; a soft bounce (status 4.x.x, a
+    /// persistent transient failure,
+    /// <https://www.rfc-editor.org/rfc/rfc3463#section-3.2>) does not.
+    ///
+    /// Anyone can mail the mailbox a report that names an address, and an
+    /// MTA's report carries no signature the mailbox can verify, so a report
+    /// suppresses an address only when (1) its DKIM signature did not fail and
+    /// (2) it names the original `Message-ID` of a message this mailbox sent to
+    /// that address (RFC 3464 returns the original's headers, RFC 5965 its
+    /// identity). The recorded `Message-ID` is the capability: it is known to
+    /// the message's recipients, not to a stranger who only knows the address.
+    /// What remains: a co-recipient of the same message can forge a report for
+    /// another recipient; the effect is one suppression that a person lists
+    /// and lifts.
+    pub async fn learn_from_bounce(
+        &self,
+        install: &ChatOrgInstall,
+        bounce: &EmailBounceInfo,
+        dkim: EmailDkimResult,
+    ) -> anyhow::Result<BounceOutcome> {
+        // The report is not trusted when its signature failed. An MTA's report
+        // is normally unsigned (`None`/`Neutral`), so that is no proof either:
+        // what proves it is about the organization's mail is below.
+        if dkim == EmailDkimResult::Fail {
+            return Ok(BounceOutcome::Unauthenticated);
+        }
+        if bounce.kind == EmailBounceKind::Soft {
+            return Ok(BounceOutcome::Soft);
+        }
+        let address = ah_local_db::normalize_address(&bounce.failed_recipient);
+        if address.is_empty() {
+            return Ok(BounceOutcome::NoRecipient);
+        }
+        let mut tx = self.db.begin_tenant_tx(&install.org_id).await?;
+        // A report must name the original message, and that message must be
+        // one this mailbox sent to the address. The Message-ID is assigned by
+        // the send and seen only by the message's recipients and the MTAs that
+        // carry it, so a stranger who merely knows the address (it appears in
+        // every thread's headers) cannot forge a report that suppresses it. A
+        // report that names no message cannot be tied to the organization's
+        // mail and suppresses nothing, even for an address it wrote to.
+        let wrote_to_it = if bounce.original_message_id.is_empty() {
+            false
+        } else {
+            EmailAgentMessages::get(
+                tx.as_mut(),
+                &install.org_id,
+                &install.channel_id,
+                &bounce.original_message_id,
+            )
+            .await?
+            .is_some_and(|sent| {
+                sent.recipients
+                    .split(',')
+                    .any(|recipient| ah_local_db::normalize_address(recipient) == address)
+            })
+        };
+        if !wrote_to_it {
+            tx.commit().await?;
+            return Ok(BounceOutcome::NotOurs);
+        }
+        // A DSN's status code is never empty (the parser needs it); a
+        // complaint has none.
+        let reason = if bounce.code.is_empty() {
+            SuppressionReason::Complaint
+        } else {
+            SuppressionReason::HardBounce
+        };
+        let suppression = EmailSuppressions::suppress(
+            tx.as_mut(),
+            &install.org_id,
+            &address,
+            reason,
+            &bounce.code,
+            &install.channel_id,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(BounceOutcome::Suppressed(suppression))
+    }
+
     /// Send `mail` from the agent mailbox `install` through `client` and
     /// record it with its `Message-ID`, thread and `owner`. This is the one
-    /// way an agent's message leaves a mailbox, so every one is recorded.
+    /// way an agent's message leaves a mailbox, so every one is recorded and
+    /// every one is checked against the organization's suppressions first.
     ///
-    /// The message is recorded after it is sent, because the `Message-ID` is
-    /// assigned by the send. A failure to record is returned, with the
-    /// message already out: the caller must not send it again.
+    /// A recipient (`To` or `Cc`) that a bounce or complaint suppressed makes
+    /// the send fail with [`AgentSendError::Suppressed`] before any network
+    /// traffic. The message is recorded after it is sent, because the
+    /// `Message-ID` is assigned by the send. A failure to record is returned as
+    /// [`AgentSendError::NotRecorded`], with the message already out: the
+    /// caller must not send it again.
     pub async fn send(
         &self,
         install: &ChatOrgInstall,
@@ -232,11 +387,39 @@ impl AgentThreads {
         owner: &EmailThreadOwner,
         mail: OutboundEmail,
     ) -> anyhow::Result<SentAgentMessage> {
+        for recipient in mail.to.iter().chain(mail.cc.iter()) {
+            if let Some(suppressed) = self.suppression(install, recipient).await? {
+                return Err(AgentSendError::Suppressed {
+                    address: suppressed.address,
+                    reason: suppressed.reason.as_str(),
+                }
+                .into());
+            }
+        }
         let message_id = client
             .send_message(&install_to_org(install), mail.clone())
             .await
-            .map_err(|error| anyhow::anyhow!("send_message: {error}"))?;
-        let sent = self.record_sent(install, &message_id, &mail, owner).await?;
+            .map_err(|error| AgentSendError::NotSent(error.to_string()))?;
+        let recorded = self.record_message(install, &message_id, &mail, owner).await;
+        recorded.map_err(|error| {
+            AgentSendError::NotRecorded {
+                message_id: message_id.clone(),
+                error: error.to_string(),
+            }
+            .into()
+        })
+    }
+
+    /// Record the message `message_id` that `mail` left as, and its text in the
+    /// thread's transcript.
+    async fn record_message(
+        &self,
+        install: &ChatOrgInstall,
+        message_id: &str,
+        mail: &OutboundEmail,
+        owner: &EmailThreadOwner,
+    ) -> anyhow::Result<SentAgentMessage> {
+        let sent = self.record_sent(install, message_id, mail, owner).await?;
         // The text joins the thread's transcript, so a task started for a
         // reply the owning session cannot receive carries the whole thread.
         let tenant = tenant_of(&install.org_id)?;
@@ -301,6 +484,7 @@ fn threading_stub(from: &str, message_id: &str, thread_id: &str, subject: &str) 
         text_body: String::new(),
         html_body: None,
         date: String::new(),
+        report_text: String::new(),
     }
 }
 
@@ -408,8 +592,26 @@ impl ReplySink for EmailReplySink {
         // Sent first: a reply the network refused is not recorded, and the
         // dispatch stays undelivered for the next pass. The send also records
         // the reply in the thread's transcript; that row is the receipt.
-        let sent = self.threads.send(&install, &client, &owner, mail).await?;
-        Ok(Some(sent.transcript_id))
+        match self.threads.send(&install, &client, &owner, mail).await {
+            Ok(sent) => Ok(Some(sent.transcript_id)),
+            // A suppressed address is a final answer, not a failure to retry:
+            // settle the dispatch with no receipt instead of re-sending (and
+            // re-refusing) it on every pass.
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<AgentSendError>(),
+                    Some(AgentSendError::Suppressed { .. })
+                ) =>
+            {
+                warn!(
+                    dispatch = %dispatch.dispatch_id,
+                    %error,
+                    "email reply not sent: the recipient is suppressed"
+                );
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
     }
 }
 

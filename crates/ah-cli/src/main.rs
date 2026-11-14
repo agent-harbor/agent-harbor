@@ -249,6 +249,15 @@ fn main() -> Result<()> {
             let _ = writeln!(std::io::stderr(), "Error: {error}");
             std::process::exit(exit.code);
         }
+        // `ah sandbox` whose command failed exits with the command's status
+        // (`specs/CLI/sandbox.md` § Exit Codes). The launch has cleaned up
+        // (private temporary directory, drain endpoints, workspace) before
+        // returning, and the runtime is gone, so exiting here skips nothing.
+        if let Some(failed) = error.downcast_ref::<ah_cli::sandbox::SandboxCommandFailed>() {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "Error: {error:?}");
+            std::process::exit(failed.exit_code());
+        }
         if error.downcast_ref::<ah_cli::daemon::runtime::DaemonAlreadyRunning>().is_some() {
             use std::io::Write as _;
             let _ = writeln!(std::io::stderr(), "Error: {error:?}");
@@ -929,6 +938,15 @@ async fn run() -> Result<()> {
                 args.clone().run(config_result.config.research.as_ref()).await
             }
             AgentCommands::Audit(args) => ah_cli::agent::audit::execute(args.clone()).await,
+            AgentCommands::SendEmail(args) => {
+                // Sent = 0; nothing sent (rejected, expired, withdrawn,
+                // suppressed) = 2 with the reason printed; any failure = 1.
+                let status = ah_cli::agent::send_email::execute(args.clone()).await?;
+                if status == 0 {
+                    return Ok(());
+                }
+                std::process::exit(status);
+            }
             AgentCommands::RequestSudo(args) => {
                 // The grant/deny outcome is carried by the process exit code
                 // (0 = granted, non-zero = denied/error), per the spec.

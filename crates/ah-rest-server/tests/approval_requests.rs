@@ -422,6 +422,7 @@ fn approved_templates() -> std::collections::BTreeMap<String, MessageTemplate> {
             name.to_string(),
             MessageTemplate {
                 body: body.to_string(),
+                subject: None,
             },
         )
     })
@@ -440,6 +441,7 @@ fn request_for(step: ApprovalStep, session_id: Option<String>) -> CreateApproval
         }],
         task_id: None,
         session_id,
+        surface: None,
         expires_at: in_hours(24),
     }
 }
@@ -794,6 +796,7 @@ async fn approval_request_expires_and_withdraws() {
                 step: message_step(None, "seller-c@example.test", "Hello."),
                 evidence: vec![],
                 requested_by: Some("agent:acq-agent".into()),
+                surface: None,
                 decision: None,
                 covered_by: None,
                 pending_grant: None,
@@ -1604,6 +1607,7 @@ async fn free_text_labelled_with_a_granted_template_still_needs_approval() {
                     "broken".to_string(),
                     MessageTemplate {
                         body: "Hi {{Bad Name}}".into(),
+                        subject: None,
                     },
                 )]
                 .into_iter()

@@ -443,9 +443,13 @@ The Electron host serves the page's CDP-screencast remote view (below) and
 asks the `ah browser` process, over their JSON-RPC stdio link, to raise the
 request; `ah browser` publishes it into the local daemon's notification
 store with the bridge, pauses the instance's idle reaper, and waits for the
-response there, so an answer recorded by any process sharing the store (the
-daemon's `/respond`, the WebUI, the view's own Done/Decline) resumes the
-script. The handoff waits for the person even when `expect_response` is
+response there. Only the person's answer resumes the script: the request is
+published person-answered, and is answered only with the view's own
+Done/Decline or through the daemon's `/respond` with the person's UI
+credential (the desktop app or the signed-in WebUI); every other answer is
+refused, and the view's URL, the secret the answer is bound to, is kept from
+everyone else
+([Browser-Command § Who can answer](Browser-Command.md#handing-the-page-to-a-person)). The handoff waits for the person even when `expect_response` is
 false: the notification is always published response-required, and
 `expect_response` only decides whether the script receives the payload. The
 promise rejects with `HANDOFF_DECLINED`, `HANDOFF_TIMEOUT`,

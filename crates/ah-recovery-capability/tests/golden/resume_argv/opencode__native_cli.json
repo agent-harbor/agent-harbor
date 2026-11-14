@@ -190,6 +190,14 @@
         "version": "1.19.3"
       },
       "version": "1.19.3"
+    },
+    "below_min_prerelease": {
+      "refused": {
+        "key": "opencode/native_cli@1.19.4..=1.19.4",
+        "refusal": "version_outside_range",
+        "version": "1.19.4-rc.1"
+      },
+      "version": "1.19.4-rc.1"
     }
   }
 }

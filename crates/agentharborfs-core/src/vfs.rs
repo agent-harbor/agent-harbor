@@ -13722,6 +13722,11 @@ impl FsCore {
 
     pub fn xattr_set(&self, pid: &PID, path: &Path, name: &str, value: &[u8]) -> FsResult<()> {
         let nscope = self.branch_for_process(pid);
+        // Copy a lower-only file up before recording an xattr on it, as the
+        // `ensure_overlay_copy_up` doc comment already lists setxattr among its
+        // callers. Without this the node lookup below finds nothing for a
+        // not-yet-copied-up lower file and setxattr fails ENOENT.
+        self.ensure_overlay_copy_up(pid, path)?;
         let (node_id, _) = self.resolve_path(pid, path)?;
         let mut nodes = self.nodes.lock().unwrap();
         if let Some(node) = nodes.get_mut(nscope, &node_id) {
@@ -13775,6 +13780,10 @@ impl FsCore {
 
     pub fn xattr_remove(&self, pid: &PID, path: &Path, name: &str) -> FsResult<()> {
         let nscope = self.branch_for_process(pid);
+        // Copy a lower-only file up first (as setxattr does), so removexattr
+        // resolves the file and reports "no such attribute" rather than
+        // failing ENOENT on a pristine workspace file.
+        self.ensure_overlay_copy_up(pid, path)?;
         let (node_id, _) = self.resolve_path(pid, path)?;
         let mut nodes = self.nodes.lock().unwrap();
         if let Some(node) = nodes.get_mut(nscope, &node_id) {
@@ -17285,6 +17294,12 @@ impl FsCore {
     /// Create a hard link
     pub fn link(&self, pid: &PID, old_path: &Path, new_path: &Path) -> FsResult<()> {
         let nscope = self.branch_for_process(pid);
+        // A hard link needs a real upper inode both names can share, and the
+        // lower layer is read-only, so copy a lower-only source up first (as
+        // overlayfs copies up on link). Without this the source node lookup
+        // below finds nothing for a not-yet-copied-up lower file and the link
+        // fails ENOENT.
+        self.ensure_overlay_copy_up(pid, old_path)?;
         // Fix 4: Detect cross-device link - if source resolves but destination parent is outside workspace
         let source_result = self.resolve_path(pid, old_path);
         let (node_id, _) = match source_result {
@@ -18366,6 +18381,10 @@ impl FsCore {
         path: &Path,
         length: u64,
     ) -> FsResult<()> {
+        // Copy a lower-only file up into the operated branch before truncating,
+        // as the process-branch `truncate` does. Otherwise the node lookup
+        // below fails NotFound for a not-yet-copied-up lower file.
+        self.ensure_overlay_copy_up_in_branch(branch, pid, path)?;
         let user_opt = self.user_for_process(pid);
         let (node_id, _) = self.resolve_path_impl(branch, path, user_opt)?;
 
@@ -18423,6 +18442,10 @@ impl FsCore {
         old: &Path,
         new: &Path,
     ) -> FsResult<()> {
+        // Copy a lower-only source up into the operated branch first, so both
+        // names can share one real upper inode (as the process-branch `link`
+        // does). Otherwise the source node lookup below fails NotFound.
+        self.ensure_overlay_copy_up_in_branch(branch, pid, old)?;
         let user_opt = self.user_for_process(pid);
         let (old_node_id, _) = self.resolve_path_impl(branch, old, user_opt.clone())?;
 
@@ -18545,6 +18568,10 @@ impl FsCore {
         name: &str,
         value: &[u8],
     ) -> FsResult<()> {
+        // Copy a lower-only file up before recording an xattr on it, as the
+        // process-branch `xattr_set` does; otherwise the node lookup fails
+        // NotFound for a not-yet-copied-up lower file.
+        self.ensure_overlay_copy_up_in_branch(branch, pid, path)?;
         let user_opt = self.user_for_process(pid);
         let (node_id, _) = self.resolve_path_impl(branch, path, user_opt)?;
         let mut nodes = self.nodes.lock().unwrap();
@@ -18580,6 +18607,10 @@ impl FsCore {
         path: &Path,
         name: &str,
     ) -> FsResult<()> {
+        // Copy a lower-only file up first (as the process-branch `xattr_remove`
+        // does), so this resolves the file and reports "no such attribute"
+        // rather than failing ENOENT on a pristine workspace file.
+        self.ensure_overlay_copy_up_in_branch(branch, pid, path)?;
         let user_opt = self.user_for_process(pid);
         let (node_id, _) = self.resolve_path_impl(branch, path, user_opt)?;
         let mut nodes = self.nodes.lock().unwrap();

@@ -1,0 +1,87 @@
+#+TITLE: Four tests kill processes by command-line pattern, so a run can kill processes it did not start
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-13
+  :observed_in: agent-harbor @ e515c4022 (=agents=); source read, not run
+  :area: crates/ah-cli/tests/launcher_reaps_failed_daemon_restarts.rs, crates/ah-cli/tests/launch_with_held_database_migration_lock.rs, crates/ah-cli/tests/desktop_macos_current_user.rs (kill_any_running_fixture), crates/ah-mux/src/kitty.rs (the non-Linux kitty test-instance cleanup)
+  :END:
+
+* Observed
+
+  Four test clean-ups select the processes they kill with =pkill -f=, which
+  matches against every process's whole command line on the host, not only
+  the processes the test started:
+
+  - =launcher_reaps_failed_daemon_restarts.rs=, the root guard's =Drop=:
+    =pkill -KILL -f <the test's temporary root>= (the module doc says "the
+    test's root by a =pkill -f= of its path, on success and on panic alike").
+  - =launch_with_held_database_migration_lock.rs=, the same guard's =Drop=:
+    =pkill -KILL -f <the test's temporary root>=.
+  - =desktop_macos_current_user.rs=, =kill_any_running_fixture=:
+    =/usr/bin/pkill -f Fixture.app/Contents/MacOS/fixture=. The pattern names
+    no run at all: it kills the fixture of every concurrent run of this test
+    on the host, from any checkout.
+  - =crates/ah-mux/src/kitty.rs=, the =#[cfg(not(target_os = "linux"))]=
+    branch of the stale kitty test-instance clean-up:
+    =pkill -f "kitty --listen-on unix:<socket>"=.
+
+  A temporary-root or socket path in the pattern makes an accidental match
+  unlikely but not impossible: any process whose command line contains that
+  text is killed, including an agent session whose prompt or arguments quote
+  it (an agent investigating the test, a log tail, an editor), which is
+  exactly the failure below.
+
+  Not run in this review, on the operator's instruction (do not run a test
+  that kills by pattern).
+
+* Expected
+
+  Operator rule (dotfiles =docs/old-school-tmux-home-fleet-development.md=,
+  the process-killing rule, commit 5126e11, 2026-11-13): never =pkill= or
+  =killall= by program name and never =pkill -f=; "This holds for test code
+  too: a test kills only the PIDs it started." The commit records why: on
+  2026-11-13 an ah-cli tmux test run by a sub-agent ran =pkill -f nothing= on
+  home-pc and killed every agent session whose prompt contained the word
+  "nothing".
+
+  The repository already follows this elsewhere:
+  =scripts/xvfb-run-test.sh= (=cleanup_owned_wezterm_mux_servers=) selects
+  wezterm mux servers by the private socket in their environment,
+  =crates/ah-mux/src/wezterm.rs= deliberately does not =pkill -f
+  wezterm-mux-server=, and =live_e2e_session_via_lr3_image.rs= forbids
+  stopping servers by name. =launcher_reaps_failed_daemon_restarts.rs=
+  already tears its processes down through
+  =ah_test_process_tree::ProcessTree= (environment marker, process group,
+  parent links); the =pkill -f= of the root is a second sweep on top of it.
+
+* Evidence
+
+  #+begin_example
+  git grep -nE '"pkill"|SYSTEM_PKILL' -- crates
+  #+end_example
+
+* Suggested direction
+
+  - Drop the =pkill -f <root>= sweeps and rely on =ProcessTree=, which already
+    identifies the test's processes by an environment marker it set; where
+    something escapes it, extend =ProcessTree= rather than sweep by name.
+  - =desktop_macos_current_user.rs=: record the fixture's PID when the test
+    launches it (or the PID the launch reports) and kill that one.
+  - =kitty.rs= (=kill_stale_test_kitty=): the instance it reaps was started
+    by an earlier run that nextest killed, so the current run has no PID for
+    it. Have the run that starts kitty write its PID beside the worktree's
+    socket, and have the clean-up signal that PID only after confirming it is
+    still a kitty listening on that socket. The trade-off: a PID file can go
+    stale, which the confirmation covers.
+
+* Related
+
+  - Found by the same search, test code outside the four above:
+    =scripts/test_probe_agent_credential_switch.py=
+    (=pkill -f "^sleep <marker>$"=, run only when the test is already failing).
+  - =issues/2026-10-20-webui-e2e-start-servers-kills-every-checkouts-dev-server.org=
+    and
+    =issues/2026-10-23-a-clean-restart-in-one-worktree-destroys-the-zfs-test-tree-every-other-worktree-is-using.org=:
+    the same class of defect in a harness script and a recipe.

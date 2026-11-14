@@ -2,9 +2,9 @@
 
 * Document
 :PROPERTIES:
-:next_steps: AQ1 (nixos-ci-bare-004) and AQ2 (home-pc) are running. The operator decided on 2026-11-12: session capabilities with notify-and-delay (APR-AREQ4), vault payments (APR-AREQ5), a granted captcha-solver provider and per-site modes (BRW-AREQ3), and DMI-AREQ1 approved with D6 (always launchd). AQ6 then AQ7 run on m3 once the operator restores its tmux server's macOS Local Network access (Agent Harbor launches there cannot reach the hub). AQ8 waits on agent-harbor#690. AQ7 waits on two operator decisions (confirm DMI-AREQ1; decision D6 in specs/Computer-Use/Computer-Use.md). AQ8 waits on the Fleet Balance spec pull request (branch specs/fleet-capacity-balance) reaching agents. BRW-AREQ3 is proposed and waits on the operator.
-:last_updated: 2026-11-12
-:current_milestone: AQ2
+:next_steps: AQ1, AQ2 and AQ3 are completed; AQ4 (home-pc) and AQ5 (nixos-ci-bare-004) are next. The operator decided on 2026-11-12: session capabilities with notify-and-delay (APR-AREQ4), vault payments (APR-AREQ5), a granted captcha-solver provider and per-site modes (BRW-AREQ3), and DMI-AREQ1 approved with D6 (always launchd). AQ6 then AQ7 run on m3 once the operator restores its tmux server's macOS Local Network access (Agent Harbor launches there cannot reach the hub). AQ8 waits on agent-harbor#690. AQ7 waits on two operator decisions (confirm DMI-AREQ1; decision D6 in specs/Computer-Use/Computer-Use.md). AQ8 waits on the Fleet Balance spec pull request (branch specs/fleet-capacity-balance) reaching agents. BRW-AREQ3 is proposed and waits on the operator.
+:last_updated: 2026-11-13
+:current_milestone: AQ5
 :executive_summary: Close the six Agent Harbor gaps that keep an agent from conducting a compute purchase end to end: email with outside parties, approval requests, tracked correspondence, real-site browsing, macOS desktop from tmux, and prepared orders.
 :manager: @ah-acq-gaps-mgr
 :END:
@@ -221,7 +221,7 @@ Serves APR-AREQ1, APR-AREQ2 and APR-AREQ4.
 
 ** AQ3: Agents start threads with new addresses
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: AQ1 AQ2
 :complexity: medium
 :END:
@@ -229,28 +229,119 @@ Serves APR-AREQ1, APR-AREQ2 and APR-AREQ4.
 Serves EML-AREQ2.
 
 *** Deliverables
-- [ ] An agent tool and REST call to send a first message from an agent
+- [X] An agent tool and REST call to send a first message from an agent
   mailbox (including an organization's own IMAP/SMTP install) to an unbound
-  address, recorded as in AQ1.
-- [ ] The send waits on an approval request unless the session holds the
+  address, recorded as in AQ1. The tool is =ah agent send-email=; the REST
+  calls are =POST /api/v1/email/outbound= (start), =GET
+  /api/v1/email/outbound/{id}= (status) and =POST
+  /api/v1/email/outbound/{id}/deliver= (send once approved). A sent message is
+  recorded by =AgentThreads::send= (its Message-ID, thread and owner).
+- [X] The send waits on an approval request unless the session holds the
   messaging capability for that counterparty (AQ2); a rejected request sends
-  nothing.
-- [ ] Bounces and complaints suppress further sends to that address.
+  nothing, and the agent reads the reason.
+- [X] Bounces and complaints suppress further sends to that address.
 
 *** Verification
 - test_name: email_first_message_to_new_address_waits_for_approval
   description: Against Mailpit, nothing reaches the outbox until the request is approved; then exactly the approved text arrives, from the install's address.
-  status: pending
+  file: crates/ah-rest-server/tests/email_first_message.rs
+  status: passing 2026-11-13; just test-rust-package-focused ah-rest-server -E 'not test(/hosted_boot/) & (test(/email_/) | test(/approval_request/) | test(/capability/) | test(/first_email_routes/) | binary(approval_requests) | binary(email_first_message) | binary(inbound_email_api))': 86 passed, 0 failed (reviewed and rerun 2026-11-13 after the bounce-authentication fix) (real Mailpit; includes the AQ1 email tests and the AQ2 approval tests); mutation shown: with the approval gate in =progress= replaced by sending the agent's own text whenever the agent delivers, the test fails (5 of the 6 tests of the binary fail), restored, it passes
+  falsifying_mutation: Sending without waiting for the decision makes this test fail.
 - test_name: email_first_message_rejected_sends_nothing
   description: Rejecting the request leaves the Mailpit outbox empty and the agent sees the reason.
-  status: pending
+  file: crates/ah-rest-server/tests/email_first_message.rs
+  status: passing 2026-11-13; same run; same mutation fails it (a rejected request is then sent); restored, it passes
+  falsifying_mutation: Sending whatever the agent wrote, whatever the decision, makes this test fail.
 - test_name: email_new_address_hard_bounce_suppresses_resend
   description: After a DSN for the new address, a further send is refused without SMTP traffic.
-  status: pending
+  file: crates/ah-rest-server/tests/email_first_message.rs
+  status: passing 2026-11-13; same run; mutation shown twice: with the suppression check in =AgentThreads::send= skipped the test fails at the message approved after the bounce (=Sent= instead of =Refused=), and with the bounce no longer applied to the suppressions (the =learn_from_bounce= call in the production dispatcher disabled) it times out waiting for the suppression; restored, it passes
+  falsifying_mutation: Dropping the suppression check in =AgentThreads::send=, or not applying a bounce to the suppressions, makes this test fail.
+
+Also run and passing 2026-11-13 (not named above):
+- =email_first_message_covered_by_a_grant_needs_no_person=, =email_first_message_refuses_invalid_input_before_raising_anything=,
+  =email_first_message_is_scoped_to_its_organization=,
+  =email_forged_bounce_report_does_not_suppress= (a forged report that names
+  no message, an unknown one or one sent to someone else, suppresses nothing;
+  written first and shown failing, the genuine report then suppresses) and
+  =email_bounce_report_failing_dkim_does_not_suppress= in
+  =crates/ah-rest-server/tests/email_first_message.rs=;
+  =email_first_message_stores_sqlite= and =email_first_message_stores_postgres=
+  in =crates/ah-local-db/tests/email_first_messages.rs=; the unit tests of
+  =email_first_message.rs= (recipient, subject and text validation), of
+  =bounce.rs= (a real =multipart/report= DSN, soft and delayed reports) and of
+  =send_email.rs= (the tool's arguments, and its REST client against a local
+  HTTP double: =just test-rust-package-focused ah-cli send_email=, 6 passed).
+- Package runs, 2026-11-13: =just test-rust-package ah-local-db= 789 passed
+  (the migration policy and both stores on SQLite and PostgreSQL),
+  =ah-bot-manager= 186 passed, =ah-rest-api-contract= 397 passed (the
+  OpenAPI golden, regenerated), =ah-migrate= 7 passed; clippy on the changed
+  crates with =--all-targets= clean.
+
+*** Notes
+- The first message is an approval request of kind message
+  (=publication.approve=) raised through the AQ2 substrate
+  (=handlers/approvals.rs::raise_approval=), so a session's capability grant
+  covers it exactly as it covers any message step: a grant for the
+  counterparty, or for messaging new counterparties, with a cancel window of 0
+  sends at once, a longer window waits it out in the inbox, and nothing is
+  granted by default. The recipient and text a person approved are what is
+  stored; =deliver= sends the approved text (the person's edit, if any) to the
+  stored recipient, once (a database claim, =email_outbound_messages=), and
+  asking again returns the same Message-ID. Nothing the agent supplies at send
+  time can change what leaves.
+- A message rendered from an approved template takes its subject from the
+  template too (=MessageTemplate.subject=, a new optional field), so a
+  template-limited grant can never cover words the agent wrote; a template
+  without a subject cannot be sent as an email. The agent's own text is
+  covered only by a grant that names no templates.
+- A suppression (=email_suppressions=, migration 20261113000300) is
+  organization-scoped. Hard bounce means an RFC 3464 DSN with =Action: failed=
+  and a status of class 5; a complaint is an RFC 5965 feedback report; a
+  class-4 status (persistent transient failure, RFC 3463) is a soft bounce and
+  suppresses nothing, as does =Action: delayed=. The existing bounce parser
+  read only the first text part of a message, so a standard =multipart/report=
+  DSN, whose =Action=, =Status= and =Final-Recipient= are in its
+  =message/delivery-status= part, was never recognised (Email Channel M2's test
+  used a plain-text DSN); =ParsedEmail.report_text= now carries the report
+  parts. A report suppresses an address only when it
+  is tied to the organization's own mail: its DKIM signature did not fail
+  (an MTA's report is normally unsigned, so a pass is not required) and it
+  names the original =Message-ID= of a message the mailbox sent to that
+  address. That =Message-ID= is known to the message's recipients and the
+  MTAs that carry it, not to a stranger who knows only the address, so a
+  forged report suppresses nothing (test
+  =email_forged_bounce_report_does_not_suppress=, and
+  =email_bounce_report_failing_dkim_does_not_suppress=). Limit: a
+  co-recipient of the same message can forge a report for another recipient;
+  the effect is one suppression a person lifts. The check is in
+  =AgentThreads::learn_from_bounce=. A person lists and lifts suppressions
+  (=GET= and =DELETE /api/v1/email/suppressions=).
+- Validation: the recipient is one plain ASCII address (no display name,
+  list, quoted local part, IP literal or control character), the subject one
+  line of at most 200 characters, the text at most 32 KiB, evidence at most 20
+  pieces; an SDK caller's session must belong to its own task and the
+  token's own session wins over one the body names, and an agent JWT with no
+  task scope cannot name a session (an agent cannot name another session to
+  use its grants; tested in =email_first_message_refuses_invalid_input_before_raising_anything=), and an agent's task-scoped
+  token reads and delivers only its own task's messages.
+- Not built here: an approved first message does not add its recipient to a
+  list of approved counterparties (a grant names its counterparties); thread
+  tracking, whose record and follow-ups are AQ5; a WebUI card.
+- Found along the way, filed and not fixed here: an agent's generic
+  =POST /approval-requests= can name another session and spend that session's
+  capability grants (reproduced; see
+  =issues/2026-11-13-an-agent-can-name-another-session-in-an-approval-request-and-spend-that-sessions-capability-grants.org=).
+  The first-email route refuses it: an SDK caller's session must belong to its
+  own task.
+- A local server with REST authentication off cannot tell an agent from the
+  person on the decision route (see
+  =issues/2026-11-12-an-unauthenticated-local-server-cannot-tell-an-agent-from-the-person-on-the-approval-decision-route.org=),
+  so there an agent could approve its own first message.
 
 ** AQ4: Prepared surfaces for steps only the person performs
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: AQ2
 :complexity: medium
 :END:
@@ -258,26 +349,26 @@ Serves EML-AREQ2.
 Serves APR-AREQ3 and APR-AREQ5.
 
 *** Deliverables
-- [ ] An approval request may carry a live surface prepared up to the
+- [x] An approval request may carry a live surface prepared up to the
   person's step, reusing the login request's surface providers; it is not
   recorded.
-- [ ] Without the capability, Agent Harbor never types into fields marked as
+- [x] Without the capability, Agent Harbor never types into fields marked as
   payment, identity or address fields; completion by the person's
   confirmation or a verifiable one.
-- [ ] With the payment capability, Agent Harbor fills the payment fields from
+- [x] With the payment capability, Agent Harbor fills the payment fields from
   a vault payment method itself, within the grant's caps and payees; the
   details never reach the agent's context, transcript or recording.
 
 *** Verification
 - test_name: approval_surface_refuses_typing_into_payment_fields
   description: A scripted attempt to fill a card-number, IBAN or address field on a fixture checkout page is refused and audited; navigation and other fields work.
-  status: pending
+  status: passing 2026-11-13; crates/ah-rest-server/tests/approval_surfaces.rs (+ crates/ah-approval-surface/tests/guard_real_chromium.rs, real Chromium on a loopback fixture checkout); just test-rust-package-focused ah-approval-surface: 27 passed; ah-rest-server filter approval: 34 passed; mutation shown: with the sensitive-field refusal in GuardedSurface::type_text disabled (=if false && class.is_sensitive()=) the test fails at approval_surfaces.rs:890; restored, it passes (re-run 2026-11-13 by the AQ4 review). Known limit, open: the guard binds the REST route only. An agent's own process on the daemon's host can reach the same page through the =/novnc/{id}/= proxy (authorized by tenant only) or the surface Chromium's loopback DevTools port, and type there what the guard refuses; nothing here separates that process from the person, so deliverable 2 holds against what an agent asks Agent Harbor to do, not against a hostile process on the host. Recorded in issues/2026-11-13-an-agent-on-the-host-can-reach-an-approval-surface-through-the-novnc-proxy-and-its-devtools-port-and-type-the-fields-the-guard-refuses.org
 - test_name: approval_surface_not_recorded
   description: A session with an open approval surface produces no recording frames of it.
-  status: pending
+  status: passing 2026-11-13; crates/ah-screen-activity/tests/approval_surface_not_recorded.rs; just test-rust-package-focused ah-screen-activity: 67 passed; mutation shown: with the approval-surface rule in the exclusion assessment disabled (=if false && self.is_approval_surface=) approval_surface_not_recorded and approval_surface_exclusion_cannot_be_configured_away fail (not_recorded.rs:259 and :348); restored, they pass (re-run 2026-11-13 by the AQ4 review)
 - test_name: vault_payment_fill_never_reaches_agent_context
   description: On a fixture checkout, a granted session pays with a vault card; the card number appears in the page's fields but in no model request, transcript, log or recording; a payment over the cap or to another payee raises an approval request instead.
-  status: pending
+  status: passing 2026-11-13; crates/ah-rest-server/tests/approval_surfaces.rs (+ crates/ah-vault/tests/payment_method.rs); just test-rust-package-focused ah-rest-server vault_payment_fill: 2 passed; mutation shown: with the covered-by-a-grant requirement in the payment fill removed (=unwrap_or("mutant")=) the test fails at approval_surfaces.rs:1403; restored, it passes (re-run 2026-11-13 by the AQ4 review)
 
 ** AQ5: Tracked correspondence and follow-ups
 :PROPERTIES:
@@ -374,6 +465,35 @@ Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
 - Not done: reaching the view from another machine (the daemon's proxy), and
   showing the measurements in the WebUI inbox card (they are in the
   notification's extras the inbox reads).
+- Follow-up (2026-11-14): the run-script script runs in a sandboxed renderer
+  process (no Node.js, no network) instead of =node:vm=; a handoff is
+  person-answered (only the view's token-gated Done/Decline or =/respond=
+  with the person's UI credential answer it; the answer carries a proof the
+  waiter checks; the view URL is redacted from reads, logs and, at the end,
+  the store); durable instances forward the host's handoff requests to the
+  calling =ah=. Threat model: Browser-Command.md § Handing the page to a
+  person. Tests: =browser_script_sandbox= (escape probes),
+  =browser_handoff_is_answered_only_by_the_person=,
+  =browser_durable_instance_handoff_records_timings= (ah-cli),
+  =notification_person_answer= (ah-rest-server), the person-answer cases of
+  =request_attention_integration= (ah-notification-routing).
+- Follow-up 2 (2026-11-14): inside an agent session =ah browser= raises and
+  follows a handoff through the daemon (=/api/v1/browser-handoffs= on the
+  session listener, session token plus a per-handoff broker key), never the
+  hidden store; the notification routes now take the daemon's auth layers,
+  a route cannot take a person-answered request out of the inbox and
+  =/acknowledge= of one needs the person; =browser.fetch= sends a validated,
+  null-prototype init passed as JSON data. Tests:
+  =browser_handoff_inside_a_session_goes_through_the_daemon=,
+  =browser_handoff_under_the_seatbelt_hidden_state_rules= (macOS),
+  =browser_fetch_checks_the_init_the_page_sends= (ah-cli),
+  =notification_session_handoff= and the new =notification_person_answer=
+  cases (ah-rest-server), =page-fetch.test.ts= (Electron). Still open: =ah
+  browser= does not run under the macOS Seatbelt profiles,
+  issues/2026-11-14-ah-browser-cannot-run-inside-the-macos-agent-sandbox.org;
+  the daemon checks only the shape of a session's view URL, so a session can
+  name a loopback page of its own,
+  issues/2026-11-14-a-session-can-raise-a-handoff-whose-view-is-its-own-loopback-server.org.
 
 ** AQ7: macOS desktop control from tmux (DMI-AREQ1)
 :PROPERTIES:

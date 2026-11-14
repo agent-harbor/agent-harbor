@@ -35,6 +35,7 @@ pub mod browser;
 pub(crate) mod browser_engine;
 pub mod browser_guest;
 pub mod browser_handoff;
+pub mod browser_handoff_daemon;
 pub(crate) mod browser_host;
 pub(crate) mod browser_profile_lock;
 pub mod browser_profiles;
@@ -878,6 +879,13 @@ CONFIGURATION:
     /// approves or denies. On approval, run `sudo <cmd>` normally afterward.
     /// See `specs/Sandboxing/Sudo-Broker.md`.
     RequestSudo(agent::request_sudo::RequestSudoArgs),
+    /// Send a first email from the organization's agent mailbox to a new address.
+    ///
+    /// Waits on an approval request (or a capability grant of the session that
+    /// covers it) and sends the approved text once. Exit 0: sent; 2: nothing
+    /// was sent (rejected, expired, withdrawn or suppressed; the reason is
+    /// printed). A reply to the message reaches this session.
+    SendEmail(agent::send_email::SendEmailArgs),
     /// Request runtime access to a network domain via the egress broker.
     ///
     /// Grants (does not perform) egress to a domain: blocks until a human

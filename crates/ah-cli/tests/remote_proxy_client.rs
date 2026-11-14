@@ -527,6 +527,7 @@ fn params() -> CaptureSessionParams {
         account: None,
         associated_account: None,
         llm_policy: None,
+        continues_native_session: None,
     }
 }
 

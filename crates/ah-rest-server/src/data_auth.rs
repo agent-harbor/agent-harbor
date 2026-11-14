@@ -7,8 +7,8 @@
 //! `/api/v1/chat-history/*`, which serves the `llm-chat-history` and
 //! `session-history` sources, `/api/v1/account-limits/*`, which serves the
 //! `account-limits` source, the reads (`GET`, `HEAD`) of
-//! `/api/v1/credentials/*`, which serve the same source (the credential
-//! registry's accounts), and the reads of the session search
+//! `/api/v1/credentials/*` and `/api/v1/account-picker`, which serve the same
+//! source (the credential registry's accounts), and the reads of the session search
 //! (`/api/v1/search/sessions`, `/api/v1/sessions/{id}/excerpt`), which serve
 //! the `session-history` source. On a single-user daemon every other REST route
 //! still takes the unauthenticated tenant-zero path when no REST credential is
@@ -166,6 +166,22 @@ pub fn is_session_tool_route(method: &Method, path: &str) -> bool {
     *method == Method::POST && SESSION_TOOL_PATHS.contains(&path)
 }
 
+/// The browser handoff routes an agent session's `ah browser` raises and
+/// follows a handoff through (`specs/Browser-Automation/Browser-Command.md`
+/// § "Handing the page to a person"; `crate::browser_handoffs`). Inside a
+/// sandbox the notification store is hidden, so the session asks the daemon,
+/// with its capability token, on the session listener.
+pub const SESSION_HANDOFFS_PATH: &str = "/api/v1/browser-handoffs";
+
+/// Whether `path` is [`SESSION_HANDOFFS_PATH`] or under it. These routes take
+/// a session capability token and nothing else: they are an agent session's
+/// way to raise a request for the person, never the person's way to answer
+/// it (the person answers in the inbox, `/api/v1/notifications/{id}/respond`).
+pub fn is_session_handoff_route(path: &str) -> bool {
+    path.strip_prefix(SESSION_HANDOFFS_PATH)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 /// The account limits ingest route (`POST`, milestone AL15): devices and
 /// proxies post their limit observations here
 /// (`specs/Account-Limits-Dashboard.md` § REST API).
@@ -295,7 +311,12 @@ pub fn data_endpoint_sources(method: &Method, path: &str) -> Option<&'static [&'
         ("/api/v1/account-limits", ACCOUNT_LIMITS_SOURCES),
     ];
     /// Trees that are data endpoints for `GET` and `HEAD` only.
-    const READ_ONLY_TREES: [(&str, &[&str]); 1] = [("/api/v1/credentials", ACCOUNT_LIMITS_SOURCES)];
+    const READ_ONLY_TREES: [(&str, &[&str]); 2] = [
+        ("/api/v1/credentials", ACCOUNT_LIMITS_SOURCES),
+        // The account picker's items are the account-limits data and the
+        // registry's account names, as the picker lists them (ACCP-AREQ1).
+        ("/api/v1/account-picker", ACCOUNT_LIMITS_SOURCES),
+    ];
     let under = |prefix: &str| {
         path.strip_prefix(prefix)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
@@ -1026,6 +1047,29 @@ fn resolve_human_ui_principal(
     }
 }
 
+/// The person's UI credential on a request, if it carries a valid one: the
+/// Electron GUI's `AhUiToken`, or the signed-in WebUI's session cookie under
+/// the same Fetch Metadata rules as the human-UI-only routes (a request that
+/// changes state must prove `Sec-Fetch-Site: same-origin`). Only a
+/// single-user daemon has these credentials; a multi-tenant deployment
+/// returns `None`. Used to admit the person's answer to a request only they
+/// may answer (`ah_notification_routing::person_answer`), which the daemon
+/// mints for attested, unsandboxed Agent Harbor processes only, so an agent
+/// in a sandbox cannot present one.
+pub(crate) fn person_ui_credential(
+    state: &AppState,
+    headers: &HeaderMap,
+    method: &Method,
+) -> Option<UiCredentialId> {
+    if matches!(state.config.deployment_mode, DeploymentMode::MultiTenant) {
+        return None;
+    }
+    match resolve_human_ui_principal(state, headers, method) {
+        Ok(DataPrincipal::HumanUi { credential }) => Some(credential),
+        _ => None,
+    }
+}
+
 /// Middleware enforcing data-endpoint authentication. It runs before the
 /// tenant middleware: for a principal it authenticates itself it injects the
 /// tenant-zero context (so the tenant middleware's unauthenticated fallback is
@@ -1039,6 +1083,9 @@ pub async fn data_endpoint_auth_middleware(
     let path = req.uri().path().to_string();
     if is_breakage_reports_route(&path) {
         return authorize_breakage_reports_route(&state, req, next, &path).await;
+    }
+    if is_session_handoff_route(&path) {
+        return authorize_session_handoff_route(&state, req, next, &path).await;
     }
     let Some(required) = data_endpoint_sources(req.method(), &path) else {
         if matches!(
@@ -1376,7 +1423,7 @@ pub async fn authorize_breakage_reports_route(
 /// the tenant middleware's single-user path carries it: the credentials reads
 /// (Account-Limits-Dashboard AL7) keep the Credential-Automation M12 owner
 /// scoping, which is by that id. It is a hint, never a credential.
-fn insert_single_user_context(req: &mut Request, principal: &DataPrincipal) {
+pub(crate) fn insert_single_user_context(req: &mut Request, principal: &DataPrincipal) {
     let owner = matches!(principal, DataPrincipal::HumanUi { .. });
     let user_id = crate::middleware::tenant::extract_user_id_header(req.headers());
     req.extensions_mut().insert(TenantContext::default());
@@ -1427,6 +1474,60 @@ async fn authorize_session_tool(
                 path = %path,
                 reason = %error,
                 "refused a session token on a chat tool"
+            );
+            let mut response = error.into_response();
+            if response.status() == StatusCode::UNAUTHORIZED {
+                response.headers_mut().insert(
+                    header::WWW_AUTHENTICATE,
+                    HeaderValue::from_static("AhSessionToken"),
+                );
+            }
+            response
+        }
+    }
+}
+
+/// Admit a request to a browser handoff route ([`is_session_handoff_route`])
+/// only with a session capability token of a live session, on a single-user
+/// daemon. The token need list no data source: raising a request for the
+/// person reads nothing. Every other credential, and none, is refused (`401`):
+/// a UI credential has no business raising an agent's request, and the
+/// handlers scope every call to the token's session.
+async fn authorize_session_handoff_route(
+    state: &AppState,
+    mut req: Request,
+    next: Next,
+    path: &str,
+) -> Response {
+    let resolved = if matches!(state.config.deployment_mode, DeploymentMode::MultiTenant) {
+        Err(ServerError::DataAuthRequired(
+            "browser handoffs are raised through a single-user daemon only".to_string(),
+        ))
+    } else {
+        match presented_credential(req.headers()) {
+            Presented::SessionToken(token) => {
+                authorize_session_token(state, token, &[], true).await
+            }
+            _ => Err(ServerError::DataAuthRequired(
+                "a browser handoff is raised with the session's capability token \
+                 (AH_SESSION_TOKEN)"
+                    .to_string(),
+            )),
+        }
+    };
+    match resolved {
+        Ok(principal) => {
+            insert_single_user_context(&mut req, &principal);
+            req.extensions_mut().insert(principal);
+            next.run(req).await
+        }
+        Err(error) => {
+            tracing::warn!(
+                target: "ah_audit",
+                event = "session_handoff_auth_failure",
+                path = %path,
+                reason = %error,
+                "refused a request to a browser handoff route"
             );
             let mut response = error.into_response();
             if response.status() == StatusCode::UNAUTHORIZED {
@@ -1517,6 +1618,7 @@ pub async fn session_listener_gate(
         Presented::SessionToken(token) => {
             if data_endpoint_sources(req.method(), req.uri().path()).is_none()
                 && !is_session_tool_route(req.method(), req.uri().path())
+                && !is_session_handoff_route(req.uri().path())
             {
                 return ServerError::Forbidden(
                     "a session capability token is accepted only on data endpoints".to_string(),
@@ -1849,6 +1951,32 @@ mod tests {
             data_endpoint_sources(&Method::POST, "/api/v1/account-limits/claude%3Awork-a"),
             Some(ACCOUNT_LIMITS_SOURCES)
         );
+    }
+
+    /// The account picker's items (ACCP-AREQ1) are the account-limits data and
+    /// the registry's account names, so `GET /api/v1/account-picker` is a read
+    /// data endpoint of the `account-limits` source and nothing near it is.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_account_picker_is_a_read_data_endpoint_of_the_account_limits_source() {
+        for method in [Method::GET, Method::HEAD] {
+            assert_eq!(
+                data_endpoint_sources(&method, "/api/v1/account-picker"),
+                Some(ACCOUNT_LIMITS_SOURCES)
+            );
+        }
+        assert_eq!(
+            data_endpoint_sources(&Method::POST, "/api/v1/account-picker"),
+            None,
+            "the tree is read-only"
+        );
+        for path in [
+            "/api/v1/account-pickers",
+            "/account-picker",
+            "/api/v2/account-picker",
+        ] {
+            assert_eq!(data_endpoint_sources(&Method::GET, path), None, "{path}");
+        }
     }
 
     /// Account-Limits-Dashboard AL11: the two refresh `POST`s are data

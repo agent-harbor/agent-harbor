@@ -63,6 +63,7 @@
 //!     response_schema: None,
 //!     expires_in_secs: Some(300),
 //!     visual_handoff_url: Some("https://host.example/screencast/abc".into()),
+//!     answer_by_person: false,
 //! };
 //! let recipient = NotificationRecipient::User("user-1".into());
 //! let resp = request_human_attention(router, recipient, "tenant-A".into(), opts, None).await;
@@ -135,6 +136,13 @@ pub struct RequestHumanAttentionOpts {
     /// embeds) render it as a clickable link.  Sinks that don't render
     /// it (SMS, basic webhook) ignore it.
     pub visual_handoff_url: Option<String>,
+    /// Only the person may answer: marks the notification person-answered
+    /// (`payload.extras.answer_by = "person"`, [`crate::person_answer`]) in
+    /// the insert that creates it, so an ordinary answer (an agent's
+    /// `/respond`, a store write through this crate) is refused. Set for a
+    /// browser handoff, whose `visual_handoff_url` is then the secret the
+    /// person's answer is bound to.
+    pub answer_by_person: bool,
 }
 
 /// Discriminator for the kind of attention being requested.
@@ -406,6 +414,12 @@ pub fn build_new_notification(
             serde_json::Value::String(url.clone()),
         );
     }
+    if opts.answer_by_person {
+        extras.insert(
+            crate::person_answer::ANSWER_BY_EXTRAS_KEY.to_string(),
+            serde_json::Value::String(crate::person_answer::ANSWER_BY_PERSON.to_string()),
+        );
+    }
     let extras = serde_json::Value::Object(extras);
 
     let payload = NotificationPayload {
@@ -556,6 +570,7 @@ pub async fn desktop_request_human_attention(
         response_schema: opts.response_schema,
         expires_in_secs: opts.expires_in_secs,
         visual_handoff_url,
+        answer_by_person: false,
     };
 
     request_human_attention(router, recipient, org_id, inner, session_ttl_guard).await
@@ -1017,6 +1032,7 @@ mod tests {
             response_schema: None,
             expires_in_secs: None,
             visual_handoff_url: Some("https://host.example/screencast/abc".to_string()),
+            answer_by_person: false,
         }
     }
 
