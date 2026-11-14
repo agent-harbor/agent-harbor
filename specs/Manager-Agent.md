@@ -715,6 +715,29 @@ cannot run the Manager: its spawns fail with an error that names the agent, and 
 other agent's mechanism stands in for it, since that one could not produce this
 agent's prefix.
 
+☐ Proposed: **which mechanism an agent uses** (`crates/ah-manager-agent/src/mechanism.rs`).
+Each agent declares its mechanisms in order of preference, and the server uses the first
+one built for that agent. The order is the recommendation, then the fallback, of the
+latest per-agent table in [How a Manager Session Is
+Made](#how-a-manager-session-is-made-candidates-under-evaluation) (2026-11-14, part 2),
+then **A** (spawn per event) as the last resort for every agent (operator, 2026-11-14:
+A is "the fallback for everyone"), since any agent that takes a prompt can run it. An
+agent the table does not list declares A alone. agy's row depends on its model (Gemini
+or Claude). Where the table offers two recommendations as equals, they are declared in
+the order it names them. A declaration names mechanisms, not their implementations: a
+native fork (B) is a process fork for one agent and an ACP `session/fork` for another,
+each built and registered for its own agent.
+
+| Agent           | Declared order                               |
+| --------------- | -------------------------------------------- |
+| Claude Code     | C-seed, E, B, A                              |
+| claude-code-acp | E, B, A                                      |
+| Codex           | B, A                                         |
+| agy, Gemini     | D (`ForkConversation`) with G, D (rewind), A |
+| agy, Claude     | D (`ForkConversation`) with G, D (rewind), A |
+| goose, opencode | B, A                                         |
+| any other agent | A                                            |
+
 ☐ Proposed, for the operator: **the order.**
 
 1. The agent's own system prompt and tool definitions, which Agent Harbor does not
