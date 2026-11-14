@@ -8,10 +8,10 @@
 //!
 //! A view describes its row as a [`StatusRow`]: its widgets in template order
 //! with the point where the right-aligned group starts (the template's
-//! `{spacer}`, § Layout), and the gutter its agent uses ([`status_row_inset`],
+//! `{spacer}`, § Layout), and the gutter its agent uses ([`resolve_status_row_gutter`],
 //! § Gutters). [`render_status_row`] lays it out at the row's width, giving
 //! up whole widgets in the order of § "When the row is too narrow"
-//! ([`NARROWING_STEPS`], [`GIVE_UP_ORDER`]), so no label is ever cut
+//! ([`narrowing_steps`], [`GIVE_UP_ORDER`]), so no label is ever cut
 //! mid-word. Native live recorder of a Claude Code session:
 //!
 //! ```text
@@ -28,6 +28,7 @@
 //! chips and the scroll position are not in the row (§ Not in the row).
 
 use ah_domain_types::AgentSoftware;
+pub use ah_recorder::screen_gutter::{Gutter, MAX_GUTTER};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
@@ -46,14 +47,42 @@ pub const DEFAULT_STATUS_ROW_INSET: u16 = 1;
 
 /// The gutter table (`specs/Session-Viewer-Status-Bar.md` § Gutters,
 /// SVSB-AREQ5): the blank columns each third-party agent keeps at the edges of
-/// its own rows, which the native views' status row matches at both ends so
-/// it lines up with the agent's footer. Claude Code starts its rows (its
+/// its own rows. The native views' status row uses it at both ends until a
+/// gutter has been measured from the agent's own screen
+/// ([`resolve_status_row_gutter`]). Claude Code starts its rows (its
 /// `⏵⏵ bypass permissions` line, its prompt box) at the third column.
 pub const STATUS_ROW_INSETS: &[(AgentSoftware, u16)] = &[(AgentSoftware::Claude, 2)];
 
-/// The gutter of a native view of a session of `agent`, from
-/// [`STATUS_ROW_INSETS`]; [`DEFAULT_STATUS_ROW_INSET`] for an agent not in it
-/// or an unknown one.
+/// `tui.status-bar.gutter` (`specs/Session-Viewer-Status-Bar.md`
+/// § Configuration): the native views' gutter measured from the agent's
+/// screen, or set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GutterSetting {
+    /// `"auto"` (the default): measured (SVSB-AREQ5).
+    #[default]
+    Auto,
+    /// `<n>` or `[<left>, <right>]`, each 0 to [`MAX_GUTTER`].
+    Fixed(Gutter),
+}
+
+/// The native views' status-row gutter (SVSB-AREQ5, § Gutters): the
+/// configured one when `setting` sets one; otherwise the gutter `measured`
+/// from the agent's screen ([`ah_recorder::TerminalState::measured_gutter`]),
+/// or, until one has been, the gutter table's `fallback_inset` at both ends.
+pub fn resolve_status_row_gutter(
+    setting: GutterSetting,
+    measured: Option<Gutter>,
+    fallback_inset: u16,
+) -> Gutter {
+    match setting {
+        GutterSetting::Fixed(gutter) => gutter,
+        GutterSetting::Auto => measured.unwrap_or(Gutter::both(fallback_inset)),
+    }
+}
+
+/// The gutter table's inset for a native view of a session of `agent`
+/// ([`STATUS_ROW_INSETS`]); [`DEFAULT_STATUS_ROW_INSET`] for an agent not in
+/// it or an unknown one. The fallback of [`resolve_status_row_gutter`].
 pub fn status_row_inset(agent: Option<AgentSoftware>) -> u16 {
     agent
         .and_then(|agent| {
@@ -86,8 +115,9 @@ const DOCKED_SEPARATOR: &str = "  ";
 /// the two groups never read as one.
 const MIN_SPACER: usize = 2;
 
-/// The built-in widgets (`specs/Session-Viewer-Status-Bar.md`
-/// § Configuration, the widget table) that exist so far.
+/// The kinds of widget the row lays out (`specs/Session-Viewer-Status-Bar.md`
+/// § Configuration, the widget table): every built-in widget, and the
+/// widgets Extensions contribute (SVSB-AREQ9).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WidgetKind {
     /// `‹ N ›` (LRK-AREQ7).
@@ -100,6 +130,12 @@ pub enum WidgetKind {
     Cost,
     /// `$4.20/h` / `~$4.20/h` (SVSB-AREQ10).
     CostRate,
+    /// `⟳ 1h40m` (SVSB-AREQ7). A template may name it; no view supplies
+    /// the widget yet, so it takes no space.
+    Runway,
+    /// `shared · N`. A template may name it; no view supplies the widget
+    /// yet, so it takes no space.
+    Shared,
     /// `N% ctx` (SVSB-AREQ3).
     Context,
     /// `<key> Switch to <destination> TUI` (SVSB-AREQ4).
@@ -108,13 +144,242 @@ pub enum WidgetKind {
     Acp,
     /// `<leader> to execute AH commands` (LRK-AREQ5).
     Leader,
+    /// A widget an Extension contributes, `<plugin-id>.<widget-id>`
+    /// (SVSB-AREQ9); its name is the widget's [`StatusWidget::name`].
+    Contributed,
 }
 
 impl WidgetKind {
+    /// The built-in widget a template names `name`; `None` for `spacer`, a
+    /// contributed name and an unknown one.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "inbox" => Self::Inbox,
+            "halts" => Self::Halts,
+            "changes" => Self::Changes,
+            "cost" => Self::Cost,
+            "cost-rate" => Self::CostRate,
+            "runway" => Self::Runway,
+            "shared" => Self::Shared,
+            "context" => Self::Context,
+            "switch" => Self::Switch,
+            "acp" => Self::Acp,
+            "leader" => Self::Leader,
+            _ => return None,
+        })
+    }
+
     /// Docked widgets are set off from their neighbours by two spaces instead
     /// of `•` (§ Layout).
     fn is_docked(self) -> bool {
         matches!(self, Self::Switch | Self::Acp | Self::Leader)
+    }
+}
+
+/// The three views, each with its own default template (§ Layout) and its
+/// own template key (§ Configuration).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusView {
+    /// The native live recorder.
+    NativeLive,
+    /// The native post-record viewer.
+    PostRecord,
+    /// The Agent Activity view.
+    Activity,
+}
+
+impl StatusView {
+    /// The view's default template (§ Layout).
+    pub fn default_template_text(self) -> &'static str {
+        match self {
+            Self::NativeLive => {
+                "{inbox} {halts} {changes} {cost} {cost-rate} {runway} {shared} {spacer} {context} \
+                 {leader}"
+            }
+            Self::PostRecord => {
+                "{halts} {changes} {cost} {cost-rate} {shared} {spacer} {context} {switch}"
+            }
+            Self::Activity => {
+                "{inbox} {halts} {changes} {cost} {cost-rate} {runway} {shared} {spacer} {context} \
+                 {switch} {acp}"
+            }
+        }
+    }
+
+    /// The view's own template key under `[tui.status-bar]`, which wins over
+    /// `template`.
+    pub fn template_key(self) -> &'static str {
+        match self {
+            Self::NativeLive => "template-native-live",
+            Self::PostRecord => "template-post-record",
+            Self::Activity => "template-activity",
+        }
+    }
+}
+
+pub use ah_config_types::status_bar_template::{TemplateEntry, TemplateError};
+
+/// A parsed template (SVSB-AREQ8): the widgets in order, each once, with at
+/// most one `{spacer}` (`ah_config_types::status_bar_template`, the one
+/// grammar the configuration loader checks too).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusTemplate {
+    entries: Vec<TemplateEntry>,
+}
+
+impl StatusTemplate {
+    /// Parse a template's text.
+    pub fn parse(text: &str) -> Result<Self, TemplateError> {
+        ah_config_types::status_bar_template::parse_template(text).map(|entries| Self { entries })
+    }
+
+    /// The default template of `view` (§ Layout).
+    pub fn default_for(view: StatusView) -> Self {
+        Self::parse(view.default_template_text()).expect("the default templates parse")
+    }
+
+    /// The entries in order.
+    pub fn entries(&self) -> &[TemplateEntry] {
+        &self.entries
+    }
+
+    /// The contributed widgets the template names.
+    pub fn contributed_names(&self) -> impl Iterator<Item = &str> {
+        self.entries.iter().filter_map(|entry| match entry {
+            TemplateEntry::Contributed(name) => Some(name.as_str()),
+            _ => None,
+        })
+    }
+}
+
+/// The status row's configured layout (`specs/Session-Viewer-Status-Bar.md`
+/// § Configuration): `tui.status-bar.template`, the per-view templates that
+/// win over it, and `tui.status-bar.drop-order`, as read from the user file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StatusBarLayout {
+    pub template: Option<String>,
+    pub template_native_live: Option<String>,
+    pub template_post_record: Option<String>,
+    pub template_activity: Option<String>,
+    pub drop_order: Option<Vec<String>>,
+}
+
+impl StatusBarLayout {
+    /// The template configured for `view` with its key: the per-view key
+    /// when set, else `template`; `None` when neither is.
+    fn configured(&self, view: StatusView) -> Option<(&'static str, &str)> {
+        let per_view = match view {
+            StatusView::NativeLive => &self.template_native_live,
+            StatusView::PostRecord => &self.template_post_record,
+            StatusView::Activity => &self.template_activity,
+        };
+        per_view
+            .as_deref()
+            .map(|text| (view.template_key(), text))
+            .or_else(|| self.template.as_deref().map(|text| ("template", text)))
+    }
+
+    /// The drop order's entries, `None` when it is not configured. An entry
+    /// that names no widget is left out (`ah config` reports it, with its
+    /// file); a contributed widget that is not in the row drops nothing.
+    pub fn drop_order(&self) -> Option<Vec<TemplateEntry>> {
+        self.drop_order.as_ref().map(|names| {
+            names
+                .iter()
+                .filter_map(|name| {
+                    ah_config_types::status_bar_template::parse_drop_order_name(name).ok()
+                })
+                .collect()
+        })
+    }
+}
+
+/// How long the viewer says, in the relay notice's place, that a template
+/// was rejected (SVSB-AREQ8: "says once").
+pub const TEMPLATE_NOTICE_DURATION: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A view's template as configured, resolved against the widgets its
+/// plugins contribute, and the one-time notice of a rejected template
+/// (SVSB-AREQ8, § Configuration).
+#[derive(Debug, Default)]
+pub struct StatusTemplateState {
+    layout: StatusBarLayout,
+    /// The rejection last announced and when it was first shown: the same
+    /// rejection is announced once, a different one again.
+    announced: std::cell::RefCell<Option<(String, std::time::Instant)>>,
+}
+
+impl Clone for StatusTemplateState {
+    fn clone(&self) -> Self {
+        Self {
+            layout: self.layout.clone(),
+            announced: std::cell::RefCell::new(self.announced.borrow().clone()),
+        }
+    }
+}
+
+impl StatusTemplateState {
+    /// The state of a configured `layout`.
+    pub fn new(layout: StatusBarLayout) -> Self {
+        Self {
+            layout,
+            announced: Default::default(),
+        }
+    }
+
+    /// The configured layout.
+    pub fn layout(&self) -> &StatusBarLayout {
+        &self.layout
+    }
+
+    /// The template `view` lays its row out from at `now`, and the notice to
+    /// show in the relay notice's place, if any.
+    ///
+    /// The configured template is rejected when it does not parse (an
+    /// unknown name, a second `{spacer}`, text outside braces) or names a
+    /// contributed widget no enabled plugin declares (`contributed`); a name
+    /// whose plugin host has not said what it runs yet is not a rejection.
+    /// A rejected template gives the view's default, and the notice naming
+    /// the key and the reason for [`TEMPLATE_NOTICE_DURATION`] from the
+    /// first time this rejection is resolved.
+    pub fn resolve(
+        &self,
+        view: StatusView,
+        contributed: &crate::view_model::contributed_widgets::ContributedWidgets,
+        now: std::time::Instant,
+    ) -> (StatusTemplate, Option<String>) {
+        use crate::view_model::contributed_widgets::Known;
+        let Some((key, text)) = self.layout.configured(view) else {
+            return (StatusTemplate::default_for(view), None);
+        };
+        let rejection = match StatusTemplate::parse(text) {
+            Err(error) => Some(error.to_string()),
+            Ok(template) => {
+                let unknown = template
+                    .contributed_names()
+                    .find(|name| contributed.knows(name) == Known::No)
+                    .map(|name| TemplateError::UnknownWidget(name.to_string()).to_string());
+                match unknown {
+                    None => return (template, None),
+                    Some(reason) => Some(reason),
+                }
+            }
+        };
+        let notice = rejection.map(|reason| format!("tui.status-bar.{key} rejected: {reason}"));
+        let mut announced = self.announced.borrow_mut();
+        if let Some(notice) = &notice {
+            if announced.as_ref().is_none_or(|(text, _)| text != notice) {
+                *announced = Some((notice.clone(), now));
+            }
+        }
+        let shown = announced
+            .as_ref()
+            .filter(|(text, at)| {
+                Some(text) == notice.as_ref()
+                    && now.saturating_duration_since(*at) < TEMPLATE_NOTICE_DURATION
+            })
+            .map(|(text, _)| text.clone());
+        (StatusTemplate::default_for(view), shown)
     }
 }
 
@@ -142,13 +407,59 @@ impl<K> Piece<K> {
 #[derive(Debug, Clone)]
 pub struct StatusWidget<K> {
     kind: WidgetKind,
+    /// A contributed widget's `<plugin-id>.<widget-id>`; `None` for a
+    /// built-in one.
+    name: Option<String>,
     forms: Vec<Vec<Piece<K>>>,
 }
 
 impl<K> StatusWidget<K> {
+    fn built_in(kind: WidgetKind, forms: Vec<Vec<Piece<K>>>) -> Self {
+        Self {
+            kind,
+            name: None,
+            forms,
+        }
+    }
+
     /// The widget's kind.
     pub fn kind(&self) -> WidgetKind {
         self.kind
+    }
+
+    /// A contributed widget's name, `<plugin-id>.<widget-id>`.
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    /// Whether this is the widget the template entry `entry` names.
+    fn is(&self, entry: &TemplateEntry) -> bool {
+        match entry {
+            TemplateEntry::BuiltIn(name) => WidgetKind::from_name(name) == Some(self.kind),
+            TemplateEntry::Contributed(name) => self.name.as_deref() == Some(name.as_str()),
+            TemplateEntry::Spacer => false,
+        }
+    }
+
+    /// A widget an Extension contributes (SVSB-AREQ9): `name` is its
+    /// `<plugin-id>.<widget-id>`, `forms` its texts widest first, each with
+    /// its style, all in the hit zone `hit` (`None`: no action). The row picks
+    /// the widest form that fits and never shows other text. `None` when it
+    /// has no non-empty form.
+    pub fn contributed(name: &str, forms: &[(String, Style)], hit: Option<K>) -> Option<Self>
+    where
+        K: Clone,
+    {
+        let forms: Vec<Vec<Piece<K>>> = forms
+            .iter()
+            .filter(|(text, _)| !text.is_empty())
+            .map(|(text, style)| vec![Piece::new(text.clone(), *style, hit.clone())])
+            .collect();
+        (!forms.is_empty()).then(|| Self {
+            kind: WidgetKind::Contributed,
+            name: Some(name.to_string()),
+            forms,
+        })
     }
 
     /// Display columns of form `form` (the last form when past it).
@@ -172,6 +483,7 @@ impl<K> StatusWidget<K> {
         let style = Style::default().fg(color);
         Self {
             kind: WidgetKind::Halts,
+            name: None,
             forms: vec![
                 vec![Piece::new(indicators.halts_label(), style, None)],
                 vec![Piece::new(indicators.halts_label_compact(), style, None)],
@@ -188,6 +500,7 @@ impl<K> StatusWidget<K> {
         let style = Style::default().fg(theme.text);
         Some(Self {
             kind: WidgetKind::Changes,
+            name: None,
             forms: vec![
                 vec![Piece::new(indicators.changes_label(), style, None)],
                 vec![Piece::new(
@@ -214,6 +527,7 @@ impl<K> StatusWidget<K> {
     {
         Self {
             kind: WidgetKind::Cost,
+            name: None,
             forms: vec![approximate_pieces(
                 segment.approximate,
                 &segment.total,
@@ -231,6 +545,7 @@ impl<K> StatusWidget<K> {
     {
         Self {
             kind: WidgetKind::CostRate,
+            name: None,
             forms: vec![approximate_pieces(
                 segment.approximate,
                 &segment.rate,
@@ -245,6 +560,7 @@ impl<K> StatusWidget<K> {
     pub fn context(percent: u8, theme: &Theme, hit: K) -> Self {
         Self {
             kind: WidgetKind::Context,
+            name: None,
             forms: vec![vec![Piece::new(
                 format!("{percent}% ctx"),
                 Style::default().fg(context_color(percent, theme)),
@@ -270,10 +586,7 @@ impl<K> StatusWidget<K> {
         if !short.is_empty() && short != full {
             forms.push(vec![Piece::new(short, style, Some(hit))]);
         }
-        Some(Self {
-            kind: WidgetKind::Switch,
-            forms,
-        })
+        Some(Self::built_in(WidgetKind::Switch, forms))
     }
 
     /// The passive ACP label (or a joined session's read-only banner), muted
@@ -282,6 +595,7 @@ impl<K> StatusWidget<K> {
         let label = label.trim();
         (!label.is_empty()).then(|| Self {
             kind: WidgetKind::Acp,
+            name: None,
             forms: vec![vec![Piece::new(
                 label,
                 Style::default().fg(theme.muted),
@@ -305,10 +619,7 @@ impl<K> StatusWidget<K> {
             .filter(|form| !form.is_empty())
             .map(|form| vec![Piece::new(form, style, Some(hit.clone()))])
             .collect();
-        (!forms.is_empty()).then_some(Self {
-            kind: WidgetKind::Leader,
-            forms,
-        })
+        (!forms.is_empty()).then_some(Self::built_in(WidgetKind::Leader, forms))
     }
 
     /// The inbox segment `‹ N ›`: `‹` and `›` are click targets for the
@@ -317,6 +628,7 @@ impl<K> StatusWidget<K> {
         let style = Style::default().fg(theme.text);
         Self {
             kind: WidgetKind::Inbox,
+            name: None,
             forms: vec![vec![
                 Piece::new("\u{2039}", style, Some(prev)),
                 Piece::new(format!(" {count} "), style, None),
@@ -324,6 +636,39 @@ impl<K> StatusWidget<K> {
             ]],
         }
     }
+}
+
+/// The contributed widgets `template` names that are shown at the moment
+/// (`specs/Session-Viewer-Status-Bar.md` § Contributed widgets), each drawn in
+/// its forms' theme roles; one whose plugin declared an action is a click
+/// target `hit(index)`, `index` being its place among the template's
+/// contributed names. A widget that is not shown is `None`: it takes no space.
+pub fn contributed_status_widgets<K: Clone>(
+    template: &StatusTemplate,
+    contributed: &crate::view_model::contributed_widgets::ContributedWidgets,
+    theme: &Theme,
+    hit: impl Fn(usize) -> K,
+) -> Vec<Option<StatusWidget<K>>> {
+    template
+        .contributed_names()
+        .enumerate()
+        .map(|(index, name)| {
+            let widget = contributed.shown(name)?;
+            let forms: Vec<(String, Style)> = widget
+                .forms
+                .iter()
+                .map(|(text, role)| {
+                    (
+                        text.clone(),
+                        Style::default().fg(crate::view_model::contributed_widgets::role_color(
+                            *role, theme,
+                        )),
+                    )
+                })
+                .collect();
+            StatusWidget::contributed(name, &forms, widget.action.as_ref().map(|_| hit(index)))
+        })
+        .collect()
 }
 
 /// A figure with the muted `~` of an approximate one before it, both in the
@@ -352,20 +697,25 @@ fn approximate_pieces<K: Clone>(
 
 /// A view's status row: its widgets in template order, the first `spacer`
 /// of them forming the left group and the rest the right-aligned group
-/// (§ Layout), with `inset` blank columns at both ends (§ Gutters).
+/// (§ Layout), with the `gutter`'s blank columns at its two ends (§ Gutters),
+/// and the user's drop order when one is configured (§ "When the row is too
+/// narrow").
 #[derive(Debug, Clone)]
 pub struct StatusRow<K> {
-    pub inset: u16,
+    pub gutter: Gutter,
     pub widgets: Vec<StatusWidget<K>>,
     pub spacer: usize,
+    /// `tui.status-bar.drop-order`: replaces steps 6 to 12 when set.
+    pub drop_order: Option<Vec<TemplateEntry>>,
 }
 
 impl<K> StatusRow<K> {
-    /// A row of `left` and `right`, each in template order, with `inset`.
-    /// Widgets that are not shown at the moment are simply left out (`None`),
-    /// taking no space and no separator.
+    /// A row of `left` and `right`, each in template order, with `gutter`
+    /// (a column count gives the same gutter at both ends). Widgets that are
+    /// not shown at the moment are simply left out (`None`), taking no space
+    /// and no separator.
     pub fn new(
-        inset: u16,
+        gutter: impl Into<Gutter>,
         left: impl IntoIterator<Item = Option<StatusWidget<K>>>,
         right: impl IntoIterator<Item = Option<StatusWidget<K>>>,
     ) -> Self {
@@ -373,10 +723,54 @@ impl<K> StatusRow<K> {
         let spacer = widgets.len();
         widgets.extend(right.into_iter().flatten());
         Self {
-            inset,
+            gutter: gutter.into(),
             widgets,
             spacer,
+            drop_order: None,
         }
+    }
+
+    /// The row `template` lays out from `available`, the widgets the view
+    /// shows at the moment (SVSB-AREQ8, § Layout): each template entry takes
+    /// the available widget it names, in the template's order; a widget the
+    /// view does not supply (not shown at the moment, or meaningless in this
+    /// view) takes no space and no separator, and one the template does not
+    /// name is not shown. Widgets before `{spacer}` form the left group;
+    /// without a spacer every widget is in it.
+    pub fn from_template(
+        gutter: impl Into<Gutter>,
+        template: &StatusTemplate,
+        available: impl IntoIterator<Item = Option<StatusWidget<K>>>,
+    ) -> Self {
+        let mut available: Vec<Option<StatusWidget<K>>> =
+            available.into_iter().filter(Option::is_some).collect();
+        let mut widgets = Vec::new();
+        let mut spacer = None;
+        for entry in template.entries() {
+            if *entry == TemplateEntry::Spacer {
+                spacer = Some(widgets.len());
+                continue;
+            }
+            if let Some(widget) = available
+                .iter_mut()
+                .find(|widget| widget.as_ref().is_some_and(|widget| widget.is(entry)))
+                .and_then(Option::take)
+            {
+                widgets.push(widget);
+            }
+        }
+        Self {
+            gutter: gutter.into(),
+            spacer: spacer.unwrap_or(widgets.len()),
+            widgets,
+            drop_order: None,
+        }
+    }
+
+    /// The row with `tui.status-bar.drop-order` (`None`: the default order).
+    pub fn with_drop_order(mut self, drop_order: Option<&[TemplateEntry]>) -> Self {
+        self.drop_order = drop_order.map(<[TemplateEntry]>::to_vec);
+        self
     }
 }
 
@@ -389,12 +783,10 @@ enum Level {
     Dropped,
 }
 
-/// The order in which a row too narrow for everything gives its widgets up,
-/// one step at a time, each step keeping every earlier one
-/// (`specs/Session-Viewer-Status-Bar.md` § "When the row is too narrow",
-/// steps 1 to 12). Steps 6, 8 and 9 (contributed widgets, the runway and
-/// the shared badge) belong to widgets the row does not have yet.
-const NARROWING_STEPS: &[&[(WidgetKind, Level)]] = &[
+/// Steps 1 to 5 of § "When the row is too narrow", which shorten widgets
+/// before any widget gives up its space; the user's drop order does not
+/// replace them.
+const SHORTENING_STEPS: &[&[(WidgetKind, Level)]] = &[
     // 1. The leader caption shortens to `<leader> AH commands`.
     &[(WidgetKind::Leader, Level::Form(1))],
     // 2. The switch affordance shortens to `<destination> TUI`.
@@ -408,15 +800,24 @@ const NARROWING_STEPS: &[&[(WidgetKind, Level)]] = &[
     &[(WidgetKind::Changes, Level::Form(2))],
     // 5. The leader caption shortens to `<leader>`.
     &[(WidgetKind::Leader, Level::Form(2))],
+];
+
+/// Steps 7 to 12 of § "When the row is too narrow": the built-in widgets
+/// that give up their space, in order, after the contributed ones (step 6).
+const DEFAULT_DROP_ORDER: &[WidgetKind] = &[
     // 7. The spending rate.
-    &[(WidgetKind::CostRate, Level::Dropped)],
+    WidgetKind::CostRate,
+    // 8. The runway.
+    WidgetKind::Runway,
+    // 9. The shared badge.
+    WidgetKind::Shared,
     // 10. The changes segment, then the halts segment.
-    &[(WidgetKind::Changes, Level::Dropped)],
-    &[(WidgetKind::Halts, Level::Dropped)],
+    WidgetKind::Changes,
+    WidgetKind::Halts,
     // 11. The cost.
-    &[(WidgetKind::Cost, Level::Dropped)],
+    WidgetKind::Cost,
     // 12. `N% ctx`, last of all.
-    &[(WidgetKind::Context, Level::Dropped)],
+    WidgetKind::Context,
 ];
 
 /// The widgets a row too narrow for the shortest forms with no indicator at
@@ -426,6 +827,10 @@ const GIVE_UP_ORDER: [WidgetKind; 3] = [WidgetKind::Switch, WidgetKind::Inbox, W
 
 /// The form each widget of a row is drawn in; `None` for a widget given up.
 type Plan = Vec<Option<usize>>;
+
+/// One narrowing step: the widgets it takes, by their index in the row, and
+/// how far.
+type Step = Vec<(usize, Level)>;
 
 /// The separator drawn between two adjacent widgets of a group.
 fn separator(left: WidgetKind, right: WidgetKind) -> &'static str {
@@ -469,32 +874,94 @@ fn row_width<K>(row: &StatusRow<K>, plan: &[Option<usize>]) -> usize {
     let left = group_width(left, left_plan);
     let right = group_width(right, right_plan);
     let spacer = if left > 0 && right > 0 { MIN_SPACER } else { 0 };
-    2 * usize::from(row.inset) + left + spacer + right
+    usize::from(row.gutter.left) + left + spacer + right + usize::from(row.gutter.right)
+}
+
+/// The steps that shorten, then drop, the contributed widgets at `indices`
+/// (step 6): each takes its shorter forms one at a time, the rightmost
+/// first, then each drops, the rightmost first.
+fn contributed_steps<K>(row: &StatusRow<K>, indices: &[usize]) -> Vec<Step> {
+    let mut steps = Vec::new();
+    for &index in indices.iter().rev() {
+        for form in 1..row.widgets[index].forms.len() {
+            steps.push(vec![(index, Level::Form(form))]);
+        }
+    }
+    steps.extend(indices.iter().rev().map(|&index| vec![(index, Level::Dropped)]));
+    steps
+}
+
+/// The narrowing steps of `row`, in order (§ "When the row is too narrow"):
+/// steps 1 to 5, then the contributed widgets (step 6) and steps 7 to 12 —
+/// or, with a drop order, every widget of steps 6 to 12 the order does not
+/// list (in the default order), then the listed ones in the user's order,
+/// a contributed one taking its shorter forms before it drops.
+fn narrowing_steps<K>(row: &StatusRow<K>) -> Vec<Step> {
+    let indices_of = |kind: WidgetKind| -> Vec<usize> {
+        (0..row.widgets.len())
+            .filter(|&index| row.widgets[index].kind == kind)
+            .collect()
+    };
+    let drops = |indices: Vec<usize>| -> Vec<Step> {
+        indices.into_iter().map(|index| vec![(index, Level::Dropped)]).collect()
+    };
+    let mut steps: Vec<Step> = SHORTENING_STEPS
+        .iter()
+        .map(|step| {
+            step.iter()
+                .flat_map(|&(kind, level)| indices_of(kind).into_iter().map(move |i| (i, level)))
+                .collect()
+        })
+        .collect();
+    let listed = |index: usize| -> bool {
+        row.drop_order
+            .as_deref()
+            .is_some_and(|order| order.iter().any(|entry| row.widgets[index].is(entry)))
+    };
+    let unlisted_contributed: Vec<usize> = indices_of(WidgetKind::Contributed)
+        .into_iter()
+        .filter(|&index| !listed(index))
+        .collect();
+    steps.extend(contributed_steps(row, &unlisted_contributed));
+    for &kind in DEFAULT_DROP_ORDER {
+        steps.extend(drops(
+            indices_of(kind).into_iter().filter(|&index| !listed(index)).collect(),
+        ));
+    }
+    for entry in row.drop_order.as_deref().unwrap_or_default() {
+        let indices: Vec<usize> =
+            (0..row.widgets.len()).filter(|&index| row.widgets[index].is(entry)).collect();
+        match entry {
+            TemplateEntry::Contributed(_) => steps.extend(contributed_steps(row, &indices)),
+            _ => steps.extend(drops(indices)),
+        }
+    }
+    steps.retain(|step| !step.is_empty());
+    steps
 }
 
 /// Apply one narrowing step to `plan`.
-fn narrow<K>(row: &StatusRow<K>, plan: &mut Plan, step: &[(WidgetKind, Level)]) {
-    for &(kind, level) in step {
-        for (widget, form) in row.widgets.iter().zip(plan.iter_mut()) {
-            if widget.kind != kind {
-                continue;
+fn narrow<K>(row: &StatusRow<K>, plan: &mut Plan, step: &[(usize, Level)]) {
+    for &(index, level) in step {
+        let widget = &row.widgets[index];
+        let form = &mut plan[index];
+        *form = match (level, *form) {
+            (_, None) | (Level::Dropped, _) => None,
+            // A step never widens a widget an earlier step narrowed.
+            (Level::Form(next), Some(current)) => {
+                Some(current.max(next.min(widget.forms.len().saturating_sub(1))))
             }
-            *form = match (level, *form) {
-                (_, None) | (Level::Dropped, _) => None,
-                // A step never widens a widget an earlier step narrowed.
-                (Level::Form(next), Some(current)) => {
-                    Some(current.max(next.min(widget.forms.len().saturating_sub(1))))
-                }
-            };
-        }
+        };
     }
 }
 
 /// The widest plan for `row` that fits `width` columns: every widget in its
-/// widest form, then each narrowing step in turn; when even the last step
-/// does not fit, the next widget of [`GIVE_UP_ORDER`] is given up and the
-/// steps run again for the rest. A row too narrow for anything shows nothing.
+/// widest form, then each narrowing step in turn ([`narrowing_steps`]); when
+/// even the last step does not fit, the next widget of [`GIVE_UP_ORDER`] is
+/// given up and the steps run again for the rest. A row too narrow for
+/// anything shows nothing.
 fn plan_row<K>(row: &StatusRow<K>, width: usize) -> Plan {
+    let steps = narrowing_steps(row);
     let mut present = vec![true; row.widgets.len()];
     for give_up in std::iter::once(None).chain(GIVE_UP_ORDER.iter().copied().map(Some)) {
         if let Some(kind) = give_up {
@@ -508,7 +975,7 @@ fn plan_row<K>(row: &StatusRow<K>, width: usize) -> Plan {
         if row_width(row, &plan) <= width {
             return plan;
         }
-        for step in NARROWING_STEPS {
+        for step in &steps {
             narrow(row, &mut plan, step);
             if row_width(row, &plan) <= width {
                 return plan;
@@ -579,32 +1046,32 @@ pub fn render_status_row<K: Clone>(
     let (left_plan, right_plan) = plan.split_at(row.spacer);
     let left_width = group_width(left, left_plan);
     let right_width = group_width(right, right_plan);
-    let inset = usize::from(row.inset);
+    let (gutter_left, gutter_right) = (usize::from(row.gutter.left), usize::from(row.gutter.right));
 
     let mut spans = Vec::new();
     let mut hits = Vec::new();
     // `plan_row` guarantees the groups fit beside both gutters; on a row too
     // narrow for the gutters themselves nothing is shown and it stays blank.
     if left_width + right_width > 0 {
-        spans.push(Span::raw(" ".repeat(inset)));
+        spans.push(Span::raw(" ".repeat(gutter_left)));
         push_group(
             &mut spans,
             &mut hits,
             left,
             left_plan,
-            area.x.saturating_add(row.inset),
+            area.x.saturating_add(row.gutter.left),
             area.y,
             theme,
         );
-        let spacer = width.saturating_sub(2 * inset + left_width + right_width);
+        let spacer = width.saturating_sub(gutter_left + left_width + right_width + gutter_right);
         spans.push(Span::raw(" ".repeat(spacer)));
         let right_x = area
             .x
-            .saturating_add(u16::try_from(inset + left_width + spacer).unwrap_or(u16::MAX));
+            .saturating_add(u16::try_from(gutter_left + left_width + spacer).unwrap_or(u16::MAX));
         push_group(
             &mut spans, &mut hits, right, right_plan, right_x, area.y, theme,
         );
-        spans.push(Span::raw(" ".repeat(inset)));
+        spans.push(Span::raw(" ".repeat(gutter_right)));
     }
     frame.render_widget(
         Paragraph::new(Line::from(spans)).style(Style::default().bg(theme.bg)),
@@ -624,9 +1091,10 @@ pub fn fitted_left_group_spans<K: Clone>(
     max_width: usize,
 ) -> Vec<Span<'static>> {
     let row = StatusRow {
-        inset: 0,
+        gutter: Gutter::both(0),
         spacer: widgets.len(),
         widgets,
+        drop_order: None,
     };
     let plan = plan_row(&row, max_width);
     let mut spans = Vec::new();
@@ -637,7 +1105,7 @@ pub fn fitted_left_group_spans<K: Clone>(
 
 /// Draw the live recorder's relay notice (`specs/ah-agent-record.md` § "Relay
 /// guarantees"), `⚠ <notice>`, at the left edge of the status row `area`
-/// after the row's `inset`, in the warning color, and return the rest of the
+/// after the row's left gutter `inset`, in the warning color, and return the rest of the
 /// row for the widgets. The notice has priority over every widget: on a row
 /// too narrow for both it keeps the whole row, clipped at its end
 /// (`specs/Session-Viewer-Status-Bar.md` § "When the row is too narrow").
@@ -898,6 +1366,54 @@ mod tests {
                 "inset {inset}"
             );
         }
+    }
+
+    /// A gutter measured or configured differently at the two ends
+    /// (SVSB-AREQ5): the left group starts after the left one, the right
+    /// group ends before the right one, and the row's width budget counts
+    /// both.
+    #[test]
+    fn status_row_keeps_different_gutters_at_its_two_ends() {
+        for (left, right) in [(0u16, 3u16), (3, 0), (4, 1)] {
+            let mut row = full_row(0, false, FsSnapshotMode::Enabled);
+            row.gutter = Gutter { left, right };
+            let (cells, _) = render(160, &row);
+            let text = text(&cells);
+            let first = cells.iter().position(|c| c != " ").expect("drawn");
+            let last = cells.iter().rposition(|c| c != " ").expect("drawn");
+            assert_eq!(first, usize::from(left), "{text}");
+            assert_eq!(last, 160 - 1 - usize::from(right), "{text}");
+            assert!(text.trim_end().ends_with(CAPTION), "{text}");
+        }
+        // The narrowing counts both gutters: the full row needs exactly its
+        // groups, the narrowest spacer and the two gutters.
+        let mut row = full_row(0, false, FsSnapshotMode::Enabled);
+        let plain = row_width(&row, &vec![Some(0); row.widgets.len()]);
+        row.gutter = Gutter { left: 1, right: 3 };
+        assert_eq!(
+            row_width(&row, &vec![Some(0); row.widgets.len()]),
+            plain + 4
+        );
+    }
+
+    /// The configured gutter wins; `"auto"` takes the measurement, and the
+    /// table's inset until there is one.
+    #[test]
+    fn the_resolved_gutter_prefers_the_setting_then_the_measurement() {
+        let measured = Some(Gutter { left: 0, right: 1 });
+        let fixed = GutterSetting::Fixed(Gutter::both(3));
+        assert_eq!(
+            resolve_status_row_gutter(fixed, measured, 2),
+            Gutter::both(3)
+        );
+        assert_eq!(
+            resolve_status_row_gutter(GutterSetting::Auto, measured, 2),
+            Gutter { left: 0, right: 1 }
+        );
+        assert_eq!(
+            resolve_status_row_gutter(GutterSetting::Auto, None, 2),
+            Gutter::both(2)
+        );
     }
 
     /// The gutter table: Claude Code 2, every other agent and an unknown one 1.

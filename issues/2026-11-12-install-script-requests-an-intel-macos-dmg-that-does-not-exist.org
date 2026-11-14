@@ -35,3 +35,37 @@
 * Related
 
   specs/Public/Packaging.md (Authoritative Requirements PKG-AREQ1..4, Public Release Channels). Campaign milestones: public-release-channels PRC2 (bring lagging channels current).
+
+* Fix prepared (2026-11-13, PRC2)
+
+  =install/lib/common.sh= has =detect_macos_arch= (arm64, also under Rosetta 2, by
+  =hw.optional.arm64=) and =require_apple_silicon_on_macos=, called first in =main()= of
+  =install/install.sh= and of the bundled script (=scripts/bundle-install-script.sh=);
+  =detect_platform= and =install_macos= refuse Intel too. An Intel Mac gets "Agent Harbor
+  for macOS supports Apple Silicon (arm64) only ... Nothing was installed." and exit 1
+  before any download or Nix step. The bundled script is the one install.agent-harbor.com
+  serves and its backends run under =if= (exit-on-error is off there), which is why the gate sits in
+  its entry point. Test: =tests/install-script-intel-macos-test=.
+
+  The live script is produced by a /release/: =release.yml= job =generate-install-script=
+  bundles the script with the Nix store paths of the release's build and deploys it to
+  the Pages project =agent-harbor-install= with =--branch=main= (the live script has
+  =BUILD_COMMIT_SHA=""= and the v0.6.17 store paths while =dev= is at 0.6.16, so it did
+  not come from =nix-ci.yml=, whose =build-install-script= job deploys a per-branch
+  build). The fix therefore goes live with the next release (v0.6.18), not with a
+  promotion to =dev= and not with a v0.6.17 republish: a republish would bake store
+  paths evaluated from the =agents= tip, which are not the cached v0.6.17 outputs.
+  Resolve (delete this file) after the first release that contains the fix shows the
+  probe's =install-script= line OK. Until then the probe reports =install-script=
+  =MACOS= (PKG-AREQ4), which is expected and is not a PRC2 regression.
+
+* Status and decision (2026-11-13)
+
+  Operator decision, 2026-11-13: "it's OK to postpone the x86 fix for the next release".
+  The fix is in the repository (above) and goes live with v0.6.18; the install script was
+  deliberately not republished for v0.6.17. Owner: whoever cuts v0.6.18, which must
+  deploy the install script from its tag. Until then the live script still maps an Intel
+  Mac to the 404 x86_64 DMG and the probe reports =install-script= as =MACOS= (checked
+  2026-11-13 after the v0.6.17 republish: every other channel except the nixpkgs fork
+  package is OK). This issue stays open and is not a regression; delete it when the first
+  release containing the fix shows the probe's =install-script= line OK.

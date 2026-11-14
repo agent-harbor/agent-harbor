@@ -278,6 +278,21 @@ pub trait FireDispatcher: Send + Sync + 'static {
         Ok(None)
     }
 
+    /// The fire-time check of a practice-owned task
+    /// (`specs/Scheduled-Tasks.md` § "Planned Changes: Extension-Owned
+    /// Schedules", item 4): whether `task`'s owner — its Extension, in its
+    /// instantiation scope — is still effective. The Runner asks before it
+    /// dispatches any run of an owned task and skips the run
+    /// (`skipped_reason = "OwnerNotEffective"`) when it is not, which closes
+    /// the window between a configuration change and the next
+    /// reconciliation. Never asked for a manual task.
+    ///
+    /// The default answers `true`: a dispatcher with no configuration to
+    /// resolve (the stubs, the HTTP dispatcher) cannot check.
+    async fn owner_is_effective(&self, _task: &ScheduledTask) -> Result<bool, DispatchError> {
+        Ok(true)
+    }
+
     /// Publish a `ScheduledTaskFailed` notification for `run` of `task`,
     /// which failed with `error` (and the structured `failure_reason`, if
     /// any), per Notification Routing (`specs/Scheduled-Tasks.md` §
@@ -655,8 +670,17 @@ fn no_matching_executor_refusal(body: &str) -> Option<Vec<String>> {
 
 /// A task's outcome from the statuses of its sessions, once every one of
 /// them is terminal (`None` before that, and for a task with no session
-/// yet): `Failed` if any session failed, else `Cancelled` if any was
-/// cancelled or stopped, else `Succeeded`.
+/// yet): `Failed` if any session failed or was interrupted, else
+/// `Cancelled` if any was cancelled or stopped, else `Succeeded`.
+///
+/// An `interrupted` session is one whose execution was lost and that
+/// nobody stopped: its agent crashed, or a reboot or logout killed it
+/// (`specs/Session-Activity-States.md` § How an execution ends). It is
+/// resumable, but for the schedule's owner the run did not do its work, so
+/// it fails the run and `notify_on_failure` alerts for it. Only a stop or
+/// cancel someone chose (`stopped`, `cancelled`) ends the run as the silent
+/// `Cancelled` (`specs/Scheduled-Tasks.md` § Run history,
+/// operator decision of 2026-11-13).
 pub fn task_outcome_from_sessions(
     task_id: &str,
     statuses: &[ah_rest_api_contract::SessionStatus],
@@ -665,21 +689,24 @@ pub fn task_outcome_from_sessions(
     if statuses.is_empty() || !statuses.iter().all(SessionStatus::is_terminal) {
         return None;
     }
-    let failed = statuses.iter().filter(|s| matches!(s, SessionStatus::Failed)).count();
-    if failed > 0 {
+    let count = |status: SessionStatus| statuses.iter().filter(|s| **s == status).count();
+    let failed = count(SessionStatus::Failed);
+    let interrupted = count(SessionStatus::Interrupted);
+    if failed + interrupted > 0 {
+        let total = statuses.len();
+        let ends: Vec<String> = [(failed, "failed"), (interrupted, "interrupted")]
+            .into_iter()
+            .filter(|(n, _)| *n > 0)
+            .map(|(n, end)| format!("{n} of {total} session(s) {end}"))
+            .collect();
         return Some(TargetTaskOutcome::Failed {
-            detail: format!(
-                "downstream task {task_id}: {failed} of {} session(s) failed",
-                statuses.len()
-            ),
+            detail: format!("downstream task {task_id}: {}", ends.join(", ")),
         });
     }
-    if statuses.iter().any(|s| {
-        matches!(
-            s,
-            SessionStatus::Cancelled | SessionStatus::Stopped | SessionStatus::Interrupted
-        )
-    }) {
+    if statuses
+        .iter()
+        .any(|s| matches!(s, SessionStatus::Cancelled | SessionStatus::Stopped))
+    {
         return Some(TargetTaskOutcome::Cancelled);
     }
     Some(TargetTaskOutcome::Succeeded)
@@ -688,6 +715,54 @@ pub fn task_outcome_from_sessions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A crashed scheduled run still alerts (`specs/Scheduled-Tasks.md` §
+    /// "Run history", operator decision of 2026-11-13): a
+    /// session that ended `interrupted` (its agent crashed, or a reboot
+    /// killed it) fails the run, so `notify_on_failure` fires for it; only
+    /// the operator's own `cancelled` / `stopped` is the silent `Cancelled`.
+    #[test]
+    fn test_ni_m7_a_crashed_scheduled_session_fails_its_run() {
+        use ah_rest_api_contract::SessionStatus;
+        let outcome = task_outcome_from_sessions("t1", &[SessionStatus::Interrupted]);
+        assert!(
+            matches!(&outcome, Some(TargetTaskOutcome::Failed { detail })
+                if detail.contains("t1") && detail.contains("interrupted")),
+            "an interrupted session is a failed run: {outcome:?}"
+        );
+        // One crash among the operator's stops still fails the run.
+        let outcome = task_outcome_from_sessions(
+            "t1",
+            &[
+                SessionStatus::Stopped,
+                SessionStatus::Interrupted,
+                SessionStatus::Completed,
+            ],
+        );
+        assert!(
+            matches!(&outcome, Some(TargetTaskOutcome::Failed { .. })),
+            "{outcome:?}"
+        );
+        // The operator's own stop or cancel stays silent.
+        for quiet in [SessionStatus::Stopped, SessionStatus::Cancelled] {
+            assert_eq!(
+                task_outcome_from_sessions("t1", &[quiet.clone(), SessionStatus::Completed]),
+                Some(TargetTaskOutcome::Cancelled),
+                "{quiet:?}"
+            );
+        }
+        assert_eq!(
+            task_outcome_from_sessions("t1", &[SessionStatus::Completed]),
+            Some(TargetTaskOutcome::Succeeded)
+        );
+        let failed =
+            task_outcome_from_sessions("t1", &[SessionStatus::Failed, SessionStatus::Interrupted]);
+        assert!(
+            matches!(&failed, Some(TargetTaskOutcome::Failed { detail })
+                if detail.ends_with(": 1 of 2 session(s) failed, 1 of 2 session(s) interrupted")),
+            "the detail counts each kind of end: {failed:?}"
+        );
+    }
 
     #[test]
     fn dispatch_outcome_default_is_empty() {
@@ -783,6 +858,10 @@ mod tests {
             notify_on_failure: false,
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            workspace_uid: None,
+            repository_id: None,
+            owner: None,
+            retired_at: None,
         }
     }
 

@@ -240,7 +240,11 @@ async fn materialize(
     let mut commits = ledger.commits(user_id).await?;
     commits.retain(|commit| exclusions.feeds(commit.org_id.as_deref()));
     let mut requests = ledger.pull_requests(user_id).await?;
-    requests.retain(|request| exclusions.feeds(request.org_id.as_deref()));
+    // With `require_forge_verified_commits` only the requests a forge webhook
+    // confirmed merged count (`crate::badge_forge_webhook`).
+    requests.retain(|request| {
+        exclusions.feeds(request.org_id.as_deref()) && config.counts_pull_request(request)
+    });
     Ok(compute_user_badge_rollup(
         &inputs,
         &commits,

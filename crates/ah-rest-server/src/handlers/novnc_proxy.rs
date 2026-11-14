@@ -518,7 +518,7 @@ fn proxy_websocket(
 
 /// Connect to the upstream WebSocket and relay frames in both directions until
 /// either side closes or errors.
-async fn relay_websocket(client: WebSocket, upstream_url: &str) -> Result<(), String> {
+pub(crate) async fn relay_websocket(client: WebSocket, upstream_url: &str) -> Result<(), String> {
     let connect = tokio::time::timeout(
         WS_CONNECT_TIMEOUT,
         tokio_tungstenite::connect_async(upstream_url),

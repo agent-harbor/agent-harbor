@@ -38,7 +38,7 @@
 //! agent write its prompt, as Claude Code does when a turn starts, into a new
 //! transcript the watcher follows: the task ledger's classes are known only
 //! while the watcher follows the agent's main transcript
-//! (Session-Activity-States.md T0). The test then lists `native-1` again, so
+//! (Session-Activity-States.md T0). The test then lists `NATIVE_ID` again, so
 //! it stays the session the runner saves. The NI-M4 cases write Claude Code's transcript lines themselves,
 //! into a new transcript where the launcher's config directory puts it, so the
 //! recorder's watcher pins and reads it as Claude Code's own; the agent stays
@@ -61,6 +61,8 @@ use ah_core::task_manager_wire::{
 };
 use tokio::sync::mpsc;
 
+#[path = "common/claude_transcript.rs"]
+mod claude_transcript;
 #[path = "common/failure_log.rs"]
 mod failure_log;
 #[path = "common/private_daemon.rs"]
@@ -68,11 +70,15 @@ mod private_daemon;
 #[path = "common/scratch_home.rs"]
 mod scratch_home;
 
+use claude_transcript::TranscriptWriter;
 use failure_log::FailureLog;
 use scratch_home::ScratchWorld;
 
 const SUITE: &str = "runner-prepare-upgrade-lu-m6";
 const SESSION: &str = "sess-prepare";
+/// The agent's native session: a hyphenated UUID, as Claude Code names its
+/// sessions (its resume recipe refuses any other id).
+const NATIVE_ID: &str = "3f0c2a6e-1b7d-4c5e-9a8f-2d4b6c8e0a1f";
 
 /// The agent: draws Claude Code's idle composer, records where the recorder's
 /// hook socket is, and answers every line it is sent by logging it and
@@ -263,15 +269,15 @@ impl Fixture {
         // The agent's native session: a transcript and the directory Claude
         // Code keeps beside it, recorded in the ledger as its watcher would.
         let project = root.join("claude/projects/-work");
-        std::fs::create_dir_all(project.join("native-1/subagents")).unwrap();
-        let transcript = project.join("native-1.jsonl");
+        std::fs::create_dir_all(project.join(NATIVE_ID).join("subagents")).unwrap();
+        let transcript = project.join(format!("{NATIVE_ID}.jsonl"));
         std::fs::write(&transcript, "{\"type\":\"user\"}\n").unwrap();
-        std::fs::write(project.join("native-1/subagents/a.jsonl"), "{}\n").unwrap();
+        std::fs::write(project.join(NATIVE_ID).join("subagents/a.jsonl"), "{}\n").unwrap();
         ah_agents::recorded_native_sessions::RecordedNativeSessionsLedger::new(
             world.ah_home().join(ah_agents::recorded_native_sessions::LEDGER_FILE_NAME),
             SESSION,
         )
-        .record(&ah_core::AgentType::ClaudeCode, "native-1", &transcript)
+        .record(&ah_core::AgentType::ClaudeCode, NATIVE_ID, &transcript)
         .unwrap();
         let repo = root.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
@@ -366,32 +372,15 @@ impl Fixture {
     /// The agent's turn begins: it writes its prompt into a new transcript,
     /// which the recorder's watcher follows (Session-Activity-States.md T0)
     /// and lists in the ledger of recorded native sessions. Once it has, the
-    /// test lists `native-1` again: the ledger's last line is the native
+    /// test lists `NATIVE_ID` again: the ledger's last line is the native
     /// session the runner saves, and these cases check that session's files.
     fn agent_writes_its_prompt(&self) {
-        let mut transcript = TranscriptWriter::new(self);
-        transcript.append(
-            ah_scenario_format::session_state::TranscriptEntry::UserPrompt {
-                origin: "human".into(),
-            },
-        );
+        let mut transcript = TranscriptWriter::new(&self.agent_dir);
+        transcript.agent_writes_its_prompt(self.world.ah_home(), PATIENCE);
         let ledger =
             self.world.ah_home().join(ah_agents::recorded_native_sessions::LEDGER_FILE_NAME);
-        wait_for(
-            "the watcher to follow the agent's transcript",
-            PATIENCE,
-            || {
-                std::fs::read_to_string(&ledger)
-                    .unwrap_or_default()
-                    .contains(&transcript.session_id)
-            },
-        );
         ah_agents::recorded_native_sessions::RecordedNativeSessionsLedger::new(ledger, SESSION)
-            .record(
-                &ah_core::AgentType::ClaudeCode,
-                "native-1",
-                &self.transcript,
-            )
+            .record(&ah_core::AgentType::ClaudeCode, NATIVE_ID, &self.transcript)
             .unwrap();
     }
 }
@@ -706,11 +695,21 @@ async fn prepares_and_fences_at_the_checkpoint(headless: bool, passthrough: bool
     assert_eq!(capture["cause"], "upgrade");
     assert_eq!(capture["agent"]["version"], "2.1.312");
     assert_eq!(
-        std::fs::read_to_string(fixture.state_dir.join("native/native-1.jsonl")).unwrap(),
+        std::fs::read_to_string(
+            fixture.state_dir.join("native").join(format!("{NATIVE_ID}.jsonl"))
+        )
+        .unwrap(),
         std::fs::read_to_string(&fixture.transcript).unwrap(),
         "the transcript is copied"
     );
-    assert!(fixture.state_dir.join("native/native-1/subagents/a.jsonl").is_file());
+    assert!(
+        fixture
+            .state_dir
+            .join("native")
+            .join(NATIVE_ID)
+            .join("subagents/a.jsonl")
+            .is_file()
+    );
 
     // What it records and says. The headless recorder sends its events to the
     // task manager socket it was given; the interactive one to the daemon its
@@ -812,7 +811,7 @@ async fn input_before_the_fence_aborts(headless: bool, passthrough: bool, name: 
     let mut fixture = Fixture::new(name);
     // A session with a lot of native files, so that saving them takes a
     // while: a keystroke typed as the copy starts lands before the fence.
-    let big = fixture.transcript.with_file_name("native-1");
+    let big = fixture.transcript.with_file_name(NATIVE_ID);
     for dir in 0..200 {
         let dir = big.join(format!("d{dir}"));
         std::fs::create_dir_all(&dir).unwrap();
@@ -883,62 +882,6 @@ async fn input_before_the_fence_aborts_the_native_runners_transition() {
     input_before_the_fence_aborts(true, false, "abort-native").await;
 }
 
-/// Writes a Claude Code transcript as Claude Code writes it: a new
-/// `<session>.jsonl` in the project directory of the agent's working
-/// directory, under the config directory the launcher gave it (the agent
-/// reports both in `claude-dirs.txt`), with the lines `ClaudeTranscript`
-/// renders (the shapes the task ledger reads; the session-state scenarios use
-/// the same renderer). The recorder's session watcher picks it up there, so
-/// the lines reach the runner's task ledger as Claude Code's would.
-struct TranscriptWriter {
-    path: PathBuf,
-    session_id: String,
-    cwd: String,
-    lines: ah_scenario_format::session_state::ClaudeTranscript,
-    parent: Option<String>,
-}
-
-impl TranscriptWriter {
-    fn new(fixture: &Fixture) -> Self {
-        Self::for_session(&fixture.agent_dir, uuid::Uuid::new_v4().to_string())
-    }
-
-    /// The transcript of session `session_id` of the agent whose directory is
-    /// `agent_dir`.
-    fn for_session(agent_dir: &Path, session_id: String) -> Self {
-        let dirs = std::fs::read_to_string(agent_dir.join("claude-dirs.txt"))
-            .expect("the agent reports its config directory and working directory");
-        let (config, cwd) = dirs.split_once('\n').expect("two lines");
-        let project = Path::new(config).join("projects").join(
-            ah_agents::claude_code::session_store::claude_project_dir_for_cwd(Path::new(cwd)),
-        );
-        std::fs::create_dir_all(&project).unwrap();
-        let path = project.join(format!("{session_id}.jsonl"));
-        std::fs::File::create(&path).unwrap();
-        Self {
-            path,
-            session_id,
-            cwd: cwd.to_owned(),
-            lines: Default::default(),
-            parent: None,
-        }
-    }
-
-    fn append(&mut self, entry: ah_scenario_format::session_state::TranscriptEntry) {
-        use std::io::Write as _;
-        let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
-        let mut file = std::fs::OpenOptions::new().append(true).open(&self.path).unwrap();
-        for mut line in self.lines.lines(&entry, None, now_ms) {
-            let uuid = uuid::Uuid::new_v4().to_string();
-            line["sessionId"] = self.session_id.clone().into();
-            line["cwd"] = self.cwd.clone().into();
-            line["uuid"] = uuid.clone().into();
-            line["parentUuid"] = self.parent.replace(uuid).into();
-            writeln!(file, "{line}").unwrap();
-        }
-    }
-}
-
 /// How long a check that the runner does not fence holds: longer than the
 /// quiet period (`ah_agent_activity::QUIET_PERIOD_MS`, 5 s) plus the
 /// runner's one-second look and the transcript watcher's latency.
@@ -960,7 +903,7 @@ async fn checkpoint_waits_for_background_subagent(passthrough: bool, name: &str)
     let mut fixture = Fixture::new(name);
     let running = start_recorder(&fixture, true, passthrough, name);
     let client = ipc_client(&fixture);
-    let mut transcript = TranscriptWriter::new(&fixture);
+    let mut transcript = TranscriptWriter::new(&fixture.agent_dir);
     let prepare = || {
         fixture
             .daemon
@@ -1249,7 +1192,7 @@ async fn without_the_ledger_a_subagent_still_blocks_the_checkpoint(passthrough: 
     let other = start_other_recording(&fixture, name, "sess-other", &other_dir, &other_mock);
     let running = start_recorder(&fixture, true, passthrough, name);
     let client = ipc_client(&fixture);
-    let mut transcript = TranscriptWriter::new(&fixture);
+    let mut transcript = TranscriptWriter::new(&fixture.agent_dir);
     fixture
         .daemon
         .to_runner

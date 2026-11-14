@@ -1,8 +1,8 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! LU-M5 version probe: how the lab driver joins the screen checks and the relay
-//! check into the probe's observation (Live-Upgrades.md § Versions no declaration
+//! LU-M5 version probe: how the lab driver joins the screen checks, the relay
+//! check and the sub-agent check (NI-M5) into the probe's observation (Live-Upgrades.md § Versions no declaration
 //! covers, "Unavailable per check"). The join is a pure function of what the
 //! checks showed, so it is tested on `ScreenObservation` values; the real agents
 //! run through it in `probe_lab_agents.rs`.
@@ -25,10 +25,24 @@ fn clean() -> ScreenObservation {
     }
 }
 
+/// The lab's reason for an agent it drives no sub-agent for.
+fn no_sub_agent() -> Result<bool, String> {
+    Err("the lab drives no sub-agent for this agent".into())
+}
+
 fn outcome(agent: &str, screen: &ScreenObservation, relay: Result<bool, String>) -> ProbeOutcome {
+    outcome_with(agent, screen, relay, no_sub_agent())
+}
+
+fn outcome_with(
+    agent: &str,
+    screen: &ScreenObservation,
+    relay: Result<bool, String>,
+    sub_agent: Result<bool, String>,
+) -> ProbeOutcome {
     let declaration = declaration_for(agent).unwrap();
     let version = declaration.tested_versions[0];
-    let shown = join_checks(declaration, screen, relay);
+    let shown = join_checks(declaration, screen, relay, sub_agent);
     // The runner adds the `--version` reading, which passed.
     let observation = ah_agent_activity::ProbeObservation {
         version_answers: true,
@@ -44,8 +58,12 @@ fn outcome(agent: &str, screen: &ScreenObservation, relay: Result<bool, String>)
     evaluate(declaration, version, &observation)
 }
 
-fn unavailable_checks(agent: &str, screen: &ScreenObservation) -> Vec<ProbeCheck> {
-    join_checks(declaration_for(agent).unwrap(), screen, Ok(true))
+fn unavailable_checks(
+    agent: &str,
+    screen: &ScreenObservation,
+    sub_agent: Result<bool, String>,
+) -> Vec<ProbeCheck> {
+    join_checks(declaration_for(agent).unwrap(), screen, Ok(true), sub_agent)
         .unavailable
         .iter()
         .map(|ProbeUnavailable { check, .. }| *check)
@@ -73,12 +91,17 @@ fn agy_without_a_turn_end_reading_is_unavailable_for_that_check() {
     );
 }
 
-/// What nothing here exercises is unavailable for Claude Code: its sub-agent
-/// report, its background command and its watcher class.
+/// What nothing here exercises is unavailable for Claude Code: its
+/// background command and its watcher class, and its sub-agent report when
+/// the sub-agent check gave no reading.
 #[test]
 fn claude_code_declared_checks_nothing_exercises_are_unavailable() {
     assert_eq!(
-        unavailable_checks("claude-code", &clean()),
+        unavailable_checks("claude-code", &clean(), Ok(true)),
+        [ProbeCheck::BackgroundCommand, ProbeCheck::WatcherClass]
+    );
+    assert_eq!(
+        unavailable_checks("claude-code", &clean(), Err("no mock".into())),
         [
             ProbeCheck::SubAgentReport,
             ProbeCheck::BackgroundCommand,
@@ -86,22 +109,48 @@ fn claude_code_declared_checks_nothing_exercises_are_unavailable() {
         ]
     );
     assert_eq!(
-        outcome("claude-code", &clean(), Ok(true)),
+        outcome_with("claude-code", &clean(), Ok(true), Ok(true)),
         ProbeOutcome::Unavailable {
+            check: ProbeCheck::BackgroundCommand
+        }
+    );
+}
+
+/// NI-M5: Claude Code's sub-agent report is the task ledger, which the
+/// sub-agent check reads. A sub-agent the ledger did not report is a failure
+/// of the build, named before the checks the lab cannot make; no reading is
+/// unavailable for that check, with the lab's reason.
+#[test]
+fn claude_code_sub_agent_reading_fails_or_is_unavailable() {
+    assert_eq!(
+        outcome_with("claude-code", &clean(), Ok(true), Ok(false)),
+        ProbeOutcome::Failed {
             check: ProbeCheck::SubAgentReport
         }
     );
+    let join = join_checks(
+        declaration_for("claude-code").unwrap(),
+        &clean(),
+        Ok(true),
+        Err("no mock".into()),
+    );
+    assert_eq!(join.sub_agent_reported, None);
+    assert!(join.unavailable.contains(&ProbeUnavailable {
+        check: ProbeCheck::SubAgentReport,
+        reason: "no mock".into()
+    }));
 }
 
 /// Undeclared signals are not marked: codex has no sub-agent report, and agy
 /// reports no tool executions, so the relay check is no business of agy's.
 #[test]
 fn only_declared_checks_are_marked_unavailable() {
-    assert!(unavailable_checks("codex", &clean()).is_empty());
+    assert!(unavailable_checks("codex", &clean(), no_sub_agent()).is_empty());
     let join = join_checks(
         declaration_for("agy").unwrap(),
         &clean(),
         Err("no relay".into()),
+        no_sub_agent(),
     );
     assert!(join.unavailable.is_empty(), "{:?}", join.unavailable);
 }
@@ -114,6 +163,7 @@ fn an_unmade_relay_check_is_unavailable_with_its_reason() {
         declaration_for("codex").unwrap(),
         &clean(),
         Err("no supervisor".into()),
+        no_sub_agent(),
     );
     assert_eq!(
         join.unavailable,

@@ -85,6 +85,10 @@ sha2 = { workspace = true }
 # the canonical workspace config.
 reqwest = { workspace = true }
 
+# Browser handoffs (`session_handoff`): a remote view's URL is parsed to
+# check it is one before the daemon's proxy forwards to it.
+url = { workspace = true }
+
 # A.7 webhook sink — hex-encode the HMAC tag for the X-AH-Signature
 # header.
 hex = { workspace = true }

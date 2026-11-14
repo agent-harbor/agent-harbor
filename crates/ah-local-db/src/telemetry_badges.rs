@@ -18,7 +18,10 @@
 //!   ledger counts it once: by commit id, and by blinded patch id, so a
 //!   commit rebased or cherry-picked within its repository moves its row to
 //!   the new id instead of adding a second one, and its lines are never
-//!   counted twice.
+//!   counted twice. Each row also keeps the private digest of its commit's
+//!   message (migration `20261113000300_telemetry_badge_message_digest`), by
+//!   which the rollup counts a row without a patch id once with another row
+//!   of its repository ([`ah_domain_types::telemetry_badge::fold_message_duplicates`]).
 //! - [`BadgeUserRollupStore`] — `badge_user_rollups`, the materialized rollup
 //!   one 5-minute bucket serves.
 //! - [`BadgeOrgSettingsStore`] — `org_telemetry_badge_settings`, whether an
@@ -49,9 +52,10 @@
 //! ([`ah_domain_types::telemetry_badge`]).
 
 use ah_domain_types::telemetry_badge::{
-    BadgeCommitObservation, BadgeLedgerCommit, BadgeLedgerPullRequest, BadgeOrgExclusions,
-    BadgePullRequestAction, BadgePullRequestObservation, BadgePullRequestStatus, BadgeTheme,
-    BadgeWindow, TelemetryBadgeConfig, TelemetryBadgeVisibility,
+    BadgeCommitObservation, BadgeForgeMerge, BadgeLedgerCommit, BadgeLedgerPullRequest,
+    BadgeOrgExclusions, BadgePullRequestAction, BadgePullRequestObservation,
+    BadgePullRequestStatus, BadgeTheme, BadgeWindow, TelemetryBadgeConfig,
+    TelemetryBadgeVisibility,
 };
 use sha2::{Digest, Sha256};
 use sqlx::{AnyPool, Row};
@@ -409,8 +413,8 @@ pub enum PullRequestLedgerOutcome {
 }
 
 const COMMIT_COLUMNS: &str = "org_id, repo_fingerprint, project_fingerprint, commit_sha, \
-     patch_id_sha256, first_session_id, first_observed_at, last_observed_at, lines_added, \
-     lines_removed, doc_lines_delta";
+     patch_id_sha256, message_digest_sha256, first_session_id, first_observed_at, \
+     last_observed_at, lines_added, lines_removed, doc_lines_delta";
 
 const PULL_REQUEST_COLUMNS: &str = "org_id, repo_fingerprint, forge_kind, pr_number, \
      first_session_id, latest_head_sha, status, forge_verified, opened_at, merged_at";
@@ -470,6 +474,11 @@ impl<'a> BadgeLedgerStore<'a> {
     /// already held by another row of the repository is the same change
     /// counted twice (a commit recorded before patch ids existed, and its
     /// rebase); the two rows merge into one ([`Self::merge_into_patch_holder`]).
+    ///
+    /// A row without a message digest gains the observation's, whichever
+    /// step matched it; a row's digest, once known, is never replaced. The
+    /// digest decides nothing here: the rollup matches rows without a patch
+    /// id by it ([`ah_domain_types::telemetry_badge::fold_message_duplicates`]).
     pub async fn record_commit(
         &self,
         observer: &BadgeObserver<'_>,
@@ -501,6 +510,7 @@ impl<'a> BadgeLedgerStore<'a> {
                               AND holder.patch_id_sha256 = ?
                         ) THEN ?
                         ELSE patch_id_sha256 END,
+                    message_digest_sha256 = COALESCE(message_digest_sha256, ?),
                     org_id = CASE WHEN {not_feeding} THEN ? ELSE org_id END
                 WHERE user_id = ? AND repo_fingerprint = ? AND commit_sha = ?
                 "#
@@ -508,6 +518,7 @@ impl<'a> BadgeLedgerStore<'a> {
             )
             .await?;
             let patch_id = commit.patch_id_sha256.as_deref();
+            let message_digest = commit.message_digest_sha256.as_deref();
             let mut query = sqlx::query(&sql)
                 .bind(observed_at)
                 .bind(observed_at)
@@ -517,7 +528,8 @@ impl<'a> BadgeLedgerStore<'a> {
                 .bind(user_id)
                 .bind(&commit.repo_fingerprint)
                 .bind(patch_id)
-                .bind(patch_id);
+                .bind(patch_id)
+                .bind(message_digest);
             for excluded in observer.exclusions.org_ids() {
                 query = query.bind(excluded);
             }
@@ -562,6 +574,7 @@ impl<'a> BadgeLedgerStore<'a> {
                                                  ELSE first_observed_at END,
                         last_observed_at = CASE WHEN last_observed_at < ? THEN ?
                                                 ELSE last_observed_at END,
+                        message_digest_sha256 = COALESCE(message_digest_sha256, ?),
                         org_id = CASE WHEN {not_feeding} THEN ? ELSE org_id END
                     WHERE user_id = ? AND repo_fingerprint = ? AND patch_id_sha256 = ?
                     "#
@@ -574,7 +587,8 @@ impl<'a> BadgeLedgerStore<'a> {
                     .bind(observed_at)
                     .bind(observed_at)
                     .bind(observed_at)
-                    .bind(observed_at);
+                    .bind(observed_at)
+                    .bind(message_digest);
                 for excluded in observer.exclusions.org_ids() {
                     query = query.bind(excluded);
                 }
@@ -605,8 +619,9 @@ impl<'a> BadgeLedgerStore<'a> {
                 INSERT INTO badge_attributed_commits (
                     user_id, repo_fingerprint, commit_sha, patch_id_sha256,
                     project_fingerprint, first_session_id, first_observed_at,
-                    last_observed_at, lines_added, lines_removed, doc_lines_delta, org_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    last_observed_at, lines_added, lines_removed, doc_lines_delta, org_id,
+                    message_digest_sha256
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT DO NOTHING
                 "#,
             )
@@ -624,6 +639,7 @@ impl<'a> BadgeLedgerStore<'a> {
                 .bind(to_i64(commit.lines_removed, "lines removed")?)
                 .bind(commit.doc_lines_delta)
                 .bind(observer.org_id)
+                .bind(message_digest)
                 .execute(self.pool)
                 .await?;
             if inserted.rows_affected() > 0 {
@@ -665,7 +681,8 @@ impl<'a> BadgeLedgerStore<'a> {
                   WHERE holder.user_id = ? AND holder.repo_fingerprint = ?
                     AND holder.patch_id_sha256 = ?)
             RETURNING first_session_id, first_observed_at, last_observed_at,
-                      lines_added, lines_removed, doc_lines_delta, org_id
+                      lines_added, lines_removed, doc_lines_delta, org_id,
+                      message_digest_sha256
             "#,
         );
         let removed = sqlx::query(&sql)
@@ -687,6 +704,7 @@ impl<'a> BadgeLedgerStore<'a> {
         let lines_removed: i64 = removed.try_get("lines_removed")?;
         let doc_lines_delta: i64 = removed.try_get("doc_lines_delta")?;
         let removed_org: Option<String> = removed.try_get("org_id")?;
+        let removed_digest: Option<String> = removed.try_get("message_digest_sha256")?;
         // Every right-hand side reads the holder's old values.
         let not_feeding = not_feeding_predicate("org_id", observer.exclusions);
         let sql = portable_conn(
@@ -708,7 +726,8 @@ impl<'a> BadgeLedgerStore<'a> {
                 first_observed_at = CASE WHEN first_observed_at > ? THEN ?
                                          ELSE first_observed_at END,
                 last_observed_at = CASE WHEN last_observed_at < ? THEN ?
-                                        ELSE last_observed_at END
+                                        ELSE last_observed_at END,
+                message_digest_sha256 = COALESCE(message_digest_sha256, ?)
             WHERE user_id = ? AND repo_fingerprint = ? AND patch_id_sha256 = ?
             "#
             ),
@@ -736,6 +755,7 @@ impl<'a> BadgeLedgerStore<'a> {
             .bind(first)
             .bind(last)
             .bind(last)
+            .bind(removed_digest.as_deref())
             .bind(observer.user_id)
             .bind(&commit.repo_fingerprint)
             .bind(patch_id)
@@ -894,6 +914,79 @@ impl<'a> BadgeLedgerStore<'a> {
         Ok(PullRequestLedgerOutcome::Recorded)
     }
 
+    /// Apply a forge's signed merge confirmation (§ "Optional Forge Webhook
+    /// Verification") to every user's ledger, and return the users whose
+    /// rows it changed.
+    ///
+    /// A request row matches when its repository, forge and number are the
+    /// merge's and the merged head is a commit an Agent Harbor session of the
+    /// row's user produced or last saw on the request: the row's
+    /// `latest_head_sha`, or a commit of the user's commit ledger in that
+    /// repository (§ "Forge Webhooks Confirm Merge State Only": matching
+    /// `(repo_fingerprint, pr_number, head_sha)`). A matching row becomes
+    /// `forge_verified`, `merged`, and keeps the earliest merge time. Nothing
+    /// else is written: a merge that matches no row inserts nothing and
+    /// returns no user, so the ledger never admits a request it did not
+    /// already hold. A repeat of the same confirmation changes no row and
+    /// returns no user.
+    ///
+    /// The materialized rollups of the returned users are dropped in the
+    /// same transaction, so their next read counts the confirmation.
+    ///
+    /// The forge statement concerns the request itself, not one user, so
+    /// it confirms every user's row of that request (two users' sessions
+    /// may both have worked on it).
+    pub async fn confirm_forge_merge(&self, merge: &BadgeForgeMerge) -> Result<Vec<String>> {
+        let number = to_i64(merge.pr_number, "request number")?;
+        let merged_at = to_i64(merge.merged_at, "merge time")?;
+        let mut tx = self.pool.begin().await?;
+        // One self-deciding statement: the guard on the current state makes
+        // a repeat a no-op, and `RETURNING` names exactly the rows changed.
+        let sql = portable_conn(
+            &mut tx,
+            r#"
+            UPDATE badge_attributed_prs SET
+                forge_verified = 1,
+                status = 'merged',
+                merged_at = CASE
+                    WHEN merged_at IS NULL OR merged_at > ? THEN ?
+                    ELSE merged_at END
+            WHERE repo_fingerprint = ? AND forge_kind = ? AND pr_number = ?
+              AND (forge_verified = 0 OR status <> 'merged' OR merged_at IS NULL
+                   OR merged_at > ?)
+              AND (latest_head_sha = ?
+                   OR EXISTS (
+                       SELECT 1 FROM badge_attributed_commits AS commits
+                       WHERE commits.user_id = badge_attributed_prs.user_id
+                         AND commits.repo_fingerprint = badge_attributed_prs.repo_fingerprint
+                         AND commits.commit_sha = ?))
+            RETURNING user_id
+            "#,
+        );
+        let rows = sqlx::query(&sql)
+            .bind(merged_at)
+            .bind(merged_at)
+            .bind(&merge.repo_fingerprint)
+            .bind(&merge.forge_kind)
+            .bind(number)
+            .bind(merged_at)
+            .bind(&merge.head_sha)
+            .bind(&merge.head_sha)
+            .fetch_all(&mut *tx)
+            .await?;
+        let mut users = rows
+            .iter()
+            .map(|row| row.try_get::<String, _>("user_id"))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        users.sort();
+        users.dedup();
+        for user_id in &users {
+            BadgeUserRollupStore::invalidate_on(&mut tx, user_id).await?;
+        }
+        tx.commit().await?;
+        Ok(users)
+    }
+
     /// Every commit in `user_id`'s ledger, oldest first, whatever
     /// organization it is counted under (the caller leaves out those that do
     /// not feed the badge).
@@ -915,6 +1008,7 @@ impl<'a> BadgeLedgerStore<'a> {
                     project_fingerprint: row.try_get("project_fingerprint")?,
                     commit_sha: row.try_get("commit_sha")?,
                     patch_id_sha256: row.try_get("patch_id_sha256")?,
+                    message_digest_sha256: row.try_get("message_digest_sha256")?,
                     first_session_id: row.try_get("first_session_id")?,
                     first_observed_at: to_u64(row.try_get("first_observed_at")?, "time")?,
                     last_observed_at: to_u64(row.try_get("last_observed_at")?, "time")?,

@@ -198,7 +198,7 @@ impl PublishedState {
     }
 
     /// The published state an activity observation carries, if it is one.
-    fn of_observation(name: &[u8], payload: &[u8]) -> Option<Self> {
+    pub(crate) fn of_observation(name: &[u8], payload: &[u8]) -> Option<Self> {
         (name == ah_agent_activity::STATE_EVENT.as_bytes())
             .then(|| Self::parse(payload))
             .flatten()
@@ -341,6 +341,7 @@ impl WaitFold {
             | SessionEvent::SessionAwaitingInputKind(_)
             | SessionEvent::AgentQuestion(_)
             | SessionEvent::LoginRequired(_)
+            | SessionEvent::ApprovalRequired(_)
             | SessionEvent::SessionResumed(_)
             | SessionEvent::UserInput(_)
             | SessionEvent::ToolUse(_) => true,
@@ -360,6 +361,7 @@ impl WaitFold {
                 | SessionEvent::SessionAwaitingInputKind(_)
                 | SessionEvent::AgentQuestion(_)
                 | SessionEvent::LoginRequired(_)
+                | SessionEvent::ApprovalRequired(_)
         )
     }
 
@@ -385,6 +387,13 @@ impl WaitFold {
                 Some(String::from_utf8_lossy(&question.prompt).into_owned()),
             ),
             SessionEvent::LoginRequired(_) => self.park(event, Kind::LoginRequest, None),
+            // The card shows what will happen, so the step's summary rides in
+            // the item's question text.
+            SessionEvent::ApprovalRequired(approval) => self.park(
+                event,
+                Kind::ApprovalRequest,
+                Some(String::from_utf8_lossy(&approval.summary).into_owned()),
+            ),
             // The releases (module docs).
             SessionEvent::SessionResumed(_) => {
                 self.waiting = None;
@@ -495,6 +504,7 @@ fn outlives_agent(kind: ah_inbox::InboxItemKind) -> bool {
         ah_inbox::InboxItemKind::BlockedQuestion
             | ah_inbox::InboxItemKind::PermissionGate
             | ah_inbox::InboxItemKind::LoginRequest
+            | ah_inbox::InboxItemKind::ApprovalRequest
     )
 }
 
@@ -583,6 +593,7 @@ fn specificity(kind: ah_inbox::InboxItemKind) -> u8 {
         ah_inbox::InboxItemKind::BlockedQuestion => 1,
         ah_inbox::InboxItemKind::PermissionGate => 2,
         ah_inbox::InboxItemKind::LoginRequest => 3,
+        ah_inbox::InboxItemKind::ApprovalRequest => 3,
     }
 }
 
@@ -763,6 +774,9 @@ struct ItemContext {
     request_id: Option<String>,
     /// The session's status when the inbox was read.
     status: ah_rest_api_contract::SessionStatus,
+    /// The session's Manager role, when it is one of the Manager's own
+    /// ([`crate::manager_session::MANAGER_ROLE_LABEL`]).
+    manager_role: Option<String>,
 }
 
 /// The inbox ranked at the server clock's now, each item with what the
@@ -866,6 +880,11 @@ async fn ranked_inbox(
                 cache_warmth,
                 request_id: waiting.request_id,
                 status: session.status.clone(),
+                manager_role: session
+                    .task
+                    .labels
+                    .get(crate::manager_session::MANAGER_ROLE_LABEL)
+                    .cloned(),
             },
         );
     }
@@ -926,6 +945,7 @@ fn wire_kind(kind: ah_inbox::InboxItemKind) -> InboxItemKind {
         ah_inbox::InboxItemKind::EndedTurn => InboxItemKind::EndedTurn,
         ah_inbox::InboxItemKind::PermissionGate => InboxItemKind::PermissionGate,
         ah_inbox::InboxItemKind::LoginRequest => InboxItemKind::LoginRequest,
+        ah_inbox::InboxItemKind::ApprovalRequest => InboxItemKind::ApprovalRequest,
         ah_inbox::InboxItemKind::AsyncFeedback => InboxItemKind::AsyncFeedback,
     }
 }
@@ -1160,6 +1180,10 @@ pub(crate) struct WaitingItem {
     pub status: ah_rest_api_contract::SessionStatus,
     /// The server's estimate, with its stake.
     pub warmth: Option<ah_llm_cost::CacheWarmth>,
+    /// The role of the Manager session that waits
+    /// ([`crate::manager_session::MANAGER_ROLE_LABEL`]); `None` for any
+    /// other session.
+    pub manager_role: Option<String>,
 }
 
 /// The default inbox's items ([`default_inbox_scope`]), in the served order,
@@ -1188,6 +1212,7 @@ pub(crate) async fn default_inbox_items(
             request_id: context.request_id,
             status: context.status,
             warmth: item.candidate.warmth,
+            manager_role: context.manager_role,
         })
         .collect();
     Ok((items, ranked.now))

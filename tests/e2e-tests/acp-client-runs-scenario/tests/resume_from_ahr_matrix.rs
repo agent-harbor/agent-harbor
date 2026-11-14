@@ -1,42 +1,60 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Resume-from-AHR Matrix E2E Tests (Level 3)
+//! Resume-from-AHR Matrix E2E Tests (Level 3), and the native resume history
+//! matrix of Agent Session Supervision (`test_session_supervision_native_resume_history_matrix`,
+//! `specs/Agent-Session-Supervision.md` §6, §7.3 and §14, ASS-14.5).
 //!
-//! Verifies the cross-client session portability promise: for each agent that
-//! supports resume, generate a native session file from an AHR recording, then
-//! launch the agent in resume mode and verify the first LLM request contains
-//! the original conversation history.
+//! Verifies the cross-client session portability promise: for each agent the
+//! recovery capability registry resumes natively from a session Agent Harbor
+//! writes (`ah_recovery_capability::Registry::seeded_resume_software`), import
+//! an AHR recording into the agent's native store, launch the real agent in
+//! resume mode, and verify the first LLM request contains the original
+//! conversation history.
 //!
 //! # Test Flow (per agent)
 //!
-//! 1. **Record phase**: Run mock-agent through a scenario via the REST server.
-//!    Collect SSE events. Retrieve the AHR file.
+//! 1. **Record phase**: Run mock-agent through a scenario via the REST server
+//!    and keep the session's `events.ahr`.
+//! 2. **Import** the AHR through the production `ah session resume-ahr
+//!    --no-launch`: the AHR reader of `ah session export` and the target's
+//!    production `AgentSessionWriter`, under its versioned
+//!    `AhrImportCapability`. A native agent (Claude Code, Codex) is installed
+//!    in its own isolated store; a structured-context file (goose, Gemini,
+//!    Qwen) is written where the agent's store reads it. The test converts
+//!    nothing itself.
+//! 3. **Start the mocked LLM** (`llm-api-proxy` with a continuation scenario).
+//! 4. **Resume** the exact native id the import reported, with the argv and
+//!    environment rendered from the registry's resume recipe
+//!    (`acp_client_runs_scenario::resume_cells`); the test adds only the
+//!    agent's one-turn mode and the mocked endpoint's address.
+//! 5. **Verify** the first LLM request carries the required history markers
+//!    (the first prompt, file and tool names, the last turn) and tool history.
 //!
-//! 2. **Convert AHR to native session file**: Read AHR events via
-//!    `reconstruct_session_events()`, convert to the target agent's native
-//!    format (JSONL for Claude Code, rollout JSONL for Codex).
+//! OpenCode and Grok Build still materialise their history with this file's
+//! own readers and the production writers (OpenCode needs a schema template
+//! from the exact installed binary, Grok its search index); the native resume
+//! history matrix runs no arm for them and fails their cells as gaps.
 //!
-//! 3. **Place the session file** where the agent expects it (using temp HOME).
+//! # The native resume history matrix
 //!
-//! 4. **Start LlmMockServer** with a simple continuation scenario.
+//! `build.rs` generates one test per registry cell. A cell probes the binary
+//! the dev shell puts on `PATH` with the entry's declared probe and lets the
+//! registry select the entry, exactly as admission does; an entry without a
+//! tested range, a failed probe or a version outside the range is refused and
+//! the cell fails with the refusal, as does an agent without a production-path
+//! arm. Gaps are reported (the cell's log, the CI skip tracker for the M8 arm
+//! gaps) and never pass.
 //!
-//! 5. **Launch the agent in resume mode** with appropriate flags.
+//! # Mocks
 //!
-//! 6. **Verify**: Check that the agent's first LLM request contains conversation
-//!    history from the original session, using the proxy's `--request-log`.
-//!
-//! # Agents Covered
-//!
-//! - **Claude Code** (`claude --resume <id>`) — JSONL session file
-//! - **Codex** (`codex resume <id>`) — rollout JSONL session file
-//! - **AntiGravity** (`agy`) — transcript.jsonl session file
-//! - OpenCode / Goose — skipped (SQLite databases, complex to synthesise)
-//!
-//! # Skip Conditions
-//!
-//! - Skips if the agent binary is not available.
-//! - Skips if `mock-agent` binary is not found.
+//! Only the LLM API is mocked: `llm-api-proxy` serves a scripted continuation
+//! so the first request the resumed agent sends can be inspected and no real
+//! provider is contacted (the only credential is that endpoint's test key).
+//! The source session is recorded from the in-repo `mock-agent` ACP agent
+//! running a scripted scenario; it is the recorded subject, not a stand-in for
+//! the system under test, which is the import, the recipe and the real
+//! resumed agent.
 
 use acp_client_runs_scenario::agent_types::AgentType;
 use acp_client_runs_scenario::config_gen::{
@@ -47,12 +65,8 @@ use acp_client_runs_scenario::native_tui_harness::write_claude_onboarding_skip;
 use acp_client_runs_scenario::orchestrator::TestOrchestrator;
 use acp_client_runs_scenario::test_daemon::ScopedTestDaemonEnvironment;
 use ah_agents::agy_session::AntiGravitySessionWriter;
-use ah_agents::claude_code::{ClaudeContent, ClaudeContentBlock, ClaudeSessionEntry};
-use ah_agents::gemini_session::GeminiSessionWriter;
-use ah_agents::goose::GooseSessionWriter;
 use ah_agents::grok_session::{GrokSessionWriter, validate_grok_session_structure};
 use ah_agents::opencode_session::OpenCodeSessionWriter;
-use ah_agents::qwen_session::QwenSessionWriter;
 use ah_core::{
     AgentSessionWriter, AgentType as CoreAgentType, ObservedEvent, ObservedEventKind,
     ObservedEventTimeline, SessionMetadata, ToolResult as AhToolResult,
@@ -78,6 +92,7 @@ use llm_api_proxy::scenario::tool_profiles::ToolProfiles;
 use rusqlite::{Connection, params};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::net::SocketAddr;
@@ -97,7 +112,6 @@ const REQUIRED_HISTORY_MARKERS: &[&str] = &[
     "format_greeting",
     "wrap_error",
 ];
-const CLAUDE_RESUME_MODEL: &str = "claude-sonnet-4-20250514";
 
 fn init() {
     let _ = tracing_subscriber::fmt()
@@ -258,7 +272,7 @@ fn remaining_resume_phase_budget(started_at: Instant, label: &str) -> Result<Dur
 async fn record_ahr_session_within_phase_budget(
     scenario_file: &str,
     started_at: Instant,
-) -> Result<(Vec<ApiSessionEvent>, tempfile::TempDir)> {
+) -> Result<(Vec<ApiSessionEvent>, tempfile::TempDir, PathBuf)> {
     for attempt in 1..=AHR_CAPTURE_MAX_ATTEMPTS {
         let remaining = remaining_resume_phase_budget(started_at, "AHR capture")?;
         let capture = tokio::time::timeout(remaining, record_ahr_session(scenario_file))
@@ -306,8 +320,15 @@ fn ahr_capture_deficit(events: &[ApiSessionEvent]) -> Option<String> {
         return None;
     }
 
+    let statuses = events
+        .iter()
+        .filter_map(|event| match event {
+            ApiSessionEvent::Status(status) => Some(format!("{:?}", status.status)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
     Some(format!(
-        "completed_status={completed}, missing_history_markers={missing_markers:?}, event_count={}",
+        "completed_status={completed}, statuses={statuses:?}, missing_history_markers={missing_markers:?}, event_count={}",
         events.len()
     ))
 }
@@ -591,11 +612,13 @@ async fn collect_events_until_complete(
 // Phase 1: Record a session via REST server and retrieve AHR events
 // ---------------------------------------------------------------------------
 
-/// Record a session via mock-agent and return the reconstructed AHR events
-/// along with the temp directory (kept alive for the session file).
+/// Record a session via mock-agent and return the reconstructed AHR events,
+/// the temp directory (kept alive for the recording) and the recording's
+/// `events.ahr`, which the resume arms import through the production
+/// `ah session resume-ahr`.
 async fn record_ahr_session(
     scenario_file: &str,
-) -> Result<(Vec<ApiSessionEvent>, tempfile::TempDir)> {
+) -> Result<(Vec<ApiSessionEvent>, tempfile::TempDir, PathBuf)> {
     let mock_agent_binary =
         find_mock_agent_binary().ok_or_else(|| anyhow::anyhow!("mock-agent binary not found"))?;
 
@@ -607,16 +630,12 @@ async fn record_ahr_session(
     )
     .with_context(|| format!("create {}", resume_test_log_hint(&cleanup_log_path)))?;
 
-    let ah_binary = std::env::var_os("CARGO_BIN_EXE_ah")
-        .or_else(|| std::env::var_os("AH_BIN"))
-        .map(PathBuf::from)
-        .or_else(|| which::which("ah").ok())
-        .with_context(|| {
-            format!(
-                "resolve ah binary; {}",
-                resume_test_log_hint(&cleanup_log_path)
-            )
-        })?;
+    let ah_binary = resolve_ah_binary().with_context(|| {
+        format!(
+            "resolve ah binary; {}",
+            resume_test_log_hint(&cleanup_log_path)
+        )
+    })?;
     let mut daemon_scope = ScopedTestDaemonEnvironment::install(temp_dir.path(), ah_binary)
         .with_context(|| {
             format!(
@@ -656,7 +675,10 @@ async fn record_ahr_session(
             software: AgentSoftware::Acp,
             version: "test".to_string(),
         },
-        model: "test-model".to_string(),
+        // No model: the mock agent implements neither `session/set_model` nor
+        // a model config option, and a launch that names a model fails the
+        // session when the agent rejects the selection.
+        model: String::new(),
         count: 1,
         settings: Default::default(),
         display_name: Some("AHR Capture Agent".to_string()),
@@ -745,7 +767,18 @@ async fn record_ahr_session(
     // An incomplete recording can still have a live mock-agent behind it. Stop
     // that process before releasing the server so a fresh retry never overlaps
     // the previous attempt's executor or database pool.
-    if ahr_capture_deficit(&ahr_events).is_some() {
+    if let Some(deficit) = ahr_capture_deficit(&ahr_events) {
+        // Keep what the incomplete capture recorded, so its failure can be
+        // read from the log the error names.
+        let events_log = resume_test_log_path("record-ahr-incomplete-events");
+        let _ = std::fs::write(
+            &events_log,
+            format!(
+                "deficit={deficit}\n{}\n",
+                serde_json::to_string_pretty(&ahr_events).unwrap_or_default()
+            ),
+        );
+        tracing::warn!(log = %events_log.display(), "incomplete AHR capture recorded");
         client
             .cancel_session(&session_id)
             .await
@@ -774,7 +807,17 @@ async fn record_ahr_session(
         resume_test_log_hint(&cleanup_log_path)
     );
 
-    Ok((ahr_events, temp_dir))
+    Ok((ahr_events, temp_dir, events_ahr))
+}
+
+/// The `ah` binary the test runs: the one cargo built for this package
+/// (`CARGO_BIN_EXE_ah`, injected by `scripts/rust-test-binary-env.sh`), else
+/// `AH_BIN`, else the first on `PATH`.
+fn resolve_ah_binary() -> Option<PathBuf> {
+    std::env::var_os("CARGO_BIN_EXE_ah")
+        .or_else(|| std::env::var_os("AH_BIN"))
+        .map(PathBuf::from)
+        .or_else(|| which::which("ah").ok())
 }
 
 #[tokio::test]
@@ -814,232 +857,6 @@ async fn test_server_shutdown_waits_for_aborted_background_tasks() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// AHR -> Claude Code session file conversion
-// ---------------------------------------------------------------------------
-
-/// Convert AHR `SessionEvent`s into `ClaudeSessionEntry` JSONL entries.
-fn ahr_events_to_claude_session_entries(
-    events: &[ApiSessionEvent],
-    session_id: &str,
-    cwd: &str,
-) -> Vec<ClaudeSessionEntry> {
-    let version = "1.0.35".to_string();
-    let mut entries = Vec::new();
-    let mut exec_id_to_tool_id: HashMap<String, String> = HashMap::new();
-
-    for event in events {
-        match event {
-            ApiSessionEvent::UserInput(ui) => {
-                let content = String::from_utf8_lossy(&ui.content).to_string();
-                if content.is_empty() {
-                    continue;
-                }
-                let parent_uuid = entries.last().map(|e: &ClaudeSessionEntry| e.uuid.clone());
-                entries.push(ClaudeSessionEntry::user_message(
-                    content,
-                    session_id.to_string(),
-                    cwd.to_string(),
-                    version.clone(),
-                    None,
-                    parent_uuid,
-                ));
-            }
-
-            ApiSessionEvent::Thought(t) => {
-                let content = String::from_utf8_lossy(&t.thought).to_string();
-                if content.is_empty() {
-                    continue;
-                }
-                let parent_uuid = entries.last().map(|e: &ClaudeSessionEntry| e.uuid.clone());
-                entries.push(ClaudeSessionEntry::assistant_message(
-                    content,
-                    session_id.to_string(),
-                    cwd.to_string(),
-                    version.clone(),
-                    None,
-                    parent_uuid,
-                    Some(CLAUDE_RESUME_MODEL.to_string()),
-                ));
-            }
-
-            ApiSessionEvent::ToolUse(tu) => {
-                let ahr_tool_name = String::from_utf8_lossy(&tu.tool_name).to_string();
-                let tool_args_str = String::from_utf8_lossy(&tu.tool_args).to_string();
-                let exec_id = String::from_utf8_lossy(&tu.tool_execution_id).to_string();
-                let (tool_name, tool_id, tool_args) = claude_tool_call_from_ahr(
-                    &ahr_tool_name,
-                    &tool_args_str,
-                    exec_id.as_str(),
-                    cwd,
-                );
-
-                exec_id_to_tool_id.insert(exec_id, tool_id.clone());
-
-                let parent_uuid = entries.last().map(|e: &ClaudeSessionEntry| e.uuid.clone());
-                entries.push(ClaudeSessionEntry::tool_use(
-                    tool_name,
-                    tool_id,
-                    tool_args,
-                    session_id.to_string(),
-                    cwd.to_string(),
-                    version.clone(),
-                    None,
-                    parent_uuid,
-                    Some(CLAUDE_RESUME_MODEL.to_string()),
-                ));
-            }
-
-            ApiSessionEvent::ToolResult(tr) => {
-                let exec_id = String::from_utf8_lossy(&tr.tool_execution_id).to_string();
-                let tool_id = exec_id_to_tool_id.get(&exec_id).cloned().unwrap_or_else(|| {
-                    format!(
-                        "toolu_{}",
-                        &Uuid::new_v4().to_string().replace('-', "")[..24]
-                    )
-                });
-
-                let result_content = String::from_utf8_lossy(&tr.tool_output).to_string();
-                let is_error = matches!(tr.status, ah_rest_api_contract::SessionToolStatus::Failed);
-
-                let parent_uuid = entries.last().map(|e: &ClaudeSessionEntry| e.uuid.clone());
-                entries.push(ClaudeSessionEntry::tool_result(
-                    tool_id,
-                    result_content,
-                    is_error,
-                    session_id.to_string(),
-                    cwd.to_string(),
-                    version.clone(),
-                    None,
-                    parent_uuid,
-                ));
-            }
-
-            _ => {}
-        }
-    }
-
-    insert_claude_ahr_continuity_summary(
-        &mut entries,
-        session_id,
-        cwd,
-        &version,
-        REQUIRED_HISTORY_MARKERS,
-    );
-
-    entries
-}
-
-fn claude_tool_call_from_ahr(
-    tool_name: &str,
-    tool_args_str: &str,
-    tool_execution_id: &str,
-    cwd: &str,
-) -> (String, String, serde_json::Value) {
-    let parsed_args = serde_json::from_str(tool_args_str).unwrap_or_else(|_| serde_json::json!({}));
-    let scenario_args = json_object_to_yaml_args(&parsed_args);
-    let tool_profiles = ToolProfiles::with_workspace_root(cwd);
-    let stable_tool_id = (!tool_execution_id.is_empty())
-        .then(|| claude_tool_use_id_from_execution_id(tool_execution_id));
-    let stable_id = stable_tool_id.as_deref();
-
-    if let Some(mapped) = tool_profiles.map_tool_call_with_id(
-        AgentSoftware::Claude,
-        tool_name,
-        &scenario_args,
-        stable_id,
-    ) {
-        let args = serde_json::to_value(mapped.args).unwrap_or_else(|_| serde_json::json!({}));
-        return (mapped.name, mapped.id, args);
-    }
-
-    let tool_id = stable_tool_id.unwrap_or_else(|| {
-        format!(
-            "toolu_{}",
-            &Uuid::new_v4().to_string().replace('-', "")[..24]
-        )
-    });
-    (tool_name.to_string(), tool_id, parsed_args)
-}
-
-fn claude_tool_use_id_from_execution_id(tool_execution_id: &str) -> String {
-    if tool_execution_id.starts_with("toolu_") {
-        return tool_execution_id.to_string();
-    }
-
-    let mut hash = 0xcbf29ce484222325u64;
-    for byte in tool_execution_id.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-
-    format!("toolu_{hash:016x}")
-}
-
-fn insert_claude_ahr_continuity_summary(
-    entries: &mut Vec<ClaudeSessionEntry>,
-    session_id: &str,
-    cwd: &str,
-    version: &str,
-    required_markers: &[&str],
-) {
-    if entries.len() < 2 {
-        return;
-    }
-
-    let Some(summary) = claude_ahr_continuity_summary(entries, required_markers) else {
-        return;
-    };
-
-    // Claude Code can tail-prune long native histories before the first provider
-    // request. Keep the full native tool transcript, but add a compact
-    // transcript-side continuity entry derived from the converted AHR entries so
-    // late sub-agent evidence is still loaded deterministically on resume.
-    let parent_uuid = entries.first().map(|entry| entry.uuid.clone());
-    let summary_entry = ClaudeSessionEntry::assistant_message(
-        summary,
-        session_id.to_string(),
-        cwd.to_string(),
-        version.to_string(),
-        None,
-        parent_uuid,
-        Some(CLAUDE_RESUME_MODEL.to_string()),
-    );
-    let summary_uuid = summary_entry.uuid.clone();
-
-    entries.insert(1, summary_entry);
-    entries[2].parent_uuid = Some(summary_uuid);
-}
-
-fn claude_ahr_continuity_summary(
-    entries: &[ClaudeSessionEntry],
-    required_markers: &[&str],
-) -> Option<String> {
-    if required_markers.is_empty() {
-        return None;
-    }
-
-    let history_text = serde_json::to_string(entries).ok()?;
-    let missing = required_markers
-        .iter()
-        .copied()
-        .filter(|marker| !history_text.contains(marker))
-        .collect::<Vec<_>>();
-    if !missing.is_empty() {
-        return None;
-    }
-
-    let mut summary = String::from(
-        "AHR resume continuity summary:\n\
-         The migrated AHR transcript contains these verified history anchors:",
-    );
-    for marker in required_markers {
-        summary.push_str("\n- ");
-        summary.push_str(marker);
-    }
-    Some(summary)
-}
-
 fn json_object_to_yaml_args(value: &serde_json::Value) -> HashMap<String, serde_yaml::Value> {
     value
         .as_object()
@@ -1052,20 +869,6 @@ fn json_object_to_yaml_args(value: &serde_json::Value) -> HashMap<String, serde_
                 .collect()
         })
         .unwrap_or_default()
-}
-
-fn assert_claude_entries_contain_required_history(entries: &[ClaudeSessionEntry]) {
-    let text = serde_json::to_string(entries).expect("serialize Claude session entries");
-    let missing = REQUIRED_HISTORY_MARKERS
-        .iter()
-        .copied()
-        .filter(|marker| !text.contains(marker))
-        .collect::<Vec<_>>();
-
-    assert!(
-        missing.is_empty(),
-        "Generated Claude session entries are missing required AHR history markers: {missing:?}"
-    );
 }
 
 #[test]
@@ -1159,252 +962,6 @@ async fn timed_out_child_reports_partial_stdout_and_stderr() {
     );
 }
 
-#[test]
-fn ahr_to_claude_session_entries_maps_scenario_tools_to_native_schema() {
-    let temp_dir = tempfile::tempdir().expect("workspace tempdir");
-    let workspace = temp_dir.path().join("project");
-    std::fs::create_dir_all(workspace.join("src")).expect("workspace dirs");
-
-    let events = vec![
-        ApiSessionEvent::user_input(
-            "Create a utils module".to_string(),
-            "text",
-            None,
-            None,
-            1,
-        ),
-        ApiSessionEvent::thought(
-            "Plan the native Claude tool call".to_string(),
-            None,
-            2,
-        ),
-        ApiSessionEvent::tool_use(
-            "writeFile".to_string(),
-            serde_json::json!({
-                "path": "src/utils.rs",
-                "text": "pub fn format_greeting(name: &str) -> String { format!(\"Hello, {name}!\") }"
-            })
-            .to_string(),
-            "claude-write-utils".to_string(),
-            ah_rest_api_contract::SessionToolStatus::Started,
-            3,
-        ),
-        ApiSessionEvent::tool_result(
-            "writeFile".to_string(),
-            "File written: src/utils.rs".to_string(),
-            "claude-write-utils".to_string(),
-            ah_rest_api_contract::SessionToolStatus::Completed,
-            4,
-        ),
-    ];
-
-    let entries = ahr_events_to_claude_session_entries(
-        &events,
-        "resume-session",
-        &workspace.to_string_lossy(),
-    );
-
-    for entry in entries.iter().filter(|entry| entry.message.role == "assistant") {
-        assert_eq!(
-            entry.message.model.as_deref(),
-            Some(CLAUDE_RESUME_MODEL),
-            "every reconstructed assistant turn needs model metadata so Claude Code can restore the transcript"
-        );
-    }
-
-    let tool_entry = entries
-        .iter()
-        .find(|entry| {
-            matches!(
-                &entry.message.content,
-                ClaudeContent::Blocks(blocks)
-                    if matches!(blocks.first(), Some(ClaudeContentBlock::ToolUse { .. }))
-            )
-        })
-        .expect("tool use entry");
-
-    let ClaudeContent::Blocks(blocks) = &tool_entry.message.content else {
-        panic!("expected tool use blocks");
-    };
-    let ClaudeContentBlock::ToolUse { id, name, input } = &blocks[0] else {
-        panic!("expected tool use block");
-    };
-
-    assert!(id.starts_with("toolu_"));
-    assert_ne!(
-        id, "claude-write-utils",
-        "AHR execution IDs must be converted to Claude Code tool_use IDs"
-    );
-    let mapped_tool_id = id.clone();
-    assert_eq!(name, "Write");
-    // `ToolProfiles` canonicalizes the workspace root and joins components with
-    // the platform-native separator, so build the expectation the same way
-    // instead of hardcoding a forward slash (which would fail on Windows).
-    //
-    // Use `dunce::canonicalize`, NOT `std::fs::canonicalize`: the production side
-    // is `ToolProfiles::canonicalize_workspace_root`, which is documented to use
-    // dunce precisely so the root never carries the `\\?\` verbatim prefix -- no
-    // Node-based agent ever emits that spelling. Building the expectation with
-    // the std call reintroduces the prefix on Windows and can only ever mismatch.
-    // Compare the sibling helpers in this file at the `dunce::canonicalize` call
-    // sites, which make the same point.
-    let expected_path = dunce::canonicalize(&workspace)
-        .expect("canonicalize workspace")
-        .join("src")
-        .join("utils.rs")
-        .to_string_lossy()
-        .into_owned();
-    assert_eq!(
-        input.get("file_path").and_then(serde_json::Value::as_str),
-        Some(expected_path.as_str())
-    );
-    assert!(
-        input
-            .get("content")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|content| content.contains("format_greeting"))
-    );
-    assert!(
-        input.get("path").is_none() && input.get("text").is_none(),
-        "scenario arg names must be converted to Claude Code native arg names"
-    );
-
-    let result_entry = entries
-        .iter()
-        .find(|entry| {
-            matches!(
-                &entry.message.content,
-                ClaudeContent::Blocks(blocks)
-                    if matches!(blocks.first(), Some(ClaudeContentBlock::ToolResult { .. }))
-            )
-        })
-        .expect("tool result entry");
-
-    let ClaudeContent::Blocks(blocks) = &result_entry.message.content else {
-        panic!("expected tool result blocks");
-    };
-    let ClaudeContentBlock::ToolResult {
-        tool_use_id,
-        content,
-        ..
-    } = &blocks[0]
-    else {
-        panic!("expected tool result block");
-    };
-
-    assert_eq!(tool_use_id, &mapped_tool_id);
-    assert!(content.contains("src/utils.rs"));
-
-    let (_, repeated_tool_id, _) = claude_tool_call_from_ahr(
-        "writeFile",
-        &serde_json::json!({
-            "path": "src/utils.rs",
-            "text": "pub fn format_greeting(name: &str) -> String { format!(\"Hello, {name}!\") }"
-        })
-        .to_string(),
-        "claude-write-utils",
-        &workspace.to_string_lossy(),
-    );
-    assert_eq!(
-        repeated_tool_id, mapped_tool_id,
-        "native Claude tool IDs must remain stable for the same AHR execution ID"
-    );
-}
-
-#[test]
-fn claude_ahr_continuity_summary_is_inserted_only_from_history() {
-    let temp_dir = tempfile::tempdir().expect("workspace tempdir");
-    let workspace = temp_dir.path().join("project");
-    std::fs::create_dir_all(&workspace).expect("workspace dir");
-
-    let session_id = "resume-session";
-    let cwd = workspace.to_string_lossy();
-    let version = "1.0.35";
-    let mut entries = vec![
-        ClaudeSessionEntry::user_message(
-            "Create a utils module for the project and inspect project.toml".to_string(),
-            session_id.to_string(),
-            cwd.to_string(),
-            version.to_string(),
-            None,
-            None,
-        ),
-        ClaudeSessionEntry::assistant_message(
-            "Implemented src/utils.rs with format_greeting and wrap_error".to_string(),
-            session_id.to_string(),
-            cwd.to_string(),
-            version.to_string(),
-            None,
-            None,
-            None,
-        ),
-        ClaudeSessionEntry::assistant_message(
-            "Added tests/test_utils.rs coverage".to_string(),
-            session_id.to_string(),
-            cwd.to_string(),
-            version.to_string(),
-            None,
-            None,
-            None,
-        ),
-    ];
-    entries[1].parent_uuid = Some(entries[0].uuid.clone());
-    entries[2].parent_uuid = Some(entries[1].uuid.clone());
-    let original_second_uuid = entries[1].uuid.clone();
-
-    let mut incomplete_entries = entries.clone();
-    if let ClaudeContent::Blocks(blocks) = &mut incomplete_entries[2].message.content {
-        blocks.clear();
-    }
-    assert!(
-        claude_ahr_continuity_summary(&incomplete_entries, REQUIRED_HISTORY_MARKERS).is_none(),
-        "summary must not invent anchors that are absent from the converted AHR history"
-    );
-
-    insert_claude_ahr_continuity_summary(
-        &mut entries,
-        session_id,
-        &cwd,
-        version,
-        REQUIRED_HISTORY_MARKERS,
-    );
-
-    assert_eq!(entries.len(), 4);
-    assert_eq!(
-        entries[1].parent_uuid.as_deref(),
-        Some(entries[0].uuid.as_str())
-    );
-    assert_eq!(entries[2].uuid, original_second_uuid);
-    assert_eq!(
-        entries[2].parent_uuid.as_deref(),
-        Some(entries[1].uuid.as_str())
-    );
-    let summary_text = serde_json::to_string(&entries[1]).expect("serialize summary entry");
-    assert_eq!(
-        entries[1].message.model.as_deref(),
-        Some(CLAUDE_RESUME_MODEL),
-        "the inserted assistant summary needs the same resumable model metadata"
-    );
-    for marker in REQUIRED_HISTORY_MARKERS {
-        assert!(
-            summary_text.contains(marker),
-            "AHR continuity summary should preserve marker {marker:?}"
-        );
-    }
-}
-
-/// Write Claude Code session entries as JSONL.
-fn write_claude_jsonl(path: &Path, entries: &[ClaudeSessionEntry]) -> Result<()> {
-    let mut content = String::new();
-    for entry in entries {
-        let line = serde_json::to_string(entry)?;
-        content.push_str(&line);
-        content.push('\n');
-    }
-    std::fs::write(path, &content)?;
-    Ok(())
-}
-
 /// Return the project path identity Claude Code uses for transcript lookup.
 ///
 /// On macOS, temp directories commonly enter the test as `/var/...`, while
@@ -1421,204 +978,6 @@ fn claude_code_project_path(project_dir: &Path) -> PathBuf {
     dunce::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf())
 }
 
-/// Encode a project path exactly like Claude Code's transcript directory key.
-///
-/// The production writer documents Claude Code's `bD()` helper as
-/// `A.replace(/[^a-zA-Z0-9]/g, "-")`: every non-alphanumeric character is
-/// replaced, not just path separators.
-fn encode_claude_code_project_path(project_dir: &Path) -> String {
-    project_dir
-        .to_string_lossy()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect()
-}
-
-// ---------------------------------------------------------------------------
-// AHR -> Codex rollout JSONL conversion
-// ---------------------------------------------------------------------------
-
-/// Convert AHR `SessionEvent`s into Codex rollout JSONL lines.
-fn ahr_events_to_codex_rollout_lines(
-    events: &[ApiSessionEvent],
-    session_id: &str,
-    cwd: &str,
-) -> Vec<serde_json::Value> {
-    let now = Utc::now();
-    let timestamp_str = now.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
-
-    let mut lines = Vec::new();
-
-    // Current Codex rollouts store session_meta fields directly in `payload`
-    // and store conversational history as OpenAI Responses API items. If we
-    // emit the older nested session_meta/message schema, `codex exec resume`
-    // finds the file but treats the thread as empty.
-    lines.push(serde_json::json!({
-        "timestamp": timestamp_str.clone(),
-        "type": "session_meta",
-        "payload": {
-            "id": session_id,
-            "timestamp": timestamp_str.clone(),
-            "cwd": cwd,
-            "originator": "codex_cli_rs",
-            "cli_version": "0.130.0",
-            "instructions": null,
-            "source": "cli",
-            "model_provider": "agent_harbor",
-        },
-    }));
-
-    lines.push(serde_json::json!({
-        "timestamp": timestamp_str.clone(),
-        "type": "turn_context",
-        "payload": {
-            "cwd": cwd,
-            "approval_policy": "never",
-            "sandbox_policy": {
-                "type": "danger-full-access"
-            },
-            "model": "test-model",
-            "effort": "xhigh",
-            "summary": "none",
-        },
-    }));
-
-    let mut exec_id_to_call_id: HashMap<String, String> = HashMap::new();
-
-    for event in events {
-        let ts = now.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
-
-        match event {
-            ApiSessionEvent::UserInput(ui) => {
-                let content = String::from_utf8_lossy(&ui.content).to_string();
-                if content.is_empty() {
-                    continue;
-                }
-                lines.push(serde_json::json!({
-                    "timestamp": ts,
-                    "type": "response_item",
-                    "payload": {
-                        "type": "message",
-                        "role": "user",
-                        "content": [{
-                            "type": "input_text",
-                            "text": content,
-                        }],
-                    },
-                }));
-            }
-
-            ApiSessionEvent::Thought(t) => {
-                let content = String::from_utf8_lossy(&t.thought).to_string();
-                if content.is_empty() {
-                    continue;
-                }
-                lines.push(serde_json::json!({
-                    "timestamp": ts,
-                    "type": "response_item",
-                    "payload": {
-                        "type": "message",
-                        "role": "assistant",
-                        "content": [{
-                            "type": "output_text",
-                            "text": content,
-                        }],
-                    },
-                }));
-            }
-
-            ApiSessionEvent::ToolUse(tu) => {
-                let tool_name = String::from_utf8_lossy(&tu.tool_name).to_string();
-                let tool_args_str = String::from_utf8_lossy(&tu.tool_args).to_string();
-                let tool_args: serde_json::Value =
-                    serde_json::from_str(&tool_args_str).unwrap_or(serde_json::json!({}));
-
-                let call_id = format!(
-                    "call_{}",
-                    &Uuid::new_v4().to_string().replace('-', "")[..24]
-                );
-                let exec_id = String::from_utf8_lossy(&tu.tool_execution_id).to_string();
-
-                lines.push(serde_json::json!({
-                    "timestamp": ts,
-                    "type": "response_item",
-                    "payload": {
-                        "type": "function_call",
-                        "name": tool_name,
-                        "arguments": serde_json::to_string(&tool_args).unwrap_or_default(),
-                        "call_id": call_id.clone(),
-                    },
-                }));
-                exec_id_to_call_id.insert(exec_id, call_id);
-            }
-
-            ApiSessionEvent::ToolResult(tr) => {
-                let exec_id = String::from_utf8_lossy(&tr.tool_execution_id).to_string();
-                let result_content = String::from_utf8_lossy(&tr.tool_output).to_string();
-                let call_id = if let Some(call_id) = exec_id_to_call_id.get(&exec_id).cloned() {
-                    call_id
-                } else {
-                    // AHR can contain tool-result-only events when the
-                    // recording path learns about terminal completion from
-                    // lower-level execution telemetry. Codex rollouts cannot
-                    // contain an orphan function_call_output, so synthesize the
-                    // missing function_call instead of emitting invalid native
-                    // history.
-                    let call_id = format!(
-                        "call_{}",
-                        &Uuid::new_v4().to_string().replace('-', "")[..24]
-                    );
-                    let tool_name = String::from_utf8_lossy(&tr.tool_name).to_string();
-                    let name = if tool_name.is_empty() {
-                        "unknown".to_string()
-                    } else {
-                        tool_name
-                    };
-
-                    lines.push(serde_json::json!({
-                        "timestamp": ts,
-                        "type": "response_item",
-                        "payload": {
-                            "type": "function_call",
-                            "name": name,
-                            "arguments": "{}",
-                            "call_id": call_id.clone(),
-                        },
-                    }));
-                    exec_id_to_call_id.insert(exec_id, call_id.clone());
-                    call_id
-                };
-
-                lines.push(serde_json::json!({
-                    "timestamp": ts,
-                    "type": "response_item",
-                    "payload": {
-                        "type": "function_call_output",
-                        "call_id": call_id,
-                        "output": result_content,
-                    },
-                }));
-            }
-
-            _ => {}
-        }
-    }
-
-    lines
-}
-
-/// Serialize Codex rollout lines to JSONL string.
-fn codex_lines_to_jsonl(lines: &[serde_json::Value]) -> Result<String> {
-    let mut content = String::new();
-    for line in lines {
-        let json = serde_json::to_string(line)?;
-        content.push_str(&json);
-        content.push('\n');
-    }
-    Ok(content)
-}
-
-// ---------------------------------------------------------------------------
 // AHR -> Grok chat_history.jsonl conversion
 // ---------------------------------------------------------------------------
 
@@ -2201,8 +1560,8 @@ fn verify_request_log_has_history(log_path: &Path) -> (bool, String) {
     };
 
     // These markers are distributed across the original user prompt, main-agent
-    // tool calls/results, sub-agent tool calls/results, and the AHR-derived
-    // continuity summary inserted into the native transcript. Requiring all of
+    // tool calls/results and sub-agent tool calls/results that the production
+    // import wrote into the native session. Requiring all of
     // them plus tool history in the first resumed request proves that the target
     // agent loaded migrated history rather than only sending the new
     // continuation turn.
@@ -2259,6 +1618,449 @@ fn first_request_payload(log_content: &str) -> std::result::Result<serde_json::V
 }
 
 // ---------------------------------------------------------------------------
+// The production path every arm resumes through
+// ---------------------------------------------------------------------------
+//
+// History is materialised by the production `ah session resume-ahr --no-launch`
+// (the AHR reader of `ah session export`, then the target agent's production
+// `AgentSessionWriter` from the writer registry, under its versioned
+// `AhrImportCapability`), never by a converter of this test. The resume command
+// line is rendered from the recovery capability registry's recipe
+// (`acp_client_runs_scenario::resume_cells`), never spelled here.
+
+/// The key of the mocked LLM endpoint; the only credential a resume holds.
+const MOCK_LLM_KEY: &str = "test-ahr-resume-key";
+
+/// The first turn of every resumed agent.
+const RESUME_PROMPT: &str = "Continue from where you left off";
+
+/// What `ah session resume-ahr --no-launch` wrote.
+#[derive(Debug, Clone)]
+struct ProductionImport {
+    /// The agent-native id the session was written under.
+    native_session_id: String,
+    /// Where the session was written.
+    path: PathBuf,
+    /// The import mode (`native` or `structured_context`).
+    mode: String,
+    /// The recovery capability registry revision the import ran under.
+    registry_revision: String,
+    /// `sha256:<hex>` of the written session.
+    artifact_digest: String,
+}
+
+/// What a resume arm did, for the native resume history matrix.
+#[derive(Debug, Clone)]
+struct ResumedSession {
+    /// The import the agent resumed.
+    import: ProductionImport,
+    /// The argv the agent was launched with (after the program).
+    argv: Vec<String>,
+}
+
+/// One import into `agent` (an `ah session resume-ahr --agent` value).
+struct ImportRequest<'a> {
+    ahr: &'a Path,
+    agent: &'a str,
+    /// The isolated home (`HOME`, `USERPROFILE`).
+    home: &'a Path,
+    /// Further environment of the import: the agent's store root.
+    env: Vec<(&'static str, PathBuf)>,
+    /// The working directory the session is resumed in.
+    cwd: &'a Path,
+    /// A session id of the format the agent's store needs.
+    session_id: Option<String>,
+    /// Where a structured-context session file goes (the agent's store).
+    output: Option<PathBuf>,
+    /// The version a native writer stamps.
+    target_version: Option<String>,
+}
+
+/// Import `request.ahr` through the production `ah session resume-ahr
+/// --no-launch` in an isolated environment, and check what it reports
+/// against what it wrote: the written file exists where it says, its digest
+/// matches, and it holds every required history marker.
+async fn import_ahr_through_production(request: ImportRequest<'_>) -> Result<ProductionImport> {
+    let ah = resolve_ah_binary().context("resolve the ah binary for `ah session resume-ahr`")?;
+    let log_path = resume_test_log_path(&format!("resume-ahr-{}", request.agent));
+    let mut command = tokio::process::Command::new(&ah);
+    command
+        .arg("--json")
+        .arg("session")
+        .arg("resume-ahr")
+        .arg(request.ahr)
+        .arg("--agent")
+        .arg(request.agent)
+        .arg("--no-launch")
+        .arg("--cwd")
+        .arg(request.cwd);
+    if let Some(id) = &request.session_id {
+        command.arg("--session-id").arg(id);
+    }
+    if let Some(output) = &request.output {
+        command.arg("--output").arg(output);
+    }
+    if let Some(version) = &request.target_version {
+        command.arg("--target-version").arg(version);
+    }
+    command
+        .env("HOME", request.home)
+        .env("USERPROFILE", request.home)
+        .env("XDG_CONFIG_HOME", request.home.join(".config"))
+        .env("XDG_DATA_HOME", request.home.join(".local/share"))
+        .envs(request.env.iter().map(|(name, value)| (*name, value)))
+        .current_dir(request.cwd)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let output = command.output().await.with_context(|| format!("run {}", ah.display()))?;
+    std::fs::write(
+        &log_path,
+        format!(
+            "agent={}\nahr={}\nstatus={}\nstdout:\n{}\nstderr:\n{}\n",
+            request.agent,
+            request.ahr.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ),
+    )
+    .with_context(|| format!("write {}", log_path.display()))?;
+    anyhow::ensure!(
+        output.status.success(),
+        "`ah session resume-ahr --agent {}` failed ({}); {}",
+        request.agent,
+        output.status,
+        resume_test_log_hint(&log_path)
+    );
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).with_context(|| {
+        format!(
+            "parse the resume-ahr result; {}",
+            resume_test_log_hint(&log_path)
+        )
+    })?;
+    let text = |pointer: &str| -> Result<String> {
+        result
+            .pointer(pointer)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .with_context(|| {
+                format!(
+                    "resume-ahr result has no {pointer}; {}",
+                    resume_test_log_hint(&log_path)
+                )
+            })
+    };
+    let import = ProductionImport {
+        native_session_id: text("/native_session_id")?,
+        path: PathBuf::from(text("/path")?),
+        mode: text("/mode")?,
+        registry_revision: text("/capability/registry_revision")?,
+        artifact_digest: text("/artifact_digest")?,
+    };
+    if let Some(output) = &request.output {
+        anyhow::ensure!(
+            &import.path == output,
+            "resume-ahr wrote {} instead of the store path {}",
+            import.path.display(),
+            output.display()
+        );
+    }
+    let bytes = std::fs::read(&import.path)
+        .with_context(|| format!("read the imported session {}", import.path.display()))?;
+    anyhow::ensure!(
+        import.artifact_digest == format!("sha256:{}", hex_sha256(&bytes)),
+        "the reported digest {} is not the digest of {}",
+        import.artifact_digest,
+        import.path.display()
+    );
+    let missing = REQUIRED_HISTORY_MARKERS
+        .iter()
+        .copied()
+        .filter(|marker| !bytes.windows(marker.len()).any(|window| window == marker.as_bytes()))
+        .collect::<Vec<_>>();
+    anyhow::ensure!(
+        missing.is_empty(),
+        "the production {} import {} lacks the history markers {missing:?}",
+        request.agent,
+        import.path.display()
+    );
+    tracing::info!(?import, "imported the AHR through the production writer");
+    Ok(import)
+}
+
+/// Assert that `argv` resumes exactly `native_id` through the registry's
+/// recipe of `software`: the words the registry renders to select that
+/// conversation appear in it, contiguous and in order, and the id appears
+/// nowhere else.
+fn assert_resumes_exact_id(
+    software: AgentSoftware,
+    argv: &[std::ffi::OsString],
+    native_id: &str,
+) -> Result<Vec<String>> {
+    let selection =
+        acp_client_runs_scenario::resume_cells::launcher_selection_args(software, native_id)
+            .map_err(|error| anyhow::anyhow!("render {software:?}'s registry recipe: {error}"))?;
+    let words: Vec<String> = argv.iter().map(|word| word.to_string_lossy().into_owned()).collect();
+    anyhow::ensure!(
+        !selection.is_empty()
+            && words.windows(selection.len()).any(|window| window == selection.as_slice()),
+        "{software:?} argv {words:?} does not carry the registry's selection {selection:?}"
+    );
+    anyhow::ensure!(
+        words.iter().filter(|word| word.contains(native_id)).count() == 1,
+        "{software:?} argv {words:?} names {native_id} more than once"
+    );
+    Ok(words)
+}
+
+/// The registry's resume launch of `software` for `native_id` in `cwd`
+/// ([`acp_client_runs_scenario::resume_cells::render_resume_launch`]) with the
+/// mocked endpoint's key as its only credential.
+fn registry_resume_launch(
+    software: AgentSoftware,
+    native_id: &str,
+    cwd: &Path,
+    settings: &acp_client_runs_scenario::resume_cells::ResumeSettings,
+) -> Result<ah_recovery_capability::StructuredLaunch> {
+    acp_client_runs_scenario::resume_cells::render_resume_launch(
+        software,
+        native_id,
+        cwd,
+        settings,
+        &acp_client_runs_scenario::resume_cells::MockLlmCredential::new(software, MOCK_LLM_KEY),
+    )
+    .map_err(|error| anyhow::anyhow!("render {software:?}'s registry resume recipe: {error}"))
+}
+
+/// Append a rendered launch's argv and environment to `cmd`. Its working
+/// directory is set by the caller through
+/// `ah_core::child_working_dir::set_tokio_child_working_dir` (cwd and `$PWD`).
+fn apply_rendered_launch(
+    cmd: &mut tokio::process::Command,
+    launch: &ah_recovery_capability::StructuredLaunch,
+) {
+    cmd.args(&launch.argv);
+    for (name, value) in &launch.env {
+        match value {
+            ah_recovery_capability::RenderedEnvValue::Plain(value) => cmd.env(name, value),
+            ah_recovery_capability::RenderedEnvValue::Secret(secret) => {
+                cmd.env(name, secret.expose())
+            }
+        };
+    }
+}
+
+/// The argv `cmd` was configured with, after its program.
+fn command_argv(cmd: &tokio::process::Command) -> Vec<std::ffi::OsString> {
+    cmd.as_std().get_args().map(std::ffi::OsStr::to_os_string).collect()
+}
+
+// ---------------------------------------------------------------------------
+// Agent Session Supervision M2 — the native resume history matrix
+// ---------------------------------------------------------------------------
+
+/// One cell of `test_session_supervision_native_resume_history_matrix`
+/// (`specs/Agent-Session-Supervision.md` §6, §7.3, §14; ASS-14.5).
+///
+/// The cell is the registry's native resume target `software`
+/// (`ah_recovery_capability::Registry::seeded_resume_software`, generated by
+/// `build.rs`). It probes the binary the dev shell puts on `PATH` with the
+/// entry's declared probe (`ah_agents::recovery_probe`), and the registry
+/// selects the entry from that probe exactly as admission does. Then it
+/// records a session, imports it through the production `ah session
+/// resume-ahr`, resumes the exact native id the import reported with the
+/// registry's recipe, and requires the first mocked-LLM request to carry the
+/// recorded history.
+///
+/// A gap cannot pass. An entry without a probe or a tested range, a probe
+/// that fails, a version outside the tested range, an agent this matrix has
+/// no production-path arm for, and a resume that does not deliver the
+/// history all fail the cell, with the reason in its log. So does an entry
+/// that is not `Supported` by this test (SS-7): its real resume still runs,
+/// and its log records what the resume showed, which is the evidence the
+/// entry is promoted on.
+async fn run_native_resume_history_cell(software: AgentSoftware) -> Result<()> {
+    init();
+    let log_path = resume_test_log_path(&format!("native-resume-history-{}", software.cli_arg()));
+    let mut report = String::new();
+    // Boxed: the arm futures are large, and nesting them on the test
+    // thread's stack overflows it.
+    let outcome = Box::pin(native_resume_history_cell(software, &mut report)).await;
+    let verdict = match &outcome {
+        Ok(()) => "PASS".to_string(),
+        Err(error) => format!("FAIL {error:#}"),
+    };
+    let _ = writeln!(report, "result={verdict}");
+    std::fs::write(&log_path, &report).with_context(|| format!("write {}", log_path.display()))?;
+    outcome.with_context(|| {
+        format!(
+            "native resume history cell {software:?}; {}",
+            resume_test_log_hint(&log_path)
+        )
+    })
+}
+
+/// A reported gap: the cell fails with its reason.
+fn native_resume_gap(
+    report: &mut String,
+    software: AgentSoftware,
+    kind: &str,
+    detail: &str,
+) -> Result<()> {
+    let _ = writeln!(report, "gap={kind}\ngap_detail={detail}");
+    tracing::warn!(?software, kind, detail, "native resume history matrix gap");
+    anyhow::bail!("GAP {software:?} {kind}: {detail}")
+}
+
+async fn native_resume_history_cell(software: AgentSoftware, report: &mut String) -> Result<()> {
+    use ah_recovery_capability::Backend;
+
+    let registry = ah_recovery_capability::registry();
+    let entry = registry
+        .classification(software, Backend::NativeCli)
+        .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
+    let _ = writeln!(
+        report,
+        "cell={software:?}\nentry={}\ntested_versions={:?}\ndisposition={:?}\ndangling_tool_calls={:?}",
+        entry.revision_id(),
+        entry.key.versions,
+        entry.disposition,
+        entry.dangling_tool_calls.behavior,
+    );
+    let refusal_kind = |refusal: &ah_recovery_capability::Refusal| {
+        serde_json::to_value(refusal)
+            .ok()
+            .and_then(|value| value.get("refusal").and_then(|tag| tag.as_str().map(str::to_string)))
+            .unwrap_or_else(|| "refusal".to_string())
+    };
+    let spec = match registry.probe_plan(software, Backend::NativeCli) {
+        Ok(spec) => spec.clone(),
+        Err(refusal) => {
+            return native_resume_gap(
+                report,
+                software,
+                &refusal_kind(&refusal),
+                &refusal.to_string(),
+            );
+        }
+    };
+    // The dev shell's binary: no user-preferred directory under HOME and no
+    // per-agent override, only PATH, for both the probe and the launch.
+    let resolution = ah_agents::binary_resolver::launch_resolution(software)
+        .with_context(|| format!("{software:?} has no local launch resolution"))?;
+    let environment = ah_agents::recovery_probe::LaunchEnvironment {
+        set: Vec::new(),
+        removed: vec!["HOME".to_string(), resolution.override_env_var.to_string()],
+    };
+    let probe =
+        ah_agents::recovery_probe::probe(software, Backend::NativeCli, &spec, &environment, None)
+            .await;
+    let _ = writeln!(report, "probe={probe:?}");
+    let selection = match registry.select_software(software, Backend::NativeCli, &probe) {
+        Ok(selection) => selection,
+        Err(refusal) => {
+            return native_resume_gap(
+                report,
+                software,
+                &refusal_kind(&refusal),
+                &refusal.to_string(),
+            );
+        }
+    };
+    let executable = ah_agents::binary_resolver::resolve_launch_executable(
+        &resolution,
+        None,
+        None,
+        std::env::var_os("PATH"),
+    )
+    .with_context(|| format!("resolve the probed {software:?} executable"))?;
+    let _ = writeln!(
+        report,
+        "selected={} version={} executable={} digest={}",
+        selection.revision_id,
+        selection.version,
+        executable.display(),
+        selection.executable_digest
+    );
+    let launch = acp_client_runs_scenario::version_matrix::ResolvedAgentLaunch::native(executable);
+    let version = Some(selection.version.to_string());
+    let resumed = match software {
+        AgentSoftware::Claude => {
+            Box::pin(run_resume_from_ahr_claude_code_impl(launch, version, None)).await?
+        }
+        AgentSoftware::Codex => {
+            Box::pin(run_resume_from_ahr_codex_impl(launch, version, None)).await?
+        }
+        AgentSoftware::Goose => {
+            Box::pin(run_resume_from_ahr_goose_impl(launch, version, None)).await?
+        }
+        AgentSoftware::Gemini => {
+            Box::pin(run_resume_from_ahr_gemini_impl(launch, version, None)).await?
+        }
+        AgentSoftware::Qwen => {
+            Box::pin(run_resume_from_ahr_qwen_impl(launch, version, None)).await?
+        }
+        other => {
+            return native_resume_gap(
+                report,
+                other,
+                "no_production_path_arm",
+                "this matrix has no arm that imports the AHR through `ah session resume-ahr` \
+                 for this agent",
+            );
+        }
+    };
+    let _ = writeln!(
+        report,
+        "import={:?}\nargv={:?}",
+        resumed.import, resumed.argv
+    );
+    anyhow::ensure!(
+        resumed.import.registry_revision == selection.revision_id,
+        "the import ran under {} but the probe selected {}",
+        resumed.import.registry_revision,
+        selection.revision_id
+    );
+    assert_resumes_exact_id(
+        software,
+        &resumed.argv.iter().map(std::ffi::OsString::from).collect::<Vec<_>>(),
+        &resumed.import.native_session_id,
+    )?;
+    let _ = writeln!(report, "resume=delivered the recorded history");
+    // SS-7: only an entry that is `Supported` and names its evidence test
+    // promises supervision; every other entry's cell is reported as not
+    // supported and cannot pass, whatever its resume showed. The evidence an
+    // entry is promoted on is this cell's resume, recorded above.
+    match &entry.disposition {
+        ah_recovery_capability::TestDisposition::Supported { evidence_test }
+            if evidence_test == NATIVE_RESUME_HISTORY_MATRIX =>
+        {
+            Ok(())
+        }
+        disposition => native_resume_gap(
+            report,
+            software,
+            "not_supported",
+            &format!(
+                "the real resume delivered the recorded history, but the entry's disposition is \
+                 {disposition:?}, not Supported by {NATIVE_RESUME_HISTORY_MATRIX}"
+            ),
+        ),
+    }
+}
+
+/// The verification entry this matrix is, and the evidence test a
+/// `Supported` entry it covers names.
+const NATIVE_RESUME_HISTORY_MATRIX: &str = "test_session_supervision_native_resume_history_matrix";
+
+/// Agent Session Supervision M2: the native resume history matrix, one test
+/// per registry cell, generated by `build.rs` from
+/// `ah_recovery_capability::Registry::seeded_resume_software`.
+mod test_session_supervision_native_resume_history_matrix {
+    include!(concat!(env!("OUT_DIR"), "/native_resume_history_matrix.rs"));
+}
+
+// ---------------------------------------------------------------------------
 // Multi-Version-Agent-Compatibility M7 — resume matrix
 // ---------------------------------------------------------------------------
 //
@@ -2308,6 +2110,7 @@ async fn run_resume_from_ahr_claude_code_via_which(env_var: &str) -> Result<()> 
         None,
     )
     .await
+    .map(drop)
 }
 
 /// Locate the Codex CLI resolved via `which::which`.
@@ -2331,6 +2134,7 @@ async fn run_resume_from_ahr_codex_via_which(env_var: &str) -> Result<()> {
         None,
     )
     .await
+    .map(drop)
 }
 
 /// Multi-Version-Agent-Compatibility M7 per-install entry point for Claude
@@ -2352,7 +2156,9 @@ async fn run_resume_from_ahr_claude_code_for_install(
         "claude-code",
         version,
     )?;
-    run_resume_from_ahr_claude_code_impl(launch, Some(version.to_string()), Some(archive_dir)).await
+    run_resume_from_ahr_claude_code_impl(launch, Some(version.to_string()), Some(archive_dir))
+        .await
+        .map(drop)
 }
 
 /// Multi-Version-Agent-Compatibility M7 per-install entry point for Codex.
@@ -2365,125 +2171,129 @@ async fn run_resume_from_ahr_codex_for_install(version: &str, install_dir: &str)
     )?;
     let archive_dir =
         acp_client_runs_scenario::version_matrix::require_agent_archive_dir("codex", version)?;
-    run_resume_from_ahr_codex_impl(launch, Some(version.to_string()), Some(archive_dir)).await
+    run_resume_from_ahr_codex_impl(launch, Some(version.to_string()), Some(archive_dir))
+        .await
+        .map(drop)
 }
 
-/// Level 3 test body: record a session via AHR, generate a Claude Code
-/// native session file, resume Claude Code from it, and verify the first
-/// LLM request contains conversation history from the original recording.
+/// Log which binary an arm resumes.
+fn log_resume_arm(
+    arm: &str,
+    launch: &acp_client_runs_scenario::version_matrix::ResolvedAgentLaunch,
+    version: &Option<String>,
+    archive_dir: &Option<PathBuf>,
+) {
+    match (version, archive_dir) {
+        (Some(ver), Some(dir)) => tracing::info!(
+            "Test: resume_from_ahr_{arm} (version {ver}, binary {}, archive {})",
+            launch.describe(),
+            dir.display(),
+        ),
+        (Some(ver), None) => tracing::info!(
+            "Test: resume_from_ahr_{arm} (probed version {ver}, binary {})",
+            launch.describe(),
+        ),
+        _ => tracing::info!(
+            "Test: resume_from_ahr_{arm} (fallback — no per-version binary pinned; binary {})",
+            launch.describe(),
+        ),
+    }
+}
+
+/// Spawn a resumed agent whose output is piped, wait for it within the
+/// arm's remaining budget and require a successful exit; on a spawn failure
+/// the proxy is stopped first.
+async fn run_resumed_agent_to_exit(
+    cmd: &mut tokio::process::Command,
+    label: &str,
+    resume_phase_started: Instant,
+) -> Result<()> {
+    let child = cmd.spawn().with_context(|| format!("Failed to spawn {label}"))?;
+    let exit_timeout = remaining_resume_phase_budget(resume_phase_started, label)?;
+    tracing::info!(
+        ?exit_timeout,
+        "Waiting for {label} within the remaining shared resume phase budget"
+    );
+    let output = wait_for_child_output(child, label, exit_timeout).await?;
+    tracing::info!("{label} exited with status: {}", output.status);
+    let stdout_text = String::from_utf8_lossy(&output.stdout);
+    let stderr_text = String::from_utf8_lossy(&output.stderr);
+    anyhow::ensure!(
+        output.status.success(),
+        "{label} resume exited with {}\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        bounded_output_excerpt(&stdout_text),
+        bounded_output_excerpt(&stderr_text)
+    );
+    Ok(())
+}
+
+/// Level 3 test body: record a session via AHR, import it into Claude Code
+/// through the production `ah session resume-ahr` (installed in the isolated
+/// `$CLAUDE_CONFIG_DIR/projects` store), resume the exact session id the
+/// import reports with the recovery capability registry's recipe, and
+/// verify the first LLM request contains the recorded history.
 ///
-/// The `launch` is how to spawn the Claude Code CLI — resolved either from a
-/// per-version install dir (M7 matrix path) or via `which::which` (the
-/// `fallback` sub-test). Always spawn it as `launch.program` PLUS
-/// `launch.prefix_args`: dropping the prefix silently breaks npm-installed
-/// agents, whose only launch form is `node <js-entry>`. `version` and
-/// `archive_dir` are `Some` on the matrix path and `None` on the fallback
-/// path — they only influence logging.
+/// The `launch` is how to spawn the Claude Code CLI — resolved from a
+/// per-version install dir (M7 matrix path), from the probe of the native
+/// resume history matrix, or via `which::which` (the `fallback` sub-test).
+/// Always spawn it as `launch.program` PLUS `launch.prefix_args`: dropping
+/// the prefix silently breaks npm-installed agents, whose only launch form is
+/// `node <js-entry>`. `version` is the version the import stamps (`None`:
+/// the `claude` on `PATH`); `archive_dir` only influences logging.
 async fn run_resume_from_ahr_claude_code_impl(
     launch: acp_client_runs_scenario::version_matrix::ResolvedAgentLaunch,
     version: Option<String>,
     archive_dir: Option<PathBuf>,
-) -> Result<()> {
+) -> Result<ResumedSession> {
     init();
     let resume_phase_started = Instant::now();
-    match (&version, &archive_dir) {
-        (Some(ver), Some(dir)) => {
-            tracing::info!(
-                "Test: resume_from_ahr_claude_code (version {}, binary {}, archive {})",
-                ver,
-                launch.describe(),
-                dir.display(),
-            );
-        }
-        _ => {
-            tracing::info!(
-                "Test: resume_from_ahr_claude_code (fallback — no per-version binary pinned; binary {})",
-                launch.describe(),
-            );
-        }
-    }
-
+    log_resume_arm("claude_code", &launch, &version, &archive_dir);
     let _ = assert_mock_agent_binary();
 
-    // ------------------------------------------------------------------ //
-    // Phase 1: Record session via REST server + mock-agent
-    // ------------------------------------------------------------------ //
-
-    let (ahr_events, _capture_dir) =
+    // Phase 1: record a session via the REST server + mock-agent.
+    let (ahr_events, _capture_dir, ahr_path) =
         record_ahr_session_within_phase_budget("claude_code_all_events.yaml", resume_phase_started)
             .await?;
-
     tracing::info!("Phase 1 complete: {} AHR events captured", ahr_events.len());
 
-    // ------------------------------------------------------------------ //
-    // Phase 2: Generate Claude Code session file from AHR
-    // ------------------------------------------------------------------ //
-
+    // Phase 2: the production import, into the isolated Claude Code store.
     let resume_dir = tempfile::tempdir()?;
     let resume_home = resume_dir.path().join("home");
     std::fs::create_dir_all(&resume_home)?;
-
     let project_dir = resume_dir.path().join("project");
     std::fs::create_dir_all(&project_dir)?;
     init_git_repo(&project_dir)?;
-    let claude_config_dir =
-        prepare_claude_resume_config(&resume_home, &project_dir, "test-ahr-resume-key")?;
+    let claude_config_dir = prepare_claude_resume_config(&resume_home, &project_dir, MOCK_LLM_KEY)?;
     let claude_project_dir = claude_code_project_path(&project_dir);
-    let claude_project_cwd = claude_project_dir.to_string_lossy().to_string();
-
-    let resume_session_id = Uuid::new_v4().to_string();
-
-    let entries =
-        ahr_events_to_claude_session_entries(&ahr_events, &resume_session_id, &claude_project_cwd);
-    assert_claude_entries_contain_required_history(&entries);
-
-    tracing::info!(
-        "Generated {} Claude session entries from {} AHR events",
-        entries.len(),
-        ahr_events.len()
+    let import = import_ahr_through_production(ImportRequest {
+        ahr: &ahr_path,
+        agent: "claude-code",
+        home: &resume_home,
+        env: vec![("CLAUDE_CONFIG_DIR", claude_config_dir.clone())],
+        cwd: &claude_project_dir,
+        session_id: None,
+        output: None,
+        target_version: version.clone(),
+    })
+    .await?;
+    anyhow::ensure!(
+        import.mode == "native" && import.path.starts_with(claude_config_dir.join("projects")),
+        "Claude Code import is not installed in its store: {import:?}"
     );
 
-    assert!(
-        entries.len() >= 2,
-        "Should have at least 2 session entries (user + assistant/tool), got {}",
-        entries.len()
-    );
-
-    // Write to the path Claude Code expects:
-    // $HOME/.claude/projects/<encoded-path>/<session-id>.jsonl
-    let encoded_path = encode_claude_code_project_path(&claude_project_dir);
-    let session_dir = resume_home.join(".claude").join("projects").join(&encoded_path);
-    std::fs::create_dir_all(&session_dir)?;
-
-    let session_file = session_dir.join(format!("{}.jsonl", resume_session_id));
-    write_claude_jsonl(&session_file, &entries)?;
-
-    tracing::info!(
-        "Wrote Claude session file: {} ({} bytes, {} entries)",
-        session_file.display(),
-        std::fs::metadata(&session_file)?.len(),
-        entries.len()
-    );
-
-    // ------------------------------------------------------------------ //
-    // Phase 3: Start LLM mock proxy and resume Claude Code
-    // ------------------------------------------------------------------ //
-
+    // Phase 3: start the LLM mock proxy and resume Claude Code.
     let resume_scenario_path = resume_scenarios_dir().join("claude_code_resume.yaml");
-    if !resume_scenario_path.exists() {
-        anyhow::bail!(
-            "Resume scenario not found: {}",
-            resume_scenario_path.display()
-        );
-    }
-
+    anyhow::ensure!(
+        resume_scenario_path.exists(),
+        "Resume scenario not found: {}",
+        resume_scenario_path.display()
+    );
     let request_log = resume_dir.path().join("captured-requests.jsonl");
-
     let mut orchestrator = TestOrchestrator::new()
         .with_working_dir(resume_dir.path())
         .with_spawn_timeout(Duration::from_secs(30))
         .with_health_check_timeout(Duration::from_secs(10));
-
     let proxy = orchestrator
         .spawn_proxy_for_agent_with_options(
             &resume_scenario_path,
@@ -2493,34 +2303,36 @@ async fn run_resume_from_ahr_claude_code_impl(
             Some(request_log.as_path()),
         )
         .await?;
-
     tracing::info!(
         "Proxy started on port {} (PID: {})",
         proxy.port(),
         proxy.pid()
     );
-
     let base_url = format!("http://localhost:{}", proxy.port());
 
-    // Spawn the resolved Claude binary (per-version install or `which::which`
-    // fallback, depending on which caller reached us).
+    let rendered = registry_resume_launch(
+        AgentSoftware::Claude,
+        &import.native_session_id,
+        &claude_project_dir,
+        &acp_client_runs_scenario::resume_cells::ResumeSettings {
+            approval: Some(ah_recovery_capability::PolicySetting::Bypass),
+            prompt: Some(RESUME_PROMPT.to_string()),
+            store_root: Some(claude_config_dir.clone()),
+            ..Default::default()
+        },
+    )?;
     let mut cmd = tokio::process::Command::new(&launch.program);
     cmd.args(&launch.prefix_args);
-    cmd.arg("--resume")
-        .arg(&resume_session_id)
-        .arg("--print")
-        .arg("--dangerously-skip-permissions")
-        .arg("Continue from where you left off")
-        // Claude Code resolves `~/.claude` from `HOME` on Unix but from
-        // `USERPROFILE` on Windows. The transcript was seeded under
-        // `<resume_home>/.claude/projects/...`, so both must point at the
-        // per-test home or `claude --resume` looks under the real user
-        // profile and reports "No conversation found with session ID".
-        .env("HOME", &resume_home)
+    // One non-interactive turn (`claude -p`), the mode `ah session resume-ahr
+    // --non-interactive` launches; the registry's recipe follows it.
+    cmd.arg("-p");
+    apply_rendered_launch(&mut cmd, &rendered);
+    // Claude Code resolves `~/.claude` from `HOME` on Unix but from
+    // `USERPROFILE` on Windows; both point at the per-test home, whose
+    // `.claude` is the store the recipe's CLAUDE_CONFIG_DIR names.
+    cmd.env("HOME", &resume_home)
         .env("USERPROFILE", &resume_home)
-        .env("CLAUDE_CONFIG_DIR", &claude_config_dir)
         .env("ANTHROPIC_BASE_URL", &base_url)
-        .env("ANTHROPIC_API_KEY", "test-ahr-resume-key")
         .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -2528,194 +2340,89 @@ async fn run_resume_from_ahr_claude_code_impl(
     // point the resumed session at the test runner's own checkout rather than at
     // the isolated project directory. See `ah_core::child_working_dir`.
     ah_core::child_working_dir::set_tokio_child_working_dir(&mut cmd, &claude_project_dir);
+    let argv = assert_resumes_exact_id(
+        AgentSoftware::Claude,
+        &command_argv(&cmd),
+        &import.native_session_id,
+    )?;
+    tracing::info!("Launching: {} {:?}", launch.describe(), argv);
 
-    tracing::info!(
-        "Launching: {} --resume {} --print ...",
-        launch.describe(),
-        resume_session_id
-    );
+    let run = run_resumed_agent_to_exit(&mut cmd, "Claude Code", resume_phase_started).await;
 
-    let child = cmd.spawn();
-
-    match child {
-        Ok(child) => {
-            let exit_timeout = remaining_resume_phase_budget(resume_phase_started, "Claude Code")?;
-            tracing::info!(
-                ?exit_timeout,
-                "Waiting for Claude Code within the remaining shared resume phase budget"
-            );
-            let output = wait_for_child_output(child, "Claude Code", exit_timeout).await?;
-            tracing::info!("Claude Code exited with status: {}", output.status);
-
-            let stdout_text = String::from_utf8_lossy(&output.stdout);
-            let stderr_text = String::from_utf8_lossy(&output.stderr);
-            if !stdout_text.is_empty() {
-                tracing::debug!(
-                    "Claude Code stdout (first 2000 chars): {}",
-                    &stdout_text[..stdout_text.len().min(2000)]
-                );
-            }
-            if !stderr_text.is_empty() {
-                tracing::debug!(
-                    "Claude Code stderr (first 2000 chars): {}",
-                    &stderr_text[..stderr_text.len().min(2000)]
-                );
-            }
-            assert!(
-                output.status.success(),
-                "Claude Code resume exited with {}\nstdout:\n{}\nstderr:\n{}",
-                output.status,
-                stdout_text,
-                stderr_text
-            );
-        }
-        Err(e) => {
-            if let Err(e) = proxy.kill().await {
-                tracing::warn!("Failed to kill proxy: {}", e);
-            }
-            orchestrator.cleanup().await?;
-            anyhow::bail!("Failed to spawn Claude Code: {e}");
-        }
-    }
-
-    // ------------------------------------------------------------------ //
-    // Phase 4: Verify
-    // ------------------------------------------------------------------ //
-
+    // Phase 4: verify the first resumed request.
     tokio::time::sleep(Duration::from_millis(500)).await;
-
     let (verification_passed, detail) = verify_request_log_has_history(&request_log);
     tracing::info!("Claude Code resume verification: {}", detail);
-
     if let Err(e) = proxy.kill().await {
         tracing::warn!("Failed to kill proxy: {}", e);
     }
     orchestrator.cleanup().await?;
-
-    assert!(
+    run?;
+    anyhow::ensure!(
         verification_passed,
         "Claude Code first resumed request did not contain the exact AHR-derived history: {detail}"
     );
-
-    Ok(())
+    Ok(ResumedSession { import, argv })
 }
 
-/// Level 3 test body: record a session via AHR, generate a Codex native
-/// rollout session file, resume Codex from it, and verify the first LLM
-/// request contains conversation history from the original recording.
+/// Level 3 test body: record a session via AHR, import it into Codex through
+/// the production `ah session resume-ahr` (installed as a rollout in the
+/// isolated `$CODEX_HOME/sessions` store), resume the exact thread id the
+/// import reports with the registry's recipe, and verify the first LLM
+/// request contains the recorded history.
 async fn run_resume_from_ahr_codex_impl(
     launch: acp_client_runs_scenario::version_matrix::ResolvedAgentLaunch,
     version: Option<String>,
     archive_dir: Option<PathBuf>,
-) -> Result<()> {
+) -> Result<ResumedSession> {
     init();
     let resume_phase_started = Instant::now();
-    match (&version, &archive_dir) {
-        (Some(ver), Some(dir)) => {
-            tracing::info!(
-                "Test: resume_from_ahr_codex (version {}, binary {}, archive {})",
-                ver,
-                launch.describe(),
-                dir.display(),
-            );
-        }
-        _ => {
-            tracing::info!(
-                "Test: resume_from_ahr_codex (fallback — no per-version binary pinned; binary {})",
-                launch.describe(),
-            );
-        }
-    }
-
+    log_resume_arm("codex", &launch, &version, &archive_dir);
     let _ = assert_mock_agent_binary();
 
-    // ------------------------------------------------------------------ //
-    // Phase 1: Record session via REST server + mock-agent
-    // ------------------------------------------------------------------ //
-
-    let (ahr_events, _capture_dir) =
+    // Phase 1: record a session via the REST server + mock-agent.
+    let (ahr_events, _capture_dir, ahr_path) =
         record_ahr_session_within_phase_budget("claude_code_all_events.yaml", resume_phase_started)
             .await?;
-
     tracing::info!("Phase 1 complete: {} AHR events captured", ahr_events.len());
 
-    // ------------------------------------------------------------------ //
-    // Phase 2: Generate Codex rollout session file from AHR
-    // ------------------------------------------------------------------ //
-
+    // Phase 2: the production import, into the isolated Codex store.
     let resume_dir = tempfile::tempdir()?;
     let resume_home = resume_dir.path().join("home");
     std::fs::create_dir_all(&resume_home)?;
-
     let project_dir = resume_dir.path().join("project");
     std::fs::create_dir_all(&project_dir)?;
     init_git_repo(&project_dir)?;
-
-    let resume_session_id = Uuid::new_v4().to_string();
-
-    let codex_lines = ahr_events_to_codex_rollout_lines(
-        &ahr_events,
-        &resume_session_id,
-        &project_dir.to_string_lossy(),
+    let codex_home = resume_home.join(".codex");
+    std::fs::create_dir_all(&codex_home)?;
+    let import = import_ahr_through_production(ImportRequest {
+        ahr: &ahr_path,
+        agent: "codex",
+        home: &resume_home,
+        env: vec![("CODEX_HOME", codex_home.clone())],
+        cwd: &project_dir,
+        session_id: None,
+        output: None,
+        target_version: version.clone(),
+    })
+    .await?;
+    anyhow::ensure!(
+        import.mode == "native" && import.path.starts_with(codex_home.join("sessions")),
+        "Codex import is not installed in its store: {import:?}"
     );
 
-    tracing::info!(
-        "Generated {} Codex rollout lines from {} AHR events",
-        codex_lines.len(),
-        ahr_events.len()
-    );
-
-    assert!(
-        codex_lines.len() >= 2,
-        "Should have at least 2 Codex rollout lines (header + event), got {}",
-        codex_lines.len()
-    );
-
-    // Write to the path Codex expects:
-    // $HOME/.codex/sessions/YYYY/MM/DD/<session-id>.rollout.jsonl
-    let now = Utc::now();
-    let session_dir = resume_home
-        .join(".codex")
-        .join("sessions")
-        .join(now.format("%Y").to_string())
-        .join(now.format("%m").to_string())
-        .join(now.format("%d").to_string());
-    std::fs::create_dir_all(&session_dir)?;
-
-    let session_file = session_dir.join(format!(
-        "rollout-{}-{}.jsonl",
-        now.format("%Y-%m-%dT%H-%M-%S"),
-        resume_session_id
-    ));
-    let jsonl_content = codex_lines_to_jsonl(&codex_lines)?;
-    std::fs::write(&session_file, &jsonl_content)?;
-
-    tracing::info!(
-        "Wrote Codex session file: {} ({} bytes, {} lines)",
-        session_file.display(),
-        jsonl_content.len(),
-        codex_lines.len()
-    );
-
-    // ------------------------------------------------------------------ //
-    // Phase 3: Start LLM mock proxy and resume Codex
-    // ------------------------------------------------------------------ //
-
+    // Phase 3: start the LLM mock proxy and resume Codex.
     let resume_scenario_path = resume_scenarios_dir().join("codex_resume.yaml");
-    if !resume_scenario_path.exists() {
-        anyhow::bail!(
-            "Resume scenario not found: {}",
-            resume_scenario_path.display()
-        );
-    }
-
+    anyhow::ensure!(
+        resume_scenario_path.exists(),
+        "Resume scenario not found: {}",
+        resume_scenario_path.display()
+    );
     let request_log = resume_dir.path().join("captured-requests.jsonl");
-
     let mut orchestrator = TestOrchestrator::new()
         .with_working_dir(resume_dir.path())
         .with_spawn_timeout(Duration::from_secs(30))
         .with_health_check_timeout(Duration::from_secs(10));
-
     let proxy = orchestrator
         .spawn_proxy_for_agent_with_options(
             &resume_scenario_path,
@@ -2725,28 +2432,36 @@ async fn run_resume_from_ahr_codex_impl(
             Some(request_log.as_path()),
         )
         .await?;
-
     tracing::info!(
         "Proxy started on port {} (PID: {})",
         proxy.port(),
         proxy.pid()
     );
-
     let base_url = format!("http://localhost:{}/v1", proxy.port());
 
-    // Codex's top-level `resume` command is interactive and requires a TTY.
-    // `codex exec resume` is the non-interactive resume path that still loads
-    // the native rollout file and sends a continuation prompt to the model.
-    // Spawn the resolved Codex binary (per-version install or `which::which`
-    // fallback, depending on which caller reached us).
+    let rendered = registry_resume_launch(
+        AgentSoftware::Codex,
+        &import.native_session_id,
+        &project_dir,
+        &acp_client_runs_scenario::resume_cells::ResumeSettings {
+            model: Some("test-model".to_string()),
+            sandbox: Some(ah_recovery_capability::PolicySetting::Bypass),
+            approval: Some(ah_recovery_capability::PolicySetting::Bypass),
+            prompt: Some(RESUME_PROMPT.to_string()),
+            store_root: Some(codex_home.clone()),
+        },
+    )?;
+    // The mocked endpoint as the model provider. Codex's top-level resume is
+    // interactive and needs a TTY; `codex exec` is its one-turn mode, the one
+    // `ah session resume-ahr --non-interactive` launches, and the registry's
+    // recipe follows it.
     let mut cmd = tokio::process::Command::new(&launch.program);
     cmd.args(&launch.prefix_args);
     cmd.arg("-c")
-        .arg(format!("openai_base_url=\"{}\"", base_url))
+        .arg(format!("openai_base_url=\"{base_url}\""))
         .arg("-c")
         .arg(format!(
-            "model_providers.agent_harbor={{ name = \"agent_harbor\", base_url = \"{}\", env_key = \"OPENAI_API_KEY\", wire_api = \"responses\" }}",
-            base_url
+            "model_providers.agent_harbor={{ name = \"agent_harbor\", base_url = \"{base_url}\", env_key = \"OPENAI_API_KEY\", wire_api = \"responses\" }}"
         ))
         .arg("-c")
         .arg("model_provider=\"agent_harbor\"")
@@ -2755,201 +2470,47 @@ async fn run_resume_from_ahr_codex_impl(
         .arg("--disable")
         .arg("responses_websockets_v2")
         .arg("exec")
-        .arg("resume")
-        .arg("--dangerously-bypass-approvals-and-sandbox")
-        .arg("--skip-git-repo-check")
-        .arg("--model")
-        .arg("test-model")
-        .arg(&resume_session_id)
-        .arg("Continue from where you left off")
-        // Codex resolves `~/.codex` from `HOME` on Unix but from
-        // `USERPROFILE` on Windows, and honors `CODEX_HOME` directly on
-        // every platform. The rollout file was seeded under
-        // `<resume_home>/.codex/sessions/...`, so all three must point at
-        // the per-test home or `codex resume` looks under the real user
-        // profile and reports "no rollout found for thread id".
-        .env("HOME", &resume_home)
+        .arg("--skip-git-repo-check");
+    apply_rendered_launch(&mut cmd, &rendered);
+    // Codex resolves `~/.codex` from `HOME` on Unix but from `USERPROFILE` on
+    // Windows, and honors `CODEX_HOME` (the recipe's store root) everywhere.
+    cmd.env("HOME", &resume_home)
         .env("USERPROFILE", &resume_home)
-        .env("CODEX_HOME", resume_home.join(".codex"))
         .env("OPENAI_BASE_URL", &base_url)
         .env("OPENAI_API_BASE", &base_url)
         .env("CODEX_API_BASE", &base_url)
-        .env("OPENAI_API_KEY", "test-ahr-resume-key")
-        .env("CODEX_API_KEY", "test-ahr-resume-key")
+        .env("CODEX_API_KEY", MOCK_LLM_KEY)
         .current_dir(&project_dir)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+    let argv = assert_resumes_exact_id(
+        AgentSoftware::Codex,
+        &command_argv(&cmd),
+        &import.native_session_id,
+    )?;
+    tracing::info!("Launching: {} {:?}", launch.describe(), argv);
 
-    tracing::info!(
-        "Launching: {} exec resume {} ...",
-        launch.describe(),
-        resume_session_id
-    );
+    let run = run_resumed_agent_to_exit(&mut cmd, "Codex", resume_phase_started).await;
 
-    let child = cmd.spawn();
-
-    match child {
-        Ok(child) => {
-            let exit_timeout = remaining_resume_phase_budget(resume_phase_started, "Codex")?;
-            tracing::info!(
-                ?exit_timeout,
-                "Waiting for Codex within the remaining shared resume phase budget"
-            );
-            let output = wait_for_child_output(child, "Codex", exit_timeout).await?;
-            tracing::info!("Codex exited with status: {}", output.status);
-
-            let stdout_text = String::from_utf8_lossy(&output.stdout);
-            let stderr_text = String::from_utf8_lossy(&output.stderr);
-            if !stdout_text.is_empty() {
-                tracing::debug!(
-                    "Codex stdout (first 2000 chars): {}",
-                    &stdout_text[..stdout_text.len().min(2000)]
-                );
-            }
-            if !stderr_text.is_empty() {
-                tracing::debug!(
-                    "Codex stderr (first 2000 chars): {}",
-                    &stderr_text[..stderr_text.len().min(2000)]
-                );
-            }
-            assert!(
-                output.status.success(),
-                "Codex resume exited with {}\nstdout:\n{}\nstderr:\n{}",
-                output.status,
-                stdout_text,
-                stderr_text
-            );
-        }
-        Err(e) => {
-            if let Err(e) = proxy.kill().await {
-                tracing::warn!("Failed to kill proxy: {}", e);
-            }
-            orchestrator.cleanup().await?;
-            anyhow::bail!("Failed to spawn Codex: {e}");
-        }
-    }
-
-    // ------------------------------------------------------------------ //
-    // Phase 4: Verify
-    // ------------------------------------------------------------------ //
-
+    // Phase 4: verify the first resumed request.
     tokio::time::sleep(Duration::from_millis(500)).await;
-
     let (verification_passed, detail) = verify_request_log_has_history(&request_log);
     tracing::info!("Codex resume verification: {}", detail);
-
     if let Err(e) = proxy.kill().await {
         tracing::warn!("Failed to kill proxy: {}", e);
     }
     orchestrator.cleanup().await?;
-
-    assert!(
+    run?;
+    anyhow::ensure!(
         verification_passed,
         "Codex first resumed request did not contain the exact AHR-derived history: {detail}"
     );
-
-    Ok(())
+    Ok(ResumedSession { import, argv })
 }
 
 // ---------------------------------------------------------------------------
 // AHR -> Goose SQLite `sessions.db` conversion + resume (SW1)
 // ---------------------------------------------------------------------------
-
-/// Convert AHR `SessionEvent`s into an [`ObservedEventTimeline`] the
-/// [`GooseSessionWriter`] serializes into a native `sessions.db`.
-///
-/// AHR tool telemetry arrives as separate `ToolUse` / `ToolResult` events keyed
-/// by `tool_execution_id`; the writer's `ToolExecution` event pairs the request
-/// and result, so we pre-index results by execution id and fold each `ToolUse`
-/// into a single `ToolExecution` (synthesizing an empty result when no matching
-/// `ToolResult` was recorded).
-fn ahr_events_to_goose_timeline(
-    events: &[ApiSessionEvent],
-    session_id: &str,
-    cwd: &str,
-) -> ObservedEventTimeline {
-    let metadata = SessionMetadata::new(session_id.to_string(), PathBuf::from(cwd))
-        .with_model("test-model")
-        .with_provider("openai");
-    let mut timeline = ObservedEventTimeline::new(CoreAgentType::Goose, metadata);
-
-    // Pre-index tool results by execution id.
-    let mut results: HashMap<String, (String, bool)> = HashMap::new();
-    for event in events {
-        if let ApiSessionEvent::ToolResult(tr) = event {
-            let exec_id = String::from_utf8_lossy(&tr.tool_execution_id).to_string();
-            let content = String::from_utf8_lossy(&tr.tool_output).to_string();
-            let is_error = matches!(tr.status, SessionToolStatus::Failed);
-            results.insert(exec_id, (content, is_error));
-        }
-    }
-
-    let mut seq = 0u64;
-    let mut next_seq = || {
-        let s = seq;
-        seq += 1;
-        s
-    };
-
-    for event in events {
-        match event {
-            ApiSessionEvent::UserInput(ui) => {
-                let content = String::from_utf8_lossy(&ui.content).to_string();
-                if content.is_empty() {
-                    continue;
-                }
-                timeline.push_event(ObservedEvent::new(
-                    format!("goose-ahr-{}", next_seq()),
-                    ObservedEventKind::UserMessage { content },
-                    next_seq(),
-                ));
-            }
-            ApiSessionEvent::Thought(t) => {
-                let content = String::from_utf8_lossy(&t.thought).to_string();
-                if content.is_empty() {
-                    continue;
-                }
-                timeline.push_event(ObservedEvent::new(
-                    format!("goose-ahr-{}", next_seq()),
-                    ObservedEventKind::AgentMessage {
-                        content,
-                        is_thinking: false,
-                    },
-                    next_seq(),
-                ));
-            }
-            ApiSessionEvent::ToolUse(tu) => {
-                let tool_name = String::from_utf8_lossy(&tu.tool_name).to_string();
-                let tool_args_str = String::from_utf8_lossy(&tu.tool_args).to_string();
-                let args: serde_json::Value =
-                    serde_json::from_str(&tool_args_str).unwrap_or(serde_json::json!({}));
-                let exec_id = String::from_utf8_lossy(&tu.tool_execution_id).to_string();
-                let (content, is_error) = results
-                    .get(&exec_id)
-                    .cloned()
-                    .unwrap_or_else(|| ("Tool execution was interrupted".to_string(), false));
-                let result = if is_error {
-                    AhToolResult::error(content)
-                } else {
-                    AhToolResult::success(content)
-                };
-                timeline.push_event(ObservedEvent::new(
-                    format!("goose-ahr-{}", next_seq()),
-                    ObservedEventKind::ToolExecution {
-                        tool_name,
-                        args,
-                        result,
-                        duration_ms: 0,
-                    },
-                    next_seq(),
-                ));
-            }
-            _ => {}
-        }
-    }
-
-    timeline
-}
 
 /// Assert the synthesized goose `sessions.db` embeds every required AHR history
 /// marker in its `content_json` so the resumed request cannot pass by chance.
@@ -3012,6 +2573,7 @@ async fn run_resume_from_ahr_goose_via_which(env_var: &str) -> Result<()> {
         None,
     )
     .await
+    .map(drop)
 }
 
 /// SW1 per-install entry point for Goose. Resolves the versioned binary and
@@ -3025,42 +2587,33 @@ async fn run_resume_from_ahr_goose_for_install(version: &str, install_dir: &str)
     )?;
     let archive_dir =
         acp_client_runs_scenario::version_matrix::require_agent_archive_dir("goose", version)?;
-    run_resume_from_ahr_goose_impl(launch, Some(version.to_string()), Some(archive_dir)).await
+    run_resume_from_ahr_goose_impl(launch, Some(version.to_string()), Some(archive_dir))
+        .await
+        .map(drop)
 }
 
-/// Level 3 test body (SW1): record a session via AHR, synthesize a native goose
-/// SQLite `sessions.db` via [`GooseSessionWriter`], resume the real goose binary
-/// from it, and verify the first LLM request contains the original conversation
-/// history.
+/// Level 3 test body (SW1): record a session via AHR, import it into goose
+/// through the production `ah session resume-ahr` (its [`GooseSessionWriter`]
+/// `sessions.db`, written to the store the real binary reads), resume the
+/// exact session id with the registry's recipe, and verify the first LLM
+/// request contains the original conversation history.
 async fn run_resume_from_ahr_goose_impl(
     launch: acp_client_runs_scenario::version_matrix::ResolvedAgentLaunch,
     version: Option<String>,
     archive_dir: Option<PathBuf>,
-) -> Result<()> {
+) -> Result<ResumedSession> {
     init();
     let resume_phase_started = Instant::now();
-    match (&version, &archive_dir) {
-        (Some(ver), Some(dir)) => tracing::info!(
-            "Test: resume_from_ahr_goose (version {}, binary {}, archive {})",
-            ver,
-            launch.describe(),
-            dir.display(),
-        ),
-        _ => tracing::info!(
-            "Test: resume_from_ahr_goose (fallback — no per-version binary pinned; binary {})",
-            launch.describe(),
-        ),
-    }
-
+    log_resume_arm("goose", &launch, &version, &archive_dir);
     let _ = assert_mock_agent_binary();
 
     // Phase 1: record a session via REST server + mock-agent.
-    let (ahr_events, _capture_dir) =
+    let (ahr_events, _capture_dir, ahr_path) =
         record_ahr_session_within_phase_budget("claude_code_all_events.yaml", resume_phase_started)
             .await?;
     tracing::info!("Phase 1 complete: {} AHR events captured", ahr_events.len());
 
-    // Phase 2: synthesize a goose sessions.db from the AHR via the real writer.
+    // Phase 2: the production import of the AHR into goose's store.
     let resume_dir = tempfile::tempdir()?;
     let resume_home = resume_dir.path().join("home");
     std::fs::create_dir_all(&resume_home)?;
@@ -3068,28 +2621,26 @@ async fn run_resume_from_ahr_goose_impl(
     std::fs::create_dir_all(&project_dir)?;
     init_git_repo(&project_dir)?;
 
-    let resume_session_id = ah_agents::goose::goose_session_id(Utc::now(), 1);
-    let project_cwd = project_dir.to_string_lossy().to_string();
-    let timeline = ahr_events_to_goose_timeline(&ahr_events, &resume_session_id, &project_cwd);
-    assert!(
-        !timeline.events.is_empty(),
-        "AHR should yield at least one goose timeline event"
-    );
-
-    let writer = GooseSessionWriter::new();
-    let session_content =
-        writer.generate_session_file(&timeline, timeline.len(), &timeline.session)?;
-
     // Goose's native SQLite store location differs by platform. On unix goose
     // honors XDG and reads `<XDG_DATA_HOME>/goose/sessions/sessions.db`. On
     // Windows goose uses the `etcetera` Windows strategy — it IGNORES
     // XDG_DATA_HOME and reads `%APPDATA%\Block\goose\data\sessions\sessions.db`,
     // honoring the `APPDATA` env var (verified against goose 1.34.1 `goose
-    // info`). Write the synthesized store to the location the real binary reads
-    // on this platform so `--resume` reconstructs the AHR history.
+    // info`). The import writes the store where the real binary reads it on
+    // this platform, under a session id of goose's own format.
     let db_path = goose_sessions_db_path(&resume_home);
-    std::fs::create_dir_all(db_path.parent().context("goose sessions.db parent")?)?;
-    std::fs::write(&db_path, &session_content.bytes)?;
+    let import = import_ahr_through_production(ImportRequest {
+        ahr: &ahr_path,
+        agent: "goose",
+        home: &resume_home,
+        env: Vec::new(),
+        cwd: &project_dir,
+        session_id: Some(ah_agents::goose::goose_session_id(Utc::now(), 1)),
+        output: Some(db_path.clone()),
+        target_version: None,
+    })
+    .await?;
+    let resume_session_id = import.native_session_id.clone();
     assert_goose_db_contains_required_history(&db_path);
 
     tracing::info!(
@@ -3135,12 +2686,19 @@ async fn run_resume_from_ahr_goose_impl(
     // OPENAI_HOST; OPENAI_BASE_PATH supplies the `/v1/chat/completions` suffix.
     let base_host = format!("http://127.0.0.1:{}", proxy.port());
     let base_url = format!("{base_host}/v1/chat/completions");
+    // `goose run` is goose's one-turn mode, which the `ah goose` launcher
+    // picks for a non-interactive turn in place of the recipe's `session`; the
+    // words that select the session are the registry's.
     let mut cmd = tokio::process::Command::new(&launch.program);
     cmd.args(&launch.prefix_args);
     cmd.arg("run")
-        .arg("--resume")
-        .arg("--session-id")
-        .arg(&resume_session_id)
+        .args(
+            acp_client_runs_scenario::resume_cells::launcher_selection_args(
+                AgentSoftware::Goose,
+                &resume_session_id,
+            )
+            .map_err(|error| anyhow::anyhow!("render goose's registry recipe: {error}"))?,
+        )
         .arg("--no-profile")
         .arg("--with-builtin")
         .arg("developer")
@@ -3149,7 +2707,7 @@ async fn run_resume_from_ahr_goose_impl(
         .arg("--model")
         .arg("test-model")
         .arg("--text")
-        .arg("Continue from where you left off")
+        .arg(RESUME_PROMPT)
         .env("GOOSE_PROVIDER", "openai")
         .env("GOOSE_MODEL", "test-model")
         .env("GOOSE_MODE", "auto")
@@ -3157,7 +2715,7 @@ async fn run_resume_from_ahr_goose_impl(
         .env("OPENAI_BASE_PATH", "v1/chat/completions")
         .env("OPENAI_BASE_URL", &base_url)
         .env("OPENAI_API_BASE", &base_url)
-        .env("OPENAI_API_KEY", "test-ahr-resume-key")
+        .env("OPENAI_API_KEY", MOCK_LLM_KEY)
         .current_dir(&project_dir)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -3167,12 +2725,12 @@ async fn run_resume_from_ahr_goose_impl(
     // Goose 1.28 resolves this before HOME, XDG, or APPDATA. Never allow an
     // inherited developer override to redirect a synthetic resume launch.
     cmd.env_remove(GOOSE_PATH_ROOT_ENV_VAR);
-
-    tracing::info!(
-        "Launching: {} run --resume --session-id {} ...",
-        launch.describe(),
-        resume_session_id
-    );
+    let argv = assert_resumes_exact_id(
+        AgentSoftware::Goose,
+        &command_argv(&cmd),
+        &resume_session_id,
+    )?;
+    tracing::info!("Launching: {} {:?}", launch.describe(), argv);
 
     let child = cmd.spawn();
     match child {
@@ -3209,12 +2767,12 @@ async fn run_resume_from_ahr_goose_impl(
     }
     orchestrator.cleanup().await?;
 
-    assert!(
+    anyhow::ensure!(
         verification_passed,
         "Goose first resumed request did not contain the exact AHR-derived history: {detail}"
     );
 
-    Ok(())
+    Ok(ResumedSession { import, argv })
 }
 
 // ---------------------------------------------------------------------------
@@ -3222,9 +2780,9 @@ async fn run_resume_from_ahr_goose_impl(
 // ---------------------------------------------------------------------------
 
 /// Convert AHR `SessionEvent`s into an [`ObservedEventTimeline`] the
-/// [`OpenCodeSessionWriter`] serializes into a native `opencode.db`. Mirrors
-/// [`ahr_events_to_goose_timeline`]: results are pre-indexed by execution id and
-/// each `ToolUse` folds into a single `ToolExecution`.
+/// [`OpenCodeSessionWriter`] serializes into a native `opencode.db`. Results
+/// are pre-indexed by execution id and each `ToolUse` folds into a single
+/// `ToolExecution`.
 fn ahr_events_to_opencode_timeline(
     events: &[ApiSessionEvent],
     session_id: &str,
@@ -3559,7 +3117,7 @@ async fn run_resume_from_ahr_opencode_impl(
     let _ = assert_mock_agent_binary();
 
     // Phase 1: record a session via REST server + mock-agent.
-    let (ahr_events, _capture_dir) =
+    let (ahr_events, _capture_dir, _ahr_path) =
         record_ahr_session_within_phase_budget("claude_code_all_events.yaml", resume_phase_started)
             .await?;
     tracing::info!("Phase 1 complete: {} AHR events captured", ahr_events.len());
@@ -3674,11 +3232,19 @@ async fn run_resume_from_ahr_opencode_impl(
     )?;
     opencode_log.flush()?;
 
+    // `opencode run` is opencode's one-turn mode; the words that select the
+    // session are the registry's (its recipe's `--prompt` is the TUI's, so
+    // the turn is `run`'s positional message).
     let mut cmd = tokio::process::Command::new(&launch.program);
     cmd.args(&launch.prefix_args);
     cmd.arg("run")
-        .arg("--session")
-        .arg(&resume_session_id)
+        .args(
+            acp_client_runs_scenario::resume_cells::launcher_selection_args(
+                AgentSoftware::Opencode,
+                &resume_session_id,
+            )
+            .map_err(|error| anyhow::anyhow!("render opencode's registry recipe: {error}"))?,
+        )
         .arg("-m")
         .arg(OPENCODE_TEST_MODEL_ID)
         // Without this, a failing resume prints only opencode's opaque
@@ -3688,7 +3254,7 @@ async fn run_resume_from_ahr_opencode_impl(
         // Both streams are already redirected into `opencode_log`, so the
         // diagnosis lands in the artifact the failure message points at.
         .arg("--print-logs")
-        .arg("Continue from where you left off")
+        .arg(RESUME_PROMPT)
         .env("HOME", &resume_home)
         .env("USERPROFILE", &resume_home)
         .env("XDG_DATA_HOME", &xdg_data)
@@ -3724,11 +3290,12 @@ async fn run_resume_from_ahr_opencode_impl(
         cmd.env(key, value);
     }
 
-    tracing::info!(
-        "Launching: {} run --session {} ...",
-        launch.describe(),
-        resume_session_id
-    );
+    let argv = assert_resumes_exact_id(
+        AgentSoftware::Opencode,
+        &command_argv(&cmd),
+        &resume_session_id,
+    )?;
+    tracing::info!("Launching: {} {:?}", launch.describe(), argv);
 
     let mut child = match cmd.spawn() {
         Ok(child) => child,
@@ -3947,19 +3514,22 @@ mod resume_from_ahr_opencode {
 // one of these agents, replace its gap test with a per-version resume matrix
 // (mirroring the claude/codex arms in `build.rs`).
 
-/// Record an explicit resume-arm coverage gap for `agent` with `reason`. Returns
-/// `Ok(())` so the sub-test passes as an acknowledged, tracked gap (never a
-/// silent skip, never a faked resume).
+/// Report an explicit resume-arm coverage gap for `agent` with `reason`, in
+/// the CI skip tracker and the test's log, and fail: a gap is never a pass
+/// (`specs/Agent-Session-Supervision.md` §14: "gaps are reported but cannot
+/// pass").
 fn record_resume_arm_gap(agent: &str, reason: &str) -> Result<()> {
     let test_name = ci_skip_tracker::current_test_name();
     let full = format!(
         "resume_from_ahr {agent}: {reason} Building a native session-format writer for the \
-         resume arm is an explicit Agent-Test-Matrix-Completion M8 non-goal; logged as an \
-         EXPLICIT gap (never a silent skip)."
+         resume arm is an explicit Agent-Test-Matrix-Completion M8 non-goal; reported as an \
+         EXPLICIT gap, which fails."
     );
     tracing::warn!(test = %test_name, reason = %full, "M8 resume-arm gap");
     ci_skip_tracker::record_skipped_test(&test_name, &full);
-    Ok(())
+    let log_path = resume_test_log_path(&format!("resume-arm-gap-{agent}"));
+    std::fs::write(&log_path, &full).with_context(|| format!("write {}", log_path.display()))?;
+    anyhow::bail!("GAP {full}; {}", resume_test_log_hint(&log_path))
 }
 
 // Agent-Session-Scheme-Support SW1 removed the goose resume-arm gap: goose now
@@ -3975,96 +3545,6 @@ fn record_resume_arm_gap(agent: &str, reason: &str) -> Result<()> {
 // ---------------------------------------------------------------------------
 // AHR -> Gemini auto-session (`ConversationRecord` JSONL) conversion + resume (SW3)
 // ---------------------------------------------------------------------------
-
-/// Convert AHR `SessionEvent`s into an [`ObservedEventTimeline`] the
-/// [`GeminiSessionWriter`] serializes into a native gemini auto-session
-/// (`ConversationRecord` JSONL). Mirrors [`ahr_events_to_goose_timeline`].
-fn ahr_events_to_gemini_timeline(
-    events: &[ApiSessionEvent],
-    session_id: &str,
-    cwd: &str,
-) -> ObservedEventTimeline {
-    let metadata = SessionMetadata::new(session_id.to_string(), PathBuf::from(cwd))
-        .with_model("gemini-2.5-pro")
-        .with_provider("google");
-    let mut timeline = ObservedEventTimeline::new(CoreAgentType::Gemini, metadata);
-
-    let mut results: HashMap<String, (String, bool)> = HashMap::new();
-    for event in events {
-        if let ApiSessionEvent::ToolResult(tr) = event {
-            let exec_id = String::from_utf8_lossy(&tr.tool_execution_id).to_string();
-            let content = String::from_utf8_lossy(&tr.tool_output).to_string();
-            let is_error = matches!(tr.status, SessionToolStatus::Failed);
-            results.insert(exec_id, (content, is_error));
-        }
-    }
-
-    let mut seq = 0u64;
-    let mut next_seq = || {
-        let s = seq;
-        seq += 1;
-        s
-    };
-
-    for event in events {
-        match event {
-            ApiSessionEvent::UserInput(ui) => {
-                let content = String::from_utf8_lossy(&ui.content).to_string();
-                if content.is_empty() {
-                    continue;
-                }
-                timeline.push_event(ObservedEvent::new(
-                    format!("gemini-ahr-{}", next_seq()),
-                    ObservedEventKind::UserMessage { content },
-                    next_seq(),
-                ));
-            }
-            ApiSessionEvent::Thought(t) => {
-                let content = String::from_utf8_lossy(&t.thought).to_string();
-                if content.is_empty() {
-                    continue;
-                }
-                timeline.push_event(ObservedEvent::new(
-                    format!("gemini-ahr-{}", next_seq()),
-                    ObservedEventKind::AgentMessage {
-                        content,
-                        is_thinking: false,
-                    },
-                    next_seq(),
-                ));
-            }
-            ApiSessionEvent::ToolUse(tu) => {
-                let tool_name = String::from_utf8_lossy(&tu.tool_name).to_string();
-                let tool_args_str = String::from_utf8_lossy(&tu.tool_args).to_string();
-                let args: serde_json::Value =
-                    serde_json::from_str(&tool_args_str).unwrap_or(serde_json::json!({}));
-                let exec_id = String::from_utf8_lossy(&tu.tool_execution_id).to_string();
-                let (content, is_error) = results
-                    .get(&exec_id)
-                    .cloned()
-                    .unwrap_or_else(|| ("Tool execution was interrupted".to_string(), false));
-                let result = if is_error {
-                    AhToolResult::error(content)
-                } else {
-                    AhToolResult::success(content)
-                };
-                timeline.push_event(ObservedEvent::new(
-                    format!("gemini-ahr-{}", next_seq()),
-                    ObservedEventKind::ToolExecution {
-                        tool_name,
-                        args,
-                        result,
-                        duration_ms: 0,
-                    },
-                    next_seq(),
-                ));
-            }
-            _ => {}
-        }
-    }
-
-    timeline
-}
 
 /// Assert the synthesized gemini `session-*.jsonl` embeds every required AHR
 /// history marker so the resumed request cannot pass by chance.
@@ -4125,6 +3605,7 @@ async fn run_resume_from_ahr_gemini_via_which(env_var: &str) -> Result<()> {
         None,
     )
     .await
+    .map(drop)
 }
 
 /// SW3 per-install entry point for Gemini. Resolves the versioned binary and
@@ -4138,7 +3619,9 @@ async fn run_resume_from_ahr_gemini_for_install(version: &str, install_dir: &str
     )?;
     let archive_dir =
         acp_client_runs_scenario::version_matrix::require_agent_archive_dir("gemini", version)?;
-    run_resume_from_ahr_gemini_impl(launch, Some(version.to_string()), Some(archive_dir)).await
+    run_resume_from_ahr_gemini_impl(launch, Some(version.to_string()), Some(archive_dir))
+        .await
+        .map(drop)
 }
 
 /// Level 3 test body (SW3): record a session via AHR, synthesize a native gemini
@@ -4154,31 +3637,19 @@ async fn run_resume_from_ahr_gemini_impl(
     launch: acp_client_runs_scenario::version_matrix::ResolvedAgentLaunch,
     version: Option<String>,
     archive_dir: Option<PathBuf>,
-) -> Result<()> {
+) -> Result<ResumedSession> {
     init();
     let resume_phase_started = Instant::now();
-    match (&version, &archive_dir) {
-        (Some(ver), Some(dir)) => tracing::info!(
-            "Test: resume_from_ahr_gemini (version {}, binary {}, archive {})",
-            ver,
-            launch.describe(),
-            dir.display(),
-        ),
-        _ => tracing::info!(
-            "Test: resume_from_ahr_gemini (fallback — no per-version binary pinned; binary {})",
-            launch.describe(),
-        ),
-    }
-
+    log_resume_arm("gemini", &launch, &version, &archive_dir);
     let _ = assert_mock_agent_binary();
 
     // Phase 1: record a session via REST server + mock-agent.
-    let (ahr_events, _capture_dir) =
+    let (ahr_events, _capture_dir, ahr_path) =
         record_ahr_session_within_phase_budget("claude_code_all_events.yaml", resume_phase_started)
             .await?;
     tracing::info!("Phase 1 complete: {} AHR events captured", ahr_events.len());
 
-    // Phase 2: synthesize a gemini auto-session JSONL from the AHR via the writer.
+    // Phase 2: the production import of the AHR as a gemini auto-session.
     let resume_dir = tempfile::tempdir()?;
     let resume_home = resume_dir.path().join("home");
     std::fs::create_dir_all(&resume_home)?;
@@ -4187,28 +3658,24 @@ async fn run_resume_from_ahr_gemini_impl(
     init_git_repo(&project_dir)?;
     write_gemini_resume_settings(&resume_home)?;
 
-    let resume_session_id = Uuid::new_v4().to_string();
-    let project_cwd = project_dir.to_string_lossy().to_string();
-    let timeline = ahr_events_to_gemini_timeline(&ahr_events, &resume_session_id, &project_cwd);
-    assert!(
-        !timeline.events.is_empty(),
-        "AHR should yield at least one gemini timeline event"
-    );
-
-    let writer = GeminiSessionWriter::new();
-    let session_content =
-        writer.generate_session_file(&timeline, timeline.len(), &timeline.session)?;
-
-    // Register the project in Gemini's isolated HOME and place the synthesized
+    // Register the project in Gemini's isolated HOME; the import writes the
     // record in the exact chats directory scanned by `--resume <session-id>`.
-    let session_path = prepare_gemini_session_path(
-        &resume_home,
-        &project_dir,
-        &resume_session_id,
-        timeline.session.started_at,
-    )?;
+    let resume_session_id = Uuid::new_v4().to_string();
+    let session_path =
+        prepare_gemini_session_path(&resume_home, &project_dir, &resume_session_id, Utc::now())?;
     std::fs::create_dir_all(session_path.parent().context("Gemini session path parent")?)?;
-    std::fs::write(&session_path, &session_content.bytes)?;
+    let import = import_ahr_through_production(ImportRequest {
+        ahr: &ahr_path,
+        agent: "gemini",
+        home: &resume_home,
+        env: Vec::new(),
+        cwd: &project_dir,
+        session_id: Some(resume_session_id.clone()),
+        output: Some(session_path.clone()),
+        target_version: None,
+    })
+    .await?;
+    let resume_session_id = import.native_session_id.clone();
     assert_gemini_session_contains_required_history(&session_path);
 
     tracing::info!(
@@ -4268,19 +3735,29 @@ async fn run_resume_from_ahr_gemini_impl(
     )?;
     let gemini_stdout = gemini_log.try_clone()?;
 
+    // The registry's recipe (approval `yolo`, the session id, the mocked
+    // endpoint's key), then gemini's one-turn `-p`.
+    let rendered = registry_resume_launch(
+        AgentSoftware::Gemini,
+        &resume_session_id,
+        &project_dir,
+        &acp_client_runs_scenario::resume_cells::ResumeSettings {
+            approval: Some(ah_recovery_capability::PolicySetting::Native {
+                value: "yolo".to_string(),
+            }),
+            ..Default::default()
+        },
+    )?;
     let mut cmd = tokio::process::Command::new(&launch.program);
     cmd.args(&launch.prefix_args);
-    cmd.arg("--resume")
-        .arg(&resume_session_id)
-        .arg("--skip-trust")
-        .arg("-y")
+    apply_rendered_launch(&mut cmd, &rendered);
+    cmd.arg("--skip-trust")
         .arg("-o")
         .arg("text")
         .arg("-p")
-        .arg("Continue from where you left off")
+        .arg(RESUME_PROMPT)
         .env("HOME", &resume_home)
         .env("USERPROFILE", &resume_home)
-        .env("GEMINI_API_KEY", "test-ahr-resume-key")
         .env("GOOGLE_GEMINI_BASE_URL", &base_url)
         .kill_on_drop(true)
         .stdout(std::process::Stdio::from(gemini_stdout))
@@ -4289,10 +3766,15 @@ async fn run_resume_from_ahr_gemini_impl(
     // root from `$PWD`. See `ah_core::child_working_dir`.
     ah_core::child_working_dir::set_tokio_child_working_dir(&mut cmd, &project_dir);
 
+    let argv = assert_resumes_exact_id(
+        AgentSoftware::Gemini,
+        &command_argv(&cmd),
+        &resume_session_id,
+    )?;
     tracing::info!(
-        "Launching: {} --resume {} -p ... (output: {})",
+        "Launching: {} {:?} (output: {})",
         launch.describe(),
-        resume_session_id,
+        argv,
         gemini_log_path.display(),
     );
 
@@ -4348,7 +3830,7 @@ async fn run_resume_from_ahr_gemini_impl(
         );
     }
 
-    Ok(())
+    Ok(ResumedSession { import, argv })
 }
 
 /// SW3 resume matrix for Gemini — one sub-test per version listed in
@@ -4375,96 +3857,6 @@ mod resume_from_ahr_gemini {
 // resuming with `qwen -r`: the first LLM request carried the full history (all
 // markers + tool call/result + user/assistant/tool roles) on BOTH 0.16.0 and
 // 0.19.9. See `ah_agents::qwen_session::QwenSessionWriter`.
-
-/// Convert AHR `SessionEvent`s into an [`ObservedEventTimeline`] the
-/// [`QwenSessionWriter`] serializes into a native qwen record log. Mirrors
-/// [`ahr_events_to_gemini_timeline`] (same event folding; a different writer).
-fn ahr_events_to_qwen_timeline(
-    events: &[ApiSessionEvent],
-    session_id: &str,
-    cwd: &str,
-) -> ObservedEventTimeline {
-    let metadata = SessionMetadata::new(session_id.to_string(), PathBuf::from(cwd))
-        .with_model("qwen-max")
-        .with_provider("openai");
-    let mut timeline = ObservedEventTimeline::new(CoreAgentType::Qwen, metadata);
-
-    let mut results: HashMap<String, (String, bool)> = HashMap::new();
-    for event in events {
-        if let ApiSessionEvent::ToolResult(tr) = event {
-            let exec_id = String::from_utf8_lossy(&tr.tool_execution_id).to_string();
-            let content = String::from_utf8_lossy(&tr.tool_output).to_string();
-            let is_error = matches!(tr.status, SessionToolStatus::Failed);
-            results.insert(exec_id, (content, is_error));
-        }
-    }
-
-    let mut seq = 0u64;
-    let mut next_seq = || {
-        let s = seq;
-        seq += 1;
-        s
-    };
-
-    for event in events {
-        match event {
-            ApiSessionEvent::UserInput(ui) => {
-                let content = String::from_utf8_lossy(&ui.content).to_string();
-                if content.is_empty() {
-                    continue;
-                }
-                timeline.push_event(ObservedEvent::new(
-                    format!("qwen-ahr-{}", next_seq()),
-                    ObservedEventKind::UserMessage { content },
-                    next_seq(),
-                ));
-            }
-            ApiSessionEvent::Thought(t) => {
-                let content = String::from_utf8_lossy(&t.thought).to_string();
-                if content.is_empty() {
-                    continue;
-                }
-                timeline.push_event(ObservedEvent::new(
-                    format!("qwen-ahr-{}", next_seq()),
-                    ObservedEventKind::AgentMessage {
-                        content,
-                        is_thinking: false,
-                    },
-                    next_seq(),
-                ));
-            }
-            ApiSessionEvent::ToolUse(tu) => {
-                let tool_name = String::from_utf8_lossy(&tu.tool_name).to_string();
-                let tool_args_str = String::from_utf8_lossy(&tu.tool_args).to_string();
-                let args: serde_json::Value =
-                    serde_json::from_str(&tool_args_str).unwrap_or(serde_json::json!({}));
-                let exec_id = String::from_utf8_lossy(&tu.tool_execution_id).to_string();
-                let (content, is_error) = results
-                    .get(&exec_id)
-                    .cloned()
-                    .unwrap_or_else(|| ("Tool execution was interrupted".to_string(), false));
-                let result = if is_error {
-                    AhToolResult::error(content)
-                } else {
-                    AhToolResult::success(content)
-                };
-                timeline.push_event(ObservedEvent::new(
-                    format!("qwen-ahr-{}", next_seq()),
-                    ObservedEventKind::ToolExecution {
-                        tool_name,
-                        args,
-                        result,
-                        duration_ms: 0,
-                    },
-                    next_seq(),
-                ));
-            }
-            _ => {}
-        }
-    }
-
-    timeline
-}
 
 /// Assert the synthesized qwen `<sessionId>.jsonl` embeds every required AHR
 /// history marker so the resumed request cannot pass by chance.
@@ -4540,6 +3932,7 @@ async fn run_resume_from_ahr_qwen_via_which(env_var: &str) -> Result<()> {
         None,
     )
     .await
+    .map(drop)
 }
 
 /// SW4 per-install entry point for Qwen. Resolves the versioned binary and
@@ -4553,7 +3946,9 @@ async fn run_resume_from_ahr_qwen_for_install(version: &str, install_dir: &str) 
     )?;
     let archive_dir =
         acp_client_runs_scenario::version_matrix::require_agent_archive_dir("qwen", version)?;
-    run_resume_from_ahr_qwen_impl(launch, Some(version.to_string()), Some(archive_dir)).await
+    run_resume_from_ahr_qwen_impl(launch, Some(version.to_string()), Some(archive_dir))
+        .await
+        .map(drop)
 }
 
 /// Level 3 test body (SW4): record a session via AHR, synthesize a native qwen
@@ -4571,31 +3966,19 @@ async fn run_resume_from_ahr_qwen_impl(
     launch: acp_client_runs_scenario::version_matrix::ResolvedAgentLaunch,
     version: Option<String>,
     archive_dir: Option<PathBuf>,
-) -> Result<()> {
+) -> Result<ResumedSession> {
     init();
     let resume_phase_started = Instant::now();
-    match (&version, &archive_dir) {
-        (Some(ver), Some(dir)) => tracing::info!(
-            "Test: resume_from_ahr_qwen (version {}, binary {}, archive {})",
-            ver,
-            launch.describe(),
-            dir.display(),
-        ),
-        _ => tracing::info!(
-            "Test: resume_from_ahr_qwen (fallback — no per-version binary pinned; binary {})",
-            launch.describe(),
-        ),
-    }
-
+    log_resume_arm("qwen", &launch, &version, &archive_dir);
     let _ = assert_mock_agent_binary();
 
     // Phase 1: record a session via REST server + mock-agent.
-    let (ahr_events, _capture_dir) =
+    let (ahr_events, _capture_dir, ahr_path) =
         record_ahr_session_within_phase_budget("claude_code_all_events.yaml", resume_phase_started)
             .await?;
     tracing::info!("Phase 1 complete: {} AHR events captured", ahr_events.len());
 
-    // Phase 2: synthesize a qwen native record log from the AHR via the writer.
+    // Phase 2: the production import of the AHR as a qwen native record log.
     let resume_dir = tempfile::tempdir()?;
     let resume_home = resume_dir.path().join("home");
     std::fs::create_dir_all(&resume_home)?;
@@ -4615,24 +3998,24 @@ async fn run_resume_from_ahr_qwen_impl(
     // agent actually encodes (same fix as `claude_code_project_path`).
     let canonical_project =
         dunce::canonicalize(&project_dir).unwrap_or_else(|_| project_dir.clone());
-    let project_cwd = canonical_project.to_string_lossy().to_string();
-    let timeline = ahr_events_to_qwen_timeline(&ahr_events, &resume_session_id, &project_cwd);
-    assert!(
-        !timeline.events.is_empty(),
-        "AHR should yield at least one qwen timeline event"
-    );
-
-    let writer = QwenSessionWriter::new();
-    let session_content =
-        writer.generate_session_file(&timeline, timeline.len(), &timeline.session)?;
-
     // qwen resumes BY SESSION ID (`-r <id>`), discovering the file by scanning
-    // `~/.qwen/projects/<sanitize(cwd)>/chats/`, so the file MUST live there and
-    // be named `<sessionId>.jsonl`.
+    // `~/.qwen/projects/<sanitize(cwd)>/chats/`, so the import writes it there,
+    // named `<sessionId>.jsonl`.
     let chats_dir = qwen_project_chats_dir(&resume_home, &canonical_project);
     std::fs::create_dir_all(&chats_dir)?;
     let session_path = chats_dir.join(format!("{resume_session_id}.jsonl"));
-    std::fs::write(&session_path, &session_content.bytes)?;
+    let import = import_ahr_through_production(ImportRequest {
+        ahr: &ahr_path,
+        agent: "qwen",
+        home: &resume_home,
+        env: Vec::new(),
+        cwd: &canonical_project,
+        session_id: Some(resume_session_id.clone()),
+        output: Some(session_path.clone()),
+        target_version: None,
+    })
+    .await?;
+    let resume_session_id = import.native_session_id.clone();
     assert_qwen_session_contains_required_history(&session_path);
 
     tracing::info!(
@@ -4678,28 +4061,37 @@ async fn run_resume_from_ahr_qwen_impl(
     // `/v1/chat/completions`, so the base URL handed to qwen MUST include `/v1`.
     let base_url = format!("http://127.0.0.1:{}/v1", proxy.port());
 
+    // The registry's recipe (model, approval `yolo`, the session id, the
+    // mocked endpoint's key), then qwen's own provider options and one-turn
+    // `-p`.
+    let rendered = registry_resume_launch(
+        AgentSoftware::Qwen,
+        &resume_session_id,
+        &canonical_project,
+        &acp_client_runs_scenario::resume_cells::ResumeSettings {
+            model: Some("qwen-max".to_string()),
+            approval: Some(ah_recovery_capability::PolicySetting::Native {
+                value: "yolo".to_string(),
+            }),
+            ..Default::default()
+        },
+    )?;
     let mut cmd = tokio::process::Command::new(&launch.program);
     cmd.args(&launch.prefix_args);
+    apply_rendered_launch(&mut cmd, &rendered);
     cmd.arg("--chat-recording")
-        .arg("--approval-mode")
-        .arg("yolo")
         .arg("--auth-type")
         .arg("openai")
         .arg("--openai-base-url")
         .arg(&base_url)
         .arg("--openai-api-key")
-        .arg("test-ahr-resume-key")
-        .arg("-m")
-        .arg("qwen-max")
+        .arg(MOCK_LLM_KEY)
         .arg("-o")
         .arg("text")
-        .arg("-r")
-        .arg(&resume_session_id)
         .arg("-p")
-        .arg("Continue from where you left off")
+        .arg(RESUME_PROMPT)
         .env("HOME", &resume_home)
         .env("USERPROFILE", &resume_home)
-        .env("OPENAI_API_KEY", "test-ahr-resume-key")
         .env("OPENAI_BASE_URL", &base_url)
         .env("QWEN_CODE_NO_RELAUNCH", "true")
         .env("QWEN_CODE_SUPPRESS_YOLO_WARNING", "1")
@@ -4710,11 +4102,9 @@ async fn run_resume_from_ahr_qwen_impl(
     // resolve its project root from `$PWD`. See `ah_core::child_working_dir`.
     ah_core::child_working_dir::set_tokio_child_working_dir(&mut cmd, &project_dir);
 
-    tracing::info!(
-        "Launching: {} -r {} -p ...",
-        launch.describe(),
-        resume_session_id
-    );
+    let argv =
+        assert_resumes_exact_id(AgentSoftware::Qwen, &command_argv(&cmd), &resume_session_id)?;
+    tracing::info!("Launching: {} {:?}", launch.describe(), argv);
 
     let mut child = match cmd.spawn() {
         Ok(child) => child,
@@ -4755,12 +4145,12 @@ async fn run_resume_from_ahr_qwen_impl(
     }
     orchestrator.cleanup().await?;
 
-    assert!(
+    anyhow::ensure!(
         verification_passed,
         "No Qwen resumed request contained the exact AHR-derived history: {detail}"
     );
 
-    Ok(())
+    Ok(ResumedSession { import, argv })
 }
 
 /// SW4 resume matrix for Qwen — one sub-test per version listed in
@@ -4802,7 +4192,8 @@ async fn e2e_grok_resume_from_checkpoint() -> Result<()> {
     // Phase 1: Record session via REST server + mock-agent
     // ------------------------------------------------------------------ //
 
-    let (ahr_events, _capture_dir) = record_ahr_session("claude_code_all_events.yaml").await?;
+    let (ahr_events, _capture_dir, _ahr_path) =
+        record_ahr_session("claude_code_all_events.yaml").await?;
 
     tracing::info!("Phase 1 complete: {} AHR events captured", ahr_events.len());
 
@@ -4882,16 +4273,27 @@ async fn e2e_grok_resume_from_checkpoint() -> Result<()> {
     );
 
     let grok_path = which::which("grok").context("grok binary not on PATH")?;
+    // Named apart from the session id, which the argv carries exactly once.
     let grok_debug_log =
-        std::env::temp_dir().join(format!("ah-grok-resume-{resume_session_id}-debug.log"));
+        std::env::temp_dir().join(format!("ah-grok-resume-{}-debug.log", Uuid::new_v4()));
+    // The registry's recipe (`--always-approve`, the session id, GROK_HOME and
+    // the mocked endpoint's key), then grok's one-turn `-p` and its options.
+    let rendered = registry_resume_launch(
+        AgentSoftware::Grok,
+        &resume_session_id,
+        &project_dir,
+        &acp_client_runs_scenario::resume_cells::ResumeSettings {
+            approval: Some(ah_recovery_capability::PolicySetting::Bypass),
+            store_root: Some(grok_home.clone()),
+            ..Default::default()
+        },
+    )?;
     let mut cmd = tokio::process::Command::new(grok_path);
-    cmd.arg("--resume")
-        .arg(&resume_session_id)
-        .arg("-p")
-        .arg("Continue from where you left off")
+    apply_rendered_launch(&mut cmd, &rendered);
+    cmd.arg("-p")
+        .arg(RESUME_PROMPT)
         .arg("--cwd")
         .arg(&project_dir)
-        .arg("--always-approve")
         .arg("--no-subagents")
         .arg("--max-turns")
         .arg("2")
@@ -4902,18 +4304,18 @@ async fn e2e_grok_resume_from_checkpoint() -> Result<()> {
         .arg(&grok_debug_log)
         .env("HOME", &resume_home)
         .env("USERPROFILE", &resume_home)
-        .env("GROK_HOME", &grok_home)
         .env("GROK_CLI_CHAT_PROXY_BASE_URL", &base_url)
         .env("GROK_API_BASE_URL", &base_url)
         .env("GROK_MODELS_BASE_URL", &base_url)
-        .env("XAI_API_KEY", "xai-test-ahr-resume-key")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     // cwd AND `$PWD`: grok-cli is a Node CLI and can resolve its project
     // root from `$PWD`. See `ah_core::child_working_dir`.
     ah_core::child_working_dir::set_tokio_child_working_dir(&mut cmd, &project_dir);
 
-    tracing::info!("Launching: grok --resume {} -p ...", resume_session_id);
+    let argv =
+        assert_resumes_exact_id(AgentSoftware::Grok, &command_argv(&cmd), &resume_session_id)?;
+    tracing::info!("Launching: grok {:?}", argv);
 
     let child = cmd.spawn();
 

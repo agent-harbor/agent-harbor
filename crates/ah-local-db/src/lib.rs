@@ -22,12 +22,17 @@ pub mod compaction_events;
 pub mod config_files;
 pub mod config_fragments;
 pub mod connection;
+pub mod connector_proposals;
 pub mod conversation_dispatches;
 pub mod crash_recovery;
 pub mod db_time;
 pub mod delegated_agents;
 pub mod dialect;
 pub mod direct_sessions;
+pub mod email_agent_messages;
+pub mod email_outbound;
+pub mod email_suppressions;
+pub mod email_threads;
 pub mod enrollment;
 pub mod event_spool;
 pub mod execution_contracts;
@@ -322,10 +327,26 @@ pub use config_files::{ConfigFile, ConfigFilesStore, FileScope, NewConfigFile};
 pub use config_fragments::{
     ConfigFragment, ConfigFragmentsStore, FragmentScope, NewConfigFragment, assemble_documents,
 };
+pub use connector_proposals::{
+    ConnectorProposalEffect, ConnectorProposalFilter, ConnectorProposalRow, ConnectorProposalStore,
+    EffectOutcome, NewEffectClaim, ProposalOutcomeWrite,
+};
 pub use conversation_dispatches::{
     APPROVALS as DISPATCH_APPROVALS, ConversationDispatches, NewDispatch, StoredDispatch,
 };
 pub use direct_sessions::{DirectSessionRecord, DirectSessions};
+pub use email_agent_messages::{
+    EmailAgentMessages, EmailThreadOwner, EmailThreadOwnerKind, NewAgentMessage,
+    StoredAgentMessage, normalize_message_id,
+};
+pub use email_outbound::{EmailOutbound, NewOutbound, OutboundState, ReplyTarget, StoredOutbound};
+pub use email_suppressions::{
+    EmailSuppressions, MAX_ADDRESS_LEN, Suppression, SuppressionReason, normalize_address,
+};
+pub use email_threads::{
+    EmailThreads, MAX_REPLIES_PER_THREAD, NewReply, ReplyReceipt, ReplyRecordOutcome, ReplyState,
+    SentOnThread, StoredReply, StoredThread, ThreadOutcome, ThreadTurn,
+};
 pub use execution_contracts::{
     CALLER_KINDS, ContractInsertOutcome, ExecutionContracts, NewContract, StoredContract,
 };
@@ -427,7 +448,7 @@ pub use session_obligations::{
     RecoveryAttempt, RecoveryClaim, RecoveryClaimAuthority, RecoveryStatusUpdate,
     RedactedLaunchCapsule, RuntimePayloadClassification, SessionObligation,
     SessionObligationLifecycleOperation, SessionObligationLifecycleProbe, SessionObligationStore,
-    StartEffects, StartPhase, StoredContinuationOperation,
+    StartEffects, StartPhase, StoredContinuationOperation, redact_launch_arguments,
 };
 /// Who spawned a session, in the one encoding the ledger stores it in — shared
 /// by `ah review`'s registrar and the REST server's durable session store so
@@ -692,10 +713,11 @@ pub use models::{
     ChannelMessageFilter,
     ChannelMessageRecord,
     ChannelMessageStore,
+    // Login request types (Interactive-Login-Requests M0, top-level durable resource)
+    CreateApprovalRequestParams,
     CreateAuditEventParams,
     // Feedback types (task-centric)
     CreateFeedbackRequestParams,
-    // Login request types (Interactive-Login-Requests M0, top-level durable resource)
     CreateLoginRequestParams,
     // Starting point types (M7 — Session Starting Points)
     CreateStartingPointArtifactParams,
@@ -743,6 +765,7 @@ pub use models::{
     RepositoryCatalogRecord,
     RepositoryCatalogStore,
     RepositoryMetadataRecord,
+    RequestKind,
     RuntimeRecord,
     RuntimeStore,
     SessionListFilter,
@@ -790,10 +813,10 @@ pub use vm_lifecycle::{
 /// The server's index of recorded sessions under tenancy
 /// (`specs/Fleet-Session-Archive.md` §4, FSA5).
 pub use chat_history::session_index::{
-    IndexedTurnKind, MatchTier, SessionExcerptTurn, SessionExcerptWindow, SessionIndexAppend,
-    SessionIndexAppendOutcome, SessionIndexBacklogItem, SessionIndexDocument, SessionIndexEntry,
-    SessionIndexExcerpt, SessionIndexHit, SessionIndexMetadata, SessionIndexQuery,
-    SessionIndexSearch,
+    IndexedTurnKind, MatchTier, PreparedSessionIndex, SessionExcerptTurn, SessionExcerptWindow,
+    SessionIndexAppend, SessionIndexAppendOutcome, SessionIndexBacklogItem, SessionIndexDocument,
+    SessionIndexEntry, SessionIndexExcerpt, SessionIndexHit, SessionIndexMetadata,
+    SessionIndexQuery, SessionIndexSearch,
 };
 /// Encrypted and `zstd`-compressed chat & coding session history store, `.ahr`
 /// archive encryption at rest, HMAC-SHA-256 blind-index search, and background

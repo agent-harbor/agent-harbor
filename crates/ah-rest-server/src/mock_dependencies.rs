@@ -310,6 +310,7 @@ impl MockServerDependencies {
         let state = AppState {
             db,
             background_db: Arc::clone(&db_for_m2),
+            badge_service_pool: None,
             config,
             chat_history_keys: crate::state::unconfigured_chat_history_keys(),
             session_index: Default::default(),
@@ -348,6 +349,9 @@ impl MockServerDependencies {
             servers_catalog_observer: None,
             task_context_files: std::sync::Arc::new(crate::state::TaskContextFileRegistry::new()),
             pdf_renderer: None,
+            browser_hosts: None,
+            direct_sessions: Arc::default(),
+            handoff_hosts: Arc::default(),
             onboarding: None,
             daemon_channels: Default::default(),
             session_presence: Default::default(),
@@ -536,6 +540,7 @@ impl MockServerDependencies {
             grantee_sso_gate: None,
             switch_os: None,
             scheduled_tasks_wakeup_tx: None,
+            practice_resources: Default::default(),
             scheduled_tasks_clock: std::sync::Arc::new(
                 ah_scheduled_tasks_runtime::SystemClock::new(),
             ),
@@ -2206,6 +2211,7 @@ impl RealAgentDependencies {
         let state = AppState {
             db,
             background_db: Arc::clone(&db_for_m2),
+            badge_service_pool: None,
             config,
             chat_history_keys: crate::state::unconfigured_chat_history_keys(),
             session_index: Default::default(),
@@ -2244,6 +2250,9 @@ impl RealAgentDependencies {
             servers_catalog_observer: None,
             task_context_files: std::sync::Arc::new(crate::state::TaskContextFileRegistry::new()),
             pdf_renderer: None,
+            browser_hosts: None,
+            direct_sessions: Arc::default(),
+            handoff_hosts: Arc::default(),
             onboarding: None,
             daemon_channels: Default::default(),
             session_presence: Default::default(),
@@ -2416,6 +2425,7 @@ impl RealAgentDependencies {
             grantee_sso_gate: None,
             switch_os: None,
             scheduled_tasks_wakeup_tx: None,
+            practice_resources: Default::default(),
             scheduled_tasks_clock: std::sync::Arc::new(
                 ah_scheduled_tasks_runtime::SystemClock::new(),
             ),

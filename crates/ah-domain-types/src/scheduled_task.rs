@@ -105,6 +105,105 @@ pub struct ScheduledTask {
     pub notify_on_failure: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// The workspace the task is instantiated for (its `ws_<ULID>`
+    /// identity), filtered on by the list endpoint's `workspace_id`. Set on
+    /// a practice-owned task from its instantiation scope; `None` for a task
+    /// that names no workspace.
+    #[serde(default)]
+    pub workspace_uid: Option<String>,
+    /// The catalog repository (`repos.id`) the task is instantiated for: set
+    /// on a practice-owned task of repository scope.
+    #[serde(default)]
+    pub repository_id: Option<i64>,
+    /// The Extension part that owns the task, or `None` for a manual task,
+    /// which reconciliation never modifies or removes
+    /// (`specs/Scheduled-Tasks.md` § "Planned Changes: Extension-Owned
+    /// Schedules").
+    #[serde(default)]
+    pub owner: Option<ScheduledTaskOwner>,
+    /// When reconciliation retired this owned task because its owner stopped
+    /// being effective. A retired task never fires and keeps its run
+    /// history; it is revived — same id — when the owner becomes effective
+    /// again. Distinct from the `Disabled` soft-delete status.
+    #[serde(default)]
+    pub retired_at: Option<DateTime<Utc>>,
+}
+
+/// What happens to an in-flight run when its owned schedule is retired
+/// (`on_retire` of the `[[schedules]]` part).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnRetire {
+    /// The in-flight run is allowed to finish.
+    #[default]
+    Finish,
+    /// The in-flight run is cancelled, with its task.
+    Cancel,
+}
+
+/// The owner of a practice-owned scheduled task: its owner key and what the
+/// surfaces show and enforce about it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduledTaskOwner {
+    /// The owner key `(extension, part kind, part id, instantiation scope)`;
+    /// the tenant is the task's `org_id`.
+    #[serde(flatten)]
+    pub key: crate::practice_owner::PracticeOwnerKey,
+    /// The owning Extension's display title, shown as "managed by practice
+    /// <title>"; `None` when the manifest declares none (the name is shown).
+    #[serde(default)]
+    pub extension_title: Option<String>,
+    /// The part's `on_retire`.
+    #[serde(default)]
+    pub on_retire: OnRetire,
+    /// For each field the part sets from an option, the option's key: the
+    /// field (`recurrence`, `target`, `concurrency_policy`) to the
+    /// `${options.<key>}` it interpolates. A refused edit names it.
+    #[serde(default)]
+    pub controls: std::collections::BTreeMap<String, String>,
+    /// The latest reconciliation failure of the part for this scope (an
+    /// option value the part cannot materialize), naming the part and the
+    /// option. The task keeps its last materialized form meanwhile.
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+impl ScheduledTaskOwner {
+    /// The owning Extension as the surfaces name it: its title, else its
+    /// name.
+    pub fn display_name(&self) -> &str {
+        self.extension_title.as_deref().unwrap_or(&self.key.extension)
+    }
+
+    /// Why an edit of `field` (`recurrence`, `target`, `concurrency_policy`,
+    /// `owner`, `scope`, or `delete`) is refused: names the owning Extension
+    /// and, when the field comes from an option, that option's configuration
+    /// key.
+    pub fn refusal(&self, field: &str) -> String {
+        let extension = &self.key.extension;
+        let managed = format!(
+            "this scheduled task is managed by practice {} (Extension '{extension}', part \
+             '{}')",
+            self.display_name(),
+            self.key.part_id
+        );
+        match self.controls.get(field) {
+            Some(option) => format!(
+                "{managed}: its {} comes from option '{option}'; change \
+                 extensions.{extension}.options.{option} instead",
+                field.replace('_', " ")
+            ),
+            None if field == "delete" => format!(
+                "{managed}: it cannot be deleted; disable the Extension \
+                 (extensions.{extension}.enabled = false) to retire it, or pause it"
+            ),
+            None => format!(
+                "{managed}: its {} comes from the Extension's manifest; it changes only with \
+                 the Extension or its configuration (extensions.{extension})",
+                field.replace('_', " ")
+            ),
+        }
+    }
 }
 
 /// Lifecycle status for a scheduled task.
@@ -115,11 +214,15 @@ pub struct ScheduledTask {
 ///   carry an auto-resume timestamp.
 /// * `Disabled` -- soft-delete sentinel.  Hidden from default list
 ///   responses; preserved so the run history's FK target survives.
+/// * `Completed` -- a one-shot (`ScheduleTrigger::At`) task whose instant has
+///   been handled: it fired once (or its fire was skipped by policy) and
+///   never fires again. Kept, with its run history, until deleted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ScheduledTaskStatus {
     Enabled,
     Paused,
     Disabled,
+    Completed,
 }
 
 impl ScheduledTaskStatus {
@@ -130,6 +233,7 @@ impl ScheduledTaskStatus {
             ScheduledTaskStatus::Enabled => "Enabled",
             ScheduledTaskStatus::Paused => "Paused",
             ScheduledTaskStatus::Disabled => "Disabled",
+            ScheduledTaskStatus::Completed => "Completed",
         }
     }
 
@@ -139,6 +243,7 @@ impl ScheduledTaskStatus {
             "Enabled" => Some(Self::Enabled),
             "Paused" => Some(Self::Paused),
             "Disabled" => Some(Self::Disabled),
+            "Completed" => Some(Self::Completed),
             _ => None,
         }
     }
@@ -191,6 +296,12 @@ pub enum ScheduleTrigger {
     /// Subset of RFC 5545 RRULE (FREQ + INTERVAL + BYDAY + BYHOUR +
     /// BYMINUTE + BYMONTH + BYMONTHDAY + UNTIL + COUNT).
     RRule { rule: String },
+    /// One-shot: fires once at `at`, then the task is `Completed`
+    /// (`specs/Scheduled-Tasks.md` § "The `at` trigger"). The wire form is an
+    /// RFC 3339 timestamp with an explicit offset
+    /// (<https://www.rfc-editor.org/rfc/rfc3339#section-5.6>), so the
+    /// instant never depends on a time zone the creator did not state.
+    At { at: DateTime<Utc> },
 }
 
 // ---------------------------------------------------------------------
@@ -508,6 +619,31 @@ mod tests {
         let parsed: ScheduleTrigger = serde_json::from_str(&json_str).unwrap();
         assert_eq!(parsed, trigger);
 
+        // ScheduleTrigger: At takes an RFC 3339 instant with an offset and
+        // stores it as the UTC instant it names; one with no offset is refused.
+        let trigger: ScheduleTrigger =
+            serde_json::from_str(r#"{"kind":"at","at":"2026-12-01T09:00:00+01:00"}"#)
+                .expect("deserialize at with an offset");
+        assert_eq!(
+            trigger,
+            ScheduleTrigger::At {
+                at: DateTime::parse_from_rfc3339("2026-12-01T08:00:00Z")
+                    .unwrap()
+                    .with_timezone(&Utc),
+            }
+        );
+        let json_str = serde_json::to_string(&trigger).unwrap();
+        assert!(json_str.contains(r#""kind":"at""#), "{json_str}");
+        assert_eq!(
+            serde_json::from_str::<ScheduleTrigger>(&json_str).unwrap(),
+            trigger
+        );
+        assert!(
+            serde_json::from_str::<ScheduleTrigger>(r#"{"kind":"at","at":"2026-12-01T09:00:00"}"#)
+                .is_err(),
+            "an instant with no offset must be refused"
+        );
+
         // ScheduleTrigger: RRule.
         let trigger = ScheduleTrigger::RRule {
             rule: "FREQ=WEEKLY;BYDAY=MO,WE,FR".into(),
@@ -563,6 +699,7 @@ mod tests {
             ScheduledTaskStatus::Enabled,
             ScheduledTaskStatus::Paused,
             ScheduledTaskStatus::Disabled,
+            ScheduledTaskStatus::Completed,
         ] {
             let json_str = serde_json::to_string(&status).unwrap();
             let parsed: ScheduledTaskStatus = serde_json::from_str(&json_str).unwrap();
@@ -639,6 +776,7 @@ mod tests {
             ScheduledTaskStatus::Enabled,
             ScheduledTaskStatus::Paused,
             ScheduledTaskStatus::Disabled,
+            ScheduledTaskStatus::Completed,
         ] {
             assert_eq!(ScheduledTaskStatus::from_db_str(s.as_db_str()), Some(s));
         }

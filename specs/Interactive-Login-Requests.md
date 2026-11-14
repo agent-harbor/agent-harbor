@@ -536,7 +536,10 @@ templates, and an expiry. Nothing is granted by default. Two layers decide
 what a session holds: a workspace policy sets the ceiling and the defaults for
 its sessions, and each session can be narrowed, or raised up to the ceiling,
 when it is launched or later, usually by naming a capability profile the
-operator defined (for example a procurement profile). Organization policy can
+operator defined (for example a procurement profile). A grant limited to
+message templates covers only messages Agent Harbor renders itself from an
+approved template and the field values the agent supplies; text the agent
+writes, even if it names a template, is not covered. Organization policy can
 cap what may be granted at all ([Organizational-Context](Organizational-Context.md)).
 Grants are listed where the person can revoke them, and each use is audited.
 
@@ -554,6 +557,20 @@ payment fields from the vault itself; card numbers, bank account numbers and
 identity documents never enter the agent's context, transcripts or recordings.
 The grant's caps and payee list apply to every payment, and each payment is
 audited.
+
+### APR-AREQ6: Only the person can decide a request or drive its surface, even on the agent's own host `[status:approved]`
+
+Decided by the operator on 2026-11-14, after the AQ4 review found that a process
+running as the same user on the daemon's host can reach an approval surface
+through the request-scoped noVNC proxy or the surface browser's DevTools port,
+and can call the decision route of a local server whose REST authentication is
+off. Deciding an approval request, opening its surface, and connecting to that
+surface's remote view require a person credential that the agent's sandbox
+cannot read, confirmed by the operating system (Touch ID, Windows Hello or the
+user's password) and bound to the request. The surface browser is owned by the
+server that guards it and is driven over a pipe, never over a debugging port
+another local process could open. Until a deployment meets this requirement, the
+payment capability (APR-AREQ5) cannot be granted there.
 
 ## Cross-References
 

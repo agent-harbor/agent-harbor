@@ -98,6 +98,25 @@ The default idle window is **30 minutes**. Both `ah browser instance new` and `a
 
 `<kind> <entity> info <ID>` returns the configured timeout and the time remaining before the next reap-check fires. `--idle-timeout` cannot be changed after `new`; create a new entity if you need a different window.
 
+#### Pausing the reaper
+
+A command that waits on a person — `ah browser run-script` blocked in
+`ah.requestHumanAttention` ([Browser-Command § Handing the page to a person](Browser-Automation/Browser-Command.md#handing-the-page-to-a-person))
+— pauses the entity's reaper for as long as it waits, since the person may
+take longer than the idle window. A pause is a marker file beside the
+discovery file, `<id>.idle-pause.<pid>-<pid_start_time>`, holding a count:
+pauses by the same process stack, and each resume undoes one. The host skips
+the idle check while any marker's process is alive; a marker whose process
+has exited is ignored and removed, so a crashed waiter never keeps an entity
+alive. Resuming the last pause bumps `last_active_at`, so the idle window
+restarts when the wait ends. Markers are files of their own, not fields of the
+discovery file, so a concurrent `touch` (a read-modify-write of that file by
+another `ah`) cannot drop a pause. Removing the entity removes its markers.
+For a durable browser instance the holder is the `ah browser` that sent the
+script, not the instance's host: the host only forwards the handoff to it,
+and checks the same markers in its own idle loop.
+(`ah desktop` sessions do not pause yet.)
+
 #### Reaper trade-offs by kind
 
 - **Browser** is cheap to recreate (a few seconds of Electron startup) and pricey to keep alive (200–400 MiB per Chromium tab). The 30 min default is aggressive on purpose.

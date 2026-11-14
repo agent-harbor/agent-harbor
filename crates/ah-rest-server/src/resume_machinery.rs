@@ -122,7 +122,7 @@ impl ResumeContext {
     ) -> Self {
         let software = internal.session.agent.agent.software;
         let agent_name = software.cli_arg().to_string();
-        let agent_type = agent_type_for_name(&agent_name);
+        let agent_type = AgentType::for_software(software);
         let workspace_path = PathBuf::from(&internal.session.workspace.mount_path);
         let workspace_provider =
             workspace_provider_for_mode(&internal.session.workspace.snapshot_provider);
@@ -277,29 +277,6 @@ pub struct ResumeOutcome {
     pub handle: SharedRunningAgent,
     /// Empty when the agent was resumed from its own session.
     pub restore_events: Vec<RestSessionEvent>,
-}
-
-/// Map an agent CLI name (`AgentExecutor::name`, the same spelling as
-/// `AgentSoftware::cli_arg`) to the forker's [`AgentType`].
-///
-/// Every agent with a session writer ([`register_default_writers`]) is mapped,
-/// so its dormant sessions resume through that writer. Copilot is mapped too,
-/// so a resume names it, rather than an unknown agent, when it is refused for
-/// want of a writer.
-pub fn agent_type_for_name(name: &str) -> AgentType {
-    match name {
-        "claude" => AgentType::ClaudeCode,
-        "codex" => AgentType::Codex,
-        "goose" => AgentType::Goose,
-        "opencode" => AgentType::OpenCode,
-        "gemini" => AgentType::Gemini,
-        "qwen" => AgentType::Qwen,
-        "grok" => AgentType::Grok,
-        "copilot" => AgentType::Copilot,
-        "agy" => AgentType::AntiGravity,
-        "mock" | "mock-agent" => AgentType::MockAgent,
-        other => AgentType::Unknown(other.to_string()),
-    }
 }
 
 /// The single mocked boundary (see module docs): materialize a live
@@ -1016,7 +993,9 @@ impl ProductionResumeMachinery {
                 session_id.to_string(),
             ));
         }
-        register_default_writers(&mut forker);
+        // The production writers, registered exactly as every other
+        // production forker registers them (feature-gated writers included).
+        ah_agents::register_production_session_writers(&mut forker);
         for (ty, writer) in &self.extra_writers {
             forker.register_writer(ty.clone(), writer.clone());
         }
@@ -1171,51 +1150,6 @@ impl ProductionResumeMachinery {
             restore_events,
         })
     }
-}
-
-/// Register the built-in per-agent session writers so the forker can regenerate
-/// native session files for every supported agent shipped in `ah-agents`.
-/// Additional writers (e.g. the test-only mock-agent writer) are layered on via
-/// [`ProductionResumeMachinery::register_writer`].
-fn register_default_writers(forker: &mut SessionForker) {
-    // Stamped with the resumed session's Claude Code version (Codex
-    // `cli_version`), else the installed one (`for_forks`); never a
-    // placeholder.
-    forker.register_writer(
-        AgentType::ClaudeCode,
-        Arc::new(ah_agents::ClaudeCodeSessionWriter::for_forks()),
-    );
-    forker.register_writer(
-        AgentType::Codex,
-        Arc::new(ah_agents::CodexSessionWriter::for_forks()),
-    );
-    forker.register_writer(
-        AgentType::Goose,
-        Arc::new(ah_agents::GooseSessionWriter::new()),
-    );
-    forker.register_writer(
-        AgentType::OpenCode,
-        Arc::new(ah_agents::OpenCodeSessionWriter::new()),
-    );
-    forker.register_writer(
-        AgentType::Gemini,
-        Arc::new(ah_agents::GeminiSessionWriter::new()),
-    );
-    forker.register_writer(
-        AgentType::Qwen,
-        Arc::new(ah_agents::QwenSessionWriter::new()),
-    );
-    forker.register_writer(
-        AgentType::Grok,
-        Arc::new(ah_agents::GrokSessionWriter::new()),
-    );
-    // `agy` cannot resume a fork, so the forker restores it by prompt replay
-    // (`ah_core::agent_restore_support`); the transcript it writes keeps the
-    // history readable by Agent Harbor.
-    forker.register_writer(
-        AgentType::AntiGravity,
-        Arc::new(ah_agents::AntiGravitySessionWriter::new()),
-    );
 }
 
 /// Export the fork's regenerated native session file into a session archive and
@@ -2390,53 +2324,31 @@ mod tests {
         }
     }
 
-    /// Every agent CLI name with a session writer maps to that writer's agent
-    /// type, so a dormant session of it resumes, including Gemini, Qwen and
-    /// Grok.
+    /// A dormant session resumes through the production writers: every
+    /// agent the recovery capability registry restores by native resume has
+    /// one, and every production writer belongs to an agent software.
     #[test]
     #[serial_test::parallel(env)]
-    fn every_agent_with_a_session_writer_is_mapped_by_its_cli_name() {
-        for (name, expected) in [
-            ("claude", AgentType::ClaudeCode),
-            ("codex", AgentType::Codex),
-            ("goose", AgentType::Goose),
-            ("opencode", AgentType::OpenCode),
-            ("gemini", AgentType::Gemini),
-            ("qwen", AgentType::Qwen),
-            ("grok", AgentType::Grok),
-            ("agy", AgentType::AntiGravity),
-            ("copilot", AgentType::Copilot),
-            ("mock", AgentType::MockAgent),
-        ] {
-            assert_eq!(agent_type_for_name(name), expected, "{name}");
-        }
-        assert_eq!(
-            agent_type_for_name("cursor-cli"),
-            AgentType::Unknown("cursor-cli".to_string())
-        );
-
+    fn every_registry_resume_target_has_a_production_session_writer() {
         let mut forker = SessionForker::new(Arc::new(UnusedProvider));
-        register_default_writers(&mut forker);
+        ah_agents::register_production_session_writers(&mut forker);
+        for software in ah_recovery_capability::registry().seeded_resume_software() {
+            let agent_type = AgentType::for_software(software);
+            assert!(
+                forker.has_writer(&agent_type),
+                "{software:?} resumes natively per the registry but {agent_type:?} has no \
+                 session writer"
+            );
+        }
         let mapped: Vec<AgentType> = ah_domain_types::AgentSoftware::all()
             .iter()
-            .map(|software| agent_type_for_name(software.cli_arg()))
+            .map(|software| AgentType::for_software(*software))
             .collect();
-        // Each registered writer is reachable from an agent's CLI name ...
+        // Each registered writer is reachable from an agent software.
         for agent_type in forker.registered_agent_types() {
             assert!(
                 mapped.contains(agent_type),
-                "no agent CLI name maps to {agent_type:?}, which has a session writer"
-            );
-        }
-        // ... and each mapped agent other than Copilot (which has no writer)
-        // has one.
-        for agent_type in mapped {
-            if matches!(agent_type, AgentType::Unknown(_) | AgentType::Copilot) {
-                continue;
-            }
-            assert!(
-                forker.has_writer(&agent_type),
-                "{agent_type:?} is mapped but has no session writer"
+                "no agent software maps to {agent_type:?}, which has a session writer"
             );
         }
     }

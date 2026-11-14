@@ -43,6 +43,10 @@ dirs = { workspace = true }
 futures = { workspace = true }
 global-hotkey = { workspace = true }
 image = { version = "0.25", default-features = false, features = ["png"] }
+# The AppImage runtime names its extraction directory by the image's MD5
+# (rule 6 of specs/Agent-Harbor-GUI.md § "Background Process Login Start From
+# an AppImage"); a name, not a security digest.
+md-5 = "0.10"
 serde = { workspace = true }
 serde_json = { workspace = true }
 slint = { workspace = true, default-features = false, features = [

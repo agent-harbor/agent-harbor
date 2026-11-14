@@ -174,6 +174,7 @@ function createMockApi(fixture: TaskDetailsFixture): TaskDetailsApi {
     listDomainApprovals: async () => ({ items: [] }),
     listSuggestions: async () => ({ items: [] }),
     listLoginRequests: async () => ({ items: [] }),
+    listApprovalRequests: async () => ({ items: [], total: 0 }),
     // URLs are built, not fetched.
     getSessionTerminalWsUrl: (id: string) => `ws://mock.invalid/api/v1/sessions/${id}/terminal`,
     getSessionEventsUrl: (id: string) => `/api/v1/sessions/${id}/events`,

@@ -270,6 +270,17 @@ pub struct CredentialSwitchingConfig {
     /// `401` never marks an account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_failure_min_count: Option<u32>,
+    /// How often the remote LLM proxy re-checks an account its provider
+    /// refuses because its organization does not allow the subscription login
+    /// (RLP-AREQ7, `specs/Remote-LLM-Proxy-Account-Selection.md` § Tracking a
+    /// refusal to its resolution): the first re-check this long after the
+    /// refusal, then one per interval while it stands. Same syntax as
+    /// `wait-out-session-limit-up-to`; default `"1h"`, clamped to 10 minutes -
+    /// 24 hours. A re-check that finds the account served spends one request
+    /// of at most one output token of its quota.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]
+    pub organization_refusal_recheck_interval: Option<WaitOutThreshold>,
 }
 
 /// `[credentials.interventions]`: where the proxies may change an agent's
@@ -346,9 +357,7 @@ pub enum CloakingMode {
 /// configuration schema, so the schema that validates a layer and
 /// `ah_credentials::config::CredentialsConfig`, which reads it, share one closed
 /// set: a misspelled strategy fails the layer instead of reading as `default`.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "kebab-case")]
 pub enum SelectionStrategy {
@@ -377,15 +386,51 @@ pub enum SelectionStrategy {
     /// health-probe back-off", strictly stronger than `RoundRobin`.
     /// Kept side-by-side with `RoundRobin` and `HighestLimit` while we
     /// collect operational data on which policy to keep.
-    Auto,
+    ///
+    /// This is the strategy `specs/Remote-LLM-Proxy-Account-Selection.md`
+    /// ASTR-AREQ1 names `balanced` (the default automatic strategy of the
+    /// account picker and of REST launches). `balanced` is its canonical
+    /// spelling; `auto` is still accepted everywhere a strategy name is, as an
+    /// alias of it (`#[serde(alias)]` here, [`std::str::FromStr`] for the
+    /// command line).
+    #[serde(alias = "auto")]
+    Balanced,
+}
+
+/// The schema lists every spelling a layer may carry, `auto` (the alias of
+/// `balanced`, ASTR-AREQ1) included: a derived schema names only the canonical
+/// spellings, because `schemars` does not read `#[serde(alias)]`, and a layer
+/// that says `selection-strategy = "auto"` would then fail validation.
+impl schemars::JsonSchema for SelectionStrategy {
+    fn schema_name() -> String {
+        "SelectionStrategy".to_string()
+    }
+
+    fn json_schema(_generator: &mut schemars::gen::SchemaGenerator) -> schemars::schema::Schema {
+        schemars::schema::Schema::Object(schemars::schema::SchemaObject {
+            instance_type: Some(schemars::schema::InstanceType::String.into()),
+            enum_values: Some(
+                Self::CLI_VALUES
+                    .iter()
+                    .map(|name| serde_json::Value::String((*name).to_string()))
+                    .collect(),
+            ),
+            ..Default::default()
+        })
+    }
 }
 
 impl SelectionStrategy {
     /// The set of human-readable strategy names accepted by the CLI flag
     /// parser. Kept here (rather than on the clap side) so the spec, the
     /// help text, and the parser stay in sync.
-    pub const CLI_VALUES: &'static [&'static str] =
-        &["default", "round-robin", "highest-limit", "auto"];
+    pub const CLI_VALUES: &'static [&'static str] = &[
+        "default",
+        "round-robin",
+        "highest-limit",
+        "balanced",
+        "auto",
+    ];
 
     /// Render the strategy as the same kebab-case string the CLI parser
     /// accepts. Useful for `--help` text, log lines, and round-trip tests.
@@ -394,7 +439,7 @@ impl SelectionStrategy {
             SelectionStrategy::Default => "default",
             SelectionStrategy::RoundRobin => "round-robin",
             SelectionStrategy::HighestLimit => "highest-limit",
-            SelectionStrategy::Auto => "auto",
+            SelectionStrategy::Balanced => "balanced",
         }
     }
 }
@@ -411,7 +456,7 @@ impl std::str::FromStr for SelectionStrategy {
             "highest-limit" | "highest_limit" | "highestlimit" => {
                 Ok(SelectionStrategy::HighestLimit)
             }
-            "auto" => Ok(SelectionStrategy::Auto),
+            "balanced" | "auto" => Ok(SelectionStrategy::Balanced),
             other => Err(format!(
                 "unknown selection strategy {other:?}; expected one of {:?}",
                 SelectionStrategy::CLI_VALUES
@@ -428,7 +473,7 @@ impl std::str::FromStr for SelectionStrategy {
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct CredentialSelectionConfig {
     /// Hard cap on the live sessions one account serves under
-    /// `SelectionStrategy::Auto` (default 2). The remote LLM proxy host
+    /// `SelectionStrategy::Balanced` (default 2). The remote LLM proxy host
     /// applies it across every device's capture sessions
     /// (`specs/Remote-LLM-Proxy-Account-Selection.md`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -630,6 +675,54 @@ pub fn workspace_repository_llm_policy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ASTR-AREQ1 (`specs/Remote-LLM-Proxy-Account-Selection.md`): `balanced`
+    /// is the scored selection's name and `auto` is accepted wherever a strategy
+    /// name is, as its alias; the other names are unchanged.
+    #[test]
+    fn t_balanced_is_the_name_and_auto_its_alias() {
+        for spelling in ["balanced", "auto", " balanced "] {
+            assert_eq!(
+                spelling.parse::<SelectionStrategy>(),
+                Ok(SelectionStrategy::Balanced),
+                "{spelling:?}"
+            );
+        }
+        assert_eq!("default".parse(), Ok(SelectionStrategy::Default));
+        assert_eq!("round-robin".parse(), Ok(SelectionStrategy::RoundRobin));
+        assert_eq!("highest_limit".parse(), Ok(SelectionStrategy::HighestLimit));
+        // The canonical spelling is `balanced`, and it round-trips.
+        assert_eq!(SelectionStrategy::Balanced.as_cli_str(), "balanced");
+        assert_eq!(
+            SelectionStrategy::Balanced.as_cli_str().parse(),
+            Ok(SelectionStrategy::Balanced)
+        );
+        let error = "fastest".parse::<SelectionStrategy>().expect_err("not a strategy");
+        assert!(
+            error.contains("balanced") && error.contains("auto"),
+            "{error}"
+        );
+
+        // In a configuration file: written as `balanced`, read from either.
+        #[derive(Deserialize, Serialize)]
+        struct Doc {
+            #[serde(rename = "selection-strategy")]
+            strategy: SelectionStrategy,
+        }
+        for text in [
+            "selection-strategy = \"auto\"",
+            "selection-strategy = \"balanced\"",
+        ] {
+            let doc: Doc = toml::from_str(text).expect("parses");
+            assert_eq!(doc.strategy, SelectionStrategy::Balanced, "{text}");
+            assert_eq!(
+                toml::to_string(&doc).expect("serializes").trim(),
+                "selection-strategy = \"balanced\"",
+                "{text}"
+            );
+        }
+        assert!(toml::from_str::<Doc>("selection-strategy = \"fastest\"").is_err());
+    }
 
     #[test]
     fn t_sections_parse_with_spec_spellings() {

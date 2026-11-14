@@ -71,6 +71,9 @@ ah-agents = { workspace = true }
 # Session-Analytics rollups (M5 Analytics screen endpoint): derives the
 # session/project/global metric records the Analytics screen renders.
 ah-analytics = { workspace = true }
+# APR-AREQ3 / APR-AREQ5: the guard in front of an approval request's prepared
+# surface, and the payment method Agent Harbor fills from the vault.
+ah-approval-surface = { workspace = true }
 # Breakage Ingestion BI5b: the daemon's outbox route validates events with the
 # shared validator and holds the client runtime's outbox
 # (`handlers::breakage_reports`).
@@ -125,6 +128,7 @@ ah-llm-cost = { workspace = true }
 ah-project-materializer = { workspace = true }
 # Session prompt assembly shared with the CLI launchers (Enabled-Practices EP2).
 ah-prompt-assembly = { workspace = true }
+ah-recovery-capability = { workspace = true }
 ah-subscriptions = { workspace = true }
 # Configurable Sudo Broker (Sudo-Broker M6 — REST integration). Provides the
 # in-broker PendingRegistry seam (list_pending/resolve) and the Decision /
@@ -134,6 +138,7 @@ ah-user-presence = { workspace = true }
 # SDS10: endpoint credentials are vault service credentials (`vault:<name>`).
 ah-vault = { workspace = true }
 ah-workflows = { workspace = true }
+ah-workspace-template = { workspace = true }
 config-core = { workspace = true }
 
 # Database
@@ -188,6 +193,9 @@ ah-scheduled-tasks-runtime = { workspace = true }
 # delivery surface searches, and its trust modes.
 ah-screen-archive = { workspace = true }
 ah-semantic-index = { path = "../ah-semantic-index", default-features = false }
+# Agent Session Supervision M1: the REST executor commits a launch's capsule and
+# start fence through the coordinator before it spawns an agent.
+ah-session-supervision = { workspace = true }
 ah-snapshot-service = { workspace = true }
 ah-starting-point = { workspace = true }
 # TPWI M29 unit D2: `ahr_events::session_event_to_record` builds every AHR
@@ -408,9 +416,13 @@ sqlx = { version = "0.8", default-features = false, features = [
 agent-browser-profiles = { workspace = true }
 agent-client-protocol-schema = { workspace = true }
 ah-access-pointd = { workspace = true }
+# Agent Session Supervision M1: the REST launch tests read the live references
+# an open obligation holds on its runtime payload.
+ah-activation-store = { workspace = true }
 # Phase E.2 integration test for the placement-info REST endpoint
 # constructs a fake adapter manifest via ah-ampa-manifest.
 ah-ampa-manifest = { workspace = true }
+ah-approval-surface = { workspace = true, features = ["test-support"] }
 # Step 2b tests: the repo's software ES256 authenticator (a real signer, no mock).
 ah-authenticator = { path = "../ah-authenticator" }
 ah-cli = { workspace = true }
@@ -434,6 +446,9 @@ ah-endpoint-broker = { workspace = true, features = ["test-support"] }
 ah-enroll-config = { workspace = true }
 # M15 integration tests construct mock pull-RPC responses.
 ah-executor-control-proto = { workspace = true }
+# Connector Tool Gateway M3: the local stub MCP server and connector manifests the
+# proposal tests drive the handlers against (`ah_extensions::test_support`).
+ah-extensions = { workspace = true, features = ["test-support"] }
 ah-followerd = { workspace = true }
 # Manager-Decision-Making M1 delivery tests drive the real M0 decision
 # framework, whose prompt assembler loads templates through ah-lib-loader.
@@ -449,6 +464,7 @@ ah-notification-routing = { workspace = true }
 ah-otel = { workspace = true, features = ["test-support"] }
 # NI-M1: the session-state scenario files, replayed through the shipped inbox fold.
 ah-scenario-format = { workspace = true }
+ah-screen-activity = { workspace = true }
 ah-starting-point = { workspace = true, features = ["test-support"] }
 ah-test-paths = { workspace = true }
 # Stand-in executables the tests write and then run are written without the

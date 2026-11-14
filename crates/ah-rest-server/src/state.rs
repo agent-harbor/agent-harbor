@@ -2250,6 +2250,14 @@ pub struct AppState {
     /// it exclusively to the validated `ah_worker` credential.
     pub background_db: Arc<Database>,
 
+    /// The public telemetry badge service's own pool on the real-hosted plane
+    /// (`specs/Hosted-Tenant-Isolation.md`, class B): request-login
+    /// connections that assume the badge service role as they open
+    /// (`ah_local_db::connect_badge_service_pool`), the only principal that
+    /// reaches the badge relations. `None` elsewhere, where the badge stores
+    /// run on [`Self::db`]. Read it through [`Self::badge_store_pool`].
+    pub badge_service_pool: Option<sqlx::AnyPool>,
+
     /// Server configuration
     pub config: ServerConfig,
 
@@ -2408,6 +2416,25 @@ pub struct AppState {
     /// When absent, `format=pdf` returns 501 and platform capabilities report
     /// `pdfExport: false`.
     pub pdf_renderer: Option<Arc<dyn ConversationPdfRenderer>>,
+
+    /// The browser hosts the daemon runs for agent sessions, outside their
+    /// sandboxes (`crate::browser_hosts`;
+    /// `specs/Browser-Automation/Browser-Command.md` § "From inside a
+    /// sandbox"). `ah-rest-server` cannot start an `ah browser` host itself:
+    /// the embedding daemon (`ah daemon`) installs its implementation. When
+    /// absent, the session browser routes answer 503.
+    pub browser_hosts: Option<Arc<dyn crate::browser_hosts::SessionBrowserHosts>>,
+
+    /// The live browser sessions of directly launched sandboxed agents
+    /// (`crate::direct_sessions`): admitted by the session-token checks as a
+    /// live session is, for as long as their launcher's control connection
+    /// lasts.
+    pub direct_sessions: Arc<crate::direct_sessions::DirectSessions>,
+
+    /// The browser helpers this daemon is running and the person's one-time
+    /// view tickets (`crate::handoff_hosts`): the handoff-view proxy forwards
+    /// only for a handoff one of them raised.
+    pub handoff_hosts: Arc<crate::handoff_hosts::HandoffHosts>,
 
     /// The shared onboarding backend (Fleet-Connect M6).
     ///
@@ -3169,6 +3196,14 @@ pub struct AppState {
     /// Runner to drive both from an injected clock.
     pub scheduled_tasks_clock: std::sync::Arc<dyn ah_scheduled_tasks_runtime::Clock>,
 
+    /// Practice-owned server resources (Enabled-Practices EP5): the
+    /// reconciler that materializes and retires the schedules practices own,
+    /// its part-kind registry and the request channel into its worker
+    /// ([`crate::practice_resources`]). Configuration writes and reloads and
+    /// Extension changes ask it to reconcile; the scheduler asks it at fire
+    /// time whether an owned task's owner is still effective.
+    pub practice_resources: crate::practice_resources::PracticeResources,
+
     /// Scheduled Tasks subsystem (Phase S.4): shutdown channel into
     /// the background [`ah_scheduled_tasks_runtime::Runner`].  When
     /// the server's [`crate::server::Server::shutdown`] method is
@@ -3328,6 +3363,15 @@ pub struct AppState {
     /// `GET /api/v1/sessions/{id}/participants` (`specs/Session-Sharing.md`
     /// § Roster, presence, and authority).
     pub session_presence: Arc<crate::session_presence::SessionPresence>,
+}
+
+impl AppState {
+    /// The pool the badge stores run on: the badge service's own pool on the
+    /// real-hosted plane ([`Self::badge_service_pool`]), else the
+    /// deployment's database.
+    pub fn badge_store_pool(&self) -> &sqlx::AnyPool {
+        self.badge_service_pool.as_ref().unwrap_or_else(|| self.db.pool())
+    }
 }
 
 /// Default branch-maintenance service used when no database is available.

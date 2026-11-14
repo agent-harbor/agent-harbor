@@ -1164,50 +1164,38 @@ fn darwin_activation_uses_launch_agent_without_rust_nix_logic() {
         log.failure_hint()
     );
     let evaluated: Value = serde_json::from_slice(&eval.stdout).expect("parse Darwin eval JSON");
-    let activation_script = evaluated["activation"].as_str().unwrap_or_default();
-    let activation_names =
-        evaluated["activationNames"].as_array().expect("Darwin activation attr names");
-    assert!(
-        activation_names.iter().any(|entry| entry.as_str() == Some("launchd")),
-        "Darwin activation must attach to nix-darwin's executed launchd activation fragment; {}",
+    // The handoff is NOT a root activation call: root can reach neither the
+    // user's daemon nor their GUI session. The module delegates it to
+    // darwin-modules/ah-user-daemon.nix (a run-once LaunchAgent). What that
+    // module does under the real nix-darwin is held by
+    // scripts/check-darwin-user-activation.sh (`just check-darwin-user-activation`);
+    // this stand-in evaluation only checks the delegation.
+    let user_daemon = &evaluated["userDaemon"];
+    assert_eq!(
+        user_daemon["enable"],
+        true,
+        "darwin module must enable the per-user handoff module; {}",
         log.failure_hint()
     );
+    for (name, expected) in [
+        ("package", "/nix/store/hash-agent-harbor"),
+        (
+            "activationStore",
+            "/Users/test/Library/Application Support/Agent Harbor/activation-store",
+        ),
+        ("gcRootsDir", "/Users/test/Library/Application Support/Agent Harbor/nix-gcroots"),
+        ("pidFile", "/Users/test/Library/Application Support/Agent Harbor/server.pid"),
+    ] {
+        assert_eq!(
+            user_daemon.get(name).and_then(Value::as_str),
+            Some(expected),
+            "darwin module must pass {name} to the handoff module; {}",
+            log.failure_hint()
+        );
+    }
     assert!(
-        !activation_names
-            .iter()
-            .any(|entry| entry.as_str() == Some("agentHarborActivateInstalledVersion")),
-        "Darwin activation must not use an arbitrary system.activationScripts attr that nix-darwin will not execute; {}",
-        log.failure_hint()
-    );
-    assert_contains_all(
-        "nix-darwin activation script",
-        activation_script,
-        &[
-            "mkdir -p \"/Users/test/Library/Application Support/Agent Harbor/activation-store\" \"/Users/test/Library/Application Support/Agent Harbor/nix-gcroots\" \"/Users/test/Library/Logs/Agent Harbor\"",
-            "chown -R test:staff \"/Users/test/Library/Application Support/Agent Harbor/activation-store\"",
-            "/nix/store/hash-nix/bin/nix-store --add-root \"/Users/test/Library/Application Support/Agent Harbor/nix-gcroots/daemon-hash-agent-harbor\" --indirect --realise /nix/store/hash-agent-harbor",
-            "export AH_ACTIVATION_STORE=\"/Users/test/Library/Application Support/Agent Harbor/activation-store\"",
-            "export AH_RUNTIME_ROOT=/nix/store/hash-agent-harbor",
-            "export AH_RUNTIME_ROOT_CHANNEL=nix",
-            "export AH_RUNTIME_GC_ROOT=\"/Users/test/Library/Application Support/Agent Harbor/nix-gcroots/daemon-hash-agent-harbor\"",
-            "export AH_NIX_GC_ROOTS_DIR=\"/Users/test/Library/Application Support/Agent Harbor/nix-gcroots\"",
-            "export AH_NIX_STORE_BIN=/nix/store/hash-nix/bin/nix-store",
-            "export AH_DAEMON_PID_FILE=\"/Users/test/Library/Application Support/Agent Harbor/server.pid\"",
-            "/nix/store/hash-agent-harbor/bin/ah server activate-installed-version",
-            "--installed-version-dir /nix/store/hash-agent-harbor",
-            "--storage-mode external-immutable",
-            "--runtime-channel nix",
-            "--activation-store \"/Users/test/Library/Application Support/Agent Harbor/activation-store\"",
-            "--runtime-pin \"/Users/test/Library/Application Support/Agent Harbor/nix-gcroots/daemon-hash-agent-harbor\"",
-            "--pid-file \"/Users/test/Library/Application Support/Agent Harbor/server.pid\"",
-        ],
-        &log,
-    );
-    assert!(
-        !activation_script.contains("activate-root")
-            && !activation_script.contains("--runtime-root")
-            && !activation_script.contains("--runtime-gc-root"),
-        "Darwin activation script should not expose old public command or flags: {activation_script}; {}",
+        evaluated["activationNames"].is_null(),
+        "darwin module must not define root activation scripts itself; {}",
         log.failure_hint()
     );
 
@@ -1946,8 +1934,8 @@ let
   result = module { inherit config lib pkgs; };
 in
 {
-  activation = result.config.system.activationScripts.launchd.text;
-  activationNames = builtins.attrNames result.config.system.activationScripts;
+  userDaemon = result.config.services.agent-harbor.user-daemon;
+  activationNames = if result.config ? system then builtins.attrNames result.config.system.activationScripts else null;
   launchAgent = result.config.launchd.user.agents.agent-harbor-daemon;
   systemPackages = result.config.environment.systemPackages;
 }

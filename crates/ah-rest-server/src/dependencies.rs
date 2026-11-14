@@ -141,6 +141,12 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 19] = [
     ("session_prompt_snapshots", "INSERT,SELECT", ""),
 ];
 
+/// Connections of the real-hosted badge service pool
+/// (`AppState::badge_service_pool`). The badge service writes only on a
+/// rollup materialization or a forge merge confirmation, each a handful of
+/// statements, so a small pool serves it.
+const BADGE_SERVICE_POOL_CONNECTIONS: u32 = 4;
+
 /// Genesis tenant relations that no hosted serving path touches: the
 /// base-local `agents` and `runtimes` (SQLite local-mode stores only) and the
 /// durable-HA control plane `operations`, `shards`, `org_cell_routes`,
@@ -166,12 +172,21 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 19] = [
 /// (`20261111000100_recording_summaries`), which only a single-user server
 /// keeps, and the Manager's evaluation records
 /// (`20261112000100_manager_item_evaluations`), which only a server with a
-/// Manager installed keeps (no real-hosted server installs one yet). The
+/// Manager installed keeps (no real-hosted server installs one yet), the
+/// messages agents sent from an agent mailbox
+/// (`20261113000100_email_agent_messages`), which only a server polling a
+/// mailbox of its own keeps, and the first messages an agent sends to a new
+/// address and the addresses a bounce suppressed
+/// (`20261113000300_email_first_messages`), the record of each thread an
+/// agent conducts with its replies (`20261114000100_email_correspondence`),
+/// and the write-gated connector proposals and their effect log
+/// (`20261113000900_connector_proposals`), which only a single-operator
+/// server keeps (a multi-tenant one answers `404` on every proposal route). The
 /// feed log itself has hosted
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 27] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 34] = [
     "agents",
     "runtimes",
     "operations",
@@ -199,6 +214,13 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 27] = [
     "session_handles",
     "recording_summaries",
     "manager_item_evaluations",
+    "email_agent_messages",
+    "email_outbound_messages",
+    "email_suppressions",
+    "connector_proposals",
+    "connector_proposal_effects",
+    "email_threads",
+    "email_thread_replies",
 ];
 
 /// Exact effective request privileges on `share_grants`, sorted and
@@ -3908,12 +3930,28 @@ async fn validate_real_hosted_badge_relation(
 /// neither INHERIT nor ADMIN. A request role that inherited the badge role's
 /// privileges would reach the badge relations from every request statement,
 /// which is exactly what the class forbids.
+///
+/// The role must also hold nothing outside the five badge relations
+/// ([`ah_local_db::HOSTED_BADGE_RELATIONS`]): no table, view, sequence or
+/// column privilege on any other relation, in any schema, and no default
+/// privilege that would grant it one on a relation created later. Every
+/// statement the badge service runs as the role (`SET ROLE`) would otherwise
+/// carry that privilege across every organization, past the signed
+/// transaction that bounds the rest of the hosted plane (the badge path
+/// lists a user's sessions in each organization's own signed transaction,
+/// never as the role). Its policies and grants on the five relations are
+/// [`validate_real_hosted_badge_relation`]'s.
 async fn validate_real_hosted_badge_service_role(
     pool: &sqlx::AnyPool,
     names: &ah_platform_api::schema::PgNames,
     badge_role: &str,
 ) -> Result<()> {
-    let posture: Option<(bool, bool, bool, String)> = sqlx::query_as(
+    let badge_tables = ah_local_db::HOSTED_BADGE_RELATIONS
+        .iter()
+        .map(|relation| relation.table)
+        .collect::<Vec<_>>()
+        .join(",");
+    let posture: Option<(bool, bool, bool, String, String)> = sqlx::query_as(
         "SELECT NOT badge.rolcanlogin AND NOT badge.rolinherit AND NOT badge.rolsuper \
                   AND NOT badge.rolcreatedb AND NOT badge.rolcreaterole \
                   AND NOT badge.rolreplication AND NOT badge.rolbypassrls, \
@@ -3932,24 +3970,57 @@ async fn validate_real_hosted_badge_service_role(
                   JOIN pg_catalog.pg_roles grantor ON grantor.oid = membership.grantor \
                   WHERE membership.roleid = badge.oid \
                     AND NOT (membership.admin_option AND NOT membership.inherit_option \
-                             AND NOT membership.set_option AND grantor.rolsuper)), '') \
+                             AND NOT membership.set_option AND grantor.rolsuper)), ''), \
+                COALESCE((SELECT string_agg(entry, ',' ORDER BY entry COLLATE \"C\") FROM ( \
+                  SELECT namespace.nspname::text || '.' || relation.relname::text || ':' \
+                    || privilege.privilege_type AS entry \
+                    FROM pg_catalog.pg_class relation \
+                    JOIN pg_catalog.pg_namespace namespace \
+                      ON namespace.oid = relation.relnamespace \
+                    CROSS JOIN LATERAL aclexplode(relation.relacl) privilege \
+                    WHERE privilege.grantee = badge.oid \
+                      AND NOT (namespace.nspname = 'public' \
+                               AND relation.relname::text \
+                                   = ANY (string_to_array($2, ','))) \
+                  UNION ALL \
+                  SELECT namespace.nspname::text || '.' || relation.relname::text || '.' \
+                    || attribute.attname::text || ':' || privilege.privilege_type \
+                    FROM pg_catalog.pg_attribute attribute \
+                    JOIN pg_catalog.pg_class relation ON relation.oid = attribute.attrelid \
+                    JOIN pg_catalog.pg_namespace namespace \
+                      ON namespace.oid = relation.relnamespace \
+                    CROSS JOIN LATERAL aclexplode(attribute.attacl) privilege \
+                    WHERE privilege.grantee = badge.oid \
+                  UNION ALL \
+                  SELECT 'default:' || defaults.defaclobjtype::text || ':' \
+                    || privilege.privilege_type \
+                    FROM pg_catalog.pg_default_acl defaults \
+                    CROSS JOIN LATERAL aclexplode(defaults.defaclacl) privilege \
+                    WHERE privilege.grantee = badge.oid) outside), '') \
          FROM pg_catalog.pg_roles badge WHERE badge.rolname = $1",
     )
     .bind(badge_role)
+    .bind(&badge_tables)
     .fetch_optional(pool)
     .await
     .context("inspect the badge service role")?;
-    let Some((safe_bits, no_parents, owns_nothing, members)) = posture else {
+    let Some((safe_bits, no_parents, owns_nothing, members, outside_privileges)) = posture else {
         anyhow::bail!(
             "real-hosted badge service role `{badge_role}` is absent; refusing production startup"
         );
     };
     let expected_members = format!("{}:false:false:true", names.request);
-    if !(safe_bits && no_parents && owns_nothing && members == expected_members) {
+    if !(safe_bits
+        && no_parents
+        && owns_nothing
+        && members == expected_members
+        && outside_privileges.is_empty())
+    {
         anyhow::bail!(
             "real-hosted badge service role `{badge_role}` drifted (safe_bits={safe_bits}, \
              no_parents={no_parents}, owns_nothing={owns_nothing}, members={members:?}, \
-             expected members {expected_members:?}); refusing production startup"
+             expected members {expected_members:?}, privileges outside the badge relations \
+             {outside_privileges:?}, expected none); refusing production startup"
         );
     }
     Ok(())
@@ -4475,6 +4546,30 @@ impl DefaultServerDependencies {
             worker
         } else {
             Arc::clone(&db)
+        };
+        // The badge relations are class B (`specs/Hosted-Tenant-Isolation.md`):
+        // on the real-hosted plane the request login holds nothing on them,
+        // and the badge stores run on the badge service's own pool, whose
+        // connections assume the badge role as they open. The role's posture
+        // was verified above (`validate_real_hosted_badge_service_role`).
+        let badge_service_pool = if real_hosted {
+            let names = config
+                .hosted_pg_names
+                .clone()
+                .unwrap_or_else(ah_platform_api::schema::PgNames::production);
+            let badge_role = ah_local_db::hosted_badge_service_role(&names.request)
+                .context("derive hosted badge service role")?;
+            Some(
+                ah_local_db::connect_badge_service_pool(
+                    &config.database_path,
+                    &badge_role,
+                    BADGE_SERVICE_POOL_CONNECTIONS,
+                )
+                .await
+                .context("open the hosted badge service pool")?,
+            )
+        } else {
+            None
         };
         let mut background_abort_handles = Vec::new();
         if let Some(recordings_dir) = config.recordings_dir.clone() {
@@ -5110,6 +5205,10 @@ impl DefaultServerDependencies {
                  X-Forwarded-For and X-Forwarded-Proto; prefer a proxy address no local agent uses"
             );
         }
+        // Department SaaS Connectors M3: the connector proposal directory and
+        // its approver credential exist before any request
+        // (`handlers::proposals::initialize_configured_approver_credential`).
+        crate::handlers::proposals::initialize_configured_approver_credential(&config);
         let step_up_factors = match &config.step_up_factors_path {
             Some(path) => crate::data_access::step_up::StepUpFactorStore::open(path.clone()),
             None => crate::data_access::step_up::StepUpFactorStore::in_memory(),
@@ -5219,9 +5318,23 @@ impl DefaultServerDependencies {
             .watch_store(&session_store_trait);
         }
         let credentials = crate::registry_credentials_provider::provider_for(&config, &db);
+        // The payment methods Agent Harbor fills from (APR-AREQ5): the vault of
+        // the daemon's credential registry, unless the configuration names a
+        // store. Read from `AppState::config` by the surface handlers.
+        let mut config = config;
+        if config.payment_methods.is_none() {
+            config.payment_methods = config.credential_registry.as_ref().and_then(|registry| {
+                let dir = registry.storage_dir().ok()?;
+                Some(
+                    Arc::new(crate::payment_methods::VaultPaymentMethods::from_environment(dir))
+                        as crate::payment_methods::SharedPaymentMethods,
+                )
+            });
+        }
         let state = AppState {
             db,
             background_db,
+            badge_service_pool,
             config,
             chat_history_keys,
             session_index: Default::default(),
@@ -5257,6 +5370,9 @@ impl DefaultServerDependencies {
             servers_catalog_observer: None,
             task_context_files: Arc::new(crate::state::TaskContextFileRegistry::new()),
             pdf_renderer: None,
+            browser_hosts: None,
+            direct_sessions: Arc::default(),
+            handoff_hosts: Arc::default(),
             onboarding: None,
             daemon_channels: Default::default(),
             session_presence: Default::default(),
@@ -5506,6 +5622,7 @@ impl DefaultServerDependencies {
             // wake-up step when this is `None` so the Runner picks up
             // the change on its next poll instead.
             scheduled_tasks_wakeup_tx: None,
+            practice_resources: Default::default(),
             scheduled_tasks_clock: std::sync::Arc::new(
                 ah_scheduled_tasks_runtime::SystemClock::new(),
             ),

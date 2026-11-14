@@ -45,7 +45,7 @@ pub enum SelectionReason {
     FallbackRoundRobin { index: usize, total: usize },
     /// Fallback to most-recently-used when strategies don't apply.
     MostRecentlyUsed,
-    /// Selected via the scored-policy strategy (`SelectionStrategy::Auto`).
+    /// Selected via the scored-policy strategy (`SelectionStrategy::Balanced`).
     /// Surfaces the score relative to the runner-up so the operator can
     /// see how confident the pick was; `runner_up_score` is `None` when
     /// the policy was unanimous (single eligible candidate).
@@ -165,7 +165,7 @@ pub async fn select_credential_with_repo_policy(
 
 /// [`select_credential_with_repo_policy`] with the live per-account session
 /// counts of the daemon session registry (`RAR4`): the scored strategy
-/// (`SelectionStrategy::Auto`) weighs each candidate by its real load — the
+/// (`SelectionStrategy::Balanced`) weighs each candidate by its real load — the
 /// rolling-cap risk term and the per-account concurrency cap — instead of
 /// assuming no other session runs on it. `limits` gives the accounts' usage
 /// windows, which the scored and highest-limit strategies read.
@@ -261,7 +261,7 @@ pub async fn select_credential_with_load(
     // permitted account (it ranks preferred tiers itself); the others run over
     // the best preferred tier present.
     match config.selection_strategy {
-        SelectionStrategy::Auto => {
+        SelectionStrategy::Balanced => {
             select_via_policy(
                 config,
                 agent,
@@ -279,7 +279,7 @@ pub async fn select_credential_with_load(
                 SelectionStrategy::HighestLimit => {
                     select_highest_limit(config, agent, &tier, limits).await
                 }
-                SelectionStrategy::Default | SelectionStrategy::Auto => {
+                SelectionStrategy::Default | SelectionStrategy::Balanced => {
                     select_most_recently_used(&tier)
                 }
             }
@@ -304,7 +304,7 @@ fn best_preferred_tier(
 }
 
 /// Select an account via the scored-policy strategy
-/// (`SelectionStrategy::Auto`). Wraps `selection::select_assignments` with
+/// (`SelectionStrategy::Balanced`). Wraps `selection::select_assignments` with
 /// `slots_needed=1` and converts the result back into the M9
 /// `SelectedCredential` shape. With a repository policy it calls
 /// `select_assignments_with_repo_policy`, whose `preferred-accounts` tiers
@@ -970,7 +970,7 @@ mod tests {
     }
 
     // =========================================================================
-    // SelectionStrategy::Auto — scored-policy selection
+    // SelectionStrategy::Balanced — scored-policy selection
     // =========================================================================
 
     /// Test: Auto strategy picks one of the active accounts when no
@@ -983,7 +983,7 @@ mod tests {
         setup_storage(&temp_dir).await;
         let mut config = make_test_config(&temp_dir);
         let limits = no_usage();
-        config.selection_strategy = SelectionStrategy::Auto;
+        config.selection_strategy = SelectionStrategy::Balanced;
 
         let accounts = vec![
             make_account("a", AgentSoftware::Claude),
@@ -1027,7 +1027,7 @@ mod tests {
         setup_storage(&temp_dir).await;
         let mut config = make_test_config(&temp_dir);
         let mut limits = no_usage();
-        config.selection_strategy = SelectionStrategy::Auto;
+        config.selection_strategy = SelectionStrategy::Balanced;
 
         let reset_at = Some(Utc::now() + chrono::Duration::hours(5));
         let low = make_account_with_limit(
@@ -1067,7 +1067,7 @@ mod tests {
         setup_storage(&temp_dir).await;
         let mut config = make_test_config(&temp_dir);
         let limits = no_usage();
-        config.selection_strategy = SelectionStrategy::Auto;
+        config.selection_strategy = SelectionStrategy::Balanced;
 
         let future = Utc::now() + chrono::Duration::hours(1);
         let mut a = make_account("a", AgentSoftware::Claude);
@@ -1100,7 +1100,7 @@ mod tests {
         setup_storage(&temp_dir).await;
         let mut config = make_test_config(&temp_dir);
         let limits = no_usage();
-        config.selection_strategy = SelectionStrategy::Auto;
+        config.selection_strategy = SelectionStrategy::Balanced;
 
         let accounts = vec![make_account("solo", AgentSoftware::Claude)];
         let selected = select_credential(&config, &AgentSoftware::Claude, &accounts, &limits)
@@ -1162,7 +1162,7 @@ mod tests {
         }
 
         for strategy in [
-            SelectionStrategy::Auto,
+            SelectionStrategy::Balanced,
             SelectionStrategy::Default,
             SelectionStrategy::RoundRobin,
             SelectionStrategy::HighestLimit,
@@ -1212,7 +1212,7 @@ mod tests {
             make_account("late", AgentSoftware::Claude),
             make_account("soon", AgentSoftware::Claude),
         ];
-        for strategy in [SelectionStrategy::Auto, SelectionStrategy::Default] {
+        for strategy in [SelectionStrategy::Balanced, SelectionStrategy::Default] {
             let mut config = make_test_config(&temp_dir);
             config.selection_strategy = strategy;
             let selected = select_credential(&config, &AgentSoftware::Claude, &accounts, &limits)
@@ -1408,7 +1408,7 @@ mod tests {
             let temp_dir = TempDir::new().unwrap();
             setup_storage(&temp_dir).await;
             let mut config = make_test_config(&temp_dir);
-            config.selection_strategy = SelectionStrategy::Auto;
+            config.selection_strategy = SelectionStrategy::Balanced;
             let only_personal = vec![personal.clone()];
             let error = select_credential_with_repo_policy(
                 &config,
@@ -1495,7 +1495,7 @@ mod tests {
             let temp_dir = TempDir::new().unwrap();
             setup_storage(&temp_dir).await;
             let mut config = make_test_config(&temp_dir);
-            config.selection_strategy = SelectionStrategy::Auto;
+            config.selection_strategy = SelectionStrategy::Balanced;
             let selected = select_credential_with_repo_policy(
                 &config,
                 &agent,
@@ -1545,7 +1545,7 @@ mod tests {
             let temp_dir = TempDir::new().unwrap();
             setup_storage(&temp_dir).await;
             let mut config = make_test_config(&temp_dir);
-            config.selection_strategy = SelectionStrategy::Auto;
+            config.selection_strategy = SelectionStrategy::Balanced;
             let selected =
                 select_credential_with_repo_policy(&config, &agent, &pair, Some(&policy), &limits)
                     .await
@@ -1583,7 +1583,7 @@ mod tests {
                 vec!["corp-claude-2"]
             );
             for strategy in [
-                SelectionStrategy::Auto,
+                SelectionStrategy::Balanced,
                 SelectionStrategy::Default,
                 SelectionStrategy::HighestLimit,
                 SelectionStrategy::RoundRobin,
@@ -1643,7 +1643,7 @@ mod tests {
             let temp_dir = TempDir::new().unwrap();
             setup_storage(&temp_dir).await;
             let mut config = make_test_config(&temp_dir);
-            config.selection_strategy = SelectionStrategy::Auto;
+            config.selection_strategy = SelectionStrategy::Balanced;
             let selected =
                 select_credential_with_repo_policy(&config, &agent, &pair, Some(&open), &limits)
                     .await

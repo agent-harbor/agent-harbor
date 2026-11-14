@@ -1,0 +1,363 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The Manager as spawned sessions (`specs/Manager-Agent.md` § The
+//! evaluation scheduler, "Its lifetime: one spawned session per evaluation";
+//! operator decision, 2026-11-13). There is no long-lived Manager session:
+//! each evaluation spawns a fresh Manager session seeded from the journal,
+//! gives it the evaluation's prompt, reads the decision from its reply, and
+//! ends it. Nothing an evaluation does reaches a later one except the
+//! journal entries it writes.
+//!
+//! [`SessionSpawnManagerLlm`] is that loop behind the scheduler's
+//! [`ManagerLlm`] seam. It builds each spawn's seed and event part from the
+//! workspace ([`ManagerContextSource`]), the same way whatever the
+//! mechanism, and hands them to a [`ManagerSessionHost`], which decides how
+//! a session comes to hold them and how one is ended. The mechanism is
+//! chosen per agent (operator decision, 2026-11-14): a fresh session given
+//! the seed, a native fork, a reconstruction, an agent's RPC or a baseline
+//! held by the LLM proxy, whichever is the most efficient built for the
+//! Manager's agent. [`ManagerMechanisms`] holds one host per agent, and an
+//! agent with none cannot run the Manager (§ The seed, "how a mechanism gets
+//! its seed").
+//!
+//! A spawned session is ended once its reply is read or it ends without one,
+//! and also when the evaluation is cancelled: the scheduler cancels one
+//! whose Manager did not reply within the claim lifetime (§ How long it
+//! waits for the Manager's reply), and dropping
+//! [`SessionSpawnManagerLlm::respond`]'s future ends its session
+//! ([`EndGuard`]). A session that asks the operator instead (a question, a
+//! permission prompt or a login) is kept: the evaluation ends as a deferral
+//! and the session's wait stays in the inbox for the operator (§ An
+//! evaluation that asks the operator).
+//!
+//! The session's ended turn is an inbox item like any other's (§ The
+//! Manager's own waits, operator ruling of 2026-11-12). From its spawn until
+//! it is ended, the evaluation holds every item of the session claimed as
+//! the session ([`InboxClaims::hold_session`]), so the scheduler passes its
+//! reply over instead of evaluating it in a new spawn, however soon it
+//! would plan it.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use ah_domain_types::AgentSoftware;
+use ah_manager_agent::decision::{ManagerLlm, ManagerLlmError, ManagerSituation};
+use ah_manager_agent::spawn::{ManagerContextSource, ManagerSpawn};
+use ah_rest_api_contract::{SessionEvent, SessionStatus};
+use async_trait::async_trait;
+use tokio::sync::broadcast;
+
+use crate::conversation_dispatch::reply_text;
+use crate::inbox_claims::InboxClaims;
+
+/// The label naming a Manager session's role, on the session's task.
+pub const MANAGER_ROLE_LABEL: &str = "ah.manager.role";
+
+/// [`MANAGER_ROLE_LABEL`]'s value on a session spawned to run one
+/// evaluation.
+pub const EVALUATION_ROLE: &str = "evaluation";
+
+/// One mechanism that makes Manager sessions for an agent: the server's
+/// sessions in production, a scripted stand-in in tests.
+#[async_trait]
+pub trait ManagerSessionHost: Send + Sync {
+    /// Spawn a Manager session whose prompt is `spawn`'s seed and then its
+    /// event part ([`ManagerSpawn::prompt`]), labelled [`EVALUATION_ROLE`];
+    /// returns its session id. A mechanism that keeps a baseline holding
+    /// the seed reads from `spawn.seed.plan` when a rolling restart has
+    /// started the prefix over.
+    async fn spawn(&self, spawn: &ManagerSpawn) -> anyhow::Result<String>;
+
+    /// End `session` for good (`cancelled`: a stop leaves a turn end
+    /// waiting, as a stopped session can be resumed), which ends its wait,
+    /// so its ended turn leaves the inbox. Called once for every session
+    /// [`Self::spawn`] returned, whatever the evaluation's outcome, and for
+    /// one whose [`Self::spawn`] completes after the evaluation was
+    /// cancelled; it must not fail loudly, as it may run after the
+    /// evaluation has ended.
+    async fn end(&self, session: &str);
+
+    /// The events of `session` from its prompt on. A mechanism that replays
+    /// an earlier transcript into the session (a fork or a reconstruction)
+    /// must leave the replay out: the reply is read from these events, and
+    /// a replayed turn end would be taken for the evaluation's.
+    async fn events(&self, session: &str) -> anyhow::Result<Vec<SessionEvent>>;
+
+    /// `session`'s stored status, which may end it without a status event
+    /// in its timeline.
+    async fn status(&self, session: &str) -> anyhow::Result<Option<SessionStatus>>;
+
+    /// A live feed of `session`'s new events, when the host has one;
+    /// without one the reply is polled for.
+    async fn subscribe(&self, session: &str) -> Option<broadcast::Receiver<SessionEvent>>;
+
+    /// The server's time, in Unix milliseconds, on the clock the evaluation
+    /// scheduler plans by, so the claim on a session's reply lapses on the
+    /// scheduler's time line.
+    fn now_ms(&self) -> u64;
+}
+
+/// The Manager mechanism built for each agent.
+#[derive(Clone, Default)]
+pub struct ManagerMechanisms {
+    by_agent: HashMap<AgentSoftware, Arc<dyn ManagerSessionHost>>,
+}
+
+/// The Manager's agent has no mechanism to make its sessions.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error(
+    "no Manager mechanism is built for the {agent} agent, so it cannot run the Manager; \
+     another agent's mechanism cannot produce its prefix"
+)]
+pub struct NoManagerMechanism {
+    /// The agent.
+    pub agent: AgentSoftware,
+}
+
+impl ManagerMechanisms {
+    /// These mechanisms, with `host` as `agent`'s (replacing any it had).
+    pub fn with(mut self, agent: AgentSoftware, host: Arc<dyn ManagerSessionHost>) -> Self {
+        self.by_agent.insert(agent, host);
+        self
+    }
+
+    /// `agent`'s mechanism. None stands in for an agent without one.
+    pub fn for_agent(
+        &self,
+        agent: AgentSoftware,
+    ) -> Result<Arc<dyn ManagerSessionHost>, NoManagerMechanism> {
+        self.by_agent.get(&agent).cloned().ok_or(NoManagerMechanism { agent })
+    }
+}
+
+/// How often a reply is polled for when the host has no live feed, and how
+/// long a live feed is waited on before the events are read again.
+const REPLY_POLL: Duration = Duration::from_millis(200);
+
+/// The scheduler's [`ManagerLlm`] as a Manager session spawned per
+/// evaluation: [`ManagerLlm::respond`] spawns it with the prompt, waits until
+/// its turn ends, returns its reply ([`reply_text`]), and ends it.
+pub struct SessionSpawnManagerLlm {
+    /// The Manager's agent's mechanism.
+    host: Arc<dyn ManagerSessionHost>,
+    /// The server's claims, which the scheduler claims items through.
+    claims: InboxClaims,
+    /// Where each spawn's seed is read from.
+    context: Arc<ManagerContextSource>,
+}
+
+impl SessionSpawnManagerLlm {
+    /// The Manager on `host`, seeded from `context`, holding a session's
+    /// reply through `claims`.
+    pub fn new(
+        host: Arc<dyn ManagerSessionHost>,
+        claims: InboxClaims,
+        context: Arc<ManagerContextSource>,
+    ) -> Self {
+        Self {
+            host,
+            claims,
+            context,
+        }
+    }
+
+    /// The Manager on `agent`, through `agent`'s mechanism in `mechanisms`;
+    /// refused when it has none.
+    pub fn for_agent(
+        mechanisms: &ManagerMechanisms,
+        agent: AgentSoftware,
+        claims: InboxClaims,
+        context: Arc<ManagerContextSource>,
+    ) -> Result<Self, NoManagerMechanism> {
+        Ok(Self::new(mechanisms.for_agent(agent)?, claims, context))
+    }
+
+    /// How `session`'s turn went: its events once the turn ended (its
+    /// reply), or the wait it parked on to ask the operator. A session that
+    /// ends without parking did not reply. The wait is read as the inbox
+    /// reads it ([`crate::inbox::WaitFold`]).
+    async fn turn_of(&self, session: &str) -> Result<Turn, ManagerLlmError> {
+        // Subscribe before reading, so an event stored between the read and
+        // the wait wakes the wait; the read then sees it.
+        let mut live = self.host.subscribe(session).await;
+        loop {
+            let events = self.host.events(session).await.map_err(|error| {
+                ManagerLlmError::Provider(format!(
+                    "could not read the Manager session {session}'s events: {error:#}"
+                ))
+            })?;
+            if let Some(waiting) = crate::inbox::WaitFold::of(&events).waiting() {
+                match waiting.kind {
+                    ah_inbox::InboxItemKind::EndedTurn => return Ok(Turn::Replied(events)),
+                    kind @ (ah_inbox::InboxItemKind::BlockedQuestion
+                    | ah_inbox::InboxItemKind::PermissionGate
+                    | ah_inbox::InboxItemKind::LoginRequest
+                    | ah_inbox::InboxItemKind::ApprovalRequest) => return Ok(Turn::Asked(kind)),
+                    // Asking for feedback while it works.
+                    ah_inbox::InboxItemKind::AsyncFeedback => {}
+                }
+            }
+            let stored = self.host.status(session).await.ok().flatten();
+            if let Some(status) = crate::handlers::tasks::latest_session_status(&events)
+                .into_iter()
+                .chain(stored)
+                .find(SessionStatus::is_terminal)
+            {
+                return Err(ManagerLlmError::Provider(format!(
+                    "the Manager session {session} ended ({status:?}) without replying"
+                )));
+            }
+            match live.as_mut() {
+                Some(feed) => {
+                    match tokio::time::timeout(REPLY_POLL, feed.recv()).await {
+                        // A new event, a lagging feed or a quiet interval:
+                        // read the events again.
+                        Ok(Ok(_)) | Ok(Err(broadcast::error::RecvError::Lagged(_))) | Err(_) => {}
+                        Ok(Err(broadcast::error::RecvError::Closed)) => live = None,
+                    }
+                }
+                None => tokio::time::sleep(REPLY_POLL).await,
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl ManagerLlm for SessionSpawnManagerLlm {
+    async fn respond(
+        &self,
+        _situation: ManagerSituation,
+        prompt: &str,
+    ) -> Result<String, ManagerLlmError> {
+        // Read as the workspace is now, so the entries written since the
+        // last spawn are in it; reading runs git, so off the runtime.
+        let context = self.context.clone();
+        let event = prompt.to_string();
+        let spawn = tokio::task::spawn_blocking(move || context.spawn(&event))
+            .await
+            .map_err(|error| anyhow::anyhow!("the seed task failed: {error}"))
+            .and_then(|read| read.map_err(anyhow::Error::from))
+            .map_err(|error| {
+                ManagerLlmError::Provider(format!(
+                    "could not read the Manager's seed from the workspace: {error:#}"
+                ))
+            })?;
+        // The session is spawned in a task of its own, so an evaluation
+        // cancelled while it is being spawned still ends it once it exists.
+        let host = self.host.clone();
+        let mut spawning = PendingSpawn {
+            host: self.host.clone(),
+            task: Some(tokio::spawn(async move { host.spawn(&spawn).await })),
+        };
+        let spawned = spawning.task.as_mut().expect("the session is being spawned").await;
+        spawning.task = None;
+        let session = spawned
+            .map_err(|error| anyhow::anyhow!("the spawn task failed: {error}"))
+            .and_then(|spawned| spawned)
+            .map_err(|error| {
+                ManagerLlmError::Provider(format!("could not spawn a Manager session: {error:#}"))
+            })?;
+        // Held before its turn can end, so the scheduler cannot take its
+        // reply first.
+        if let Err(held) = self.claims.hold_session(&session, &session, self.host.now_ms()) {
+            tracing::warn!(%session, claimant = %held.claimant, "a new Manager session is already held");
+        }
+        let mut end = EndGuard {
+            host: self.host.clone(),
+            claims: self.claims.clone(),
+            session: Some(session.clone()),
+        };
+        // The host gives the session's events from its prompt on, so they
+        // hold only this evaluation.
+        match self.turn_of(&session).await? {
+            Turn::Replied(events) => Ok(reply_text(&events)),
+            Turn::Asked(kind) => {
+                // Kept with its wait, which goes to the operator; the hold
+                // goes, as the Manager's own questions are not evaluated.
+                end.keep();
+                Err(ManagerLlmError::Deferred(format!(
+                    "the Manager session {session} asked the operator ({kind:?})"
+                )))
+            }
+        }
+    }
+}
+
+/// How a spawned session's turn went.
+enum Turn {
+    /// It ended its turn: these are its events, its reply among them.
+    Replied(Vec<SessionEvent>),
+    /// It parked on a wait of this kind for the operator.
+    Asked(ah_inbox::InboxItemKind),
+}
+
+/// A session being spawned. Dropped before it exists, because the
+/// evaluation was cancelled, it lets the spawn finish and ends the session
+/// it made.
+struct PendingSpawn {
+    host: Arc<dyn ManagerSessionHost>,
+    task: Option<tokio::task::JoinHandle<anyhow::Result<String>>>,
+}
+
+impl Drop for PendingSpawn {
+    fn drop(&mut self) {
+        let Some(task) = self.task.take() else {
+            return;
+        };
+        let host = self.host.clone();
+        // Dropped inside the runtime that runs the evaluation; see EndGuard.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                if let Ok(Ok(session)) = task.await {
+                    host.end(&session).await;
+                }
+            });
+        }
+    }
+}
+
+/// Ends its session, then releases the session's hold, when dropped: at
+/// the end of the evaluation, or when the evaluation's future is dropped
+/// because it was cancelled. A kept session ([`Self::keep`]) is only
+/// released.
+struct EndGuard {
+    host: Arc<dyn ManagerSessionHost>,
+    claims: InboxClaims,
+    session: Option<String>,
+}
+
+impl EndGuard {
+    /// Keep the session running: release its hold now, and do not end it.
+    fn keep(&mut self) {
+        if let Some(session) = self.session.take() {
+            self.claims.release_session(&session, &session);
+        }
+    }
+}
+
+impl Drop for EndGuard {
+    fn drop(&mut self) {
+        let Some(session) = self.session.take() else {
+            return;
+        };
+        let host = self.host.clone();
+        let claims = self.claims.clone();
+        // Drop cannot wait; the end runs on its own. Outside a runtime
+        // (which no evaluation runs outside of) there is nothing to run it
+        // on, and it is logged; the hold then lapses with the claim
+        // lifetime.
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn(async move {
+                    host.end(&session).await;
+                    claims.release_session(&session, &session);
+                });
+            }
+            Err(_) => {
+                tracing::warn!(%session, "no runtime to end the Manager session on");
+            }
+        }
+    }
+}

@@ -2,16 +2,16 @@
 
 * Document
   :PROPERTIES:
-  :status: completed
-  :current_milestone: CTL-M2
-  :last_updated: 2026-11-08
-  :executive_summary: Bound the Cargo build output that the dev shell shares across checkouts and sessions, so a host's /home cannot fill with it. CTL-M1 bounds the whole shared root by evicting least-recently-built per-workspace directories (landed). CTL-M2 bounds a single directory that several sessions build into at different revisions, by pruning least-recently-used Cargo units inside it (landed). Neither sweep ever removes anything a live build, test or session holds.
-  :next_steps: None in this repo. A host-level timer running both sweeps (infra) would cover hosts where nobody enters a dev shell or runs a suite for hours.
+  :status: in-progress
+  :current_milestone: CTL-M3
+  :last_updated: 2026-11-13
+  :executive_summary: Bound the Cargo build output that the dev shell shares across checkouts and sessions, so a host's /home cannot fill with it. CTL-M1 bounds the whole shared root by evicting least-recently-built per-workspace directories (landed). CTL-M2 bounds a single directory that several sessions build into at different revisions, by pruning least-recently-used Cargo units inside it (landed). Neither sweep ever removes anything a live build, test or session holds. CTL-M3 (#692) adds age rules for dead directories and unused units, macOS support through lsof and ps, and a scheduled entry point packaged for host timers.
+  :next_steps: Land CTL-M3 after review. Then a dotfiles systemd user timer / launchd agent on every host runs `ah-cargo-target-prune` from the `cargo-target-prune` package daily; a macOS run of `just test-sweep-cargo-target` confirms the lsof backend against the system's lsof and ps.
   :END:
 
 * Introduction
   :PROPERTIES:
-  :initiative_goals: CTL-AREQ1 to CTL-AREQ5 in specs/Cargo-Target-Lifetime.md. Operator request ledger row R25 (2026-11-05).
+  :initiative_goals: CTL-AREQ1 to CTL-AREQ10 in specs/Cargo-Target-Lifetime.md. Operator request ledger row R25 (2026-11-05).
   :related_specs: [[file:../specs/Cargo-Target-Lifetime.md][Cargo-Target-Lifetime.md]], [[file:../docs/contributors/Cargo-Target-Disk-Policy.md][Cargo-Target-Disk-Policy.md]]
   :related_issues: issues/2026-10-17-nothing-bounds-the-shared-cargo-target-root-on-dev-hosts.org, issues/2026-10-20-neither-cargo-target-sweep-reclaims-the-space-the-fleet-loses.org, issues/2026-10-21-cargo-target-sweep-cannot-see-repro-sibling-workspaces-so-owned-only-reaches-one-checkout.org
   :END:
@@ -30,6 +30,7 @@
 
    #+begin_example
    CTL-M1 (whole-root LRU; landed) ── CTL-M2 (pruning inside one directory; landed)
+                                      └── CTL-M3 (age rules, macOS, scheduled entry point)
    #+end_example
 
    - CTL-M2 reuses CTL-M1's held detection, which it moved into
@@ -202,3 +203,73 @@
       file: tests/prune-cargo-target-units-test
       description: A symlink inside the target that points outside the root, and a path with .. components, are never followed or removed.
       status: passing (failed before the script existed, 2026-11-08)
+
+** CTL-M3: Dead directories and unused units age out, on macOS too, on a schedule
+   :PROPERTIES:
+   :status: in_progress
+   :parallel: no
+   :depends_on: CTL-M1, CTL-M2
+   :issue: agent-harbor#692
+   :END:
+
+   Spec: CTL-AREQ6, CTL-AREQ7, CTL-AREQ8, CTL-AREQ9, CTL-AREQ10 (and
+   CTL-AREQ1's floor, after m1's dry run). Observed 2026-11-12/13
+   (#692): gpu-server-002 and gpu-server-001 at 16-18 GB free with dirs of
+   78-125 GB, one of them dead, on volumes under the LRU cap; m1 (macOS)
+   blocked from pushing by a 35 GB dir of a checkout last built 3 days earlier,
+   because both sweeps refused hosts without /proc.
+
+*** Deliverables
+    - [X] =scripts/sweep-cargo-target-lru.sh --max-idle-days=N=: dirs idle N
+      days go regardless of the cap and the floor; held and current dirs stay.
+      The dev shell's launch passes 3.
+    - [X] =scripts/prune-cargo-target-units.sh --max-unused-days=M=: units
+      unused M days go regardless of the per-profile cap, with every existing
+      protection. A run puts back the mtimes it changes, and =.unit-prune/= is
+      left out of the LRU ranking, so pruning never makes a dead dir look
+      built.
+    - [X] =scripts/lib/cargo-target-holders.sh=: an lsof/ps backend, chosen on
+      Darwin or by =AH_CARGO_TARGET_HOLDERS=lsof=; =ah_refuse_off_linux=
+      became =ah_refuse_unsupported_host=, refusing only a host with neither
+      backend. =run-test-suite.sh= writes use-stamps on macOS too.
+    - [X] =scripts/prune-cargo-target-root.sh= (=just prune-cargo-target-root=)
+      and the flake package =cargo-target-prune= (=ah-cargo-target-prune=).
+    - [X] Cargo-Target-Disk-Policy.md § 8: the procedure, the numbers of
+      #692, the timer command.
+    - [X] After m1's dry run (2026-11-13): the floor follows the volume and
+      the disk guard (=AH_CARGO_TARGET_FREE_FLOOR_GB= overrides it), the idle
+      gate is 1 h below the floor instead of off, and a target whose checkout
+      is in use is held (CTL-AREQ10; the dev shell writes =.ah-checkout=).
+    - [ ] A run of the suite on a macOS host (the lsof backend is tested on
+      Linux with the real lsof and ps only), and m1's dry run repeated: its
+      active sessions' targets must show as held by their checkouts.
+
+*** Verification
+    - test_name: a_dir_idle_past_max_idle_days_goes_under_the_cap
+      file: tests/sweep-cargo-target-lru-test
+      description: Far under the cap and above the floor, a dir idle 5 days goes with --max-idle-days=3; a held one, a --keep one and one built 30 h ago stay; the dry run lists it and writes nothing.
+      status: passing (failed before the change, 2026-11-13)
+    - test_name: units_unused_past_max_unused_days_are_pruned_under_the_cap
+      file: tests/prune-cargo-target-units-test
+      description: Under its cap, a target where an old revision built 5 days ago and a new one just now loses only the old revision's own units; the shared crate, old by mtime but linked by the new revision, stays.
+      status: passing (failed before the change, 2026-11-13)
+    - test_name: on_macos_the_sweep_evicts_through_lsof, on_macos_the_pruner_stamps_and_prunes_through_lsof, a_host_without_proc_or_lsof_refuses_and_writes_nothing (both files)
+      file: tests/sweep-cargo-target-lru-test, tests/prune-cargo-target-units-test
+      description: A `uname` answering Darwin selects the lsof backend, which sweeps, stamps and prunes; with lsof also gone from PATH, both scripts refuse with exit 78 and write nothing.
+      status: passing (failed before the change, 2026-11-13)
+    - test_name: lsof_backend_keeps_every_held_dir
+      file: tests/sweep-cargo-target-lru-test
+      description: Through the lsof backend, dirs held by cwd, fd, mapping, executable, CARGO_TARGET_DIR, argv, flock and a non-dumpable process's argv all stay, each attributed to its probe; the unheld control goes.
+      status: passing (failed before the change, 2026-11-13)
+    - test_name: only_the_unheld_stale_dir_goes_and_live_dirs_are_trimmed, through_lsof_only_the_unheld_stale_dir_goes_and_live_dirs_are_trimmed
+      file: tests/prune-cargo-target-root-test
+      description: The entry point over a fake root removes the stale dir, leaves the held one byte-for-byte, prunes only the live dir's unit unused for 5 days, and prints the sizes and the total.
+      status: passing (failed before the script existed, 2026-11-13)
+    - test_name: dry_run_lists_what_would_go_and_removes_nothing
+      file: tests/prune-cargo-target-root-test
+      description: --dry-run lists the stale dir and the old unit with their sizes and what it would free, and the root is unchanged.
+      status: passing (failed before the script existed, 2026-11-13)
+    - test_name: the_flake_package_runs_without_the_dev_shell
+      file: tests/prune-cargo-target-root-test
+      description: The built package runs --help and a --dry-run on a fake root with an empty environment from outside the checkout.
+      status: passing (failed before the package existed, 2026-11-13)

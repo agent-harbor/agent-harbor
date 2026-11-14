@@ -54,7 +54,7 @@ use super::live_runners::{LiveRunners, startup_stale_session_reconciliation};
 #[cfg(unix)]
 use super::serve::pin_daemon_runtime_root_if_configured;
 use super::serve::{
-    bind_rest_listener, configured_inbox_settings, handle_acp_connection,
+    bind_rest_listener, configured_inbox_settings, configured_manager, handle_acp_connection,
     load_daemon_rendezvous_url, resolve_active_threshold, resolve_webui_shim_path,
 };
 use super::shutdown::{OwnedEndpoints, ShutdownWatchdog, StallPoint};
@@ -335,7 +335,7 @@ pub(crate) fn session_capability_minter_for(
     issuer: Arc<ah_rest_server::sdk_auth::SdkTokenIssuer>,
     session_listener: SocketAddr,
 ) -> ah_server::rpc::server::SessionCapabilityMinter {
-    let session_url = format!("http://{session_listener}/api/v1");
+    let session_url = ah_rest_server::data_auth::session_listener_url(session_listener);
     let releaser = Arc::clone(&issuer);
     ah_server::rpc::server::SessionCapabilityMinter::new(
         move |session_id, accounts, binding| {
@@ -350,6 +350,34 @@ pub(crate) fn session_capability_minter_for(
         },
         move |lease| releaser.release_limit_ingest_lease(lease),
     )
+}
+
+/// AQ6: the control socket's starter of a directly launched sandboxed
+/// agent's browser session (`MintBrowserSession`;
+/// `ah_rest_server::direct_sessions`): the session is recorded in the REST
+/// server's state, its token signed by the issuer the session listener
+/// verifies, and it lives as long as the lease, which the control socket
+/// holds for the launcher's connection. Called only for a peer
+/// `ah_server::rpc::server::authorize_ui_credential_peer` accepted.
+pub(crate) fn browser_session_minter_for(
+    state: ah_rest_server::state::AppState,
+    session_listener: SocketAddr,
+) -> ah_server::rpc::server::BrowserSessionMinter {
+    let session_url = ah_rest_server::data_auth::session_listener_url(session_listener);
+    ah_server::rpc::server::BrowserSessionMinter::new(move |session_id, sources, allow_network| {
+        let state = state.clone();
+        let session_url = session_url.clone();
+        async move {
+            let started = std::sync::Arc::clone(&state.direct_sessions)
+                .start(&state, &session_url, &session_id, &sources, allow_network)
+                .await?;
+            Ok(ah_server::rpc::server::MintedBrowserSession {
+                session_id: started.session_id,
+                env: started.env,
+                lease: Box::new(started.lease),
+            })
+        }
+    })
 }
 
 /// Best-effort removal of a stale on-disk socket file before rebinding it.
@@ -1406,6 +1434,27 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // in the set every sandbox hides
         // (`ah_domain_types::agent_harbor_state`).
         let step_up_factors_path = daemon_db_path.with_file_name("step-up-factors.json");
+        // The connector proposal directory (Department SaaS Connectors M3) is
+        // the same kind of state: it holds the approver credential that lets
+        // the owner's own tools decide a proposal, so it sits beside the
+        // database in the set every sandbox hides. (The proposals themselves
+        // are in the database.)
+        let connector_proposals_dir = daemon_db_path.with_file_name("connector-proposals");
+        // Created here, owner-only and with its approver credential, before
+        // the daemon can launch or serve any session: a sandbox hides only the
+        // state paths that exist when it starts, so a directory a request
+        // created later would be visible to the agent that made the request
+        // (`ah_extensions::proposal::credential`). Building the server repeats
+        // this idempotently; a failure leaves proposals failing closed.
+        if let Err(err) = ah_rest_server::handlers::proposals::initialize_approver_credential(
+            &connector_proposals_dir,
+        ) {
+            warn!(
+                path = %connector_proposals_dir.display(),
+                %err,
+                "failed to initialize the connector proposal directory"
+            );
+        }
         let webui_password_path =
             ah_rest_server::webui_password::password_file_beside(&daemon_db_path);
         let webui_passkey_path =
@@ -1537,6 +1586,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 None
             };
 
+        let (manager_agent, inbox_claims) = configured_manager();
         let mut server_config = ah_rest_server::ServerConfig {
             bind_addr: bound,
             session_listener_addr: Some(session_bound),
@@ -1560,7 +1610,10 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             chat_history_key_storage: crate::chat_history_cmd::configured_history_key_storage(),
             data_access_policy: crate::data_access_cmd::configured_data_access_policy(),
             inbox: configured_inbox_settings(),
+            manager_agent: Some(manager_agent),
+            inbox_claims,
             step_up_factors_path: Some(step_up_factors_path),
+            connector_proposals_dir: Some(connector_proposals_dir),
             // Self-Hosted-Fleet §3.9: the WebUI password hash, beside the same
             // database (`ah server set-password` writes the same file).
             webui_password_path: Some(webui_password_path),
@@ -1647,9 +1700,44 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // capability, signed by the issuer the session listener verifies.
         let session_capability_minter =
             session_capability_minter_for(std::sync::Arc::clone(&state.sdk_tokens), session_bound);
+        // AQ6: and a directly launched sandboxed agent's browser session.
+        let browser_session_minter = browser_session_minter_for(state.clone(), session_bound);
         recording_index_pool = Some(state.db.pool().clone());
         prompt_subscriber_controller = state.task_controller.clone();
         state.tray_metrics = Some(tray_metrics.clone());
+        // A session's `ah browser` runs its scripts in browser hosts this
+        // daemon starts outside the session's sandbox
+        // (`crate::browser_session`, `specs/Browser-Automation/Browser-Command.md`
+        // § "From inside a sandbox").
+        match std::env::current_exe() {
+            Ok(ah_binary) => {
+                // Its browsers never reach this daemon's own ports
+                // (`crate::browser_session::DAEMON_PORTS_ENV`).
+                let mut hosts = crate::browser_session::DaemonBrowserHosts::new(
+                    ah_binary,
+                    std::path::PathBuf::from(&lease_db_path),
+                )
+                .with_daemon_ports([bound.port(), session_bound.port()])
+                // The proxy of a handoff's view forwards only for a handoff
+                // one of these helpers raised (`ah_rest_server::handoff_hosts`).
+                .with_handoff_hosts(std::sync::Arc::clone(&state.handoff_hosts))
+                // A session's kept instances are stopped when it ends, also
+                // across a restart of this daemon.
+                .with_ledger(
+                    std::path::Path::new(&lease_db_path)
+                        .with_file_name("browser-session-instances.json"),
+                );
+                if let Some(store) = state.notification_routes.clone() {
+                    hosts = hosts.with_store(store);
+                }
+                state.browser_hosts = Some(std::sync::Arc::new(hosts));
+                let _ = ah_rest_server::browser_hosts::spawn_session_reaper(state.clone());
+            }
+            Err(error) => tracing::warn!(
+                %error,
+                "the daemon cannot find its own executable; sessions' browser runs are unavailable"
+            ),
+        }
 
         // Remote-Mode M4: the resident daemon is the desktop tray's aggregator.
         // Its loopback `GET /api/v1/metrics/tokens?scope=fleet` merges local
@@ -2625,7 +2713,11 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             }),
             Some(join),
             Some(started_at),
-            Some((ui_credential_minter, session_capability_minter)),
+            Some((
+                ui_credential_minter,
+                session_capability_minter,
+                browser_session_minter,
+            )),
         )
     };
 
@@ -2906,11 +2998,15 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 let queue_writer = queue_writer.clone();
                 let upstream = upstream_for_control.clone();
                 let desktop = desktop_service_for_loop.clone();
-                let (ui_credential_minter, session_capability_minter) =
-                    credential_minters.clone().unzip();
+                let (ui_credential_minter, session_capability_minter, browser_session_minter) =
+                    match credential_minters.clone() {
+                        Some((ui, session, browser)) => (Some(ui), Some(session), Some(browser)),
+                        None => (None, None, None),
+                    };
                 let control_peer =
                     ah_server::rpc::server::ControlPeer::new(peer, ui_credential_minter)
                         .with_session_capability_minter(session_capability_minter)
+                        .with_browser_session_minter(browser_session_minter)
                         .with_desktop_service(desktop)
                         .with_fleet_status(Some(fleet_status))
                         .with_queue_writer(Some(queue_writer));

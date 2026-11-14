@@ -13,7 +13,13 @@
 //! - the key files (`chat-history.master.key`, `sandbox-capability.key`) and
 //!   the step-up factors (`step-up-factors.json`);
 //! - the session recordings (`recordings/`);
-//! - the credential vault (`credentials/vault/`).
+//! - the connector proposal directory and its approver credential (`connector-proposals/`);
+//! - the credential vault (`credentials/vault/`), the credential registry's
+//!   key files (`credentials/keys/`) and its login acquisition directory
+//!   (`credentials/temp/`);
+//! - the remote-server API keys `ah server add` stores beside the user
+//!   configuration file (`keys/<name>.apikey`, `ah_cli::server_catalog`), in
+//!   every directory a user `config.toml` can live in.
 //!
 //! The set names **entries** inside Agent Harbor's directories rather than the
 //! directories themselves. The directories also hold things a sandboxed session
@@ -32,8 +38,11 @@
 //! | state (`Database::default_base_dir`) | `$XDG_STATE_HOME/agent-harbor` or `~/.local/state/agent-harbor` | `~/Library/Application Support/agent-harbor` | `%LOCALAPPDATA%\agent-harbor` |
 //! | daemon data (`Database::default_daemon_path`, recordings) | `$XDG_DATA_HOME/agent-harbor` or `~/.local/share/agent-harbor` | `~/Library/Application Support/agent-harbor` | `%APPDATA%\agent-harbor` |
 //! | credentials (`CredentialsConfig::storage_dir`) | `$XDG_CONFIG_HOME/agent-harbor/credentials` or `~/.config/agent-harbor/credentials` | the same, and `~/Library/Application Support/agent-harbor/credentials` | the same, and `%APPDATA%\agent-harbor\credentials` |
+//! | user configuration (`config_core::paths::resolve_user_config_path`) | `$XDG_CONFIG_HOME/agent-harbor` or `~/.config/agent-harbor` | the same, and `~/Library/Application Support/agent-harbor` | the same, `%HOME%\.config\agent-harbor`, and `%APPDATA%\agent-harbor` |
 //!
-//! `AH_HOME` adds a root (and `AH_HOME/credentials`); `AH_DAEMON_DB_PATH`,
+//! `AH_HOME` adds a root (and `AH_HOME/credentials`, and is a user
+//! configuration directory); `AH_USER_CONFIG_LOCATION` adds the directory of
+//! the file it names as a user configuration directory; `AH_DAEMON_DB_PATH`,
 //! `AH_CHAT_HISTORY_KEY_FILE` and `AH_RECORDINGS_DIR` add their explicit paths
 //! (for `AH_DAEMON_DB_PATH` also the database's SQLite companions and the
 //! `sandbox-capability.key` and `step-up-factors.json` the daemon keeps beside
@@ -70,12 +79,40 @@ pub const SENSITIVE_STATE_FILE_NAMES: &[&str] = &[
     "step-up-factors.json",
 ];
 
+/// The directory, beside the daemon database, holding the approver credential
+/// of the Department SaaS connector proposals
+/// (`ah_extensions::proposal::ApproverCredentialDir`).
+pub const CONNECTOR_PROPOSALS_DIR_NAME: &str = "connector-proposals";
+
 /// Directory names inside a state root whose whole content is sensitive.
-pub const SENSITIVE_STATE_DIR_NAMES: &[&str] = &["recordings", "vault"];
+/// `connector-proposals` ([`CONNECTOR_PROPOSALS_DIR_NAME`]) holds the approver
+/// credential of the Department SaaS connector proposals
+/// (`ah_extensions::proposal::ApproverCredentialDir`): a sandboxed agent that
+/// could read it could approve its own write-gated tool call.
+pub const SENSITIVE_STATE_DIR_NAMES: &[&str] =
+    &["recordings", "vault", CONNECTOR_PROPOSALS_DIR_NAME];
 
 /// Directory names inside a credentials directory whose whole content is
-/// sensitive.
-pub const SENSITIVE_CREDENTIAL_DIR_NAMES: &[&str] = &["vault"];
+/// sensitive: the credential vault, the credential registry's key files
+/// (`keys/<account>/<agent>.{json,enc}` with the accounts' two-factor
+/// secrets), and the acquisition directory `temp/`, where `ah credentials
+/// add` and `reauth` run an agent's login with a throw-away HOME that holds
+/// the fresh login until it is moved into `keys/`; a login that is
+/// interrupted, or run with cleanup disabled, leaves it there
+/// (`specs/Credentials-Management.md` § "Storage Structure",
+/// `ah_agents::credential_acquisition::run_acquisition`). A sandboxed
+/// workload gets an account only by projection (the launcher, which runs
+/// outside the sandbox, reads the registry), never from these directories,
+/// and the login flows run outside every sandbox.
+pub const SENSITIVE_CREDENTIAL_DIR_NAMES: &[&str] = &["vault", "keys", "temp"];
+
+/// Directory names inside a user configuration directory (one a user
+/// `config.toml` can live in) whose whole content is sensitive: the
+/// remote-server API keys `ah server add` stores as `keys/<name>.apikey`
+/// beside the configuration file (`ah_cli::server_catalog`). They are read by
+/// the daemon, which runs outside every sandbox; a key handed to a remote
+/// session travels with that launch, not through this directory.
+pub const SENSITIVE_CONFIG_DIR_NAMES: &[&str] = &["keys"];
 
 /// The platform whose directory layout applies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,8 +144,12 @@ impl StatePlatform {
 pub struct AgentHarborStateRoots {
     /// Directories holding databases, key files and recordings.
     pub state_roots: Vec<PathBuf>,
-    /// Credential storage directories (each may hold `vault/`).
+    /// Credential storage directories (each may hold `vault/`, `keys/` and
+    /// `temp/`).
     pub credential_dirs: Vec<PathBuf>,
+    /// Directories a user `config.toml` can live in (each may hold the
+    /// remote-server key store `keys/`).
+    pub config_dirs: Vec<PathBuf>,
     /// Paths named explicitly by environment overrides, hidden as they are.
     pub explicit_paths: Vec<PathBuf>,
 }
@@ -170,10 +211,9 @@ pub fn agent_harbor_state_roots(
     let xdg_config =
         absolute_var(env, "XDG_CONFIG_HOME").or_else(|| home.as_ref().map(|h| h.join(".config")));
     if let Some(config) = xdg_config {
-        push_unique(
-            &mut roots.credential_dirs,
-            config.join(APP_DIR_NAME).join("credentials"),
-        );
+        let app = config.join(APP_DIR_NAME);
+        push_unique(&mut roots.credential_dirs, app.join("credentials"));
+        push_unique(&mut roots.config_dirs, app);
     }
 
     match platform {
@@ -190,6 +230,7 @@ pub fn agent_harbor_state_roots(
             if let Some(home) = &home {
                 let app = home.join("Library").join("Application Support").join(APP_DIR_NAME);
                 push_unique(&mut roots.credential_dirs, app.join("credentials"));
+                push_unique(&mut roots.config_dirs, app.clone());
                 push_unique(&mut roots.state_roots, app);
             }
         }
@@ -200,14 +241,37 @@ pub fn agent_harbor_state_roots(
             if let Some(roaming) = absolute_var(env, "APPDATA") {
                 let app = roaming.join(APP_DIR_NAME);
                 push_unique(&mut roots.credential_dirs, app.join("credentials"));
+                push_unique(&mut roots.config_dirs, app.clone());
                 push_unique(&mut roots.state_roots, app);
+            }
+            // `config_core::paths::platform_user_config_path` prefers
+            // `%HOME%\.config\agent-harbor` on Windows when it exists, and
+            // reads `HOME` rather than `USERPROFILE` for it.
+            if let Some(home) = absolute_var(env, "HOME") {
+                push_unique(
+                    &mut roots.config_dirs,
+                    home.join(".config").join(APP_DIR_NAME),
+                );
             }
         }
     }
 
     if let Some(ah_home) = absolute_var(env, "AH_HOME") {
         push_unique(&mut roots.credential_dirs, ah_home.join("credentials"));
+        // `$AH_HOME/config.toml` is the user configuration file then.
+        push_unique(&mut roots.config_dirs, ah_home.clone());
         push_unique(&mut roots.state_roots, ah_home);
+    }
+    // `AH_USER_CONFIG_LOCATION` may move the user configuration file anywhere;
+    // `ah server add` stores keys beside it. (The system file's
+    // `user-config-location` key needs I/O and is not resolved here.)
+    if let Some(value) = env("AH_USER_CONFIG_LOCATION") {
+        let value = value.to_string_lossy();
+        if let Some(dir) = user_config_location(&value, platform, env, home.as_deref())
+            .and_then(|file| file.parent().map(Path::to_path_buf))
+        {
+            push_unique(&mut roots.config_dirs, dir);
+        }
     }
     if let Some(db) = absolute_var(env, "AH_DAEMON_DB_PATH") {
         let name = db.file_name().map(|n| n.to_string_lossy().into_owned());
@@ -225,6 +289,11 @@ pub fn agent_harbor_state_roots(
         push_unique(
             &mut roots.explicit_paths,
             db.with_file_name("sandbox-capability.key"),
+        );
+        // And its connector proposal directory (`ah_cli::daemon::runtime`).
+        push_unique(
+            &mut roots.explicit_paths,
+            db.with_file_name(CONNECTOR_PROPOSALS_DIR_NAME),
         );
         // And its step-up factors (`ah_cli::daemon::runtime`).
         push_unique(
@@ -264,6 +333,11 @@ pub fn agent_harbor_sensitive_paths(platform: StatePlatform, env: EnvLookup<'_>)
     }
     for dir in &roots.credential_dirs {
         for name in SENSITIVE_CREDENTIAL_DIR_NAMES {
+            push_unique(&mut out, dir.join(name));
+        }
+    }
+    for dir in &roots.config_dirs {
+        for name in SENSITIVE_CONFIG_DIR_NAMES {
             push_unique(&mut out, dir.join(name));
         }
     }
@@ -363,7 +437,11 @@ pub struct AgentHarborProtectedConfig {
     /// (`$XDG_CONFIG_HOME/agent-harbor`, default `~/.config/agent-harbor`,
     /// which `config_core::paths` honours on every OS): read-only in the
     /// sandbox, with everything in them (the user `config.toml`, the
-    /// credential registry, keys).
+    /// credential registry's `accounts.toml`); the key stores inside them
+    /// (`keys/`, `credentials/keys/`, `credentials/temp/`,
+    /// `credentials/vault/`) are hidden
+    /// besides ([`SENSITIVE_CONFIG_DIR_NAMES`],
+    /// [`SENSITIVE_CREDENTIAL_DIR_NAMES`]).
     pub config_dirs: Vec<PathBuf>,
     /// User configuration files that live in a directory holding other state
     /// too, so only the file is protected: `$AH_HOME/config.toml`, the
@@ -407,6 +485,38 @@ impl AgentHarborProtectedConfig {
         }
         Ok(())
     }
+}
+
+/// Create the connector proposal directory of the daemon whose state
+/// lives in `daemon_dir` ([`CONNECTOR_PROPOSALS_DIR_NAME`] beside its
+/// database), owner-only, when nothing is at that path yet, and return the
+/// path.
+///
+/// A sandbox launch calls this before the workload starts. The Linux mount
+/// backend hides only the state entries that **exist** when the sandbox
+/// starts (a mount can only cover an existing path), and this directory is
+/// where the daemon later writes the approver credential that authorizes approving
+/// a held write call (`specs/Department-SaaS-Connectors.md` § "Approval
+/// Proposals"). Were the directory missing, a workload that can write its
+/// parent could create it and plant a credential the daemon would then adopt
+/// as its own. An empty owner-only directory is exactly what the directory's
+/// owner creates first (`ApproverCredentialDir::create`), so creating it here
+/// changes nothing about how the owner initializes it; the owner adds the
+/// credential inside, where a running sandbox cannot see it.
+///
+/// An existing path is left exactly as it is (the directory's owner refuses one
+/// that is a symbolic link, not a directory, or not private).
+///
+/// # Errors
+///
+/// The directory could not be created. The caller must not start a sandbox
+/// then: the workload could create it itself.
+pub fn ensure_connector_proposals_dir(daemon_dir: &Path) -> std::io::Result<PathBuf> {
+    let dir = daemon_dir.join(CONNECTOR_PROPOSALS_DIR_NAME);
+    if std::fs::symlink_metadata(&dir).is_err() {
+        create_private_dir_all(&dir)?;
+    }
+    Ok(dir)
 }
 
 fn with_path(path: &Path, error: std::io::Error) -> std::io::Error {
@@ -626,6 +736,9 @@ mod tests {
             "/home/u/.local/share/agent-harbor/step-up-factors.json",
             "/home/u/.local/share/agent-harbor/recordings",
             "/home/u/.config/agent-harbor/credentials/vault",
+            "/home/u/.config/agent-harbor/credentials/keys",
+            "/home/u/.config/agent-harbor/credentials/temp",
+            "/home/u/.config/agent-harbor/keys",
         ] {
             assert!(
                 set.contains(&PathBuf::from(expected)),
@@ -667,7 +780,12 @@ mod tests {
             app.join("step-up-factors.json"),
             app.join("recordings"),
             app.join("credentials").join("vault"),
+            app.join("credentials").join("keys"),
+            app.join("credentials").join("temp"),
+            app.join("keys"),
             PathBuf::from("/Users/u/.config/agent-harbor/credentials/vault"),
+            PathBuf::from("/Users/u/.config/agent-harbor/credentials/keys"),
+            PathBuf::from("/Users/u/.config/agent-harbor/keys"),
         ] {
             assert!(
                 set.contains(&expected),
@@ -697,6 +815,10 @@ mod tests {
             roaming.join("step-up-factors.json"),
             roaming.join("recordings"),
             roaming.join("credentials").join("vault"),
+            roaming.join("credentials").join("keys"),
+            roaming.join("credentials").join("temp"),
+            roaming.join("keys"),
+            PathBuf::from(r"C:\Users\u").join(".config").join("agent-harbor").join("keys"),
         ] {
             assert!(
                 set.contains(&expected),
@@ -722,6 +844,9 @@ mod tests {
             "/ah/daemon.sqlite",
             "/ah/chat-history.master.key",
             "/ah/credentials/vault",
+            "/ah/credentials/keys",
+            "/ah/credentials/temp",
+            "/ah/keys",
             "/db/d.sqlite",
             "/db/d.sqlite-wal",
             "/db/d.sqlite-shm",
@@ -739,6 +864,48 @@ mod tests {
         // sessions reach the daemon through: the root itself stays visible.
         assert!(!set.contains(&PathBuf::from("/ah")));
         assert!(!set.contains(&PathBuf::from("/home/u/.local/state/agent-harbor")));
+    }
+
+    /// The remote-server key store `keys/` that `ah server add` writes beside
+    /// the user `config.toml` is hidden in every directory that file can live
+    /// in, including one `AH_USER_CONFIG_LOCATION` moves it to, while the
+    /// directories themselves (the user `config.toml`, the credential
+    /// registry's `accounts.toml`) stay visible.
+    #[test]
+    fn the_server_key_store_beside_every_user_config_location_is_hidden() {
+        for (value, dir) in [
+            ("~/dotfiles/ah/config.toml", "/home/u/dotfiles/ah"),
+            ("/srv/ah/user.toml", "/srv/ah"),
+            ("xdg", "/home/u/.config/agent-harbor"),
+        ] {
+            let set = paths(
+                StatePlatform::Linux,
+                &[("HOME", "/home/u"), ("AH_USER_CONFIG_LOCATION", value)],
+            );
+            let dir = PathBuf::from(dir);
+            assert!(set.contains(&dir.join("keys")), "{value}: {set:?}");
+            assert!(!set.contains(&dir), "{value}: {set:?}");
+        }
+        let set = paths(StatePlatform::MacOs, &[("HOME", "/Users/u")]);
+        for visible in [
+            "/Users/u/Library/Application Support/agent-harbor",
+            "/Users/u/Library/Application Support/agent-harbor/config.toml",
+            "/Users/u/Library/Application Support/agent-harbor/credentials",
+            "/Users/u/Library/Application Support/agent-harbor/credentials/accounts.toml",
+            "/Users/u/.config/agent-harbor",
+            "/Users/u/.config/agent-harbor/config.toml",
+        ] {
+            assert!(!set.contains(&PathBuf::from(visible)), "{visible}: {set:?}");
+        }
+        // A rejected location value adds nothing.
+        let set = paths(
+            StatePlatform::Linux,
+            &[
+                ("HOME", "/home/u"),
+                ("AH_USER_CONFIG_LOCATION", "relative/c.toml"),
+            ],
+        );
+        assert!(!set.iter().any(|p| p.starts_with("relative")), "{set:?}");
     }
 
     #[test]
@@ -1031,5 +1198,41 @@ mod tests {
             ],
             "nothing is created at the data root either"
         );
+    }
+
+    #[test]
+    fn connector_proposals_dir_is_created_owner_only_and_an_existing_one_is_kept() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let daemon_dir = dir.path().join("fresh-state-root");
+        let proposal_dir = ensure_connector_proposals_dir(&daemon_dir).expect("create");
+        assert_eq!(proposal_dir, daemon_dir.join(CONNECTOR_PROPOSALS_DIR_NAME));
+        assert!(proposal_dir.is_dir());
+        assert_eq!(
+            std::fs::read_dir(&proposal_dir).expect("read_dir").count(),
+            0,
+            "only the directory is created: the credential is its owner's to write"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&proposal_dir).expect("stat").permissions().mode();
+            assert_eq!(
+                mode & 0o777,
+                0o700,
+                "owner-only, as the directory's owner creates it"
+            );
+        }
+        // An existing entry, whatever it is, is left exactly as it is.
+        std::fs::write(proposal_dir.join("marker"), b"kept").expect("seed");
+        ensure_connector_proposals_dir(&daemon_dir).expect("again");
+        assert_eq!(
+            std::fs::read(proposal_dir.join("marker")).expect("read"),
+            b"kept"
+        );
+        let file_root = dir.path().join("file-root");
+        std::fs::create_dir_all(&file_root).expect("mkdir");
+        std::fs::write(file_root.join(CONNECTOR_PROPOSALS_DIR_NAME), b"not a dir").expect("seed");
+        ensure_connector_proposals_dir(&file_root).expect("left as is");
+        assert!(file_root.join(CONNECTOR_PROPOSALS_DIR_NAME).is_file());
     }
 }

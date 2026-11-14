@@ -604,6 +604,32 @@ Configuration keys are therefore split into two classes:
     into a repository, so a repository or workspace layer may only set
     `notify` (see
     [`[anti_halting.proxy_silence]`](#anti_haltingproxy_silence-section)).
+  - the `[telemetry.otel]` export settings — `preset`, `protocol`,
+    `endpoint`, every credential reference (`public_key_env`,
+    `public_key_file`, `secret_key_env`, `secret_key_file`, `api_key_env`,
+    `api_key_file` and each `headers_env` entry), and the routing keys
+    `tenant_id` and `dataset` — are honoured only from trusted scopes, the
+    rule `breakage-reports.endpoint` follows: a repository's value is
+    ignored, because it would choose where the sessions run in it export
+    and which of the user's environment variables and files the exporter
+    sends there. The content switches `include_prompts`,
+    `include_tool_arguments`, `include_command_args` and
+    `include_command_output` may only be turned off, and
+    `hash_account_names` only on, by a repository. `enabled` stays an
+    ordinary preference: a repository may turn export on or off, and on
+    exports only to an endpoint a trusted layer configured (see
+    [`[telemetry]`](#telemetry-section)). Approved 2026-11-12 by the
+    operator, relayed by fm-mgr (OpenTelemetry-Observability-Export M6).
+  - `servers.<name>.trust` and `servers.<name>.allow-non-tee-managed` — a hub's
+    trust level decides who may vouch for executors that receive the user's
+    credentials, so only the user and org scopes are read, a lower scope may
+    only lower trust or turn the allowance off, and the commercial Agent Harbor
+    hub cannot be raised to `trusted` (see [Hub-Trust.md](Hub-Trust.md)).
+  - `[fleet.remedies.rent]` — automatic renting spends money, so it is read
+    from the user scope and the DB workspace and org scopes. A repository,
+    environment or command-line scope may only lower `policy` or narrow the
+    caps, classes, pools and providers, never enable renting or raise a cap
+    (see [Compute-Remedies.md → Rental policy](Fleet-Balance/Compute-Remedies.md#rental-policy)).
 
 **Monotonic evaluation.** For a security-critical key, the effective value is the
 **most restrictive** value across the scopes that are permitted to set it, and then
@@ -761,9 +787,8 @@ Rules:
   two compose: a security-critical key is both floor-clamped and, when a trusted
   layer pins it, non-overridable.
 
-The earlier [Admin-enforced values](#admin-enforced-values) section is the
-System-scope special case of this general rule; enforcement is no longer unique
-to the System scope.
+The [Admin-enforced values](#admin-enforced-values) section above is the
+System-scope special case of this general rule.
 
 ### Database Configuration Source
 
@@ -929,10 +954,9 @@ existing fail-open/closed behavior when the referenced file is absent.
 
 Organization structure — **roles**, **people**, **grants**, escalation chains,
 and spend envelopes — is expressed as ordinary configuration, resolved through
-the layered system above, rather than as a separate standalone file. This
-replaces the earlier standalone `.ah/org/org.toml` document (schema
-`ah.org-context.v1`); see [Organizational-Context.md](Organizational-Context.md)
-for the authority model that consumes it.
+the layered system above, rather than as a separate standalone file. See
+[Organizational-Context.md](Organizational-Context.md) for the authority model
+that consumes it.
 
 #### Sections
 
@@ -1438,8 +1462,8 @@ an Extension by pinning `extensions.<name>.enabled = true` (or **forbids** it wi
 pinned `false`) via the `extensions` fragment's `enforced` array
 ([Non-overridable pins](#non-overridable-pins-generalized)); the pin cannot be
 overridden by a higher-precedence layer. A developer pin can constrain their own
-agents. This replaces the former bespoke monotonic-floor reconciliation for
-Extensions — the general merge engine plus pins subsume it. Per-task
+agents. The general merge engine and pins are the whole mechanism; Extensions
+have no reconciliation of their own. Per-task
 `--with`/`--without` (and their REST/per-role equivalents) apply **after** the
 config layers merge, exactly as `manager.auto-answer` resolves after merge.
 
@@ -1613,6 +1637,10 @@ claim-lifetime = "10m"
 
 - **Flag**: `--manager-claim-lifetime`. **ENV**: `AH_MANAGER_CLAIM_LIFETIME`.
 - **Precedence**: the standard chain; the server and the daemon read it from the host's layers.
+- ☐ Proposed, for the operator. **Validation**: a duration above zero. A zero lifetime would lapse every claim as it is taken
+  and cancel every evaluation before the Manager could reply. A zero or malformed value is
+  logged, naming its layer, and the 10-minute default applies; like an `[inbox]` preference, it
+  never keeps the server from starting.
 
 `manager.self-answer` is an experiment, off by default (operator decision, 2026-11-12;
 [Manager-Agent.md → The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler), "The
@@ -1620,17 +1648,37 @@ Manager's own waits"):
 
 ```toml
 [manager]
-self-answer = false   # true: the baseline Manager may answer its forks' questions
+self-answer = false   # true: a Manager spawned from the latest journal may answer another Manager session's questions
 ```
 
 - **Flag**: `--manager-self-answer`. **ENV**: `AH_MANAGER_SELF_ANSWER`.
 - **Precedence**: the standard chain; the server and the daemon read it from the host's layers.
 
-The Manager's own questions, from the canonical session and from its forks, go to the
-operator's inbox and are not auto-answered. With `self-answer = true` the canonical session
-(the baseline) may answer a question raised by one of its forks when the fork has diverged
-from it no further than the threshold. Every such answer is recorded with the fork's
-divergence.
+The Manager's own questions, from any spawned Manager session, go to the operator's inbox
+and are not auto-answered. With `self-answer = true` a Manager session spawned from the
+latest journal (the baseline) may answer a question raised by another Manager session
+(☐ Proposed: any Manager session, as rebased on the spawn model of 2026-11-13) when
+the count of journal entries written since the asking session was spawned meets the
+threshold below (☐ Open: as a minimum or a maximum). Every such answer is recorded with
+that count. (Until the operator decision of 2026-11-13 the baseline was the long-lived
+canonical session, and the asking session one of its forks.)
+
+`manager.self-answer-journal-entries` is that threshold (operator decision, 2026-11-12): a
+count of the Manager Journal entries written since the asking session was spawned. `0`
+answers every such question, even when no entry has been written since, and is the value of the
+operator's own experiment. ☐ Open: whether a value above `0` is a minimum or a maximum
+([Manager-Agent.md → The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler),
+"The Manager's own waits"); the gate is not built until the operator rules.
+☐ Proposed: the key's name, its flag and environment variable, and the default `0`.
+
+```toml
+[manager]
+self-answer-journal-entries = 0   # a count of journal entries; 0 always answers
+```
+
+- **Flag**: `--manager-self-answer-journal-entries`. **ENV**:
+  `AH_MANAGER_SELF_ANSWER_JOURNAL_ENTRIES`.
+- **Precedence**: the standard chain; the server and the daemon read it from the host's layers.
 
 ☐ Proposed: the answering timeline adds four keys beside `auto-answer`, specified in
 [Agent-Question-Automation.md → The answering timeline](Agent-Question-Automation.md#the-answering-timeline):
@@ -2004,6 +2052,11 @@ wait-out-session-limit-up-to = "15m"
 # sessions move off it. A single 401 never marks an account.
 auth-failure-persists-for = "3m"
 auth-failure-min-count = 2
+# Remote LLM proxy host only (RLP-AREQ7): how often an account its provider refuses
+# because its organization does not allow the subscription login is re-checked
+# with one minimal request (at most one output token), until its access returns.
+# The re-check that finds it served spends that request of the account's quota.
+organization-refusal-recheck-interval = "1h"
 
 [credentials.selection]
 # Hard cap on the live sessions one account serves under SelectionStrategy::Auto.
@@ -2076,6 +2129,14 @@ RoutingRuleMatch, DefaultUnmatchedPolicy}` (`[credentials.routing]`, carried by
   The window takes the `wait-out-session-limit-up-to` syntax, default **3 minutes**,
   clamped to 30 s - 1 h; the count defaults to **2**, and a smaller value counts as 2,
   so one `401` alone never marks an account.
+- **`organization-refusal-recheck-interval`** (`[credentials.switching]`) is read by
+  the remote LLM proxy host only, from the same file, and re-read like the keys above
+  (RLP-AREQ7,
+  [Remote-LLM-Proxy-Account-Selection.md § Tracking a refusal to its resolution](Remote-LLM-Proxy-Account-Selection.md#tracking-a-refusal-to-its-resolution)).
+  It takes the `wait-out-session-limit-up-to` syntax, defaults to **1 hour** and is
+  clamped to 10 minutes - 24 hours: the first re-check of an account its organization
+  refuses comes this long after the refusal, then one per interval. The interval of a
+  check already scheduled applies from the next check on.
 - **Enforcement.** The policy above is enforced at session admission
   (`resolve_contract`), launch credential selection, `ah review`, ask-expert and the
   proxy session a launch prepares (provider check, static alternates, dynamic reload
@@ -2143,7 +2204,7 @@ key named.
 [credentials]
 storage-path = "credentials"     # registry directory
 default-accounts = { codex = "work", claude = "personal" }  # agent type -> account
-selection-strategy = "default"   # default | round-robin | highest-limit | auto
+selection-strategy = "default"   # default | round-robin | highest-limit | balanced (alias: auto)
 proxy-auto-switch = false        # proxy retries another account on 401/403/429
 
 [credentials.auto-verify]
@@ -2175,7 +2236,10 @@ on-demand-accounts = []          # accounts this device's daemon may mint in una
   ([Credentials-Management.md](Credentials-Management.md) § Account Resolution
   Algorithm).
 - **`selection-strategy`** is a closed set; a misspelling fails the layer rather than
-  reading as `default`. `--accounts-strategy` overrides it for one invocation.
+  reading as `default`. `balanced` is the scored selection, and `auto` is accepted as
+  its alias
+  ([Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md) ASTR-AREQ1).
+  `--accounts-strategy` overrides it for one invocation.
 - **`[credentials.minting] on-demand-accounts`** entries are `<agent>:<name>` or a bare
   `<name>` ([Vault-Account-Credentials-Operations.md](Vault-Account-Credentials-Operations.md)).
 - Every `[credentials.auto-verify]`, `[credentials.crypto]` and
@@ -2842,15 +2906,50 @@ layers decide the table depends on the process:
   (its organization's and team's database layers over its workspace's file
   layers, with their pins), and never the daemon's.
 
-The table is an ordinary preference, not a
-[security-critical key](#security-critical-keys-and-the-monotonic-policy-floor):
-a repository's `.agents/config.toml` may set it for its own sessions,
-credential references included. Whether its endpoint, credential references
-and content switches should be, as `breakage-reports.endpoint` is, is an open
-policy question
-(`issues/2026-11-10-a-repository-telemetry-otel-table-chooses-where-its-sessions-export-and-which-secrets-they-send.org`).
-Until it is settled, an organization that must control the export route pins
-the table (`enforced = ["telemetry.otel"]`) in a trusted layer.
+The export settings are
+[security-critical keys](#security-critical-keys-and-the-monotonic-policy-floor)
+(OpenTelemetry-Observability-Export M6; approved 2026-11-12 by the operator,
+relayed by fm-mgr). They are honoured only from **trusted layers** — the
+system and user files, the organization, team, workspace and repository
+database layers, a workspace file at its enrolled revision, and the invoking
+user's own `AH_*` variables, `--config` and flags — never from a
+repository's in-tree `.agents/config.toml` or `.agents/config.user.toml`, or
+an unenrolled workspace file:
+
+| Keys                                                                                                                              | Lattice             | A repository may              |
+| --------------------------------------------------------------------------------------------------------------------------------- | ------------------- | ----------------------------- |
+| `preset`, `protocol`, `endpoint`                                                                                                  | `TrustedScopesOnly` | nothing: its value is ignored |
+| `public_key_env`, `public_key_file`, `secret_key_env`, `secret_key_file`, `api_key_env`, `api_key_file`, each `headers_env` entry | `TrustedScopesOnly` | nothing: its value is ignored |
+| `tenant_id`, `dataset`                                                                                                            | `TrustedScopesOnly` | nothing: its value is ignored |
+| `include_prompts`, `include_tool_arguments`, `include_command_args`, `include_command_output`                                     | `BoolSafe(false)`   | turn a switch off, never on   |
+| `hash_account_names`                                                                                                              | `BoolSafe(true)`    | turn hashing on, never off    |
+| `enabled`, `service_name`, `environment`, queue and timing keys                                                                   | ordinary preference | set it                        |
+
+`preset` and `protocol` are in the first row because the preset chooses the
+default endpoint and the environment variables read as credentials
+(`LANGFUSE_SECRET_KEY`, `DD_API_KEY`, `HONEYCOMB_API_KEY`, …), and `tenant_id`
+and `dataset` route the data within a collector. `service_name` and
+`environment` only label what the trusted endpoint receives, so they stay a
+repository's to set.
+
+Unlike most security-critical keys, the rule is applied by the configuration
+loader itself (`config_core::otel_floor`), at the end of every resolution, so
+every reader of the merged table gets it: `ah` at startup, the daemon's host
+layers, the REST executor's per-session resolution (with its organization's
+and team's database layers), and the trusted pins re-applied over an
+inherited `AH_TELEMETRY_OTEL`. A repository's `enabled = true` with no
+endpoint left (none set by a trusted layer, and no trusted preset with a
+canonical one) is turned off there and exports nothing. An ignored value is
+never an error: the loader writes a warning naming the key and the layer
+(never the value) to standard error once per process, the daemon's executor
+logs the keys per session, and `ah config --explain-security` lists each
+key with its requested and effective value — `headers_env` one entry per
+header (`telemetry.otel.headers_env.<header>`), since each entry is decided
+on its own — and reports a key whose only value came from a repository as
+unset, not as a refused launch. A repository may not pin these keys
+(`PinRefusal::SecurityCritical`). An organization that must also keep a
+repository from switching export on pins `telemetry.otel.enabled` in a
+trusted layer.
 
 ### `[plugin-host]` Section
 
@@ -3098,8 +3197,19 @@ Session-viewer and built-in-multiplexer behavior (`SessionViewer`,
 The session viewer's status row (`TuiSection`, `crates/ah-config-types/src/ui.rs`),
 specified in [Session-Viewer-Status-Bar.md § Configuration](Session-Viewer-Status-Bar.md#configuration):
 `tui.status-bar.cost` (`"real"` | `"api-equivalent"`, default `"real"`; the cost
-popup's **Show real cost** checkbox writes it) and `tui.status-bar.cost-rate-window`
-(`"1m"` to `"5m"`, default `"5m"`). The viewer reads them from the user file only.
+popup's **Show real cost** checkbox writes it), `tui.status-bar.cost-rate-window`
+(`"1m"` to `"5m"`, default `"5m"`), `tui.status-bar.gutter` (`"auto"` |
+`<n>` | `[<left>, <right>]`, each count 0 to 4, default `"auto"`: the native
+views' gutter measured from the third-party agent's own screen,
+[SVSB-AREQ5](Session-Viewer-Status-Bar.md#svsb-areq5)), the templates
+`tui.status-bar.template`, `template-native-live`, `template-post-record` and
+`template-activity` (strings of widget names in braces; unset: each view's
+default template) and `tui.status-bar.drop-order` (an array of widget names),
+[SVSB-AREQ8](Session-Viewer-Status-Bar.md#svsb-areq8). A template naming an
+unknown widget, naming `{spacer}` twice or with text outside braces, and a
+`drop-order` entry naming no widget, are faults of their layer, reported with
+the key, the file and the widget ([A layer that does not load](#a-layer-that-does-not-load)).
+The viewer reads them from the user file only.
 
 ### Behavior
 
@@ -3785,6 +3895,8 @@ approval-inputs = [
   "Justfile",
   "scripts/start-ah-fs-snapshots-daemon.sh",
   "scripts/stop-ah-fs-snapshots-daemon.sh",
+  "scripts/kill-worktree-ah-fs-snapshots-daemons.sh",
+  "scripts/lib/recorded-daemon-process.sh",
   "scripts/check-ah-fs-snapshots-daemon.sh",
   "scripts/create-test-filesystems.sh",
   "scripts/cleanup-test-filesystems.sh",
@@ -4338,8 +4450,7 @@ system and org scopes, where it is pinned. See
 Agent Harbor selects a model for an agent only when the user asked for one; with
 no request, the agent chooses its own default. The rule, what counts as a
 request, and the few places that still use built-in model names are specified in
-[Model-Selection.md](Model-Selection.md). This replaces the former "Quality-first
-model defaults" policy, under which Agent Harbor injected a built-in model.
+[Model-Selection.md](Model-Selection.md).
 
 ### Built-in model names
 
@@ -4385,7 +4496,7 @@ for demanding reasoning and long-horizon work,
 as Google's most advanced model for complex tasks. The
 [API ID](https://ai.google.dev/gemini-api/docs/models/gemini-3.1-pro-preview)
 is a preview: capability takes precedence over release stability; no requirement
-for a stable-only model has been established. This replaces the Flash default.
+for a stable-only model has been established.
 xAI identifies [Grok 4.7](https://docs.x.ai/developers/models) as its flagship.
 [Copilot's model catalog](https://docs.github.com/en/copilot/reference/ai-models/supported-models)
 lists GPT-6 Astra; availability still depends on account policy.

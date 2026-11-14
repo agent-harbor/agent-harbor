@@ -4,11 +4,11 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1 first (home-pc, sup-core): establish the baseline on current agents (build and run the ported crates' tests), re-derive every verification entry against targets that exist today, wire the launch capsule into the production launch paths, and reconcile the ledger with the NI-OD5 interrupted status. M1 gates M3-M11. Executor table and open items: Introduction, Executor table. The section 7.1 gaps close in M5, not M1.
-  :last_updated: 2026-11-12
+  :next_steps: M1 first (home-pc, sup-core): close the create-before-admit window of the REST first launch, write the four pending M1 verification entries and run the gates (Outstanding Tasks). M1 gates M3-M11. Executor table and open items: Introduction, Executor table. The section 7.1 gaps close in M5, not M1.
+  :last_updated: 2026-11-14
   :current_milestone: M1
   :manager: @supervision-mgr
-  :executive_summary: Product crate and ledger are ported and wired at library level but no production path uses them; M1 unaccepted, M2-M11 planned, 97 of 168 M1 verification entries pass on the current tree. Fleet execution is planned in the executor table.
+  :executive_summary: Product crate and ledger are ported and wired at library level but no production path uses them; M1 unaccepted, M2-M11 planned, 117 of 121 M1 verification entries pass on the current tree. Fleet execution is planned in the executor table.
   :END:
 
 * Introduction
@@ -83,17 +83,29 @@
     =ExecutorSessionAssignment=; =ah-activation-store= pins a
     =SessionObligation= live-reference kind; =ah-cli= maps it in the
     activation path; =ah-rest-server= checks the ledger tables at hosted boot.
-  - Not wired: no production launch path (=ah-cli/src/agent_launchers.rs=,
-    =ah-rest-server/src/executor.rs=) persists the launch capsule before spawn
-    or goes through the store's start fence; no crate depends on
-    =ah-session-supervision=; =ah-core= and =ah-proc-contain= carry no
-    supervision code; there is no coordinator service. M1's capsule
-    deliverable stays open for that reason.
-  - Verification: M1 has 168 entries; 97 are =passing= on the current tree
+  - Wired on 2026-11-13: the REST executor's first launch
+    (=ah-rest-server/src/executor/managed_launch.rs=, called from
+    =TaskExecutor::start_task_inner=) commits the redacted launch capsule,
+    pins the runtime payload, commits the allocation fence, attests an
+    independently re-prepared command, consumes the launch fence and only then
+    spawns, and publishes the Linux process identity. =ah-session-supervision=
+    now owns the redaction and identity helpers (specification section 3.1).
+  - Not wired: launches outside the daemon (=ah claude=, =ah agent start=,
+    =ah ask=, other direct =ah <agent>= launchers in
+    =ah-cli/src/agent_launchers.rs=, sandboxed launches, the hosted
+    PostgreSQL ledger path) are owned by M4 and M5/M11, not by M1; they stay
+    unmanaged or =legacy_unmanaged= and claim no ledger row until routed. The
+    dormant-resume launch is a recovery attempt owned by M5, and macOS and
+    Windows publish no process identity until M4m and M4w. =ah-core= and
+    =ah-proc-contain= carry only the spawn-observer seam, and there is no
+    coordinator service. M1's capsule deliverable covers the REST first
+    launch; its remaining work is the create-before-admit window (Outstanding
+    Tasks, queue item 1).
+  - Verification: M1 has 121 entries; 117 are =passing= on the current tree
     (each records the =just test-rust-package= or =just test-rust-package-focused=
-    command that ran it) and 71 are =pending=. 33 of the pending entries name
-    tests compiled only for Windows or non-Linux targets; 38 name tests that do
-    not exist in this tree.
+    command that ran it) and 4 are =pending= (Outstanding Tasks, queue item 2).
+    The Windows-only and non-Linux tests are listed under M4w, M4m and M7w; the
+    direct-launcher, shared-service and hosted tests under M4.
   - NI-OD5 (specification section 2.1): a lost execution is =interrupted=,
     a deliberate stop is =stopped=, and neither ends a session. The ledger already treats
     =interrupted= as terminal-and-dormant like =stopped=
@@ -162,7 +174,7 @@
 
   | Governing requirement | Implementation milestones |
   |-----------------------+---------------------------|
-  | Agent Session Supervision §1 SS-1 through SS-5 and §2 state model | M0, M1, M3, M4, M5, M6 |
+  | Agent Session Supervision §1 SS-1 through SS-6 and §2 state model | M0, M1, M3, M4, M5, M6 |
   | Agent Session Supervision §3 durable record | M1, M4, M6, M8 |
   | Agent Session Supervision §4 exclusive recovery | M4, M5, M6, M11 |
   | Agent Session Supervision §5 recovery input | M3, M5, M9, M10 |
@@ -458,11 +470,12 @@
 
 *** Deliverables
     - [x] Add one canonical =SessionObligation= persistence model with SQLite and PostgreSQL parity; store desired state, observed liveness, terminal proof/action, generation, epoch, attempt, lease, backoff, and blocked reason explicitly rather than replaying unrelated status strings.
-    - [ ] Persist the §3 redacted immutable launch capsule before spawn and pin its AH/agent/runtime activation payload for the entire open obligation, including periods without a process; store credential references and environment key names, never secret values.
+    - [ ] Persist the §3 redacted immutable launch capsule before spawn for the REST first launch (=TaskExecutor::start_task_inner=, the proof path) and pin its AH/agent/runtime activation payload for the entire open obligation, including periods without a process; store credential references and environment key names, never secret values. On Linux the launch publishes its process identity (§3.1 rule 5) and becomes =live=.
+    - [ ] Close the create-before-admit window, with a test: workspace provisioning currently precedes admission, so the capsule's working directory and branch id are known only afterwards and a crash in between leaves a branch no obligation names. Commit the obligation with its branch/resource intent and owner identity before provisioning (§3 write-ahead before allocation; SS-1) and bind the retention guard to the open obligation.
     - [x] Persist stable process/substrate identity: execution id, runner manifest, PID plus birth identity where applicable, Unix process group/cgroup or VM/container id, Windows creation time/Job Object identity, daemon boot id, and host boot id.
     - [x] Add write-ahead =planned → allocated → launching → live= start transitions and durable recovery-attempt/instruction records with idempotency keys; allocation, spawn, and acknowledgement failure leaves a reconcilable intent rather than a duplicate launch/message.
     - [x] Add compare-and-swap claim APIs and indexes for startup/periodic selection so local, fleet, and HA supervisors share one exclusivity contract, including completion-versus-recovery races.
-    - [x] Migrate existing sessions conservatively: terminal records remain terminal; non-terminal legacy rows are labelled =legacy_unmanaged= until identity/capability is proven and are never blindly respawned.
+    - [x] Migrate existing sessions conservatively: terminal records (=completed=, =failed=, =cancelled=, =finished=, =reclaimed=) remain terminal; every other legacy row, including the dormant =stopped= and =interrupted= (SS-6), is labelled =legacy_unmanaged= until identity/capability is proven and is never blindly respawned.
     - [x] Persist =SessionContinuationOperation=, authenticated initiator/approval, =TargetExecutionProfile= generation, content-addressed =AhrContinuationCheckpoint=, and source/target =ExecutorSessionAssignment= state with SQLite/PostgreSQL parity; atomically create every fork child/branch/resource intent before allocation and derive all effect ids from one root idempotency key.
 
 *** Verification
@@ -617,11 +630,6 @@
       description: Agent Session Supervision §3 payload retention; Staging commit and Drop both preserve a matching redirected child sentinel inside the owned temporary fixture and never publish it as a version.
       status: passing 2026-11-12; just test-rust-package-focused ah-activation-store -E 'test(test_activation_staging_redirect_preserves_foreign_commit_and_drop_targets)' (batch of 16 selected tests, all passed, exit 0)
 
-    - test_name: test_activation_cleanup_preserves_current_native_case_alias
-      file: crates/ah-activation-store/tests/m6_cleanup_gate.rs
-      description: Agent Session Supervision §3 payload retention; An actual Windows case alias of the current version resolves to the same native root and cleanup refuses without deleting its payload.
-      status: pending; the test is compiled only for a non-Linux target and was not run on this Linux host (the milestone requires os.linux); run it on that target before relying on it
-
     - test_name: test_session_supervision_effect_namespaces_isolate_tenants_and_sessions
       file: crates/ah-local-db/tests/support/effect_namespaces.rs
       description: Agent Session Supervision §3, §7.8, §11 and §12; real SQLite/PostgreSQL tenants sharing caller roots receive disjoint start, continuation, fork, assignment, resource and recovery-provider identities; same-tenant distinct sessions may share a start root, own replay is stable, changed bindings reject and cross-tenant reads deny. Provider callbacks inspect ledger-issued keys without claiming real third-party process delivery.
@@ -647,11 +655,6 @@
       description: Agent Session Supervision §11 and §12; real signed tenant transactions through SessionObligationStore::for_database use an actual non-owner/non-bypass request login for starts, nonempty continuation resources and recovery identities; require ledger-table FORCE RLS and database-level cross-tenant denial. Resource-table RLS posture is diagnostic only, not a false isolation claim.
       status: passing 2026-11-12; just test-rust-package-focused ah-rest-server -E 'test(test_session_supervision_effect_namespaces_signed_request_role_pg)' (batch of 8 selected tests, all passed, exit 0)
 
-    - test_name: test_current_additive_fingerprint_authenticates_contracted_supervision_shape
-      file: platform/crates/ah-migrate-hosted/tests/migration_pg.rs
-      description: Agent Session Supervision §3 and §12; real mandatory PostgreSQL migration authenticates the four supervision tables and immutable-capsule trigger function in the product additive catalog, not placeholder fixtures.
-      status: pending; no test named test_current_additive_fingerprint_authenticates_contracted_supervision_shape exists in this tree. Re-derive it against the production code that exists today, or drop it if that code does not exist
-
     - test_name: test_exact_worker_registry_and_default_acl_posture_pg
       file: platform/crates/ah-platform-api/tests/m0b_schema_security.rs
       description: Agent Session Supervision §3 tenant-security prerequisite; real separate platform workspace checks exact tenant/worker registries, forced-RLS policy/grant/default-ACL posture and scoped negative controls. Actual product-table coverage is additionally required in hosted_boot_pg.
@@ -661,11 +664,6 @@
       file: crates/ah-rest-server/tests/hosted_boot_pg.rs
       description: Agent Session Supervision §3 tenant-security prerequisite; authentic migrated product tables receive ENABLE/FORCE RLS, exact request/worker expressions and grants; actual restricted hosted serving distinguishes request and worker identities and performs cross-org work without owner credentials.
       status: passing 2026-11-12; just test-rust-package-focused ah-rest-server -E 'test(test_real_hosted_background_worker_is_distinct_fail_closed_and_cross_org)' (batch of 8 selected tests, all passed, exit 0)
-
-    - test_name: test_windows_classifier_retirement_retry_preserves_replaced_aliases
-      file: crates/ah-proc-contain/src/windows/session_classifier/tests/publication.rs
-      description: Agent Session Supervision §9.1 cleanup ownership; after a genuine sharing-denied retirement, replacement of either publication alias must preserve foreign bytes across retry. No execution is allocated; exact fixture cleanup precedes the final assertion.
-      status: pending; the test is compiled only for a non-Linux target and was not run on this Linux host (the milestone requires os.linux); run it on that target before relying on it
 
     - test_name: test_session_supervision_pin_lost_commit_ack_retains_durable_references
       file: crates/ah-local-db/tests/session_supervision_m1.rs
@@ -697,210 +695,10 @@
       description: Agent Session Supervision §3 and §14.11; Unix-only real filesystem regression squats a dangling symlink on the live-reference path so reference publication is refused, and proves no GC root was created and terminal release refuses until the alias is removed. It then pins successfully, substitutes a foreign symlink target, verifies terminal release preserves the entire reference batch, restores the owned link and releases exactly the owned resources.
       status: passing 2026-11-12; just test-rust-package ah-local-db (779/779 passed, exit 0)
 
-    - test_name: test_windows_classifier_partial_retirement_never_revisits_resolved_aliases
-      file: crates/ah-proc-contain/src/windows/session_classifier/tests/publication.rs
-      description: Agent Session Supervision §9.1 exact cleanup ownership; resolve an owned, absent or foreign final alias, encounter genuine staging-reader contention, then preserve the recreated final name on retry. Same-handle verification blocks actual rename/unlink attempts; a returned error after the last unlink releases the anchor on retry without revisiting either name.
-      status: pending; the test is compiled only for a non-Linux target and was not run on this Linux host (the milestone requires os.linux); run it on that target before relying on it
-
-    - test_name: test_windows_classifier_retirement_rejects_reparse_and_retains_uncertain_aliases
-      file: crates/ah-proc-contain/src/windows/session_classifier/tests/publication.rs
-      description: Agent Session Supervision §9.1 both publication aliases; genuine locked foreign replacements retain retry state, and real reparse replacements are identified as named objects rather than followed to the original file. Foreign bytes/dangling links survive while owned aliases retire; exact fixture work root becomes absent.
-      status: pending; the test is compiled only for a non-Linux target and was not run on this Linux host (the milestone requires os.linux); run it on that target before relying on it
-
-    - test_name: test_windows_classifier_initial_publication_is_invisible_until_complete
-      file: crates/ah-proc-contain/src/windows/session_classifier/tests/publication.rs
-      description: Agent Session Supervision §9.1 complete base publication before allocation; concurrent production readers at four barriers, staging exclusion, both alias protections and ancestor rename denial.
-      status: pending; the test is compiled only for a non-Linux target and was not run on this Linux host (the milestone requires os.linux); run it on that target before relying on it
-
-    - test_name: test_windows_classifier_witness_publication_is_immutable_and_retryable
-      file: crates/ah-proc-contain/src/windows/session_classifier/tests/publication.rs
-      description: Agent Session Supervision §9.1 immutable protected base, actual durable/effective witness before resume, one-time update, real reader-denied cleanup and exact owner retirement/retry.
-      status: pending; the test is compiled only for a non-Linux target and was not run on this Linux host (the milestone requires os.linux); run it on that target before relying on it
-
-    - test_name: test_windows_classifier_companion_uncertainty_and_legacy_records
-      file: crates/ah-proc-contain/src/windows/session_classifier/tests/publication.rs
-      description: Agent Session Supervision §9.1 malformed, unreadable, mismatched and conflicting companion records fail closed; embedded v1 remains readable and enumerate-versus-retirement NotFound remains uncertainty.
-      status: pending; the test is compiled only for a non-Linux target and was not run on this Linux host (the milestone requires os.linux); run it on that target before relying on it
-
-    - test_name: test_windows_classifier_publication_crash_keeps_committed_records_complete
-      file: crates/ah-proc-contain/src/windows/session_classifier/tests/publication.rs
-      description: Agent Session Supervision §9.1 eight real contained publisher-crash barriers; initial has no allocation, witness root signals and query Job empties before enclosing fallback, committed records stay complete and exact fixture roots become absent.
-      status: pending; the test is compiled only for a non-Linux target and was not run on this Linux host (the milestone requires os.linux); run it on that target before relying on it
-
-    - test_name: test_windows_classifier_publication_errors_never_release_execution_or_foreign_files
-      file: crates/ah-proc-contain/src/windows/session_classifier/tests/publication.rs
-      description: Agent Session Supervision §9.1 sixteen returned-error/disappearance/replacement cells prevent allocation/resume, preserve foreign or uncertain state and retire exact ownership; real unprivileged reparse replacement distinguishes followed from named identity.
-      status: pending; the test is compiled only for a non-Linux target and was not run on this Linux host (the milestone requires os.linux); run it on that target before relying on it
-
-    - test_name: test_windows_private_scope_complete_coverage_is_fail_closed
-      file: crates/ah-proc-contain/src/windows/session_classifier.rs
-      description: Agent Session Supervision §9.1 native checkpoint lint correction reuses already-checked path coverage; empty, wholly missing and partial coverage cannot select a scope, while complete coverage retains every depth and its minimum. Existing real nested-scope tests remain mandatory.
-      status: pending; the test is compiled only for a non-Linux target and was not run on this Linux host (the milestone requires os.linux); run it on that target before relying on it
-
-    - test_name: test_windows_test_diagnostics_preserve_output_and_handle_broken_streams
-      file: crates/ah-proc-contain/src/windows.rs
-      description: Logging Guidelines test-diagnostic exception and Agent Session Supervision §9.1; exact diagnostic messages/path/size survive normal output and nonpanicking console fallback, write and flush errors are explicit, and both broken streams return an error without obscuring existing durable test logs.
-      status: pending; the test is compiled only for a non-Linux target and was not run on this Linux host (the milestone requires os.linux); run it on that target before relying on it
-
-    - test_name: test_private_workload_absent_stdio_never_borrows_invalid_handle
-      file: crates/ah-cli/src/private_workload.rs
-      description: Agent Session Supervision §9.1 owner stdio conversion classifies NULL/INVALID_HANDLE_VALUE before BorrowedHandle construction and maps absent streams to NUL; a real file duplicate is separately owned and noninheritable. Lower conversion seam, not an actual detached-console CLI test.
-      status: pending; the test is compiled only for a non-Linux target and was not run on this Linux host (the milestone requires os.linux); run it on that target before relying on it
-
-    - test_name: test_private_workload_cancellation_and_signal_error_retire_atomic_owner
-      file: crates/ah-cli/src/private_workload.rs
-      description: Agent Session Supervision §9.1 real atomic owner with injected ready cancellation/source-error futures preserves130/original IO failure and observes exact root signal before fallback; normal Tokio runtime shutdown joins. This is lower wait-boundary cancellation, not actual Windows console Ctrl-C delivery.
-      status: pending; the test is compiled only for a non-Linux target and was not run on this Linux host (the milestone requires os.linux); run it on that target before relying on it
-
-    - test_name: test_private_workload_retirement_error_keeps_outcome_and_exact_retry
-      file: crates/ah-cli/src/private_workload.rs
-      description: Agent Session Supervision §9.1 actual initial ZERO confirmation and second ZERO retry retain the typed error and exact owner and the original 0/37/130/wait-error outcomes; the same root is sampled live before confirmation and signalled after the successful retry, before fallback. Both timeout kinds are covered.
-      status: pending; the test is compiled only for a non-Linux target and was not run on this Linux host (the milestone requires os.linux); run it on that target before relying on it
-
-    - test_name: test_private_workload_dispatch_retry_does_not_change_ordinary_outcomes
-      file: crates/ah-cli/src/main.rs
-      description: Agent Session Supervision §9.1 executable-only private outcome retry preserves full-width/cancel/error values and cannot expose success when cleanup is unconfirmed; ordinary success and original OS error bypass private cleanup entirely.
-      status: pending; the test is compiled only for a non-Linux target and was not run on this Linux host (the milestone requires os.linux); run it on that target before relying on it
-
-    - test_name: test_windows_command_spawn_error_reporting_is_bounded_while_retirement_busy
-      file: crates/ah-proc-contain/src/windows.rs
-      description: Agent Session Supervision §9.1 bounded startup-retirement error formatting uses conservative try_lock rather than waiting indefinitely. Real held lock and worker-ready handshake precede bounded observation; lock release, worker join, exact root signal and empty Job precede every assertion.
-      status: pending; the test is compiled only for a non-Linux target and was not run on this Linux host (the milestone requires os.linux); run it on that target before relying on it
-
-    - test_name: test_windows_spawn_error_keeps_classifier_cleanup_pending_after_process_retirement
-      file: crates/ah-proc-contain/src/windows/session_classifier.rs
-      description: Agent Session Supervision §9.1 real exact-file sharing denial returns OS32 after physical root signal/empty Job while publication and namespace pins remain. Diagnostic stays pending=true until blocker release and successful exact retry removes the record, then pending=false; original startup failure is retained.
-      status: pending; the test is compiled only for a non-Linux target and was not run on this Linux host (the milestone requires os.linux); run it on that target before relying on it
-
-    - test_name: test_windows_workload_atomic_launch_preserves_argv_env_cwd_stdio
-      file: crates/ah-proc-contain/src/windows/atomic_launch/tests.rs
-      description: Agent Session Supervision §9.1 native creation preserves exact argv/cwd/stdio and inherited/replaced/cleared environment, ordinal Unicode keys and hidden drive entries. each invalid recipe asserts exact InvalidInput/message/no OS cause and unreached per-command prepublication observer through the public entrypoint, with reached positive inherit/replace controls. dedicated-spawner qualification and legacy caller gaps remain.
-      status: pending; the test is compiled only for a non-Linux target and was not run on this Linux host (the milestone requires os.linux); run it on that target before relying on it
-
-    - test_name: test_windows_workload_atomic_launch_owned_before_first_instruction
-      file: crates/ah-proc-contain/src/windows/atomic_launch/tests.rs
-      description: Agent Session Supervision §9.1 ordered creation-time Jobs and exact suspended root publication precede native work; actual classifier/ancestor administrative handles are noninheritable, unrelated inherited-writer denial uses real EOF while child live, and two native launches overlap after both duplicate sets exist before CreateProcess. No production dotdot relaxation or canonical-wrapper acceptance.
-      status: pending; the test is compiled only for a non-Linux target and was not run on this Linux host (the milestone requires os.linux); run it on that target before relying on it
-
-    - test_name: test_windows_workload_atomic_launch_failure_retains_cleanup
-      file: crates/ah-proc-contain/src/windows/atomic_launch/tests.rs
-      description: Agent Session Supervision §9.1 failures retain original cause and exact cleanup authority, joined EOF and empty Job. adds real primary-thread ResumeThread count0 after explicit flushed leaf readiness, exact Other/message/no OS cause, live error-owner retention and retirement/empty Job/EOF join with one tail. all three injected boundaries, invalid-PE native control, exact prepublication administrative-stdio denial and reader-error join remain.
-      status: pending; the test is compiled only for a non-Linux target and was not run on this Linux host (the milestone requires os.linux); run it on that target before relying on it
-
-    - test_name: test_windows_workload_atomic_launch_spawner_crash_boundaries
-      file: crates/ah-proc-contain/src/windows/atomic_launch/tests.rs
-      description: Agent Session Supervision §9.1 exact spawner hard death at all four original barriers; query-only classifier cannot pin anonymous ancestor. live sentinel is an exact outer-Job member and inner-classifier nonmember before action and still live after inner root/descendant signals, classifier empty and tested EOF/readjoin, before outer fallback. Explicit exact outer retirement then signals sentinel, empties Jobs and joins its separate allowlisted pipe. Not canonical-wrapper/shared-service or legacy migration acceptance.
-      status: pending; the test is compiled only for a non-Linux target and was not run on this Linux host (the milestone requires os.linux); run it on that target before relying on it
-
-    - test_name: test_windows_workload_atomic_launch_descendants_retire_after_root_exit
-      file: crates/ah-proc-contain/src/windows/atomic_launch/tests.rs
-      description: Agent Session Supervision §9.1 parent retains live root/descendant before releasing normal root exit; descendant holds real output pipe until exact Job retirement and joined EOF. leaf tail flush precedes readiness.
-      status: pending; the test is compiled only for a non-Linux target and was not run on this Linux host (the milestone requires os.linux); run it on that target before relying on it
-
-    - test_name: test_windows_job_query_exact_growth_boundaries
-      file: crates/ah-proc-contain/src/windows.rs
-      description: Agent Session Supervision §9.1 containment queries return exactly9/17 explicitly retained suspended members across flexible-array growth boundaries; both cells prove exact-handle retirement before asserting query results. Query-only proof, not atomic process allocation or service-lifetime evidence.
-      status: pending; the test is compiled only for a non-Linux target and was not run on this Linux host (the milestone requires os.linux); run it on that target before relying on it
-
-    - test_name: test_session_preparation_fixed_daemon_recipe_pins_pid_and_control
-      file: crates/ah-cli/src/rest_cli.rs
-      description: Agent Session Supervision §9.1 fixed local-daemon recipe retains exact selected PID/control identity for absent direct-preparation, already-qualified owner and conflicting environments, including Windows key case and verbatim/raw IPC spellings. Fresh actual integration remains a separate requirement.
-      status: pending; no test named test_session_preparation_fixed_daemon_recipe_pins_pid_and_control exists in this tree. Re-derive it against the production code that exists today, or drop it if that code does not exist
-
-    - test_name: test_scoped_service_endpoints_preserve_complete_control_identity
-      file: crates/ah-server/src/paths.rs
-      description: Platform-neutral mapping preserves the complete control identity for ACP and recorder endpoints, including two controls in one parent and raw Windows pipe spellings. The legacy default resolver is unchanged.
-      status: pending; no test named test_scoped_service_endpoints_preserve_complete_control_identity exists in this tree. Re-derive it against the production code that exists today, or drop it if that code does not exist
-
-    - test_name: test_scoped_recording_connection_uses_raw_pipe_peer_and_rejects_bad_discovery
-      file: crates/ah-server/src/recorder.rs
-      description: Exact self-exec private owner runs the same-process raw-pipe component, verifies the actual raw-pipe stream, rejects mismatched expected peer/control identity and malformed publication, and confirms child Job retirement before state cleanup. Three deterministic cleanup-policy cases preserve discovery on unconfirmed spawn/explicit/fallback retirement. Linked parent/child logs remain durable. This is not real-daemon, foreign-peer-process or vendor-agent integration proof.
-      status: pending; no test named test_scoped_recording_connection_uses_raw_pipe_peer_and_rejects_bad_discovery exists in this tree. Re-derive it against the production code that exists today, or drop it if that code does not exist
-
-    - test_name: test_recording_reporting_targets_preserve_protocol_and_discovery_policy
-      file: crates/ah-cli/src/agent_launchers.rs
-      description: Convenience full recording requests library-only daemon reporting without legacy framing; direct explicit dashboard overrides, no-monitoring, and implicit passthrough local-only behavior remain distinct without eagerly probing malformed discovery.
-      status: pending; no test named test_recording_reporting_targets_preserve_protocol_and_discovery_policy exists in this tree. Re-derive it against the production code that exists today, or drop it if that code does not exist
-
     - test_name: test_daemon_spawn_args_launch_unified_daemon_child
       file: crates/ah-tui/src/record.rs
       description: The production cold-recorder recipe selects the exact control-derived ACP and task-manager endpoints while preserving unified daemon, PID, log, and ephemeral REST arguments. This is recipe/component evidence, not actual daemon lifetime proof.
       status: passing 2026-11-12; just test-rust-package-focused ah-tui -E 'test(test_daemon_spawn_args_launch_unified_daemon_child)' (batch of 1 selected tests, all passed, exit 0)
-
-    - test_name: test_real_core_preparation_preserves_services_after_normal_and_cancelled_sessions
-      description: Agent Session Supervision §9.1 and Agent Recorder §8.1: the actual core fixed preparation, recorder and real Claude ACP, with only the LLM mocked, leave the preparation's services running after a normal and after a cancelled session.
-      status: pending; no test named test_real_core_preparation_preserves_services_after_normal_and_cancelled_sessions exists in this tree. Re-derive it against the production code that exists today, or drop it if that code does not exist
-
-    - test_name: test_real_core_explicit_key_preserves_services_after_normal_and_cancelled_sessions
-      description: Retains the original actual core/Claude explicit one-off API-key expected-success lifecycle after factoring it from the environment-key ownership cell. No ignored/expected-error conversion or fabricated reference; policy and implementation remain open, and full acceptance must include this variant.
-      status: pending; no test named test_real_core_explicit_key_preserves_services_after_normal_and_cancelled_sessions exists in this tree. Re-derive it against the production code that exists today, or drop it if that code does not exist
-
-    - test_name: test_acp_child_retirement_joins_inherited_writer_after_launcher_exit
-      description: Windows component regression through actual ACP spawn_and_initialize. Live-root EOF retires both retained handles, read-error publishes Failed and retains exact error across joined retry, and every role returns naturally before outer fallback. Protocol fixture only, not real-vendor or crash-atomic allocation proof.
-      status: pending; no test named test_acp_child_retirement_joins_inherited_writer_after_launcher_exit exists in this tree. Re-derive it against the production code that exists today, or drop it if that code does not exist
-
-    - test_name: test_acp_observation_source_provenance_before_rewrite
-      file: crates/ah-agents/src/acp_session.rs
-      description: Agent Recorder §8.1 actual process_agent_line_static boundary validates native/same-ID/foreign/forged-local/malformed source before allowlist mutation, derived tools, backlog and passthrough rewriting; serde replay cannot reconstruct skipped provenance. Direct source-line test, not bounded stream-framing or real-peer cleanup proof.
-      status: pending; no test named test_acp_observation_source_provenance_before_rewrite exists in this tree. Re-derive it against the production code that exists today, or drop it if that code does not exist
-
-    - test_name: test_acp_observation_prompt_response_identity_preserves_json_type
-      file: crates/ah-agents/src/acp_session.rs
-      description: Agent Recorder §8.1 and JSON-RPC response identity. Actual producer rejects both numeric3/string3 mismatch directions without consuming the matching pending request or admitting a turn boundary; matching numeric and shared-string responses succeed once. Shared wire routing has its separate actual peer test.
-      status: pending; no test named test_acp_observation_prompt_response_identity_preserves_json_type exists in this tree. Re-derive it against the production code that exists today, or drop it if that code does not exist
-
-    - test_name: test_acp_observation_standalone_negotiated_identity
-      file: crates/ah-agents/src/acp_session.rs
-      description: Agent Recorder §8.1 Windows actual standalone start negotiates same-ID and rejects empty/missing/nonstring/oversized identities before initial prompt. Owned protocol peer requests are parsed for exact method/params; retained live image/handle is observed signalled before harness cleanup. Five controlled-peer cells, not real-vendor, whole-tree/reader joining or crash-atomic proof.
-      status: pending; no test named test_acp_observation_standalone_negotiated_identity exists in this tree. Re-derive it against the production code that exists today, or drop it if that code does not exist
-
-    - test_name: test_acp_observation_binding_cancellation_and_collisions
-      description: Agent Recorder §8.1 exact UUID/generation reservation guards preserve reused local and sibling aliases, reject collisions/bounds/poisoned completion and clean only owned state on cancellation. This registry proof does not establish legacy asynchronous active-count ownership or shared-reader retirement.
-      status: pending; no test named test_acp_observation_binding_cancellation_and_collisions exists in this tree. Re-derive it against the production code that exists today, or drop it if that code does not exist
-
-    - test_name: test_acp_observation_shared_negotiated_routing
-      file: crates/ah-agents/src/acp_pool.rs
-      description: Agent Recorder §8.1 paired actual shared protocol sessions use distinct correlated session/new UUIDs, distinct and same-ID negotiation, alias collision denial, old stop/Drop after reuse, exact original/native/local updates and shared-string PromptResponse routing for both current sessions. Process/router retirement precedes failure propagation; per-session reader joins and full-channel progress remain separate open duties.
-      status: pending; no test named test_acp_observation_shared_negotiated_routing exists in this tree. Re-derive it against the production code that exists today, or drop it if that code does not exist
-
-    - test_name: test_acp_observation_pending_enrichment_rejects_conflicting_state
-      description: Agent Recorder §8.1 permits only inspected Claude ACP0.16.2 empty-Pending enrichment, rejecting populated-input/executing/terminal/kind/meta/location/content conflicts before IPC or state/sequence mutation and enforcing native-ID bounds. positive enrichment is exercised through actual IPC/canonical consumers and the real-core fixture. Technical tool-name/native-resume mapping is not covered.
-      status: pending; no test named test_acp_observation_pending_enrichment_rejects_conflicting_state exists in this tree. Re-derive it against the production code that exists today, or drop it if that code does not exist
-
-    - test_name: test_acp_observation_converter_rejects_incomplete_or_conflicting_tools
-      file: crates/ah-cli/src/session_file_cmd.rs
-      description: Agent Recorder §8.1 common converter rejects unresolved/orphan/mismatched/conflicting tools and malformed/unknown-version update markers, leaves exact source AHR bytes intact and creates no misleading native output. Interrupted-tool continuation policy remains separate.
-      status: pending; no test named test_acp_observation_converter_rejects_incomplete_or_conflicting_tools exists in this tree. Re-derive it against the production code that exists today, or drop it if that code does not exist
-
-    - test_name: test_acp_observation_ipc_canonical_consumers
-      file: crates/ah-cli/src/session_file_cmd.rs
-      description: Agent Recorder §8.1 actual bounded IPC to AHR, CLI conversion, REST reader and native export. Component conversion is not whole real-core acceptance. Technical tool identity and vendor-accepted continuation remain separately unverified.
-      status: pending; no test named test_acp_observation_ipc_canonical_consumers exists in this tree. Re-derive it against the production code that exists today, or drop it if that code does not exist
-
-    - test_name: test_durable_snapshot_ack_preserves_fusion_counterparts
-      file: crates/ah-recorder/src/pty.rs
-      description: Agent Recorder §8 real-file active-fusion snapshot receipt preserves pending counterparts and hooks-available behavior without flushing unrelated fusion events. This does not close mixed-producer identity or new-name/ancestor publication durability; append/file sync tests are not power-loss/reboot proof.
-      status: pending; no test named test_durable_snapshot_ack_preserves_fusion_counterparts exists in this tree. Re-derive it against the production code that exists today, or drop it if that code does not exist
-
-    - test_name: test_acp_observation_partial_writer_failure_is_sticky_across_all_producers
-      file: crates/ah-recorder/src/writer.rs
-      description: Agent Recorder §8.1 one-shot partial header/payload faults write exact real owned file prefixes, then poison all producers, finalize and Drop with the same full error and no additional bytes despite restored sink writability. Not a reboot or directory-publication test.
-      status: pending; no test named test_acp_observation_partial_writer_failure_is_sticky_across_all_producers exists in this tree. Re-derive it against the production code that exists today, or drop it if that code does not exist
-
-    - test_name: test_acp_observation_mixed_producers_preserve_unique_event_identity
-      file: crates/ah-recorder/src/pty.rs
-      description: Required follow-up, not implemented or executed. Recorder command events, native EventFusionBuffer and link spans currently use independent counters; a prompt can receive index1 before a durable snapshot reserves index1 for a later fused tool. Require actual common-file observation/snapshot/late-tool/link evidence and one collision-free recorder-owned allocator. Reconcile AHR-Event-Fusion.md lazy snapshot and session ordering with the explicit durable IPC receipt exception without weakening unrelated pending-event order. Generic ACP without a native watcher does not exercise mixed fusion and cannot close this requirement.
-      status: pending; no test named test_acp_observation_mixed_producers_preserve_unique_event_identity exists in this tree. Re-derive it against the production code that exists today, or drop it if that code does not exist
-
-    - test_name: test_acp_observation_ipc_bounds_and_joined_queue_drain
-      file: crates/ah-recorder/src/ipc.rs
-      description: Agent Recorder §8.1 bounded actual IPC, admitted-command receipt timeout, exact accepted-queue drain, sticky shutdown error and joined endpoint retirement. Unix filesystem unlink assertions remain platform-specific.
-      status: pending; no test named test_acp_observation_ipc_bounds_and_joined_queue_drain exists in this tree. Re-derive it against the production code that exists today, or drop it if that code does not exist
-
-    - test_name: test_windows_command_job_request_does_not_depend_on_retirement_proof
-      file: crates/ah-proc-contain/src/windows.rs
-      description: Independent immutable request capability remains usable with held/poisoned confirmation lock; injected capture/wait failures remain unconfirmed until explicit retry. Published assignment state restricts root fallback to unassigned failures.
-      status: pending; the test is compiled only for a non-Linux target and was not run on this Linux host (the milestone requires os.linux); run it on that target before relying on it
 
     - test_name: test_strict_file_policy_rejects_invalid_layers_without_exposing_values
       file: crates/config-core/src/lib.rs
@@ -912,23 +710,10 @@
       description: Actual spawn_and_initialize child reports its inherited/explicit Windows-case-variant environment and exits through its exact Child handle before assertions. Component proof only; real vendor integration remains required.
       status: passing 2026-11-12; just test-rust-package-focused ah-agents -E 'test(test_acp_vendor_spawn_removes_inherited_and_explicit_control_environment)' (batch of 10 selected tests, all passed, exit 0)
 
-    - test_name: test_session_preparation_acp_client_vendor_scopes_and_prevalidation
-      description: Shared actual command resolver distinguishes outer/client/vendor scopes and cwd, prevalidates derived config and semantic URL before the service loop, restores process context, preserves explicit remote precedence and emits only non-secret target bindings.
-      status: pending; no test named test_session_preparation_acp_client_vendor_scopes_and_prevalidation exists in this tree. Re-derive it against the production code that exists today, or drop it if that code does not exist
-
-    - test_name: test_real_preparation_failure_survives_observation_and_cleanup_join
-      description: Real fixed AH helper rejects an exact child AH_BIN runtime-binding mismatch before agent execution; fresh clone observation and cleanup preserve the exact original outcome without repolling a completed Shared future. The unexecuted invalid-TOML premise was discarded because existing configuration loading ignores malformed layers.
-      status: pending; no test named test_real_preparation_failure_survives_observation_and_cleanup_join exists in this tree. Re-derive it against the production code that exists today, or drop it if that code does not exist
-
     - test_name: test_sqlite_native_relative_special_names_remain_filenames
       file: crates/ah-local-db/src/connection.rs
       description: Pure filename/options/memory/lock identity regression qualifies native SQLite-special basenames rather than interpreting them as memory or file URIs. Windows parsing evidence is not Unix literal-file persistence evidence.
       status: passing 2026-11-12; just test-rust-package ah-local-db (779/779 passed, exit 0)
-
-    - test_name: test_sqlite_canonical_filename_url_keeps_lock_and_runtime_identity
-      file: crates/ah-local-db/src/connection.rs
-      description: Preserves the exact Win32 canonical native filename across typed serialization, migration lock selection and SQLx runtime parsing; includes literal percent/hash/space characters. higher daemon/CLI startup remains separate.
-      status: pending; the test is compiled only for a non-Linux target and was not run on this Linux host (the milestone requires os.linux); run it on that target before relying on it
 
     - test_name: test_sqlite_uri_memory_queries_and_encoded_names_agree
       file: crates/ah-local-db/src/connection.rs
@@ -965,6 +750,31 @@
       description: Migration classifies legacy terminal and non-terminal sessions without launching a replacement for a record that lacks durable identity or recovery capability.
       status: passing 2026-11-12; just test-rust-package ah-local-db (779/779 passed, exit 0)
 
+    - test_name: test_session_supervision_lost_execution_legacy_classification_never_closes
+      file: crates/ah-local-db/tests/session_supervision_m1.rs
+      description: Agent Session Supervision SS-6 and §2.1 (NI-OD5); on real SQLite and PostgreSQL the legacy classifier labels a =stopped= or =interrupted= session =legacy_unmanaged= with no terminal evidence, unclaimable and never an automatic recovery candidate, while =completed=, =failed=, =cancelled=, =finished= and =reclaimed= stay =legacy_terminal=. RED before the fix: the classifier closed both dormant statuses.
+      status: passing 2026-11-13; just test-rust-package ah-local-db (796/796 passed, exit 0)
+
+    - test_name: test_session_supervision_lost_execution_never_closes_obligation
+      file: crates/ah-local-db/tests/session_supervision_m1.rs
+      description: Agent Session Supervision SS-2, SS-6 and §2.1 (NI-OD5); on real SQLite and PostgreSQL with a real activation store, each lost cause (signal crash, non-zero exit no stop explains, vanished recorder, launch that lost its terminal, reboot or logout SIGTERM, daemon restart and host reboot that left the row running) leaves the session =interrupted= and a deliberate stop (including a non-zero exit with a =stopping= stop record) leaves it =stopped=, and in every case the obligation row is unchanged, open, still pinned, unreleasable, and for a lost execution still listed and claimable.
+      status: passing 2026-11-13; just test-rust-package ah-local-db (796/796 passed, exit 0)
+
+    - test_name: test_session_supervision_lost_execution_racing_completion_proof
+      file: crates/ah-local-db/tests/session_supervision_m1.rs
+      description: Agent Session Supervision SS-2, SS-6 and §8; after a lost execution a late proof for the superseded epoch is refused, evidence missing any §8 fact cannot be formed, only the current-epoch proof closes the obligation and then releases the pins, and a concurrent claim and proof resolve to exactly one winner with the obligation closed exactly when the proof won.
+      status: passing 2026-11-13; just test-rust-package ah-local-db (796/796 passed, exit 0)
+
+    - test_name: test_ss6_a_stopped_or_interrupted_session_still_pins_its_starting_point
+      file: crates/ah-local-db/src/models.rs
+      description: Agent Session Supervision SS-6 and §2.1; the in-use predicates for a starting point and an image artifact count a =stopped= or =interrupted= session as holding them and still do not count =completed=, =failed=, =cancelled= or =reclaimed=. RED before the fix: both dormant statuses were missing from the lists.
+      status: passing 2026-11-13; just test-rust-package ah-local-db (796/796 passed, exit 0)
+
+    - test_name: test_ss6_a_stopped_or_interrupted_session_refuses_the_tombstone_claims
+      file: crates/ah-local-db/src/models.rs
+      description: Agent Session Supervision SS-6 and §2.1; the garbage-collection tombstone claim and the ZFS closure deletion claim refuse a starting point a =stopped= or =interrupted= session holds, leave it active, and take it once the session ends with an outcome. RED before the fix; the ZFS leg falsified separately by reverting only its status list.
+      status: passing 2026-11-13; just test-rust-package ah-local-db (796/796 passed, exit 0)
+
     - test_name: test_session_supervision_continuation_store_round_trip
       file: crates/ah-local-db/tests/session_supervision_m1.rs
       description: SQLite and PostgreSQL round-trip initiator/approval, operation state, target profile, checkpoint, parent/child provenance, and source/target assignments without storing credentials or capability tokens.
@@ -985,30 +795,15 @@
       description: Actual old-format SQLite and PostgreSQL rows restore nonempty model strings as explicit selections, new writes are tagged, and malformed or ambiguous model payloads fail closed without deleting obligations (§3).
       status: passing 2026-11-12; just test-rust-package ah-local-db (779/779 passed, exit 0)
 
-    - test_name: test_direct_agent_model_selection_preserves_agent_specific_precedence
-      file: crates/ah-cli/src/agent/start.rs
-      description: The shared direct-launch/config resolver preserves generic versus agent-specific model precedence and does not infer a model from another agent's override (§3).
-      status: pending; no test named test_direct_agent_model_selection_preserves_agent_specific_precedence exists in this tree. Re-derive it against the production code that exists today, or drop it if that code does not exist
-
-    - test_name: test_agent_start_does_not_invent_default_models
-      file: crates/ah-cli/src/agent/start.rs
-      description: Both the real CLI config builder and durable admission preserve vendor-native model omission instead of injecting an AH-selected model (§3).
-      status: pending; no test named test_agent_start_does_not_invent_default_models exists in this tree. Re-derive it against the production code that exists today, or drop it if that code does not exist
+    - test_name: test_session_supervision_rest_launch_does_not_invent_default_models
+      file: crates/ah-rest-server/src/executor/tests/managed_launch.rs
+      description: Agent Session Supervision §3; real TaskExecutor::start_task over SQLite: a REST launch that names no model records =LaunchModelSelection::AgentDefault= in the capsule and the independently re-prepared command carries no AH-selected model, while a named model is recorded verbatim and reaches the command unchanged.
+      status: pending
 
     - test_name: test_codex_basic_launcher
       file: tests/e2e-tests/launcher-commands/tests/launcher_basic.rs
       description: A real direct Codex launch without a model override reaches the mocked LLM API and performs the scenario's filesystem work; only the LLM API is mocked (§1, §3, §13).
       status: passing 2026-11-12; just test-rust-package-focused launcher-commands-e2e -E 'test(test_codex_basic_launcher)' (batch of 3 selected tests, all passed, exit 0)
-
-    - test_name: test_proxy_request_evidence_survives_failed_workspace
-      file: tests/e2e-tests/launcher-commands/tests/launcher_basic.rs
-      description: A real LLM proxy archives the actual HTTP request outside the disposable workspace; an intentional artifact failure removes the workspace while leaving inspectable request evidence and post-port-announcement stdout, without tracing pipe errors (§13).
-      status: pending; no test named test_proxy_request_evidence_survives_failed_workspace exists in this tree. Re-derive it against the production code that exists today, or drop it if that code does not exist
-
-    - test_name: test_proxy_startup_failure_retains_diagnostics
-      file: tests/e2e-tests/launcher-commands/tests/launcher_basic.rs
-      description: A real LLM proxy rejects an invalid scenario before port announcement; bounded cleanup retains both stdout and stderr and returns evidence paths after the temporary workspace is removed (§13).
-      status: pending; no test named test_proxy_startup_failure_retains_diagnostics exists in this tree. Re-derive it against the production code that exists today, or drop it if that code does not exist
 
     - test_name: test_declared_tools_parses_codex_nested_javascript_tool_declarations
       file: crates/llm-api-proxy/src/scenario/tool_profiles.rs
@@ -1045,45 +840,10 @@
       description: Shared parser and serde reject unknown reference versions/agents, traversal, noncanonical spelling, extra components and oversized secret-bearing input without echoing it (§3, §11).
       status: passing 2026-11-12; just test-rust-package-focused ah-credentials -E 'test(test_account_credential_reference_rejects_noncanonical_or_untrusted_identity)' (batch of 3 selected tests, all passed, exit 0)
 
-    - test_name: test_direct_agent_frozen_account_failure_preserves_obligation
-      file: crates/ah-cli/src/agent/start.rs
-      description: Production admission and preparation pin an initially implicit account; loss of all selected material cannot use an ambient key, and missing/recreated accounts leave the reopened obligation unchanged, progressing and unallocated (§1, §3).
-      status: pending; no test named test_direct_agent_frozen_account_failure_preserves_obligation exists in this tree. Re-derive it against the production code that exists today, or drop it if that code does not exist
-
-    - test_name: test_admitted_account_projection_rejects_replacement_after_pin
-      file: crates/ah-cli/src/agent/start.rs
-      description: Actual config preparation after one admission/pin rejects a well-formed recreated account and a same-creation encryption change without native/payload/obligation writes; restoring the admitted creation permits native refresh and re-import (§3, SS-3, SS-4). This is boundary validation, not concurrent cross-file transaction proof.
-      status: pending; no test named test_admitted_account_projection_rejects_replacement_after_pin exists in this tree. Re-derive it against the production code that exists today, or drop it if that code does not exist
-
-    - test_name: test_admitted_proxy_primary_rejects_replacement_after_pin
-      file: crates/ah-cli/src/agent/start.rs
-      description: Actual proxy-primary material preparation enforces the admitted creation after pinning, returns typed Locked for a newly encrypted account, and preserves same-account native refresh plus the reopened obligation (§3, SS-3, SS-4). Real HTTP credential use and runtime switching remain separate gates.
-      status: pending; no test named test_admitted_proxy_primary_rejects_replacement_after_pin exists in this tree. Re-derive it against the production code that exists today, or drop it if that code does not exist
-
     - test_name: test_explicit_account_registry_error_cannot_fall_back
       file: crates/ah-cli/src/agent/account_resolution.rs
       description: The same real registry fixture resolves an explicit account before corruption; unreadable/corrupt registry rejects explicit selection, preserves implicit initial fallback, and leaks no source through errors or captured DEBUG tracing (§3, §11).
       status: passing 2026-11-12; just test-rust-package-focused ah-cli -E 'test(test_explicit_account_registry_error_cannot_fall_back)' (batch of 2 selected tests, all passed, exit 0)
-
-    - test_name: test_host_home_admission_ignores_implicit_account_without_projecting_it
-      file: crates/ah-cli/src/agent/start.rs
-      description: Real implicit resolution/admission/preparation leaves host credentials untouched, records no unused account reference or fictitious owner, and still rejects an explicit stored account in host-home mode; isolated admitted selections remain frozen (§3, SS-4).
-      status: pending; no test named test_host_home_admission_ignores_implicit_account_without_projecting_it exists in this tree. Re-derive it against the production code that exists today, or drop it if that code does not exist
-
-    - test_name: test_explicit_account_recorder_preflight_uses_selected_store_without_unlock
-      file: crates/ah-cli/src/agent/start.rs
-      description: Recorder preflight uses the child's actual authorized credential store despite a different --cwd, accepts encrypted metadata without reading/unlocking its payload, rejects an invalid explicit registry, and never runs implicit selection or allocates a session (§1, §3).
-      status: pending; no test named test_explicit_account_recorder_preflight_uses_selected_store_without_unlock exists in this tree. Re-derive it against the production code that exists today, or drop it if that code does not exist
-
-    - test_name: test_codex_account_launcher_persists_resolvable_reference_without_owner
-      file: tests/e2e-tests/launcher-commands/tests/launcher_basic.rs
-      description: After the production default resolver chooses the explicitly newer competing account from the saved store with no requested account or hint, real recorded Codex launched with the selected alias sends that selected account's exact Authorization on nonempty HTTP requests despite ambient OPENAI_API_KEY/CODEX_API_KEY values, performs scenario filesystem work, and retains the canonical resolvable reference without alias, secret or fictitious owner in its reopened obligation; only the LLM API is mocked (§1, §3, §13; Credentials Management credential precedence).
-      status: pending; no test named test_codex_account_launcher_persists_resolvable_reference_without_owner exists in this tree. Re-derive it against the production code that exists today, or drop it if that code does not exist
-
-    - test_name: test_codex_account_fixture_default_selection_precondition
-      file: tests/e2e-tests/launcher-commands/tests/launcher_basic.rs
-      description: Shared real account-store fixture proves a tied-timestamp control selects the first inserted account while explicitly newer valid timestamps select the competitor, using saved/reopened AccountRegistry ordering and the production default resolver's full Account result with no explicit account/hint; no agent or LLM process runs in this lower-layer test (§3; Credentials Management account selection).
-      status: pending; no test named test_codex_account_fixture_default_selection_precondition exists in this tree. Re-derive it against the production code that exists today, or drop it if that code does not exist
 
     - test_name: test_native_auth_api_key_projection_guard_is_conservative
       file: crates/ah-agents/src/codex.rs
@@ -1099,11 +859,6 @@
       file: crates/ah-cli/src/agent/start_tests.rs
       description: Real registry/projection preparation for eight native payload shapes and native/custom endpoints promotes only API-key material, preserves native payloads/model omission and existing explicit-key builder precedence, and exercises admitted references; this component test does not implement one-off admission or prove live OAuth authentication (§3).
       status: passing 2026-11-12; just test-rust-package-focused ah-cli -E 'test(test_codex_stored_account_api_key_preserves_auth_mode_and_explicit_precedence)' (batch of 2 selected tests, all passed, exit 0)
-
-    - test_name: test_codex_explicit_corrupt_account_cannot_launch_with_ambient_key
-      file: tests/e2e-tests/launcher-commands/tests/launcher_basic.rs
-      description: The real convenience launcher rejects an explicit malformed account registry despite an ambient API key, before admission/native-home allocation/LLM traffic and without source-line or secret leakage (§1, §3, §13).
-      status: pending; no test named test_codex_explicit_corrupt_account_cannot_launch_with_ambient_key exists in this tree. Re-derive it against the production code that exists today, or drop it if that code does not exist
 
     - test_name: test_terminal_release_confirms_process_and_socket_retirement
       file: crates/ah-agents/src/terminal_executor.rs
@@ -1125,11 +880,6 @@
       description: Cancelling the actual create future before shutdown publication requests retirement; the same worker must spontaneously join without a later kill/release supplying the missing stop (§1, §12; component cancellation coverage).
       status: passing 2026-11-12; just test-rust-package-focused ah-agents -E 'test(test_terminal_create_cancellation_before_shutdown_publication)' (batch of 10 selected tests, all passed, exit 0)
 
-    - test_name: test_terminal_failed_spawn_releases_confirmed_empty_allocation
-      file: crates/ah-agents/src/terminal_executor.rs
-      description: A real missing executable on the strict Windows launcher remains a startup error, while typed no-allocation evidence permits releasing its registered terminal; this does not classify arbitrary Unix/remote startup failures (§1, §12).
-      status: pending; the test is compiled only for a non-Linux target and was not run on this Linux host (the milestone requires os.linux); run it on that target before relying on it
-
     - test_name: test_failed_start_without_cleanup_capability_leaves_no_terminal
       file: crates/ah-agents/src/terminal_executor.rs
       description: A create whose startup failure carries no cleanup capability must leave no registered terminal id behind, because the caller never receives that id and no release can ever reach it; dropping the registration is explicitly not a claim that the failed launch had no external effects (§1, §12; ACP terminal/create).
@@ -1150,35 +900,10 @@
       description: The unknown start time a zombie leader is captured with must never match an observed one, so the continuity comparison that keeps a recycled process group or a recycled PID from being signalled cannot degenerate into a wildcard (§4, §12).
       status: passing 2026-11-12; just test-rust-package-focused ah-recorder -E 'test(test_an_unknown_start_time_never_proves_an_identity_current)' (batch of 8 selected tests, all passed, exit 0)
 
-    - test_name: test_an_exited_leader_is_recovered_only_for_a_pinned_esrch_child
-      file: crates/ah-recorder/src/pty_utils.rs
-      description: The exited-leader recovery refuses any refusal that is not ESRCH, refuses a PID this process does not hold as an unreaped child, and never selects the caller's own PID, process group or session (§4, §12).
-      status: pending; the test is compiled only for a non-Linux target and was not run on this Linux host (the milestone requires os.linux); run it on that target before relying on it
-
     - test_name: test_terminal_release_replies_empty_only_after_physical_retirement
       file: crates/ah-agents/src/acp_session.rs
       description: The actual ACP dispatcher returns release success only after the real command and listener retire and explicitly cleans its protocol peer; this is component protocol coverage, not real-vendor integration (§4; ACP release).
       status: passing 2026-11-12; just test-rust-package-focused ah-agents -E 'test(test_terminal_release_replies_empty_only_after_physical_retirement)' (batch of 10 selected tests, all passed, exit 0)
-
-    - test_name: test_windows_command_job_retires_root_descendant_and_retries_proof
-      file: crates/ah-proc-contain/src/windows.rs
-      description: Real root/descendant commands retire through retained Job/process handles; injected capture, terminate, wait and confirmation errors retain the same capability for retry (§4, §12; live-owner Windows scope).
-      status: pending; the test is compiled only for a non-Linux target and was not run on this Linux host (the milestone requires os.linux); run it on that target before relying on it
-
-    - test_name: test_windows_command_job_failed_spawn_keeps_cleanup_capability
-      file: crates/ah-proc-contain/src/windows.rs
-      description: Assignment/resume failures retain the actual suspended command capability until physical retirement; not evidence for owner death between creation and Job assignment (§1, §12).
-      status: pending; the test is compiled only for a non-Linux target and was not run on this Linux host (the milestone requires os.linux); run it on that target before relying on it
-
-    - test_name: test_windows_command_job_thread_discovery_fails_closed
-      file: crates/ah-proc-contain/src/windows.rs
-      description: A wrong root/PID binding rejects before any enumeration/open/resume hook; ambiguous, failed and already-dead thread discovery rejects without losing cleanup ownership (§11).
-      status: pending; the test is compiled only for a non-Linux target and was not run on this Linux host (the milestone requires os.linux); run it on that target before relying on it
-
-    - test_name: test_windows_command_job_dead_unassigned_root_and_lock_timeout
-      file: crates/ah-proc-contain/src/windows.rs
-      description: Cleanup respects lock-acquisition deadlines and confirms an already-dead unassigned root through its exact process handle (§4, §12).
-      status: pending; the test is compiled only for a non-Linux target and was not run on this Linux host (the milestone requires os.linux); run it on that target before relying on it
 
     - test_name: test_remote_retirement_distinguishes_exit_unknown_from_eof
       file: crates/ah-recorder/src/passthrough_recorder.rs
@@ -1189,11 +914,6 @@
       file: crates/ah-recorder/src/passthrough_recorder.rs
       description: Qualified Windows Job and known Unix-member cleanup remain distinct from an unavailable tracker and from whole-session obligation discharge (§4, §12; evidence-policy unit test).
       status: passing 2026-11-12; just test-rust-package-focused ah-recorder -E 'test(test_recording_retirement_does_not_promote_missing_tracker)' (batch of 8 selected tests, all passed, exit 0)
-
-    - test_name: test_owned_capture_failure_retires_real_command_without_phantom_worker
-      file: crates/ah-recorder/src/passthrough_recorder.rs
-      description: Real Windows commands with capture-coordinator failures before and after root retirement retain exact cleanup capability, join readers, and report recording failure separately from physical retirement (§4, §12).
-      status: pending; the test is compiled only for a non-Linux target and was not run on this Linux host (the milestone requires os.linux); run it on that target before relying on it
 
     - test_name: test_session_socket_retirement_drains_followers_after_task_failure
       file: crates/ah-recorder/src/passthrough_recorder.rs
@@ -1214,19 +934,6 @@
       file: crates/ah-recorder/src/passthrough_recorder.rs
       description: Actual AHR extra-writer-reference finalization failure remains visible without erasing established command-retirement proof; no claim of exhausted filesystem-failure coverage (§4, §12).
       status: passing 2026-11-12; just test-rust-package-focused ah-recorder -E 'test(test_owned_retirement_preserves_proof_after_writer_finalization_failure)' (batch of 8 selected tests, all passed, exit 0)
-
-    - test_name: test_rest_harness_parent_and_child_share_obligation_store
-      file: tests/e2e-tests/acp-client-runs-scenario/src/rest_task_harness.rs
-      description: The configured real REST server and CLI subprocess use the same isolated on-disk obligation database, while distinct harnesses retain distinct stores (§3, §12; harness configuration regression, not production tenant/delegation proof).
-      status: pending; no test named test_rest_harness_parent_and_child_share_obligation_store exists in this tree. Re-derive it against the production code that exists today, or drop it if that code does not exist
-
-    - test_name: test_llm_retirement_gate_holds_all_matching_requests
-      description: Real HTTP concurrency regression proves all matching tool-result requests remain held until observation, unrelated requests pass, and latch release unblocks both (§12; only the LLM boundary is simulated).
-      status: pending; no test named test_llm_retirement_gate_holds_all_matching_requests exists in this tree. Re-derive it against the production code that exists today, or drop it if that code does not exist
-
-    - test_name: test_real_claude_acp_timeout_retires_terminal_before_rest_cleanup
-      description: Real Claude ACP foreground timeout/release through production REST/CLI, exact advertised tool and HTTP history, witnessed live process/listener and retirement at a held LLM boundary before fallback cleanup; final Tokio runtime also exits naturally (§4, §12). This is command retirement and successful final-text evidence, not whole-session completion proof.
-      status: pending; no test named test_real_claude_acp_timeout_retires_terminal_before_rest_cleanup exists in this tree. Re-derive it against the production code that exists today, or drop it if that code does not exist
 
     - test_name: test_agent_process_root_exit_retires_inherited_pipe_writers
       file: crates/ah-core/src/agent_executor.rs
@@ -1288,14 +995,95 @@
       description: The actual cancellation-token boundary and dropped owning waiter cover the collector's stale-snapshot race for cancel (§4, §12).
       status: passing 2026-11-12; just test-rust-package-focused ah-rest-server -E 'test(test_cancelled_cancel_after_completion_snapshot_retains_owner)' (batch of 8 selected tests, all passed, exit 0)
 
-    - test_name: test_windows_command_job_try_wait_preserves_exit_codes
-      file: crates/ah-proc-contain/src/windows.rs
-      description: A real stdin-gated owned command polls live then exited for codes 0, 17 and 259; signalled process identity distinguishes final 259 from STILL_ACTIVE, preserving status through Job retirement (§4, §12).
-      status: pending; the test is compiled only for a non-Linux target and was not run on this Linux host (the milestone requires os.linux); run it on that target before relying on it
+    - test_name: test_session_supervision_rest_launch_persists_capsule_before_spawn
+      file: crates/ah-rest-server/src/executor/tests/managed_launch.rs
+      description: Agent Session Supervision SS-1 and §3.1; real TaskExecutor::start_task over SQLite and the real spawn: the redacted capsule and the consumed launch fence are committed no later than the launcher's own first instruction, and the live identity (pid, process group, start time) matches the spawned process. Only the ah launcher is a shell script.
+      status: passing 2026-11-13; just test-rust-package-focused ah-rest-server -E 'test(test_session_supervision_rest) | test(rest_session_releases_its_git_workspace) | test(e2e_multi_agent_campaign_trace_tree_and_shielding_verified_at_otlp_collector)' (10/10 passed, exit 0)
 
-    - test_name: test_detached_daemon_survives_session_launcher_retirement
-      description: The real public core process owner and production detached-daemon spawn primitive must not silently combine to kill a deliberately shared service on normal session exit. A bounded same-user TCP fixture proves live-before-exit and freezes absence before private teardown; this is cross-crate lifetime evidence, not a real daemon, VM, vendor, or recovery test. (§4, §9, §12).
-      status: pending; no test named test_detached_daemon_survives_session_launcher_retirement exists in this tree. Re-derive it against the production code that exists today, or drop it if that code does not exist
+    - test_name: test_session_supervision_rest_capsule_never_holds_secret_values
+      file: crates/ah-rest-server/src/executor/tests/managed_launch.rs
+      description: Agent Session Supervision §3.1; secret values planted in the executor environment overrides and the request's provider key (argv for a compatibility agent) reach the launched process yet appear in no durable supervision column; only environment key names are recorded and the sensitive option is dropped.
+      status: passing 2026-11-13; just test-rust-package-focused ah-rest-server -E 'test(test_session_supervision_rest) | test(rest_session_releases_its_git_workspace) | test(e2e_multi_agent_campaign_trace_tree_and_shielding_verified_at_otlp_collector)' (10/10 passed, exit 0)
+
+    - test_name: test_session_supervision_rest_launch_pins_installed_runtime_payload
+      file: crates/ah-rest-server/src/executor/tests/managed_launch.rs
+      description: Agent Session Supervision §3; an installed runtime's activation payload is pinned by the open obligation before launch and cannot be cleaned after the current activation advances.
+      status: passing 2026-11-13; just test-rust-package-focused ah-rest-server -E 'test(test_session_supervision_rest) | test(rest_session_releases_its_git_workspace) | test(e2e_multi_agent_campaign_trace_tree_and_shielding_verified_at_otlp_collector)' (10/10 passed, exit 0)
+
+    - test_name: test_session_supervision_rest_launch_refused_when_ledger_unavailable
+      file: crates/ah-rest-server/src/executor/tests/managed_launch.rs
+      description: Agent Session Supervision SS-1; a launch whose obligation cannot be committed starts no process and registers no running task.
+      status: passing 2026-11-13; just test-rust-package-focused ah-rest-server -E 'test(test_session_supervision_rest) | test(rest_session_releases_its_git_workspace) | test(e2e_multi_agent_campaign_trace_tree_and_shielding_verified_at_otlp_collector)' (10/10 passed, exit 0)
+
+    - test_name: test_session_supervision_rest_spawn_failure_leaves_reconcilable_intent
+      file: crates/ah-rest-server/src/executor/tests/managed_launch.rs
+      description: Agent Session Supervision §3.1 rule 4; a spawn that fails after the consumed fence leaves a launching, consumed, outstanding fence, no invented identity and no terminal outcome.
+      status: passing 2026-11-13; just test-rust-package-focused ah-rest-server -E 'test(test_session_supervision_rest) | test(rest_session_releases_its_git_workspace) | test(e2e_multi_agent_campaign_trace_tree_and_shielding_verified_at_otlp_collector)' (10/10 passed, exit 0)
+
+    - test_name: test_session_supervision_local_launch_persists_capsule_before_spawn
+      file: crates/ah-session-supervision/tests/session_supervision_m1.rs
+      description: Agent Session Supervision SS-1 and §3.1; admit_local_launch commits capsule and consumed fence before the spawn callback observes them, redacts a planted credential option, refuses a substituted command before any fence is consumed, and an ambiguous consumed fence never authorizes a second spawn.
+      status: passing 2026-11-13; just test-rust-package ah-session-supervision (26/26 passed, exit 0)
+
+    - test_name: test_session_supervision_launch_arguments_redaction_is_admissible
+      file: crates/ah-local-db/src/session_obligations.rs
+      description: Agent Session Supervision §3.1 rule 1; redact_launch_arguments removes every credential-taking construct of a corpus (options, compact and header forms, bearer, env values, URL user-info) and the result passes the admission validator.
+      status: passing 2026-11-13; just test-rust-package-focused ah-local-db test_session_supervision_launch (5/5 passed, exit 0)
+
+    - test_name: test_session_supervision_launch_env_option_keeps_name_only
+      file: crates/ah-local-db/src/session_obligations.rs
+      description: Agent Session Supervision §3.1 rule 1; an --env NAME=value argument keeps NAME and drops the value.
+      status: passing 2026-11-13; just test-rust-package-focused ah-local-db test_session_supervision_launch (5/5 passed, exit 0)
+
+    - test_name: test_session_supervision_launch_non_credential_options_are_kept
+      file: crates/ah-local-db/src/session_obligations.rs
+      description: Agent Session Supervision §3.1 rule 1; quantities and boolean flags that merely end like a credential option name (--max-token 4096, --show-token, --secret-shielding) are kept and never swallow the argument after them, while a credential-named option followed by a value is still dropped.
+      status: passing 2026-11-13; just test-rust-package-focused ah-local-db test_session_supervision_launch (5/5 passed, exit 0)
+
+    - test_name: test_session_supervision_launch_safe_arguments_unchanged
+      file: crates/ah-local-db/src/session_obligations.rs
+      description: Agent Session Supervision §3.1 rule 1; already-safe arguments and credential references are returned unchanged by the redaction.
+      status: passing 2026-11-13; just test-rust-package-focused ah-local-db test_session_supervision_launch (5/5 passed, exit 0)
+
+    - test_name: test_session_supervision_environment_keys_are_names_only
+      file: crates/ah-session-supervision/src/production_launch.rs
+      description: Agent Session Supervision §3.1 rule 3; environment keys are names only, sorted, de-duplicated and canonical.
+      status: passing 2026-11-13; just test-rust-package ah-session-supervision (26/26 passed, exit 0)
+
+    - test_name: test_session_supervision_prompt_placeholder_is_a_digest
+      file: crates/ah-session-supervision/src/production_launch.rs
+      description: Agent Session Supervision §3.1 rule 2; the capsule records the prompt's SHA-256, never the prompt.
+      status: passing 2026-11-13; just test-rust-package ah-session-supervision (26/26 passed, exit 0)
+
+    - test_name: test_session_supervision_capability_revision_names_classified_entry
+      file: crates/ah-session-supervision/src/production_launch.rs
+      description: Agent Session Supervision §3; the recorded capability revision is the registry entry's revision id.
+      status: passing 2026-11-13; just test-rust-package ah-session-supervision (26/26 passed, exit 0)
+
+    - test_name: test_session_supervision_process_identity_is_anchored_to_boot
+      file: crates/ah-session-supervision/src/production_launch.rs
+      description: Agent Session Supervision §3.1 rule 5; the published identity carries pid, kernel start time, boot id and group, and a missing process has no identity.
+      status: passing 2026-11-13; just test-rust-package ah-session-supervision (26/26 passed, exit 0)
+
+    - test_name: test_session_supervision_rest_acp_launch_without_model_is_admitted
+      file: crates/ah-rest-server/src/executor/tests/managed_launch.rs
+      description: Agent Session Supervision §3.1; an ACP launch that names no model records the agent default instead of an empty explicit model the ledger refuses. Found because four real-ah REST tests (rest_session_releases_its_git_workspace_* and the multi-agent campaign verification) failed with the wiring and passed on origin/agents.
+      status: passing 2026-11-13; just test-rust-package-focused ah-rest-server -E 'test(test_session_supervision_rest) | ...' (10/10 passed, exit 0)
+
+    - test_name: test_session_supervision_rest_workspace_intent_precedes_provisioning
+      file: crates/ah-rest-server/src/executor/tests/managed_launch.rs
+      description: Agent Session Supervision SS-1 and §3 (write-ahead before allocation); real TaskExecutor::start_task over SQLite and real branch creation: the obligation with the branch/resource intent and owner identity is committed before the workspace is provisioned, a fault injected between provisioning and admission leaves a reconcilable obligation and no unowned branch, the capsule records the branch id and working directory, and the retention guard keeps the branch while the obligation is open although the launcher died.
+      status: pending
+
+    - test_name: test_session_supervision_rest_launch_handoff_is_discoverable_after_cancel
+      file: crates/ah-rest-server/src/executor/tests/managed_launch.rs
+      description: Agent Session Supervision SS-1 and §4; real TaskExecutor::start_task: a cancel between the spawn callback and the registry publication of the running task leaves a discoverable joined-retirement barrier for a later REST caller, and the obligation stays reconcilable.
+      status: pending
+
+    - test_name: test_session_supervision_activation_pin_binds_loaded_runtime_identity
+      file: crates/ah-rest-server/src/executor/tests/managed_launch.rs
+      description: Agent Session Supervision §3; advancing the current activation to v2 while a v1 process remains pins v1, never v2, so v1 cleanup stays blocked; the =AH_DAEMON_PAYLOAD_VERSION= label minted by source-built daemons is not an installed-runtime marker by itself; a genuinely incomplete installation fails closed.
+      status: pending
 
 *** Implementation Details
     - MSVC transport checkpoint2026-09-18: isolated HEAD =a807fc5f= plus only
@@ -3624,19 +3412,14 @@
     - =crates/ah-core/src/agent_executor.rs= and
       =crates/ah-rest-server/src/executor.rs= — Actual launcher/REST ownership
       integration and real-process/cancelled-waiter regressions.
-    - =crates/ah-proc-contain/src/windows.rs= — Exact-handle Windows command
-      Job ownership and retryable live-owner retirement.
-    - =crates/ah-recorder/src/passthrough_recorder.rs= and
-      =crates/ah-recorder/src/pty.rs= — Strict recorder cleanup, qualified
-      evidence, owned follower/capture lifetimes and separate diagnostics.
-    - =crates/ah-agents/src/terminal_executor.rs= and
-      =crates/ah-agents/src/acp_session.rs= — Cancellable startup ownership,
-      retained worker completion, bounded release, and actual ACP dispatch.
-    - =tests/e2e-tests/acp-client-runs-scenario/tests/rest_acp_terminal_retirement.rs=
-      — Required real-vendor regression, held-response LLM gate and explicit
-      RED/teardown diagnostics; currently unaccepted.
-    - =tests/e2e-tests/acp-client-runs-scenario/src/rest_task_harness.rs=
-      — Shared isolated parent/child database fixture and its regression.
+    - =crates/ah-rest-server/src/executor/managed_launch.rs= and
+      =crates/ah-rest-server/src/executor/tests/managed_launch.rs= — REST first-launch
+      admission, start fence and live identity; real database, real spawn, stand-in launcher only.
+    - =crates/ah-session-supervision/src/production_launch.rs= — Shared secret-free
+      projection and local process identity helpers.
+    - =crates/ah-core/src/agent_executor.rs= (=prepare_launch_command=,
+      =spawn_agent_process_observed=) — One command assembly for spawn and capsule, and the
+      spawn-observer seam.
     - =crates/ah-local-db/src/session_obligations.rs= — Canonical obligation,
       recovery-claim, continuation, fork, and assignment persistence boundary.
     - =crates/ah-local-db/migrations/20260903000001_add_session_supervision_ledger.up.sql= — SQLite supervision ledger schema.
@@ -3646,13 +3429,6 @@
       =crates/ah-credentials/tests/account_references.rs= — Shared exact
       registered-account references, real storage/encryption reads and
       secret-safe retryable failures.
-    - =crates/ah-cli/src/agent/account_resolution.rs= and
-      =crates/ah-cli/src/agent/start.rs= — Explicit initial selection,
-      creation-bound post-admission account pinning and honest owner identity.
-    - =crates/ah-cli/src/agent_launchers.rs= — Explicit-account metadata
-      preflight before convenience-wrapper recorder allocation.
-    - =crates/ah-agents/src/codex.rs= — Conservative native auth-mode guard and
-      final shared credential-role application for account API-key authority.
     - =platform/crates/ah-platform-api/src/schema= — Hosted schema inventory and RLS policy coverage.
     - =crates/ah-local-db/tests/session_supervision_m1.rs= and
       =crates/ah-session-supervision/tests/session_supervision_m1.rs= — SQLite,
@@ -3663,226 +3439,18 @@
     - =crates/llm-api-proxy/src/scenario/tool_profiles.rs= and
       =crates/llm-api-proxy/src/main.rs= — Request-declared Codex custom-tool
       lowering and Responses namespace compatibility for real-agent proof.
-    - =tests/e2e-tests/launcher-commands/src/lib.rs= and
-      =tests/e2e-tests/launcher-commands/tests/launcher_basic.rs= — Real launcher
-      assertions and persistent request/stdout/stderr failure evidence.
 
 *** Outstanding Tasks
-    - Current queue (2026-11-12). Work in this order.
-      1. Baseline: from =agents=, run =just test-rust-package= for =ah-local-db=, =ah-session-supervision=, =ah-activation-store= and the touched =ah-domain-types= targets; record what builds and passes; fix breakage against current upstream before anything else.
-      2. Verification re-derived on 2026-11-12 (done): 97 entries pass on the current tree and
-         71 stay =pending=; 89 retired entries were deleted. The pending entries need work or a
-         decision before M1 can complete:
-         - 33 name tests compiled only for Windows (=cfg(windows)=) or non-Linux targets
-           (=ah-proc-contain= classifier and Job tests, the =ah-cli= private-workload tests,
-           =ah-agents= and =ah-recorder= Windows cases, one Windows-only =ah-local-db= and one
-           =ah-activation-store= test). They did not run on this Linux host; run them on their
-           target or move them to M4w.
-         - 38 name tests that do not exist in this tree: the ACP-observation set in
-           =ah-agents=, =ah-recorder= and =ah-cli=, the direct-launcher and account tests in
-           =ah-cli/src/agent/start.rs= and =launcher_basic.rs=, the =acp-client-runs-scenario=
-           REST and ACP cells, the scoped-service and recording-target tests, the hosted
-           additive-fingerprint test and the detached-daemon test. Each needs a manager
-           decision: write the test against today's production code, or delete the entry if
-           the code is not part of M1.
-      3. Production wiring: persist the redacted launch capsule before spawn through the store's start fence in the production launch paths, pin the activation payload, and add the dependency edges the library needs (=ah-cli=, =ah-rest-server=); no second launch path.
-      4. NI-OD5: the ledger already treats =interrupted= as terminal-and-dormant (=session_obligations.rs:2982-2988=); check the rest of the ledger and add the test that a lost execution never closes an obligation.
-      5. Gates for the touched crates: =just lint-specs=, =prek=, =just test-rust-package= per crate, and the =ah-session-supervision= TLC suite where =AH_TLA2TOOLS_JAR= is provided.
-    - Open M1 requirements, none verified on the current tree (the bullets below):
-    - Route every in-scope production third-party-agent launch entrypoint through
-      one library-owned durable admission/pin/start boundary, and explicitly
-      classify and test any intentionally unmanaged surface.
-    - Complete independent review and fresh full affected/root/platform/lint/hook
-      acceptance for the ACP correction; focused local results do not close M1.
-      Retain the passing mandatory real-vendor only-LLM integration cell through production
-      REST/CLI/ACP: real Claude ACP foreground command timeout disposes its
-      terminal via release while the workload is still live. Verify the exact
-      advertised =mcp__acp__Bash= tool, actual HTTP and terminal events, and
-      workload retirement before cleanup. OpenCode's inspected adapter does not
-      use ACP terminal/create/release and cannot substitute for that evidence.
-    - Complete independent source review and fresh full regression gates for
-      the process/output-owner correction. The original core root-exit RED,
-      four-case sweep RED-to-GREEN, final 28 focused checks, seven neighbors
-      and unchanged real-Claude three-cell package pass with natural runtime
-      exit. Final-source full affected packages, root/platform, lint/hooks and
-      Unix lost-root execution still require verification. Preserve real child-stdio
-      ownership through completion, cancellation and drain timeout.
-      Do not use =shutdown_background=, a different test runtime flavor,
-      longer timeouts, discarded join handles or ignored errors as acceptance.
-    - Resolve the independently reproduced Windows shared-daemon/session-Job
-      lifetime conflict (=focused-package-4JfbM3=) with typed shared-service
-      ownership outside the transient session Job, plus actual production-path
-      coverage. Preserve the bounded RED evidence; do not grant generic
-      breakaway. Current REST policy forwarding does not select VM/devcontainer
-      mode, so prove the real public/configuration/nested launch routes rather
-      than mislabelling the cross-crate fixture as real REST/VM/vendor proof.
-      Audit the separately source-identified shared WinFsp mount lifetime
-      without disturbing the developer's mount. Keep the no-sandbox Claude
-      retirement gate unchanged; it does not cover shared-service survival.
-    - Add unique early-failure logs with failure path/size reporting to all four
-      real-process helpers in =agent_executor.rs=. The newer =process.rs=
-      TestLog guard does not wrap those helpers; their late =result.log= writes
-      do not satisfy diagnostics for setup/readiness errors or panics.
-    - Automatically reap failed/cancelled terminal creates only after their
-      retained worker supplies qualified physical/no-allocation proof. Preserve
-      pending cleanup capability and retry while that proof is absent; test
-      repeated actual ACP create failures without discovering private IDs or
-      sending a later release to make cleanup happen.
-    - Implement acknowledged remote command/tree retirement with durable remote
-      identity and reconciliation. Legacy =PtyExit= is sent before remote
-      teardown and EOF is not proof; the current explicit unconfirmed release
-      error/retained state is a compatibility gap, not an accepted end state or
-      a waiver. Do not promote legacy messages or invent an incompatible wire
-      protocol inside this bounded local correction.
-    - Finish migrating remaining Windows legacy callers with the owner-death
-      gap between suspended creation and Job assignment before M1/M4 crash-safe
-      claims. The native Job-list primitive and private OWNER_MODE migration
-      have bounded independent approval in ljbdi653/53 and pWruGq9/9, including
-      exact live-root observations around both failed ZERO attempts and final
-      signal before fallback, with assertions after exact cleanup;
-      canonical-wrapper integration remains open. Complete Unix explicit
-      failed-start allocation classification and stronger whole-assignment
-      containment; best-effort known-member cleanup remains insufficient for
-      whole-session discharge. Retain command-level versus session-level proof
-      distinctions rather than intentionally breaking every normal Unix release.
-    - Close the separate Windows reader/coordinator thread-creation failure
-      ownership gap. =spawn_piped_backend= still uses =std::thread::spawn= after
-      allocating the command; OS-thread creation panic can unwind through
-      earlier JoinHandles without joined physical proof. Kill-on-close remains
-      a fallback, not a confirmed retirement result. The current running-capture
-      panic tests do not prove correct cleanup when a thread cannot be created.
-    - Complete the remaining independent account-review findings. Host-home
-      source attribution and already-visible post-pin replacement rejection
-      have passed bounded independent review; retain those regressions while
-      retaining the independently reviewed real Codex selected-key HTTP proof
-      ahead of ambient/placeholder values. The deterministic competing-account
-      fixture now passes independent re-review; retain its explicit valid
-      creation/last-used timestamps, actual default-resolver precondition and
-      both tied/newer controls so clock-read ordering cannot silently weaken
-      the negative-selection precondition. Retain exact identity, locked-account and
-      same-account freshness checks alongside the successful registry/ledger/
-      artifact assertions; actual HTTP authentication now has separate evidence.
-      The original full CLI gate was cancelled incomplete after explicit root
-      authorization; retain its observed failures and omissions without final
-      totals, and rerun affected full packages
-      before independent milestone acceptance. Bounded component review does
-      not establish full-package or milestone acceptance.
-    - Independently review the implemented local ACP terminal-retirement fix.
-      Its real-command component cases now prove stopped processes/listeners,
-      release id invalidation, preserved kill/output semantics, spontaneous
-      cancellation before shutdown publication and owned joined protocol peers.
-      The historical leak remains RED evidence; the new full affected-package
-      run reports no leak. Required real-vendor coverage and the remaining
-      allocation/remote proof gaps above still prevent complete acceptance;
-      neither a longer nextest leak timeout nor map removal is a substitute.
-    - Integrate encrypted-account unlock into actual direct launch/recovery
-      before claiming encrypted-session support. Current metadata preflight
-      correctly performs no read/unlock, and the shared reference reader uses
-      the existing passphrase-capable storage API. However, production
-      =read_stored_account_credentials_for_launch= currently passes =None=
-      and has no interactive per-account unlock flow. A locked account must
-      stay a typed, secret-safe, nonterminal failure, never ambient fallback.
-      The registered-account correction does not invent a new unlock policy
-      or claim that a helper's encryption test proves production unlock.
-    - Close concurrent credential replacement races before claiming full M1
-      credential-generation safety. Current registry, payload and native-home
-      files use independent writes/renames. Revalidation around a read/import/
-      projection rejects an already-visible replacement but cannot prevent a
-      replacement between validation and a write; a post-write failure cannot
-      undo clobbering. Coordinate all writers transactionally or use immutable
-      creation-bound storage paths, and add deterministic concurrent boundary
-      tests. The bounded post-pin tests do not discharge this requirement.
-    - Bind native credential projection ownership to account creation, not just
-      the reused name. The current schema-1 =AgentHomeCredentialProjection=
-      and =projection_marker_matches_account= match agent/name/path but omit
-      =account.created=. A valid NEW admission after deletion/recreation can
-      therefore accept a fresher old native credential and re-import it into
-      the new account. This source-level gap is distinct from an old admitted
-      reference rejecting replacement after pinning. Add a deterministic
-      new-admission/recreated-account fixture retaining the old native marker
-      and fresher payload, with no wrong-token projection or registry overwrite;
-      retain a same-creation refresh positive and fail-closed legacy-marker
-      handling. The current bounded tests do not prove this requirement.
-    - Replace production digest-only launch requests and attestation values
-      copied from admitted capsules with a shared replayable recipe and an
-      independently prepared command projection. Prove reconstruction after
-      reopening persistence, including runtime/workspace bindings and real
-      resolvable credential references; preserve strict secret validation.
-      The bounded registered-account correction now uses the existing personal
-      registry's name/agent/creation binding and an actual shared resolver;
-      the authorized store is supplied externally. It does not claim that
-      =ah_vault::object::secret_id= alone resolves a personal registry entry,
-      invent an account UUID or merely add an accepted prefix. Personal direct
-      launch has no authenticated principal and records =owner_id=None=;
-      provider credentials are not authorization principals. Confirm the
-      authoritative retention/storage/cleanup policy for one-off explicit and
-      supplied environment keys before implementing those references; do not
-      silently persist plaintext, create shadow accounts, impose vault unlock,
-      or bypass enterprise permits. The full launcher gate still demonstrates
-      Grok/AGY explicit-key rejection. Bind delegated/recovery store authority
-      and any approved live credential-switch policy to their durable profiles
-      without disabling existing provider/auth/billing-compatible switching.
-    - The explicit-account recorder preflight rejects an already-invalid
-      registry before recorder/native allocation. Valid recorder launches
-      still allocate their recording/watcher resources before canonical child
-      admission; move those resources under durable launch ownership and
-      verify interruption at that boundary under M1/M4. A read-only metadata
-      preflight is not a durable permit or a cross-process registry snapshot.
-    - Correct =acp_and_gui_agent_branches_consume_fence_before_spawn= to drive
-      actual Antigravity GUI dispatch and ACP while preserving consumed-fence
-      and first-effect assertions. The existing Codex fixture cannot prove GUI
-      coverage. Use legitimate registered credentials where needed, not fake
-      references or a changed native-classification expectation that drops the
-      GUI requirement.
-    - Check the existing =session_file_agreement_codex= matrix against the
-      current custom-exec catalog. Its expected tool evidence is statically
-      projected, whereas the existing request-aware reprojection currently
-      applies only to Copilot in =session_file_ahr_agreement.rs=. If Codex needs
-      that same request-aware routing, retain exact sequence and identity
-      assertions; never globally alias arbitrary custom exec to Bash. This is
-      a source-audit hypothesis, not an executed or demonstrated failure, and
-      must remain pending if unrelated M1 REST admission blocks the real cell.
-      The independent =v0_153_4= attempt currently fails even earlier because
-      its required =agent-requests/codex/0.153.4/tools.json= archive is missing;
-      record that version through =just record-agent-archive codex 0.153.4=
-      before retrying the existing exact assertions.
-    - Bind activation pins to the actual loaded runtime identity, not mutable
-      current activation. Prove that advancing current activation to v2 while
-      a v1 process remains cannot incorrectly pin v2 and permit v1 cleanup.
-      Also distinguish actual installed-runtime provenance from the
-      =AH_DAEMON_PAYLOAD_VERSION= label minted by source-built auto-daemons:
-      =daemon/mod.rs::payload_version_for_executable= explicitly identifies
-      development rebuilds, and web/TUI/ACP/VM daemon launchers set this label
-      without installed roots. The resolver currently treats it alone as an
-      installed marker. This is a read-only finding requiring regression proof,
-      not an established cause of the observed launcher or baseline failures;
-      genuine incomplete installations must still fail closed.
-    - Verify production delegated admission through real REST-to-CLI launches
-      with distinct state roots and a non-default tenant. The child must claim
-      the parent's exact authority through existing authenticated transport,
-      not an unrelated default ledger, guessed tenant, or exposed DB secrets.
-      Resolve the authoritative recipe revision and independently compare the
-      child's actual prepared model/argv/policy, not only its fence token.
-    - Complete the durable launch handoff, including the interval between the spawn callback/returned
-      handle and REST registry publication: initial launch still awaits the map
-      write lock, and resume still yields before insertion. Cancelling there
-      requests retained owner cleanup, but does not give a later REST caller a
-      discoverable joined-retirement barrier. This is not fixed by the bounded
-      registered-owner stop/cancel correction and needs an admission/handoff
-      regression before M1 acceptance.
-    - M1 must bind branch/resource intent and retention ownership to the durable
-      session and allocation effect before creation, reusing existing branch
-      owner/idempotency seams. Direct workspace preparation currently omits
-      that identity when invoking branch creation; returned path/cleanup token
-      are only in-memory and the capsule's branch id remains absent. Persisting
-      a path after acknowledgement cannot close the create-before-ack crash
-      window. The existing owner id is minted by
-      =RestBranchCreateArgs::run_local=, while the ZFS session-owned heartbeat
-      ties liveness to parent PID/birth; that reaper must not reclaim a branch
-      solely because the launcher died while its obligation remains open.
-      Runtime artifact pins do not satisfy this branch-retention requirement.
-      M1 owns the durable linkage and retention guard; M5 owns supervisor
-      reconciliation/adoption and fenced terminal cleanup using that linkage.
+    - Current queue (2026-11-14). Work in this order.
+      1. Close the create-before-admit window (deliverable 2). =TaskExecutor::start_task_inner= provisions the workspace before it admits the launch, so a crash between the two leaves a branch no obligation names. Commit the obligation with the branch/resource intent and its owner identity before provisioning, reusing the existing branch owner and idempotency seams (=RestBranchCreateArgs::run_local= mints the owner id today; persisting a path after the acknowledgement cannot close the create-before-ack window), and record the branch id in the capsule. The ZFS session-owned heartbeat ties liveness to the launcher's parent PID and birth: that reaper must not reclaim a branch solely because the launcher died while its obligation remains open. Runtime artifact pins do not satisfy this requirement. Test: =test_session_supervision_rest_workspace_intent_precedes_provisioning=. M5 owns reconciliation, adoption and fenced terminal cleanup over this linkage.
+      2. Write the four remaining pending verification entries, each against production code that exists today (all Linux, in =crates/ah-rest-server/src/executor/tests/managed_launch.rs=):
+         - =test_session_supervision_rest_launch_does_not_invent_default_models= (§3, vendor-native model omission).
+         - =test_session_supervision_rest_workspace_intent_precedes_provisioning= (queue item 1).
+         - =test_session_supervision_rest_launch_handoff_is_discoverable_after_cancel=: the interval between the spawn callback and the registry publication still awaits the map write lock; a cancel there requests owner cleanup but gives a later REST caller no joined-retirement barrier.
+         - =test_session_supervision_activation_pin_binds_loaded_runtime_identity=: the pin binds the loaded runtime, not the mutable current activation, and =AH_DAEMON_PAYLOAD_VERSION= (minted by =daemon/mod.rs::payload_version_for_executable= for source-built daemons) is not an installed marker by itself.
+      3. Decide the retention policy of a one-off provider key (an explicit =--llm-api-key= or a key supplied in the environment). Today the capsule records its variable name only and recovery reports a missing credential (specification §3.1 rule 3, SS-3). Do not persist plaintext, create shadow accounts, impose a vault unlock or bypass enterprise permits.
+      4. Gates for the touched crates: =just lint-specs=, =prek=, =just test-rust-package= per crate, and the =ah-session-supervision= TLC suite where =AH_TLA2TOOLS_JAR= is provided.
+    - Owned elsewhere, and therefore not M1 acceptance work: launch admission of every non-daemon surface, direct-launcher account and model admission, §9.1 shared services and the hosted PostgreSQL ledger path (M4); dormant resume (M5); macOS and Windows process identity (M4m, M4w); the Windows-only and non-Linux tests (M4w, M4m, M7w).
 
 ** M2: Versioned Recovery Capability Registry and Agent Recipes
    :PROPERTIES:
@@ -3903,24 +3471,44 @@
     - [ ] Add proven Copilot and Cursor native/synced recovery plus Amp's server-thread strategy using isolated homes and authoritative identifiers; query thread state before attach, continuation, or blocking.
     - [ ] Add ACP capability negotiation and GUI/cloud provider strategies that persist exact identities, query authoritative state, and prohibit blind duplicate job creation.
     - [ ] Probe the actual binary/backend at admission and recovery, persist the capability digest, require explicit compatible migration after recipe changes, and generate documentation/matrix cells whose unsupported or blocked results cannot pass.
-    - [ ] Add versioned =AhrImportCapability= metadata around the existing production =AgentSessionWriter=, =ah session-file convert=/AHR export, and =SessionForker= registry: report covered sequence/event types, import mode, tool mappings, context limits, compaction/loss, and artifact digest; never build a second cross-agent converter or advertise a target from writer presence alone.
+    - [X] Add versioned =AhrImportCapability= metadata around the existing production =AgentSessionWriter=, =ah session-file convert=/AHR export, and =SessionForker= registry: report covered sequence/event types, import mode, tool mappings, context limits, compaction/loss, and artifact digest; never build a second cross-agent converter or advertise a target from writer presence alone.
 
 *** Verification
     - test_name: test_session_supervision_registry_covers_agent_software
       description: Every AgentSoftware variant and supported backend has exactly one versioned recovery classification, wake behavior, completion predicate, and test disposition.
-      status: pending
+      file: crates/ah-recovery-capability/tests/registry_coverage.rs
+      command: just test-rust-package ah-recovery-capability
+      status: passing
+      vacuity_guard: Every AgentSoftware is looked up through every Backend, and every entry's revision id, wake behavior, completion predicate, disposition, probe plan and supervision promise are checked one by one; the probe-failure, digest, unreadable-version, range and undeclared-probe refusals are each asserted by their wire tag.
+      negative_control: Unknown and ambiguous names, unclassified backends and a Supported entry that names no evidence test are refused or not promised; a reordered recipe or a changed env binding changes the digest.
+      evidence: =just test-rust-package ah-recovery-capability= passed 3/3 on 2026-11-14.
 
     - test_name: test_session_supervision_resume_argv_golden_matrix
       description: Golden argv/env tests cover exact resume identities, cwd, model, sandbox, approval, prompt/no-prompt behavior, and secret redaction for every supported recipe and version boundary.
-      status: pending
+      file: crates/ah-recovery-capability/tests/resume_argv_golden.rs
+      command: just test-rust-package ah-recovery-capability
+      status: passing
+      vacuity_guard: Every registry entry with a resume launch recipe renders 18 cases against its golden file, and each tested range is probed below the minimum, at the minimum's pre-release, at both bounds and above the maximum; a cell outside the range must carry the version_outside_range refusal and an undeclared range the no_tested_version_range refusal.
+      negative_control: A canary credential is resolved for every secret reference and must appear in no printed, serialized or golden form, while still reaching the child environment.
+      evidence: =just test-rust-package ah-recovery-capability= passed 3/3 on 2026-11-14.
 
     - test_name: test_session_supervision_registry_is_single_source
       description: Contract checks prove admission, ProductionResumeMachinery, executor launch, direct launchers, capability reporting, and generated E2E cells consume the same registry.
-      status: pending
+      file: crates/ah-cli/tests/session_supervision_registry_single_source.rs
+      command: just test-rust-package-focused ah-cli session_supervision_registry
+      status: passing
+      vacuity_guard: Every native resume recipe is driven through the forker, the executor relaunch, the live-upgrade resume, the archived resume and the process fork; every report row is compared with its entry; the e2e resume cells must equal the registry's seeded resume software, the generated native resume history matrix must hold one test per cell that runs that cell's software, and each cell's launch helpers (=resume_cells::render_resume_launch=, =launcher_selection_args=) must render exactly the registry's argv and selection words with the mocked endpoint's key as the only credential, redacted in every printed form; every agent arm of the resume test checks its spawned argv against the registry's selection; and every entry's admission records that entry's own revision, with the exact version for an in-range probe and the refusal for an unplanned entry.
+      negative_control: An unknown agent is refused by every surface, the mock agent resumes only through the test-only recipe, the mocked endpoint's key resolves no other agent's credential reference, and a conversation-selection literal in the resume test fails it: with =.arg("--resume")= injected into the Claude arm the test failed on 2026-11-14 naming that line.
+      evidence: =just test-rust-package-focused ah-cli -E 'test(session_supervision_registry) | test(no_resume_flag_literal) | (binary(session_supervision_ahr_import) & test(test_session_supervision_ahr_))'= passed 4/4 on 2026-11-14.
 
     - test_name: test_session_supervision_native_resume_history_matrix
       description: Real supported binaries resume their exact durable id through the production recipe and the first mocked-LLM request contains the required AHR/native history; gaps are reported but cannot pass.
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/resume_from_ahr_matrix.rs
+      command: just test-rust-package-focused acp-client-runs-scenario --test resume_from_ahr_matrix -E 'test(test_session_supervision_native_resume_history_matrix)'
       status: pending
+      vacuity_guard: One cell per registry seeded resume target, generated by build.rs from the registry. Each probes the dev shell's binary with the entry's declared probe and selects the entry as admission does, imports a recorded AHR through the production =ah session resume-ahr --no-launch= (whose reported digest and history markers are rechecked on the written file), launches the agent with the argv and environment rendered from the registry's recipe, requires the argv to carry the registry's selection words for exactly the id the import reported, the import's registry revision to be the selected one, and the first mocked-LLM request to hold every required history marker, tool history and both roles.
+      negative_control: A cell fails as a reported gap when the entry declares no tested range, the probed version is outside it, the agent has no production-path arm, or the entry is not Supported by this test (SS-7), even when its real resume delivered the history.
+      evidence: On 2026-11-14 the command ran 7 cells, and all 7 fail as gaps, so the entry stays pending. claude_code: the real claude 2.1.312 resumed the exact session id the production import installed, with the registry's argv, and its first request carried the history; the cell fails as not_supported because the entry is Unproven and its promotion needs the M1-owned inventory (=unproven!(Claude)= in =crates/ah-session-supervision/src/inventory.rs=) to change. Dev-shell version gaps (version_outside_range): codex 0.154.0 (tested 0.165.0), opencode 1.14.31 (tested 1.19.4), grok 0.2.82 (tested 1.0.70). No tested range (no_tested_version_range): goose 1.50.1, gemini 0.40.1 and qwen 0.23.4, whose production-path arms (=resume_from_ahr_{goose,gemini,qwen}::fallback=) and codex 0.154.0's (=resume_from_ahr_codex::v0_154_0=) passed the same day.
 
     - test_name: test_session_supervision_remote_recipe_never_duplicates_job
       description: Amp, ACP, GUI, and cloud strategies attach to an active authoritative id and refuse to create a new job when remote state is active, ambiguous, or unsupported.
@@ -3928,11 +3516,19 @@
 
     - test_name: test_session_supervision_ahr_import_capability_registry
       description: Every advertised transition/fork target uses the production writer/conversion registry, emits exact AHR coverage and fidelity metadata, and fails closed on unsupported or unapproved lossy conversions.
-      status: pending
+      file: crates/ah-cli/tests/session_supervision_ahr_import.rs
+      status: passing
+      vacuity_guard: The advertised targets equal the seven-row table and include both a lossless (Grok Build) and a lossy (thinking-dropping) import of the fixture; every import's covered sequence, agent-event count, writer losses, renamed tools and artifact digest are compared with values read independently from the AHR and the written file.
+      negative_control: Agents that are no target (anti-gravity, cursor, copilot, muse, zed) are refused before a missing AHR path is read, and no refused preflight writes a file.
+      evidence: =just test-rust-package-focused ah-cli --test session_supervision_ahr_import test_session_supervision_ahr_= passed 2/2 on 2026-11-13.
 
     - test_name: test_session_supervision_ahr_continuation_checkpoint_round_trip
       description: An immutable AHR checkpoint and aligned filesystem snapshot export through each supported real writer and parse back to the declared covered history and artifact digest.
-      status: pending
+      file: crates/ah-cli/tests/session_supervision_ahr_import.rs
+      status: passing
+      vacuity_guard: The source conversation parses to all four fixture markers and the Bash tool before any export is compared, and the AHR digest, git tree id and clean status are rechecked after every export.
+      falsifying_mutation: With no writer losses or tool renames declared (the tree before this change), the test failed for six of seven targets on 2026-11-13: dropped thinking, renamed tools, closing text moved ahead of the tool output.
+      evidence: =just test-rust-package-focused ah-cli --test session_supervision_ahr_import test_session_supervision_ahr_= passed 2/2 on 2026-11-13.
 
 *** Key Source Files
     - =crates/ah-domain-types/src/agent.rs= — Current resume booleans and complete agent inventory.
@@ -4010,12 +3606,17 @@
 
 *** Deliverables
     - [ ] Add a reusable supervisor/runner library and daemon RPC that atomically accepts a committed obligation or continuation assignment, verifies operation/profile/checkpoint/epoch identity, spawns the per-session runner, and returns an attachable terminal/event handle; route REST, TUI, task, ask, and continuation-aware executor =LaunchSession= through it.
-    - [ ] Route direct =ah <agent>= launchers through the same boundary while preserving PTY/headless behavior, detach/reattach, AHR recording, question automation, and explicit unmanaged modes.
+    - [ ] Route direct =ah <agent>= launchers through the same boundary while preserving PTY/headless behavior, detach/reattach, AHR recording, question automation, and explicit unmanaged modes. Name the surfaces: =ah claude=, =ah agent start=, =ah ask=, every other direct =ah <agent>= launcher, and sandboxed launches. Until a surface is routed it stays unmanaged or =legacy_unmanaged= and claims no ledger row; no CLI-to-ledger transport exists outside this daemon RPC.
+    - [ ] Admit launches through the hosted PostgreSQL ledger path by the same daemon RPC, with SQLite/PostgreSQL parity; until then hosted launches stay unmanaged or =legacy_unmanaged= and claim no ledger row.
     - [ ] Make the runner survive/reconnect across daemon loss and publish an owner-only, secret-free, write-ahead manifest with obligation/execution/epoch, process birth, socket, runtime, native/remote, and containment identities.
     - [ ] Implement Unix containment and strong termination behind the existing =ProcessContainer= trait (=crates/ah-proc-contain/src/traits.rs=, extended as the contract suite requires): process group/cgroup/pidfd where available and VM/container provider STONITH, each confirming the exact tree is gone before replacement. The macOS (process-group/audit-token equivalent) and Windows (Job Object/process-creation identity, no accidental kill-on-daemon-close) controllers are completed and verified on their own hosts in M4m and M4w against the same contract suite, so M4 builds and passes on Linux.
     - [ ] Send heartbeats and structured lifecycle/completion evidence through the reconnecting protocol, spooling while the daemon is absent and replaying idempotently on reconnect.
     - [ ] Rehydrate RunningAgent/TaskExecutor projections from an adopted runner so REST input, PTY subscription, pause/resume, and stop/cancel work; viewer detach remains distinct from terminal control.
     - [ ] Preserve the exact original agent/runtime version and launch capsule on automatic relaunch; only an admitted profile transition changes them, and every target launch consumes the operation's =ContinuationLaunchSpec= instead of ambient config.
+    - [ ] Admit every remaining launch surface of =PRODUCTION_LAUNCH_INVENTORY= (=crates/ah-session-supervision/src/production_inventory.rs=) through the daemon RPC, by name, under Agent Session Supervision §3.1 and §4: =RestVmOrContainerSession= (=handlers/vm_sessions.rs=), =TuiMultiplexerTask= (=SessionLauncher::launch_via_task_manager=), =AskOrResearchLocalAgent= (=parallel_query=, through =AgentStartArgs::run=), =InVmExecuteAgent= (=InVmLocalServices::execute_agent=), =CloudVmOutbox= (=CloudVmSessionLauncher::launch_via_outbox=), =AcpOrGuiAgent= and =DirectCliAgent= (=AgentStartArgs::run=, =agent_launchers.rs=). The low-level =AgentExecutorPrimitive= and =PtyAgentPrimitive= spawn only behind =AttestedManagedLaunch=. A surface not yet routed stays unmanaged or =legacy_unmanaged= and claims no ledger row; only =ExternalVendorOwnedProcess= is out of scope.
+    - [ ] Freeze the credential and model inputs of direct-launcher admission (Agent Session Supervision SS-3, SS-4 and §3): pin the resolved account, implicit or explicit, with its creation binding; reject a replaced or recreated account, a locked or malformed registry and an ambient-key fallback before any allocation; preserve vendor-native model omission and agent-specific model precedence; run the recorder preflight against the child's authorized store without unlocking it; treat a locked encrypted account as a typed nonterminal failure and integrate its unlock into direct launch and recovery; serialize concurrent credential replacement; bind native credential projection ownership to account creation, not only the account name; and admit the delegated child under the parent's authority and tenant through the daemon RPC. M1 decides the retention policy of a one-off explicit or environment key (specification §3.1 rule 3).
+    - [ ] Implement the shared-service preparation and lifetime of Agent Session Supervision §9.1 for supervised launches: prepare shared services outside the session's containment with a non-secret receipt that binds the actual state/configuration scope and runtime (the fixed local-daemon recipe, ACP and recorder endpoints derived from the complete control endpoint, outer/client/vendor scopes, recording reporting targets that keep daemon reporting and the legacy dashboard transport distinct); cold shared-service creation inside session containment fails closed; a shared or detached daemon survives normal and cancelled session retirement while session-owned descendants are retired and joined; a preparation failure keeps its original outcome through observation and cleanup.
+    - [ ] Retire ACP and terminal process trees under Agent Session Supervision §9.1: a standalone ACP execution retains its descendant-containment capability after launcher exit, stops inherited output writers and joins its readers; ACP cancellation addresses the negotiated native session identity (the local identity only before one exists); a pooled ACP process keeps its peers when one session detaches; a foreground terminal timeout retires the terminal before fallback cleanup; a failed or cancelled terminal create is reaped only on qualified no-allocation proof; remote command and tree retirement is acknowledged with a durable remote identity, never inferred from EOF.
 
 *** Verification
     - test_name: test_session_supervision_direct_launcher_detach_keeps_runner
@@ -4042,6 +3643,114 @@
       description: The shared controller contract suite, run here on Unix, container and VM controllers, stops the exact stale execution tree and confirms it is gone before replacement; unrelated and reused PIDs survive. The same suite is the gate of M4m (macOS) and M4w (Windows).
       status: pending
 
+    - test_name: test_current_additive_fingerprint_authenticates_contracted_supervision_shape
+      file: platform/crates/ah-migrate-hosted/tests/migration_pg.rs
+      description: Agent Session Supervision §3 and §12; real mandatory PostgreSQL migration authenticates the four supervision tables and immutable-capsule trigger function in the product additive catalog, not placeholder fixtures.
+      status: pending
+
+    - test_name: test_session_preparation_fixed_daemon_recipe_pins_pid_and_control
+      file: crates/ah-cli/src/rest_cli.rs
+      description: Agent Session Supervision §9.1 fixed local-daemon recipe retains exact selected PID/control identity for absent direct-preparation, already-qualified owner and conflicting environments, including Windows key case and verbatim/raw IPC spellings. Fresh actual integration remains a separate requirement.
+      status: pending
+
+    - test_name: test_scoped_service_endpoints_preserve_complete_control_identity
+      file: crates/ah-server/src/paths.rs
+      description: Platform-neutral mapping preserves the complete control identity for ACP and recorder endpoints, including two controls in one parent and raw Windows pipe spellings. The legacy default resolver is unchanged.
+      status: pending
+
+    - test_name: test_recording_reporting_targets_preserve_protocol_and_discovery_policy
+      file: crates/ah-cli/src/agent_launchers.rs
+      description: Convenience full recording requests library-only daemon reporting without legacy framing; direct explicit dashboard overrides, no-monitoring, and implicit passthrough local-only behavior remain distinct without eagerly probing malformed discovery.
+      status: pending
+
+    - test_name: test_real_core_preparation_preserves_services_after_normal_and_cancelled_sessions
+      description: Agent Session Supervision §9.1 and Agent Recorder §8.1: the actual core fixed preparation, recorder and real Claude ACP, with only the LLM mocked, leave the preparation's services running after a normal and after a cancelled session.
+      status: pending
+
+    - test_name: test_real_core_explicit_key_preserves_services_after_normal_and_cancelled_sessions
+      description: Retains the original actual core/Claude explicit one-off API-key expected-success lifecycle after factoring it from the environment-key ownership cell. No ignored/expected-error conversion or fabricated reference; policy and implementation remain open, and full acceptance must include this variant.
+      status: pending
+
+    - test_name: test_acp_observation_standalone_negotiated_identity
+      file: crates/ah-agents/src/acp_session.rs
+      description: Agent Session Supervision §9.1 (ACP cancellation addresses the negotiated native session identity) Actual standalone start negotiates same-ID and rejects empty/missing/nonstring/oversized identities before initial prompt. Owned protocol peer requests are parsed for exact method/params; retained live image/handle is observed signalled before harness cleanup. Five controlled-peer cells, not real-vendor, whole-tree/reader joining or crash-atomic proof.
+      status: pending
+
+    - test_name: test_acp_observation_shared_negotiated_routing
+      file: crates/ah-agents/src/acp_pool.rs
+      description: Agent Session Supervision §9.1 (pooled ACP process; detaching one session must not retire its peers) paired actual shared protocol sessions use distinct correlated session/new UUIDs, distinct and same-ID negotiation, alias collision denial, old stop/Drop after reuse, exact original/native/local updates and shared-string PromptResponse routing for both current sessions. Process/router retirement precedes failure propagation; per-session reader joins and full-channel progress remain separate open duties.
+      status: pending
+
+    - test_name: test_session_preparation_acp_client_vendor_scopes_and_prevalidation
+      description: Shared actual command resolver distinguishes outer/client/vendor scopes and cwd, prevalidates derived config and semantic URL before the service loop, restores process context, preserves explicit remote precedence and emits only non-secret target bindings.
+      status: pending
+
+    - test_name: test_real_preparation_failure_survives_observation_and_cleanup_join
+      description: Real fixed AH helper rejects an exact child AH_BIN runtime-binding mismatch before agent execution; fresh clone observation and cleanup preserve the exact original outcome without repolling a completed Shared future. The unexecuted invalid-TOML premise was discarded because existing configuration loading ignores malformed layers.
+      status: pending
+
+    - test_name: test_direct_agent_model_selection_preserves_agent_specific_precedence
+      file: crates/ah-cli/src/agent/start.rs
+      description: The shared direct-launch/config resolver preserves generic versus agent-specific model precedence and does not infer a model from another agent's override (§3).
+      status: pending
+
+    - test_name: test_direct_agent_frozen_account_failure_preserves_obligation
+      file: crates/ah-cli/src/agent/start.rs
+      description: Production admission and preparation pin an initially implicit account; loss of all selected material cannot use an ambient key, and missing/recreated accounts leave the reopened obligation unchanged, progressing and unallocated (§1, §3).
+      status: pending
+
+    - test_name: test_admitted_account_projection_rejects_replacement_after_pin
+      file: crates/ah-cli/src/agent/start.rs
+      description: Actual config preparation after one admission/pin rejects a well-formed recreated account and a same-creation encryption change without native/payload/obligation writes; restoring the admitted creation permits native refresh and re-import (§3, SS-3, SS-4). This is boundary validation, not concurrent cross-file transaction proof.
+      status: pending
+
+    - test_name: test_admitted_proxy_primary_rejects_replacement_after_pin
+      file: crates/ah-cli/src/agent/start.rs
+      description: Actual proxy-primary material preparation enforces the admitted creation after pinning, returns typed Locked for a newly encrypted account, and preserves same-account native refresh plus the reopened obligation (§3, SS-3, SS-4). Real HTTP credential use and runtime switching remain separate gates.
+      status: pending
+
+    - test_name: test_host_home_admission_ignores_implicit_account_without_projecting_it
+      file: crates/ah-cli/src/agent/start.rs
+      description: Real implicit resolution/admission/preparation leaves host credentials untouched, records no unused account reference or fictitious owner, and still rejects an explicit stored account in host-home mode; isolated admitted selections remain frozen (§3, SS-4).
+      status: pending
+
+    - test_name: test_explicit_account_recorder_preflight_uses_selected_store_without_unlock
+      file: crates/ah-cli/src/agent/start.rs
+      description: Recorder preflight uses the child's actual authorized credential store despite a different --cwd, accepts encrypted metadata without reading/unlocking its payload, rejects an invalid explicit registry, and never runs implicit selection or allocates a session (§1, §3).
+      status: pending
+
+    - test_name: test_codex_account_launcher_persists_resolvable_reference_without_owner
+      file: tests/e2e-tests/launcher-commands/tests/launcher_basic.rs
+      description: After the production default resolver chooses the explicitly newer competing account from the saved store with no requested account or hint, real recorded Codex launched with the selected alias sends that selected account's exact Authorization on nonempty HTTP requests despite ambient OPENAI_API_KEY/CODEX_API_KEY values, performs scenario filesystem work, and retains the canonical resolvable reference without alias, secret or fictitious owner in its reopened obligation; only the LLM API is mocked (§1, §3, §13; Credentials Management credential precedence).
+      status: pending
+
+    - test_name: test_codex_account_fixture_default_selection_precondition
+      file: tests/e2e-tests/launcher-commands/tests/launcher_basic.rs
+      description: Shared real account-store fixture proves a tied-timestamp control selects the first inserted account while explicitly newer valid timestamps select the competitor, using saved/reopened AccountRegistry ordering and the production default resolver's full Account result with no explicit account/hint; no agent or LLM process runs in this lower-layer test (§3; Credentials Management account selection).
+      status: pending
+
+    - test_name: test_codex_explicit_corrupt_account_cannot_launch_with_ambient_key
+      file: tests/e2e-tests/launcher-commands/tests/launcher_basic.rs
+      description: The real convenience launcher rejects an explicit malformed account registry despite an ambient API key, before admission/native-home allocation/LLM traffic and without source-line or secret leakage (§1, §3, §13).
+      status: pending
+
+    - test_name: test_llm_retirement_gate_holds_all_matching_requests
+      description: Real HTTP concurrency regression proves all matching tool-result requests remain held until observation, unrelated requests pass, and latch release unblocks both (§12; only the LLM boundary is simulated).
+      status: pending
+
+    - test_name: test_real_claude_acp_timeout_retires_terminal_before_rest_cleanup
+      description: Real Claude ACP foreground timeout/release through production REST/CLI, exact advertised tool and HTTP history, witnessed live process/listener and retirement at a held LLM boundary before fallback cleanup; final Tokio runtime also exits naturally (§4, §12). This is command retirement and successful final-text evidence, not whole-session completion proof.
+      status: pending
+
+    - test_name: test_detached_daemon_survives_session_launcher_retirement
+      description: The real public core process owner and production detached-daemon spawn primitive must not silently combine to kill a deliberately shared service on normal session exit. A bounded same-user TCP fixture proves live-before-exit and freezes absence before private teardown; this is cross-crate lifetime evidence, not a real daemon, VM, vendor, or recovery test. (§4, §9, §12).
+      status: pending
+
+    - test_name: test_session_supervision_launch_inventory_surfaces_admitted_or_unmanaged
+      file: crates/ah-session-supervision/src/production_inventory.rs
+      description: Agent Session Supervision §3.1 and §4; every =ProductionLaunchSurface= other than the REST first launch is either admitted through the daemon RPC (obligation, capsule and fence committed before the spawn) or recorded as unmanaged with no ledger row, and the inventory validator rejects a managed surface that bypasses the coordinator.
+      status: pending
+
 *** Key Source Files
     - =crates/ah-tui/src/record.rs= — Existing recorder/runner process, session socket, and reconnecting daemon client.
     - =crates/ah-server/src/recorder.rs= — Daemon-side runner aggregation and reconnect grace.
@@ -4049,7 +3758,11 @@
     - =crates/ah-cli/src/agent_launchers.rs= — Direct recorded launch flow.
     - =crates/ah-cli/src/agent/session_restart.rs= — Existing liveness, fencing, snapshot, and substrate controller pieces.
     - =specs/Public/Executor-Enrollment.md= — Existing RPC composition and continuation-aware LaunchSession contract.
-
+    - =crates/ah-session-supervision/src/production_inventory.rs= — Closed inventory of every launch surface this milestone admits.
+    - =crates/ah-cli/src/agent/account_resolution.rs= and =crates/ah-cli/src/agent/start.rs= — Account selection and direct-launch admission.
+    - =crates/ah-agents/src/codex.rs= — Native auth-mode guard and credential-role application for account API-key authority.
+    - =crates/ah-agents/src/terminal_executor.rs= and =crates/ah-agents/src/acp_session.rs= — Terminal release, ACP startup ownership and native session identity.
+    - =tests/e2e-tests/launcher-commands= — Real launcher admission assertions.
 
 ** M4m: macOS Containment Controller and Runner Contract
    :PROPERTIES:
@@ -4065,6 +3778,8 @@
 *** Deliverables
     - [ ] Extend the existing macOS containment code (=crates/ah-proc-contain/src/macos=) behind the =ProcessContainer= trait to meet the M4 contract suite: process-group plus audit-token or equivalent birth identity for adoption and strong termination.
     - [ ] Run the M4 shared controller contract suite and the runner-survives-daemon-loss, manifest, and spool-replay tests of M4 on macOS; fix platform differences in the shared runner code, keeping the M4 suite's test names and assertions unchanged.
+    - [ ] Publish the macOS process identity for a daemon launch (Agent Session Supervision §3.1 rule 5): PID with the kernel process start time, the process-group containment identity, and the daemon and host boot ids, all read from the process the executor started, so a REST launch on macOS reaches =live= instead of staying =launching= with a consumed fence; an identity is never invented.
+    - [ ] Keep exited-session-leader recovery in the PTY recorder narrow on non-Linux Unix (§9.1): recover only a pinned =ESRCH= child, never another refusal or a PID this process does not hold as an unreaped child.
 
 *** Verification
     - test_name: test_session_supervision_process_tree_fence_macos
@@ -4073,6 +3788,16 @@
 
     - test_name: test_session_supervision_daemon_loss_runner_reconnects_macos
       description: The M4 daemon-loss reconnect and re-adoption test passes on macOS with the same assertions as on Linux.
+      status: pending
+
+    - test_name: test_session_supervision_rest_launch_publishes_identity_macos
+      file: crates/ah-rest-server/src/executor/tests/managed_launch.rs
+      description: Agent Session Supervision §3.1 rule 5; on macOS a real REST launch publishes pid, kernel start time, boot ids and process group read from the spawned process, becomes live, and never invents an identity when one cannot be read.
+      status: pending
+
+    - test_name: test_an_exited_leader_is_recovered_only_for_a_pinned_esrch_child
+      file: crates/ah-recorder/src/pty_utils.rs
+      description: The exited-leader recovery refuses any refusal that is not ESRCH, refuses a PID this process does not hold as an unreaped child, and never selects the caller's own PID, process group or session (§4, §12).
       status: pending
 
 *** Key Source Files
@@ -4094,6 +3819,8 @@
 *** Deliverables
     - [ ] Extend the existing Windows containment code (=crates/ah-proc-contain/src/windows=) behind the =ProcessContainer= trait to meet the M4 contract suite: Job Object membership and process-creation-time identity for adoption and strong termination, with no kill-on-daemon-close side effect.
     - [ ] Run the M4 shared controller contract suite and the runner-survives-daemon-loss, manifest, and spool-replay tests of M4 on Windows; fix platform differences in the shared runner code, keeping the M4 suite's test names and assertions unchanged.
+    - [ ] Publish the Windows process identity for a daemon launch (Agent Session Supervision §3.1 rule 5): PID with the process creation time, the Job Object identity, and the daemon and host boot ids, all read from the process the executor started, so a REST launch on Windows reaches =live= instead of staying =launching= with a consumed fence; an identity is never invented.
+    - [ ] Complete the Windows session containment of Agent Session Supervision §9.1 on this controller: classifier inventory publication and retirement, atomic workload creation with Job assignment before the first instruction (closing the owner-death gap between suspended creation and Job assignment), the private workload owner (=crates/ah-cli/src/private_workload.rs=), exact-handle command Job retirement with retryable proof, ownership of a failed reader or coordinator thread creation, ACP descendant retirement after launcher exit, raw-pipe recorder peer validation, and shared-daemon survival outside the transient session Job without generic breakaway.
 
 *** Verification
     - test_name: test_session_supervision_process_tree_fence_windows
@@ -4104,9 +3831,176 @@
       description: The M4 daemon-loss reconnect and re-adoption test passes on Windows with the same assertions as on Linux.
       status: pending
 
+    - test_name: test_session_supervision_rest_launch_publishes_identity_windows
+      file: crates/ah-rest-server/src/executor/tests/managed_launch.rs
+      description: Agent Session Supervision §3.1 rule 5; on Windows a real REST launch publishes pid, process creation time, Job Object identity and boot ids read from the spawned process, becomes live, and never invents an identity when one cannot be read.
+      status: pending
+
+    - test_name: test_windows_classifier_retirement_retry_preserves_replaced_aliases
+      file: crates/ah-proc-contain/src/windows/session_classifier/tests/publication.rs
+      description: Agent Session Supervision §9.1 cleanup ownership; after a genuine sharing-denied retirement, replacement of either publication alias must preserve foreign bytes across retry. No execution is allocated; exact fixture cleanup precedes the final assertion.
+      status: pending
+
+    - test_name: test_windows_classifier_partial_retirement_never_revisits_resolved_aliases
+      file: crates/ah-proc-contain/src/windows/session_classifier/tests/publication.rs
+      description: Agent Session Supervision §9.1 exact cleanup ownership; resolve an owned, absent or foreign final alias, encounter genuine staging-reader contention, then preserve the recreated final name on retry. Same-handle verification blocks actual rename/unlink attempts; a returned error after the last unlink releases the anchor on retry without revisiting either name.
+      status: pending
+
+    - test_name: test_windows_classifier_retirement_rejects_reparse_and_retains_uncertain_aliases
+      file: crates/ah-proc-contain/src/windows/session_classifier/tests/publication.rs
+      description: Agent Session Supervision §9.1 both publication aliases; genuine locked foreign replacements retain retry state, and real reparse replacements are identified as named objects rather than followed to the original file. Foreign bytes/dangling links survive while owned aliases retire; exact fixture work root becomes absent.
+      status: pending
+
+    - test_name: test_windows_classifier_initial_publication_is_invisible_until_complete
+      file: crates/ah-proc-contain/src/windows/session_classifier/tests/publication.rs
+      description: Agent Session Supervision §9.1 complete base publication before allocation; concurrent production readers at four barriers, staging exclusion, both alias protections and ancestor rename denial.
+      status: pending
+
+    - test_name: test_windows_classifier_witness_publication_is_immutable_and_retryable
+      file: crates/ah-proc-contain/src/windows/session_classifier/tests/publication.rs
+      description: Agent Session Supervision §9.1 immutable protected base, actual durable/effective witness before resume, one-time update, real reader-denied cleanup and exact owner retirement/retry.
+      status: pending
+
+    - test_name: test_windows_classifier_companion_uncertainty_and_legacy_records
+      file: crates/ah-proc-contain/src/windows/session_classifier/tests/publication.rs
+      description: Agent Session Supervision §9.1 malformed, unreadable, mismatched and conflicting companion records fail closed; embedded v1 remains readable and enumerate-versus-retirement NotFound remains uncertainty.
+      status: pending
+
+    - test_name: test_windows_classifier_publication_crash_keeps_committed_records_complete
+      file: crates/ah-proc-contain/src/windows/session_classifier/tests/publication.rs
+      description: Agent Session Supervision §9.1 eight real contained publisher-crash barriers; initial has no allocation, witness root signals and query Job empties before enclosing fallback, committed records stay complete and exact fixture roots become absent.
+      status: pending
+
+    - test_name: test_windows_classifier_publication_errors_never_release_execution_or_foreign_files
+      file: crates/ah-proc-contain/src/windows/session_classifier/tests/publication.rs
+      description: Agent Session Supervision §9.1 sixteen returned-error/disappearance/replacement cells prevent allocation/resume, preserve foreign or uncertain state and retire exact ownership; real unprivileged reparse replacement distinguishes followed from named identity.
+      status: pending
+
+    - test_name: test_windows_private_scope_complete_coverage_is_fail_closed
+      file: crates/ah-proc-contain/src/windows/session_classifier.rs
+      description: Agent Session Supervision §9.1 native checkpoint lint correction reuses already-checked path coverage; empty, wholly missing and partial coverage cannot select a scope, while complete coverage retains every depth and its minimum. Existing real nested-scope tests remain mandatory.
+      status: pending
+
+    - test_name: test_windows_test_diagnostics_preserve_output_and_handle_broken_streams
+      file: crates/ah-proc-contain/src/windows.rs
+      description: Logging Guidelines test-diagnostic exception and Agent Session Supervision §9.1; exact diagnostic messages/path/size survive normal output and nonpanicking console fallback, write and flush errors are explicit, and both broken streams return an error without obscuring existing durable test logs.
+      status: pending
+
+    - test_name: test_private_workload_absent_stdio_never_borrows_invalid_handle
+      file: crates/ah-cli/src/private_workload.rs
+      description: Agent Session Supervision §9.1 owner stdio conversion classifies NULL/INVALID_HANDLE_VALUE before BorrowedHandle construction and maps absent streams to NUL; a real file duplicate is separately owned and noninheritable. Lower conversion seam, not an actual detached-console CLI test.
+      status: pending
+
+    - test_name: test_private_workload_cancellation_and_signal_error_retire_atomic_owner
+      file: crates/ah-cli/src/private_workload.rs
+      description: Agent Session Supervision §9.1 real atomic owner with injected ready cancellation/source-error futures preserves130/original IO failure and observes exact root signal before fallback; normal Tokio runtime shutdown joins. This is lower wait-boundary cancellation, not actual Windows console Ctrl-C delivery.
+      status: pending
+
+    - test_name: test_private_workload_retirement_error_keeps_outcome_and_exact_retry
+      file: crates/ah-cli/src/private_workload.rs
+      description: Agent Session Supervision §9.1 actual initial ZERO confirmation and second ZERO retry retain the typed error and exact owner and the original 0/37/130/wait-error outcomes; the same root is sampled live before confirmation and signalled after the successful retry, before fallback. Both timeout kinds are covered.
+      status: pending
+
+    - test_name: test_private_workload_dispatch_retry_does_not_change_ordinary_outcomes
+      file: crates/ah-cli/src/main.rs
+      description: Agent Session Supervision §9.1 executable-only private outcome retry preserves full-width/cancel/error values and cannot expose success when cleanup is unconfirmed; ordinary success and original OS error bypass private cleanup entirely.
+      status: pending
+
+    - test_name: test_windows_command_spawn_error_reporting_is_bounded_while_retirement_busy
+      file: crates/ah-proc-contain/src/windows.rs
+      description: Agent Session Supervision §9.1 bounded startup-retirement error formatting uses conservative try_lock rather than waiting indefinitely. Real held lock and worker-ready handshake precede bounded observation; lock release, worker join, exact root signal and empty Job precede every assertion.
+      status: pending
+
+    - test_name: test_windows_spawn_error_keeps_classifier_cleanup_pending_after_process_retirement
+      file: crates/ah-proc-contain/src/windows/session_classifier.rs
+      description: Agent Session Supervision §9.1 real exact-file sharing denial returns OS32 after physical root signal/empty Job while publication and namespace pins remain. Diagnostic stays pending=true until blocker release and successful exact retry removes the record, then pending=false; original startup failure is retained.
+      status: pending
+
+    - test_name: test_windows_workload_atomic_launch_preserves_argv_env_cwd_stdio
+      file: crates/ah-proc-contain/src/windows/atomic_launch/tests.rs
+      description: Agent Session Supervision §9.1 native creation preserves exact argv/cwd/stdio and inherited/replaced/cleared environment, ordinal Unicode keys and hidden drive entries. each invalid recipe asserts exact InvalidInput/message/no OS cause and unreached per-command prepublication observer through the public entrypoint, with reached positive inherit/replace controls. dedicated-spawner qualification and legacy caller gaps remain.
+      status: pending
+
+    - test_name: test_windows_workload_atomic_launch_owned_before_first_instruction
+      file: crates/ah-proc-contain/src/windows/atomic_launch/tests.rs
+      description: Agent Session Supervision §9.1 ordered creation-time Jobs and exact suspended root publication precede native work; actual classifier/ancestor administrative handles are noninheritable, unrelated inherited-writer denial uses real EOF while child live, and two native launches overlap after both duplicate sets exist before CreateProcess. No production dotdot relaxation or canonical-wrapper acceptance.
+      status: pending
+
+    - test_name: test_windows_workload_atomic_launch_failure_retains_cleanup
+      file: crates/ah-proc-contain/src/windows/atomic_launch/tests.rs
+      description: Agent Session Supervision §9.1 failures retain original cause and exact cleanup authority, joined EOF and empty Job. adds real primary-thread ResumeThread count0 after explicit flushed leaf readiness, exact Other/message/no OS cause, live error-owner retention and retirement/empty Job/EOF join with one tail. all three injected boundaries, invalid-PE native control, exact prepublication administrative-stdio denial and reader-error join remain.
+      status: pending
+
+    - test_name: test_windows_workload_atomic_launch_spawner_crash_boundaries
+      file: crates/ah-proc-contain/src/windows/atomic_launch/tests.rs
+      description: Agent Session Supervision §9.1 exact spawner hard death at all four original barriers; query-only classifier cannot pin anonymous ancestor. live sentinel is an exact outer-Job member and inner-classifier nonmember before action and still live after inner root/descendant signals, classifier empty and tested EOF/readjoin, before outer fallback. Explicit exact outer retirement then signals sentinel, empties Jobs and joins its separate allowlisted pipe. Not canonical-wrapper/shared-service or legacy migration acceptance.
+      status: pending
+
+    - test_name: test_windows_workload_atomic_launch_descendants_retire_after_root_exit
+      file: crates/ah-proc-contain/src/windows/atomic_launch/tests.rs
+      description: Agent Session Supervision §9.1 parent retains live root/descendant before releasing normal root exit; descendant holds real output pipe until exact Job retirement and joined EOF. leaf tail flush precedes readiness.
+      status: pending
+
+    - test_name: test_windows_job_query_exact_growth_boundaries
+      file: crates/ah-proc-contain/src/windows.rs
+      description: Agent Session Supervision §9.1 containment queries return exactly9/17 explicitly retained suspended members across flexible-array growth boundaries; both cells prove exact-handle retirement before asserting query results. Query-only proof, not atomic process allocation or service-lifetime evidence.
+      status: pending
+
+    - test_name: test_windows_command_job_request_does_not_depend_on_retirement_proof
+      file: crates/ah-proc-contain/src/windows.rs
+      description: Independent immutable request capability remains usable with held/poisoned confirmation lock; injected capture/wait failures remain unconfirmed until explicit retry. Published assignment state restricts root fallback to unassigned failures.
+      status: pending
+
+    - test_name: test_terminal_failed_spawn_releases_confirmed_empty_allocation
+      file: crates/ah-agents/src/terminal_executor.rs
+      description: A real missing executable on the strict Windows launcher remains a startup error, while typed no-allocation evidence permits releasing its registered terminal; this does not classify arbitrary Unix/remote startup failures (§1, §12).
+      status: pending
+
+    - test_name: test_windows_command_job_retires_root_descendant_and_retries_proof
+      file: crates/ah-proc-contain/src/windows.rs
+      description: Real root/descendant commands retire through retained Job/process handles; injected capture, terminate, wait and confirmation errors retain the same capability for retry (§4, §12; live-owner Windows scope).
+      status: pending
+
+    - test_name: test_windows_command_job_failed_spawn_keeps_cleanup_capability
+      file: crates/ah-proc-contain/src/windows.rs
+      description: Assignment/resume failures retain the actual suspended command capability until physical retirement; not evidence for owner death between creation and Job assignment (§1, §12).
+      status: pending
+
+    - test_name: test_windows_command_job_thread_discovery_fails_closed
+      file: crates/ah-proc-contain/src/windows.rs
+      description: A wrong root/PID binding rejects before any enumeration/open/resume hook; ambiguous, failed and already-dead thread discovery rejects without losing cleanup ownership (§11).
+      status: pending
+
+    - test_name: test_windows_command_job_dead_unassigned_root_and_lock_timeout
+      file: crates/ah-proc-contain/src/windows.rs
+      description: Cleanup respects lock-acquisition deadlines and confirms an already-dead unassigned root through its exact process handle (§4, §12).
+      status: pending
+
+    - test_name: test_owned_capture_failure_retires_real_command_without_phantom_worker
+      file: crates/ah-recorder/src/passthrough_recorder.rs
+      description: Real Windows commands with capture-coordinator failures before and after root retirement retain exact cleanup capability, join readers, and report recording failure separately from physical retirement (§4, §12).
+      status: pending
+
+    - test_name: test_windows_command_job_try_wait_preserves_exit_codes
+      file: crates/ah-proc-contain/src/windows.rs
+      description: A real stdin-gated owned command polls live then exited for codes 0, 17 and 259; signalled process identity distinguishes final 259 from STILL_ACTIVE, preserving status through Job retirement (§4, §12).
+      status: pending
+
+    - test_name: test_scoped_recording_connection_uses_raw_pipe_peer_and_rejects_bad_discovery
+      file: crates/ah-server/src/recorder.rs
+      description: Exact self-exec private owner runs the same-process raw-pipe component, verifies the actual raw-pipe stream, rejects mismatched expected peer/control identity and malformed publication, and confirms child Job retirement before state cleanup. Three deterministic cleanup-policy cases preserve discovery on unconfirmed spawn/explicit/fallback retirement. Linked parent/child logs remain durable. This is not real-daemon, foreign-peer-process or vendor-agent integration proof.
+      status: pending
+
+    - test_name: test_acp_child_retirement_joins_inherited_writer_after_launcher_exit
+      description: Windows component regression through actual ACP spawn_and_initialize. Live-root EOF retires both retained handles, read-error publishes Failed and retains exact error across joined retry, and every role returns naturally before outer fallback. Protocol fixture only, not real-vendor or crash-atomic allocation proof.
+      status: pending
+
 *** Key Source Files
     - =crates/ah-proc-contain/src= — Existing containment primitives, =ProcessContainer= (=traits.rs=) and the per-OS modules.
     - =crates/ah-tui/src/record.rs= — Runner process and reconnecting daemon client.
+    - =crates/ah-proc-contain/src/windows.rs= — Exact-handle Windows command Job ownership and retryable live-owner retirement.
+    - =crates/ah-cli/src/private_workload.rs= — Windows private workload owner.
+    - =crates/ah-recorder/src/passthrough_recorder.rs= — Strict recorder cleanup and owned capture lifetimes.
 
 ** M5: Startup/Periodic Reconciliation and Fenced Relaunch
    :PROPERTIES:
@@ -4121,13 +4015,14 @@
     Supervision §4, §5, §7, and §9.
 
 *** Deliverables
-    - [ ] Implement one library-owned =SessionSupervisor= state machine for startup, periodic checks, explicit retry, dormant delivery, fleet takeover, and hosted HA; load obligations before stale-recording finalization and replace the unconditional =Stopped=/=Interrupted= marking of a lost execution (NI-OD5, spec section 2.1) with terminal/adopt/park/recover decisions.
+    - [ ] Implement one library-owned =SessionSupervisor= state machine for startup, periodic checks, explicit retry, dormant delivery, fleet takeover, and hosted HA (including the hosted PostgreSQL ledger path M4 admits launches through); load obligations before stale-recording finalization and replace the unconditional =Stopped=/=Interrupted= marking of a lost execution (NI-OD5, spec section 2.1) with terminal/adopt/park/recover decisions.
     - [ ] For local loss, execute the full order: claim → classify → bump epoch/fence → STONITH exact process/substrate → confirm gone → select last fenced snapshot/history cursor → reserve recovery generation → materialize native/remote continuation → launch/attach → verify same session identity → adopt → publish recovered.
     - [ ] Wire the current crash loop through the real controller, fenced snapshot, =ProductionResumeMachinery=, and adoption path; the resumer consumes the durable launch capsule and M2 strategy rather than short names or ambient configuration.
     - [ ] Reconcile uncertain local resources/processes by stable identity before allocation, and query remote provider state before action so active jobs attach, terminal jobs produce proof, resumable jobs resume, and ambiguity blocks visibly.
     - [ ] Apply bounded exponential backoff, jitter, concurrency limits, and circuit breaking while preserving the obligation; blockers wake on relevant state changes and periodic retry.
     - [ ] Order input queued during fencing/resume after any required recovery instruction and consume it only in the adopted generation; inconclusive liveness/fencing becomes =recovery_blocked(fence_unconfirmed)= and never authorizes a naked replacement.
     - [ ] Implement one crash-resumable =SessionContinuationCoordinator= around existing seams: dispatch acknowledged live model switches through =RunningAgent::set_model=; drive restart-backed transitions from AHR checkpoint through the production writer/resumer; extend =SessionForker= branch handlers for target/executor selection; and adapt =SwitchOsOrchestrator= to the same operation/assignment state machine without changing its CLI contract.
+    - [ ] Route dormant resume (=TaskExecutor::launch_resumed_task= and the CLI resume path, production inventory surface =RestDormantResume=) through the §3.1 start sequence as a recovery attempt under a recovery claim (§3.1 rule 6, §4): claim, bump the epoch and commit the attempt, its idempotency key and the capsule pin before the spawn, consume the fence, publish the process identity, and never run as a second first launch.
 
 *** Verification
     - test_name: test_session_supervision_startup_salvage_then_recover
@@ -4164,6 +4059,11 @@
 
     - test_name: test_session_supervision_agent_initiated_continuation_same_obligations
       description: Agent-command and developer-REST variants of each admitted transition/fork produce identical AHR, epoch, assignment, parent/child, and cleanup state transitions with distinct initiator attribution only.
+      status: pending
+
+    - test_name: test_session_supervision_dormant_resume_is_recovery_attempt
+      file: crates/ah-rest-server/src/executor/tests/managed_launch.rs
+      description: Agent Session Supervision §3.1 rule 6 and §4; resuming a stopped or interrupted REST session through =launch_resumed_task= and the CLI resume path commits a recovery claim, epoch bump and recovery attempt before the spawn, reuses the durable capsule, publishes the process identity, and a concurrent second resume is rejected by the claim.
       status: pending
 
 *** Key Source Files
@@ -4366,10 +4266,21 @@
 *** Deliverables
     - [ ] Add a per-user Windows =ah daemon serve= autostart/supervision path through the appropriate SCM/task/app integration; do not confuse it with the existing enrollment-daemon service.
     - [ ] Provide the Windows platform boot-identity source behind the M7 boot-identity interface and run the boot-generation reconciliation matrix with it (same boot reuses, changed boot invalidates, regressed identity blocks).
+    - [ ] Keep the Windows daemon runtime identity and payload retention exact (Agent Session Supervision §3): the installed activation payload of an open obligation is retained across Windows case aliases of the current version, and the canonical Win32 SQLite filename keeps its migration lock and runtime pool identity for the daemon's database.
 
 *** Verification
     - test_name: test_session_supervision_windows_user_daemon_boot_recovers
       description: A Windows VM proves the installed per-user daemon starts through the chosen service mechanism and recovers a supervised real-agent session after reboot without relying on the enrollment service.
+      status: pending
+
+    - test_name: test_activation_cleanup_preserves_current_native_case_alias
+      file: crates/ah-activation-store/tests/m6_cleanup_gate.rs
+      description: Agent Session Supervision §3 payload retention; An actual Windows case alias of the current version resolves to the same native root and cleanup refuses without deleting its payload.
+      status: pending
+
+    - test_name: test_sqlite_canonical_filename_url_keeps_lock_and_runtime_identity
+      file: crates/ah-local-db/src/connection.rs
+      description: Preserves the exact Win32 canonical native filename across typed serialization, migration lock selection and SQLx runtime parsing; includes literal percent/hash/space characters. higher daemon/CLI startup remains separate.
       status: pending
 
 *** Key Source Files

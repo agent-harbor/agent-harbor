@@ -83,8 +83,14 @@ pub enum PromptSlot {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ArgPart {
-    /// A fixed word (`resume`, `--resume`, `session`).
+    /// A fixed word (`resume`, `--resume`, `threads`).
     Lit { value: String },
+    /// A leading subcommand that selects the agent's interactive mode, which
+    /// an `ah <agent>` launcher chooses itself: goose's `session`, which its
+    /// launcher replaces with `run` for one non-interactive turn. Rendered as
+    /// a literal word in the direct command; left out of the arguments handed
+    /// to a launcher ([`LaunchRecipe::passthrough_args`]).
+    LauncherMode { value: String },
     /// The durable native session/thread/conversation id.
     NativeId { slot: ValueSlot },
     /// The model, rendered per the recipe's [`LaunchRecipe::model`].
@@ -518,6 +524,15 @@ fn is_hyphenated_uuid(text: &str) -> bool {
         && groups.iter().all(|group| group.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
+/// Which words of a recipe [`LaunchRecipe::selection_argv`] renders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Form {
+    /// After an `ah <agent>` launcher's `--`: no mode, no prompt.
+    Passthrough,
+    /// The direct command, without settings.
+    Direct,
+}
+
 /// Builds argv while tracking whether `--` has ended option parsing.
 struct ArgvBuilder {
     words: Vec<OsString>,
@@ -606,6 +621,25 @@ impl LaunchRecipe {
         input: &RenderInput,
         secrets: &dyn SecretResolver,
     ) -> Result<StructuredLaunch, RenderError> {
+        let argv = self.render_argv(id_format, input)?;
+        let env = self.render_env(input, secrets)?;
+        Ok(StructuredLaunch {
+            program: OsString::from(&self.program),
+            argv,
+            env,
+            cwd: input.cwd.clone(),
+        })
+    }
+
+    /// The argv words of [`Self::render`] alone, for a caller that runs the
+    /// agent in an environment it already holds (the operator's own, where
+    /// the native store is): the same checks, the same words, no environment
+    /// is resolved.
+    pub fn render_argv(
+        &self,
+        id_format: &IdFormat,
+        input: &RenderInput,
+    ) -> Result<Vec<OsString>, RenderError> {
         if !input.cwd.is_absolute() {
             return Err(RenderError::CwdNotAbsolute);
         }
@@ -628,7 +662,7 @@ impl LaunchRecipe {
         let mut emitted_switches: Vec<String> = Vec::new();
         for part in &self.argv {
             match part {
-                ArgPart::Lit { value } => {
+                ArgPart::Lit { value } | ArgPart::LauncherMode { value } => {
                     if argv.options_ended {
                         argv.words.push(value.into());
                     } else {
@@ -696,7 +730,146 @@ impl LaunchRecipe {
                 }
             }
         }
+        Ok(argv.words)
+    }
 
+    /// A one-line description of the direct resume command for people
+    /// (capability reports): the program and the words
+    /// [`Self::direct_argv`] renders, with `<id>` and `[<prompt>]` standing
+    /// for the values. Never run: it is not quoted for any shell.
+    pub fn template(&self) -> String {
+        let mut words = vec![self.program.clone()];
+        for part in &self.argv {
+            match part {
+                ArgPart::Lit { value } | ArgPart::LauncherMode { value } => {
+                    words.push(value.clone())
+                }
+                ArgPart::NativeId { slot } => match slot {
+                    ValueSlot::Positional => words.push("<id>".to_string()),
+                    ValueSlot::Option { flag } => {
+                        words.push(flag.clone());
+                        words.push("<id>".to_string());
+                    }
+                    ValueSlot::Joined { flag } => words.push(format!("{flag}=<id>")),
+                },
+                ArgPart::Prompt { slot } => match slot {
+                    PromptSlot::Positional {
+                        always_end_of_options: true,
+                    } => words.push("[-- <prompt>]".to_string()),
+                    PromptSlot::Positional { .. } => words.push("[<prompt>]".to_string()),
+                    PromptSlot::Option { flag } => words.push(format!("[{flag} <prompt>]")),
+                },
+                ArgPart::Cwd { flag } => {
+                    words.push(flag.clone());
+                    words.push("<cwd>".to_string());
+                }
+                ArgPart::Model | ArgPart::Sandbox | ArgPart::Approval => {}
+            }
+        }
+        words.join(" ")
+    }
+
+    /// The arguments an `ah <agent>` launcher hands the agent, after its own
+    /// `--`, to resume `native_id`: only the words that select the
+    /// conversation (the recipe's literals and its native id, as
+    /// [`Self::render`] places them). Everything else is the launcher's: it
+    /// chooses the mode ([`ArgPart::LauncherMode`]), passes the model,
+    /// sandbox and approval settings in its own options, runs the agent in
+    /// its working directory and environment, and delivers the prompt.
+    pub fn passthrough_args(
+        &self,
+        id_format: &IdFormat,
+        native_id: &str,
+    ) -> Result<Vec<String>, RenderError> {
+        self.selection_argv(id_format, native_id, None, Form::Passthrough)
+    }
+
+    /// The arguments of the direct command that resumes `native_id` with
+    /// `prompt` as its first turn, in the environment and working directory
+    /// the caller runs it in: the recipe's mode, literals, native id and
+    /// prompt, and none of its settings (the caller keeps the agent's own
+    /// configured model, sandbox and approval). A recipe that names its
+    /// working directory in argv ([`ArgPart::Cwd`]) needs [`Self::render`].
+    pub fn direct_argv(
+        &self,
+        id_format: &IdFormat,
+        native_id: &str,
+        prompt: Option<&str>,
+    ) -> Result<Vec<String>, RenderError> {
+        if prompt.is_some() && !self.accepts_prompt() {
+            return Err(RenderError::PromptNotSupported);
+        }
+        self.selection_argv(id_format, native_id, prompt, Form::Direct)
+    }
+
+    fn selection_argv(
+        &self,
+        id_format: &IdFormat,
+        native_id: &str,
+        prompt: Option<&str>,
+        form: Form,
+    ) -> Result<Vec<String>, RenderError> {
+        let mut argv = ArgvBuilder {
+            words: Vec::new(),
+            options_ended: false,
+        };
+        for part in &self.argv {
+            match part {
+                ArgPart::LauncherMode { .. } if form == Form::Passthrough => {}
+                ArgPart::Lit { value } | ArgPart::LauncherMode { value } => {
+                    if argv.options_ended {
+                        argv.words.push(value.into());
+                    } else {
+                        argv.option_word(value.clone())?;
+                    }
+                }
+                ArgPart::NativeId { slot } => {
+                    id_format.validate(native_id)?;
+                    match slot {
+                        ValueSlot::Positional => {
+                            argv.positional(native_id, "native id", false, self.parser)?
+                        }
+                        ValueSlot::Option { flag } => {
+                            argv.option_value(flag, native_id, "native id", self.parser)?
+                        }
+                        ValueSlot::Joined { flag } => {
+                            argv.option_word(format!("{flag}={native_id}"))?
+                        }
+                    }
+                }
+                ArgPart::Prompt { slot } => {
+                    if let Some(prompt) = prompt {
+                        match slot {
+                            PromptSlot::Positional {
+                                always_end_of_options,
+                            } => argv.positional(
+                                prompt,
+                                "prompt",
+                                *always_end_of_options,
+                                self.parser,
+                            )?,
+                            PromptSlot::Option { flag } => {
+                                argv.option_value(flag, prompt, "prompt", self.parser)?
+                            }
+                        }
+                    }
+                }
+                ArgPart::Cwd { .. } if form == Form::Direct => {
+                    return Err(RenderError::CwdNotAbsolute);
+                }
+                ArgPart::Model | ArgPart::Sandbox | ArgPart::Approval | ArgPart::Cwd { .. } => {}
+            }
+        }
+        // Every rendered word came from a `String`.
+        Ok(argv.words.into_iter().map(|word| word.to_string_lossy().into_owned()).collect())
+    }
+
+    /// The environment of [`Self::render`].
+    fn render_env(
+        &self,
+        input: &RenderInput,
+        secrets: &dyn SecretResolver,
+    ) -> Result<Vec<(String, RenderedEnvValue)>, RenderError> {
         let mut env = Vec::with_capacity(self.env.len());
         for binding in &self.env {
             let value = match &binding.value {
@@ -734,13 +907,7 @@ impl LaunchRecipe {
                 env.push((binding.name.clone(), value));
             }
         }
-
-        Ok(StructuredLaunch {
-            program: OsString::from(&self.program),
-            argv: argv.words,
-            env,
-            cwd: input.cwd.clone(),
-        })
+        Ok(env)
     }
 
     fn check_setting_preservable(

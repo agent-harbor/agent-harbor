@@ -70,9 +70,9 @@ use ah_lib_loader::AhLib;
 use ah_llm_cost::{CacheWarmth, WarmthConfidence, WarmthState};
 use ah_manager_agent::decision::{
     AutonomyCurve, CacheDeadline, ConsentDecision, DeadlineConfidence, DeadlineEvaluation,
-    DeadlineStep, DecisionContext, DecisionFramework, DecisionPoint, DecisionTimes, Evaluation,
-    EvaluationReason, ManagerLlm, OutstandingRequest, PromptAssembler, QuestionGate,
-    consent_boundary_from_categories, deadline_step, evaluation_at, fire_margin,
+    DeadlineStep, DecisionContext, DecisionError, DecisionFramework, DecisionPoint, DecisionTimes,
+    Evaluation, EvaluationReason, ManagerLlm, ManagerLlmError, OutstandingRequest, PromptAssembler,
+    QuestionGate, consent_boundary_from_categories, deadline_step, evaluation_at, fire_margin,
 };
 use ah_rest_api_contract::SessionEvent;
 
@@ -815,7 +815,11 @@ impl ManagerItemEvaluator {
                     recent,
                 )
             }
-            InboxItemKind::LoginRequest | InboxItemKind::AsyncFeedback => {
+            // An approval is a person's decision (APR-AREQ2): no agent, the
+            // Manager included, approves a request an agent raised.
+            InboxItemKind::LoginRequest
+            | InboxItemKind::ApprovalRequest
+            | InboxItemKind::AsyncFeedback => {
                 return Ok(EvaluationOutcome::Deferred(
                     "not a decision for the Manager".into(),
                 ));
@@ -853,9 +857,9 @@ impl ManagerItemEvaluator {
         // 2026-11-12): until the claim it took expires, on the same server
         // clock the claim is measured on, so the two cannot disagree. At
         // expiry the evaluation is cancelled and retried as one that did not
-        // decide. Today the Manager is an LLM request, which dropping its
-        // future ends; when it is a session fork, cancelling must stop the
-        // fork too (`specs/Manager-Agent.md` § The evaluation scheduler).
+        // decide. Dropping the Manager's future ends it: an LLM request ends,
+        // and a spawned Manager session is ended
+        // (`crate::manager_session::SessionSpawnManagerLlm`).
         let clock = self.state.cache_warmth.clock();
         let claim_expiry = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
             i64::try_from(claim_expires_at_ms).unwrap_or(i64::MAX),
@@ -871,6 +875,12 @@ impl ManagerItemEvaluator {
             }
         };
         *decision_time = Some(deciding.elapsed());
+        // A Manager that asked the operator instead of deciding defers: its
+        // questions wait in the inbox, and the item keeps its schedule
+        // rather than being retried a minute later.
+        if let Err(DecisionError::Llm(ManagerLlmError::Deferred(why))) = &decided {
+            return Ok(EvaluationOutcome::Deferred(why.clone()));
+        }
         let mut outcome = decided?;
         // `deadline_step`'s rule holds at every evaluation, elapsed or at a
         // deadline: only what the boundary allowed is carried out, and a
@@ -1109,11 +1119,135 @@ impl Drop for FinishedReport {
     }
 }
 
-/// Start the scheduler when the server was given a Manager LLM; `None`
-/// otherwise.
+/// Whether the evaluation scheduler runs, and when it does not, why: the
+/// `evaluation` field of `GET /api/v1/manager/status`
+/// (`specs/REST-Service/API.md` § Manager Status; operator decision,
+/// 2026-11-12: the operator sees the reason in the status, not only in the
+/// log).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+pub struct EvaluationStatus {
+    /// Whether the scheduler runs.
+    pub running: bool,
+    /// Why it does not; absent while it runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<EvaluationStatusReason>,
+}
+
+/// Why the evaluation scheduler does not run.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+pub struct EvaluationStatusReason {
+    /// `no_manager_agent`, `manager_agent_invalid`,
+    /// `manager_agent_not_installed` or `manager_session_unavailable`.
+    pub code: String,
+    /// The agent the reason is about, as `--agent` spells it, when there is
+    /// one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// The text the server logs.
+    pub message: String,
+}
+
+impl EvaluationStatusReason {
+    fn new(code: &str, agent: Option<String>, message: String) -> Self {
+        Self {
+            code: code.to_string(),
+            agent,
+            message: format!("{message}; no item is evaluated"),
+        }
+    }
+}
+
+/// Why the server's configuration gives it no Manager agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManagerAgentUnresolved {
+    /// The configuration was read, and resolves to no usable agent.
+    NoAgent(ah_core::agent_selection::NoManagerAgent),
+    /// The configuration could not be read: a layer did not load, or set
+    /// `manager.agent` or `manager.model` to a value of the wrong type.
+    /// Reported as `manager_agent_invalid`, with the loader's message.
+    Unreadable(String),
+}
+
+/// Whether this server's evaluation scheduler runs: it does when a Manager
+/// is installed ([`ManagerEvaluationSlot`]). Otherwise the reason is what the
+/// server's configuration resolved `manager.agent` to
+/// ([`ServerConfig::manager_agent`](crate::config::ServerConfig::manager_agent)):
+/// no agent, an agent `--agent` does not accept, or one whose CLI is not
+/// installed. An agent that resolves is still no Manager while the server
+/// does not start a Manager session for it.
+pub fn evaluation_status(state: &AppState) -> EvaluationStatus {
+    use ah_core::agent_selection::NoManagerAgent;
+    if state.config.manager_evaluation.get().is_some() {
+        return EvaluationStatus {
+            running: true,
+            reason: None,
+        };
+    }
+    let reason = match &state.config.manager_agent {
+        Some(Err(ManagerAgentUnresolved::Unreadable(error))) => EvaluationStatusReason::new(
+            "manager_agent_invalid",
+            None,
+            format!("the `[manager]` configuration could not be read: {error}"),
+        ),
+        Some(Err(ManagerAgentUnresolved::NoAgent(
+            no_agent @ NoManagerAgent::NoDefaultAgent(_),
+        ))) => EvaluationStatusReason::new("no_manager_agent", None, no_agent.to_string()),
+        Some(Err(ManagerAgentUnresolved::NoAgent(no_agent @ NoManagerAgent::Invalid(_)))) => {
+            EvaluationStatusReason::new("manager_agent_invalid", None, no_agent.to_string())
+        }
+        Some(Err(ManagerAgentUnresolved::NoAgent(
+            no_agent @ NoManagerAgent::NotInstalled { agent },
+        ))) => EvaluationStatusReason::new(
+            "manager_agent_not_installed",
+            Some(agent.cli_arg().to_string()),
+            no_agent.to_string(),
+        ),
+        Some(Ok(choice)) => EvaluationStatusReason::new(
+            "manager_session_unavailable",
+            Some(choice.agent.cli_arg().to_string()),
+            format!(
+                "`manager.agent` resolves to {}, but this server does not start a Manager \
+                 session yet",
+                choice.agent.cli_arg()
+            ),
+        ),
+        None => EvaluationStatusReason::new(
+            "manager_session_unavailable",
+            None,
+            "this server was started without a Manager configuration".to_string(),
+        ),
+    };
+    EvaluationStatus {
+        running: false,
+        reason: Some(reason),
+    }
+}
+
+/// Start the scheduler when the server was given a Manager; `None`
+/// otherwise, after logging why ([`evaluation_status`]).
 pub fn start_evaluation_scheduler(state: &AppState) -> Option<tokio::task::JoinHandle<()>> {
     let Some(setup) = state.config.manager_evaluation.get() else {
-        tracing::info!("no Manager LLM is configured: the evaluation scheduler does not run");
+        if let Some(reason) = evaluation_status(state).reason {
+            // A configuration the operator can fix is a warning; a server
+            // that starts no Manager session for a valid agent is how every
+            // server runs until that session is wired, which no operator can
+            // act on.
+            if reason.code == "manager_session_unavailable" {
+                tracing::info!(
+                    code = %reason.code,
+                    agent = reason.agent.as_deref().unwrap_or(""),
+                    "the evaluation scheduler does not run: {}",
+                    reason.message
+                );
+            } else {
+                tracing::warn!(
+                    code = %reason.code,
+                    agent = reason.agent.as_deref().unwrap_or(""),
+                    "the evaluation scheduler does not run: {}",
+                    reason.message
+                );
+            }
+        }
         return None;
     };
     let evaluator = Arc::new(ManagerItemEvaluator::new(state.clone(), &setup));
@@ -1369,8 +1503,11 @@ async fn sync(
         // to be a login request keeps its id: its timer is dropped here.
         if matches!(
             item.kind,
-            InboxItemKind::LoginRequest | InboxItemKind::AsyncFeedback
-        ) {
+            InboxItemKind::LoginRequest
+                | InboxItemKind::ApprovalRequest
+                | InboxItemKind::AsyncFeedback
+        ) || managers_own_wait(&item)
+        {
             let was_tracked = tracked.remove(&item.id).is_some();
             if resumed.remove(&item.id).is_some() || was_tracked {
                 delete_record(state, &item.id).await;
@@ -1389,6 +1526,16 @@ async fn sync(
             }
         }
     }
+}
+
+/// Whether `item` is a wait of the Manager's own sessions that the scheduler
+/// leaves to the operator (`specs/Manager-Agent.md` § The Manager's own
+/// waits): any question, permission prompt or login of theirs. A Manager
+/// session's ended turn is evaluated like any other's (operator ruling,
+/// 2026-11-12); while an evaluation reads it as its session's reply, the
+/// session holds it claimed.
+fn managers_own_wait(item: &WaitingItem) -> bool {
+    item.manager_role.is_some() && item.kind != InboxItemKind::EndedTurn
 }
 
 // ---------------------------------------------------------------------------

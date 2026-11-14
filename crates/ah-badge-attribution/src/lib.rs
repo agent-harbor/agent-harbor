@@ -25,8 +25,9 @@
 //! produced through [`research`] and hands them to the session's recorder.
 //!
 //! **Privacy.** A repository is identified only by its blinded fingerprint
-//! ([`identity`]); the events built here carry object ids, timestamps and
-//! counts, never a repository name, URL, path, branch, author or message.
+//! ([`identity`]); the events built here carry object ids, timestamps,
+//! counts and private digests, never a repository name, URL, path, branch,
+//! author or message.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used)]
@@ -39,14 +40,15 @@ pub mod research;
 
 use ah_rest_api_contract::{
     BadgeForgeKind, BadgePullRequestState, SessionEvent, SessionGitCommitAttributedEvent,
-    SessionGitCommitPatchIdEvent, SessionPullRequestAttributedEvent,
-    SessionRepoInventorySampleEvent,
+    SessionGitCommitMessageDigestEvent, SessionGitCommitPatchIdEvent,
+    SessionPullRequestAttributedEvent, SessionRepoInventorySampleEvent,
 };
 use std::path::Path;
 
 pub use git::{CommitStats, GitError, Inventory};
 pub use identity::{
-    RepoIdentity, canonicalize_remote, is_fingerprint, is_object_id, patch_id_digest,
+    RepoIdentity, canonical_commit_message, canonicalize_remote, commit_message_digest,
+    is_fingerprint, is_object_id, patch_id_digest,
 };
 
 /// The blinded identities one repository's events carry.
@@ -132,10 +134,32 @@ pub fn commit_patch_id_event(
     ))
 }
 
+/// The `SessionGitCommitMessageDigest` event that refines [`commit_event`]'s
+/// event with the private digest of the commit's message; `None` for a
+/// commit with an empty message.
+pub fn commit_message_digest_event(
+    session_id: &str,
+    fingerprints: &RepoFingerprints,
+    commit: &CommitStats,
+    timestamp: u64,
+) -> Option<SessionEvent> {
+    let digest = commit.message_digest_sha256.as_deref()?;
+    Some(SessionEvent::SessionGitCommitMessageDigest(
+        SessionGitCommitMessageDigestEvent {
+            session_id: session_id.as_bytes().to_vec(),
+            repo_fingerprint: fingerprints.repo.as_bytes().to_vec(),
+            commit_sha: commit.sha.as_bytes().to_vec(),
+            message_digest_sha256: digest.as_bytes().to_vec(),
+            timestamp,
+        },
+    ))
+}
+
 /// The events that attribute one commit, in the order producers emit them:
-/// the commit, then its patch id when it has one. Two events because the
-/// commit event keeps the layout older builds decode
-/// (`specs/Live-Upgrades.md` LU-AREQ7).
+/// the commit, then its patch id when it has one, then its message digest
+/// when its message is not empty. Separate events because the commit event
+/// keeps the layout older builds decode (`specs/Live-Upgrades.md`
+/// LU-AREQ7).
 pub fn commit_events(
     session_id: &str,
     fingerprints: &RepoFingerprints,
@@ -144,6 +168,12 @@ pub fn commit_events(
 ) -> Vec<SessionEvent> {
     std::iter::once(commit_event(session_id, fingerprints, commit, timestamp))
         .chain(commit_patch_id_event(
+            session_id,
+            fingerprints,
+            commit,
+            timestamp,
+        ))
+        .chain(commit_message_digest_event(
             session_id,
             fingerprints,
             commit,

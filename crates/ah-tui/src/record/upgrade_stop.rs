@@ -913,6 +913,11 @@ fn rollback_failed_event(
 /// command that resumes the agent's own session by hand. The runner's own end
 /// is the failure of the hand-over, as before the rollback existed
 /// (`EX_TEMPFAIL`).
+///
+/// `terminal` is the slot the launch hosting this recorder settles from: a
+/// rollback that a runner confirmed leaves the session running, so the launch
+/// settles nothing ([`super::RecorderTerminalStatus::mark_handed_over`]); one
+/// that failed ends the session `interrupted`, which the launch keeps.
 pub(super) async fn conclude_failed_handover(
     context: &crate::runner_handover::HandoverContext,
     plan: &crate::runner_handover::StopPlan,
@@ -920,6 +925,7 @@ pub(super) async fn conclude_failed_handover(
     survivors: &[u32],
     leftovers: &[PathBuf],
     mut uplink: Uplink,
+    terminal: Option<&super::RecorderTerminalStatus>,
 ) -> anyhow::Error {
     let now = || u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
     uplink.send(failure.event(now()), "upgrade failed event").await;
@@ -933,11 +939,19 @@ pub(super) async fn conclude_failed_handover(
         Err(crate::runner_handover::RollbackFailure::NewAgentStillRunning(format!("{survivors:?}")))
     };
     match rolled_back {
-        Ok(()) => info!(
-            code = failure.code(),
-            "the upgrade was rolled back: the session runs on the version it left"
-        ),
+        Ok(()) => {
+            if let Some(terminal) = terminal {
+                terminal.mark_handed_over();
+            }
+            info!(
+                code = failure.code(),
+                "the upgrade was rolled back: the session runs on the version it left"
+            );
+        }
         Err(why) => {
+            if let Some(terminal) = terminal {
+                terminal.record(ah_rest_api_contract::SessionStatus::Interrupted);
+            }
             let resume_command = crate::runner_handover::native_resume_command(
                 &context.software,
                 &plan.native_session_id,
@@ -989,9 +1003,13 @@ pub(super) async fn conclude_native_handover(
     leftovers: &[PathBuf],
     held_daemon_client: Option<DaemonEventForwarder>,
     outcome: SuccessorOutcome,
+    terminal: Option<&super::RecorderTerminalStatus>,
 ) -> Result<()> {
     match outcome {
         SuccessorOutcome::Resumed => {
+            if let Some(terminal) = terminal {
+                terminal.mark_handed_over();
+            }
             if let Some(client) = held_daemon_client {
                 let _ = client.close().await;
             }
@@ -1004,6 +1022,7 @@ pub(super) async fn conclude_native_handover(
             &survivors,
             leftovers,
             Uplink::Native(held_daemon_client),
+            terminal,
         )
         .await),
     }
@@ -1016,6 +1035,7 @@ pub(super) async fn complete_handover(
     signal: Option<std::sync::Arc<ah_recorder::handover::HandoverSignal>>,
     forwarder: Option<PassthroughSessionEventForwarder>,
     runner_files: Option<&mut RunnerFilesGuard>,
+    terminal: Option<&super::RecorderTerminalStatus>,
 ) -> Result<()> {
     // The successor reads these files, and the daemon's recovery reads them if
     // this runner dies: they stay, but for the ones the successor does not
@@ -1034,6 +1054,10 @@ pub(super) async fn complete_handover(
             .as_deref()
             .is_some_and(ah_recorder::handover::HandoverSignal::is_unconfirmed)
         {
+            // The session goes back to the old runner: nothing to settle.
+            if let Some(terminal) = terminal {
+                terminal.mark_handed_over();
+            }
             return stand_down(&context, forwarder).await;
         }
         anyhow::bail!("the agent ended as a hand-over, but none was planned");
@@ -1046,6 +1070,9 @@ pub(super) async fn complete_handover(
         forwarder.as_ref().map(PassthroughSessionEventForwarder::last_emitted_frame_seq);
     match run_successor(&context, &state.plan, last_emitted, &leftovers).await {
         SuccessorOutcome::Resumed => {
+            if let Some(terminal) = terminal {
+                terminal.mark_handed_over();
+            }
             if let Some(forwarder) = forwarder {
                 forwarder.finish().await;
             }
@@ -1058,6 +1085,7 @@ pub(super) async fn complete_handover(
             &survivors,
             &leftovers,
             Uplink::Headless(forwarder),
+            terminal,
         )
         .await),
     }

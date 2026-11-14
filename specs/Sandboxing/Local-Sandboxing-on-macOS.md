@@ -9,7 +9,9 @@
 - Path Policy Compiler: `✓` ([`crates/ah-sandbox/src/path_policy_builder.rs`](../../crates/ah-sandbox/src/path_policy_builder.rs))
 - CLI Interface (`ah sandbox`): `✓` ([`crates/ah-cli/src/sandbox.rs`](../../crates/ah-cli/src/sandbox.rs), [`specs/CLI/sandbox.md`](../CLI/sandbox.md))
 - AgentHarborFS FSKit / Interpose Mounts: `✓` ([`crates/agentharborfs-fskit-host`](../../crates/agentharborfs-fskit-host))
-- Private temporary directory per launch (MACSB-AREQ1): `☐` not implemented yet
+- Private temporary directory per launch (MACSB-AREQ1): `✓` for `ah <agent>` and both approaches of `ah sandbox` ([`crates/ah-core/src/launch_temp_dir.rs`](../../crates/ah-core/src/launch_temp_dir.rs); the chroot approach's placement is `launch_private_temp_dir` in [`crates/ah-cli/src/sandbox.rs`](../../crates/ah-cli/src/sandbox.rs))
+- Capture listener and model egress under the network-denied default (MACSB-AREQ2): `✓` for `ah <agent>` ([`crates/ah-sandbox-macos/src/lib.rs`](../../crates/ah-sandbox-macos/src/lib.rs) `loopback_allow_rules`, [`crates/ah-cli/src/agent/model_egress.rs`](../../crates/ah-cli/src/agent/model_egress.rs)); `ah sandbox` keeps the plain `(deny network*)`
+- Agent Harbor's own state hidden (§5.2): `✓` for `ah <agent>` and both approaches of `ah sandbox` (read and write denied, ancestors pinned against renaming: [`crates/ah-sandbox-macos/src/lib.rs`](../../crates/ah-sandbox-macos/src/lib.rs) `rename_pins_for_hidden_subpaths`; the `ah <agent>` set is `agent_harbor_hidden_state_paths` in [`crates/ah-cli/src/sandbox.rs`](../../crates/ah-cli/src/sandbox.rs)); the notification channel's hook, proxy-note and monitor endpoints are bound for `ah <agent>` only
 
 ---
 
@@ -19,8 +21,10 @@ Namespace `MACSB`.
 
 ### MACSB-AREQ1: Each sandboxed launch has a private temporary directory `[status:approved]`
 
-☐ Not implemented yet. Operator decision of 2026-11-11, taking option (b) of
-"Decision needed (2026-11-08)", item 2, in
+✓ Implemented for `ah <agent>` and for both approaches of `ah sandbox`
+(Seatbelt approach 2, and the chroot approach 1 since 2026-11-13). Operator
+decision of 2026-11-11, taking option (b) of "Decision needed (2026-11-08)",
+item 2, in
 `issues/2026-10-22-on-macos-a-default-sandboxed-ah-claude-fails-with-eperm-and-the-event-monitor-cannot-read-its-session.org`.
 
 Under the macOS default sandbox (`ah <agent>` and `ah sandbox`, Seatbelt
@@ -49,13 +53,169 @@ whose parent `TMPDIR` lies outside `/tmp`, `/private/tmp` and `/var/folders`
 writes its temporary files without a Seatbelt `deny(1) file-write*`; and
 nothing of the directory remains after the launch exits.
 
-Today (read from `crates/ah-cli/src/sandbox.rs`, `SandboxCommand::run`, macOS
-arm) the launch creates `.ah-tmp-<pid>` in the working directory, or in the
-AgentHarborFS backstore under the interpose transport, and points the three
-variables at it. Under an in-place working copy that directory is in the
-host workspace, visible to every host process, and the profile also grants
-writes to the shared system temporary roots (`/tmp`, `/private/tmp`,
-`/var/folders`).
+How it is implemented
+([`ah_core::launch_temp_dir::PrivateLaunchTempDir`](../../crates/ah-core/src/launch_temp_dir.rs)):
+
+- **Where.** In this user's own temporary root,
+  `confstr(_CS_DARWIN_USER_TEMP_DIR)` (`/var/folders/…/T/`), which the system
+  creates for this user alone and which does not read `TMPDIR`. The
+  directory is new, named `ah-launch-<launcher pid>-<random>`, has mode
+  `0700` and is owned by this user; the launch refuses to start when it
+  cannot create one so (a root not owned by this user or by root, a
+  directory that does not come out `0700`).
+- **Environment.** `TMPDIR`, `TMP` and `TEMP` name it (its canonical
+  `/private/var/folders/…` path, the one Seatbelt matches), set after the
+  agent's and every wrapper's own environment so nothing names another
+  temporary directory.
+- **Profile.** The profile grants the directory by its own path: writes, and
+  `exec` of what the workload puts there (Codex runs its `apply_patch` helper
+  from a temporary directory). The launching process's `TMPDIR` is not
+  granted, whatever it is.
+- **Lifetime.** The launcher runs the workload as its child under the same
+  profile (`sandbox-exec -p`, as for a launch-owned Git worktree, §13),
+  forwards `SIGHUP`/`SIGTERM` to it, waits, removes the directory with
+  everything in it (a directory the workload made read-only included;
+  symbolic links are removed, never followed), and exits with the workload's
+  status (`128+N` for a workload killed by signal `N`). A launch that fails
+  before the workload starts removes it too. Only a launcher that is itself
+  killed leaves its directory behind, in the user's temporary root, which
+  macOS cleans periodically.
+- **Under the chroot approach** (approach 1 of `ah sandbox`, the root
+  daemon's `chroot(2)`), a chrooted workload sees only what the chroot root
+  holds, so the directory is made in that root's own `tmp/` (the launch's
+  staging root, `/tmp/ah-sandbox-chroot/sandbox-<pid>/tmp/`, which no other
+  launch's chroot contains): a new `0700` directory owned by this user, under
+  a `tmp/` that must be this user's or root's. The workload the daemon starts
+  in the chroot is told its path there, `/tmp/ah-launch-…`; a launch the
+  local launcher runs instead (the daemon is unavailable and this process
+  cannot `chroot`) is told the host path. The profile grants both. The
+  launcher removes the directory when the command ends, except when it
+  `exec`s the command in a chroot of its own (the CLI itself running as
+  root), where the directory stays in the staging root.
+
+What it does not do: the profile still grants writes to the shared system
+temporary roots (`/tmp`, `/private/tmp`, `/var/folders`) and reads of `/`, so
+another sandboxed launch of the same user that looks for the directory can
+list and write it; the directory is private against other users, against
+every launch that uses its own `TMPDIR`, and from the launcher's own
+`TMPDIR`. Narrowing those grants is a separate change to §5.1.
+
+### MACSB-AREQ2: The network-denied default mirrors Linux's model egress allowance `[status:approved]`
+
+✓ Implemented for `ah <agent>`. Operator decision of 2026-11-12 ("Mirror
+Linux"), settling "Decision needed (2026-11-12): the capture wrapper's
+loopback listener and the agent's model egress under Seatbelt" in
+`issues/2026-10-22-on-macos-a-default-sandboxed-ah-claude-fails-with-eperm-and-the-event-monitor-cannot-read-its-session.org`.
+
+Under the macOS default sandbox with the network not allowed (the default),
+the request capture wrapper serves its MITM listener on loopback, and the
+profile lets the workload connect to that listener and outbound to the
+agent's model endpoint(s), as the Linux sandbox's egress firewall admits them (EG3, [Egress-Broker.md](Egress-Broker.md) § "Base
+allowlist: the agent's own LLM endpoint is always included"). Every other
+network operation stays denied. `--allow-network` is unchanged.
+
+Rationale: without it a default sandboxed `ah claude` cannot reach its model
+at all on macOS, captured or not, while the same launch works on Linux; and
+opening the network would give up the egress-off default (§7.1) for every
+host when only the model's is needed.
+
+Observed when it holds: a default sandboxed captured launch starts its
+capture wrapper (no `deny(1) network-bind` for `127.0.0.1`) and the agent
+reaches it; an agent pointed at a loopback model endpoint connects to it and
+is refused (`EPERM`) another loopback port with a live listener, any remote
+address, and every bind; an agent with a remote model endpoint reaches that
+host and no other.
+
+How it is implemented. Seatbelt cannot name a remote host: a `remote ip` or
+`local ip` filter accepts only `localhost` or `*` as its host, and a profile
+naming an address is rejected with `host must be * or localhost in network
+address` (measured on macOS 26 with `sandbox-exec`; `remote tcp` behaves the
+same). A per-host allowlist in the profile is therefore impossible, and
+`(remote tcp "*:443")` would admit every HTTPS host. So:
+
+- **No listening.** The profile admits no `bind(2)`. Seatbelt cannot confine
+  one to loopback: `(local ip "localhost:*")` also matches the wildcard
+  address, so a profile with `(allow network-bind (local ip "localhost:*"))`
+  and the matching `network-inbound` rule lets the workload bind `0.0.0.0`
+  or `::` and accept connections arriving on any interface (measured on
+  macOS 26.5: such a listener accepted a connection to the host's LAN
+  address). That would be an inbound channel from the network, which the
+  Linux namespace never offers. The capture wrapper's MITM listener is
+  therefore bound by `ah`, outside the profile, on `127.0.0.1`, and handed to
+  the wrapper as an inherited descriptor (`raw-tls-mitm-launch --listen-fd`,
+  which checks that it is a stream socket bound to a loopback address and
+  marks it close-on-exec so the agent does not inherit it); `accept(2)` on an
+  inherited listener needs no rule, while `listen(2)` inside the profile is
+  refused like `bind(2)`. `ah` holds the socket until the agent
+  ends, so the port the profile names is never free for another process to
+  take.
+- **Loopback endpoints by port.** Outbound TCP is allowed only to named
+  loopback ports, `(allow network-outbound (remote ip "localhost:N"))`, one
+  per port (`ah_sandbox_macos::loopback_allow_rules`): the capture wrapper's
+  listener, each model endpoint on loopback (a local LLM proxy, a test's
+  stand-in), and the relay below. A port the SDS5 carve-out denies is never
+  allowed.
+- **Remote endpoints through a host-side relay.** `ah`, which runs the agent
+  as its child outside the profile (MACSB-AREQ1, "Lifetime"), runs an HTTP
+  `CONNECT` relay on a loopback port for as long as the agent runs
+  ([`ModelEgressRelay`](../../crates/ah-cli/src/agent/model_egress.rs)). It
+  opens a tunnel only to a model endpoint's `host:port`, compared by name,
+  resolving the name on the host side for each tunnel (so it follows DNS
+  rotation as EG3's in-namespace resolver does), and answers everything else
+  `403`. The comparison is of the normalised name (lowercase, no trailing
+  dot, no IPv6 brackets) and port, so an IP literal is admitted only if the
+  endpoint URL names that literal. An address the name resolves to that is
+  on this host (loopback or unspecified) is not dialled: from the relay,
+  outside the profile, it would be a host service, where on Linux it would be
+  the namespace's own loopback. The workload is given it as `HTTPS_PROXY`/`ALL_PROXY` (both
+  spellings), with loopback in `NO_PROXY`; the capture wrapper's upstream
+  client and the agents honour these. The workload therefore needs no DNS
+  and no non-loopback socket for its model traffic. In a captured launch the
+  relay is the wrapper's alone: the wrapper clears the four proxy variables
+  for the agent (before any of its own `--child-env-template`s, so an agent
+  that reaches the MITM through them, such as Codex, keeps those), because an
+  agent that honours them would otherwise tunnel to its provider past the
+  capture. A captured agent that connects to the relay deliberately still
+  reaches only the model hosts, as one that bypasses the connect redirection
+  does on Linux.
+- **Who can use the relay.** It accepts any local connection, with no
+  token: any process of any user on the host can open a tunnel through it,
+  but only to the launch's model endpoints, which an unsandboxed process can
+  reach directly anyway; it grants nothing beyond them. Sandboxed launches
+  with their own profiles reach it only if their profile names its port. It
+  is a plain `CONNECT` tunnel and sees no request content. Its request head
+  is limited to 8 KiB and 30 s, as is the connection to the model host; an
+  open tunnel has no deadline and ends when either side closes. It stops
+  accepting when the agent ends (tunnels still open then end with their
+  connections); a launcher that is killed takes it down with it.
+- **Which endpoints.** For a captured launch, the capture wrapper's route
+  upstreams and custom backends (the hosts the wrapper connects to; the agent
+  itself talks only to the wrapper). Otherwise EG3's source order: an
+  explicit endpoint override (`--llm-api`, `--llm-api-proxy-url`, an account
+  whose provider sets `api_server`); else the base-URL variables the launch
+  sets; else the agent's default provider endpoint.
+- **Ordering.** Every carve-out carries a filter, and a filtered rule wins
+  over the unfiltered `(deny network*)` in either order (measured on macOS
+  26, as for the exact-path AF_UNIX allowances; issue
+  `2026-10-26-seatbelt-unix-socket-allowances-are-overridden-by-the-later-network-deny`,
+  closed); the builder emits them after the deny anyway.
+
+Differences from Linux that Seatbelt leaves:
+
+- The loopback interface is the host's, not a private one, and Seatbelt
+  cannot confine a bind to it, so the workload cannot listen at all (a test
+  server, a language server on TCP); it may connect only to the ports named
+  above (on Linux the namespace's loopback is the workload's own, wholly
+  usable, and the host's is reachable only at named ports).
+- A remote model host is reached through the relay's `CONNECT` tunnel, so a
+  client that ignores the proxy variables cannot reach it (on Linux it
+  connects directly). Plain-HTTP remote endpoints are not relayed (`CONNECT`
+  only).
+- DNS stays denied (the resolver's Mach service is not reachable from the
+  profile), where Linux answers allowlisted names in the namespace.
+- The other Linux host-loopback exceptions (the SDS5 session listener, the
+  SDS10 endpoint brokers, the AL2c limit-ingest listener) are not admitted on
+  macOS.
 
 ---
 
@@ -148,13 +308,35 @@ The Seatbelt (SBPL) profile restricts `process‑info*` and task access operatio
 
 - Writable areas:
   - Project working directory/ies.
+  - The launch's private temporary directory (MACSB-AREQ1), named by `TMPDIR`, `TMP` and `TEMP`.
   - Language/tool caches (e.g., `$CARGO_HOME`, `$GOCACHE`, `$PIP_CACHE_DIR`, `$HOME/.cache/sandbox/*`).
   - Additional team/project‑specific paths as required.
+
+- Executable areas, besides the system tool directories and the launched
+  program's own directory: the directory of the agent executable the launch
+  resolved (as found and canonical; for Codex every `PATH` candidate it ranks)
+  and the running `ah`'s directory, because the launched program is often one
+  of Agent Harbor's wrappers (the prompt-stdin `sh`, the request-capture
+  wrapper) and the agent runs `ah` itself
+  ([direct-launchers.md](../CLI/direct-launchers.md), responsibility 3).
+  This is option (a) of the operator's decision on the exec of the
+  agent behind wrappers (issue
+  `2026-10-22-on-macos-a-default-sandboxed-ah-claude-fails-with-eperm-and-the-event-monitor-cannot-read-its-session.org`),
+  granted at the granularity the profile already uses for the launched
+  program: the whole directory, so every sibling of the agent or of `ah` is
+  executable too (all of `~/.local/bin` for a native Claude Code install, all
+  of `~/.cargo/bin` for an `ah` installed there; `/usr/local/bin` and
+  `/nix/store` are granted regardless). That is the breadth an unwrapped
+  launch of the same agent always had. The exec grants are not a
+  confinement boundary of their own: the workload may read `/` and may
+  execute what it writes in its workspace and private temporary directory,
+  so it can run a copy of any binary it can read; what the profile confines
+  is where the workload writes and what it connects to.
 
 ### 5.2 Secrets & sensitive paths
 
 - Default‑deny access to sensitive locations (e.g., `$HOME/.ssh`, `$HOME/.gnupg`, cloud credential dirs, keychains). Access only via explicit approval.
-- Agent Harbor's own sensitive state is hidden in every profile and cannot be un-hidden: the daemon and CLI databases (`daemon.sqlite`, `state.db` and their `-wal`/`-shm`/`-journal` files), the key files (`chat-history.master.key`, `sandbox-capability.key`), `recordings/` and the credential `vault/` ([Sensitive-Data-Sources.md § Session availability](../Sensitive-Data-Sources.md#session-availability-three-conditions-all-required); the path set is [`ah_domain_types::agent_harbor_state`](../../crates/ah-domain-types/src/agent_harbor_state.rs)). The set names entries, not Agent Harbor's directories, so the daemon socket under `$AH_HOME` stays reachable. A read-write carve-out nested strictly inside a hidden path (the session's own `recordings/<session>/artifacts`) stays reachable. On macOS (Seatbelt, approach 2) each path becomes a `(deny file-read* (subpath …))` rule, which also covers entries created after launch; the profile builder re-allows a write subpath nested inside a denied path after the denies (`ah_sandbox_macos::write_subpaths_reopened_after_denies`).
+- Agent Harbor's own sensitive state is hidden in every profile and cannot be un-hidden: the daemon and CLI databases (`daemon.sqlite`, `state.db` and their `-wal`/`-shm`/`-journal` files), the key files (`chat-history.master.key`, `sandbox-capability.key`), `recordings/`, the credential `vault/`, the connector proposal directory `connector-proposals/` (the approver credential), the credential registry's `credentials/keys/` and its login acquisition directory `credentials/temp/` (the throw-away HOMEs in which `ah credentials add` and `reauth` run an agent's login; an interrupted login leaves its token there), and the key store `keys/` (the remote-server API keys `ah server add` writes as `keys/<name>.apikey`) beside every user configuration file — in `$XDG_CONFIG_HOME/agent-harbor` (default `~/.config/agent-harbor`), the platform user configuration directory, `$AH_HOME` and the directory of the file `AH_USER_CONFIG_LOCATION` names ([Sensitive-Data-Sources.md § Session availability](../Sensitive-Data-Sources.md#session-availability-three-conditions-all-required); the path set is [`ah_domain_types::agent_harbor_state`](../../crates/ah-domain-types/src/agent_harbor_state.rs)). The set names entries, not Agent Harbor's directories, so the daemon socket under `$AH_HOME` stays reachable, and so do the user `config.toml` and the registry's `accounts.toml`. No sandboxed workload needs a stored key: the daemon, which reads the server keys, and the launcher, which reads the registry and projects an account into the agent's environment or an AH-owned projection directory ([Credentials-Management.md](../Credentials-Management.md)), both run outside the sandbox, as do the login flows. A nested `ah` inside a session cannot use the user's stored server keys or registry accounts; the key of a remote launch travels with that launch. Not covered: the key store beside a user configuration file that only the system file's `user-config-location` key moves, and a credentials directory that only the `credentials.storage-path` setting moves (the set is resolved from the environment), and an `api_key` written inline into a user `config.toml` (the file must stay readable; [issue](../../issues/2026-11-13-a-sandboxed-agent-can-read-the-remote-server-api-keys-ah-stores-beside-the-user-config.org)). A read-write carve-out nested strictly inside a hidden path (the session's own `recordings/<session>/artifacts`) stays reachable. On macOS every Seatbelt profile — `ah sandbox` approach 2 and the `ah <agent>` default sandbox alike — hides each path with a `(deny file-read* (subpath …))` and a `(deny file-write* (subpath …))` rule, emitted after the allowances (Seatbelt applies the last matching rule), which also cover entries created after launch; each path is named as resolved too, since Seatbelt matches the resolved path (`/private/var/…` for `/var/…`). The profile builder also pins every ancestor of a hidden path with a `(deny file-write* (literal …))` rule: Seatbelt checks a rename only against the paths it names, so renaming a writable ancestor (an `AH_HOME` under a `--mount-rw` directory, `/tmp` or `/var/folders`) would otherwise carry the hidden entry to a path no rule names (measured on macOS 26); the literal rule refuses renaming the directory itself and leaves creating and writing entries inside it allowed (`ah_sandbox_macos::rename_pins_for_hidden_subpaths`). The builder re-allows a write subpath nested inside a denied path after the denies (`ah_sandbox_macos::write_subpaths_reopened_after_denies`). ✓ The `ah <agent>` profile hides the set resolved from the launching process's environment before the agent's own replaces it (`crate::sandbox::agent_harbor_hidden_state_paths`: `AH_HOME`, `AH_DAEMON_DB_PATH`, `~/Library/Application Support/agent-harbor` and the credential directories, the existing per-worktree directories of development builds, the state root and daemon database this build resolves with its development-channel suffix, and the session's database), and no longer grants writes to `~/Library/Application Support/agent-harbor`; the agent's managed HOME under `$AH_HOME/agents` and the launch's private temporary directory stay writable by their exact paths. Since the database is hidden, the macOS arm binds the session's notification endpoints outside the profile, as the Linux arm does — the hook's drain endpoint, the Active Proxy note's `proxy-inject` endpoint and the session's own monitor's endpoint (`specs/Agent-Notification-Channel.md` § "The drain endpoint") — and the profile admits a connect to exactly each socket and carries each socket's directory in read-only (`(deny file-write* (subpath …))` after every write allowance, with its ancestors pinned like a hidden path's: `ah_sandbox_macos::SbplBuilder::deny_write_subpath`), so the agent cannot unlink a socket and bind a listener in its place; they are closed when the agent ends. ✓ `ah sandbox`'s approach 2 does the same for a session declared with `--session-id` (the hook's, the note's, the monitor's and the TUI injection's endpoints, handed down under the names the Linux arm uses), since 2026-11-14; approach 1 binds none (the daemon `chroot`s the workload away from host sockets, and that profile does not hide the database). Tests: `crates/ah-cli/tests/macos_sandbox_agent_harbor_state.rs` (`ah_sandbox_hosts_the_declared_sessions_endpoints_outside_the_profile` for `ah sandbox`), and the kernel-enforced `a_hidden_path_under_a_write_allowance_is_neither_readable_nor_writable_nor_movable` and `a_carried_socket_directory_is_connectable_but_cannot_be_replaced` in `crates/ah-sandbox-macos`.
 - The local stores of the mail and chat clients (the Slack, Discord, Telegram Desktop, Signal and WhatsApp desktop apps, Apple Messages and Apple Mail, Outlook, Thunderbird, Evolution and the other clients [`ah_domain_types::client_stores`](../../crates/ah-domain-types/src/client_stores.rs) lists) belong to the same set since SDS9 and are hidden the same way, so the history those clients hold reaches a session only through the daemon's history adapters ([Sensitive-Data-Sources.md § History adapters as implemented (SDS9)](../Sensitive-Data-Sources.md#history-adapters-as-implemented-sds9)).
 
 - **Sensitive Path Blacklist Floor**: Even when relaxed read access is configured (e.g. `sandbox.mode = "static"`, where non-blacklisted files are readable without interactive gating), sensitive credential directories remain blocked by default via `sandbox.blacklist-paths`. This includes `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/Library/Keychains`, and cloud credential caches, matching the cross-platform path classification standard ([`Agent-Harbor-Sandboxing-Strategies.md`](Agent-Harbor-Sandboxing-Strategies.md) §5.2) and [`crates/ah-sandbox/src/path_policy_builder.rs`](../../crates/ah-sandbox/src/path_policy_builder.rs).
@@ -189,7 +371,10 @@ The Seatbelt (SBPL) profile restricts `process‑info*` and task access operatio
 
 ### 7.1 Baseline networking policy
 
-- Default: loopback only; no egress and no inbound.
+- Default: no egress and no inbound (no bind at all), except what
+  MACSB-AREQ2 admits for `ah <agent>`: connecting to the capture wrapper's
+  listener, which `ah` binds and hands down, and to the agent's model
+  endpoint(s), a remote one through the host-side model egress relay.
 
 - Opt‑in egress: allow outbound network (still default‑deny via ES with approvals and caching). No inbound unless explicitly configured.
 
@@ -367,8 +552,19 @@ workspace it prepared is a Git worktree the launch owns (`--fs-snapshots git`),
 that process is the worktree's only owner, so it does not `exec`: it runs the
 workload as a child under the same profile (`sandbox-exec -p`, the same SBPL
 the in-process launcher applies), forwards `SIGHUP`/`SIGTERM` to it, waits
-for it, removes the worktree, and reports a failed workload in its own exit
-status (non-zero, as the Linux launch reports it). `ah sandbox` removes a
+for it, removes the worktree, and exits with the workload's status, as it
+would have under `exec`: the workload's own code, or `128+N` for a workload
+killed by signal `N` ([CLI/sandbox.md § Exit Codes](../CLI/sandbox.md#exit-codes)).
+A workload the privileged daemon ran (approach 1) is reported the same way,
+from the status the daemon sends over the session socket (§15). A launch with
+a private temporary directory (MACSB-AREQ1, approach 2) runs the workload the
+same way, so that it can remove the directory afterwards; the directory, the
+notification drain endpoints and the worktree are all removed before the
+launcher exits. The launcher's signal forwarding — the stand-in's to its
+child, and approach 1's to the daemon's session — is registered before the
+workload starts and removed when the launch stops waiting for it, however
+the wait ends (the workload's exit, an error, or a library caller abandoning
+the launch), so it never outlives its workload. `ah sandbox` removes a
 launch-owned Git worktree on every exit of the command, a failure after the
 preparation included
 ([FS-Snapshots-Overview.md § Operational Notes](../FS-Snapshots/FS-Snapshots-Overview.md),
@@ -423,6 +619,19 @@ High‑level flow (current implementation with chroot + Seatbelt)
 7. CLI forwards terminal I/O: PTY master → session socket for output relay; stdin → PTY master for input forwarding. Session socket supports multiple followers for live monitoring.
 
 8. On exit, the daemon sends the exit status via the session socket and cleans up the chroot environment in the background.
+
+The daemon's reply to the launch request (step 2) is its acceptance: it comes
+as soon as the workload is spawned, and the exit status arrives only in step 8
+([Privileged-Daemon.md § Sandbox launch flow](Privileged-Daemon.md#sandbox-launch-flow-macos)).
+The CLI bounds the wait for that reply (5 seconds) and for the daemon to
+attach to the session socket (10 seconds), and nothing after it: the workload
+runs as long as it runs, and its status is the launch's result (success for
+`0`; otherwise `ah sandbox` exits with that status, §13). A command never runs twice. The CLI falls back to its local launcher only when the
+daemon provably started nothing — the socket could not be reached, or the
+daemon answered with a refusal. A request that went out and got no
+well-formed reply in time, or a daemon that accepted and then left the session
+without an exit status, fails the launch instead, because the daemon may be
+running the workload.
 
 High‑level flow (future with FSKit + ES)
 

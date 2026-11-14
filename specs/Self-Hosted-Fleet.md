@@ -109,11 +109,8 @@ The unattended `ah login --server <url> --bootstrap-token <T> [--fleet-url <url>
 is documented in [CLI/login.md](CLI/login.md#unattended-enrollment-and-enrollment-management)
 and Executor-Enrollment §2.3. The NixOS
 enrollment-daemon module accepts the token from a file so that headless hosts
-enroll declaratively. Because a token expires within 15 minutes, a host whose
-secrets arrive with a later deployment instead holds a long-lived, revocable API
-key (`enrollments.<name>.apiKeyFile`): while it is not enrolled, each start runs
-`ah login --server … --api-key-file … --unless-enrolled`, which mints a fresh token
-and redeems it; once enrolled, no further mint is made.
+enroll declaratively. A headless host that keeps a long-lived API key instead
+enrolls through the standard per-user daemon (§3.2.1, to be written).
 
 ### 3.3 Durable OSS hub identity
 
@@ -188,10 +185,9 @@ and listener binding, and an API key read from a file.
   `maxSessionLifetime`: the session-instance deadline of
   [Executor-Enrollment.md §3.1.1](Executor-Enrollment.md#311-identity-domains),
   `AH_MAX_SESSION_LIFETIME_SECS`, 24 hours by default, at most 366 days) and
-  `services.agent-harbor.enrollment-daemon.enrollments.<name>.bootstrapTokenFile`
-  or `.apiKeyFile` (exactly one), which runs
-  `ah login --server … --bootstrap-token-file … --unless-enrolled` (or
-  `--api-key-file …`, minting the token first) before the daemon starts (§3.2).
+  `services.agent-harbor.enrollment-daemon.enrollments.<name>.bootstrapTokenFile`,
+  which runs `ah login --server … --bootstrap-token-file … --unless-enrolled`
+  before the daemon starts (§3.2).
 
 ### 3.3.1 HTTPS for the hub
 
@@ -1012,14 +1008,41 @@ counted (WSIGN-AREQ6). The cookie authorizes:
   (SETPW-AREQ4, superseding "does not gain the other routes").
 
 A cookie request that is not `GET` or `HEAD` needs `Sec-Fetch-Site:
-same-origin`, which only the WebUI's own page sends, so a request without the
-header or with `none` (a typed address) cannot change anything; a request from
-another site is refused for every method. Step 2a has no separate
-CSRF token: `SameSite=Strict`, the JSON-only login and this Fetch Metadata
-check together stand in for one. Setting the password over the admin API ends every
+same-origin`, which only the WebUI's own page sends, so a request with `none`
+(a typed address) cannot change anything; a request from another site is
+refused for every method. A request **without** the header can change state
+only through the plain-HTTP fallback below. Step 2a has no separate CSRF
+token: `SameSite=Strict`, the JSON-only login and this Fetch Metadata check
+(or the fallback's `Origin` check) together stand in for one. Setting the password over the admin API ends every
 WebUI session; writing it to the hub's file does not (SETPW-AREQ2,
 WSIGN-AREQ3). `POST /api/v1/auth/webui/sign-out` ends the cookie's own
 session.
+
+**Plain-HTTP fallback: the `Origin` check.** Decision of the operator,
+2026-11-14: "Both: Origin now, HTTPS next." A browser sends Fetch Metadata only
+to a potentially trustworthy origin (HTTPS or `localhost`;
+[Fetch Metadata](https://www.w3.org/TR/fetch-metadata/#sec-fetch-site-header),
+[Secure Contexts](https://w3c.github.io/webappsec-secure-contexts/#is-origin-trustworthy)).
+The hub's WebUI is served on plain HTTP on the home LAN, so its own requests
+carry no `Sec-Fetch-Site`, and under the rule above every change the WebUI made
+there was refused: the viewing heartbeat on every task page, approvals,
+prompts, stop and priority. So, for the routes beyond the data endpoints, a
+cookie request that is not `GET` or `HEAD` and carries **no** `Sec-Fetch-Site`
+is admitted when its `Origin` header exactly equals the hub's own origin:
+scheme, host and port, compared as an origin
+([RFC 6454 §4](https://www.rfc-editor.org/rfc/rfc6454#section-4)). The hub's
+origin is the request's `Host` with the scheme the hub was reached over:
+`https` only through a trusted TLS proxy (WSIGN-AREQ5), `http` otherwise. A
+missing `Origin`, `Origin: null`, or any other origin is still refused, and a
+request that does carry `Sec-Fetch-Site` is judged by that header alone. A
+browser sends `Origin` on every request that is not `GET` or `HEAD`
+([Fetch § Origin header](https://fetch.spec.whatwg.org/#origin-header)), and a
+page on another origin cannot set it, so this check stands in for the Fetch
+Metadata one where the browser omits it. The data endpoints' state-changing
+routes (step-up, factor enrolment) keep requiring `Sec-Fetch-Site:
+same-origin`. The fallback is removed once the hub is reached over HTTPS
+([SHF-AREQ1](#shf-areq1-clients-reach-the-hub-over-https-on-port-443)), where
+the browser sends Fetch Metadata again.
 
 **Secure-context constraint (passkeys).** A browser runs WebAuthn only in a
 secure context: HTTPS, or `localhost`. The hub's WebUI is served on plain HTTP

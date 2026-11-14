@@ -17,7 +17,12 @@
  *     `{ method, params, … }` envelope per line, TENANT-TAGGED (X9b-2):
  *       * `panel/web/frame`  — a `PanelWebFrameParams` HTML frame,
  *       * `inbox/upsert` / `inbox/retract` — actionable inbox items,
- *       * `activity/item`    — a (commercial-tier) activity item, and
+ *       * `activity/item`    — a (commercial-tier) activity item,
+ *       * `slot/upsert`      — a status row widget's typed content (protocol
+ *         1.1), only for a slot the plugin's manifest declares, and
+ *       * `hello`            — once per tenant before any plugin starts: the
+ *         protocol version and the manifests of the plugins that tenant has
+ *         enabled, so the core knows each plugin's declared slots, and
  *   - applies inbound `contribution/event` envelopes read from **stdin**,
  *     forwarding each to the still-live consumer worker (the LiveView round-trip).
  *
@@ -47,6 +52,7 @@ import type { PluginManifest } from './host.js';
 import { LiveServiceHost, type CollectedFrame, type FrameOrigin } from './live-services.js';
 import type { ContributionEvent } from './plugin-api.js';
 import { scopedUnits } from './scope.js';
+import { PROTOCOL_MAJOR, PROTOCOL_MINOR } from './protocol.js';
 import { parseConsumes, parseProvides } from './services.js';
 
 /** The default tenant a single-tenant (pre-X9b) deployment runs under. */
@@ -176,6 +182,18 @@ async function main(): Promise<void> {
   // units), wiring a placeholder value for each declared secret into its OWN worker.
   // Provider workers authenticate their (recorded-fixture) calls with a token
   // injected ONLY into their own worker; the consumer worker receives none.
+  /** The ids of a plugin's manifest `slots[]`, any location. */
+  const declaredSlotIds = (pluginId: string): Set<string> => {
+    const manifest = admitted.find(d => d.id === pluginId)?.manifest;
+    const contributes = manifest?.['contributes'] as { slots?: unknown } | undefined;
+    const slots = Array.isArray(contributes?.slots) ? contributes.slots : [];
+    return new Set(
+      slots
+        .map(slot => (slot as { id?: unknown }).id)
+        .filter((id): id is string => typeof id === 'string'),
+    );
+  };
+
   const caps = new CapabilityBroker();
   const host = new LiveServiceHost({
     caps,
@@ -215,6 +233,28 @@ async function main(): Promise<void> {
           ...(slot.web !== undefined ? { web: slot.web } : {}),
           ...(slot.tui !== undefined ? { tui: slot.tui } : {}),
           box: slot.box,
+        },
+        routingFor(pluginId, origin),
+      );
+    },
+    onConsumerSlotUpsert: (pluginId, up, origin) => {
+      // A status row widget (protocol 1.1). Only a slot the plugin's own
+      // manifest declares, under its own id, is relayed: a plugin cannot fill
+      // another plugin's widget or one it never declared.
+      const slotId = up.contributionId.startsWith(`${pluginId}:`)
+        ? up.contributionId.slice(pluginId.length + 1)
+        : undefined;
+      if (slotId === undefined || !declaredSlotIds(pluginId).has(slotId)) {
+        logErr(`dropping slot/upsert for undeclared slot ${up.contributionId} of ${pluginId}`);
+        return;
+      }
+      emit(
+        'slot/upsert',
+        {
+          contributionId: up.contributionId,
+          visible: up.visible,
+          forms: up.forms,
+          ...(up.action !== undefined ? { action: up.action } : {}),
         },
         routingFor(pluginId, origin),
       );
@@ -267,6 +307,21 @@ async function main(): Promise<void> {
     if (d.hasShared && tenants.length > 0) {
       caps.installSharedFromManifest(d.id, capabilities);
     }
+  }
+
+  // The `hello` handshake (protocol 1.1), one per tenant with the manifests of
+  // the plugins that tenant has enabled, before any plugin runs: the core
+  // learns each plugin's declared slots (`contributes.slots[]`) before the
+  // first `slot/upsert` arrives.
+  for (const tenant of allTenants) {
+    emit(
+      'hello',
+      {
+        protocol: `${PROTOCOL_MAJOR}.${PROTOCOL_MINOR}`,
+        plugins: admitted.filter(d => enablement.get(tenant)?.has(d.id)).map(d => d.manifest),
+      },
+      { scope: 'tenant', tenant },
+    );
   }
 
   // Providers first so a consumer resolving providers mid-activation sees them.

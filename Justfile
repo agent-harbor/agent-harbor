@@ -578,7 +578,7 @@ ci-backstore-macos:
     just fmt-rust-check
     just lint-rust
     just check
-    cargo nextest run -p agentharborfs-backstore-macos
+    just test-rust-package-focused agentharborfs-backstore-macos
 
 # ============================================================================
 # Nix Package Installation Testing
@@ -849,7 +849,7 @@ refresh-cargo-locks *args:
     python3 "{{root-dir}}/scripts/refresh-cargo-locks.py" {{args}}
 
 # Check Rust code for compilation errors (both workspaces)
-check: check-workspace-dep-alignment check-cargo-lock check-snapshot-daemon-units
+check: check-workspace-dep-alignment check-cargo-lock check-snapshot-daemon-units check-darwin-user-activation
     #!/usr/bin/env bash
     set -uo pipefail
     status=0
@@ -909,6 +909,12 @@ dev-env-tools:
 # the socket is the machine-wide path clients resolve. See the script header.
 check-snapshot-daemon-units:
     "{{root-dir}}/scripts/check-snapshot-daemon-units.sh"
+
+# The macOS per-user daemon handoff is a LaunchAgent, not a root activation
+# call: evaluates the nix-darwin modules with the locked nix-darwin
+# (specs/Packaging.md "Activation Procedure").
+check-darwin-user-activation:
+    "{{root-dir}}/scripts/check-darwin-user-activation.sh"
 
 # SBI-M1 invariant: the static command-trace shim must be a zero-DT_NEEDED,
 # zero-undefined-dynsym cdylib (else it cannot inject into a libc-less target).
@@ -2315,13 +2321,13 @@ test-voice-local-models *args:
 # Exercises the render→hit-test→click cycle via DashboardTestHarness
 [positional-arguments]
 test-tui-harness *args: build-rust-test-binaries
-    cargo nextest run --test event_loop_harness_tests -p ah-tui "$@"
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run --test event_loop_harness_tests -p ah-tui "$@"
 
 # Run TUI PTY-level integration tests (slow, spawns real processes)
 # The mock-tui-dashboard binary is built as part of build-rust-test-binaries.
 [positional-arguments]
 test-tui-integration *args: build-rust-test-binaries
-    cargo nextest run --test dashboard_integration_tests -p ah-tui "$@"
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run --test dashboard_integration_tests -p ah-tui "$@"
 # Run Rust tests with verbose output
 [positional-arguments]
 test-rust-verbose *args: clean-ci-skipped-tests build-rust-test-binaries build-loop-driver
@@ -2379,17 +2385,17 @@ test-rust-unit-shard shard total *args: build-rust-unit-test-binaries
 
 # Run ACP client-focused tests (Milestone 1 scaffold)
 test-acp-client:
-    cargo nextest run -p ah-agents -E 'test(acp_client)'
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-agents -E 'test(acp_client)'
 
 # Run anti-halting v1 acceptance tests (M37)
 # This is the final gate for enabling anti-halting by default.
 test-anti-halting-v1-acceptance:
-    cargo nextest run -p anti-halting-v1-acceptance --verbose
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p anti-halting-v1-acceptance --verbose
 
 # Run LLM API Proxy E2E integration tests (M21-M26)
 # These tests verify OpenCode (ACP agent) works correctly with the LLM API Proxy
 test-llm-proxy-e2e:
-    cargo nextest run -p acp-client-runs-scenario -E 'test(/^e2e_live_/)'
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p acp-client-runs-scenario -E 'test(/^e2e_live_/)'
 
 # Run the Linux-local installed-version activation proof with real ACP adapters
 test-installed-version-real-adapter-activation:
@@ -2397,7 +2403,7 @@ test-installed-version-real-adapter-activation:
 
 # Run all LLM API Proxy integration tests (unit tests + E2E)
 test-llm-proxy-all:
-    cargo nextest run -p acp-client-runs-scenario
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p acp-client-runs-scenario
 
 # Refresh the canonical agent-request fixtures (agent-requests/{agent}/{version}/tools.json).
 #
@@ -2479,22 +2485,22 @@ capture-agent-archive agent *versions: clean-ci-skipped-tests
 # Tier 1: Windows sandbox smoke tests (fast: launch, hooks, basic isolation)
 # Covers: Job Objects, DLL injection, FS path rewriting, basic net/proc hooks
 test-windows-sandbox-smoke:
-    cargo test -p ah-sandbox-interpose-shim -p ah-sandbox-supervisor-proto -p ah-sandbox-windows -p ah-sandbox-windows-e2e-tests --test smoke_tests
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo test -p ah-sandbox-interpose-shim -p ah-sandbox-supervisor-proto -p ah-sandbox-windows -p ah-sandbox-windows-e2e-tests --test smoke_tests
 
 # Tier 2: Windows sandbox integration tests (comprehensive: all milestones)
 # Covers: smoke + approval, network, resource, cache, token, residue, regression tests
 test-windows-sandbox-integration:
-    cargo test -p ah-sandbox-interpose-shim -p ah-sandbox-supervisor-proto -p ah-sandbox-windows -p ah-sandbox-windows-e2e-tests
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo test -p ah-sandbox-interpose-shim -p ah-sandbox-supervisor-proto -p ah-sandbox-windows -p ah-sandbox-windows-e2e-tests
 
 # Tier 3: Windows sandbox stress tests (extended: repeated launch/teardown)
 # Covers: integration + stress scenarios for race conditions and resource leaks
 test-windows-sandbox-stress:
-    cargo test -p ah-sandbox-interpose-shim -p ah-sandbox-supervisor-proto -p ah-sandbox-windows -p ah-sandbox-windows-e2e-tests -- --include-ignored
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo test -p ah-sandbox-interpose-shim -p ah-sandbox-supervisor-proto -p ah-sandbox-windows -p ah-sandbox-windows-e2e-tests -- --include-ignored
 
 # Cloud automation mock pipeline (headless, provider streaming)
 test-cloud-automation-mock:
-    cargo test -p cloud-automation-core -- driver_mock_provider_streams_events -- --nocapture
-    cargo test -p cloud-worker -- tests::worker_emits_provider_events_in_mock_mode -- --nocapture
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo test -p cloud-automation-core -- driver_mock_provider_streams_events --nocapture
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo test -p cloud-worker -- tests::worker_emits_provider_events_in_mock_mode --nocapture
 
 test-cloud-automation-playwright-mock:
     cd electron-app && yarn tsc -p ../tests/tools/mock-cloud-agent-service/tsconfig.json
@@ -2831,7 +2837,7 @@ insta-reject:
 # This verifies that current snapshots match expected state. Use this in CI
 # or when you want to ensure no unexpected snapshot changes occurred.
 insta-test:
-    cargo insta test
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo insta test
 
 # Show all pending snapshots that need to be reviewed
 # Useful for getting an overview of what snapshots have changed without
@@ -2842,7 +2848,7 @@ insta-pending:
 # Run snapshot tests for specific packages (useful for focused testing)
 # Example: just insta-test-pkg ah-mux
 insta-test-pkg pkg:
-    cargo insta test -p {{pkg}}
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo insta test -p {{pkg}}
 
 # Accept snapshots for specific packages (useful when only one package changed)
 # Example: just insta-accept-pkg ah-mux
@@ -2854,7 +2860,7 @@ insta-accept-pkg pkg:
 # Note: Some snapshots (like tmux golden snapshots) capture dynamic terminal output
 # and may need periodic acceptance due to timing/environment differences.
 insta-check:
-    ./scripts/insta-test.sh
+    "{{root-dir}}/scripts/run-test-suite.sh" ./scripts/insta-test.sh
 
 # The commercial platform workspace gets its own clippy pass: this workspace
 # COMPILES its crates as path dependencies but `cargo clippy --workspace` only
@@ -3127,13 +3133,21 @@ check-ah-fs-snapshots-daemon:
 clean-restart-ah-fs-snapshots-daemon:
     just stop-ah-fs-snapshots-daemon
     just cleanup-test-filesystems
-    # Sweep only THIS worktree's leftovers. This used to be two `sudo killall`
-    # calls, which match by binary name and so killed every sibling worktree's
-    # daemon too -- the daemon is per worktree, not per host.
-    # The - prefix means errors from the command are ignored.
-    - ./scripts/kill-worktree-ah-fs-snapshots-daemons.sh
+    # Sweep only THIS worktree's leftovers, and only processes a recorded
+    # launch started. This used to be two `sudo killall` calls, which match by
+    # binary name and so killed every sibling worktree's daemon too -- the
+    # daemon is per worktree, not per host. The sweep exits 1 when a daemon no
+    # record accounts for is still running, which stops the clean restart
+    # before it recreates the filesystems under it.
+    ./scripts/kill-worktree-ah-fs-snapshots-daemons.sh
     just create-test-filesystems
     just start-ah-fs-snapshots-daemon
+
+# Contract test: the daemon start/stop/sweep scripts stop only the daemon they
+# recorded (PID + start time), never one found by name or pattern. Uses
+# stand-in processes; needs no sudo and touches no running daemon.
+test-ah-fs-snapshots-daemon-records:
+    ./scripts/test-ah-fs-snapshots-daemon-records.sh
 
 # ===== Development Workflow Commands =====
 
@@ -3163,15 +3177,15 @@ logs-daemon-dev:
 
 # Run comprehensive daemon integration tests (requires test filesystems)
 test-daemon-integration: build-daemon-tests
-    cargo test --package ah-fs-snapshots-daemon -- --nocapture integration
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo test --package ah-fs-snapshots-daemon -- --nocapture integration
 
 # Run filesystem snapshot provider integration tests (requires root for ZFS/Btrfs operations)
 test-fs-snapshots: build-daemon-tests
-    cargo test --package ah-fs-snapshots -- --nocapture integration
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo test --package ah-fs-snapshots -- --nocapture integration
 
 # Run filesystem snapshot provider unit tests only (no root required)
 test-fs-snapshots-unit:
-    cargo test --package ah-fs-snapshots
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo test --package ah-fs-snapshots
 
 # Verify that test-residue cleanup stays within the configured ZFS scope and
 # never widens an exact destroy into a recursive operation.
@@ -3658,7 +3672,7 @@ test-agentharborfs-cli-failure-injection:
 # CLI SSZ schema validation tests (F15/T15.3)
 # Validates CLI request builders against agentharborfs-control.request.logical.json
 test-agentharborfs-cli-schema:
-    cargo test -p ah-cli --test cli_request_builders_test
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo test -p ah-cli --test cli_request_builders_test
 
 # Run all F15 CLI control plane tests
 test-agentharborfs-cli-all: test-agentharborfs-cli-parity test-agentharborfs-cli-failure-injection test-agentharborfs-cli-schema
@@ -3685,7 +3699,7 @@ test-agentharborfs-sandbox-all: test-agentharborfs-sandbox
 # This runs the provider matrix test in FUSE mode instead of interpose mode.
 # Prerequisites: macFUSE installed (macOS), or libfuse (Linux)
 test-agentharborfs-fuse: build-fuse-test-binaries
-    AGENTHARBORFS_TRANSPORT=fuse cargo nextest run -p ah-fs-snapshots provider_core_behavior_agentharborfs
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} AGENTHARBORFS_TRANSPORT=fuse cargo nextest run -p ah-fs-snapshots provider_core_behavior_agentharborfs
 
 # Run shared AgentHarborFS integration tests against both Interpose and FUSE backends
 # These tests execute filesystem-agnostic test commands (basic-open, directory-ops, etc.)
@@ -3694,17 +3708,17 @@ test-agentharborfs-fuse: build-fuse-test-binaries
 #   - Interpose mode (macOS): agentharborfs-daemon and libagentharborfs_interpose_shim.dylib built
 #   - FUSE mode: macFUSE installed and agentharborfs-fuse-host built with --features fuse
 test-agentharborfs-shared: build-interpose-test-binaries build-fuse-test-binaries
-    cargo nextest run -p agentharborfs --test shared_fs_tests
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p agentharborfs --test shared_fs_tests
 
 # Run AgentHarborFS shared tests with FSKit transport (macOS 15.4+ only, requires FSKit extension)
 # FSKit tests don't need build-fuse-test-binaries or build-interpose-test-binaries
 # because FSKit uses in-process mounting with no daemon or shim
 test-agentharborfs-fskit:
-    AGENTHARBORFS_TRANSPORT=fskit cargo nextest run -p agentharborfs --test shared_fs_tests
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} AGENTHARBORFS_TRANSPORT=fskit cargo nextest run -p agentharborfs --test shared_fs_tests
 
 # Run AgentHarborFS provider tests with FSKit transport (macOS 15.4+ only)
 test-agentharborfs-fskit-provider:
-    AGENTHARBORFS_TRANSPORT=fskit cargo nextest run -p ah-fs-snapshots provider_core_behavior_agentharborfs
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} AGENTHARBORFS_TRANSPORT=fskit cargo nextest run -p ah-fs-snapshots provider_core_behavior_agentharborfs
 
 # Run all AgentHarborFS transport-specific tests
 test-agentharborfs-all-transports: test-agentharborfs-fuse test-agentharborfs-shared
@@ -4693,6 +4707,19 @@ test-release-shell-tools:
 test-collect-windows-artifacts:
     @"{{root-dir}}/tests/collect-windows-artifacts-test"
 
+# Validate that Nix bundler packages never reach the APT/YUM input and that a
+# repository is only built from the release's own package files.
+test-release-linux-repo-packages:
+    @"{{root-dir}}/tests/release-linux-repo-packages-test"
+
+# Validate that the install script refuses an Intel Mac and requests the arm64 DMG on Apple Silicon.
+test-install-script-intel-macos:
+    @"{{root-dir}}/tests/install-script-intel-macos-test"
+
+# Validate that the Homebrew cask is staged for Apple Silicon from the arm64 DMG alone.
+test-stage-homebrew-cask:
+    @"{{root-dir}}/tests/stage-homebrew-tap-release-assets-test"
+
 # Validate Windows CLI staging, including a relocated Cargo target directory.
 test-stage-windows-cli:
     @python3 "{{root-dir}}/tests/stage_windows_cli_test.py"
@@ -4738,6 +4765,43 @@ test-linux-background-artifacts package appimage deb rpm:
 # Validate that CI collects Nix store garbage only when the runner is short of space.
 test-ci-reclaim-nix-store:
     @"{{root-dir}}/tests/ci-reclaim-nix-store-test"
+
+# Validate the public release channel probe against recorded channel responses.
+test-check-public-channels:
+    @"{{root-dir}}/tests/check-public-channels-test"
+
+# Validate the release gate's retrying probe loop (lagging, converging,
+# unreadable, bounded retries) against recorded channel responses.
+test-public-channels-gate:
+    @"{{root-dir}}/tests/public-channels-gate-test"
+
+# Validate the daily check's issue handling (open, no-op, update, close, no
+# duplicates, gh failures) against a recording fake `gh`.
+test-sync-public-channels-issue:
+    @"{{root-dir}}/tests/sync-public-channels-issue-test"
+
+# Validate the structure of the release gate job, the reusable gate workflow
+# and the daily check workflow (needs, timeout, concurrency, if, permissions).
+test-public-channels-workflow-contract:
+    @bash "{{root-dir}}/tests/public-channels-workflow-contract-test"
+
+# Validate the nixpkgs fork package bump: the edit of the real package.nix
+# (idempotent, fails on an unexpected shape) and the pull-request driver
+# (hashes of the published tarballs, checks awaited, merge) against a fake `gh`.
+test-bump-nixpkgs-package:
+    @"{{root-dir}}/tests/bump-nixpkgs-package-test"
+
+# Pin the safety properties of the one-shot aarch64-darwin verification
+# workflow for the nixpkgs fork package (read-only, no secrets, own runners,
+# timeout, platform and version checks).
+test-verify-fork-package-darwin-contract:
+    @bash "{{root-dir}}/tests/verify-fork-package-darwin-contract-test"
+
+# Report the version each public release channel serves (default: latest tag).
+# Probes the live channels anonymously; exits non-zero if any lags or is unreadable.
+[positional-arguments]
+check-public-channels *args:
+    @"{{root-dir}}/scripts/check-public-channels.sh" "$@"
 
 # Validate that every Windows ah.exe build compiles whisper.cpp's ggml portably.
 test-windows-ggml-portable:
@@ -4827,11 +4891,15 @@ test-reap-orphan-test-binaries:
 # pruning inside one target dir, on a real two-crate fixture that two
 # revisions build into: within its cap, the current revision rebuilds
 # nothing, and held artifacts, a live session's units and everything outside
-# the root survive.
+# the root survive. Both deleting sweeps also run through the lsof holder
+# backend macOS uses (AH_CARGO_TARGET_HOLDERS=lsof) and with their age rules.
+# Last, the scheduled entry point over a whole root, and its flake package
+# outside the dev shell (`nix build .#cargo-target-prune`).
 test-sweep-cargo-target:
     @bash "{{root-dir}}/tests/sweep-cargo-target-test"
     @bash "{{root-dir}}/tests/sweep-cargo-target-lru-test"
     @bash "{{root-dir}}/tests/prune-cargo-target-units-test"
+    @bash "{{root-dir}}/tests/prune-cargo-target-root-test"
 
 # Validate current executable flake outputs and fail-closed installer evaluation.
 test-nix-flake-output-contract:
@@ -5270,49 +5338,51 @@ test-fskit-test-host:
     @echo "🧪 Testing AgentHarborFSKitTestHost macOS app..."
     just build-fskit-test-host-xcode || (echo "⚠️  Xcode build failed (likely environment issue), checking for existing app..." && find ~/Library/Developer/Xcode/DerivedData/AgentHarbor-*/Build/Products/Debug -name "AgentHarborFSKitTestHost.app" -type d -exec echo "📱 Using existing built app at {}" \;)
 
-# Launch the debug build of AgentHarbor
+# Launch the debug build of AgentHarbor (its PID is recorded, so a later
+# recipe can stop exactly this instance; see scripts/macos-app-instances.sh)
 launch-fskit-test-host-debug:
     @echo "🚀 Launching AgentHarbor (debug build)..."
-    open "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarborFSKitTestHost.app"
+    ./scripts/macos-app-instances.sh open "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarborFSKitTestHost.app"
 
-# Launch the release build of AgentHarbor
+# Launch the release build of AgentHarbor (its PID is recorded)
 launch-fskit-test-host-release:
     @echo "🚀 Launching AgentHarbor (release build)..."
-    open "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app"
+    ./scripts/macos-app-instances.sh open "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app"
 
 # Install AgentHarbor to /Applications (required for FSKit extensions)
 install-fskit-test-host: build-fskit-test-host
     @echo "📦 Installing AgentHarbor to /Applications..."
-    @echo "⚠️  Killing any running instances..."
-    -pkill -9 AgentHarborFSKitTestHost 2>/dev/null || true
+    @echo "⚠️  Stopping the instance a previous install launched (refuses if another one runs)..."
+    ./scripts/macos-app-instances.sh stop /Applications/AgentHarborFSKitTestHost.app
     @echo "📋 Copying app bundle to /Applications..."
     cp -R "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarborFSKitTestHost.app" /Applications/
     @echo "✅ AgentHarbor installed to /Applications"
     @echo "🚀 Launching from /Applications..."
-    open /Applications/AgentHarborFSKitTestHost.app
+    ./scripts/macos-app-instances.sh open /Applications/AgentHarborFSKitTestHost.app
 
 # Install AgentHarbor release build to /Applications
 install-fskit-test-host-release: build-fskit-test-host-release
     @echo "📦 Installing AgentHarborFSKitTestHost (release) to /Applications..."
-    @echo "⚠️  Killing any running instances..."
-    -pkill -9 AgentHarborFSKitTestHost 2>/dev/null || true
+    @echo "⚠️  Stopping the instance a previous install launched (refuses if another one runs)..."
+    ./scripts/macos-app-instances.sh stop /Applications/AgentHarborFSKitTestHost.app
     @echo "📋 Copying app bundle to /Applications..."
     cp -R "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app" /Applications/
     @echo "✅ AgentHarborFSKitTestHost (release) installed to /Applications"
     @echo "🚀 Launching from /Applications..."
-    open /Applications/AgentHarborFSKitTestHost.app
+    ./scripts/macos-app-instances.sh open /Applications/AgentHarborFSKitTestHost.app
 
 # Deploy latest FSKit extension with development signing and provisioning profile
 deploy-fskit-extension-dev:
     @echo "🔨 Building and deploying AgentHarbor with development signing (Apple Development + provisioning profile)..."
     @just build-fskit-test-host-release-dev
     @echo "📦 Installing AgentHarbor to /Applications..."
-    @echo "⚠️  Killing any running instances..."
-    -pkill -9 AgentHarborFSKitTestHost 2>/dev/null || true
-    @# Both recipes install over /Applications/Agent Harbor.app, so this one has
-    @# to be able to stop an Electron build sitting there too. See the note in
-    @# deploy-fskit-extension for why the process name is not agent-harbor-gui.
-    -pkill -9 -f "Agent Harbor.app/Contents/" 2>/dev/null || true
+    @echo "⚠️  Checking that nothing runs from the bundles being replaced..."
+    @# Both recipes install over /Applications/Agent Harbor.app, which may be
+    @# the user's own running app (Electron or this build). Nothing here started
+    @# it, so it is never killed: the recipe refuses until the user quits it.
+    @# A test host an install recipe launched is stopped by its recorded PID.
+    ./scripts/macos-app-instances.sh stop /Applications/AgentHarborFSKitTestHost.app
+    ./scripts/macos-app-instances.sh stop "/Applications/Agent Harbor.app"
     @echo "🗑️  Removing old versions from /Applications..."
     -rm -rf "/Applications/Agent Harbor.app" 2>/dev/null || true
     -rm -rf "/Applications/AgentHarborFSKitTestHost.app" 2>/dev/null || true
@@ -5338,14 +5408,15 @@ deploy-fskit-extension:
     just build-electron-macos
     @echo ""
     @echo "📦 Installing Agent Harbor to /Applications..."
-    @echo "⚠️  Killing any running instances..."
-    @# Match the bundle path, not a process name. `productName` is "Agent Harbor",
-    @# so no process is ever called `agent-harbor-gui` (that is the npm package
-    @# name) and killing it was a silent no-op that left a running app to be
-    @# deleted underneath itself. The path also reaches the Electron helpers under
-    @# Contents/Frameworks and any copy running from the build directory.
-    -pkill -9 -f "Agent Harbor.app/Contents/" 2>/dev/null || true
-    -pkill -9 AgentHarborFSKitTestHost 2>/dev/null || true
+    @echo "⚠️  Checking that nothing runs from the bundles being replaced..."
+    @# Refuse, rather than kill, while anything runs from the bundles about to
+    @# be deleted: the Electron app there is the user's, and this recipe did
+    @# not start it. The check is by executable path inside each bundle
+    @# (including Electron's helpers under Contents/Frameworks), never by
+    @# process name or command-line pattern: `pkill -f "Agent Harbor.app/Contents/"`
+    @# used to kill the user's app and any process that merely mentioned it.
+    ./scripts/macos-app-instances.sh stop "/Applications/Agent Harbor.app"
+    ./scripts/macos-app-instances.sh stop /Applications/AgentHarborFSKitTestHost.app
     @echo "🗑️  Removing old versions from /Applications..."
     -rm -rf "/Applications/Agent Harbor.app" 2>/dev/null || true
     -rm -rf "/Applications/AgentHarborFSKitTestHost.app" 2>/dev/null || true
@@ -5783,7 +5854,7 @@ repomix-agentharborfs-fuse *args:
 # Run overlay tests with E2E enforcement verification
 test-overlays:
     just build-overlay-tests
-    cargo test -p sandbox-integration-tests --verbose
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo test -p sandbox-integration-tests --verbose
 
 test-mock-agent-simple:
     cd tests/tools/mock-agent && python3 tests/test_agent_simple.py
@@ -5827,13 +5898,13 @@ run-mock-agent-acp-smoke: build-mock-agent-acp-example
 # Run network tests with E2E enforcement verification
 test-networks:
     just build-network-tests
-    cargo test -p sandbox-integration-tests --verbose
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo test -p sandbox-integration-tests --verbose
 
 # Run debugging enforcement tests with E2E verification
 test-debugging:
     just build-debugging-tests
-    cargo test -p sandbox-integration-tests --verbose
-    {{target_dir}}/debug/debugging_test_orchestrator
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo test -p sandbox-integration-tests --verbose
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{target_dir}}/debug/debugging_test_orchestrator"
 
 # Build VM enforcement test binaries (qemu_vm_tester, kvm_device_tester, vm_test_orchestrator)
 build-vm-test-binaries:
@@ -5845,7 +5916,7 @@ build-vm-tests: build-sbx-helper build-vm-test-binaries
 # Run VM tests with E2E enforcement verification
 test-vms:
     just build-vm-tests
-    {{target_dir}}/debug/vm_test_orchestrator
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{target_dir}}/debug/vm_test_orchestrator"
 
 # ==========================================
 # macOS VM Testing (Multi-OS Fleet Infrastructure)
@@ -5938,9 +6009,14 @@ build-container-tests: build-sbx-helper build-container-test-binaries
 # Run container tests with E2E enforcement verification
 test-containers:
     just build-container-tests
-    {{target_dir}}/debug/container_test_orchestrator
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{target_dir}}/debug/container_test_orchestrator"
 
 # Run simple mount test to verify CAP_SYS_ADMIN availability in user namespaces
+# Not routed through scripts/run-test-suite.sh: `mount_test` is a one-shot host
+# capability probe, not a test suite. It drives no tmux, starts no daemons and
+# writes no build output, and its job is to answer quickly whether this host can
+# run the debugging-enforcement suite at all -- which the runner's disk pre-flight
+# would otherwise refuse to report on a low-disk host.
 test-mount-capability:
     just build-debugging-test-binaries
     {{target_dir}}/debug/mount_test
@@ -6026,7 +6102,7 @@ test-mitm-agy mode="ah":
 #     AH_SHIELD_BAKEOFF_MODEL=my-model AH_SHIELD_BAKEOFF_API_KEY=sk-... \
 #     just test-shield-bakeoff
 test-shield-bakeoff:
-    cargo test -p llm-api-proxy --test shield_placeholder_bakeoff -- --ignored --nocapture
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo test -p llm-api-proxy --test shield_placeholder_bakeoff -- --ignored --nocapture
 
 # Manual no-cost third-party agent credential reload probe.
 # Usage: just probe-agent-credential-reload codex
@@ -6823,8 +6899,8 @@ test-tpwi-m29-c3:
 # recipe; the filterset stays the selection of record.
 [positional-arguments]
 test-durable-ha-pg *args:
-    "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- \
-        env AH_TEST_RESOURCE_GUARD=1 CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" \
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- \
+        env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" \
         {{CARGO_DEBUG_ENV}} \
         cargo nextest run -p ah-local-db -p ah-cli \
             $(cd "{{root-dir}}" && for f in \
@@ -6842,8 +6918,8 @@ test-durable-ha-pg *args:
 # server, so this target always provisions one. Runs before the broader hosted
 # boot tests so those cannot mask a migration regression.
 test-migration-policy-pg:
-    "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- \
-        env AH_TEST_RESOURCE_GUARD=1 CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" \
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- \
+        env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" \
         {{CARGO_DEBUG_ENV}} \
         cargo nextest run -p ah-local-db --profile single --no-tests fail \
             --test migration_policy --test legacy_database_recreation
@@ -6861,8 +6937,8 @@ test-migration-policy-pg:
 # version, pass having run nothing). All four legs still run against the ONE
 # ephemeral server this recipe provisions.
 test-hosted-serving-split-pg:
-    "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- \
-        env AH_TEST_RESOURCE_GUARD=1 CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" \
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- \
+        env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" \
         {{CARGO_DEBUG_ENV}} \
         bash -c 'set -euo pipefail; \
           cargo nextest run -p ah-migrate --profile single; \
@@ -6890,8 +6966,8 @@ test-hosted-serving-split-pg:
 # PostgreSQL — a gate named for the one-shot that no longer exercises it.
 # Both run against the one ephemeral server this recipe provisions.
 test-ahpr-m01-bridge-phase-pg:
-    "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- \
-        env AH_TEST_RESOURCE_GUARD=1 CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" \
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- \
+        env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" \
         {{CARGO_DEBUG_ENV}} \
         bash -c 'set -euo pipefail; \
           cargo nextest run -p ah-migrate --profile single; \
@@ -6987,7 +7063,7 @@ identity-spire-info:
 test-vault-pki: identity-services-start
     @echo "Running Vault PKI integration tests..."
     @source ./scripts/dev-identity-setup.sh && \
-        AH_VAULT_TESTS=1 cargo nextest run -p ah-identity-provider --test '*vault*' --no-fail-fast
+        AH_VAULT_TESTS=1 "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-identity-provider --test '*vault*' --no-fail-fast
     @echo "Vault PKI tests completed."
 
 # ============================================================================
@@ -9287,11 +9363,12 @@ sweep-cargo-target *args:
 # Keep the shared Cargo target root under its size cap and /home above its
 # free-space floor by evicting whole per-workspace target dirs, least recently
 # built first. Never touches a dir a live process holds (cwd, exe, fd, mmap,
-# argv, CARGO_TARGET_DIR, or a flock on `.cargo-lock`) or this shell's own.
+# argv, CARGO_TARGET_DIR, or a flock on `.cargo-lock`), a dir whose checkout is
+# in use (a process in it, or a git change within 72h), or this shell's own.
 # The dev shell already runs it detached on entry, at most hourly; this recipe
 # runs it in the foreground. Start with `--dry-run`, which writes nothing.
-# Defaults: cap 40% of the volume, floor 100 GiB, 6h minimum idle above the
-# floor. See scripts/sweep-cargo-target-lru.sh --help and
+# Defaults: cap 40% of the volume; floor 5% of the volume up to 100 GiB, at
+# least the disk guard's + 10 GiB; minimum idle 6h above the floor, 1h below. See scripts/sweep-cargo-target-lru.sh --help and
 # docs/contributors/Cargo-Target-Disk-Policy.md § 6.
 [doc('Evict least-recently-built whole target dirs to keep the cargo-target root under its cap (see --help)')]
 sweep-cargo-target-lru *args:
@@ -9309,6 +9386,20 @@ sweep-cargo-target-lru *args:
 [doc('Prune least-recently-used Cargo units inside one target dir to keep each profile under its cap (see --help)')]
 prune-cargo-target-units *args:
     "{{root-dir}}/scripts/prune-cargo-target-units.sh" {{args}}
+
+# The scheduled entry point for the whole cargo-target root (#692): evict every
+# target dir nobody has built in 3 days (--max-idle-days), then prune every
+# Cargo unit nobody has used in 3 days (--max-unused-days) inside the dirs that
+# remain, and print what went and how much it freed. Held dirs and units, a
+# running suite's units and anything used within the hour stay. Linux reads
+# holders from /proc, macOS from lsof and ps. A timer runs the same script
+# through the flake package: `nix build .#cargo-target-prune` and
+# `ah-cargo-target-prune`. Start with `--dry-run`, which writes nothing. See
+# scripts/prune-cargo-target-root.sh --help and
+# docs/contributors/Cargo-Target-Disk-Policy.md § 8.
+[doc('Scheduled cleanup of the cargo-target root: evict dirs idle 3 days, prune units unused 3 days (see --help)')]
+prune-cargo-target-root *args:
+    "{{root-dir}}/scripts/prune-cargo-target-root.sh" {{args}}
 
 # Evict stale `deps/` artifacts from the shared Cargo target root.
 #

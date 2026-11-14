@@ -205,16 +205,60 @@ pub enum ScheduleTrigger {
     /// `"kind": "r_rule"`. RFC 5545 RRULE subset (FREQ + INTERVAL + BYDAY + BYHOUR +
     /// BYMINUTE + BYMONTH + BYMONTHDAY + UNTIL + COUNT).
     RRule { rule: String },
+
+    /// `"kind": "at"`. One-shot: fires once at `at` (an RFC 3339 instant with
+    /// an explicit offset), then the task is `Completed`. See below.
+    At { at: DateTime<Utc> },
 }
 ```
 
-☐ Planned (2026-11-12, for [Communication-Channels.md EML-AREQ3](Communication-Channels.md#eml-areq3-every-thread-an-agent-conducts-is-tracked-with-its-next-step-statusapproved)):
-a fourth trigger, `"kind": "at"` (`At { at: DateTime<Utc> }`), fires once at
-the given instant and then leaves the task `completed`. A follow-up timer on a
-tracked email thread is one such task; the reply that cancels it deletes the
-task through the same REST surface. `RRule` with `COUNT=1` is not used for
-this because it cannot express "this instant" in a time zone the creator did
-not choose.
+#### One-shot trigger: `at`
+
+☑ Implemented (2026-11-14, AQ5), for
+[Communication-Channels.md EML-AREQ3](Communication-Channels.md#eml-areq3-every-thread-an-agent-conducts-is-tracked-with-its-next-step-statusapproved).
+A fourth trigger, `"kind": "at"` (`At { at: DateTime<Utc> }`), fires once at the
+given instant and then leaves the task `Completed`:
+
+```yaml
+trigger:
+  kind: at
+  at: '2026-12-01T09:00:00+01:00' # RFC 3339 with an explicit offset
+```
+
+- **The instant.** The wire form is an RFC 3339 timestamp with an explicit
+  offset (`...Z` or `+01:00`), stored as the UTC instant it names; a time with
+  no offset is rejected (`422`), so the instant never depends on a zone the
+  creator did not state. `timezone` plays no part in it. `RRule` with
+  `COUNT=1` is not used instead because it cannot say "this instant" in a zone
+  the creator did not choose.
+- **Creation.** A create or a `PATCH` of `schedule` is refused with `400`
+  (`kind: InvalidAt`) when the instant is not in the future (it would never
+  fire), lies more than 3650 days ahead, or `jitter_secs` is not `0`.
+- **Firing.** `next_fire_at` is the instant until it is handled, then `null`.
+  The fire is claimed by the `(scheduled_task_id, fire_at)` unique index like
+  any other, so it happens once however many hosts run a Runner. A Runner that
+  restarts before the instant still fires it; a host that was down at the
+  instant fires it once on return through the misfire policy (`RunOnce`
+  catches up the one missed fire, `RunAll` within its window), never twice.
+- **Completed.** When the instant is handled, whether the fire ran, failed or
+  was skipped by the concurrency policy, the Runner sets `status = Completed`
+  in the same write that records the fire. A one-shot held by `pause` or
+  `paused_until` through its instant is completed at resume without a fire (a
+  hold is not caught up). A `Completed` task is kept with its run history,
+  listed like an enabled one, and cannot be paused, resumed, triggered or have
+  its schedule, target or status edited (`409 scheduled_task_completed`); a
+  request that sets `status` to `Completed` is refused (`400`). `DELETE` is the
+  same soft delete as for any task.
+- **Surfaces.** `ah task --schedule at:<RFC3339>` and
+  `ah scheduled-task validate-schedule --at <RFC3339>`; the manager-agent tools
+  apply the same checks.
+
+A follow-up timer on a tracked email thread is one such task (the thread's
+`PUT /api/v1/email/threads/{id}/follow-up` creates it with a system payload,
+`{"kind": "system.email_follow_up", "threadId": ...}`, which the server's
+in-process system-task handler runs when it fires). The reply that cancels it
+deletes the task: the same soft delete the `DELETE` route makes, through the
+store, because the reply arrives in the mailbox poller and not over REST.
 
 Worked examples:
 
@@ -495,7 +539,7 @@ List query parameters:
 | ------------------ | ---- | ------- | -------------------------------------------------------------------------------- |
 | `include_disabled` | bool | `false` | Include soft-deleted (`status = Disabled`) rows.                                 |
 | `paused`           | bool | absent  | `true` returns only `status = Paused` rows; `false` returns only the other rows. |
-| `workspace_id`     | text | absent  | Accepted and ignored: scheduled tasks carry no workspace column yet.             |
+| `workspace_id`     | text | absent  | Only the tasks instantiated for this workspace (`ws_<ULID>`).                    |
 
 `NewScheduledTask` body:
 
@@ -544,16 +588,16 @@ value is rejected by the JSON extractor with `422`.
 The `ScheduledTask` returned by every endpoint above is the request
 fields plus server-maintained ones:
 
-| Field                       | Type                                  | Meaning                                                           |
-| --------------------------- | ------------------------------------- | ----------------------------------------------------------------- |
-| `id`                        | string (UUIDv7)                       | Allocated on create.                                              |
-| `org_id`                    | string                                | The caller's tenant.                                              |
-| `status`                    | `"Enabled"`, `"Paused"`, `"Disabled"` | `Disabled` is the soft-delete state.                              |
-| `next_fire_at`              | RFC 3339 or `null`                    | Scheduler bookkeeping; `null` when not yet computed or exhausted. |
-| `last_fire_at`              | RFC 3339 or `null`                    | Due time of the most recent fire.                                 |
-| `last_run_state`            | `RunState` or `null`                  | State of the most recent run.                                     |
-| `consecutive_failure_count` | integer                               | Consecutive failing terminal runs.                                |
-| `created_at`, `updated_at`  | RFC 3339                              |                                                                   |
+| Field                       | Type                                                 | Meaning                                                                           |
+| --------------------------- | ---------------------------------------------------- | --------------------------------------------------------------------------------- |
+| `id`                        | string (UUIDv7)                                      | Allocated on create.                                                              |
+| `org_id`                    | string                                               | The caller's tenant.                                                              |
+| `status`                    | `"Enabled"`, `"Paused"`, `"Disabled"`, `"Completed"` | `Disabled` is the soft-delete state; `Completed` is a one-shot (`at`) that fired. |
+| `next_fire_at`              | RFC 3339 or `null`                                   | Scheduler bookkeeping; `null` when not yet computed or exhausted.                 |
+| `last_fire_at`              | RFC 3339 or `null`                                   | Due time of the most recent fire.                                                 |
+| `last_run_state`            | `RunState` or `null`                                 | State of the most recent run.                                                     |
+| `consecutive_failure_count` | integer                                              | Consecutive failing terminal runs.                                                |
+| `created_at`, `updated_at`  | RFC 3339                                             |                                                                                   |
 
 `PATCH` accepts a partial body; fields not present are unchanged.
 For `description`, `paused_until` and `timeout_secs`, an explicit
@@ -653,12 +697,59 @@ pub enum RunState {
     Provisioning,   // reserved: dispatcher preparing the downstream task; no code path sets it today
     Running,        // dispatcher is processing the fire
     Succeeded,      // the dispatch succeeded (task created / inbound accepted)
-    Failed,         // the dispatch failed, or the run exceeded timeout_secs
+    Failed,         // the dispatch failed, its task failed or crashed, or the run exceeded timeout_secs
     Cancelled,      // operator-initiated termination
     Skipped,        // never dispatched: Forbid, or a missed fire outside the misfire window
     Replaced,       // concurrency_policy = Replace superseded this one
 }
 ```
+
+A `task` fire's run stays `Running` while its task runs and ends with
+the task's outcome, read from the statuses of the task's sessions once
+every one of them is terminal (a task with no session ends with its own
+status):
+
+- `Failed` if any session is `failed` or `interrupted`, with an `error`
+  that counts each (`downstream task <id>: 1 of 2 session(s) interrupted`).
+  A failed run of a task with `notify_on_failure` publishes
+  `ScheduledTaskFailed`.
+- otherwise `Cancelled` if any session is `stopped` or `cancelled`. No
+  notification is published.
+- otherwise `Succeeded`.
+
+_Operator decision, 2026-11-13:_ **a crashed scheduled run still
+alerts.** An `interrupted` session is one whose execution was lost and
+that nobody stopped: its agent crashed, or a reboot or logout killed it
+([Session-Activity-States.md § How an execution ends](Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12)).
+The session can be resumed, but the schedule's owner did not get the
+run's work, so the run is a failure. Only a stop or cancel that someone
+chose (the operator, a manager or a policy: `stopped`, `cancelled`) ends
+a run silently as `Cancelled`.
+
+What this changes for a schedule with `notify_on_failure`:
+
+- A crash keeps alerting. Until the session-ending decisions of
+  2026-11-12 a crash recorded the session `failed`; since then it records
+  `interrupted`, for which this decision fails the run.
+- A lost execution now alerts where it used to be silent. A reboot or a
+  logout (since 2026-11-12), a signal the recorder did not send, a
+  recorder that vanished, or a daemon restart that finds the session still
+  running (the daemon's startup mark; these since NI-OD5, 2026-11-10, and
+  `stopped` before it) records `interrupted`, which ended the run
+  `Cancelled` and now fails it.
+- A run is read once. A run that failed because its session was
+  interrupted stays `Failed`, and its alert stands, when the session is
+  resumed later and then completes; the resumed execution does not reopen
+  the run.
+
+_Operator decision, 2026-11-14:_ **a daemon restart that ends an
+in-flight scheduled run fails it and alerts, the same as a crash.** The
+daemon's startup mark records the session it finds still running
+`interrupted`, and the run takes that outcome like any other: `Failed`,
+with `ScheduledTaskFailed` when the task has `notify_on_failure`. This
+holds for a restart the operator ran on purpose too, because a restart
+is not a decision to stop the session. Only the operator's own stop or
+cancel of the session or the run ends it silently.
 
 ### Convenience endpoints
 
@@ -1131,6 +1222,13 @@ Berlin")` returns the cron `0 9 * * 1-5` with
     Notification Routing.
 26. A scheduled run that exceeds its own `timeout_secs` is cancelled
     and recorded as `Failed(reason = "Timeout")`.
+27. A scheduled run whose task's agent crashes, or whose session a
+    daemon restart's startup mark ends (either way the session ends
+    `interrupted`), records `state = Failed` and, with
+    `notify_on_failure`, publishes `ScheduledTaskFailed`; a run whose
+    session the operator stopped or cancelled records `Cancelled` and
+    publishes nothing (§ Run history, operator decisions of 2026-11-13
+    and 2026-11-14).
 
 ## Cross-references
 

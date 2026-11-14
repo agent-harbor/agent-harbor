@@ -217,8 +217,22 @@ outcome would end the session and release its turn end's wait:
   status. A daemon's stop of a launch it signals writes the row before the
   recorder exits, and the recorder reads that `SIGTERM` as a lost
   execution ([§ How an execution ends](#how-an-execution-ends-operator-decisions-2026-11-12),
-  decision 1), so its `interrupted` lands after the row's stop. A later
-  status of any other kind still decides, as before.
+  decision 1), so its `interrupted` lands after the row's stop. Nor does it
+  let one decide over a row that holds `failed`: a launch that observed its
+  own failure settles the row `failed` and exits non-zero, and the recorder
+  that wraps it reads that exit as a crash (decision 2). A later status of
+  any other kind still decides, as before.
+- A session whose recorder process (`ah agent record --session-id <id>`)
+  still runs reads `running` even when its row or recording says it ended,
+  because a row can be stale while its recorder records on. That does not
+  apply to a `failed` session, nor to an `interrupted` one whose recording
+  holds its agent's exit since its latest start (the `[exit] status=N` or
+  `[pty:exit] code=N` the daemon logs for the exit its recorder reported, or
+  a published `ended` state): that recorder reported its own agent's end and
+  is only tearing down, and reading `running` would hide the crash and its
+  resumable turn end. An `interrupted` with no recorded exit (a daemon's
+  startup mark, the recorder-disconnect marker) is still read `running`
+  while the recorder lives, since that recorder may reconnect.
 
 Both are **dormant** statuses: the execution has ended and the session has
 not. Neither is an outcome. Both stay resumable as `stopped` always was
@@ -250,6 +264,11 @@ channel's lifecycle and outcome, the operations settlement, the TUI's
 cards), except the session view and the inbox, which this section
 changes; giving an interrupted session's parent task, notification and
 operation outcome a meaning of their own is not part of this decision.
+One reader differs by a later operator decision (2026-11-13): a scheduled
+task's run fails when a session of its task ends `interrupted`, so
+`notify_on_failure` still alerts for a crash, while a `stopped` session
+ends the run `Cancelled` and silent
+([Scheduled-Tasks.md § Run history](Scheduled-Tasks.md#run-history)).
 
 **Neither ends a wait.** In every channel (the session list and detail,
 `ah session list` / `show`, a hub's projection of an uploaded recording,
@@ -429,21 +448,74 @@ that publishes no state at all.
    stopped (decision 1) ends its execution `interrupted`, not `failed`, in
    the recorder (both backends), in a launch that runs its agent without a
    recorder, and for a remote agent (decision 4). An exit with code `0` stays
-   `completed`. Because `interrupted` is dormant, an open question and a
+   `completed`. An exit whose code the recorder never saw (its terminal
+   closed first: `agent ended without reporting an exit status`) has no
+   code to read, and stays `failed`. Because `interrupted` is dormant, an open question and a
    turn end both stay waits and inbox items, as for any lost execution. The
-   exit is not lost: the session's `failure_reason` keeps saying `agent exited
-with status N` for such a session
-   ([REST-Service/API.md](REST-Service/API.md), the session's `failure_reason`),
-   and `[exit] status=N` is logged as before. Decision 2 changes only how a
-   bare exit code is read: a `failed` that a launch or recorder emits from a
-   failure it observed itself (a task refused before it started, an ACP
-   agent's model error) stays `failed`.
-   _Why:_ `failed` is an outcome. It ends a turn end's wait, so the
-   operator's inbox item for a session that crashed mid-conversation would
-   vanish, and recovery would not resume it. A crash is not the agent ending
-   its work. Telling a crash from a deliberate error exit by the code alone is
-   not possible, so the code is read as the crash § States names, and a
-   failure that was actually observed keeps its own status.
+   exit is not lost: an `interrupted` session carries a `failure_reason`
+   as a `failed` one does
+   ([REST-Service/API.md](REST-Service/API.md), the session's
+   `failure_reason`). Where the recorder reports the agent's exit status (the
+   native PTY recorder), it reads `agent exited with status N` and
+   `[exit] status=N` is logged as before. The passthrough recorder reports no
+   exit status, so its session records no such error: on a single-user
+   server the session detail reads the reason from the launch's stored
+   report (`ah session report`) instead, and only when that report was
+   finished by the current execution, after its latest start (a resume does
+   not rewrite the report, so an older one is an earlier execution's).
+   Decision 2 changes only how a bare exit code is read: a `failed` that a
+   launch or recorder emits from a failure it observed itself (a task
+   refused before it started, an agent whose command could not be executed,
+   an ACP agent's model error) stays `failed`, and a recorder's
+   `interrupted` that reads the non-zero exit such a failure produced does
+   not replace it:
+   - a launch's settlement keeps a row this execution already settled
+     `failed` over its recorder's `interrupted`, and writes its own outcome
+     instead of the recorder's `interrupted` when the launch observer
+     annotated the stored report `agent-not-started` (the command supervisor
+     could not execute the agent and exited `126` or `127`, or the launch
+     returned before it handed the agent over). That override applies only
+     to an `interrupted` the recorder read from a bare non-zero exit code: an
+     `interrupted` from a `SIGTERM` or `SIGHUP` the recorder received, or
+     from a signal death, is a lost execution (decision 1) even when it
+     landed before the agent started, and is kept. A row that reads
+     `stopping` still ends `stopped` (decision 1), whichever of these the
+     recorder said. The settlement reads the row once, and the
+     `session.finished` it publishes and the report it stores say what the
+     row is left saying: `failed` with its cause for a kept or written
+     failure, `cancelled` for a stop or a dormant end (decision 3 replaces
+     that word);
+   - the session view keeps a row's `failed` over a later recorded
+     `interrupted`, as it keeps an operator's stop (§ A later settlement
+     keeps a dormant status), and a recording's `failed` is not replaced by
+     an `interrupted` that follows it in the same execution. An execution
+     starts, for this rule and for everything the session view reads of
+     "the latest execution" (its `failure_reason`, its agent's recorded
+     exit, the stored report it finished), at a `queued`, `provisioning`,
+     `resuming`, `running` or `paused` status, a `session_resumed` event, or
+     a local resume attempt's marker; `stopping` and `pausing` belong to the
+     execution they end.
+     _Why:_ `failed` is an outcome. It ends a turn end's wait, so the
+     operator's inbox item for a session that crashed mid-conversation would
+     vanish, and recovery would not resume it. A crash is not the agent ending
+     its work. Telling a crash from a deliberate error exit by the code alone is
+     not possible, so the code is read as the crash § States names, and a
+     failure that was actually observed keeps its own status. The observed
+     failure usually ends the launch with a non-zero exit, and the recorder
+     that wraps the launch sees only that exit, so without the two rules above
+     the recorder's reading would relabel the failure as a crash. The reason a
+     passthrough crash shows comes from the stored report because that is the
+     only record of the exit such a session has (amended 2026-11-12 with the
+     NI-M7 (2) review: the decision first said the reason always reads
+     `agent exited with status N`, which only a recorder that reports the
+     exit status records). The override of a crash for an agent that never
+     started is limited to the crash because the annotation is also left by a
+     launch that returns early on a `SIGTERM` (a reboot during startup), and
+     that is a lost execution, not a failure; and one definition of an
+     execution's start replaced four slightly different ones (a `failed`, a
+     reason or an exit of an execution before a resume showed through when
+     the resume recorded no `running`) (both amended 2026-11-13 with the
+     second NI-M7 (2) review).
 
 3. **A parent's `session.finished` carries the sub-session's real status and
    whether it can be resumed**, instead of `cancelled` for a stopped or
@@ -468,22 +540,47 @@ with status N` for such a session
    that predate them keep working.
 
 4. **`PtyExit` gets an optional signal, versioned so that old peers ignore
-   it.** A recorder that reads its agent from a remote PTY source then reads
-   a remote signal death as a local one (`interrupted`, decision 2 and
-   NI-OD5) instead of `failed`. The signal travels in a new frame appended to
-   the task-manager union (so every existing selector keeps its tag), which
-   carries a version byte and the signal number and is sent immediately
-   before `PtyExit` on the same connection. A peer that predates it fails to
-   decode the selector, drops that frame as an unknown payload without
-   closing the connection, and reads the `PtyExit` that follows exactly as
-   before, so it keeps today's `failed`. A sender never omits `PtyExit`, and
-   a reader that sees no signal frame reads the exit as before.
-   _Why:_ a remote session read `failed` for the same event a local session
-   reads as `interrupted`, so the same crash showed differently depending on
-   where the agent ran. Changing `PtyExit`'s own payload would make every
-   older peer fail to decode the exit itself, and a follower that cannot
-   decode the exit waits for the socket to close. An appended frame costs an
-   old peer one dropped payload and nothing else.
+   it.** A recorder that reads its agent from a remote PTY source (the
+   remote-session daemon's command-exec channel,
+   [SSH-Remote-Sessions.md](SSH-Remote-Sessions.md) §4.5) then reads a
+   remote signal death as a local one. The signal travels in a new frame,
+   `PtyExitSignal`, appended to the task-manager union (so every existing
+   selector keeps its tag). It carries a version byte (`1`), whether the
+   child died by a signal, and the signal number (`0` when the platform
+   does not say which: the remote daemon's PTY backend reports only that
+   it was a signal). The daemon sends it on every exit, immediately
+   **after** `PtyExit` on the same connection, and then closes the
+   connection. A recorder that predates the frame stops reading at
+   `PtyExit`, as it always did, so it never sees the frame and reads the
+   exit exactly as before. A recorder that knows the frame reads one more
+   frame after `PtyExit`, for at most a second: the signal frame gives it
+   the signal, and the connection closing or anything else means no signal
+   is known (a daemon that predates the frame), so it reads the exit as
+   before. A sender never omits `PtyExit`. A reader ignores a signal frame
+   whose version it does not know, as if none had come.
+
+   What it changes: since decision 2 a remote agent's bare non-zero exit is
+   `interrupted` already, and so is a remote signal death, whose exit code
+   the PTY backend reports as `1`. The signal decides what kind of
+   `interrupted` it is. Without it a remote signal death counts as a crash
+   (`RecorderTerminalStatus::is_crash`): a launch that observed its agent
+   never start settles it `failed`, and a parent's `session.finished`
+   quotes the exit as the cause. With it, a remote signal death is a lost
+   execution, as a local one is: it stays `interrupted` and quotes no
+   cause.
+
+   _Why:_ a remote session read a signal death differently from a local
+   session reading the same event, so the same end showed differently
+   depending on where the agent ran. Changing `PtyExit`'s own payload would
+   make every older peer fail to decode the exit itself, and a follower
+   that cannot decode the exit waits for the socket to close. The frame
+   comes after `PtyExit`, not before it, because the recorder's remote
+   reader ends at the first frame it cannot decode: a frame before
+   `PtyExit` would cost a recorder one version older the exit itself,
+   while one after it is never read by that recorder (amended 2026-11-13
+   when building it: the decision first placed the frame before
+   `PtyExit`, and said the change turns a remote signal death from
+   `failed` into `interrupted`, which decision 2 had already done).
 
 5. **The IDE plugins show `Stopped` and `Interrupted` as their own states,
    each marked resumable where that applies**, not as a failure. In VS Code's
@@ -543,6 +640,22 @@ before it signals, and its session view lets the recorder's later
 `interrupted` decide over its `stopped` row: until that daemon restarts, a
 stop it makes can read `interrupted`. That reading is resumable, and a
 `stopped` session is resumable as well, so nothing is lost by it.
+A hub one pin older than the recorders it serves clears `failure_reason`
+for every status but `failed`, so it shows no reason for a session a crash
+left `interrupted` (decision 2): the status and the wait are right there,
+and only the explanation is missing. That is a display gap only: the field
+is optional, and decoding the session is unaffected. The same older hub
+also lacks the observed-failure rules of decision 2: it lets a recorder's
+later `interrupted` decide over a `failed` row and over a `failed` the
+recording holds, so a failure that was observed, such as an ACP agent's
+model error or a launch refused before its agent started, shows
+`interrupted` there until the hub is upgraded. That too is display only:
+the origin daemon's own view keeps `failed`, and an upgraded hub applies
+the same rules to what it already holds. The older hub also reads a session whose
+recorder is still tearing down after a crash as `running` until that
+recorder exits (§ A later settlement keeps a dormant status), and takes a
+tool's stderr for a session's `failure_reason`; each settles once the hub
+is upgraded or the recorder is gone.
 
 ### Why "idle" is separate
 
@@ -598,7 +711,9 @@ the main one) and keeps one ledger of tasks, keyed by task id:
   only its own class. A fresh launch that has not yet written its
   transcript (Claude Code writes it with the first prompt) is therefore
   unobservable until then; it reaches no checkpoint either way, since no
-  hook has yet made its turn observable.
+  hook has yet made its turn observable. A runner that continues a
+  recording also needs the ledger rebuilt from it (T10) before its classes
+  are known.
 
   > **Manager decision, 2026-11-12 (gates pin 21).** NI-M6's BEFORE sample
   > found every ledger-sourced session waiting on the operator with all
@@ -674,6 +789,91 @@ the main one) and keeps one ledger of tasks, keyed by task id:
   ends a turn with input queued starts the next turn at once, so an item
   still queued 60 s after a `Stop` was taken without a record naming it, and
   counts as taken: a lost record cannot hide a session.
+- **T10. A runner that continues a recording rebuilds the ledger from it**
+  (operator decision, 2026-11-13). The recorder records in the session's
+  AHR the **ledger projection** of every transcript line it applies to the
+  ledger (§ The ledger projection): what the ledger reads from the line,
+  not the line itself. A runner that continues a recording (the new runner
+  of a live upgrade, a rollback's runner; Live-Upgrades.md § Stop and
+  resume, step 5) reads the projections its predecessors recorded and
+  replays them, in recorded order, through its ledger before the ledger
+  takes a line from its own watcher. Each projection is replayed at its
+  line's own time, or at the time the predecessor applied it for a line
+  without one. It then records `session.activity.ledger-rebuilt` with the number of
+  projections replayed. The ledger's classes stay unobservable until the
+  rebuild is complete, and once it is, they are known when T0 holds. A
+  recording made before this rule holds no projections, and it rebuilds an
+  empty ledger.
+
+  A recording whose projections cannot all be read (a projection whose
+  payload does not decode, a read error, a tail cut inside a block) leaves
+  the rebuild incomplete, as does a session with no recording. The runner
+  logs why, records no `ledger-rebuilt`, and never reads the classes as
+  empty. They stay unobservable only until the transcript the watcher
+  follows reaches a quiescent point (manager's answer, 2026-11-14), never
+  for the session's whole life: the first moment, once T0 holds, at which
+  the session's turn has ended and the ledger, fed only this runner's own
+  lines and the turn's boundaries, reports every class empty (no tool call,
+  sub-agent, background command, Monitor or wakeup open, and nothing
+  queued) makes them known, from then on. A turn end with any of them still
+  open leaves them unobservable until it ends or expires (T3, T7, T9) while
+  the turn stays ended, or until a later turn end. What
+  the unread projections held cannot change a count from there: the tasks
+  they described were the earlier agent's, which T6 ended, and the
+  runner's own agent starts none that the ledger does not read.
+
+  What the rebuild restores is the ledger's own memory, not tasks: the tool
+  calls by id, so a result read after the restart is read as its call's.
+  The tasks of the agent those lines describe are not restored into the
+  record. In a live upgrade that agent has exited before the new runner
+  starts its own (§ Stop and resume, step 3), so T6 has ended them all:
+  none of Claude Code's tasks survives its process. For the same reason the
+  rebuilt ledger forgets the calls that agent was still waiting on and the
+  wakeups it had scheduled, so the next process's wakeup is the one its
+  fire takes. The counts after a live upgrade are therefore zero, and they
+  are known at
+  once because the new runner's watcher follows the resumed transcript from
+  its launch (the adopted runner names the session it resumes,
+  AHR-Event-Fusion.md § Native Session Ownership Invariant, rule 4), so T0
+  holds as soon as the rebuild is complete.
+
+#### The ledger projection
+
+The projection of a transcript line keeps what the ledger reads from it
+and drops the rest. A projected line gives the ledger the same signals as
+the line it was made from, whatever the ledger's state, with two
+differences that change no count: a queued item's text is its reduction
+(below), the same in the `enqueue` and in the `remove` that names it, and
+a background command or a Monitor is described by its tool's name rather
+than its command. That is the rule the projection is tested
+against (`crates/ah-agent-activity/tests/ledger_projection.rs`, and every
+session-state scenario). It is a JSON object
+with the line's `type`, `timestamp` and `isSidechain`, and:
+
+| Line                                  | Kept                                                                                                                                                                                                                                                                                                            |
+| ------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `assistant`                           | `isApiErrorMessage`; `message.model` only when it is `<synthetic>`; each `tool_use` block's `id` and `name`, and of its `input` only `task_id` and `shell_id` (a command is not kept: a heredoc can hold a file or a secret)                                                                                    |
+| `user` with tool results              | each `tool_result` block's `tool_use_id`, and its content only when it records an interrupt (reduced to `[Request interrupted by user`); of `toolUseResult` only `status`, `agentId`, `backgroundTaskId`, `resumedAgentId`, `revivedAgentId`, `taskId`, `timeoutMs`, `persistent`, `scheduledFor` and `stopped` |
+| `user` prompt                         | `origin.kind`, `isMeta`, `isCompactSummary`, `isVisibleInTranscriptOnly`, and the text reduced to the prefix the ledger tells it by (a local command's record, an interrupt, a `Stop` hook's feedback), or to nothing                                                                                           |
+| `queue-operation`                     | `operation`, and the `content` reduced to its notifications                                                                                                                                                                                                                                                     |
+| `system`                              | `subtype`                                                                                                                                                                                                                                                                                                       |
+| `attachment` of type `queued_command` | its `prompt`, reduced as a queue `content` is                                                                                                                                                                                                                                                                   |
+
+A queue `content` or a queued command's `prompt` is reduced to one
+`<task-notification>` block per block that names a task, with only its
+`<task-id>` and `<status>`, and nothing of the rest: a prompt typed while
+the agent works reduces to nothing. Two queued items whose reductions are
+equal are one to a `remove` that names either, which takes the first: the
+count is the same (T9). A line that gives the ledger nothing
+in any state is not recorded: one of another type, a `system` line of
+another subtype, an attachment other than a queued command.
+
+The projection holds no prompt text, tool output, command or file content, so the
+recording keeps no second copy of what the session's other events already
+carry. The AHR records it as a `SessionActivityObservation` named
+`session.activity.ledger-line`, whose payload is the projected line. It is
+written to the AHR only: it is neither sent to the daemon nor relayed to
+viewers, and a reader that does not know the name skips it.
 
 #### Turn starts
 
@@ -779,7 +979,9 @@ gains a sub-agent report moves that agent onto the full rule.
   watcher, both in the passthrough recorder and in the native (TUI)
   recorder. It feeds the ledger every line the watcher reads, from the main
   and the sub-agent transcripts (a sub-agent's lines carry
-  `isSidechain: true`), and the clock once a second. While it runs, the
+  `isSidechain: true`), and the clock once a second. It records each line's
+  ledger projection in the AHR, and a runner that continues the recording
+  rebuilds its ledger from those projections (T10). While it runs, the
   ledger alone keeps `sub_agents`, by agent id (T1): the `PreToolUse` /
   `SubagentStop` hooks of Live-Upgrades.md report the same sub-agents by
   call id and are not applied, or each sub-agent would count twice. Every
@@ -840,13 +1042,18 @@ waiting_on_operator`); a consumer keys on `state` and falls back to
   `state` (coordinated with the hub-session-identity work), so a
   hub that has not replayed the session's events still classifies it.
 - **Live Upgrades.** The checkpoint reads the same tracker. The Claude Code
-  declaration's `sub_agent_report` becomes "the task ledger (transcript)"
-  once a real-agent lab run has measured it (NI-M5; until then the version
-  probe would rightly fail an unmeasured report), and its `sub_agents` class
-  is observable through the ledger once the watcher follows the main
-  transcript (T0).
+  declaration's `sub_agent_report` is the task ledger (transcript): NI-M5
+  measured it against real Claude Code 2.1.312 on 2026-11-13 (the lab
+  `ni_m5_real_claude_lab`: a background sub-agent, a background command and
+  a Monitor, whose transcript lines have the shapes the scenarios' stand-in
+  writes and replay through the ledger to one task of each class while they
+  run and none once they have notified), and the version probe exercises it
+  with a sub-agent check of its own (Live-Upgrades.md § Versions no
+  declaration covers). Its `sub_agents` class is observable through the
+  ledger once the watcher follows the main transcript (T0).
 - **Every recording runs its own ledger, on its own transcript** (operator
-  decision, 2026-11-12). Concurrent recordings of one agent home and
+  decision, 2026-11-12; the mechanism confirmed by the operator on
+  2026-11-13, AHR-Event-Fusion.md rule 3). Concurrent recordings of one agent home and
   workspace (two host-home launches, the concurrent reviewers of
   `ah implement --loop rigid`) each follow the transcripts that the agent's
   session map names for their own agent process, and no other

@@ -350,6 +350,12 @@ fn cmd_show(name: &str, json_output: bool) -> Result<()> {
                 "platform_bindings": profile.metadata.platform_bindings,
                 "fingerprint": profile.metadata.fingerprint,
                 "human_cadence_defaults": profile.metadata.human_cadence_defaults,
+                // Normalized, as `ah browser` enforces them; a malformed
+                // block is reported rather than hidden.
+                "site_modes": match profile.metadata.site_policy() {
+                    Ok(policy) => policy.to_wire_json(),
+                    Err(err) => json!({ "error": err.to_string() }),
+                },
                 "services": services,
             }))?
         );
@@ -419,6 +425,22 @@ fn cmd_show(name: &str, json_output: bool) -> Result<()> {
                 "  mouse:  curve={} overshoot_rate={:?}",
                 curve, mouse.overshoot_rate
             );
+        }
+    }
+
+    if profile.metadata.extra.contains_key(agent_browser_profiles::SITE_MODES_KEY) {
+        println!();
+        match profile.metadata.site_policy() {
+            Ok(policy) => {
+                println!("Site modes (default: {}):", policy.default_mode());
+                for rule in policy.rules() {
+                    println!("  {:<40} {}", rule.site, rule.mode);
+                }
+            }
+            Err(err) => {
+                println!("Site modes: {} {}", "invalid:".red(), err);
+                println!("  `ah browser` refuses this profile until siteModes is fixed.");
+            }
         }
     }
 

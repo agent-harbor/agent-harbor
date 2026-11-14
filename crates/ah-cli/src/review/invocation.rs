@@ -252,8 +252,8 @@ pub(crate) fn write_owner_only_file(path: &Path, contents: impl AsRef<[u8]>) -> 
 /// Resolution order:
 /// 1. `--account NAME` (explicit single account) → every reviewer pinned
 ///    to NAME, regardless of how many active accounts the registry has.
-///    Back-compat with the pre-`Auto` behaviour.
-/// 2. Effective strategy = `Auto` (from `--accounts-strategy`,
+///    Back-compat with the pre-`balanced` behaviour.
+/// 2. Effective strategy = `balanced` (`auto` is its alias; from `--accounts-strategy`,
 ///    configured credentials strategy, or the `review codebase` default)
 ///    AND the registry has 2+ active accounts for `common.agent` → call
 ///    `select_assignments` with
@@ -283,7 +283,10 @@ pub(crate) async fn resolve_per_reviewer_accounts(
     // Rule 1: explicit --account pins every reviewer — if the reviewed
     // repositories permit it.
     if let Some(account) = common.account.as_ref() {
-        if let Some(policy) = repo_policy.filter(|policy| !policy.permits_token(account)) {
+        // A label (checked in `dispatch::resolve`, before the run starts) is
+        // matched by policy in its canonical spelling.
+        let token = crate::agent::account_resolution::LaunchAccount::parse(account)?.lookup_key();
+        if let Some(policy) = repo_policy.filter(|policy| !policy.permits_token(&token)) {
             anyhow::bail!(
                 "{}: --account {account} is not permitted by the reviewed repositories [{}]; \
                  permitted accounts: [{}]",
@@ -314,12 +317,12 @@ pub(crate) async fn resolve_per_reviewer_accounts(
     credentials_config.selection_strategy =
         effective_review_account_strategy(mode, common, credentials_config.selection_strategy);
 
-    // Rule 3a: only Auto triggers the multi-slot fan-out path. Other
+    // Rule 3a: only `balanced` (alias `auto`) triggers the multi-slot fan-out path. Other
     // strategies (Default / RoundRobin / HighestLimit) are designed
     // around single-account selection and are deferred to the
     // per-launcher resolver, which will rotate / pick per reviewer
     // exactly as it does today.
-    if credentials_config.selection_strategy != ah_credentials::SelectionStrategy::Auto {
+    if credentials_config.selection_strategy != ah_credentials::SelectionStrategy::Balanced {
         return Ok(vec![None; reviewers.len()]);
     }
 
@@ -387,7 +390,7 @@ pub(crate) async fn resolve_per_reviewer_accounts(
         reviewers = reviewers.len(),
         active_accounts = active_accounts.len(),
         assigned = result.iter().filter(|x| x.is_some()).count(),
-        "Resolved per-reviewer accounts via SelectionStrategy::Auto fan-out"
+        "Resolved per-reviewer accounts via SelectionStrategy::Balanced fan-out"
     );
     Ok(result)
 }
@@ -404,7 +407,7 @@ pub(crate) fn effective_review_account_strategy(
     if matches!(mode, ReviewSubjectKind::Codebase)
         && configured_strategy == ah_credentials::SelectionStrategy::Default
     {
-        return ah_credentials::SelectionStrategy::Auto;
+        return ah_credentials::SelectionStrategy::Balanced;
     }
 
     configured_strategy
@@ -1363,7 +1366,7 @@ mod tests {
                 &args,
                 ah_credentials::SelectionStrategy::Default,
             ),
-            ah_credentials::SelectionStrategy::Auto
+            ah_credentials::SelectionStrategy::Balanced
         );
     }
 
@@ -1390,7 +1393,7 @@ mod tests {
             effective_review_account_strategy(
                 ReviewSubjectKind::Codebase,
                 &args,
-                ah_credentials::SelectionStrategy::Auto,
+                ah_credentials::SelectionStrategy::Balanced,
             ),
             ah_credentials::SelectionStrategy::Default
         );

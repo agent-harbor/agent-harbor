@@ -755,6 +755,13 @@
             "null"
           ]
         },
+        "manager-journal-retain-tokens": {
+          "default": 20000,
+          "description": "The journal a rolling restart keeps in the new seed.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
         "manager-journal-window-tokens": {
           "default": 40000,
           "format": "uint64",
@@ -1305,6 +1312,7 @@
           "default": {
             "context-token-budget": 150000,
             "conversation-stickiness-secs": 1800,
+            "manager-journal-retain-tokens": 15000,
             "manager-journal-window-tokens": 30000
           },
           "description": "Persistent campaign Manager session settings.",
@@ -1317,6 +1325,13 @@
             },
             "conversation-stickiness-secs": {
               "default": 1800,
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "manager-journal-retain-tokens": {
+              "default": 15000,
+              "description": "The journal a rolling restart keeps in the new seed.",
               "format": "uint64",
               "minimum": 0.0,
               "type": "integer"
@@ -2293,6 +2308,83 @@
                 "4m",
                 "5m"
               ],
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "drop-order": {
+              "description": "The order in which widgets give up their space on a narrow row, replacing steps 6 to 12 of \"When the row is too narrow\"; a widget it does not list drops before every listed one.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "gutter": {
+              "anyOf": [
+                {
+                  "anyOf": [
+                    {
+                      "description": "`\"auto\"` (the default): measured from the third-party agent's own screen.",
+                      "enum": [
+                        "auto"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "description": "The same number of blank columns at both ends, 0 to 4.",
+                      "format": "uint8",
+                      "maximum": 4.0,
+                      "minimum": 0.0,
+                      "type": "integer"
+                    },
+                    {
+                      "description": "`[<left>, <right>]`: the blank columns at the left and at the right end, each 0 to 4.",
+                      "items": {
+                        "format": "uint8",
+                        "maximum": 4.0,
+                        "minimum": 0.0,
+                        "type": "integer"
+                      },
+                      "maxItems": 2,
+                      "minItems": 2,
+                      "type": "array"
+                    }
+                  ],
+                  "description": "`tui.status-bar.gutter`."
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The blank columns at the two ends of the native views' status row: `\"auto\"` (the default) measures them from the third-party agent's own screen (SVSB-AREQ5); `<n>` sets both ends, `[<left>, <right>]` each, 0 to 4."
+            },
+            "template": {
+              "description": "The widgets the status row shows, in order, in every view: widget names in braces separated by spaces, `{spacer}` where the right-aligned group starts (SVSB-AREQ8). Unset: each view's default template.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "template-activity": {
+              "description": "The Agent Activity view's template; wins over `template`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "template-native-live": {
+              "description": "The native live recorder's template; wins over `template`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "template-post-record": {
+              "description": "The native post-record viewer's template; wins over `template`.",
               "type": [
                 "string",
                 "null"

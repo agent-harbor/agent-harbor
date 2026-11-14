@@ -8,11 +8,15 @@
 //! the mock server, production server, and REST client implementations.
 
 pub mod account_limits;
+pub mod account_picker;
+pub mod approvals;
 pub mod bindings;
 pub mod channels;
 pub mod cross_agent_messaging;
 pub mod direct_sessions;
 pub mod domain;
+pub mod email_outbound;
+pub mod email_threads;
 pub mod endpoint;
 pub mod error;
 pub mod execution_profiles;
@@ -24,6 +28,7 @@ pub mod llm_traffic_chunks;
 pub mod llm_traffic_sources;
 pub mod login_mailboxes;
 pub mod org;
+pub mod proposals;
 pub mod recording;
 pub mod redaction;
 pub mod sandbox_jobs;
@@ -43,14 +48,18 @@ pub mod workflow_graph;
 pub mod workflow_run;
 
 pub use account_limits::*;
+pub use account_picker::*;
 pub use ah_domain_types::{
     AcpLaunchCommand, AgentCatalog, AgentChoice, AgentMetadata, LogLevel, SessionPriority,
 };
+pub use approvals::*;
 pub use bindings::*;
 pub use channels::*;
 pub use cross_agent_messaging::*;
 pub use direct_sessions::*;
 pub use domain::*;
+pub use email_outbound::*;
+pub use email_threads::*;
 pub use endpoint::*;
 pub use error::*;
 pub use execution_profiles::*;
@@ -66,6 +75,11 @@ pub use login_mailboxes::{
     LoginMailboxArrival, LoginMailboxView, NegativeProbeRecord, OpenPendingLoginRequest,
     OpenPendingLoginResponse, PendingLoginSummary, PositiveProbeRecord, TakePendingLoginResponse,
     login_mailbox_problem,
+};
+pub use proposals::{
+    CreateProposalRequest, CreateProposalResponse, DecideProposalRequest, Proposal,
+    ProposalDecisionInfo, ProposalEscalation, ProposalExecution, ProposalExecutionReceipt,
+    ProposalListResponse, ProposalRoutedLevel, ProposalRouting, ProposalStatus,
 };
 pub use recording::*;
 pub use session_handles::*;
@@ -190,6 +204,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             SessionAwaitingInputKindEvent,
             SessionActivityObservationEvent,
             SessionGitCommitAttributedEvent, SessionGitCommitPatchIdEvent,
+            SessionGitCommitMessageDigestEvent,
             SessionPullRequestAttributedEvent,
             SessionRepoInventorySampleEvent,
             SessionDeepResearchCompletedEvent,
@@ -212,6 +227,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             PermissionOptionKind,
             SessionAgentQuestionEvent,
             SessionLoginRequiredEvent,
+            SessionApprovalRequiredEvent,
             SessionPriorityChangedEvent,
             SessionLlmTrafficEvent,
             SessionLlmTrafficCapReachedEvent,
@@ -231,6 +247,18 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             InboxItem,
             InboxResponse,
             InboxDegradedServer,
+            CreateProposalRequest,
+            CreateProposalResponse,
+            DecideProposalRequest,
+            Proposal,
+            ProposalDecisionInfo,
+            ProposalEscalation,
+            ProposalExecution,
+            ProposalExecutionReceipt,
+            ProposalListResponse,
+            ProposalRoutedLevel,
+            ProposalRouting,
+            ProposalStatus,
             SessionEvent,
             // M4 click-to-open source map + resolve-path fallback
             LinkTarget,
@@ -424,6 +452,8 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             org::TemplateEscalationNode,
             org::WorkspaceTemplateExtension,
             org::WorkspaceTemplateCatalogResponse,
+            org::ApplyWorkspaceTemplateRequest,
+            org::ApplyWorkspaceTemplateResponse,
             org::OrgRoleNode,
             org::OrgPersonNode,
             org::SpendEnvelopeNode,
@@ -443,6 +473,71 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             org::OrgChartLiveSources,
             org::OrgAutonomyMode,
             suggestions::BatchFailure,
+            // Approval requests and standing approvals (APR-AREQ1-APR-AREQ4)
+            ApprovalStepKind,
+            ApprovalDetail,
+            ApprovalStep,
+            ApprovalEvidence,
+            ApprovalActorKind,
+            ApprovalAuditEvent,
+            ApprovalAuditEntry,
+            ApprovalOutcome,
+            ApprovalDecisionRecord,
+            ApprovalCompletion,
+            ApprovalSurface,
+            SurfaceAction,
+            SurfaceField,
+            SurfaceActionResult,
+            ApprovalDocument,
+            ApprovalRequestLinks,
+            ApprovalRequest,
+            CreateApprovalRequest,
+            ApprovalVerdict,
+            ApprovalDecisionRequest,
+            WithdrawApprovalRequest,
+            ApprovalRequestList,
+            ApprovalListQuery,
+            PendingGrant,
+            Capability,
+            PeriodCap,
+            CapabilityLimits,
+            GrantSpec,
+            CeilingEntry,
+            PolicyScope,
+            CapabilityPolicyBody,
+            MessageTemplate,
+            CapabilityPolicy,
+            CapabilityPolicyDocument,
+            GrantUse,
+            CapabilityGrantDocument,
+            CapabilityGrantLinks,
+            CapabilityGrant,
+            CreateCapabilityGrants,
+            CapabilityGrantList,
+            CapabilityGrantQuery,
+            RevokeCapabilityGrant,
+            // First messages from agent mailboxes (EML-AREQ2)
+            SendFirstEmailRequest,
+            FirstEmailState,
+            SentEmailIds,
+            FirstEmailStatus,
+            EmailSuppressionView,
+            EmailSuppressionList,
+            // Tracked correspondence (EML-AREQ3)
+            EmailThreadTurn,
+            EmailThreadOutcome,
+            EmailReplyState,
+            EmailThreadOwnerView,
+            EmailThreadReply,
+            EmailFollowUp,
+            EmailReminder,
+            EmailThreadView,
+            EmailThreadList,
+            EmailThreadQuery,
+            ScheduleFollowUpRequest,
+            RecordReplyRequest,
+            CloseThreadRequest,
+            UpdateThreadRequest,
             // Interactive login request types
             LoginStatus,
             CreateLoginRequest,
@@ -700,6 +795,13 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             account_limits::SoftCredentialSummary,
             account_limits::HardCredentialSummary,
             account_limits::AccountLimitsList,
+            account_picker::AccountPickerQuery,
+            account_picker::AccountPickerStrategy,
+            account_picker::AccountPickerHeadroom,
+            account_picker::AccountPickerDisabledReason,
+            account_picker::AccountPickerDisabled,
+            account_picker::AccountPickerAccount,
+            account_picker::AccountPickerItems,
             account_limits::AccountLimitWindowUpdated,
             account_limits::AccountCredentialsUpdated,
             account_limits::AccountLimitObservationsBatch,

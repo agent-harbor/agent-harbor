@@ -45,6 +45,10 @@
 //! capture-sessions/<id>/requests.jsonl  one line per served request (0600)
 //! capture-sessions/<id>/events.jsonl    account selection, switches, waits (0600)
 //! session-affinity/<sha256(agent:ah_session_id)>.json  the AH session's account (0600)
+//! native-session-affinity/<sha256(agent:conversation id)>.json
+//!                                       the account an agent conversation was
+//!                                       last served on (0600, decision Q119;
+//!                                       pruned after NATIVE_AFFINITY_RETENTION)
 //! ```
 //!
 //! `session.json` holds the device id, the SHA-256 of the token (the form the
@@ -113,6 +117,33 @@ pub const CAPTURE_SESSIONS_DIR: &str = "capture-sessions";
 /// Directory under the state directory that holds the per-AH-session
 /// affinity records.
 pub const SESSION_AFFINITY_DIR: &str = "session-affinity";
+
+/// Directory, under the state directory, of the per-conversation affinity
+/// records (`specs/Remote-LLM-Proxy-Account-Selection.md` § Affinity,
+/// decision Q119): the account that last served a request naming an agent's
+/// own conversation id.
+pub const NATIVE_SESSION_AFFINITY_DIR: &str = "native-session-affinity";
+
+/// How many conversations one capture session records
+/// ([`CaptureSession::conversations`]). A Claude Code session names one
+/// conversation (its sub-agents share it); a Codex session names its thread
+/// and the threads of its sub-agents. The id comes from a header the agent
+/// controls, so past the bound a session records no new conversation: a
+/// sandboxed agent that invents an id per request cannot make the proxy
+/// write a file per request.
+const MAX_CONVERSATIONS_PER_SESSION: usize = 64;
+
+/// How long a conversation record is kept after its last write. A provider
+/// prompt cache lives minutes to an hour after its last use (Anthropic: 5
+/// minutes or 1 hour, `specs/3rd-Party-Agents/Prompt-Caching.md`), so a day
+/// keeps every conversation that still has a cache to reuse; an older record
+/// is removed when the proxy opens its state and, at most once per
+/// [`NATIVE_AFFINITY_PRUNE_INTERVAL`], when a new record is written. A
+/// continuation of a pruned conversation is selected for like any session.
+const NATIVE_AFFINITY_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// The shortest interval between two prunings of the conversation records.
+const NATIVE_AFFINITY_PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// The per-session account event log.
 const EVENTS_FILE: &str = "events.jsonl";
 /// Longest accepted `ah_session_id`.
@@ -189,6 +220,23 @@ pub struct CaptureSessionRequest {
     /// absent means no policy.
     #[serde(default)]
     pub llm_policy: Option<PortableRepoLlmPolicy>,
+    /// The agent's own conversation id the launch continues (`--resume
+    /// <id>`, `--resume <id> --fork-session`, `codex exec resume|fork <id>`),
+    /// as the device read it from the operator's passthrough arguments: the
+    /// key of the proxy's conversation record (decision Q119). A UUID;
+    /// [`CaptureSessions::parse_request`] refuses anything else and stores
+    /// it in its canonical spelling ([`native_conversation_id`]).
+    #[serde(default)]
+    pub continues_native_session: Option<String>,
+}
+
+/// An agent conversation id in its canonical spelling (a lowercase,
+/// hyphenated UUID), or `None` when `text` is not a UUID. Claude Code's
+/// session ids and Codex's thread ids are UUIDs; the canonical spelling makes
+/// the id the device read from the operator's arguments and the one a
+/// request's header carries the same key.
+pub fn native_conversation_id(text: &str) -> Option<String> {
+    uuid::Uuid::parse_str(text.trim()).ok().map(|id| id.hyphenated().to_string())
 }
 
 /// A capture session as stored in `session.json`.
@@ -305,6 +353,11 @@ pub struct CaptureSession {
     closed: AtomicBool,
     /// Serialises appends from the connections sharing the session.
     append: Mutex<()>,
+    /// The agent conversations this session recorded in the proxy's
+    /// conversation records, each with the account recorded for it, so a
+    /// record is rewritten only when the session's account changes
+    /// ([`CaptureSessions::note_conversation`]).
+    conversations: Mutex<HashMap<String, String>>,
 }
 
 /// One line of `requests.jsonl`.
@@ -372,6 +425,18 @@ pub struct AccountEventLine {
     pub wait_seconds: Option<u64>,
 }
 
+/// The per-conversation affinity record
+/// (`native-session-affinity/<sha256(agent:conversation id)>.json`,
+/// decision Q119).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeAffinityRecord {
+    native_session_id: String,
+    agent: String,
+    account: String,
+    updated_at: DateTime<Utc>,
+}
+
 /// The per-AH-session affinity record
 /// (`session-affinity/<sha256(agent:ah_session_id)>.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -404,6 +469,7 @@ impl CaptureSession {
             last_used: Mutex::new(last_used),
             closed: AtomicBool::new(false),
             append: Mutex::new(()),
+            conversations: Mutex::new(HashMap::new()),
         }
     }
 
@@ -844,6 +910,9 @@ enum StoredSession {
 pub struct CaptureSessions {
     root: PathBuf,
     affinity_root: PathBuf,
+    native_affinity_root: PathBuf,
+    /// When the conversation records were last pruned.
+    native_pruned_at: Mutex<std::time::Instant>,
     limits: CaptureSessionLimits,
     sessions: Mutex<HashMap<String, Arc<CaptureSession>>>,
 }
@@ -851,15 +920,21 @@ pub struct CaptureSessions {
 impl CaptureSessions {
     /// Sessions logged under `<state_dir>/capture-sessions`, created `0700`
     /// when missing, bounded by `limits` (a `max_per_device` of 0 counts
-    /// as 1). The affinity records live in `<state_dir>/session-affinity`.
+    /// as 1). The affinity records live in `<state_dir>/session-affinity`,
+    /// the conversation records in `<state_dir>/native-session-affinity`.
     pub fn open(state_dir: &Path, limits: CaptureSessionLimits) -> std::io::Result<Self> {
         let root = state_dir.join(CAPTURE_SESSIONS_DIR);
         create_private_dir(&root)?;
         let affinity_root = state_dir.join(SESSION_AFFINITY_DIR);
         create_private_dir(&affinity_root)?;
+        let native_affinity_root = state_dir.join(NATIVE_SESSION_AFFINITY_DIR);
+        create_private_dir(&native_affinity_root)?;
+        prune_records_older_than(&native_affinity_root, NATIVE_AFFINITY_RETENTION);
         Ok(Self {
             root,
             affinity_root,
+            native_affinity_root,
+            native_pruned_at: Mutex::new(std::time::Instant::now()),
             limits: CaptureSessionLimits {
                 max_per_device: limits.max_per_device.max(1),
                 ..limits
@@ -944,22 +1019,97 @@ impl CaptureSessions {
             account: account.to_string(),
             updated_at: Utc::now(),
         };
-        let path = self.affinity_path(agent, ah_session_id);
-        let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::now_v7()));
-        let result =
-            serde_json::to_vec_pretty(&record)
-                .map_err(std::io::Error::other)
-                .and_then(|json| {
-                    let mut file = open_private(&temporary, OpenMode::CreateNew)?;
-                    file.write_all(&json)?;
-                    file.sync_all()?;
-                    drop(file);
-                    std::fs::rename(&temporary, &path)
-                });
-        if let Err(error) = result {
-            let _ = std::fs::remove_file(&temporary);
+        if let Err(error) =
+            write_record_atomically(&self.affinity_path(agent, ah_session_id), &record)
+        {
             tracing::warn!(%error, "cannot write the session affinity record");
         }
+    }
+
+    /// The account that last served a request of `agent`'s conversation
+    /// `native_session_id` through any capture session of this proxy
+    /// (decision Q119); `None` for a conversation it never served or an id
+    /// that is not a conversation id.
+    pub fn native_affinity(&self, agent: AgentSoftware, native_session_id: &str) -> Option<String> {
+        let id = native_conversation_id(native_session_id)?;
+        let path = self.native_affinity_path(agent, &id);
+        let mut text = String::new();
+        let mut file = open_private(&path, OpenMode::Read).ok()?;
+        std::io::Read::read_to_string(&mut file, &mut text).ok()?;
+        let record: NativeAffinityRecord = serde_json::from_str(&text).ok()?;
+        (record.native_session_id == id && record.agent == agent.cli_arg())
+            .then_some(record.account)
+    }
+
+    /// Record that `session` served a request naming `agent`'s conversation
+    /// `native_session_id` on `account`. Written when the session first
+    /// serves the conversation and again when its account changed since (a
+    /// runtime switch), so the record follows the conversation's prompt
+    /// cache. An id that is not a conversation id records nothing; a write
+    /// failure is logged and retried on the conversation's next request.
+    pub fn note_conversation(
+        &self,
+        session: &CaptureSession,
+        native_session_id: &str,
+        account: &str,
+    ) {
+        let Some(id) = native_conversation_id(native_session_id) else {
+            return;
+        };
+        let mut seen =
+            session.conversations.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        match seen.get(&id) {
+            Some(recorded) if recorded == account => return,
+            // A new conversation past the per-session bound is not recorded.
+            None if seen.len() >= MAX_CONVERSATIONS_PER_SESSION => return,
+            _ => {}
+        }
+        let new_conversation = !seen.contains_key(&id);
+        let agent = session.agent();
+        let record = NativeAffinityRecord {
+            native_session_id: id.clone(),
+            agent: agent.cli_arg().to_string(),
+            account: account.to_string(),
+            updated_at: Utc::now(),
+        };
+        match write_record_atomically(&self.native_affinity_path(agent, &id), &record) {
+            Ok(()) => {
+                seen.insert(id, account.to_string());
+                drop(seen);
+                if new_conversation {
+                    self.prune_native_affinity_if_due();
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    capture_session_id = %session.id(),
+                    "cannot write the conversation affinity record"
+                );
+            }
+        }
+    }
+
+    /// Prune the conversation records older than
+    /// [`NATIVE_AFFINITY_RETENTION`], unless that was done within the last
+    /// [`NATIVE_AFFINITY_PRUNE_INTERVAL`].
+    fn prune_native_affinity_if_due(&self) {
+        {
+            let mut pruned_at =
+                self.native_pruned_at.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if pruned_at.elapsed() < NATIVE_AFFINITY_PRUNE_INTERVAL {
+                return;
+            }
+            *pruned_at = std::time::Instant::now();
+        }
+        prune_records_older_than(&self.native_affinity_root, NATIVE_AFFINITY_RETENTION);
+    }
+
+    /// `native-session-affinity/<sha256("<agent>:<conversation id>")>.json`.
+    fn native_affinity_path(&self, agent: AgentSoftware, native_session_id: &str) -> PathBuf {
+        use sha2::Digest as _;
+        let digest = sha2::Sha256::digest(format!("{}:{native_session_id}", agent.cli_arg()));
+        self.native_affinity_root.join(format!("{}.json", hex::encode(digest)))
     }
 
     /// `session-affinity/<sha256("<agent>:<ah_session_id>")>.json`: a fixed
@@ -992,9 +1142,34 @@ impl CaptureSessions {
         if request.agent.parse::<AgentSoftware>().is_err() {
             return Err(CaptureSessionError::InvalidRequest("unknown agent"));
         }
-        for account in [&request.account, &request.associated_account].into_iter().flatten() {
-            ah_credentials::validation::validate_account_name(account)
-                .map_err(|_| CaptureSessionError::InvalidRequest("invalid account name"))?;
+        // Each refusal names its field and the form it takes: the message
+        // reaches the operator whose launch was refused (the client repeats
+        // it after the code), and "invalid" alone does not say what to send
+        // instead. An `<agent>:<name>` label (what `ah accounts list` prints)
+        // is the usual mistake; the client reduces it to the name first.
+        for (account, refusal) in [
+            (
+                &request.account,
+                "invalid account: an account name is 1-64 letters and digits, with single `-` \
+                 or `_` between them, and has no `<agent>:` prefix (send the bare account name)",
+            ),
+            (
+                &request.associated_account,
+                "invalid associated_account: an account name is 1-64 letters and digits, with \
+                 single `-` or `_` between them, and has no `<agent>:` prefix (send the bare \
+                 account name)",
+            ),
+        ] {
+            if let Some(account) = account {
+                ah_credentials::validation::validate_account_name(account)
+                    .map_err(|_| CaptureSessionError::InvalidRequest(refusal))?;
+            }
+        }
+        let mut request = request;
+        if let Some(conversation) = request.continues_native_session.take() {
+            request.continues_native_session = Some(native_conversation_id(&conversation).ok_or(
+                CaptureSessionError::InvalidRequest("invalid native session id"),
+            )?);
         }
         if let Some(policy) = &request.llm_policy {
             policy.validate().map_err(CaptureSessionError::InvalidRequest)?;
@@ -1329,6 +1504,54 @@ fn open_private(path: &Path, mode: OpenMode) -> std::io::Result<std::fs::File> {
     options.open(path)
 }
 
+/// Write `record` as pretty JSON to `path` (`0600`): to a fresh temporary
+/// file beside it, synced, then renamed into place, so a reader sees the old
+/// record or the new one, never a torn one. The temporary file is removed on
+/// failure.
+fn write_record_atomically(path: &Path, record: &impl Serialize) -> std::io::Result<()> {
+    let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::now_v7()));
+    let result =
+        serde_json::to_vec_pretty(record)
+            .map_err(std::io::Error::other)
+            .and_then(|json| {
+                let mut file = open_private(&temporary, OpenMode::CreateNew)?;
+                file.write_all(&json)?;
+                file.sync_all()?;
+                drop(file);
+                std::fs::rename(&temporary, path)
+            });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
+}
+
+/// Remove the regular files in `dir` last modified more than `retention`
+/// ago (records, and the temporary file of a write that died). Best effort:
+/// a file that cannot be read or removed is left for the next pass.
+fn prune_records_older_than(dir: &Path, retention: Duration) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        let stale = metadata.is_file()
+            && metadata
+                .modified()
+                .ok()
+                .and_then(|modified| now.duration_since(modified).ok())
+                .is_some_and(|age| age > retention);
+        if stale {
+            if let Err(error) = std::fs::remove_file(entry.path()) {
+                tracing::debug!(%error, "cannot prune a stale conversation affinity record");
+            }
+        }
+    }
+}
+
 /// Create `dir` (`0700`) unless it exists as a real directory.
 fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     match std::fs::symlink_metadata(dir) {
@@ -1376,6 +1599,143 @@ mod tests {
         .expect("request")
     }
 
+    /// Decision Q119: the conversation record is keyed by agent and the
+    /// conversation id in its canonical spelling, follows the account that
+    /// last served the conversation, survives a reopen, is private, and is
+    /// never written for an id that is not a conversation id. A request's
+    /// `continues_native_session` is canonicalized or refused.
+    #[test]
+    fn a_conversation_record_follows_the_account_that_served_it() {
+        const CONVERSATION: &str = "4F1C2D8E-0B7A-4C55-9A39-1F0E6D2B7C11";
+        let state = tempfile::tempdir().expect("tempdir");
+        let sessions =
+            CaptureSessions::open(state.path(), CaptureSessionLimits::default()).expect("open");
+        let owner = device("device-a", "aa");
+        let session = sessions
+            .issue(&owner, &request(None), "alpha", SelectionReason::Policy)
+            .expect("issue");
+        assert_eq!(
+            sessions.native_affinity(AgentSoftware::Claude, CONVERSATION),
+            None
+        );
+
+        sessions.note_conversation(&session, CONVERSATION, "alpha");
+        let canonical = CONVERSATION.to_ascii_lowercase();
+        assert_eq!(
+            sessions.native_affinity(AgentSoftware::Claude, &canonical).as_deref(),
+            Some("alpha"),
+            "the id is matched in its canonical spelling"
+        );
+        assert_eq!(
+            sessions.native_affinity(AgentSoftware::Codex, &canonical),
+            None
+        );
+
+        // A switch moves the record with the conversation, through the same
+        // session's cache.
+        session.rebind("beta", SelectionReason::Switched);
+        sessions.note_conversation(&session, &canonical, "beta");
+        let reopened =
+            CaptureSessions::open(state.path(), CaptureSessionLimits::default()).expect("reopen");
+        assert_eq!(
+            reopened.native_affinity(AgentSoftware::Claude, CONVERSATION).as_deref(),
+            Some("beta")
+        );
+
+        // Not a conversation id: nothing recorded, nothing found.
+        sessions.note_conversation(&session, "../etc/passwd", "alpha");
+        assert_eq!(
+            sessions.native_affinity(AgentSoftware::Claude, "../etc/passwd"),
+            None
+        );
+        let native_dir = state.path().join(NATIVE_SESSION_AFFINITY_DIR);
+        assert_eq!(std::fs::read_dir(&native_dir).expect("list").count(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(&native_dir).expect("stat").permissions().mode() & 0o777,
+                0o700
+            );
+            for entry in std::fs::read_dir(&native_dir).expect("list") {
+                let entry = entry.expect("entry");
+                assert_eq!(
+                    entry.metadata().expect("stat").permissions().mode() & 0o777,
+                    0o600,
+                    "{}",
+                    entry.path().display()
+                );
+            }
+        }
+
+        let parse = |conversation: &str| {
+            CaptureSessions::parse_request(
+                serde_json::json!({
+                    "ah_session_id": "01J-test", "agent": "claude",
+                    "continues_native_session": conversation
+                })
+                .to_string()
+                .as_bytes(),
+            )
+        };
+        assert_eq!(
+            parse(CONVERSATION).expect("valid").continues_native_session.as_deref(),
+            Some(canonical.as_str())
+        );
+        assert!(parse("not-a-session").is_err());
+
+        // A session records at most MAX_CONVERSATIONS_PER_SESSION
+        // conversations: an agent inventing an id per request writes no file
+        // past the bound, while the ones it recorded still follow switches.
+        let flood = sessions
+            .issue(&owner, &request(None), "alpha", SelectionReason::Policy)
+            .expect("issue");
+        let ids: Vec<String> = (0..=MAX_CONVERSATIONS_PER_SESSION)
+            .map(|_| uuid::Uuid::new_v4().to_string())
+            .collect();
+        for id in &ids {
+            sessions.note_conversation(&flood, id, "alpha");
+        }
+        assert_eq!(
+            std::fs::read_dir(&native_dir).expect("list").count(),
+            1 + MAX_CONVERSATIONS_PER_SESSION
+        );
+        assert_eq!(
+            sessions.native_affinity(AgentSoftware::Claude, &ids[MAX_CONVERSATIONS_PER_SESSION]),
+            None
+        );
+        sessions.note_conversation(&flood, &ids[0], "beta");
+        assert_eq!(
+            sessions.native_affinity(AgentSoftware::Claude, &ids[0]).as_deref(),
+            Some("beta")
+        );
+
+        // A record not written for longer than the retention is pruned when
+        // the proxy opens its state; a fresh one is kept.
+        let stale = native_dir.join(format!("{}.json", {
+            use sha2::Digest as _;
+            hex::encode(sha2::Sha256::digest(format!("claude:{canonical}")))
+        }));
+        let old =
+            std::time::SystemTime::now() - (NATIVE_AFFINITY_RETENTION + Duration::from_secs(60));
+        std::fs::File::options()
+            .write(true)
+            .open(&stale)
+            .expect("open the record")
+            .set_modified(old)
+            .expect("age the record");
+        let reopened =
+            CaptureSessions::open(state.path(), CaptureSessionLimits::default()).expect("reopen");
+        assert_eq!(
+            reopened.native_affinity(AgentSoftware::Claude, &canonical),
+            None
+        );
+        assert_eq!(
+            reopened.native_affinity(AgentSoftware::Claude, &ids[0]).as_deref(),
+            Some("beta")
+        );
+    }
+
     #[test]
     fn parse_request_validates_fields() {
         for body in [
@@ -1394,6 +1754,29 @@ mod tests {
         let oversized = vec![b' '; MAX_CAPTURE_SESSION_REQUEST_BYTES + 1];
         assert!(CaptureSessions::parse_request(&oversized).is_err());
         assert_eq!(request(Some("work")).account.as_deref(), Some("work"));
+    }
+
+    /// A refused account names its field and the form to send instead: the
+    /// message is what the refused launch shows its operator, and an
+    /// `<agent>:<name>` label is the mistake it has to explain.
+    #[test]
+    fn an_invalid_account_refusal_names_the_field_and_the_form() {
+        for (field, body) in [
+            (
+                "invalid account:",
+                r#"{"ah_session_id": "s", "agent": "agy", "account": "agy:agy-20261020173213"}"#,
+            ),
+            (
+                "invalid associated_account:",
+                r#"{"ah_session_id": "s", "agent": "agy", "associated_account": "agy:a"}"#,
+            ),
+        ] {
+            let error = CaptureSessions::parse_request(body.as_bytes()).unwrap_err().to_string();
+            assert!(
+                error.contains(field) && error.contains("bare account name"),
+                "{body}: {error}"
+            );
+        }
     }
 
     #[test]

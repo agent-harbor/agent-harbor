@@ -595,6 +595,15 @@ pub struct ServerConfig {
     /// password can be set, so password sign-in is refused.
     pub webui_password_path: Option<PathBuf>,
 
+    /// The connector proposal directory, holding the approver credential the
+    /// local owner presents to decide a write-gated tool proposal
+    /// (`specs/Department-SaaS-Connectors.md` §"Approval Proposals", milestone
+    /// M3; `ah_extensions::proposal::ApproverCredentialDir`). The proposals
+    /// themselves are in the server's database. `None` uses
+    /// `connector-proposals/` beside the daemon database or under the Agent
+    /// Harbor home (`$AH_HOME`).
+    pub connector_proposals_dir: Option<PathBuf>,
+
     /// The WebUI sign-in mode, relying party and passkey file (Self-Hosted-Fleet
     /// §3.9, step 2b; `crate::webui_passkey`). The default is the password alone.
     pub webui_sign_in: crate::webui_passkey::WebuiSignInConfig,
@@ -614,6 +623,11 @@ pub struct ServerConfig {
     /// ([`crate::session_credentials`]). `None` uses the vault of the
     /// daemon's credential registry (`credential_registry`), when it has one.
     pub session_credentials: Option<crate::session_credentials::SharedSessionCredentials>,
+    /// Where the payment methods Agent Harbor fills from are kept
+    /// ([`crate::payment_methods`], APR-AREQ5). `None` uses the vault of the
+    /// daemon's credential registry (`credential_registry`), when it has one;
+    /// without either, no payment is ever filled.
+    pub payment_methods: Option<crate::payment_methods::SharedPaymentMethods>,
 
     /// SDS9: the helper process that reads the Apple Messages store for its
     /// history adapter (`ah history read-apple-messages`; the daemon never
@@ -716,6 +730,19 @@ pub struct ServerConfig {
     /// handle, like [`Self::fleet_upstream`], read when the server starts.
     /// Empty by default: a server with no Manager LLM evaluates nothing.
     pub manager_evaluation: crate::evaluation_scheduler::ManagerEvaluationSlot,
+
+    /// What the server's configuration resolved `manager.agent` and
+    /// `manager.model` to (`specs/Configuration.md` → `[manager]` Section),
+    /// or why it has no Manager agent. `None` when the server resolved none:
+    /// the standalone server and tests. Reported by
+    /// `GET /api/v1/manager/status` while no Manager is installed
+    /// ([`crate::evaluation_scheduler::evaluation_status`]).
+    pub manager_agent: Option<
+        Result<
+            ah_core::agent_selection::ManagerAgentChoice,
+            crate::evaluation_scheduler::ManagerAgentUnresolved,
+        >,
+    >,
 
     /// The Managers' claims on inbox items (`specs/Manager-Agent.md` § The
     /// evaluation scheduler, "No double decisions"): taken through
@@ -1346,10 +1373,12 @@ impl Default for ServerConfig {
             data_access_policy: Default::default(),
             endpoint_credentials: None,
             session_credentials: None,
+            payment_methods: None,
             history_store_reader: None,
             endpoint_approval_timeout: crate::endpoint_brokers::DEFAULT_APPROVAL_TIMEOUT,
             step_up_factors_path: None,
             webui_password_path: None,
+            connector_proposals_dir: None,
             webui_sign_in: Default::default(),
             webui_session: Default::default(),
             event_storage_policy: EventStoragePolicy::default(),
@@ -1363,6 +1392,7 @@ impl Default for ServerConfig {
             account_limits_hub: None,
             fleet_upstream: Default::default(),
             manager_evaluation: Default::default(),
+            manager_agent: None,
             inbox_claims: Default::default(),
             breakage_reports: None,
             rendezvous_url: None,
@@ -1672,6 +1702,18 @@ pub async fn resolve_database_configuration_with(
     selectors: &DbLayerSelectors<'_>,
     extra: Vec<InjectedLayer>,
 ) -> anyhow::Result<config_core::Resolved> {
+    let mut injected = assemble_db_injected_layers(db, selectors)
+        .await
+        .map_err(|e| anyhow::anyhow!("failed to assemble database config layers: {e}"))?;
+    injected.extend(extra);
+    merge_database_layers(&injected)
+}
+
+/// Merge already-assembled database layers (and caller-built ones) the way
+/// [`resolve_database_configuration_with`] does: the server has no client
+/// files, so the file layers point at paths that do not exist. Synchronous,
+/// so a caller can run it off the async workers.
+pub fn merge_database_layers(injected: &[InjectedLayer]) -> anyhow::Result<config_core::Resolved> {
     let paths = config_core::paths::Paths {
         system: std::path::PathBuf::from("/nonexistent/ah-server-db-only-system.toml"),
         user: std::path::PathBuf::from("/nonexistent/ah-server-db-only-user.toml"),
@@ -1679,11 +1721,7 @@ pub async fn resolve_database_configuration_with(
         repo_user: None,
         cli_config: None,
     };
-    let mut injected = assemble_db_injected_layers(db, selectors)
-        .await
-        .map_err(|e| anyhow::anyhow!("failed to assemble database config layers: {e}"))?;
-    injected.extend(extra);
-    config_core::load_all_with_injected(&paths, None, &injected)
+    config_core::load_all_with_injected(&paths, None, injected)
 }
 
 /// The part of `resolved` the database layers set: every leaf value whose
@@ -1922,6 +1960,7 @@ mod tests {
             conflicts: Vec::new(),
             layer_errors: Vec::new(),
             layers: Vec::new(),
+            otel_floor: Vec::new(),
         };
         assert_eq!(
             database_values(&resolved),

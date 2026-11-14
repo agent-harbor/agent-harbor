@@ -2602,6 +2602,15 @@ pub struct Settings {
     /// LRC-AREQ2 "Spending rate").
     pub status_bar_cost_rate_window_minutes: Option<u64>,
 
+    /// `tui.status-bar.gutter`: the native views' status-row gutter, measured
+    /// from the agent's screen (`"auto"`, the default) or set
+    /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ5, § Configuration).
+    pub status_bar_gutter: Option<crate::view::status_bar::GutterSetting>,
+
+    /// `tui.status-bar.template`, the per-view templates and `drop-order`
+    /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ8, § Configuration).
+    pub status_bar_layout: crate::view::status_bar::StatusBarLayout,
+
     /// The user configuration file the cost popup's checkbox writes
     /// `tui.status-bar.cost` to: the resolved user file when the settings
     /// were loaded from configuration ([`Settings::from_config`]), `None`
@@ -2626,6 +2635,70 @@ pub fn status_bar_cost_settings(
         .and_then(toml::Value::as_str)
         .and_then(parse_cost_rate_window);
     (cost, window)
+}
+
+/// `tui.status-bar.gutter`, read from the **user** configuration file alone,
+/// like the other `tui.status-bar` keys ([`status_bar_cost_settings`]).
+/// `None` when the key is absent or of the wrong shape (`ah config` reports
+/// the latter through the schema), which leaves the default, `"auto"`.
+pub fn status_bar_gutter_setting(
+    user_config: &toml::Value,
+) -> Option<crate::view::status_bar::GutterSetting> {
+    user_config
+        .get("tui")
+        .and_then(|tui| tui.get("status-bar"))
+        .and_then(|section| section.get("gutter"))
+        .and_then(parse_status_bar_gutter)
+}
+
+/// The status row's templates and drop order, read from the **user**
+/// configuration file alone like the other `tui.status-bar` keys
+/// ([`status_bar_cost_settings`]). A value of the wrong type is left out
+/// (the schema reports it); a template that does not parse is kept, so the
+/// viewer can show the view's default and say the template was rejected
+/// (SVSB-AREQ8).
+pub fn status_bar_layout(user_config: &toml::Value) -> crate::view::status_bar::StatusBarLayout {
+    let section = user_config.get("tui").and_then(|tui| tui.get("status-bar"));
+    let text = |key: &str| {
+        section
+            .and_then(|section| section.get(key))
+            .and_then(toml::Value::as_str)
+            .map(str::to_string)
+    };
+    crate::view::status_bar::StatusBarLayout {
+        template: text("template"),
+        template_native_live: text("template-native-live"),
+        template_post_record: text("template-post-record"),
+        template_activity: text("template-activity"),
+        drop_order: section
+            .and_then(|section| section.get("drop-order"))
+            .and_then(toml::Value::as_array)
+            .map(|names| {
+                names.iter().filter_map(toml::Value::as_str).map(str::to_string).collect()
+            }),
+    }
+}
+
+/// A `tui.status-bar.gutter` value: `"auto"`, a column count `<n>` for both
+/// ends, or `[<left>, <right>]`, each count 0 to
+/// [`crate::view::status_bar::MAX_GUTTER`], as the configuration schema
+/// declares it ([`ah_config_types::status_bar_gutter::StatusBarGutter`]).
+/// `None` for anything else.
+pub fn parse_status_bar_gutter(
+    value: &toml::Value,
+) -> Option<crate::view::status_bar::GutterSetting> {
+    use crate::view::status_bar::{Gutter, GutterSetting};
+    use ah_config_types::status_bar_gutter::StatusBarGutter;
+    let columns =
+        |columns: ah_config_types::status_bar_gutter::GutterColumns| u16::from(columns.get());
+    Some(match StatusBarGutter::deserialize(value.clone()).ok()? {
+        StatusBarGutter::Auto(_) => GutterSetting::Auto,
+        StatusBarGutter::Both(both) => GutterSetting::Fixed(Gutter::both(columns(both))),
+        StatusBarGutter::Sides([left, right]) => GutterSetting::Fixed(Gutter {
+            left: columns(left),
+            right: columns(right),
+        }),
+    })
 }
 
 /// `"1m"` to `"5m"`: the spending-rate window's minutes.
@@ -2700,6 +2773,8 @@ impl Default for Settings {
             editor: None,
             status_bar_cost: None,
             status_bar_cost_rate_window_minutes: None,
+            status_bar_gutter: None,
+            status_bar_layout: Default::default(),
             status_bar_config_path: None,
         }
     }
@@ -2900,7 +2975,7 @@ impl Settings {
             settings.workspace_terms_menu = Some(v);
         }
 
-        // `[tui.status-bar]` cost keys: the user file only.
+        // `[tui.status-bar]` keys: the user file only.
         settings.status_bar_config_path = Some(paths.user.clone());
         if let Some(user) = std::fs::read_to_string(&paths.user)
             .ok()
@@ -2909,6 +2984,8 @@ impl Settings {
             let (cost, window) = status_bar_cost_settings(&user);
             settings.status_bar_cost = cost;
             settings.status_bar_cost_rate_window_minutes = window;
+            settings.status_bar_gutter = status_bar_gutter_setting(&user);
+            settings.status_bar_layout = status_bar_layout(&user);
         }
 
         Ok(settings)
@@ -2925,6 +3002,12 @@ impl Settings {
     pub fn status_bar_cost_rate_window_minutes(&self) -> u64 {
         self.status_bar_cost_rate_window_minutes
             .unwrap_or(ah_llm_cost::session_cost::MAX_RATE_WINDOW_MINUTES)
+    }
+
+    /// The native views' status-row gutter setting (`tui.status-bar.gutter`,
+    /// default `"auto"`).
+    pub fn status_bar_gutter(&self) -> crate::view::status_bar::GutterSetting {
+        self.status_bar_gutter.unwrap_or_default()
     }
 
     /// Get the number of activity rows, with default fallback

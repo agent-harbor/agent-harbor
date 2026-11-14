@@ -68,7 +68,7 @@ const MIGRATION_CHECKSUM_MANIFEST: &str = include_str!("fixtures/migration_check
 /// SHA-384 of `MIGRATION_CHECKSUM_MANIFEST` itself. Appending a migration
 /// changes the manifest, so this constant moves with it in the same commit,
 /// which makes every manifest change a visible, reviewable act.
-const MIGRATION_CHECKSUM_MANIFEST_SHA384: &str = "442318ad8b6507ba60f6ed6fb97c28d2df0d334ab27c0c07187450b45eb2358376de68e2fb3efd4a5bd9c52f65babd7a";
+const MIGRATION_CHECKSUM_MANIFEST_SHA384: &str = "fcc2584b202582dcc09daaa93b71532bad6600114eb7c395e4ea7c13897aa3e2914537d6eefac710352c33ea021e513e";
 
 /// Repository-relative directories whose `.sql` files the manifest must pin
 /// completely, with the versioning convention their runner expects.
@@ -457,6 +457,180 @@ fn migration_files_are_pinned_immutable_and_forward_only() {
         }
     }
     log.record(format!("{} files pinned and verified", pinned.len()));
+}
+
+/// The root of [`PINNED_MIGRATION_ROOTS`] that holds `path`. Both backends of a
+/// store share a root, so their versions share one space (rule 4 of
+/// `docs/Database-Migrations.md`).
+fn migration_root_of(path: &str) -> &'static str {
+    PINNED_MIGRATION_ROOTS
+        .iter()
+        .map(|root| root.path)
+        .find(|root| path.starts_with(&format!("{root}/")))
+        .unwrap_or_else(|| panic!("{path} is not in a pinned migration root"))
+}
+
+/// Whether `path` is a migration file of one of the pinned roots.
+fn is_pinned_migration_file(path: &str) -> bool {
+    path.ends_with(".sql")
+        && PINNED_MIGRATION_ROOTS
+            .iter()
+            .any(|root| path.starts_with(&format!("{}/", root.path)))
+}
+
+/// The added migration files that do not exceed the highest version the
+/// baseline already pins in their root, as `(path, baseline maximum)`.
+///
+/// `baseline` is the list of migration files a reference history already
+/// pinned; `added` are the ones the tree adds on top of it. A new migration
+/// must sort above everything the history has released, or a database that
+/// already applied the history's maximum would refuse it as back-dated
+/// (`plan_migrations`).
+fn back_dated_additions<'a>(baseline: &[&str], added: &[&'a str]) -> Vec<(&'a str, i64)> {
+    added
+        .iter()
+        .filter_map(|path| {
+            let root = migration_root_of(path);
+            let highest = baseline
+                .iter()
+                .filter(|known| migration_root_of(known) == root)
+                .map(|known| version_of(known))
+                .max()?;
+            (version_of(path) <= highest).then_some((*path, highest))
+        })
+        .collect()
+}
+
+/// The environment variable naming the reference history the back-dating check
+/// compares against. Unset, it is [`DEFAULT_AGENTS_BASELINE_REF`].
+const AGENTS_BASELINE_REF_ENV: &str = "AH_MIGRATION_BASELINE_REF";
+/// The `agents` branch: where migrations land first, and where a back-dated
+/// one landed unnoticed (`20261107000500_spend_ledger`; guarded since b963761df1e).
+const DEFAULT_AGENTS_BASELINE_REF: &str = "origin/agents";
+/// The manifest, as the reference history has it.
+const MIGRATION_CHECKSUM_MANIFEST_PATH: &str =
+    "crates/ah-local-db/tests/fixtures/migration_checksums.sha384";
+
+/// Runs `git -C <repository_root> <args>`.
+fn git(repository_root: &Path, args: &[&str]) -> std::io::Result<std::process::Output> {
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(repository_root)
+        .args(args)
+        .reliable_output()
+}
+
+/// A migration file the tree adds above the reference history's maximum is
+/// back-dated, whichever branch it was written on. The pin test above only
+/// checks that the tree itself is in order, which a file inserted in the
+/// middle of an already-released sequence passes.
+///
+/// The reference is `origin/agents` unless `AH_MIGRATION_BASELINE_REF` names
+/// another. A checkout without that ref (a shallow CI clone, say) cannot
+/// compare, so the check is recorded as not run; an explicitly named ref must
+/// resolve. Git history is the only record of what `agents` released, which is
+/// why this reads the reference's manifest rather than a list kept in the tree.
+#[test]
+fn new_migrations_are_not_back_dated_against_the_agents_history() {
+    let mut log = TestLog::new("migration-agents-history");
+    let repository_root = repository_root();
+    let explicit = std::env::var(AGENTS_BASELINE_REF_ENV).ok();
+    let reference = explicit.clone().unwrap_or_else(|| DEFAULT_AGENTS_BASELINE_REF.to_owned());
+    let commit_spec = format!("{reference}^{{commit}}");
+    let resolved = git(
+        &repository_root,
+        &["rev-parse", "--verify", "--quiet", &commit_spec],
+    )
+    .ok()
+    .filter(|output| output.status.success())
+    .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned());
+    let Some(commit) = resolved else {
+        assert!(
+            explicit.is_none(),
+            "{AGENTS_BASELINE_REF_ENV}={reference} does not name a commit in this checkout"
+        );
+        log.record(format!(
+            "{reference} is not in this checkout, so the back-dating check against the agents \
+             history did not run; fetch the branch (git fetch origin agents) to run it"
+        ));
+        return;
+    };
+    log.record(format!("baseline {reference} = {commit}"));
+
+    let manifest_spec = format!("{commit}:{MIGRATION_CHECKSUM_MANIFEST_PATH}");
+    let shown = git(&repository_root, &["show", &manifest_spec])
+        .expect("run git show for the baseline manifest");
+    assert!(
+        shown.status.success(),
+        "{reference} has no {MIGRATION_CHECKSUM_MANIFEST_PATH}: {}",
+        String::from_utf8_lossy(&shown.stderr)
+    );
+    let baseline_text = String::from_utf8(shown.stdout).expect("baseline manifest is UTF-8");
+
+    let baseline: Vec<&str> = manifest_entries(&baseline_text)
+        .into_iter()
+        .map(|(path, _)| path)
+        .filter(|path| is_pinned_migration_file(path))
+        .collect();
+    let current: Vec<&str> = manifest_entries(MIGRATION_CHECKSUM_MANIFEST)
+        .into_iter()
+        .map(|(path, _)| path)
+        .filter(|path| is_pinned_migration_file(path))
+        .collect();
+    let known: BTreeSet<&str> = baseline.iter().copied().collect();
+    let added: Vec<&str> = current.iter().copied().filter(|path| !known.contains(path)).collect();
+    log.record(format!(
+        "{} migration files in the baseline, {} added on top of it: {added:?}",
+        baseline.len(),
+        added.len()
+    ));
+
+    let refused = back_dated_additions(&baseline, &added);
+    for (path, highest) in &refused {
+        log.record(format!("back-dated: {path} (baseline maximum {highest})"));
+    }
+    assert!(
+        refused.is_empty(),
+        "migration(s) added below the highest version {reference} already has: {refused:?}. \
+         A database that applied the baseline's maximum would refuse them as back-dated. Renumber \
+         each above it (rule 3, docs/Database-Migrations.md); the one tolerated exception is \
+         ah_local_db::migrations::BACK_DATED_ALLOWANCE"
+    );
+}
+
+#[test]
+fn a_migration_below_the_agents_maximum_is_back_dated_and_one_above_it_is_not() {
+    let baseline = [
+        "crates/ah-local-db/migrations/20261107000400_telemetry_badge_orgs.up.sql",
+        "crates/ah-local-db/migrations/20261111000100_recording_summaries.up.sql",
+        "crates/ah-local-db/migrations/postgres/20261111000100_recording_summaries.up.sql",
+        "crates/ah-notification-routing/migrations/0001_init.sql",
+    ];
+    // The spend ledger landed on agents after recording_summaries: back-dated.
+    let spend_ledger = "crates/ah-local-db/migrations/20261107000500_spend_ledger.up.sql";
+    // The same version on the PostgreSQL side is back-dated too: both
+    // backends of a root share one version space.
+    let postgres_spend_ledger =
+        "crates/ah-local-db/migrations/postgres/20261107000500_spend_ledger.up.sql";
+    let next = "crates/ah-local-db/migrations/20261112000100_next.up.sql";
+    // Another root has its own sequence: its low number is not back-dated.
+    let other_root = "crates/ah-notification-routing/migrations/0002_next.sql";
+
+    assert_eq!(
+        back_dated_additions(&baseline, &[spend_ledger]),
+        vec![(spend_ledger, 20261111000100)]
+    );
+    assert_eq!(
+        back_dated_additions(&baseline, &[postgres_spend_ledger]),
+        vec![(postgres_spend_ledger, 20261111000100)]
+    );
+    assert!(back_dated_additions(&baseline, &[next, other_root]).is_empty());
+    // A version equal to a released one collides with it, so it is refused too.
+    let equal = "crates/ah-local-db/migrations/20261111000100_again.up.sql";
+    assert_eq!(
+        back_dated_additions(&baseline, &[equal]),
+        vec![(equal, 20261111000100)]
+    );
 }
 
 /// The pin test proves the manifest matches the Rust normalizer; the Python

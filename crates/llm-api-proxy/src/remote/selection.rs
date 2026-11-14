@@ -6,13 +6,15 @@
 //! RLP-AREQ1, RLP-AREQ6, `RAR-AREQ4`, `RAR-AREQ6`).
 //!
 //! The selection policy is the one local launches use
-//! (`ah_credentials::selection`, `SelectionStrategy::Auto`); this module
+//! (`ah_credentials::selection`, `SelectionStrategy::Balanced`); this module
 //! feeds it what the proxy host knows and orders the accounts a capture
 //! session tries:
 //!
 //! 1. a named account (resolved by the caller, never here);
-//! 2. the proxy's affinity record for the AH session id, then the device's
-//!    `associated_account` hint — when still a permitted, active account;
+//! 2. the proxy's affinity record for the AH session id, then its record of
+//!    the agent conversation the launch continues (decision Q119), then the
+//!    device's `associated_account` hint — when still a permitted, active
+//!    account;
 //! 3. the scored selection over the permitted, active accounts that the
 //!    [`LimitBook`] does not hold as limited, with the fleet-wide live load,
 //!    the per-account cap and preference tiers (policy-preferred, then the
@@ -97,6 +99,9 @@ pub enum SelectionReason {
     Named,
     /// The proxy's affinity record for the AH session id.
     SessionAffinity,
+    /// The proxy's record of the agent conversation the launch continues
+    /// (`continues_native_session`, decision Q119).
+    NativeSessionAffinity,
     /// The device's persisted `associated_account` hint.
     AssociatedAccount,
     /// The scored selection had one candidate.
@@ -116,6 +121,7 @@ impl SelectionReason {
         match self {
             Self::Named => "named",
             Self::SessionAffinity => "session_affinity",
+            Self::NativeSessionAffinity => "native_session_affinity",
             Self::AssociatedAccount => "associated_account",
             Self::OnlyAccount => "only_account",
             Self::Policy => "policy",
@@ -129,6 +135,7 @@ impl SelectionReason {
         [
             Self::Named,
             Self::SessionAffinity,
+            Self::NativeSessionAffinity,
             Self::AssociatedAccount,
             Self::OnlyAccount,
             Self::Policy,
@@ -235,6 +242,11 @@ impl SelectionSettings {
                     settings.health = HealthSettings::from_config(
                         switching.auth_failure_persists_for.map(|window| window.duration()),
                         switching.auth_failure_min_count,
+                    )
+                    .with_recheck_interval(
+                        switching
+                            .organization_refusal_recheck_interval
+                            .map(|every| every.duration()),
                     );
                 }
                 Err(_) => tracing::warn!(
@@ -523,6 +535,8 @@ pub struct OrderInputs<'a> {
     pub default_account: Option<&'a str>,
     /// The proxy's affinity record for the session's AH session id.
     pub session_affinity: Option<&'a str>,
+    /// The proxy's record of the agent conversation the session continues.
+    pub native_session_affinity: Option<&'a str>,
     /// The device's `associated_account` hint.
     pub associated_account: Option<&'a str>,
     /// Accounts never to return (a runtime switch's current account).
@@ -601,6 +615,10 @@ pub fn candidate_order(
     if !inputs.alternates_only {
         for (hint, reason) in [
             (inputs.session_affinity, SelectionReason::SessionAffinity),
+            (
+                inputs.native_session_affinity,
+                SelectionReason::NativeSessionAffinity,
+            ),
             (
                 inputs.associated_account,
                 SelectionReason::AssociatedAccount,
@@ -740,6 +758,7 @@ mod tests {
                 policy,
                 default_account,
                 session_affinity: None,
+                native_session_affinity: None,
                 associated_account: None,
                 exclude: &[],
                 alternates_only: false,
@@ -812,6 +831,43 @@ mod tests {
         assert_eq!(&names(&order)[..2], &["c", "b"]);
         assert_eq!(order[0].1, SelectionReason::SessionAffinity);
         assert_eq!(order[1].1, SelectionReason::AssociatedAccount);
+    }
+
+    /// Decision Q119: the conversation record ranks after the AH session's
+    /// affinity record and before the device's hint, even at the cap; it
+    /// yields to a free account when the limit book holds its account as
+    /// limited, like every affinity step; and its reason round-trips.
+    #[test]
+    fn the_conversation_record_ranks_between_affinity_and_the_hint() {
+        let mut fixture = Fixture::new(&["a", "b", "c"], 2);
+        fixture.live.insert("a".into(), 2);
+        let mut inputs = fixture.inputs(None, None);
+        inputs.session_affinity = Some("c");
+        inputs.native_session_affinity = Some("a");
+        inputs.associated_account = Some("b");
+        let order = candidate_order(&inputs).expect("order");
+        assert_eq!(&names(&order)[..3], &["c", "a", "b"]);
+        assert_eq!(order[1].1, SelectionReason::NativeSessionAffinity);
+
+        let mut inputs = fixture.inputs(None, None);
+        inputs.native_session_affinity = Some("a");
+        inputs.associated_account = Some("b");
+        let order = candidate_order(&inputs).expect("order");
+        assert_eq!(
+            order[0],
+            ("a".to_string(), SelectionReason::NativeSessionAffinity)
+        );
+
+        fixture.limited.insert("a".into());
+        let mut inputs = fixture.inputs(None, None);
+        inputs.native_session_affinity = Some("a");
+        let order = candidate_order(&inputs).expect("order");
+        assert_ne!(order[0].0, "a", "{order:?}");
+
+        assert_eq!(
+            SelectionReason::parse("native_session_affinity"),
+            Some(SelectionReason::NativeSessionAffinity)
+        );
     }
 
     /// FC10, requirement 3: neither the session's affinity record nor the

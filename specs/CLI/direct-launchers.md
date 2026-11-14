@@ -105,7 +105,15 @@ COMMON OPTIONS
   --acp                   Launch the ACP (Agent Control Protocol) flavour.
                            Supported by: Codex, Claude, Opencode, Goose, Grok.
                            Errors for agents without ACP support.
-  --account <NAME>        Credential account for authentication. With
+  --account <NAME>        Credential account for authentication: its name,
+                           or the `<agent>:<name>` label `ah accounts list`
+                           prints, which names only that agent's account, so
+                           it must be the launched agent's (a held Codex or
+                           grok login serves OpenCode and Goose only through
+                           a remote LLM proxy, by its bare name). Another
+                           agent's label, a credential
+                           selector or an invalid name is refused before the
+                           launch does anything, saying why. With
                            `--home-isolation host` it is projected without
                            writing the caller's HOME. Without it, a host-home
                            launch picks an active stored account by the
@@ -418,8 +426,8 @@ Each flag, and what the launch keeps:
 - **`--home-isolation host`** — the agent runs with the caller's own HOME:
   its own configuration, history and login, exactly as when it is run
   directly. Without `--account`, the launch chooses among the agent's active
-  stored accounts by the selection policy (`--accounts-strategy`, `auto`
-  unless configured otherwise) or, with none, keeps the agent's own login; it
+  stored accounts by the selection policy (`--accounts-strategy`, `balanced`,
+  which `auto` also names, unless configured otherwise) or, with none, keeps the agent's own login; it
   never prompts for an account. A stored account (named with `--account`, or
   chosen) is projected through the agent's own carrier without writing the
   caller's HOME, and the projection is removed when the launch ends (a

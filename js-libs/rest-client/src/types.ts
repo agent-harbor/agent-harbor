@@ -1143,6 +1143,7 @@ export type InboxItemKind =
   | 'ended_turn'
   | 'permission_gate'
   | 'login_request'
+  | 'approval_request'
   | 'async_feedback';
 
 /** Why an inbox item is boosted one level. */
@@ -8486,6 +8487,84 @@ export interface DowngradeParticipantRequest {
 }
 
 // =============================================================================
+// Account picker items (specs/REST-Service/API.md § Account Picker Items;
+// specs/Credentials-Management.md § Account picker, ACCP-AREQ1)
+// Mirrors crates/ah-rest-api-contract/src/account_picker.rs (camelCase wire
+// form). A client lists what the endpoint answers, in the order it answers,
+// and states no reason or figure of its own.
+// =============================================================================
+
+/** Query of `GET /api/v1/account-picker`. */
+export interface AccountPickerQuery {
+  /** The agent type whose accounts are listed (`claude`, `codex`, ...). Required. */
+  agent: string;
+  /** The session being switched (its repository policy applies). */
+  sessionId?: string;
+  /** For a launch with no session yet: the repository whose LLM policy applies. */
+  repo?: string;
+}
+
+/** One automatic-selection strategy the serving component offers. */
+export interface AccountPickerStrategy {
+  /** The name requests carry (`balanced`, `highest-limit`, `round-robin`). */
+  name: string;
+  /** The title the picker shows (`Balanced (default)`). */
+  title: string;
+  /** One line saying what the strategy does. */
+  description: string;
+  /** Whether this is the default strategy. */
+  default: boolean;
+}
+
+/** The binding window of an account: the one with the least remaining share. */
+export interface AccountPickerHeadroom {
+  /** The window (`5h`, `weekly`, `daily`, `monthly`). */
+  window: string;
+  /** The remaining share of the window, 0 to 1. */
+  remainingFraction: number;
+}
+
+/** Why an account is listed but cannot be chosen. */
+export type AccountPickerDisabledReason = 'limited' | 'policy' | 'current' | 'unavailable';
+
+/** The reason an account is listed but cannot be chosen. */
+export interface AccountPickerDisabled {
+  reason: AccountPickerDisabledReason;
+  /** The reason in words, as a client shows it. */
+  message: string;
+  /** For `limited`: when the limit resets (Unix ms). */
+  untilMs?: number;
+}
+
+/** One account of the agent, as the picker lists it. */
+export interface AccountPickerAccount {
+  /** The registry name. */
+  account: string;
+  plan: string | null;
+  /** `subscription`, `api_key`, `issued_token`; `null` when the facts state none. */
+  authMode: string | null;
+  /** Whether it is the session's account now (`sessionId` only). */
+  current: boolean;
+  /** The binding window and its remaining share; `null` with no reading. */
+  headroom: AccountPickerHeadroom | null;
+  /** When the binding window resets (Unix ms); `null` when unknown. */
+  resetsAtMs: number | null;
+  /** `null` for an account the operator can choose. */
+  disabled: AccountPickerDisabled | null;
+}
+
+/** The answer of `GET /api/v1/account-picker`. */
+export interface AccountPickerItems {
+  agent: string;
+  /** Whether the session (`sessionId`) was launched with a named account. */
+  pinned: boolean;
+  /** The strategies on offer, the default first. */
+  strategies: AccountPickerStrategy[];
+  /** Every account of the agent the caller may see, in the account limits order. */
+  accounts: AccountPickerAccount[];
+}
+
+// =============================================================================
 // Account limits dashboard (specs/Account-Limits-Dashboard.md § REST API)
 // Mirrors crates/ah-rest-api-contract/src/account_limits.rs (snake_case wire
 // form). The enumerated values are strings in the store's spellings, so a
@@ -9530,4 +9609,197 @@ export interface WorkspaceTemplateCatalogResponse {
   extensions: WorkspaceTemplateExtension[];
   /** One line per Extension whose manifest could not be read */
   problems: string[];
+}
+
+/**
+ * Body of `POST /api/v1/workspaces/{id}/template`: the server-side
+ * `ah workspace init --template [--set k=v] [--with c] [--dry-run]`. It names
+ * no path; the workspace is the one addressed in the URL.
+ */
+export interface ApplyWorkspaceTemplateRequest {
+  /** The template Extension name */
+  template: string;
+  /** Option overrides by key; a key must not contain `=` */
+  overrides?: Record<string, string>;
+  /** Connector Extensions to enable, in order */
+  connectors?: string[];
+  /** Compute and return the plan and write nothing */
+  dryRun?: boolean;
+}
+
+/**
+ * Answer of `POST /api/v1/workspaces/{id}/template`: the documents
+ * `ah workspace init --template ... --json` prints (snake_case keys), with
+ * `plan.root` `.` and `plan.configuration.path` `.agents/workspace.toml`.
+ */
+export interface ApplyWorkspaceTemplateResponse {
+  dryRun: boolean;
+  plan: WorkspaceTemplatePlan;
+  /** What the apply did; `null` for a dry run */
+  applied: WorkspaceTemplateApplyReport | null;
+}
+
+/** One managed configuration key of a plan. */
+export interface WorkspaceTemplateKeyChange {
+  key: string;
+  change: 'add' | 'update' | 'unchanged';
+  old?: unknown;
+  new: unknown;
+}
+
+/**
+ * The `WorkspaceTemplatePlan` of `ah workspace init --json`: only the parts a
+ * client reads are typed; the rest is carried as the server sent it.
+ */
+export interface WorkspaceTemplatePlan {
+  root: string;
+  configuration: {
+    path: string;
+    exists: boolean;
+    changes: WorkspaceTemplateKeyChange[];
+  };
+  /** Actionable next steps for what could not be resolved */
+  hints: string[];
+  [key: string]: unknown;
+}
+
+/** The `ApplyReport` of `ah workspace init --json`. */
+export interface WorkspaceTemplateApplyReport {
+  marker_written: boolean;
+  configuration_changed: boolean;
+  directories_created: string[];
+  readmes_created: string[];
+}
+
+// ---------------------------------------------------------------------------
+// Approval requests (specs/Interactive-Login-Requests.md § Approval requests
+// and session capabilities, APR-AREQ1/2/4). These mirror
+// `crates/ah-rest-api-contract/src/approvals.rs`.
+// ---------------------------------------------------------------------------
+
+/** What kind of step an approval request asks a person to approve. */
+export type ApprovalStepKind =
+  | 'message'
+  | 'offer'
+  | 'transfer'
+  | 'payment'
+  | 'contract'
+  | 'captcha';
+
+/** One labelled fact the person needs to judge the step. */
+export interface ApprovalDetail {
+  label: string;
+  value: string;
+}
+
+/** The step's exact content: what will happen if it is approved. */
+export interface ApprovalStep {
+  kind: ApprovalStepKind;
+  /** One line saying what will happen. */
+  summary: string;
+  /** Who it is addressed to or concerns. */
+  counterparty?: string;
+  template?: string;
+  templateFields?: Record<string, string>;
+  renderedFromTemplate?: boolean;
+  /** The exact text of a message; only a step with text can be edited. */
+  text?: string;
+  details?: ApprovalDetail[];
+  site?: string;
+  /** Amount in minor units of `currency`. */
+  amountMinor?: number;
+  currency?: string;
+}
+
+/** One piece of what the agent gathered. */
+export interface ApprovalEvidence {
+  kind: string;
+  label: string;
+  reference?: string;
+  excerpt?: string;
+}
+
+export type ApprovalActorKind = 'person' | 'agent' | 'system';
+
+/** One append-only audit entry of an approval request. */
+export interface ApprovalAuditEntry {
+  at: string;
+  event: string;
+  actor?: string;
+  actorKind: ApprovalActorKind;
+  grant?: string;
+  detail?: string;
+}
+
+/** How a request was answered. */
+export interface ApprovalDecisionRecord {
+  outcome: 'approved' | 'rejected';
+  decidedBy: string;
+  decidedAt: string;
+  approvedText?: string;
+  edited: boolean;
+  reason?: string;
+}
+
+/** A granted step waiting out its cancel window. */
+export interface ApprovalPendingGrant {
+  grantId: string;
+  capability: string;
+  /** When the step runs unless cancelled (ISO 8601). */
+  runsAt: string;
+}
+
+/**
+ * How the person's step on a request's surface is known to be done: their
+ * confirmation (approving the request), or a confirmation page Agent Harbor
+ * verifies by reading the surface's address.
+ */
+export type ApprovalCompletion =
+  | { kind: 'person_confirms' }
+  | { kind: 'page_url_starts_with'; url: string };
+
+/** The live page an approval request carries, prepared up to the person's step. It is not recorded. */
+export interface ApprovalSurface {
+  /** The page the surface opens on (http or https). */
+  url: string;
+  completion: ApprovalCompletion;
+  /** The id of the vault payment method Agent Harbor fills the payment from; never its details. */
+  paymentMethod?: string;
+}
+
+/** An approval request as `GET /api/v1/approval-requests` serves it. */
+export interface ApprovalRequest {
+  id: string;
+  status: LoginStatus;
+  /** The Organizational-Context category a decider must hold. */
+  category: string;
+  step: ApprovalStep;
+  evidence?: ApprovalEvidence[];
+  taskId?: string;
+  sessionId?: string;
+  requestedBy?: string;
+  surface?: ApprovalSurface;
+  createdAt: string;
+  completedAt?: string;
+  expiresAt?: string;
+  decision?: ApprovalDecisionRecord;
+  coveredBy?: string;
+  pendingGrant?: ApprovalPendingGrant;
+  audit: ApprovalAuditEntry[];
+  links: { self: string; decision: string; withdraw: string };
+}
+
+/** Response of `GET /api/v1/approval-requests`. */
+export interface ApprovalRequestListResponse {
+  items: ApprovalRequest[];
+  total: number;
+}
+
+/** Body of `POST /api/v1/approval-requests/{id}/decision`. */
+export interface ApprovalDecisionRequest {
+  decision: 'approve' | 'reject';
+  /** The text to send instead of the agent's (edit-and-approve; text steps only). */
+  editedText?: string;
+  /** Required for a rejection. */
+  reason?: string;
 }

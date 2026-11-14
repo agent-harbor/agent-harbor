@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use ah_domain_types::scheduled_task::{
-    ConcurrencyPolicy, MisfirePolicy, RunState, ScheduledTask, ScheduledTaskRun,
+    ConcurrencyPolicy, MisfirePolicy, RunState, ScheduleTrigger, ScheduledTask, ScheduledTaskRun,
     ScheduledTaskRunExtras, ScheduledTaskSpec, ScheduledTaskStatus,
 };
 use ah_local_db::dialect::portable;
@@ -396,7 +396,20 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
             }
         };
 
-        // 0. (S.5) Enforce the concurrency policy BEFORE allocating a
+        // 0. A practice-owned task fires only while its owner is effective
+        //    (the fire-time check), and that is decided before the
+        //    concurrency policy acts: a `Replace` fire that races a disable
+        //    must not cancel the previous run's task (which its `on_retire`
+        //    may let finish) on the way to being skipped.
+        if let Some(reason) = self.owner_skip_reason(&row).await {
+            if let Err(e) = self.record_skipped_row(&row, fire_at, reason, now).await {
+                warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %row.id, error = %e, "failed to insert the skipped row of a practice-owned fire");
+            }
+            self.record_fire(&row, fire_at, RunState::Skipped, true).await;
+            return;
+        }
+
+        // 0b. (S.5) Enforce the concurrency policy BEFORE allocating a
         //    fire claim.  Allow lets the dispatch proceed unchanged.
         //    Forbid records a Skipped(ConcurrencyForbid) row + bails.
         //    Replace flips every in-flight run to Replaced + cancels its
@@ -455,8 +468,9 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
             }
         }
 
-        // 2-4. Dispatch, then record the fire and the next one.
-        let state = self.dispatch_claimed_run(&row, pending_run).await;
+        // 2-4. Dispatch (its owner already checked), then record the fire
+        //      and the next one.
+        let state = self.dispatch_claimed_run(&row, pending_run, true).await;
         self.record_fire(&row, fire_at, state, true).await;
     }
 
@@ -488,6 +502,9 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
     /// Dispatch a claimed (`Pending`) run of `task` and record the outcome on
     /// the run row; the state the run is left in.
     ///
+    /// 1. Unless `owner_checked` (a scheduled fire checks before its
+    ///    concurrency policy acts), a practice-owned task's run is skipped
+    ///    ([`Self::owner_skip_reason`]) when its owner is not effective.
     /// 2. The run leaves `Pending` for `Running` with its `started_at`, in one
     ///    conditional statement ([`ScheduledTasksStore::claim_pending_run`]);
     ///    a run another runner claimed first, or one replaced or cancelled
@@ -500,9 +517,24 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
     ///    `Succeeded`; a failure ends it `Failed` with its structured
     ///    `failure_reason` and, for a task with `notify_on_failure`, a
     ///    `ScheduledTaskFailed` notification.
-    async fn dispatch_claimed_run(&self, task: &ScheduledTask, run: ScheduledTaskRun) -> RunState {
+    async fn dispatch_claimed_run(
+        &self,
+        task: &ScheduledTask,
+        run: ScheduledTaskRun,
+        owner_checked: bool,
+    ) -> RunState {
         let tag = self.log_tag().to_string();
         let store = ScheduledTasksStore::new(&self.pool);
+        if !owner_checked {
+            if let Some(reason) = self.owner_skip_reason(task).await {
+                if let Err(e) =
+                    store.skip_pending_run(&task.org_id, &run.id, reason, self.clock.now()).await
+                {
+                    warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %task.id, run_id = %run.id, error = %e, "failed to skip the run");
+                }
+                return RunState::Skipped;
+            }
+        }
         let started_at = self.clock.now();
         match store.claim_pending_run(&task.org_id, &run.id, started_at).await {
             Ok(true) => {}
@@ -696,11 +728,34 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
         }
     }
 
+    /// The fire-time check of a practice-owned task: why a fire of `task`
+    /// must be skipped, or `None` when it may proceed (always for a manual
+    /// task). A practice-owned task fires only while its owner is effective
+    /// ([`FireDispatcher::owner_is_effective`]): a fire that races a disable
+    /// is skipped (`OwnerNotEffective`) before anything is dispatched, even
+    /// if reconciliation has not retired the task yet. A check that cannot be
+    /// made skips the fire too (`OwnerCheckFailed`): a schedule whose
+    /// practice may be off must not fire.
+    async fn owner_skip_reason(&self, task: &ScheduledTask) -> Option<&'static str> {
+        task.owner.as_ref()?;
+        let tag = self.log_tag();
+        let reason = match self.dispatcher.owner_is_effective(task).await {
+            Ok(true) => return None,
+            Ok(false) => "OwnerNotEffective",
+            Err(e) => {
+                warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %task.id, error = %e, "the owner fire-time check failed; skipping the fire");
+                "OwnerCheckFailed"
+            }
+        };
+        info!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %task.id, reason, "practice-owned fire skipped at fire time");
+        Some(reason)
+    }
+
     /// Insert a `Skipped` row carrying a structured `skipped_reason`.
     ///
-    /// Used by both [`ConcurrencyPolicy::Forbid`] (reason
-    /// `"ConcurrencyForbid"`) and the misfire reconciler (reason
-    /// `"Misfire"`).
+    /// Used by [`ConcurrencyPolicy::Forbid`] (reason `"ConcurrencyForbid"`),
+    /// the misfire reconciler (reason `"Misfire"`) and the fire-time check
+    /// of a practice-owned task ([`Self::owner_skip_reason`]).
     async fn record_skipped_row(
         &self,
         task: &ScheduledTask,
@@ -768,7 +823,7 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
                 }
             };
             let fire_at = run.fire_at;
-            let state = self.dispatch_claimed_run(&task, run).await;
+            let state = self.dispatch_claimed_run(&task, run, false).await;
             // A trigger is a fire (`last_fire_at`), but not of the schedule:
             // `next_fire_at` stays.
             self.record_fire(&task, fire_at, state, false).await;
@@ -894,6 +949,14 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
         match store.resume_held_task(&task.org_id, &task.id, paused_until, next, now).await {
             Ok(true) => {
                 info!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %task.id, "resumed at paused_until");
+                // A one-shot whose instant passed during the hold has no fire
+                // left (a hold is not caught up): it is finished, not an
+                // enabled task that never fires.
+                if next.is_none() && matches!(task.schedule.trigger, ScheduleTrigger::At { .. }) {
+                    if let Err(e) = store.complete_one_shot(&task.org_id, &task.id, now).await {
+                        warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %task.id, error = %e, "failed to complete a one-shot whose instant passed during its hold");
+                    }
+                }
                 true
             }
             Ok(false) => false,
@@ -1088,7 +1151,7 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
                 return;
             }
         }
-        self.dispatch_claimed_run(task, pending_run).await;
+        self.dispatch_claimed_run(task, pending_run, false).await;
     }
 
     /// Force the task row's `next_fire_at` to a specific instant.

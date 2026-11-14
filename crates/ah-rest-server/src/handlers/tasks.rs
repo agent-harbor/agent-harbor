@@ -1006,6 +1006,62 @@ pub(crate) fn validate_allowed_tools(
     Ok(())
 }
 
+/// Refuse an `agents[]` account choice the launch could not honour
+/// (ACCP-AREQ2; `specs/REST-Service/API.md` § "Create Task / Session: the
+/// account of a launch").
+///
+/// `settings.account` pins the entry's launch to an account (the REST
+/// counterpart of `--account NAME`) and `settings.accountsStrategy` names a
+/// selection strategy (`--accounts-strategy NAME`); at most one of them, and a
+/// strategy must be one this server serves (`balanced`, `highest-limit`,
+/// `round-robin`, or `auto` as the alias of `balanced`). Each refusal is a
+/// `400` that says why, and the unknown-strategy one lists the served names.
+///
+/// Like the tool allow-list, only this server's own native launch carries the
+/// choice to the agent (`executor::account_choice_cli_args`): a session placed
+/// on an enrolled executor is launched there from a request with no field for
+/// it, and an orchestrated engine starts its sub-sessions itself. Either would
+/// run the agent on an account the caller did not choose, so a choice other
+/// than the default is refused for them until they carry it.
+pub(crate) fn validate_account_choice(
+    request: &CreateTaskRequest,
+    placed_on_executor: bool,
+) -> ServerResult<()> {
+    let engine_is_native = request
+        .task_executor
+        .as_ref()
+        .is_none_or(|te| te.engine == TaskExecutorEngineConfig::Native);
+    for (index, agent) in request.agents.iter().enumerate() {
+        let choice = agent
+            .account_choice()
+            .map_err(|error| ServerError::BadRequest(format!("agents[{index}]: {error}")))?;
+        let chose_something = !choice.cli_args().is_empty();
+        if chose_something && placed_on_executor {
+            return Err(ServerError::BadRequest(format!(
+                "agents[{index}]: an account choice is not supported for a session placed on an \
+                 enrolled executor: the executor's launch does not carry it yet, and the agent \
+                 would run on an account you did not choose"
+            )));
+        }
+        if chose_something
+            && (agent.acp_stdio_launch_command.is_some()
+                || agent.agent.software == AgentSoftware::Acp)
+        {
+            return Err(ServerError::BadRequest(format!(
+                "agents[{index}]: an account choice is not supported for an agent launched over \
+                 ACP: `ah acp client` has no account flags"
+            )));
+        }
+        if chose_something && !engine_is_native {
+            return Err(ServerError::BadRequest(format!(
+                "agents[{index}]: an account choice is supported only for task_executor.engine \
+                 'native': an orchestrated task's sub-sessions do not carry it"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Refuse a sandbox posture the launch could not enforce: a read-only
 /// workspace for an agent launched as `ah acp client`, whose flags carry no
 /// sandbox posture (`executor::sandbox_posture_cli_args`). Accepting it would
@@ -1526,6 +1582,7 @@ pub(crate) async fn create_task_from_body(
         request.sandbox = Some(sandbox);
     }
     validate_allowed_tools(&request, hosted_byo_request)?;
+    validate_account_choice(&request, hosted_byo_request)?;
     validate_sandbox_posture(&request)?;
     // Determine the execution mode before any task side effects. Foreground
     // agent executors use `workspace_path` as their working directory; falling
@@ -2092,10 +2149,13 @@ pub(crate) async fn create_task_from_body(
                 ServerError::Internal(format!("Failed to build executor config: {e}"))
             })?;
 
-            let executor = ah_core::task_executor::AgentHarborExecutor::new(
+            // Off the async worker: the lookup probes each runtime it finds,
+            // and waits up to 20 s for one that hangs.
+            let executor = ah_core::task_executor::AgentHarborExecutor::new_async(
                 &ah_domain_types::NodejsInterpreter::Auto,
                 server_port,
             )
+            .await
             .map_err(|e| ServerError::Internal(format!("Failed to create executor: {e}")))?;
 
             task_store_db
@@ -2376,10 +2436,13 @@ pub(crate) async fn create_task_from_body(
                 ServerError::Internal(format!("Failed to build executor config: {e}"))
             })?;
 
-            let executor = ah_core::task_executor::ManagerHarnessExecutor::new(
+            // Off the async worker: the lookup probes each runtime it finds,
+            // and waits up to 20 s for one that hangs.
+            let executor = ah_core::task_executor::ManagerHarnessExecutor::new_async(
                 &ah_domain_types::NodejsInterpreter::Auto,
                 server_port,
             )
+            .await
             .map_err(|e| ServerError::Internal(format!("Failed to create executor: {e}")))?;
 
             let task_id_for_bg = task_id.clone();

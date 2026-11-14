@@ -155,7 +155,11 @@ impl PrivateDaemon {
             .env(ah_account_limits::api_collectors::LOOPBACK_ONLY_ENV, "1");
     }
 
-    /// Stop the daemon this namespace started, if it did.
+    /// Stop the daemon this namespace started, if it did and it is still
+    /// running. The PID file outlives its daemon (an earlier `stop`, or a
+    /// teardown that already killed it), so its PID is signalled only while
+    /// it names this namespace's daemon (see [`is_namespace_daemon`]): a test
+    /// kills only the PIDs it started, never one reused since.
     pub fn stop(&self) {
         let Ok(raw) = std::fs::read_to_string(self.pid_file()) else {
             return;
@@ -167,6 +171,9 @@ impl PrivateDaemon {
         let Some(pid) = pid else {
             return;
         };
+        if !is_namespace_daemon(pid, &self.home) {
+            return;
+        }
         let signal = |args: &[String]| {
             Command::new("kill")
                 .args(args)
@@ -176,13 +183,20 @@ impl PrivateDaemon {
                 .is_ok_and(|status| status.success())
         };
         signal(&[pid.to_string()]);
+        // Checked again before every later signal: once the daemon has exited
+        // (its environment then reads empty, so a zombie no longer matches
+        // either) its PID may be reused, and the new process is left alone.
         for _ in 0..100 {
-            if !signal(&["-0".to_string(), pid.to_string()]) {
+            if !is_namespace_daemon(pid, &self.home)
+                || !signal(&["-0".to_string(), pid.to_string()])
+            {
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        signal(&["-9".to_string(), pid.to_string()]);
+        if is_namespace_daemon(pid, &self.home) {
+            signal(&["-9".to_string(), pid.to_string()]);
+        }
     }
 }
 
@@ -200,6 +214,50 @@ impl Drop for PrivateDaemon {
             let _ = watchdog.wait();
         }
     }
+}
+
+/// Whether `pid` is the daemon of the namespace rooted at `home`: its
+/// environment holds `AH_HOME=<home>`, as [`owner_watchdog_script`] checks
+/// (`/proc/<pid>/environ` on Linux, `ps -E` on macOS). A process whose
+/// environment cannot be read is not taken for the daemon.
+#[cfg(unix)]
+fn is_namespace_daemon(pid: u64, home: &Path) -> bool {
+    let wanted = format!("AH_HOME={}", home.display());
+    if let Ok(environ) = std::fs::read(format!("/proc/{pid}/environ")) {
+        return environ.split(|byte| *byte == 0).any(|entry| entry == wanted.as_bytes());
+    }
+    if cfg!(target_os = "linux") {
+        return false;
+    }
+    use ah_process_output::ReliableOutput as _;
+    Command::new("ps")
+        .args(["-E", "-ww", "-o", "command=", "-p", &pid.to_string()])
+        .reliable_output()
+        .is_ok_and(|output| {
+            output.status.success()
+                && holds_environment_entry(&String::from_utf8_lossy(&output.stdout), &wanted)
+        })
+}
+
+/// Whether `ps -E` output (the command line followed by the environment,
+/// space-separated, with no quoting) holds the entry `wanted`, a whole
+/// `NAME=value` that may itself contain spaces: an occurrence preceded by a
+/// space and followed by whitespace or the end, so `AH_HOME=/a/b` does not
+/// match `AH_HOME=/a/bc`.
+#[cfg(unix)]
+fn holds_environment_entry(ps_output: &str, wanted: &str) -> bool {
+    let line = ps_output.trim_end();
+    line.match_indices(wanted).any(|(at, _)| {
+        let before_ok = line[..at].ends_with(' ');
+        let after_ok = line[at + wanted.len()..].chars().next().is_none_or(char::is_whitespace);
+        before_ok && after_ok
+    })
+}
+
+/// No process environments to read off Unix: the PID file is trusted there.
+#[cfg(not(unix))]
+fn is_namespace_daemon(_pid: u64, _home: &Path) -> bool {
+    true
 }
 
 /// The owner watchdog's `sh` program, run as

@@ -21,6 +21,14 @@ pub enum InboxCommands {
     /// The inbox in selector order: one row per item with its position,
     /// kind, session, priority, boost and its one-line explanation
     List(InboxListArgs),
+    /// The email threads agents conduct (EML-AREQ3): whose turn, new replies,
+    /// follow-ups; record a reply, set a follow-up or close a thread
+    Threads {
+        #[command(flatten)]
+        rest: RestTargetArgs,
+        #[command(subcommand)]
+        command: crate::email_threads_cmd::ThreadsCommand,
+    },
 }
 
 #[derive(Args, Clone)]
@@ -31,7 +39,7 @@ pub struct InboxListArgs {
     #[arg(long, value_name = "STATUS")]
     pub status: Option<String>,
     /// Only items of this kind (repeatable): blocked_question, ended_turn,
-    /// permission_gate, login_request, async_feedback
+    /// permission_gate, login_request, approval_request, async_feedback
     #[arg(long, value_name = "KIND", value_parser = parse_kind)]
     pub kind: Vec<InboxItemKind>,
 }
@@ -40,7 +48,7 @@ fn parse_kind(value: &str) -> Result<InboxItemKind, String> {
     serde_json::from_value(serde_json::Value::String(value.to_string())).map_err(|_| {
         format!(
             "unknown inbox item kind {value:?}: expected blocked_question, ended_turn, \
-             permission_gate, login_request or async_feedback"
+             permission_gate, login_request, approval_request or async_feedback"
         )
     })
 }
@@ -52,6 +60,15 @@ pub async fn handle_inbox_command(
     json: bool,
 ) -> Result<()> {
     match command {
+        InboxCommands::Threads { rest, command } => {
+            let target = rest.client_or_observe_local_daemon(config).await?;
+            crate::email_threads_cmd::run(
+                command,
+                crate::email_threads_cmd::Transport::Rest(&target),
+                json,
+            )
+            .await
+        }
         InboxCommands::List(args) => {
             let target = args.rest.client_or_observe_local_daemon(config).await?;
             let inbox = target.rest_client().get_inbox().await?;
@@ -120,6 +137,7 @@ fn kind_label(kind: InboxItemKind) -> &'static str {
         InboxItemKind::EndedTurn => "turn ended",
         InboxItemKind::PermissionGate => "permission",
         InboxItemKind::LoginRequest => "login",
+        InboxItemKind::ApprovalRequest => "approval",
         InboxItemKind::AsyncFeedback => "feedback",
     }
 }

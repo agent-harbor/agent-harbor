@@ -83,7 +83,19 @@ pub fn build_message(outbound: &OutboundEmail) -> Result<Message, EmailError> {
         .from
         .parse()
         .map_err(|e| EmailError::InvalidAddress(format!("from {}: {e}", outbound.from)))?;
-    let mut builder: MessageBuilder = Message::builder().from(from).subject(&outbound.subject);
+    // The Message-ID is assigned here, not left to the transport, so the send
+    // can report it: an agent's message is recorded under it (EML-AREQ1), and
+    // a reply from the counterparty names it in `In-Reply-To`.
+    // https://www.rfc-editor.org/rfc/rfc5322#section-3.6.4
+    let message_id = format!(
+        "<{}@{}>",
+        uuid::Uuid::new_v4().simple(),
+        from.email.domain()
+    );
+    let mut builder: MessageBuilder = Message::builder()
+        .from(from)
+        .subject(&outbound.subject)
+        .message_id(Some(message_id));
 
     for to in &outbound.to {
         let mb: Mailbox =

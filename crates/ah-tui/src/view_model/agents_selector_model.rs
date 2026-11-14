@@ -56,6 +56,11 @@
 
 use crate::Settings;
 use crate::settings::{KeyboardOperation, KeyboardShortcut};
+use crate::view_model::account_picker::{
+    AccountPickerSource, AccountPickerState, AgentAccountChoice, SystemWallClock, WallClock,
+    account_picker_items, account_rows_for, apply_account_choices, choice_of_item_id,
+    item_id_of_choice,
+};
 use crate::view_model::autocomplete::{AutocompleteAcceptance, InlineAutocomplete};
 use crate::view_model::dashboard_inbox::{CardInboxView, DashboardInbox, InboxSource};
 use crate::view_model::input::{InputMinorMode, minor_modes};
@@ -722,6 +727,9 @@ impl ViewModel {
     /// then handles the input as typed text. Otherwise returns whether the input
     /// was handled.
     fn handle_picker_input(&mut self, input: PickerInput) -> Option<bool> {
+        if self.account_picker_open() {
+            return Some(self.handle_account_picker_input(input));
+        }
         if self.modal_state == ModalState::ModelSearch {
             return self.handle_agent_selector_input(input);
         }
@@ -1116,7 +1124,7 @@ impl ViewModel {
                         LaunchOptionsColumn::Options => {
                             // Approximate count or use a safe upper bound
                             // Actual count is around 24.
-                            let max_options = 30;
+                            let max_options = 30 + view_model.config.account_choices.len();
                             match direction {
                                 NavigationDirection::Next => {
                                     view_model.selected_option_index =
@@ -1889,7 +1897,6 @@ impl ViewModel {
                 .starting_point(starting_point)
                 .working_copy_mode(working_copy_mode)
                 .description(description.clone())
-                .agents(launch_agents.clone())
                 .agent_type(agent_type)
                 .split_mode(effective_split_mode)
                 .focus(focus)
@@ -1905,6 +1912,13 @@ impl ViewModel {
                 "TUI launch_task: Applying advanced options to builder: {:?}",
                 options
             );
+            // The account of each agent's launch (ACCP-AREQ2): an account pins
+            // it (`--account NAME`), a strategy other than the default names
+            // it (`--accounts-strategy NAME`), the default adds nothing.
+            builder = builder.agents(apply_account_choices(
+                launch_agents.clone(),
+                &options.account_choices,
+            ));
             // Convert string options to AgentOutputConfig
             let is_non_interactive_arena = card_arena_mode_enabled && options.arena_non_interactive;
             let output_config = ah_domain_types::AgentOutputConfig {
@@ -4110,6 +4124,17 @@ impl ViewModel {
         self.inbox_refetch_at = Some(self.inbox_clock.now());
     }
 
+    /// Read the account picker's items from `source` (ACCP-AREQ1).
+    pub fn set_account_picker_source(&mut self, source: AccountPickerSource) {
+        self.account_picker_source = Some(source);
+    }
+
+    /// The wall clock the picker states a reset against: tests install a
+    /// fixed one so a row reads the same on every run.
+    pub fn set_account_picker_clock(&mut self, clock: Arc<dyn WallClock>) {
+        self.account_picker_clock = clock;
+    }
+
     /// The clock the inbox's countdowns run on: tests install a manual one
     /// so a countdown renders the same on every run.
     pub fn set_inbox_clock(&mut self, clock: Arc<dyn crate::clock::Clock>) {
@@ -4571,6 +4596,12 @@ pub enum Msg {
     /// The server's inbox, read for the dashboard's order and chips
     /// (`specs/Inbox-Prioritization.md` § "TUI dashboard").
     InboxLoaded(Result<ah_rest_api_contract::InboxResponse, String>),
+    /// The account picker's items (`GET /api/v1/account-picker`), for the
+    /// request `generation`.
+    AccountPickerLoaded {
+        generation: u64,
+        result: Result<ah_rest_api_contract::AccountPickerItems, String>,
+    },
     /// A priority key's `PATCH /api/v1/sessions/{id}` completed.
     SessionPriorityChanged {
         session_id: String,
@@ -4663,6 +4694,14 @@ pub struct AdvancedLaunchOptions {
     pub notifications: bool,
     pub labels: Vec<(String, String)>,
     pub fleet: String,
+
+    /// The Account rows of the Agent Configuration section: one per agent of
+    /// the draft, filled in when the options are opened
+    /// ([`account_rows_for`]) and empty until then. Each carries the launch's
+    /// account choice for that agent (ACCP-AREQ2; Task-Entry-TUI-PRD.md section
+    /// 6.3.5), written into the entry's `settings` at launch
+    /// ([`apply_account_choices`]).
+    pub account_choices: Vec<AgentAccountChoice>,
 }
 
 impl Default for AdvancedLaunchOptions {
@@ -4702,6 +4741,7 @@ impl Default for AdvancedLaunchOptions {
             notifications: true,
             labels: vec![],
             fleet: "default".to_string(),
+            account_choices: vec![],
         }
     }
 }
@@ -4725,6 +4765,48 @@ impl AdvancedLaunchOptions {
                 .unwrap_or_else(|| "disable".to_string()),
             ..Self::default()
         }
+    }
+}
+
+/// Where the Account rows start in the advanced launch options' list: right
+/// after "Environment Variables", which ends the Agent Configuration section
+/// (the three extra rows of a "new" LLM provider shift it, as they shift the
+/// rows after it).
+pub fn launch_options_account_rows_start(config: &AdvancedLaunchOptions) -> usize {
+    const AFTER_ENVIRONMENT_VARIABLES: usize = 21;
+    const NEW_LLM_PROVIDER_ROWS: usize = 3;
+    if config.llm_provider == "new" {
+        AFTER_ENVIRONMENT_VARIABLES + NEW_LLM_PROVIDER_ROWS
+    } else {
+        AFTER_ENVIRONMENT_VARIABLES
+    }
+}
+
+/// The Account row at option index `index` of the list, if it is one.
+pub fn launch_option_account_row(config: &AdvancedLaunchOptions, index: usize) -> Option<usize> {
+    let start = launch_options_account_rows_start(config);
+    (start..start + config.account_choices.len())
+        .contains(&index)
+        .then(|| index - start)
+}
+
+/// What no match arm of the options' index table names: the index of an
+/// Account row, which is dispatched by [`launch_option_account_row`] instead.
+const ACCOUNT_ROW_INDEX: usize = usize::MAX;
+
+/// The index of the option at `index` of the list in the table the controls
+/// are dispatched by: the table counts the list without the Account rows, so
+/// a row after them shifts back by their number, and an Account row has no
+/// entry ([`ACCOUNT_ROW_INDEX`]).
+pub fn launch_option_base_index(config: &AdvancedLaunchOptions, index: usize) -> usize {
+    if launch_option_account_row(config, index).is_some() {
+        return ACCOUNT_ROW_INDEX;
+    }
+    let rows = config.account_choices.len();
+    if index >= launch_options_account_rows_start(config) + rows {
+        index - rows
+    } else {
+        index
     }
 }
 
@@ -4909,6 +4991,11 @@ pub struct ViewModel {
 
     // Escape handling state
     pub exit_confirmation_armed: bool,
+    /// The refusal of the last Scheduled Tasks action, relayed in the view
+    /// until the next action succeeds or the view reopens (for example the
+    /// server refusing to delete a practice-owned task, naming its
+    /// Extension and the option to change instead).
+    pub scheduled_tasks_notice: Option<String>,
     pub exit_requested: bool,
 
     // Mouse click timing state for multi-click detection
@@ -5068,6 +5155,17 @@ pub struct ViewModel {
     /// priority (Inbox-Prioritization M7). `None` keeps the dashboard's own
     /// order and shows no inbox chips.
     pub inbox_source: Option<crate::view_model::dashboard_inbox::InboxSource>,
+    /// Where the account picker reads its items (`GET /api/v1/account-picker`,
+    /// ACCP-AREQ1). `None`: the picker opens with an error in place of the
+    /// list, and the Account rows stay at the default strategy.
+    pub account_picker_source: Option<AccountPickerSource>,
+    /// The open account picker, drawn over the launch options that opened it.
+    pub account_picker: Option<AccountPickerState>,
+    /// Counts the picker's requests, so an answer to one the operator has
+    /// since closed is dropped.
+    account_picker_generation: u64,
+    /// The wall clock a reset is stated against.
+    account_picker_clock: Arc<dyn WallClock>,
     /// The last inbox the server sent.
     pub inbox: Option<crate::view_model::dashboard_inbox::DashboardInbox>,
     /// The clock the inbox's countdowns run on (a manual one in tests).
@@ -5254,6 +5352,7 @@ impl ViewModel {
     /// production callers refresh it via
     /// [`Self::set_scheduled_tasks_rows`] after each REST round-trip.
     pub fn open_scheduled_tasks(&mut self, rows: Vec<crate::scheduled_tasks::ScheduledTaskRow>) {
+        self.scheduled_tasks_notice = None;
         self.modal_state = ModalState::ScheduledTasks;
         self.active_modal = Some(ModalViewModel {
             title: "Scheduled Tasks".to_string(),
@@ -5339,6 +5438,24 @@ impl ViewModel {
         }
         let selected = self.scheduled_tasks_selected_row();
         Some(crate::scheduled_tasks::key_to_action(key, selected))
+    }
+
+    /// Record the outcome of a dispatched Scheduled Tasks action
+    /// ([`crate::scheduled_tasks::dispatch_action`]): a refusal is shown in
+    /// the view's footer, a success clears it. Answers whether the list
+    /// should be refreshed.
+    pub fn record_scheduled_task_outcome(&mut self, outcome: Result<bool, String>) -> bool {
+        self.needs_redraw = true;
+        match outcome {
+            Ok(refresh) => {
+                self.scheduled_tasks_notice = None;
+                refresh
+            }
+            Err(refusal) => {
+                self.scheduled_tasks_notice = Some(refusal);
+                false
+            }
+        }
     }
 
     /// Advance the Scheduled Tasks view's selection cursor by
@@ -5713,6 +5830,7 @@ impl ViewModel {
             error_message: None,
             cursor_style: crossterm::cursor::SetCursorStyle::SteadyBar,
             exit_confirmation_armed: false,
+            scheduled_tasks_notice: None,
             exit_requested: false,
 
             // Mouse click timing state for multi-click detection
@@ -5767,6 +5885,10 @@ impl ViewModel {
             account_limits_source: None,
             account_limits_page: None,
             inbox_source: None,
+            account_picker_source: None,
+            account_picker: None,
+            account_picker_generation: 0,
+            account_picker_clock: Arc::new(SystemWallClock),
             inbox: None,
             inbox_clock: Arc::new(crate::clock::SystemClock),
             inbox_fetch_in_flight: false,
@@ -5889,6 +6011,13 @@ impl ViewModel {
                 }
                 if self.dashboard_mouse_handoff_suspended
                     && !Self::mouse_action_allowed_when_suspended(&action)
+                {
+                    return Ok(());
+                }
+                // Over the open account picker only its rows take a click; the
+                // launch options beneath are out of reach until it closes.
+                if self.account_picker_open()
+                    && !matches!(action, MouseAction::ModalSelectOption(_))
                 {
                     return Ok(());
                 }
@@ -6033,6 +6162,9 @@ impl ViewModel {
                 {
                     self.needs_redraw = true;
                 }
+            }
+            Msg::AccountPickerLoaded { generation, result } => {
+                self.apply_account_picker_items(generation, result);
             }
             Msg::InboxLoaded(result) => {
                 self.inbox_fetch_in_flight = false;
@@ -6462,6 +6594,12 @@ impl ViewModel {
                     return handled;
                 }
 
+                // An Account row opens the account picker (no confirm step).
+                if let Some(row) = self.account_row_under_cursor() {
+                    self.open_account_picker(row);
+                    return true;
+                }
+
                 if let Some(modal) = self.active_modal.as_mut() {
                     match &mut modal.modal_type {
                         ModalType::LaunchOptions { view_model } => {
@@ -6473,7 +6611,11 @@ impl ViewModel {
                                     // Apply the selected value to the config.
                                     // Indices map to the flat list returned by
                                     // `get_renderable_options()` (including headers).
-                                    match popup.option_index {
+                                    let popup_base_index = launch_option_base_index(
+                                        &view_model.config,
+                                        popup.option_index,
+                                    );
+                                    match popup_base_index {
                                         1 => {
                                             view_model.config.sandbox_profile =
                                                 selected_value.clone()
@@ -6581,7 +6723,14 @@ impl ViewModel {
                                 // 26: Notifications (bool)
                                 // 27: Labels
                                 // 28: Fleet (enum)
-                                match view_model.selected_option_index {
+                                // The Account rows sit among these (after
+                                // Environment Variables); the indices below
+                                // are the list without them.
+                                let selected_base_index = launch_option_base_index(
+                                    &view_model.config,
+                                    view_model.selected_option_index,
+                                );
+                                match selected_base_index {
                                     // Boolean toggles
                                     6 => {
                                         view_model.config.allow_egress =
@@ -7205,6 +7354,15 @@ impl ViewModel {
         // AL43: the open limits page captures every key; `keys:open-account-limits`
         // opens it from any focus (its default, F7, types nothing in a draft).
         if self.handle_account_limits_key(&key) {
+            return true;
+        }
+        // The open account picker (over the launch options) takes every key:
+        // the picker's own (TPK-AREQ3), and nothing else reaches the dialog
+        // under it.
+        if self.account_picker_open() {
+            if let Some(input) = PickerInput::from_key_event(&key) {
+                self.handle_account_picker_input(input);
+            }
             return true;
         }
         if self.account_limits_available()
@@ -11664,6 +11822,172 @@ impl ViewModel {
         self.needs_redraw = true;
     }
 
+    /// Whether the account picker is open: it exists only over the launch
+    /// options that opened it, so a picker left behind by a modal that closed
+    /// another way (a click on the options' own buttons) is not open.
+    fn account_picker_open(&self) -> bool {
+        self.account_picker.is_some()
+            && self.modal_state == ModalState::LaunchOptions
+            && self
+                .active_modal
+                .as_ref()
+                .is_some_and(|modal| matches!(modal.modal_type, ModalType::LaunchOptions { .. }))
+    }
+
+    /// The Account row the launch options' cursor is on, when it is on one
+    /// and no enum popup or other control is in the way.
+    fn account_row_under_cursor(&self) -> Option<usize> {
+        let modal = self.active_modal.as_ref()?;
+        let ModalType::LaunchOptions { view_model } = &modal.modal_type else {
+            return None;
+        };
+        if view_model.inline_enum_popup.is_some()
+            || view_model.active_column != LaunchOptionsColumn::Options
+        {
+            return None;
+        }
+        launch_option_account_row(&view_model.config, view_model.selected_option_index)
+    }
+
+    /// Open the account picker for Account row `row` of the open launch
+    /// options (ACCP-AREQ2): the dialog appears at once in its loading state
+    /// and fills from `GET /api/v1/account-picker` when the answer arrives.
+    fn open_account_picker(&mut self, row: usize) {
+        let Some(modal) = self.active_modal.as_ref() else {
+            return;
+        };
+        let ModalType::LaunchOptions { view_model } = &modal.modal_type else {
+            return;
+        };
+        let Some(account_row) = view_model.config.account_choices.get(row) else {
+            return;
+        };
+        let draft_id = view_model.draft_id.clone();
+        let agent = account_row.agent;
+        // The repository whose LLM policy applies: the draft's, when the
+        // catalog knows its remote.
+        let repo = self.draft_cards.iter().find(|card| card.id == draft_id).and_then(|card| {
+            self.raw_repositories
+                .iter()
+                .find(|repo| {
+                    repo.id == card.repository
+                        || repo.path == card.repository
+                        || repo.name == card.repository
+                })
+                .map(|repo| repo.url.clone())
+                .filter(|url| !url.is_empty())
+        });
+
+        self.account_picker_generation += 1;
+        let generation = self.account_picker_generation;
+        let mut state = AccountPickerState::loading(draft_id, row, agent, generation);
+        self.needs_redraw = true;
+
+        let Some(source) = self.account_picker_source.clone() else {
+            state.picker.set_error("The account list is not available here.");
+            self.account_picker = Some(state);
+            return;
+        };
+        self.account_picker = Some(state);
+        // Without a runtime (synchronous test harnesses) nothing is read; the
+        // picker stays in its loading state.
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let agent_name = agent.cli_arg().to_string();
+        handle.spawn(async move {
+            let result = source.items(&agent_name, None, repo.as_deref()).await;
+            let _ = tx.send(Msg::AccountPickerLoaded { generation, result });
+        });
+    }
+
+    /// Fill the open account picker from the endpoint's answer, unless it is
+    /// for a request the operator has since closed.
+    fn apply_account_picker_items(
+        &mut self,
+        generation: u64,
+        result: Result<ah_rest_api_contract::AccountPickerItems, String>,
+    ) {
+        let now_ms = self.account_picker_clock.now_ms();
+        let current = self
+            .account_picker
+            .as_ref()
+            .and_then(|state| self.account_row_choice(state.row))
+            .map(|choice| item_id_of_choice(&choice));
+        let Some(state) = self.account_picker.as_mut().filter(|s| s.generation == generation)
+        else {
+            return;
+        };
+        match result {
+            Ok(items) => {
+                state.picker.set_items(account_picker_items(&items, now_ms));
+                // The row's present choice is where the highlight starts.
+                if let Some(id) = current {
+                    state.picker.highlight_id(&id);
+                }
+            }
+            Err(error) => state.picker.set_error(format!("Could not load accounts: {error}")),
+        }
+        self.needs_redraw = true;
+    }
+
+    /// What Account row `row` of the open launch options has chosen.
+    fn account_row_choice(&self, row: usize) -> Option<ah_domain_types::AccountChoice> {
+        let modal = self.active_modal.as_ref()?;
+        let ModalType::LaunchOptions { view_model } = &modal.modal_type else {
+            return None;
+        };
+        view_model.config.account_choices.get(row).map(|row| row.choice.clone())
+    }
+
+    /// Give `input` to the open account picker and act on what it did: a
+    /// chosen item becomes the row's choice and the picker closes; Esc closes
+    /// it with nothing changed; a disabled item chooses nothing and the dialog
+    /// stays open (TPK-AREQ4).
+    fn handle_account_picker_input(&mut self, input: PickerInput) -> bool {
+        let Some(state) = self.account_picker.as_mut() else {
+            return false;
+        };
+        let row = state.row;
+        let agent = state.agent;
+        match state.picker.handle(input) {
+            PickerOutcome::Chosen(id) => {
+                if let Some(choice) = choice_of_item_id(&id) {
+                    self.set_account_row_choice(row, agent, choice);
+                }
+                self.account_picker = None;
+            }
+            PickerOutcome::Closed => self.account_picker = None,
+            PickerOutcome::Updated
+            | PickerOutcome::Ignored
+            | PickerOutcome::Refused
+            | PickerOutcome::HeaderAction => {}
+        }
+        self.needs_redraw = true;
+        true
+    }
+
+    /// Record `choice` as Account row `row`'s, in the open launch options.
+    fn set_account_row_choice(
+        &mut self,
+        row: usize,
+        agent: AgentSoftware,
+        choice: ah_domain_types::AccountChoice,
+    ) {
+        let Some(modal) = self.active_modal.as_mut() else {
+            return;
+        };
+        let ModalType::LaunchOptions { view_model } = &mut modal.modal_type else {
+            return;
+        };
+        if let Some(account_row) =
+            view_model.config.account_choices.get_mut(row).filter(|r| r.agent == agent)
+        {
+            account_row.choice = choice;
+        }
+    }
+
     /// Open the advanced launch options modal for a draft task
     pub fn open_launch_options_modal(&mut self, draft_id: String) {
         trace!(
@@ -11682,6 +12006,12 @@ impl ViewModel {
             .find(|card| card.id == draft_id)
             .and_then(|card| card.advanced_options.clone())
             .unwrap_or_else(|| AdvancedLaunchOptions::from_settings(&self.settings));
+        // One Account row per agent of the draft, keeping what each chose.
+        let mut config = config;
+        if let Some(card) = self.draft_cards.iter().find(|card| card.id == draft_id) {
+            config.account_choices =
+                account_rows_for(&card.selected_agents, &config.account_choices);
+        }
 
         let modal = ModalViewModel {
             title: "Advanced Launch Options".to_string(),
@@ -11708,6 +12038,8 @@ impl ViewModel {
 
     /// Close the current modal
     pub fn close_modal(&mut self, save_changes: bool) {
+        // The account picker lives over the launch options, never past them.
+        self.account_picker = None;
         // For Launch Options modal, save or restore the config based on save_changes flag
         if let Some(modal) = &self.active_modal {
             if let ModalType::LaunchOptions { view_model } = &modal.modal_type {

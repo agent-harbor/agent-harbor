@@ -219,7 +219,7 @@ struct RenderableOption<'a> {
 }
 
 #[allow(clippy::vec_init_then_push)]
-fn get_renderable_options<'a>(config: &AdvancedLaunchOptions) -> Vec<RenderableOption<'a>> {
+fn get_renderable_options(config: &AdvancedLaunchOptions) -> Vec<RenderableOption<'_>> {
     let mut options = Vec::new();
 
     // Sandbox & Environment
@@ -405,6 +405,18 @@ fn get_renderable_options<'a>(config: &AdvancedLaunchOptions) -> Vec<RenderableO
         is_header: false,
         indent: 1,
     });
+    // One Account row per agent of the draft, opening the account picker
+    // (ACCP-AREQ2; Task-Entry-TUI-PRD.md section 6.3.5). They end the Agent
+    // Configuration section, where
+    // `launch_options_account_rows_start` says they are.
+    for row in &config.account_choices {
+        options.push(RenderableOption {
+            label: &row.label,
+            value: row.display(),
+            is_header: false,
+            indent: 1,
+        });
+    }
 
     // Task Management
     options.push(RenderableOption {
@@ -789,6 +801,54 @@ fn render_actions_column(
                     frame.render_widget(Paragraph::new(line), row_area);
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::view_model::account_picker::AgentAccountChoice;
+    use crate::view_model::agents_selector_model::launch_options_account_rows_start;
+    use ah_domain_types::{AccountChoice, AgentSoftware};
+
+    /// The model dispatches the Account rows by the index
+    /// `launch_options_account_rows_start` names; the list draws them there, with
+    /// and without the extra rows of a "new" LLM provider.
+    #[test]
+    fn account_rows_are_drawn_where_the_model_dispatches_them() {
+        for llm_provider in ["", "new"] {
+            let config = AdvancedLaunchOptions {
+                llm_provider: llm_provider.to_string(),
+                account_choices: vec![
+                    AgentAccountChoice {
+                        agent: AgentSoftware::Claude,
+                        label: "Account (claude)".to_string(),
+                        choice: AccountChoice::default(),
+                    },
+                    AgentAccountChoice {
+                        agent: AgentSoftware::Codex,
+                        label: "Account (codex)".to_string(),
+                        choice: AccountChoice::Account("work".to_string()),
+                    },
+                ],
+                ..AdvancedLaunchOptions::default()
+            };
+            let options = get_renderable_options(&config);
+            let start = launch_options_account_rows_start(&config);
+            assert_eq!(
+                options[start - 1].label,
+                "Environment Variables",
+                "{llm_provider:?}"
+            );
+            assert_eq!(options[start].label, "Account (claude)");
+            assert_eq!(options[start].value, "Auto \u{b7} balanced");
+            assert_eq!(options[start + 1].label, "Account (codex)");
+            assert_eq!(options[start + 1].value, "work");
+            assert!(
+                options[start + 2].is_header,
+                "Task Management follows the rows"
+            );
         }
     }
 }

@@ -758,11 +758,18 @@ fn background_job_annotation(sandbox: bool, no_record: bool) {
 }
 
 /// A session that dies at a provider usage limit says so in its
-/// `session.finished` summary — the limit and its reset time, not only "failed
-/// after 1h32m" — and in its report.
+/// `session.finished` summary — the limit and its reset time, not only
+/// "interrupted after 1h32m" — and in its report. The recorder sees only the
+/// agent's non-zero exit code, which nobody's stop explains, so the execution
+/// ends `interrupted` (`specs/Session-Activity-States.md` § How an execution
+/// ends, decision 2); the parent is told so, that it can be resumed, and the
+/// cause (decision 3, NI-M7 (3)).
+///
+/// @spec specs/Sub-Session-Reporting.md
+/// @spec specs/Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12
 #[test]
 #[serial_test::parallel(env)]
-fn a_usage_limit_failure_names_its_cause_in_session_finished() {
+fn a_usage_limit_exit_names_its_cause_in_session_finished() {
     let harness = Harness::new("usage-limit-cause");
     harness.fake_agent(
         "codex",
@@ -770,12 +777,18 @@ fn a_usage_limit_failure_names_its_cause_in_session_finished() {
     );
     let id = harness.launch("codex", &["--non-interactive"], Some("parent-session-1"));
     let stored = harness.settled(&id);
-    assert_eq!(stored["outcome"], "failed", "{stored}");
+    assert_eq!(stored["outcome"], "interrupted", "{stored}");
     let expected = format!("usage limit reached: {CODEX_USAGE_LIMIT}");
     assert_eq!(
         stored["failure"].as_str(),
         Some(expected.as_str()),
         "{stored}"
+    );
+    assert!(
+        stored["failure"]
+            .as_str()
+            .is_some_and(|failure| failure.contains("try again at Oct 18th, 2026 6:58 AM")),
+        "the report names the cause and its reset time: {stored}"
     );
     harness.finish_parent();
     let events = harness.run(&["agent", "monitor", "--session", "parent-session-1"]);
@@ -784,9 +797,21 @@ fn a_usage_limit_failure_names_its_cause_in_session_finished() {
         .find(|line| line.contains("session.finished"))
         .unwrap_or_else(|| panic!("no session.finished: {events}"));
     assert!(
+        finished.contains(&format!("{id} interrupted")),
+        "session.finished reports the run interrupted: {finished}"
+    );
+    assert!(
         finished.contains("try again at Oct 18th, 2026 6:58 AM"),
         "session.finished names the cause and its reset time: {finished}"
     );
+    assert!(
+        finished.contains(&format!("ah session resume {id}")),
+        "session.finished says the session can be resumed: {finished}"
+    );
+    let event: serde_json::Value = serde_json::from_str(finished)
+        .unwrap_or_else(|error| panic!("session.finished is not JSON ({error}): {finished}"));
+    assert_eq!(event["status"], "interrupted", "{finished}");
+    assert_eq!(event["resumable"], true, "{finished}");
 }
 
 /// The `outcome:` line reaches `session.finished`'s summary and

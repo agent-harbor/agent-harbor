@@ -3299,7 +3299,10 @@ pub struct SessionActivity {
     /// Last three public events, oldest first, for initial activity rendering.
     #[serde(default)]
     pub recent_events: Vec<serde_json::Value>,
-    /// Provider or execution error for a failed session.
+    /// Provider or execution error for a `failed` session, or the first error
+    /// an `interrupted` session's execution recorded, such as
+    /// `agent exited with status N` for an agent that crashed (exited with a
+    /// non-zero code nobody's stop explains). Absent for every other status.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_reason: Option<String>,
     /// The `outcome:` the session's own report states — `done`, `partial`,
@@ -3548,6 +3551,9 @@ pub enum InboxItemKind {
     PermissionGate,
     /// The agent waits on a login.
     LoginRequest,
+    /// The agent waits on a person's approval of an irreversible outward
+    /// step it prepared (`specs/Interactive-Login-Requests.md` APR-AREQ1).
+    ApprovalRequest,
     /// The agent asked for feedback and keeps working.
     AsyncFeedback,
 }
@@ -6424,6 +6430,45 @@ pub struct SessionProxyRateLimitAbsorbedEvent {
     pub timestamp: u64,
 }
 
+/// Spend circuit-breaker: a limit of the session's hierarchy reached its soft
+/// threshold for the first time in its window
+/// (`specs/Spend-Circuit-Breakers.md` §"Boundary 1", item 3). Emitted once per
+/// crossing.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionSpendWarningEvent {
+    /// The scope the limit belongs to: `branch`, `campaign`, `role:<id>`,
+    /// `department:<id>` or `org`. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub scope: Vec<u8>,
+    /// The window: `per_branch`, `per_campaign`, `daily`, `weekly` or `monthly`.
+    /// UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub window: Vec<u8>,
+    /// The unit that crossed: `usd` or `tokens`. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub unit: Vec<u8>,
+    /// The cap: microdollars for `usd`, tokens for `tokens`.
+    pub limit: u64,
+    /// The spend in the window, in the same unit.
+    pub spent: u64,
+    /// The soft threshold that was crossed, 0-100.
+    pub soft_warn_percent: u8,
+    /// Unix timestamp.
+    pub timestamp: u64,
+}
+
 /// Objective event: the long-horizon loop driver respawned a fresh dispatcher
 /// session to continue a campaign that would otherwise have ended (the "outer
 /// restart loop", see `specs/Long-Horizon-Task-Execution.md`).
@@ -6785,6 +6830,48 @@ pub struct SessionLoginRequiredEvent {
     pub timestamp: u64,
 }
 
+/// Session-lifecycle event: the session parked because an **irreversible
+/// outward step** it prepared waits on a person's approval
+/// (`specs/Interactive-Login-Requests.md` § Approval requests, APR-AREQ1).
+///
+/// The sibling of [`SessionLoginRequiredEvent`] and handled the same way: it is
+/// emitted **alongside** [`SessionEvent::SessionAwaitingInput`] (see
+/// [`crate::SessionEvent::approval_required`]) and released **only** by
+/// delivering the decision through `Session::deliver` (which emits
+/// `SessionResumed{deliverer = system}`). The inbox card keys off it,
+/// correlated to the approval request by `request`.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionApprovalRequiredEvent {
+    /// The approval request id that opened the wait; correlates with the
+    /// [`SessionAwaitingInputEvent::request`] emitted for the same park.
+    /// UTF-8 encoded for SSZ compatibility.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub request: Vec<u8>,
+    /// The Organizational-Context category a decider must hold
+    /// (`publication.approve`, `spend.approve`, `legal.approve`). UTF-8
+    /// encoded.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub category: Vec<u8>,
+    /// One line saying what will happen if the step is approved. UTF-8
+    /// encoded.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub summary: Vec<u8>,
+    /// Unix timestamp.
+    pub timestamp: u64,
+}
+
 /// SSZ has no signed integer type, so a signed field is carried as the
 /// two's-complement bit pattern of a fixed 8-byte `u64` (the same width and
 /// layout as the `u64` fields beside it). JSON keeps the natural signed
@@ -7065,6 +7152,62 @@ pub struct SessionGitCommitPatchIdEvent {
     pub timestamp: u64,
 }
 
+/// Badge attribution: the private digest of the message of a commit that a
+/// [`SessionGitCommitAttributedEvent`] attributed, carried by
+/// [`SessionEvent::SessionGitCommitMessageDigest`].
+///
+/// Emitted right after the commit event it refines (and after its
+/// [`SessionGitCommitPatchIdEvent`], when the commit has one), for every
+/// commit whose message is not empty. The per-user ledger uses it to count
+/// once a commit it cannot match by patch id — one recorded before patch ids
+/// existed, a merge, an empty commit — when another form of the same commit
+/// carrying the same message was recorded close in time
+/// (`specs/Public-Telemetry-Badges.md` § "Commit & PR Deduplication
+/// Ledger"). The message itself never leaves the executor; the digest is
+/// private like the fingerprints, because a short or common message can be
+/// confirmed by hashing a guess. A reader that does not know this event
+/// still counts the commit, without that deduplication.
+//
+// A variant of its own for the reason `SessionGitCommitPatchIdEvent` is one:
+// the commit event keeps the layout the previous fleet pin decodes
+// (specs/Live-Upgrades.md LU-AREQ7).
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionGitCommitMessageDigestEvent {
+    /// The session of the commit event this refines. UTF-8 encoded.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub session_id: Vec<u8>,
+    /// The commit event's `repo_fingerprint`.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub repo_fingerprint: Vec<u8>,
+    /// The commit event's `commit_sha`.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub commit_sha: Vec<u8>,
+    /// 64 lowercase hex chars:
+    /// `SHA256("ah-badge-msg-v1:" || canonical message)`, where the canonical
+    /// message is the commit's subject and body with line endings, trailing
+    /// whitespace and surrounding blank lines normalized
+    /// (`ah_badge_attribution::identity::canonical_commit_message`).
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub message_digest_sha256: Vec<u8>,
+    /// The commit event's `timestamp`.
+    pub timestamp: u64,
+}
+
 /// Badge attribution: a pull/merge request a session created, updated or
 /// merged through the forge CLI (`gh pr …`, `glab mr …`).
 #[derive(
@@ -7274,6 +7417,9 @@ pub enum SessionEvent {
     /// Objective: the proxy absorbed a 429/529 throttle transparently
     /// (Prevented-Halts source).
     ProxyRateLimitAbsorbed(SessionProxyRateLimitAbsorbedEvent),
+    /// Spend circuit-breaker: a limit reached its soft threshold for the first
+    /// time in its window (`specs/Spend-Circuit-Breakers.md` §"Boundary 1").
+    SpendWarning(SessionSpendWarningEvent),
     /// Objective: the loop driver respawned a fresh dispatcher to continue a
     /// campaign (Prevented-Halts source).
     DispatcherRestarted(SessionDispatcherRestartedEvent),
@@ -7392,6 +7538,19 @@ pub enum SessionEvent {
     /// ([`UsageTimingFold`]). Appended last so every earlier SSZ union index
     /// is unchanged.
     LlmUsageTiming(SessionLlmUsageTimingEvent),
+    /// Session-lifecycle: the session parked because an **irreversible outward
+    /// step** it prepared waits on a person's approval, awaiting the decision
+    /// via `Session::deliver`. Emitted alongside `SessionAwaitingInput`,
+    /// mirroring `LoginRequired`. Appended last so every earlier SSZ union
+    /// index is unchanged. See `specs/Interactive-Login-Requests.md`
+    /// § Approval requests.
+    ApprovalRequired(SessionApprovalRequiredEvent),
+    /// Badge attribution: the private message digest of the commit the
+    /// preceding `SessionGitCommitAttributed` named
+    /// (`specs/Public-Telemetry-Badges.md`). Appended last so every earlier
+    /// SSZ union index is unchanged; a reader that does not know it drops it
+    /// and keeps the commit.
+    SessionGitCommitMessageDigest(SessionGitCommitMessageDigestEvent),
 }
 
 /// See [`SessionEvent::LlmUsageTiming`].
@@ -7579,6 +7738,7 @@ impl SessionEvent {
             SessionEvent::SessionEnded(event) => event.timestamp,
             SessionEvent::ProxyCredentialRotated(event) => event.timestamp,
             SessionEvent::ProxyRateLimitAbsorbed(event) => event.timestamp,
+            SessionEvent::SpendWarning(event) => event.timestamp,
             SessionEvent::DispatcherRestarted(event) => event.timestamp,
             SessionEvent::AntiHaltingResumeConfirmed(event) => event.timestamp,
             SessionEvent::SessionLeadershipMigrated(event) => event.timestamp,
@@ -7586,6 +7746,7 @@ impl SessionEvent {
             SessionEvent::Participant(event) => event.timestamp,
             SessionEvent::ContextInjection(event) => event.timestamp,
             SessionEvent::LoginRequired(event) => event.timestamp,
+            SessionEvent::ApprovalRequired(event) => event.timestamp,
             SessionEvent::LinkSpans(event) => event.timestamp,
             SessionEvent::SessionWaitingForRateLimitReset(event) => event.timestamp,
             SessionEvent::SessionRateLimitWaitCompleted(event) => event.timestamp,
@@ -7606,6 +7767,7 @@ impl SessionEvent {
             SessionEvent::LlmUsage(event) => event.timestamp,
             SessionEvent::AgentSessionReport(event) => event.timestamp / 1000,
             SessionEvent::LlmUsageTiming(event) => event.timestamp,
+            SessionEvent::SessionGitCommitMessageDigest(event) => event.timestamp,
         }
     }
 
@@ -8564,6 +8726,26 @@ impl SessionEvent {
             request: request.into().into_bytes(),
             provider: provider.into().into_bytes(),
             surface: surface.into().into_bytes(),
+            timestamp,
+        })
+    }
+
+    /// Create an `ApprovalRequired` lifecycle event: the session parked
+    /// because the step summarized by `summary` waits on a person holding
+    /// `category`, correlated with the `request` (the approval request id,
+    /// the same id carried by the `SessionAwaitingInput` emitted for the same
+    /// park). Mirrors [`Self::login_required`]. See
+    /// `specs/Interactive-Login-Requests.md` § Approval requests.
+    pub fn approval_required(
+        request: impl Into<String>,
+        category: impl Into<String>,
+        summary: impl Into<String>,
+        timestamp: u64,
+    ) -> Self {
+        Self::ApprovalRequired(SessionApprovalRequiredEvent {
+            request: request.into().into_bytes(),
+            category: category.into().into_bytes(),
+            summary: summary.into().into_bytes(),
             timestamp,
         })
     }

@@ -1,4 +1,4 @@
-# UX-hunt queue: hand-off (2026-11-08, updated 2026-11-10 twice and 2026-11-12)
+# UX-hunt queue: hand-off (2026-11-08, updated 2026-11-10 twice, 2026-11-12, 2026-11-13 and 2026-11-14 twice)
 
 State of the UX-hunt queue when its session stopped at its context limit,
 for the session that picks it up. Each item is an open issue under
@@ -127,7 +127,6 @@ restores it into the last column.
 - `issues/2026-11-09-snapshot-indicator-tests-for-codex-tui-cursor-tui-and-goose-record-no-snapshots-on-unchanged-code.org`.
 - `issues/2026-11-08-llm-api-proxy-commands-other-than-the-terminal-sharing-launch-log-to-their-own-stdout.org`.
   The ANSI codes in file logs stay as they are, by decision.
-- `issues/2026-11-08-on-macos-the-capture-wrapper-does-not-pass-stop-signals-on-to-the-agent.org`.
 - `issues/2026-10-21-on-macos-a-stop-signal-to-ah-agent-start-does-not-reach-the-agent.org`.
   Now narrowed to `ah agent start`.
 
@@ -315,3 +314,201 @@ Files\Agent Harbor\Agent Harbor.exe`, and the code looks for
 - **`fleet-campaign send` to agent-upgrades failed all session** with "a
   dialog or menu is open on agent-upgrades"; reports were left in the
   session's own pane.
+
+Eighth session (ux-hunt9, on m1, 2026-11-12 to 2026-11-13):
+
+| Item                                                                                            | Commits on `agents`                         |
+| ----------------------------------------------------------------------------------------------- | ------------------------------------------- |
+| #686: `ah ask` finds `Agent Harbor.app` / `Agent Harbor\Agent Harbor.exe` (product name pinned) | 42fb9c3076 (fix), f55fd1ac6a (docs)         |
+| ah-agents failed clippy on macOS (`unused_mut` off Linux), refusing every macOS push            | 5a3067785f                                  |
+| macOS capture wrapper passes stops on; `forward_signals` ported to macOS (watchdog)             | 346db36834 (fix), 52e7e5ef88 (issue closed) |
+| Darwin's siginfo for a tty Ctrl-C and hangup measured (2026-10-24 issue)                        | 7b70acaf96                                  |
+
+- **#686** is commented on GitHub, not closed (the manager decides when).
+  Once a deployed pin carries 42fb9c3076, the `~/Applications/AgentHarbor.app`
+  trampoline in m4's dotfiles (`ai-agents.nix`) can go.
+- **Next: the 2026-10-21 issue (`ah agent start` on macOS).** Its code is
+  written but not committed or compiled (m1 cannot build `ah-cli`, below).
+  It is the patch `~/ah-cli-stops.patch` on m1 (sha256 `498cd746…`), made
+  against 346db36834 (`git apply` it there). The change:
+  - captures `AH_TREE_SIGNAL_SENDER` before the env scrub
+    (`launch_tree_signal_sender`);
+  - names it to the capture wrapper only
+    (`name_tree_signal_sender_to_capture_wrapper`);
+  - runs both stand-in sites on macOS through `run_as_stand_in_under`;
+  - makes `launch_wait.rs` read the sender through the same accessor. Before,
+    it read it after the scrub, so it never saw it.
+
+  Tests: two unit tests in `start_tests.rs`, and
+  `crates/ah-cli/tests/agent_start_stops.rs`. That file drives an interactive
+  `ah agent start` with capture forced on: a SIGTERM to `ah` reaches the
+  agent once, and a SIGKILL takes the wrapper and the agent. It needs `just
+test-rust-package ah-cli -E 'binary(agent_start_stops) |
+test(tree_signal_sender)'`: the full recipe, since the test needs
+  `llm-api-proxy` and the shim next to `ah`. Nobody has run it yet. The
+  interactive launch with stdin null is an assumption to confirm. Then a red
+  run on the old code, a review, and closing the 2026-10-21 issue. Until it
+  lands, `specs/LLM-Request-Capture.md` already says "On Linux and macOS each
+  of them" for `ah agent start` too.
+
+- **m1 cannot build `ah-cli`** within a 15 GB target: `cargo check -p
+ah-cli --tests` alone passed 15.9 GB. Build it on a Linux host or a Mac
+  with room. `llm-api-proxy` and `ah-proc-contain` fit (about 14 GB with
+  both).
+- **Darwin signal facts** (measured, recorded in the 2026-10-24 issue):
+  - a `kill(2)`, a tty Ctrl-C and a tty hangup all arrive with `si_code`
+    0 and `si_pid` set;
+  - a hangup goes to the session leader alone while it lives.
+
+  So on macOS only the supervisor's stop can be told apart, by its pid.
+  `kill -INT <launcher pid>` with the command in the launcher's group is
+  read as a Ctrl-C and not passed on (spec'd trade-off).
+
+- **The watchdog's known limits** (reviewer, not fixed):
+  - it holds copies of the launcher's file descriptors until the command
+    exits. Closing them all risks EXC_GUARD on macOS;
+  - the handshake's `pre_exec` stays on the caller's `Command`, so do not
+    re-spawn one;
+  - some test doc comments in `terminal_reservation.rs` still describe
+    Linux's SIGINT forwarding.
+- **Pushing from a macOS host:**
+  - the dev shell's repro 0.2.17 refuses a divergent record store after
+    the long clippy (issue db2b65744f). Push with the workaround in that
+    issue: reset `.repro/records` `--keep` to `origin/latest` when its
+    local-only commits are only this workspace's own lock records, then
+    `repro ws lock`, then push. The scratchpad script did that in a loop;
+  - a new `repro branch` workspace has no git hooks and no `.repro/records`.
+    Run `nix develop -c bash scripts/install-git-hooks.sh`, `repro hooks
+ensure --vcs`, and clone the record store;
+  - `repro branch --unstable` fails in `~/ah/dev` on m1: the shared clones
+    cache has stale commit-graphs for third-party codex, goose and cline,
+    and the cline checkout's remote is named `cline`. Use `repro branch
+<path> --unpublished=declared` from HEAD instead.
+
+Ninth session (ux-hunt10, on m1, 2026-11-13):
+
+| Item                                                                                     | Commits on `agents`                         |
+| ---------------------------------------------------------------------------------------- | ------------------------------------------- |
+| 2026-10-21: `ah agent start` passes stops on on macOS; supervisor pid survives the scrub | eb4e391ce9 (fix), abb555716c (issue closed) |
+
+- **The fix** is ux-hunt9's patch, rebased, with rustfmt and two comment
+  fixes from its reviewer. `tests/agent_start_stops.rs` failed on the old
+  code (the agent got no SIGTERM; the wrapper outlived a SIGKILLed `ah`)
+  and passes with the fix. Its interactive launch with stdin null works:
+  the agent runs behind `llm-api-proxy`, not the stdin wrapper.
+- **Left open**, recorded in the 2026-10-24 `si_code` issue: the
+  adopted-row wait's read of the supervisor's pid has no test, because the
+  macOS signal-origin reading never consults the sender while that issue
+  stands.
+- **Building `ah-cli` on m1 does fit**, if the build is narrow. The target dir is
+  `~/.cache/ah/cargo-target/<hash>`, not `./target`. `just
+test-rust-package` builds the workspace and all ~400 ah-cli test
+  binaries, so instead run `cargo build -p ah-cli --bin ah -p llm-api-proxy
+--bin llm-api-proxy`, then a separate `cargo build -p
+ah-command-trace-shim` (a `--bin` filter drops the shim's cdylib), then
+  `just test-rust-package-focused ah-cli --lib --test <name> -E ...`.
+  That build adds about 8 GB. `ah-cli` clippy `--all-targets` takes the
+  target to about 24 GB; shrink it afterwards with
+  `scripts/prune-cargo-target-units.sh --target=<dir> --cap=12G
+--min-age-minutes=30`.
+- **The push** caught up by merge, as the db2b65744f issue advises, and the
+  record-store race did not occur.
+- **Then, on the manager's order (2026-11-14):**
+  - **Snapshot-indicator issue closed:** b6c123e42e.
+  - **PTY-gate issue closed:** 28c4f2aca4. It was already fixed by
+    8e58d63d66, which left the issue file behind.
+  - **Orphan-at-pid-1, fixed at the root:** a587f079bf (spec), c59aa508ce
+    (fix), 91a45bbed0 (close). The tag sweep itself looked only at pid 1's
+    children, so under any child subreaper (`systemd --user`, a container
+    init) it never found an orphan. It now takes every same-user process
+    whose environment names the session and whose parent's does not.
+  - **The orphan fix's safeguards:** the scan stops with the sweep's budget,
+    because an unbounded scan of every process's environment measured up
+    to 5 s against the 250 ms startup budget. A sweep whose lease was
+    rewritten mid-scan (a resume) signals nothing. These came from
+    measuring and from the reviewer.
+- **Linux red runs from m1:** use nixos-ci-bare-001 (the manager's choice,
+  not home-pc). Put a fresh `repro branch <path> --unstable
+--projects=agent-harbor` workspace in `~/ah/fixes/`, `git apply` the
+  diff there, and run under `systemd-run --user --wait --pipe` for the
+  subreaper case. Remove the workspace and its
+  `~/.cache/ah/cargo-target/<hash>` (named in its `.ah-checkout`)
+  afterwards.
+- **Pushing from m1 needs 42 GiB free** (the cargo disk guard), and a
+  clippy commit hook leaves the target at over 20 GB. Prune with
+  `--cap=18G --min-age-minutes=0`, which removes least-recently-used
+  units first.
+- **`--account` label issue (2026-11-14, filed by mgr-fork-poc), fixed:**
+  141650eed3, pushed as e7138669cd. A label `<agent>:<name>` (what
+  `ah accounts list` prints) now names exactly that agent's account in
+  every path:
+  - the launchers check it and keep it, and send only the bare name to a
+    capture session;
+  - `ah agent start` narrows the lookup to it;
+  - placed sessions check it and project that account;
+  - `ah review` checks it in `resolve()`, before the detach decision.
+
+  Another agent's label is refused before any side effect, saying why. The
+  hub's capture-session refusal now carries its reason, cleaned of control characters. It took
+  three reviewer passes, each of which found real gaps. Red and green ran on
+  m1 and on nixos-ci-bare-001 (the Linux e2e in `remote_llm_proxy_e2e`).
+
+  Left open, pre-existing: `ah review`'s policy check matches names only, so
+  a permitted account named by its alias is refused.
+
+- **m1 moved to pin 21 (repro 0.2.24)** while that fix was in flight. This
+  checkout's git hooks had been written by repro 0.2.19, so every pre-push
+  was refused as a contract mismatch, even inside `nix develop`. `repro
+hooks ensure --vcs <checkout>` re-anchored them; any other m1 checkout
+  made before the switch needs the same.
+- **A fresh `repro branch` workspace on nixos-ci-bare-001 has no `platform`
+  submodule.** Run `git submodule update --init platform` before building,
+  or cargo fails to load the workspace manifests.
+- **The queue's state.** The manager's next order is a macOS UX hunt on pin
+  21 (m1 is switched):
+  - launch each agent through `ai --ah-lite` (claude, codex, agy, cursor,
+    grok, opencode);
+  - use the Electron app's inbox Prev/Next and the status row;
+  - file each rough edge as an issue, then fix them in queue order.
+
+  It has not started; ux-hunt10 stopped at its context limit after the
+  `--account` push. g37 stays parked.
+
+Tenth session (ux-hunt11, on m1, pin 21, 2026-11-14): the macOS UX hunt
+
+| Item                                                                                    | Commits on `agents`                                  |
+| --------------------------------------------------------------------------------------- | ---------------------------------------------------- |
+| the sessions sidebar's stale note quotes a 5xx's problem `detail` ("The server says: ") | 48aca0948d (fix), issue closed in 070fdf4c99's range |
+| the dashboard paints its shell while the task list loads (Suspense + lazy accessors)    | 4f042b9399 (fix), issue closed after it              |
+
+- **Hunt results.** `ai --ah-lite` launched claude, codex, agy, grok and
+  opencode and each ran a task. `ai` has **no cursor launcher** ("Unknown
+  agent: cursor", its list is agy amp claude codex gemini grok muse
+  opencode) although `ah cursor` exists; it lives in `~/dotfiles/bin/ai`,
+  so it is for the dotfiles owner. `ah cursor` stops at "Press any key to
+  log in..." on m1 (not logged in; left alone).
+- **Filed, not fixed.**
+  - `issues/2026-11-14-get-api-v1-tasks-projects-every-task-before-it-takes-the-page.org`:
+    `GET /api/v1/tasks?limit=50` took 5 to 9 s (sessions: 69 ms) because
+    `list_tasks` projects the whole tenant history before `offset`/`limit`.
+    Measure first. It is the cause of the slow dashboard.
+  - Addendum to `2026-11-13-most-short-remote-proxy-launches-...`: a long
+    interactive remote-relay claude session (7 min, ~20 requests) also has
+    no `llm_usage` event, and the status row stays `$0.00` / `0% ctx` on
+    every agent. The row cannot tell "silent source" from zero.
+- **Not done.** The Electron app's inbox Prev/Next was not driven (only the
+  WebUI's, which has the same buttons; Next opened a task page). Cards on the
+  dashboard all read "ah claude: claude session", so sessions of one agent
+  are indistinguishable there (not filed).
+- **The WebUI chat-history routes return 503 on m1**: the macOS Keychain has
+  not been asked to approve this ah build (`ah chat-history status` in a
+  terminal, "Always Allow"). That is the operator's step; I did not run it.
+- **How to run WebUI unit tests here:** `yarn install --immutable` once
+  (30 s, inside `nix develop`), `just webui-build-libs`, then
+  `nix develop -c bash -c "cd webui/app && yarn vitest run <file>"`. macOS
+  `sed -i` needs `''`; use the Edit tool. `local-mode-shell.test.tsx` fails
+  on unchanged code.
+- **Pushes** went through `$TMPDIR/push.sh` (fetch, merge, platform
+  submodule update, push, retry) under `nix develop`; no record-store trouble
+  this time. The tmux session I used is gone.
+- **Next:** the tasks-listing issue, then the usage-feed gap; g37 stays parked.

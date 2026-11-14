@@ -190,6 +190,7 @@ pub fn parse_layer(content: &str, scope: crate::Scope) -> Result<Layer, Vec<crat
 
     let mut faults = retired_key_faults(&json);
     faults.extend(reserved_extension_name_faults(&json));
+    faults.extend(status_bar_template_faults(&json));
     faults.extend(schema_faults(&json));
     if !faults.is_empty() {
         return Err(faults);
@@ -257,6 +258,18 @@ fn collect_leaf_paths(value: &J, prefix: String, out: &mut Vec<String>) {
 /// that does not say why, or configure nothing at all.
 pub fn reserved_extension_name_faults(json: &J) -> Vec<crate::LayerFault> {
     ah_config_types::extensions::reserved_name_faults(json)
+        .into_iter()
+        .map(|(key, problem)| crate::LayerFault::Key { key, problem })
+        .collect()
+}
+
+/// Faults for the status row's templates and drop order
+/// (`ah_config_types::status_bar_template::layer_faults`,
+/// `specs/Session-Viewer-Status-Bar.md` SVSB-AREQ8): a template naming an
+/// unknown widget, a second `{spacer}` or text outside braces is a
+/// configuration error the layer's warning names, with its file.
+pub fn status_bar_template_faults(json: &J) -> Vec<crate::LayerFault> {
+    ah_config_types::status_bar_template::layer_faults(json)
         .into_iter()
         .map(|(key, problem)| crate::LayerFault::Key { key, problem })
         .collect()

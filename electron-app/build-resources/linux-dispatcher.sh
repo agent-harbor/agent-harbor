@@ -18,9 +18,24 @@ self=$(readlink -f -- "$0") || exit 1
 here=$(dirname -- "$self") || exit 1
 if [ "${1-}" = --background-process ]; then
   shift
-  # Only the login start needs it (fact A13); the app the Background Process
-  # opens must not inherit it.
-  unset APPIMAGELAUNCHER_DISABLE
+  # Only the login start needs these: APPIMAGELAUNCHER_DISABLE keeps
+  # AppImageLauncher's dialog away (fact A13) and APPIMAGE_SILENT_INSTALL
+  # AppRun's licence dialog (fact A15). The app the Background Process opens
+  # must not inherit them, so it runs AppRun's licence check like every other
+  # start. APPIMAGE_EXTRACT_AND_RUN and NO_CLEANUP stay (rule 6): that app
+  # extracts too, and must not remove a directory another start runs from.
+  unset APPIMAGELAUNCHER_DISABLE APPIMAGE_SILENT_INSTALL
+  # Rule 6: the runtime extracted the image under a private TMPDIR; the
+  # Background Process and the programs it starts get back the TMPDIR they
+  # would have had. An empty value means there was none.
+  if [ -n "${AH_BACKGROUND_OUTER_TMPDIR+set}" ]; then
+    if [ -n "$AH_BACKGROUND_OUTER_TMPDIR" ]; then
+      export TMPDIR="$AH_BACKGROUND_OUTER_TMPDIR"
+    else
+      unset TMPDIR
+    fi
+    unset AH_BACKGROUND_OUTER_TMPDIR
+  fi
   if [ -n "${APPIMAGE-}" ]; then
     export AH_BACKGROUND_APP_BIN="$APPIMAGE"
   fi

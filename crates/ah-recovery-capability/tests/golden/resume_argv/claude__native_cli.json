@@ -176,7 +176,7 @@
   },
   "key": "claude/native_cli@2.1.312..=2.1.312",
   "program": "claude",
-  "revision_id": "claude/native_cli@2.1.312..=2.1.312#r1+sha256:f78a429162cf29a18c9ab24c2125dc8f810df2e4adceed5a913ee262cb15c581",
+  "revision_id": "claude/native_cli@2.1.312..=2.1.312#r3+sha256:370d112fb4c9a41f497ce511e1e6b811df8232c8acafbf55ad84228fbf721e78",
   "version_boundaries": {
     "above_max": {
       "refused": {
@@ -187,11 +187,11 @@
       "version": "2.1.313"
     },
     "at_max": {
-      "selected": "claude/native_cli@2.1.312..=2.1.312#r1+sha256:f78a429162cf29a18c9ab24c2125dc8f810df2e4adceed5a913ee262cb15c581",
+      "selected": "claude/native_cli@2.1.312..=2.1.312#r3+sha256:370d112fb4c9a41f497ce511e1e6b811df8232c8acafbf55ad84228fbf721e78",
       "version": "2.1.312"
     },
     "at_min": {
-      "selected": "claude/native_cli@2.1.312..=2.1.312#r1+sha256:f78a429162cf29a18c9ab24c2125dc8f810df2e4adceed5a913ee262cb15c581",
+      "selected": "claude/native_cli@2.1.312..=2.1.312#r3+sha256:370d112fb4c9a41f497ce511e1e6b811df8232c8acafbf55ad84228fbf721e78",
       "version": "2.1.312"
     },
     "below_min": {
@@ -201,6 +201,14 @@
         "version": "2.1.311"
       },
       "version": "2.1.311"
+    },
+    "below_min_prerelease": {
+      "refused": {
+        "key": "claude/native_cli@2.1.312..=2.1.312",
+        "refusal": "version_outside_range",
+        "version": "2.1.312-rc.1"
+      },
+      "version": "2.1.312-rc.1"
     }
   }
 }

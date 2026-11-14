@@ -1098,7 +1098,7 @@ fn local_daemon_ensure_options(
         crate::daemon::identity_executable()
     }
     .context("locating current executable for daemon spawn")?;
-    let log_file = ah_logging::get_standard_log_path_for_component("daemon");
+    let log_file = ah_logging::daemon_log_path();
     if let Some(parent) = log_file.parent() {
         let _ = std::fs::create_dir_all(parent);
     }

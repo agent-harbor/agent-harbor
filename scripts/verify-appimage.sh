@@ -82,6 +82,10 @@ docker run --rm --network host \
     # Prefer `server start --no-access-point-loop` so WEBUI_PID tracks the
     # foreground server process rather than the thin `ah webui` launcher which
     # forks a daemon and exits cleanly.
+    # Job control (set -m) starts the server in a process group of its own,
+    # so the cleanup below signals exactly that group (PGID = WEBUI_PID) and
+    # never matches processes by name or pattern.
+    set -m
     if /tmp/agent-harbor.AppImage server start --help >/dev/null 2>&1; then
       /tmp/agent-harbor.AppImage server start --no-access-point-loop --rest-port 18080 --rest-host 127.0.0.1 &
       WEBUI_PID=$!
@@ -89,6 +93,7 @@ docker run --rm --network host \
       /tmp/agent-harbor.AppImage webui --port 18080 --host 127.0.0.1 &
       WEBUI_PID=$!
     fi
+    set +m
 
     # Wait for the HTTP listener to come up (up to 30s)
     up=0
@@ -110,9 +115,8 @@ docker run --rm --network host \
     ROOT_BODY=$(curl --max-time 10 -s http://127.0.0.1:18080/ || echo "")
 
     # Stop the webui server
-    kill ${WEBUI_PID} 2>/dev/null || true
+    kill -TERM -- "-${WEBUI_PID}" 2>/dev/null || true
     wait ${WEBUI_PID} 2>/dev/null || true
-    pkill -f agent-harbor 2>/dev/null || true
 
     if echo "${ROOT_BODY}" | grep -qi "WebUI not available"; then
       echo "ERROR: ah webui served the \"WebUI not available\" page - CSR bundle NOT embedded in this package" >&2

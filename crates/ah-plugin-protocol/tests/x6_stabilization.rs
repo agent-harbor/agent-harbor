@@ -34,7 +34,9 @@ use std::path::PathBuf;
 fn test_v1_contracts_frozen_and_documented() {
     // --- Versioned: the frozen v1 version constants exist and agree everywhere.
     assert_eq!(PROTOCOL_MAJOR, 1, "protocol frozen at major 1");
-    assert_eq!(PROTOCOL_MINOR, 0, "protocol frozen at minor 0");
+    // Minor 1: the `slot/upsert` method and the manifest's slot `location`,
+    // an additive minor re-frozen deliberately (`tests/slot_upsert.rs`).
+    assert_eq!(PROTOCOL_MINOR, 1, "protocol frozen at minor 1");
     assert_eq!(CONTRACT_MAJOR, PROTOCOL_MAJOR);
     assert_eq!(CONTRACT_MINOR, PROTOCOL_MINOR);
 
@@ -61,7 +63,7 @@ fn test_v1_contracts_frozen_and_documented() {
          intended and back-compatible it still requires a deliberate re-freeze \
          (BLESS_GOLDENS=1) and a review"
     );
-    assert_eq!(recorded.protocol, "1.0");
+    assert_eq!(recorded.protocol, "1.1");
     assert_eq!(recorded.extension_points.len(), 4);
     assert_eq!(recorded.schema_sha256.len(), 64);
     assert!(

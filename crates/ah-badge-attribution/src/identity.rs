@@ -21,6 +21,10 @@
 //! The project fingerprint is the same construction under its own domain
 //! prefix (`ah-badge-project-v1:`), so a project and a repository with the same
 //! identity never share a digest.
+//!
+//! A commit's message is likewise reduced to a domain-separated digest of
+//! its canonical form ([`commit_message_digest`]) before it leaves the
+//! executor; the message itself is never recorded.
 
 use sha2::{Digest, Sha256};
 
@@ -30,6 +34,9 @@ pub const REPO_FINGERPRINT_DOMAIN: &str = "ah-badge-repo-v1:";
 pub const PROJECT_FINGERPRINT_DOMAIN: &str = "ah-badge-project-v1:";
 /// Domain-separation prefix of a blinded patch id ([`patch_id_digest`]).
 pub const PATCH_ID_DOMAIN: &str = "ah-badge-patch-v1:";
+/// Domain-separation prefix of a commit message digest
+/// ([`commit_message_digest`]).
+pub const MESSAGE_DIGEST_DOMAIN: &str = "ah-badge-msg-v1:";
 
 /// What identifies a repository before it is hashed. It never leaves the
 /// process that computed it: only its fingerprint is recorded.
@@ -72,6 +79,64 @@ impl RepoIdentity {
 /// characters, whatever the repository's object format.
 pub fn patch_id_digest(patch_id: &str) -> String {
     domain_digest(PATCH_ID_DOMAIN, patch_id)
+}
+
+/// The canonical form of a commit message (subject and body), which
+/// [`commit_message_digest`] hashes; `None` when nothing but whitespace
+/// remains.
+///
+/// The normalization is `git stripspace` without `--strip-comments`
+/// (<https://git-scm.com/docs/git-stripspace>), applied after line endings
+/// are unified, so a message reads the same however a tool wrote it:
+///
+/// 1. CRLF and lone CR line endings become LF;
+/// 2. trailing whitespace is removed from every line: spaces and tabs,
+///    what Git's own `isspace` matches on a line (Git keeps a trailing
+///    vertical tab, form feed or non-ASCII space such as U+00A0, so this
+///    does too, unlike [`str::trim_end`]);
+/// 3. runs of blank lines collapse into one, and leading and trailing blank
+///    lines are removed;
+/// 4. every line, the last included, ends with one LF.
+///
+/// Nothing else changes: case, inner whitespace, comment-like lines and
+/// trailers (`Signed-off-by:`, `Change-Id:`, …) are kept. A trailer is part
+/// of what the author wrote, and one such as `Change-Id:` exists precisely
+/// to tell changes apart; dropping trailers would let two commits that
+/// differ only there match, so a commit whose rebase added one (`git rebase
+/// --signoff`) is counted twice instead, the error that never hides a
+/// distinct commit.
+pub fn canonical_commit_message(message: &str) -> Option<String> {
+    let unified = message.replace("\r\n", "\n").replace('\r', "\n");
+    let mut canonical = String::with_capacity(unified.len());
+    let mut pending_blank = false;
+    for line in unified.split('\n').map(|line| line.trim_end_matches([' ', '\t'])) {
+        if line.is_empty() {
+            // A blank line is written only when a non-blank one follows, and
+            // never before the first.
+            pending_blank = !canonical.is_empty();
+            continue;
+        }
+        if pending_blank {
+            canonical.push('\n');
+            pending_blank = false;
+        }
+        canonical.push_str(line);
+        canonical.push('\n');
+    }
+    (!canonical.is_empty()).then_some(canonical)
+}
+
+/// `hex(SHA256("ah-badge-msg-v1:" || canonical message))`: the private
+/// message digest a commit's `SessionGitCommitMessageDigest` event carries
+/// ([`canonical_commit_message`]); `None` for an empty message, which would
+/// otherwise match every other empty message. The per-user ledger matches
+/// commits it cannot match by patch id with it
+/// (`specs/Public-Telemetry-Badges.md` § "Commit & PR Deduplication
+/// Ledger"). A common message can be confirmed by hashing a guess, so the
+/// digest is private like the fingerprints.
+pub fn commit_message_digest(message: &str) -> Option<String> {
+    canonical_commit_message(message)
+        .map(|canonical| domain_digest(MESSAGE_DIGEST_DOMAIN, &canonical))
 }
 
 /// Lowercase hex SHA-256 of `domain || value`.
@@ -264,6 +329,71 @@ mod tests {
         digest.update(b"ah-badge-repo-v1:github.com/org/repo");
         assert_eq!(repo, to_hex(&digest.finalize()));
         assert!(!repo.contains("github"));
+    }
+
+    #[test]
+    fn commit_messages_normalize_like_git_stripspace() {
+        let canonical = "Fix the parser\n\nIt dropped the last token.\n\nSigned-off-by: A <a@b>\n";
+        for spelling in [
+            canonical,
+            "Fix the parser\n\nIt dropped the last token.\n\nSigned-off-by: A <a@b>",
+            "Fix the parser\r\n\r\nIt dropped the last token.\r\n\r\nSigned-off-by: A <a@b>\r\n",
+            "Fix the parser\r\rIt dropped the last token.\r\rSigned-off-by: A <a@b>",
+            "\n\n  \nFix the parser  \t\n\n\n\nIt dropped the last token. \n \nSigned-off-by: A <a@b>\n\n\n",
+        ] {
+            assert_eq!(
+                canonical_commit_message(spelling).as_deref(),
+                Some(canonical),
+                "{spelling:?}"
+            );
+            assert_eq!(
+                commit_message_digest(spelling),
+                commit_message_digest(canonical)
+            );
+        }
+        // What the normalization keeps: case, inner and leading whitespace,
+        // and trailers.
+        for different in [
+            "fix the parser\n\nIt dropped the last token.\n\nSigned-off-by: A <a@b>\n",
+            "Fix  the parser\n\nIt dropped the last token.\n\nSigned-off-by: A <a@b>\n",
+            "  Fix the parser\n\nIt dropped the last token.\n\nSigned-off-by: A <a@b>\n",
+            "Fix the parser\n\nIt dropped the last token.\n",
+            "Fix the parser\nIt dropped the last token.\n\nSigned-off-by: A <a@b>\n",
+        ] {
+            assert_ne!(
+                commit_message_digest(different),
+                commit_message_digest(canonical),
+                "{different:?}"
+            );
+        }
+        // Git's whitespace is ASCII space and tab (CR is a line ending
+        // here): `printf 'a\xc2\xa0\nb\x0b\n' | git stripspace` keeps both.
+        for kept in [
+            "Fix the parser\u{a0}\n",
+            "Fix the parser\u{b}\n",
+            "Fix the parser\u{c}\n",
+        ] {
+            assert_eq!(
+                canonical_commit_message(kept).as_deref(),
+                Some(kept),
+                "{kept:?}"
+            );
+        }
+        for empty in ["", "\n", " \r\n\t\n", "\r"] {
+            assert_eq!(canonical_commit_message(empty), None, "{empty:?}");
+            assert_eq!(commit_message_digest(empty), None, "{empty:?}");
+        }
+    }
+
+    #[test]
+    fn the_message_digest_is_domain_separated_sha256_hex() {
+        let digest = commit_message_digest("Fix the parser").expect("a digest");
+        assert!(is_fingerprint(&digest));
+        // Known-answer: sha256("ah-badge-msg-v1:Fix the parser\n").
+        let mut expected = Sha256::new();
+        expected.update(b"ah-badge-msg-v1:Fix the parser\n");
+        assert_eq!(digest, to_hex(&expected.finalize()));
+        assert_ne!(Some(patch_id_digest("Fix the parser\n")), Some(digest));
     }
 
     #[test]

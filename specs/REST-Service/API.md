@@ -1376,7 +1376,8 @@ Each session object includes:
 - `description`: (optional) The one-line label the operator gave the launch (`--description`), shown by `ah session list` and `show`. Absent when the launch had none.
 - `handle`: (optional) The session's handle, the name it is quoted by ([Session-Handles.md](../Session-Handles.md) SH-AREQ1, SH-AREQ6): `{ "scope", "qualifier", "name", "display" }`, where `scope` is `host`, `workspace`, `project` or `org`, `qualifier` names the scope's instance (the device name for `host`), and `display` is always the full form `<qualifier>:<name>` (`nixos-ci-bare-002:webui-term-links@agent-upgrades`). A client that shows sessions of one scope only may shorten it to `@<name>`. A child session (`<parent>.<suffix>`, such as an `ah review` reviewer, whose parent is a session of the store) has no handle of its own and is shown with its parent's followed by `.<suffix>`. A session that holds a handle of its own is shown with it, so a dotted id whose head names no session (an imported `foo.bar`) shows its own handle. `"superseded": true` is present when the session no longer holds the handle (it moved to another session with `--replace`, or was claimed after the session ended), which the session keeps in its record. Absent for a session written before handles existed. Inbox items carry the same `handle` on their `session`, and the inbox `label` names a session with a handle by it (`<display> · <title>`).
 - `withheld`: (optional) The fields this server does not know because the machine running the session withholds them — `workspace` (its path), `prompt`, `vcs` — for a session registered by another machine's daemon (`PUT /api/v1/sessions/{id}/direct`). A withheld field is empty or `null`, never a placeholder. Absent when nothing is withheld.
-- `failure_reason`: (optional) Why a `failed` session failed, or why an `interrupted` session's agent exited with a non-zero code no stop explains (operator decision, 2026-11-12: such an exit is `interrupted`, [Session-Activity-States.md § How an execution ends](../Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12), decision 2), in words for a person: what `ah session show` prints as `Failure:`. Absent for every other status, and cleared when a later `running` or `paused` status shows the session recovered. It is the first error the session recorded: a task refused before it started ([its Extensions](#create-task--session), for one), an error the agent reported (a turn its model rejected), or the agent's exit. An agent whose recorder reports a non-zero exit status `N` fails its session with `agent exited with status N`. When `N` is `128 + S` for one of the standard signals `S` that end a process on the host running the agent (`SIGTERM`, `SIGKILL`, `SIGSEGV`, `SIGINT`, ...), the signal is named, as in `agent exited with status 143 (SIGTERM)`: that is the shell's report of a process the signal ended. It is a convention, not proof, because an agent can also exit with such a status itself, so the number is always kept. An agent whose recorder saw no exit status at all (its terminal closed first) reads `agent ended without reporting an exit status`. The exit is also logged as `[exit] status=N`. An earlier error stays the reason, because it is the more specific one.
+- `failure_reason`: (optional) Why a `failed` session failed, or why an `interrupted` session's agent exited with a non-zero code no stop explains (operator decision, 2026-11-12: such an exit is `interrupted`, [Session-Activity-States.md § How an execution ends](../Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12), decision 2), in words for a person: what `ah session show` prints as `Failure:`. An `interrupted` session carries the same field whatever lost its execution: it is the first error that execution recorded, so one lost another way shows the exit its recorder reported when it reported one (`agent exited with status 143 (SIGTERM)` after a reboot's `SIGTERM`), and none when nothing was recorded (a daemon's startup mark). Absent for every other status, and cleared where a later execution starts or the session shows it recovered: a `queued`, `provisioning`, `resuming`, `running` or `paused` status, a `session_resumed` event or a local resume attempt (the one definition of an execution's start, [Session-Activity-States.md § How an execution ends](../Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12), decision 2), so an earlier execution's reason never explains a later one's end. It is the first error the session recorded since then: a task refused before it started ([its Extensions](#create-task--session), for one), an error the agent reported (a turn its model rejected), or the agent's exit. A tool's output is never the reason, although the daemon logs a tool's stderr at error level: a log that names the tool execution it belongs to (`tool_execution_id`) is the tool's, not the session's. An agent whose recorder reports a non-zero exit status `N` gives its session the reason `agent exited with status N`, whether the session ends `interrupted` (a crash, as above) or `failed`. When `N` is `128 + S` for one of the standard signals `S` that end a process on the host running the agent (`SIGTERM`, `SIGKILL`, `SIGSEGV`, `SIGINT`, ...), the signal is named, as in `agent exited with status 143 (SIGTERM)`: that is the shell's report of a process the signal ended. It is a convention, not proof, because an agent can also exit with such a status itself, so the number is always kept. An agent whose recorder saw no exit status at all (its terminal closed first) reads `agent ended without reporting an exit status`. The exit is also logged as `[exit] status=N`. A recorder that reports no exit status (the passthrough recorder) records no such error; on a single-user server the session detail then reads the reason of a `failed` or `interrupted` session from the launch's stored report (`ah session report`), when it has one and that report was finished after the session's latest start (a resume does not rewrite the report, so a resumed session later interrupted with no error of its own does not show the earlier execution's failure). An earlier error stays the reason, because it is the more specific one.
+- `cost`: (optional; items of this list only, not `GET /api/v1/sessions/{id}`) the figure behind the compact cost chip of a task card or list row (the chip is approved by the operator on 2026-11-14; this field and its freshness are `[status:proposed]`, below): `{ "apiEquivalentMicroUsd", "realMicroUsd", "realApproximate" }`, the three fields of `cost` in [Session Usage Summary](#session-usage-summary) with their names, units and meaning (`ah_rest_api_contract::SessionListCost`), for the same usage records. It is present only when the summary's `usageSource` is `true` and the caller may read the session's usage records as [Session Usage Summary](#session-usage-summary) authorizes; otherwise it is absent and a client shows no chip. The server reads it from a per-session ledger it keeps up to date as usage records arrive, so a page of items costs no re-reading of a session's history. `[status:proposed]` It changes only when a record is counted, so it is as fresh as the list, which a client already reads again for the status of its cards, and it takes no stream and no request per card; the alternative is a coalesced `cost_updated` frame on a list-level, unpersisted SSE stream.
 - `recent_events`: Array of the last 3 events for active sessions (for SSR pre-population)
   - Only included for active sessions (`running`, `queued`, `provisioning`, `paused`)
   - Empty array `[]` for completed/failed/cancelled sessions
@@ -1699,6 +1700,13 @@ accepted as an alias of `balanced`. The choice is per entry, so a task
 with several agents can name several accounts. How the choice binds is
 [Credentials-Management.md § Account Selection in `ah agent start`](../Credentials-Management.md#account-selection-in-ah-agent-start).
 
+A task's agent gets its account from the same selection as every other mode
+(approved 2026-11-12 by Zahary Karadjov;
+[ACP.md § Credentials](../ACP.md#credentials)): the executor starts the agent
+with `ah <agent>` (`ah acp client` for `acp`, `ah agent start` for the
+internal types), which runs the selection, remote or local, before the agent
+process starts and binds the choice to the task's session.
+
 #### Context Breakdown
 
 Approved by the operator on 2026-11-11
@@ -1882,6 +1890,229 @@ A family with no tokenizer is not an error: the `200` answer is marked
 `counting.estimated: true` with its `reason`. A session that ended, or whose
 holder dropped the body, answers `410` for ever after; the breakdown is
 available only while the capture session lives.
+
+#### Session Usage Summary
+
+Approved by the operator on 2026-11-14
+([WebUI-PRD.md § Where the figures come from](../WebUI-PRD.md#webui-parity-data)).
+The figures of a session's status row for a client that holds no price table
+and no ledger rules, the WebUI: the session's cost
+([LLM-Request-Capture.md LRC-AREQ2](../LLM-Request-Capture.md#lrc-areq2)), its
+spending rate and its context occupancy
+([LRC-AREQ3](../LLM-Request-Capture.md#lrc-areq3)), computed by
+`ah_llm_cost` from the session's usage records
+([Usage records](#logs-and-events)). Two routes carry it: a one-shot read for
+the initial state, and a dedicated Server-Sent Events stream that pushes each
+change ([The usage-summary stream](#session-usage-summary-stream)). Neither is
+part of the session event stream.
+
+- `GET /api/v1/sessions/{id}/usage-summary` → `200` `SessionUsageSummary`
+  (`ah_rest_api_contract::SessionUsageSummary`). Content type
+  `application/json; charset=utf-8`; field names are camelCase; dollars are
+  integer millionths of a dollar (`...MicroUsd`, `...MicroUsdPerHour`, as
+  `costIfColdMicroUsd` is) and token counts are unsigned integers.
+- **Records.** The server folds the records the session's event stream serves
+  to this caller (its history and, on a session a remote proxy serves, the
+  proxy's records the hub holds), each `requestId` once, into one
+  `UsageLedger` and builds `SessionCost` and the occupancy from it with the
+  server's price table. The answer holds no record's text.
+- **Authorization.** The same as reading the session's usage records, as for
+  the [context breakdown](#context-breakdown): the session's launcher on
+  record under the row's ordinary rules, or for a session with no row the user
+  its records are bound to; every other caller, and a session that does not
+  exist, gets `404`; no credential is `401`. The answer is computed per caller
+  and request and is never shared between tenants.
+
+```json
+{
+  "sessionId": "ses-...",
+  "asOfMs": 1762500123456,
+  "usageSource": true,
+  "requests": 42,
+  "partial": false,
+  "estimated": false,
+  "unpricedRequests": 0,
+  "priceTableVersion": "2026-11-09",
+  "cost": {
+    "apiEquivalentMicroUsd": 4210000,
+    "realMicroUsd": 4210000,
+    "realApproximate": true,
+    "requestsWithoutReal": 3,
+    "providerReportedMicroUsd": 0,
+    "lineage": {
+      "apiEquivalentMicroUsd": 9900000,
+      "realMicroUsd": 9900000,
+      "sessions": 2,
+      "partial": false
+    },
+    "byModel": [
+      {
+        "key": "claude-sonnet-4-5-20250929",
+        "apiEquivalentMicroUsd": 4210000,
+        "realMicroUsd": 4210000,
+        "requests": 42
+      }
+    ],
+    "byRole": [
+      { "key": "main", "apiEquivalentMicroUsd": 4000000, "realMicroUsd": 4000000, "requests": 30 }
+    ],
+    "byAccount": [
+      { "key": "work", "apiEquivalentMicroUsd": 4210000, "realMicroUsd": 4210000, "requests": 42 }
+    ],
+    "byKind": {
+      "uncachedInput": 900000,
+      "cacheRead": 300000,
+      "cacheWrite5m": 700000,
+      "cacheWrite1h": 0,
+      "cacheWriteDefault": 0,
+      "output": 2300000,
+      "webSearch": 10000
+    },
+    "byBasis": { "apiKey": 39, "planWithoutEstimate": 3, "unknown": 0 }
+  },
+  "rate": {
+    "windowMinutes": 5,
+    "apiEquivalentMicroUsdPerHour": 4200000,
+    "realMicroUsdPerHour": 4200000,
+    "history": {
+      "apiEquivalentMicroUsdPerHour": [0, 1200000, 4200000],
+      "realMicroUsdPerHour": [0, 1200000, 4200000]
+    }
+  },
+  "context": {
+    "requestId": "req_011CV...",
+    "model": "claude-sonnet-4-5-20250929",
+    "percent": 2,
+    "tokens": 21344,
+    "window": { "tokens": 1000000, "source": "record" },
+    "estimated": false,
+    "uncachedInputTokens": 3,
+    "cacheReadTokens": 21054,
+    "cacheWrite5mTokens": 0,
+    "cacheWrite1hTokens": 0,
+    "cacheWriteDefaultTokens": 0,
+    "outputTokens": 287,
+    "compactions": [
+      {
+        "requestId": "req_011CW...",
+        "completedAtMs": 1762500000000,
+        "beforePercent": 91,
+        "afterPercent": 12
+      }
+    ]
+  }
+}
+```
+
+- `usageSource`: a usage source is attached to the session
+  ([SVSB-AREQ3](../Session-Viewer-Status-Bar.md#svsb-areq3)); `false` means a
+  client shows no cost or context chip. `requests` is the number of counted
+  requests, and `0` with `usageSource: true` is the `0% ctx` of a session
+  before its first main request.
+- `partial`, `estimated` and `unpricedRequests` are the ledger's
+  ([LRC-AREQ1](../LLM-Request-Capture.md#lrc-areq1)): a gap marker, a cut
+  stream's estimated usage and requests the price table cannot price, which
+  are in no figure.
+- `cost.apiEquivalentMicroUsd` and `cost.realMicroUsd` are
+  `CostPair::api_equivalent` and `CostPair::real` (the real figure uses the
+  API-equivalent cost of a request with no real cost); `realApproximate` is
+  `CostFigure::approximate` (the `~` mark), true when
+  `requestsWithoutReal` is not 0. `lineage` is present when the conversation
+  continues earlier sessions the server holds the cost of. The agent's own
+  total (Claude Code's `total_cost_usd`) is a TUI cross-check from the
+  agent's status line and is not in this answer. The `by*` rows are the
+  popup's breakdowns, each row's `key` the model, role or account.
+- `rate` is `SessionCost::rate_per_hour` over the default window of 5 minutes
+  and `rate_history` in 1-minute buckets, oldest first, both at `asOfMs`; the
+  stream pushes the later figures
+  ([The usage-summary stream](#session-usage-summary-stream)).
+- `context` is absent before the first measurable main request; its fields are
+  `ContextOccupancy` and `compactions` (`compactions` is
+  `ah_llm_cost::occupancy::compactions`; a `before` or `after` that does not
+  exist is omitted). `window.source` is `record`, `catalog`,
+  `one-million-variant` or `default`.
+- **Errors** are Problem+JSON ([API Conventions](#api-conventions)): `401`,
+  `404` as above, `503` `holder_unreachable` for a local-MITM session whose
+  records only its own device's daemon holds when the caller reached the hub.
+
+<a id="session-usage-summary-stream"></a>
+
+##### The usage-summary stream
+
+- `GET /api/v1/sessions/{id}/usage-summary/stream` (SSE,
+  `text/event-stream`) → the session's `SessionUsageSummary`, pushed when a
+  figure changes. A page reads `GET /api/v1/sessions/{id}/usage-summary` for
+  the initial state if it needs it before the stream connects, and draws every
+  later change from the stream; nothing polls.
+
+**Not part of the session event stream, never persisted.** The session event
+stream is `GET /api/v1/sessions/{id}/events` (and, multiplexed,
+`GET /api/v1/tasks/{id}/events`): the server appends the events it carries,
+usage records included, to the session's `events.ahr` through the
+`AhrEventWriterRegistry` and replays them from there
+([Logs and Events](#logs-and-events)). This stream is a separate response
+with its own connection and its own frames. A summary is derived from the
+usage records at the moment it is sent; the server never publishes it on the
+session's event broadcaster or on the task's event stream, never passes it to
+the `AhrEventWriterRegistry` or to any other recording or history store, never
+returns it from `GET /api/v1/sessions/{id}/events` or its history routes, and
+keeps no backlog of frames. The `llm_usage` records stay the only persisted
+source of the figures, so nothing in `events.ahr`, in a session record or in
+an export changes because a stream is open.
+
+Frames:
+
+- `event: summary`, `data`: a complete `SessionUsageSummary`, the answer of
+  `GET /api/v1/sessions/{id}/usage-summary` at `asOfMs`. Each frame replaces
+  the client's whole state; none is a delta.
+- `event: end`, `data`: `{"reason": "session_ended"}`, sent once after the
+  final `summary` of a session in a terminal status; the server then closes the
+  response, and a client that gets it does not reconnect.
+- a `: keep-alive` comment every 15 s, so a quiet stream (an idle session whose
+  rate has fallen to zero) is told from a dead one.
+
+**Connect and reconnect.** The first frame is a `summary` sent at once, whatever
+the session is doing. Frames carry no `id`, a `Last-Event-ID` header is
+ignored, and a client that reconnects (a dropped connection, a restarted
+server) gets that first `summary` again, so it never has to reconcile missed
+frames: the latest summary is the whole state.
+
+**When a frame is sent (coalescing).** Per open stream:
+
+- A **change** is a difference, from the last frame sent on that stream, in any
+  field the summary carries other than `asOfMs`. The rate and its history
+  change with the passing of time as well as with records: a rate is the cost
+  of a trailing window divided by the window and falls to zero one window after
+  the last response
+  ([LRC-AREQ2](../LLM-Request-Capture.md#lrc-areq2), spending rate), and a
+  streaming response raises it while it runs. So the server recomputes the
+  summary when a usage record is counted (the one that replaces an estimated
+  record included) and, while either rate is not zero, every 2 seconds, and
+  sends a frame when it finds a change. Once both rates are zero it stops
+  recomputing until the next record; a new empty history bucket alone is not a
+  change. An idle session whose rate has reached zero therefore sends nothing
+  but the keep-alive.
+- At most **one `summary` per 2 seconds** per stream. A change found inside the
+  interval is sent when it ends, with the figures of that moment (the latest
+  wins; none is queued), so a burst of records is one frame and the last change
+  is never lost.
+- A frame whose figures all equal the last one sent is not sent.
+
+**Authorization and tenant.** Exactly those of
+`GET /api/v1/sessions/{id}/usage-summary`, checked when the stream opens: no
+credential is `401`; the session's launcher on record (or, for a session with no
+row, the user its records are bound to) reads it, and every other caller, a
+caller of another tenant and a session that does not exist get `404`; `503`
+`holder_unreachable` as there. The summary is computed per caller and request
+and is never shared between streams or tenants.
+
+**The list's compact cost** `[status:proposed]`. A task card or list row shows
+one cost figure
+([WebUI-PRD.md § Where the figures come from](../WebUI-PRD.md#webui-parity-data)),
+which comes from the session list and opens no stream: each item of
+`GET /api/v1/sessions` ([List Sessions](#list-sessions)) carries a `cost`
+field. The alternative is a coalesced `cost_updated` frame on a list-level,
+unpersisted SSE stream.
 
 #### Update Session
 
@@ -2174,6 +2405,135 @@ about 60 seconds after the last heartbeat.
   timeline.
 - The hold lasts 60 s after the last heartbeat, and a surface sends one every
   20 s while the item is visible (operator decision, 2026-11-11).
+
+#### Proposals (write-gated connector tool calls)
+
+- `POST /api/v1/proposals`
+- `GET /api/v1/proposals`
+- `GET /api/v1/proposals/{id}`
+- `POST /api/v1/proposals/{id}/approve`
+- `POST /api/v1/proposals/{id}/reject`
+
+The Connector Tool Gateway's server half
+([Department-SaaS-Connectors.md](../Department-SaaS-Connectors.md#read-only-default-vs-write-gated-tool-policies)).
+A write-gated tool of a Department SaaS connector is never run by the agent that
+calls it: `POST /api/v1/proposals` holds the call, and `approve` runs it, once.
+The surface exists on single-operator servers only (a multi-tenant server
+answers `404`): the integration action an approval runs is the operator's own,
+with the operator's credentials, as for `integration` operations
+([Graph-Workflows.md](../Graph-Workflows.md)).
+
+`POST /api/v1/proposals` (the gateway):
+
+```json
+{
+  "extension": "stripe-finance",
+  "tool": "stripe.refunds.create",
+  "arguments": { "amount_usd": 150, "charge": "ch_123" },
+  "session_id": "01HVZ6K9T1N8S6M3V3Q3F0X5B7",
+  "supporting_documents": ["departments/finance/inbox/stripe/ch_123.json"]
+}
+```
+
+The request names the connector and the tool, never the tool's tier: the server
+loads the connector's `[connector_policy]` from its own Extension store and
+re-evaluates it, so a client cannot present a write-gated tool as another kind.
+The request names no workspace either: `session_id` is required and must name a
+live session the server knows in the caller's tenant, and the proposal is held in
+the workspace the server recorded for that session, routed by that workspace's
+org configuration (a `workspace_path` a caller sends is ignored). A blank
+`session_id` is `400`, an unknown or ended session `403`, and a session with no
+recorded workspace directory `422`; none of these answers names a path.
+Anything that is not a write-gated tool of that connector is `422`; an
+`amount_field` that yields no JSON number (missing, `null`, a string, negative)
+is `400`, because a spend that cannot be measured cannot be checked against an
+envelope. A workspace whose `[org]` configuration does not resolve is `422`; the
+configuration's error is logged by the server, not returned to the caller (the
+requesting agent). The answer is `201`, the structured result the agent receives in place
+of the tool's own:
+
+```json
+{
+  "status": "proposal_queued",
+  "proposal_id": "prop_01JD3Z5Q8R9T0V1W2X3Y4Z5A6B",
+  "artifact_path": "departments/finance/outbox/refunds/prop_01JD3Z5Q8R9T0V1W2X3Y4Z5A6B.md",
+  "approval_category": "spend.approve",
+  "proposal": { "...": "the Proposal below" }
+}
+```
+
+A `Proposal` (snake_case) carries `id`, `extension`, `department`, `tool`,
+`approval_category`, the exact `arguments` that run on approval, `amount_usd`,
+`session_id`, `artifact_path`, `summary`, `supporting_documents`, `created_at`,
+the approval `routing` (`category`, `amount_usd`, the escalation `chain` of
+roles, each `levels[]` entry with its `people`, the `covering` subset whose spend
+envelope covers the amount and `role_covers`, `notify_level`, and an `outcome` of
+`unrestricted`, `routed`, `envelope_exhausted` or `no_approver`), `status`
+(`pending`, `approved`, `rejected`), the `decision` (`subject`, `person`, `at`,
+`note`), `escalations[]`, and `execution`:
+
+| `execution.state` | Meaning                                                                                                   |
+| ----------------- | --------------------------------------------------------------------------------------------------------- |
+| `not_started`     | Not approved (or rejected): nothing was sent.                                                             |
+| `executing`       | An approval claimed the effect and has not recorded its outcome.                                          |
+| `executed`        | The receiver answered 2xx: the effect happened exactly once. `receipt` says how.                          |
+| `failed`          | The effect did not happen. `retryable` is true only when nothing was sent (approve again to retry).       |
+| `ambiguous`       | The call may have reached the receiver and no answer came back, and the registration gives no safe retry. |
+
+`GET /api/v1/proposals` lists proposals oldest first, filtered by `?department=`
+and `?status=`; `GET /api/v1/proposals/{id}` returns one (`400` for an id that is
+not `prop_` and a ULID, `404` for none).
+
+`POST /api/v1/proposals/{id}/approve` and `…/reject` take `{ "note": "…" }`; a
+rejection needs a non-empty note (`400`). Both answer the updated `Proposal`.
+
+- **Who may decide.** The authenticated principal is mapped to an organization
+  person through `ah_user_ids` in the proposal's workspace's merged `[org]`
+  configuration. A person in the category's `[escalation]` chain, or holding the
+  category's grant, may decide; anyone else gets `403`. Approving a proposal with
+  an amount also needs the person's own `[spend]` envelope to cover it. An
+  unauthenticated caller on the single-user default tenant is the local owner and
+  holds every grant ([Organizational-Context.md](../Organizational-Context.md))
+  **only when it sends the local approver credential** in the
+  `X-AH-Proposal-Approver` header (the `approver.token` file of the connector
+  proposal directory, which every sandbox hides); without it the decision is
+  `403` and nothing changes, so a sandboxed agent that reaches the API
+  unauthenticated cannot approve or reject its own proposal. The server only
+  reads the credential: it is created with the directory by its owner before any
+  session can launch (the daemon at startup), never by a request, and a request
+  against a directory that does not exist fails without creating it.
+- **Over the envelope is escalation, not approval.** Approving above the caller's
+  envelope is `403` and is recorded on the proposal (`escalations[]`); the next
+  chain level whose envelope covers the amount is sent a `DraftApproval`
+  notification. A proposal is routed past levels that cannot cover its amount
+  from the start, so the first notification already goes to a level that can
+  approve.
+- **Executed once.** Approval claims the effect and the decision in one
+  compare-and-swap transition in the server's proposal store, then sends the
+  held call to the integration action registered under the tool's name (`[operations.integration-actions."stripe.refunds.create"]`) as
+  an MCP `tools/call` JSON-RPC request, with the proposal id as its
+  idempotency key. An approval whose tool has no registered action is `422` and
+  claims nothing. A second approval, or a rejection, of a decided proposal is
+  `409`; so is an approval of one already executed. A lost answer is recovered
+  only as the registration allows (re-sent under the same key to an `idempotent`
+  receiver, or looked up through its `reconcile-url`); otherwise the effect is
+  `ambiguous` and **is not re-sent**, because that could do it twice. A `502`,
+  `503` or `504` answer is treated as a lost answer, not as a failure: a gateway
+  in front of the connector may have forwarded the call. Each claim of the
+  effect has a random token and a lease of at least the executor's worst-case
+  send time; an approval whose claim lapsed and was taken over cannot record its
+  outcome over the newer claim's, and answers `409`. Every claim and its outcome
+  is kept in the proposal's effect log.
+- **The artifact.** `departments/<dept>/outbox/…/prop_<ULID>.md` is the
+  human-readable view. The decision and the execution receipt are appended to
+  it after the effect has run and its outcome is in the proposal store, through
+  one handle that refuses a symlink, a FIFO and a multiply linked file; an append
+  that fails or stalls is logged and never delays or changes the effect. What
+  runs is the call recorded in the server's own database (the proposal store:
+  `connector_proposals` and its effect log `connector_proposal_effects`, on
+  SQLite and PostgreSQL alike), never the workspace file, which the requesting
+  agent can edit. A proposal the server cannot record is not held (`500`), and
+  its artifact is removed.
 
 #### Send Prompt to Existing Session
 
@@ -3872,9 +4232,20 @@ The API is **deliberately generic and abstract**. The daemon lists files by shor
 
 #### User Preferences
 
-Per-user preferences stored server-side. In local (single-user) mode, preferences
-are persisted to `~/.config/agent-harbor/preferences.json`. PUT requests use
-merge semantics: only the fields present in the request body are updated.
+Per-user preferences stored server-side. Per-user storage is the requirement
+(approved by the operator on 2026-11-14): in local (single-user) mode,
+preferences are persisted to `~/.config/agent-harbor/preferences.json`; in
+multi-tenant mode each user of an organization holds a preferences document of
+their own, keyed by the organization and the authenticated user (the JWT `sub`,
+or the `user_id` of a per-user API key; a caller with no user identity, such as
+the shared API key, is the deployment owner), and one user's `PUT` is never
+seen by another user of the organization. Current behaviour of the store: in
+multi-tenant mode the document is keyed by the organization alone, so the users
+of one organization share it; per-user storage is milestone M12e of
+[the status-row plan](../../milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org)
+([issue](../../issues/2026-11-14-multi-tenant-user-preferences-are-stored-per-organization-not-per-user.org)).
+PUT requests use merge semantics: only the fields present in the request body
+are updated.
 
 - `GET /api/v1/user/preferences` - Get current user preferences.
 
@@ -3893,6 +4264,13 @@ merge semantics: only the fields present in the request body are updated.
   - Fields that have never been set are omitted from the response.
   - `open_ide_preference`, when set, is one of `vscode`, `cursor`, or `windsurf`
     and is consumed by the client-side `agent-harbor://task/...` Open IDE flow.
+  - `show_real_cost` (boolean; approved by the operator on 2026-11-14;
+    `ah_rest_api_contract::UserPreferences.show_real_cost`, merged like the other
+    fields), when unset `true`, is the WebUI's **Show real cost** choice: the
+    cost and spending-rate chips of the task details page and the compact cost
+    chip of a task card or list row show the real figure when it is `true` and
+    the API-equivalent one when it is `false`
+    ([WPAR-AREQ1](../WebUI-PRD.md#wpar-areq1)).
 
 - `PUT /api/v1/user/preferences` - Update user preferences (merge).
 
@@ -4204,26 +4582,35 @@ Response `200 OK`:
     "reason": {
       "code": "manager_agent_not_installed",
       "agent": "codex",
-      "message": "manager.agent names codex, whose CLI is not installed on this host; no item is evaluated"
+      "message": "`manager.agent` names codex, whose CLI is not installed on this host; no item is evaluated"
     }
   }
 }
 ```
 
-☐ `evaluation` (not built yet) says whether the evaluation scheduler runs
+`evaluation` says whether the evaluation scheduler runs
 ([Manager-Agent.md → The evaluation scheduler](../Manager-Agent.md#the-evaluation-scheduler)).
 When it does not, `reason` says why, the same reason the server logs
 (operator decision, 2026-11-12): the operator sees it in the status, not
 only in the log. `reason` is absent while `running` is `true`. `code` is one
 of:
 
-- `no_manager_agent`: neither `manager.agent` nor `manager.model` is set and
-  no `default-agents` entry is installed;
-- ☐ Proposed: `manager_agent_invalid`: `manager.agent` is not a spelling
-  `--agent` accepts (the server already resolves this case separately; the
-  operator's decision does not name it);
+- `no_manager_agent`: `manager.agent` is not set and no `default-agents`
+  entry is installed;
+- `manager_agent_invalid`: `manager.agent` is not a spelling `--agent`
+  accepts (operator decision, 2026-11-12, approving this code). ☐ Proposed,
+  for the operator: also when the `[manager]` configuration cannot be read (a
+  layer does not load, or sets `manager.agent` or `manager.model` to a value
+  of the wrong type);
 - `manager_agent_not_installed`: `manager.agent` names an agent whose CLI is
-  not installed on this host (`agent` names it).
+  not installed on this host (`agent` names it);
+- ☐ Proposed, for the operator: `manager_session_unavailable`: the agent resolves (`agent` names it), but
+  the server spawns no Manager session for it, or the server was started
+  without a Manager configuration (the standalone server). Until spawning
+  Manager sessions is wired
+  ([Manager-Agent.md → The evaluation scheduler](../Manager-Agent.md#the-evaluation-scheduler),
+  "What it decides with"), this is what a server whose `manager.agent`
+  resolves reports.
 
 `message` is the human-readable text the log carries.
 
@@ -5611,6 +5998,7 @@ The workspace catalog ([Workspace Repositories → Identity](../Workspace-Reposi
 - `DELETE /api/v1/workspaces/{id}` → `200` with the deleted `Workspace` as it was. Removes the catalog row; needs `AdministerWorkspaces` (`403` otherwise); another team's workspace is `404`. Every task and session that referenced the workspace keeps its row and names the workspace by identity (`workspace_uid`; a session's integer `workspace_id` reference is released). Once the deletion has committed, the server emits a **workspace-deleted event** (`WorkspaceEvent::Deleted { org_id, team_id, workspace_id }`) to its in-process subscribers, so server state keyed by the workspace (EP5's owned schedules) is retired. The event is best-effort — a subscriber that lags, or another replica, misses it — so such state is also reconciled against the catalog periodically. The integer id is never issued again.
 - `GET /api/v1/workspaces/{id}/configuration` → `WorkspaceConfiguration { workspace, fragments: [{ fragmentName, document, enforced }] }`: a workspace of the caller's team and its DB workspace configuration layer, keyed by its identity. `ah` merges the fragments at the DB workspace scope when this server is the one the invoking user named, and records the `workspace` entry as this machine's enrollment record ([Workspaces → Where enrollment state lives](../Workspaces.md#where-enrollment-state-lives)). Any team member; another team's workspace is `404`.
 - `GET /api/v1/workspaces/{id}/org-chart` → `WorkspaceOrgChartResponse { workspaceId, orgName?, templateName?, templateTitle?, autonomyMode, questionAutomation, roles, people, escalationChains, oracles, heartbeats, circuitBreaker, liveSources }`: the workspace's organizational topology, persistent agents, recurring heartbeats and spend circuit-breaker, a deterministic projection of its resolved database configuration (org, team and workspace layers) joined with the scheduler's state for the declared schedules ([Workspace Templates → REST API Contract](../Workspace-Templates.md#rest-api-contract-get-apiv1workspacesidorg-chart)). Any team member; another team's workspace is `404`; a resolved configuration that does not validate (a dangling role, an unknown mode, a schedule without a `cron`) is `422`. A workspace with no live state still answers its structure and declared cadences; `liveSources` says which of `scheduledTasks`, `oracleSessions` and `spendLedger` were consulted, and the matching `live` and spend fields are omitted, never zero-filled, when one was not.
+- `POST /api/v1/workspaces/{id}/template` (`ApplyWorkspaceTemplateRequest { template, overrides?, connectors?, dryRun? }`) → `ApplyWorkspaceTemplateResponse { dryRun, plan, applied }`: the server-side `ah workspace init --template [--set k=v]… [--with c]… [--dry-run]` for a checkout the server hosts, writing `.agents/workspace.toml`, the template's directories and starter READMEs through the CLI's own planner and merge, and idempotent; `dryRun: true` returns the plan and writes nothing. `plan` and `applied` are the documents `ah workspace init --json` prints (snake_case keys), with `plan.root` `.` and `plan.configuration.path` `.agents/workspace.toml` so no host path leaves the server. The request names no path: the workspace is `{id}` and the server resolves its checkout itself, only when it hosts one whose `.ah-workspace` identity is `{id}` (a single-user server's `workspace_root`). Needs `AdministerWorkspaces` on the workspace's team (an organization owner or operator, the local owner, with no team); `403` otherwise, `400` for a malformed identity, a blank `template` or an override key that is empty or contains `=`, `404` for a workspace that is not the caller's team's (another team's or organization's is never revealed), `409` when the server does not host the workspace's checkout (always, in a multi-tenant deployment), `422` when the planner refuses the request (unknown template, refused override or connector, pinned key, a symlinked `.agents` / `.agents/workspace.toml` / `.ah-workspace` / template directory, an invalid merged organization), in which case nothing was written. It does not create `.ah-workspace`, enroll the workspace or read a vault. Full rules: [Workspace Templates → Server-Side Template Apply](../Workspace-Templates.md#server-side-template-apply).
 - `POST /api/v1/workspaces/prepare` → Prepare a writable workspace on this REST server's executor side. The request/response bodies reuse `ah_core::workspace_prep` (`repoPath`, `startingPoint`, `workingCopyMode`, optional `fsSnapshots`, optional `taskId`) and return a prepared workspace with a remote host handle.
 - `POST /api/v1/workspaces/cleanup` → Clean up a workspace prepared by the REST endpoint using its cleanup token and execution path.
 
@@ -6516,6 +6904,14 @@ SHA-256 of a token; its value appears once, in the issue response.
   `unknown`. Every other credential (no header, a user session, an API key,
   a device token, a revoked or expired service token) gets `401`
   `llm_proxy_service_token_required`.
+  Introspection, and the service-token check of both service routes, only
+  read, and read through the database's read pool (`Database::read_pool`):
+  on a SQLite database, read-only connections that no writer holds, which
+  under WAL see every committed write and never wait for a writer. The proxy
+  fails closed when introspection stalls, so it must not queue behind the
+  server's writes: a session import's index writes once left the shared pool
+  with no idle connection and stalled introspection for seconds
+  (Fleet-Session-Archive FSA13).
 - `PUT /api/v1/llm-proxy/registration` (**proxy service token only**) → `200`
   `LlmProxyRegistration`. Body `{ "url": "https://...", "sha256": "<CA DER
 SHA-256, lowercase hex>", "not_after", "rotated_at", "name_constraints": {

@@ -291,16 +291,22 @@ pub fn write_workspace_config(root: &Path, config: &WorkspaceConfig) -> anyhow::
     } else {
         marker
     };
+    std::fs::write(&path, render_workspace_config(config)?)?;
+    Ok(path)
+}
+
+/// The text [`write_workspace_config`] writes for `config`. Exposed so a writer
+/// that must not go through a path (the descriptor-relative template apply in
+/// `ah-workspace-template`) produces byte-identical files.
+pub fn render_workspace_config(config: &WorkspaceConfig) -> anyhow::Result<String> {
     let rendered = toml::to_string_pretty(config)?;
     // An all-default declaration renders as nothing; a header keeps the file
     // clearly intentional and human-editable.
-    let content = if rendered.trim().is_empty() {
+    Ok(if rendered.trim().is_empty() {
         "# Agent Harbor workspace configuration\n# See: ah workspace show\n".to_string()
     } else {
         rendered
-    };
-    std::fs::write(&path, content)?;
-    Ok(path)
+    })
 }
 
 fn make_workspace(

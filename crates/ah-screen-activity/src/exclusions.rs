@@ -79,6 +79,10 @@ pub enum ExclusionReason {
     /// archive cannot launder Agent Harbor content past its budgets and masking
     /// (`specs/Screen-Activity-Archive.md` § "SAA-AREQ9"; SDS27 deliverable 5).
     AgentHarborWindow,
+    /// The live page of an open approval request (`specs/Interactive-Login-Requests.md`
+    /// APR-AREQ3): the person's own payment, identity or address entry. Never
+    /// recorded, whatever the deny lists and the Agent Harbor opt-in say.
+    ApprovalSurface,
 }
 
 /// The verdict on one window.
@@ -473,6 +477,22 @@ pub const AGENT_HARBOR_APPS: &[&str] = &[
     "ah",
 ];
 
+/// The application identity (X11 `WM_CLASS`, Wayland `app_id`) that Agent
+/// Harbor gives the browser window of an approval request's prepared surface,
+/// followed by the request id: `ah-approval-surface-<request id>`. The window
+/// is launched with Chromium's `--class` switch
+/// (<https://peter.sh/experiments/chromium-command-line-switches/#class>), so
+/// the platform reports it as the window's application identity.
+pub const APPROVAL_SURFACE_APP_ID_PREFIX: &str = "ah-approval-surface-";
+
+/// [`AppPattern`] source matching every approval surface window.
+pub const APPROVAL_SURFACE_APPS: &[&str] = &["ah-approval-surface-*"];
+
+/// The application identity of the window of approval request `request_id`.
+pub fn approval_surface_app_id(request_id: &str) -> String {
+    format!("{APPROVAL_SURFACE_APP_ID_PREFIX}{request_id}")
+}
+
 fn patterns(raw: &[&str]) -> Vec<AppPattern> {
     raw.iter().filter_map(|p| AppPattern::parse(p).ok()).collect()
 }
@@ -537,6 +557,10 @@ pub struct ExclusionPolicy {
     /// Agent Harbor's own application identities (SAA-AREQ9). Non-empty by
     /// default; cleared only by the archive-Agent-Harbor opt-in.
     agent_harbor: Vec<AppPattern>,
+    /// The windows of open approval surfaces (APR-AREQ3). Unlike the Agent
+    /// Harbor list this is never cleared: the surface shows what the person
+    /// types into a payment, identity or address field.
+    approval_surface: Vec<AppPattern>,
     /// The daemon's WebUI origins (`host[:port]`), so a browser tab showing
     /// the WebUI is recognised by its URL even when its application is a
     /// generic browser (SAA-AREQ9). Supplied at runtime; empty until set.
@@ -561,6 +585,7 @@ impl ExclusionPolicy {
             always_private: patterns(ALWAYS_PRIVATE_APPS),
             browsers: patterns(BROWSER_APPS),
             agent_harbor: patterns(AGENT_HARBOR_APPS),
+            approval_surface: patterns(APPROVAL_SURFACE_APPS),
             agent_harbor_origins: Vec::new(),
             enforce: true,
         })
@@ -629,6 +654,12 @@ impl ExclusionPolicy {
         identities.iter().any(|id| self.agent_harbor.iter().any(|p| p.matches(id)))
     }
 
+    /// Whether `identities` name the window of an open approval surface
+    /// (APR-AREQ3).
+    pub fn is_approval_surface(&self, identities: &[&str]) -> bool {
+        identities.iter().any(|id| self.approval_surface.iter().any(|p| p.matches(id)))
+    }
+
     /// Whether `identities` name a web browser.
     pub fn is_browser(&self, identities: &[String]) -> bool {
         identities.iter().any(|id| self.browsers.iter().any(|p| p.matches(id)))
@@ -651,6 +682,13 @@ impl ExclusionPolicy {
         }
         let identities: Vec<&str> =
             facts.identities.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+        // APR-AREQ3: the live page of an approval request is never recorded.
+        // Checked before every other rule, and by identity alone, so that no
+        // configuration (a deny list, the archive-Agent-Harbor opt-in) and no
+        // unreadable state of the window can let a frame of it out.
+        if self.is_approval_surface(&identities) {
+            return WindowVerdict::Excluded(R::ApprovalSurface);
+        }
         // SAA-AREQ9: Agent Harbor's own windows are excluded by default, like a
         // password field, so the archive cannot launder content past the read
         // budgets and masking that govern it. The GUI and TUI are recognised by

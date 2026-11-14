@@ -13,7 +13,7 @@
 //! directory and prints the path only on failure.
 
 use ah_badge_attribution::{
-    RangeBaseline, RepoFingerprints, finalize_repository, git, is_fingerprint,
+    RangeBaseline, RepoFingerprints, finalize_repository, git, is_fingerprint, patch_id_digest,
 };
 use ah_process_output::ReliableOutput;
 use ah_rest_api_contract::SessionEvent;
@@ -448,6 +448,91 @@ fn inventory_counts_lines_skips_vendored_trees_and_leaves_tests_unknown() {
 /// Deduplication Ledger"): a change replayed onto another parent keeps its
 /// patch id while its commit id changes; a different change, a merge and an
 /// empty commit do not share it.
+/// What `git patch-id --stable` prints for `sha`'s patch as Git writes it
+/// (`git diff-tree --no-commit-id -r -M --root -p <sha> -- | git patch-id
+/// --stable`), with the patch bytes first passed through `convert`, then
+/// blinded as the badge records it ([`patch_id_digest`]). Computed here with
+/// the real Git, independently of the crate's relay.
+fn git_patch_id(repo: &Path, sha: &str, convert: impl FnOnce(Vec<u8>) -> Vec<u8>) -> String {
+    use ah_process_output::ReliableWaitWithOutput;
+    use std::io::Write;
+    let git = |args: &[&str]| {
+        let mut command = Command::new("git");
+        command
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        command
+    };
+    let patch = git(&[
+        "diff-tree",
+        "--no-commit-id",
+        "-r",
+        "-M",
+        "--root",
+        "-p",
+        sha,
+        "--",
+    ])
+    .reliable_output()
+    .expect("diff-tree");
+    assert!(patch.status.success(), "diff-tree failed");
+    let mut id_command = git(&["patch-id", "--stable"]);
+    id_command
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = ah_process_output::spawn(&mut id_command).expect("spawn patch-id");
+    {
+        let mut stdin = child.stdin.take().expect("patch-id stdin");
+        stdin.write_all(&convert(patch.stdout)).expect("write the patch");
+    }
+    let printed = child.reliable_wait_with_output().expect("patch-id");
+    assert!(printed.status.success(), "patch-id failed");
+    let printed = String::from_utf8(printed.stdout).expect("patch-id prints hex");
+    let id = printed.split_whitespace().next().expect("a patch id");
+    patch_id_digest(id)
+}
+
+/// The patch reaches `git patch-id` byte for byte: two changes that differ
+/// only in bytes that are not UTF-8 get different ids, each the one Git
+/// computes for the commit. A lossy UTF-8 conversion (what the badge did
+/// before 2026-11-14) maps both to U+FFFD and so gave them one id; that is
+/// checked too, so the test shows the difference it guards.
+#[test]
+fn non_utf8_changes_differing_only_in_their_invalid_bytes_get_different_patch_ids() {
+    let sandbox = Sandbox::new("non_utf8_patch_ids");
+    let mut ids = Vec::new();
+    let mut lossy_ids = Vec::new();
+    for (name, contents) in [("e9", b"caf\xe9 cr\xe8me\n"), ("e8", b"caf\xe8 cr\xe8me\n")] {
+        let repo = sandbox.init(name);
+        std::fs::write(repo.join("latin1.txt"), contents).expect("write");
+        sandbox.git_at(&repo, 1_000, &["add", "-A"]);
+        sandbox.git_at(&repo, 1_000, &["commit", "-q", "-m", "latin-1 text"]);
+        let sha = sandbox.git_at(&repo, 1_000, &["rev-parse", "HEAD"]);
+        let id = git::commit_stats(&repo, &sha)
+            .expect("stats")
+            .patch_id_sha256
+            .expect("a change has a patch id");
+        assert_eq!(
+            git::patch_id(&repo, &sha).expect("patch id").as_deref(),
+            Some(id.as_str())
+        );
+        assert_eq!(id, git_patch_id(&repo, &sha, |patch| patch), "Git's own id");
+        lossy_ids.push(git_patch_id(&repo, &sha, |patch| {
+            String::from_utf8_lossy(&patch).into_owned().into_bytes()
+        }));
+        ids.push(id);
+    }
+    assert_ne!(ids[0], ids[1], "the invalid bytes are part of the change");
+    assert_eq!(
+        lossy_ids[0], lossy_ids[1],
+        "a lossy conversion would have merged them"
+    );
+}
+
 #[test]
 fn rebased_and_cherry_picked_commits_keep_their_patch_id() {
     let sandbox = Sandbox::new("rebased_and_cherry_picked_commits_keep_their_patch_id");
@@ -528,17 +613,155 @@ fn rebased_and_cherry_picked_commits_keep_their_patch_id() {
     let [
         SessionEvent::SessionGitCommitAttributed(commit),
         SessionEvent::SessionGitCommitPatchId(patch_id),
+        SessionEvent::SessionGitCommitMessageDigest(_),
     ] = events.as_slice()
     else {
-        panic!("a commit event, then its patch id: {events:?}");
+        panic!("a commit event, then its patch id and message digest: {events:?}");
     };
     assert_eq!(patch_id.commit_sha, commit.commit_sha);
     assert_eq!(patch_id.repo_fingerprint, commit.repo_fingerprint);
     assert_eq!(patch_id.patch_id_sha256, patch.as_bytes());
     let merge_stats = git::commit_stats(&repo, &merge).expect("merge");
+    let merge_events =
+        ah_badge_attribution::commit_events("ses", &fingerprints, &merge_stats, 4_000);
+    assert!(
+        matches!(
+            merge_events.as_slice(),
+            [
+                SessionEvent::SessionGitCommitAttributed(_),
+                SessionEvent::SessionGitCommitMessageDigest(_)
+            ]
+        ),
+        "a commit without a patch has no patch id event: {merge_events:?}"
+    );
+}
+
+/// The private message digest the ledger matches commits without a patch
+/// id by (`specs/Public-Telemetry-Badges.md` § "Commit & PR Deduplication
+/// Ledger", "Commits without a patch id"), read from real commits: a
+/// message written with CRLF endings, trailing whitespace and extra blank
+/// lines (kept verbatim by `--cleanup=verbatim`) has the digest of its
+/// canonical form; a rebase that re-creates a merge (`--rebase-merges`)
+/// keeps the merge's digest though neither has a patch id; another message,
+/// or the same with a trailer added, has another; an empty message has
+/// none; and the producers' events carry the digest in their own event,
+/// after the commit and patch id, never the message.
+#[test]
+fn commit_message_digests_from_real_commits() {
+    let sandbox = Sandbox::new("commit_message_digests_from_real_commits");
+    let repo = sandbox.init("repo");
+    sandbox.commit_file(&repo, 1_000, "base.txt", "base\n");
+    let canonical = "Fix the parser\n\nIt dropped the last token.\n";
+    let expected = ah_badge_attribution::commit_message_digest(canonical).expect("a digest");
+
+    let commit_with_message = |at: i64, file: &str, message: &str, extra: &[&str]| {
+        std::fs::write(repo.join(file), format!("{file} {at}\n")).expect("write");
+        sandbox.git_at(&repo, at, &["add", "-A"]);
+        let message_file = sandbox.path(&format!("message-{at}"));
+        std::fs::write(&message_file, message).expect("message file");
+        let message_path = message_file.to_string_lossy().into_owned();
+        let mut args = vec!["commit", "-q", "-F", message_path.as_str()];
+        args.extend_from_slice(extra);
+        sandbox.git_at(&repo, at, &args);
+        sandbox.git_at(&repo, at, &["rev-parse", "HEAD"])
+    };
+    let messy = commit_with_message(
+        2_000,
+        "lib.rs",
+        "\r\nFix the parser  \r\n\r\n\r\nIt dropped the last token.\t\r\n\r\n",
+        &["--cleanup=verbatim"],
+    );
+    let clean = commit_with_message(3_000, "lib2.rs", canonical, &[]);
+    let trailer = commit_with_message(
+        4_000,
+        "lib3.rs",
+        "Fix the parser\n\nIt dropped the last token.\n\nSigned-off-by: A <a@b.invalid>\n",
+        &[],
+    );
+    let other = commit_with_message(5_000, "lib4.rs", "Fix the lexer\n", &[]);
+    let unnamed = commit_with_message(6_000, "lib5.rs", "", &["--allow-empty-message"]);
+    let digest = |sha: &str| git::commit_stats(&repo, sha).expect("stats").message_digest_sha256;
     assert_eq!(
-        ah_badge_attribution::commit_events("ses", &fingerprints, &merge_stats, 4_000).len(),
-        1,
-        "a commit without a patch has no patch id event"
+        digest(&messy).as_deref(),
+        Some(expected.as_str()),
+        "normalized"
+    );
+    assert_eq!(digest(&clean).as_deref(), Some(expected.as_str()));
+    assert_ne!(
+        digest(&trailer).as_deref(),
+        Some(expected.as_str()),
+        "trailers are kept"
+    );
+    assert_ne!(digest(&other).as_deref(), Some(expected.as_str()));
+    assert_eq!(digest(&unnamed), None, "an empty message has no digest");
+
+    // A merge, then its re-creation by `git rebase --rebase-merges` onto a
+    // moved base: another id, no patch id, the same message digest.
+    sandbox.git_at(&repo, 7_000, &["checkout", "-q", "-b", "side", "HEAD~2"]);
+    sandbox.commit_file(&repo, 7_000, "side.txt", "side\n");
+    sandbox.git_at(&repo, 7_100, &["checkout", "-q", "-b", "topic", "main"]);
+    sandbox.git_at(
+        &repo,
+        7_200,
+        &[
+            "merge",
+            "-q",
+            "--no-ff",
+            "-m",
+            "Merge the side work",
+            "side",
+        ],
+    );
+    let merge = sandbox.git_at(&repo, 7_200, &["rev-parse", "HEAD"]);
+    sandbox.git_at(&repo, 7_300, &["checkout", "-q", "main"]);
+    sandbox.commit_file(&repo, 7_300, "upstream.txt", "upstream moved on\n");
+    sandbox.git_at(&repo, 7_400, &["checkout", "-q", "topic"]);
+    sandbox.git_at(&repo, 7_400, &["rebase", "-q", "--rebase-merges", "main"]);
+    let recreated = sandbox.git_at(&repo, 7_400, &["rev-parse", "HEAD"]);
+    assert_ne!(merge, recreated, "the rebase re-created the merge");
+    let merge_stats = git::commit_stats(&repo, &merge).expect("merge");
+    let recreated_stats = git::commit_stats(&repo, &recreated).expect("recreated");
+    assert_eq!(recreated_stats.parents.len(), 2, "still a merge");
+    assert_eq!(
+        (
+            merge_stats.patch_id_sha256.as_deref(),
+            recreated_stats.patch_id_sha256.as_deref()
+        ),
+        (None, None)
+    );
+    assert!(merge_stats.message_digest_sha256.is_some());
+    assert_eq!(
+        merge_stats.message_digest_sha256,
+        recreated_stats.message_digest_sha256
+    );
+
+    // The events: the digest in its own event, bound to the commit, and no
+    // trace of the message anywhere.
+    let fingerprints = RepoFingerprints {
+        repo: "a".repeat(64),
+        project: "b".repeat(64),
+    };
+    let clean_stats = git::commit_stats(&repo, &clean).expect("clean");
+    let events = ah_badge_attribution::commit_events("ses", &fingerprints, &clean_stats, 9_000);
+    let Some(SessionEvent::SessionGitCommitMessageDigest(event)) = events.last() else {
+        panic!("the message digest event comes last: {events:?}");
+    };
+    assert_eq!(event.commit_sha, clean.as_bytes());
+    assert_eq!(event.repo_fingerprint, fingerprints.repo.as_bytes());
+    assert_eq!(event.message_digest_sha256, expected.as_bytes());
+    assert_eq!(event.timestamp, 9_000);
+    for event in &events {
+        let json = serde_json::to_string(event).expect("json");
+        assert!(
+            !json.contains("parser") && !json.contains("token"),
+            "{json}"
+        );
+    }
+    let unnamed_stats = git::commit_stats(&repo, &unnamed).expect("unnamed");
+    assert!(
+        !ah_badge_attribution::commit_events("ses", &fingerprints, &unnamed_stats, 9_000)
+            .iter()
+            .any(|event| matches!(event, SessionEvent::SessionGitCommitMessageDigest(_))),
+        "an empty message has no digest event"
     );
 }

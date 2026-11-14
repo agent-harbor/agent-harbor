@@ -349,6 +349,39 @@ pub enum TestDisposition {
     Blocked { reason: String },
 }
 
+/// The AHR import of one entry (`specs/Agent-Session-Supervision.md` §7.3,
+/// "Target execution profile and capability"): the import mode the
+/// production session writer provides and what the target does with the
+/// history it is given. Part of the entry, so its revision digest covers it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AhrImportDeclaration {
+    /// The import mode.
+    pub mode: AhrImportMode,
+    /// The most history, in tokens, the target holds before it compacts or
+    /// truncates it. The window belongs to the model a target profile
+    /// selects, not to the agent, so no entry declares one today; an
+    /// undeclared limit never proves that a history fits.
+    pub context_limit_tokens: Declared<u64>,
+    /// Whether the target compacts (summarizes) its history by itself, and
+    /// the cited source. The writers never compact; this is the agent's own
+    /// behaviour once it runs.
+    pub target_compaction: Declared<String>,
+}
+
+impl AhrImportDeclaration {
+    /// An import in `mode` whose context limit no source states.
+    pub fn new(mode: AhrImportMode, target_compaction: Declared<String>) -> Self {
+        Self {
+            mode,
+            context_limit_tokens: Declared::undeclared(
+                "the context window is the target model's; no source states it for a target \
+                 profile",
+            ),
+            target_compaction,
+        }
+    }
+}
+
 /// One versioned recovery capability (§6).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RecoveryCapability {
@@ -374,8 +407,10 @@ pub struct RecoveryCapability {
     pub probe: ProbeSpec,
     pub incompatibility: IncompatibilityPolicy,
     pub dangling_tool_calls: DanglingToolCalls,
-    /// The §7.3 AHR import mode the production writer provides, if any.
-    pub ahr_import: Option<AhrImportMode>,
+    /// The §7.3 AHR import the production session writer provides, if any.
+    /// `None` even where a writer exists (`agy`): a writer's presence alone
+    /// never makes the software a continuation target.
+    pub ahr_import: Option<AhrImportDeclaration>,
     pub disposition: TestDisposition,
     /// Code and spec locations this entry was taken from.
     pub sources: Vec<String>,
@@ -401,5 +436,16 @@ impl RecoveryCapability {
     /// The resume launch recipe, if resume is a launch.
     pub fn resume_recipe(&self) -> Option<&LaunchRecipe> {
         self.operations.resume.recipe()
+    }
+
+    /// Whether the entry promises supervision: it is `Supported` and names
+    /// its evidence test. Every other disposition (`Unproven`, `Blocked`, or
+    /// a `Supported` that names no test) promises nothing, wherever it is
+    /// shown or counted (§6, §13: an unsupported cell cannot pass).
+    pub fn supervision_promised(&self) -> bool {
+        matches!(
+            &self.disposition,
+            TestDisposition::Supported { evidence_test } if !evidence_test.trim().is_empty()
+        )
     }
 }

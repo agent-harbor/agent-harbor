@@ -1,20 +1,25 @@
-#+TITLE: ah claude --fs-snapshots agentharborfs on Linux resolves one global on-demand mount point, so two concurrent sessions on different workspaces collide with "FUSE host already mounted elsewhere"
+#+TITLE: With AGENTHARBORFS_FUSE_MOUNT_POINT set, a second AgentHarborFS workspace on Linux fails with "already mounted elsewhere" and is told to give up AgentHarborFS
 
 * Issue
   :PROPERTIES:
   :status: open
   :recorded: 2026-11-12
-  :observed_in: agent-harbor on =gpu-server-002= (NixOS), =ah= built at =agents= tip =e9cece4e058= (carries the on-demand overlay fix). Non-dev-mode (=AH_DEV_MODE= unset), a single user-owned =ah-fs-snapshots-daemon= serving on-demand FUSE.
-  :area: =crates/ah-fs-snapshots/src/agentharborfs.rs= (=ensure_fuse_host_for_workspace= / =prepare_fuse_workspace= use =ah_domain_types::get_default_mount_point()=), =crates/ah-domain-types/src/workspace.rs= (=DaemonPaths::default().mount_point()=), =crates/ah-fs-snapshots-daemon/src/fuse_manager.rs= (the "already mounted elsewhere" guard).
+  :observed_in: agent-harbor on =gpu-server-002= (NixOS), =ah= built at =agents= tip =e9cece4e058=; the remainder after =6c1eb77a1c5=, read from the code at =agents= =526df9aa670=
+  :area: =crates/ah-fs-snapshots/src/agentharborfs.rs= (=on_demand_mount_point=), =crates/ah-fs-snapshots-daemon/src/fuse_manager.rs= (=FuseError::AlreadyMounted=), =crates/ah-cli/src/agent/workspace.rs= (the "Try --fs-snapshots=git or --fs-snapshots=auto" advice)
   :END:
+
+  This issue was filed for a wider defect: in non-dev mode every workspace
+  resolved one global on-demand mount point, so two concurrent AgentHarborFS
+  sessions on different workspaces collided. =6c1eb77a1c5= fixed that (a
+  per-workspace on-demand mount point and a daemon that holds several mounts).
+  What follows is the part it left open.
 
 * Observed
 
-  With the on-demand overlay fix live (the Linux sibling of the 2026-11-06
-  issue, resolved at =e9cece4e058=), a first agentharborfs session mounts the
-  host and runs fine. A **second** =ah claude --fs-snapshots agentharborfs
-  --working-copy cow-overlay= launched against a **different** workspace, while
-  the first is still mounted, fails at workspace preparation:
+  =on_demand_mount_point= honours a non-empty =AGENTHARBORFS_FUSE_MOUNT_POINT=
+  verbatim, for the deliberate single-workspace case. With that variable
+  exported, every workspace again resolves the same mount point, and a second
+  session on a different workspace fails exactly as before the fix:
 
   #+begin_example
   Provider 'agentharborfs' failed to prepare cow-overlay working-copy mode:
@@ -23,54 +28,35 @@
     Try --fs-snapshots=git or --fs-snapshots=auto
   #+end_example
 
-  Two sessions on the **same** workspace do *not* collide: the daemon's
-  =fuse_backstore_matches_workspace= check recognises the already-mounted host's
-  overlay =lower_root= as that workspace and reuses it, placing each session in
-  its own =/branches/<id>/= subtree. Verified: two =ah claude= sessions over the
-  same =~/ah-fuse-fix= ran concurrently, each in its own branch under one shared
-  host, both completed. The collision is specifically **different workspaces**.
+  The message names neither the override nor the cause (one mount point can
+  serve one workspace's overlay at a time). Its advice, =--fs-snapshots=git= or
+  =auto=, silently abandons AgentHarborFS.
 
-* Root cause (grounded)
-
-  The provider resolves the on-demand mount point with
-  =ah_domain_types::get_default_mount_point()=
-  (=agentharborfs.rs:741,846=), which is =DaemonPaths::default().mount_point()=
-  (=workspace.rs:572=). In **dev mode** =DaemonPaths= appends the worktree suffix
-  (the same mechanism that keeps two worktrees' state dirs apart), so each
-  worktree gets its own mount point (=/run/user/1003/agentharborfs-agent-harbor-<id>=)
-  and the collision is masked. In **non-dev mode** there is no suffix: every
-  workspace resolves to the single per-user path =/run/user/1003/agentharborfs=.
-
-  The on-demand overlay sets =overlay.lower_root = <workspace>=, so one mount
-  point can serve exactly one workspace at a time. The daemon therefore refuses
-  a second, different =lower_root= at the same mount point ("already mounted
-  elsewhere") rather than allocating a distinct mount for it.
+  This output is the one recorded on =gpu-server-002= before =6c1eb77a1c5=; the
+  override case after it is inferred from the code (=on_demand_mount_point= and
+  the unchanged =FuseError::AlreadyMounted= path), not measured.
 
 * Expected
 
-  A pool (or a single user) running agentharborfs sessions over more than one
-  repository on the same machine is the intended use. Concurrent sessions on
-  **different** workspaces should each get an isolated overlay, not be mutually
-  exclusive. In non-dev mode the on-demand mount point should be derived
-  per-workspace (as dev mode already does via the worktree suffix), or the
-  overlay host should support multiple =lower_root= subtrees under one mount,
-  so the second session provisions its own overlay instead of failing.
+  Not specified. Proposed: when the requested mount point already serves
+  another workspace, the error says so, names the workspace it serves and
+  =AGENTHARBORFS_FUSE_MOUNT_POINT= when that variable chose the point, and
+  suggests unsetting it (or choosing a distinct one per workspace) before it
+  suggests another snapshot provider.
 
-  (Workaround today: give each session a distinct =AGENTHARBORFS_FUSE_MOUNT_POINT=.
-  The error message names neither that override nor the real cause — it suggests
-  =--fs-snapshots=git/auto=, which silently abandons agentharborfs.)
+* Evidence
 
-* Suggested direction
+  - =crates/ah-fs-snapshots/src/agentharborfs.rs=, =on_demand_mount_point=:
+    the override is returned before the per-workspace suffix is applied.
+  - =crates/ah-fs-snapshots-daemon/src/fuse_manager.rs=, the mount-conflict
+    branch that returns =FuseError::AlreadyMounted(existing_mp)=.
+  - =crates/ah-cli/src/agent/workspace.rs=: the provider-preparation errors
+    append "Try --fs-snapshots=git or --fs-snapshots=auto".
 
-  Derive the non-dev-mode on-demand mount point per-workspace (hash the
-  workspace path into the mount-point leaf, mirroring the dev-mode worktree
-  suffix in =DaemonPaths=), so =ensure_fuse_host_for_workspace= requests a
-  distinct mount per =lower_root=. Alternatively, teach the host/daemon to carry
-  several overlays (one =lower_root= per branch subtree) under a single mount
-  point. Either way, update the "already mounted elsewhere" diagnostic to name
-  the mount-point override and the real cause instead of pointing at git.
-
-* Cross-references
-  - =issues/2026-11-06-ah-branch-create-agentharborfs-on-linux-requires-the-workspace-inside-an-agentharborfs-mount.org= (the on-demand overlay fix this builds on; resolved at =e9cece4e058=).
-  - =issues/2026-11-08-ah-branch-create-agentharborfs-on-windows-cannot-find-the-winfsp-host-binary-...= and the macOS daemon sibling: the other two platforms' on-demand prerequisites.
+* Related
+  - =6c1eb77a1c5= (the per-workspace mount point; its live test is
+    =agentharborfs_fuse_on_demand_distinct_workspaces_do_not_collide= in
+    =crates/ah-fs-snapshots/tests/agentharborfs_fuse_on_demand.rs=).
+  - =specs/FS-Snapshots/FS-Snapshots-Overview.md= and =specs/Test-Filesystem.md=
+    (=AGENTHARBORFS_FUSE_MOUNT_POINT=).
   - dotfiles =docs/agentharborfs-dogfood-notes.md= (the shared trial channel).

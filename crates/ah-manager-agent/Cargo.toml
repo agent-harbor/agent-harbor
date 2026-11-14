@@ -11,10 +11,12 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+ah-config-types = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-lib-loader = { workspace = true }
 ah-local-db = { workspace = true }
 ah-notification-routing = { workspace = true }
+ah-process-output = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 ah-running-agent = { workspace = true }
 

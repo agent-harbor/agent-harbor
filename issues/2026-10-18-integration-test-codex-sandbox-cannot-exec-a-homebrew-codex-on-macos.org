@@ -47,6 +47,21 @@
     progress at the time.
   - =ls -la /opt/homebrew/bin/codex=: a symlink into =/opt/homebrew/Caskroom/codex/0.162.1/bin/codex=.
 
+* Later observation (2026-11-13)
+
+  On origin/agents @ 054f88217 (a fresh worktree) and on the AQ6 site-modes
+  follow-up on top of it, =just test-rust-package-focused ah-cli
+  task::tests::integration_test_codex_sandbox= now fails with exit status 1
+  and a different single line, from codex itself rather than from the exec:
+
+  #+begin_example
+  Error: thread/start: thread/start failed: failed to load configuration: Failed to synchronize managed preferences (code -32600)
+  #+end_example
+
+  So on that host codex now starts in the sandbox and then cannot read its
+  managed (macOS configuration-profile) preferences. Whether the exec refusal
+  above is gone, or this host now has codex from elsewhere, was not checked.
+
 * Related
 
   - =issues/2026-10-16-the-darwin-workspace-shard-fails-23-tests-across-eight-crates.org=

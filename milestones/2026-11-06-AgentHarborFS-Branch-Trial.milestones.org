@@ -39,8 +39,8 @@
     - [X] Issues filed:
       [[file:../issues/2026-11-06-ah-branch-create-agentharborfs-fails-on-macos-because-the-fs-snapshots-daemon-is-not-running-and-cannot-be-spawned-on-demand.org][macOS daemon]]
       and
-      [[file:../issues/2026-11-06-ah-branch-create-agentharborfs-on-linux-requires-the-workspace-inside-an-agentharborfs-mount.org][Linux mount precondition]]
-      (agent-harbor =e8ff1d4a748=).
+      Linux mount precondition
+      (agent-harbor =e8ff1d4a748=; the Linux issue was fixed in =1b11388a9a5=).
 
 *** Verification
     - [X] Both issue files exist under =issues/= and are grounded in the spec and

@@ -1010,6 +1010,46 @@
         untouched. Amendments "LU-M6 slice 3b" in =specs/Live-Upgrades.md= are
         proposed, awaiting approval; one is marked product-level (the =failed
         (<reason>)= display of a rolled-back session) and awaits the operator.
+      - [X] Slice 3c (2026-11-12): the eager upgrade end to end against the real
+        daemon (=crates/ah-cli/tests/eager_upgrade_real_daemon_lu_m6.rs=,
+        =eager_upgrade_resumes_conversation_claude= and its rollback companion).
+        A real =ah claude --detach= starts the daemon, the runner and a stand-in
+        agent (the real session watcher pins its native session, the real
+        =ah agent turn-boundary= hook reports its turn ends), a newer agent is
+        installed, and the daemon's own eager trigger asks the runner: the
+        conversation resumes in the new runner (same session id, the native
+        session continued and not forked, generation +1, the new agent), the
+        daemon advanced the epoch once and recorded
+        =session.execution_profile_changed= under it, =ah upgrade status= shows
+        no pending change, the daemon's recording runs on across the generations
+        with no gap or duplicate and no terminal status, an attached viewer rides
+        through, and both the viewer and =ah session prompt= reach the new agent.
+        Defect found and fixed: the detached launch hosting the old runner
+        settled the session when its recorder returned, so the old runner's exit
+        after a hand-over (or a rollback, which ends 75) ended the row
+        =completed= while the conversation ran on; the session vanished from
+        =ah upgrade status= and =ah session prompt= tried to resume it by
+        forking its workspace. A recorder whose agent's exit was the hand-over now
+        marks it (=RecorderTerminalStatus::mark_handed_over=) and the launch's
+        =LaunchSettlement::settle= leaves the row, report and notifications
+        alone; a rollback that failed leaves the terminal status =interrupted=.
+        Amendments "LU-M6 slice 3c" in =specs/Live-Upgrades.md= (the launch
+        settles nothing after a hand-over; the eager trigger's cadence: a
+        judgement stands for 10 minutes, so an agent installed after it is acted
+        on within 10 minutes and one tick; the test row) are proposed, awaiting
+        approval. Stand-ins are justified in the test's header.
+        Review fixes (2026-11-12): the adopting runner (new or rollback) takes
+        over the launch's settlement (=ah agent record --adopt= in =main.rs=,
+        =LaunchSettlement::own_run_directory=): the owner marker names it, and
+        when its agent ends the session it finishes the report, publishes
+        =session.finished= and ends the row; a runner that stands down settles
+        nothing. The e2e tests no longer depend on load (the stand-in agent
+        installs the newer version as its first act, before the daemon's first
+        eager look), pin the row, report state and owner marker after the
+        hand-over and the rollback, and end the session to check the adopted
+        runner settles it. Still open: the agent's final message of a detached
+        run (read from the launch's log), and a report left =running= when the
+        adopting runner dies.
     - [ ] From LU-M4: viewers wait while the session reports
       =RunnerReplacing= before they upgrade (=viewer_and_agent_upgrade_at_once=),
       and the agent rollback starts the older agent outside the newer
@@ -1141,6 +1181,22 @@
       file: crates/ah-cli/src/upgrade_cmd.rs
       description: The daemon's recheck marks the pending session, runs nothing, keeps its judgement for 10 minutes, and judges again once the interval passes or the installed version changes.
       status: passing (2026-11-06)
+    - test_name: eager_upgrade_resumes_conversation_claude
+      file: crates/ah-cli/tests/eager_upgrade_real_daemon_lu_m6.rs
+      description: Real daemon, runner, recorder, session watcher, hook command, viewer and CLI, with a stand-in claude (two installed versions behind a link). The daemon's eager trigger upgrades the running session at its checkpoint: same session id, the native session continued (one transcript, the earlier turns in the first request after the upgrade), runner generation +1 with the old runner's last frame sequence adopted, the epoch advanced once, one agent session.execution_profile_changed under it, no pending change in ah upgrade status, no terminal status and no gap or duplicate in the daemon's recording, the viewer riding through, a viewer line and ah session prompt reaching the new agent.
+      status: passing (failed with the eager trigger off, the epoch advance off, the profile-change append off, the launch settlement fix off and the adopting runner's settlement off, 2026-11-12)
+    - test_name: eager_upgrade_rolls_back_when_the_new_agent_cannot_resume
+      file: crates/ah-cli/tests/eager_upgrade_real_daemon_lu_m6.rs
+      description: The same world with a new agent that migrates the native session file and exits: the session ends on the agent it had, running, with the file restored, as generation 3; the epoch advanced twice, the profile change is the rollback form, ah upgrade status shows the failed upgrade with the change still pending, and ah session prompt reaches the restored agent. No viewer (an open issue).
+      status: passing (failed with the eager trigger off, the epoch advance off, the launch settlement fix off and the adopting runner's settlement off, 2026-11-12)
+    - test_name: a_launch_whose_recorder_handed_the_session_over_settles_nothing
+      file: crates/ah-cli/src/detach.rs
+      description: Real SQLite: a launch whose recorder marked a hand-over (Ok after a confirmed one, EX_TEMPFAIL after a rollback) leaves the row running with no end; the same settlement without the mark ends it.
+      status: passing (failed with the mark ignored, 2026-11-12)
+    - test_name: the_hand_over_mark_is_shared_and_is_not_a_status
+      file: crates/ah-tui/src/record/terminal_status.rs
+      description: The mark is shared by the clones of a slot, unset until the recorder sets it, and no terminal status.
+      status: passing (2026-11-12)
 
 *** LU-M6 hand-off (2026-11-10, session lu-m6, updated at the end of slice 2b)
     - Landed on =agents=: slice 1, =ah agent record --adopt= (25e20515ddc); slice
@@ -1182,8 +1238,24 @@
       trigger's one request per pending change after a restart). Slice 3b
       (2026-11-12, session lu-m6c) built the automatic rollback (see the
       deliverable above; its amendments are proposed and await approval).
-      Slice 3, remaining: =eager_upgrade_resumes_conversation_claude= end to
-      end against the real daemon (today's e2e tests use a stand-in daemon),
+      Slice 3c (2026-11-12, session lu-m6c) built
+      =eager_upgrade_resumes_conversation_claude= end to end against the real
+      daemon, with a rollback companion (see the deliverable above). What it
+      leaves open: the final runner of an upgraded detached launch settles no
+      report and publishes no =session.finished= (the adopted runner is not a
+      launch;
+      =issues/2026-11-12-the-final-runner-of-an-upgraded-detached-launch-settles-no-report-or-finished-notification.org=);
+      a viewer that reaches a new runner that then stands down ends with the
+      session instead of waiting for the rollback runner
+      (=issues/2026-11-12-a-viewer-attached-when-the-new-runner-fails-and-stands-down-ends-with-the-session.org=,
+      so the rollback companion attaches no viewer); the runner reports the new
+      agent's version as =?= (=session.upgrade.completed.to=), so the profile
+      change carries =null= for it, which the spec allows; the daemon notices an
+      install within 10 minutes of the last judgement (a session list or
+      =ah upgrade status= read judges too), so a test must install the agent
+      before anything reads the session through the daemon; the installed build
+      of =ah= does not move in the test (no activation store), so the runner
+      half of the profile change is not exercised end to end. Slice 3, remaining:
       the =--now= interrupt variant, and what the rollback leaves open: the
       viewer does not print the native resume command (it only sees a runner
       that never answers, status 75 after 150 s), the hub and the WebUI carry
@@ -1211,7 +1283,10 @@
       end with their stream (their handling is not built).
     - Open from reviews / issues filed: a dim suggestion in Claude's empty composer may read as a draft;
       a runner hosted as its own systemd unit refuses (=unit-hosted-runner=);
-      the hand-off's sandbox, mounts and account fields stay empty; the
+      the hand-off's sandbox, mounts and account fields stay empty (a
+      sandboxed launch now refuses the hand-over, =sandbox-not-adoptable=,
+      proposed amendment awaiting the operator; the account is
+      =issues/2026-11-14-a-live-upgrade-hand-off-carries-no-account-selection-and-the-successor-may-switch-accounts.org=); the
       =drain()= frame-sequence undercount (=last_emitted_frame_seq=) was
       real and is fixed in slice 3a (events are numbered at queue time); non-Linux cannot walk parentage for a launcher that
       does not exec the runner. =ah-tui= =forced_recorded_stop_signals_only_supervisor=

@@ -1,0 +1,167 @@
+#+TITLE: Four tests kill processes by command-line pattern, so a run can kill processes it did not start
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :resolved: 2026-11-14 (ecbd23f8e, 284f9e261, 4c7e5cb87; guard: crates/ah-cli/tests/kill_only_started_pids.rs)
+  :recorded: 2026-11-13
+  :observed_in: agent-harbor @ e515c4022 (=agents=); source read, not run
+  :area: crates/ah-cli/tests/launcher_reaps_failed_daemon_restarts.rs, crates/ah-cli/tests/launch_with_held_database_migration_lock.rs, crates/ah-cli/tests/desktop_macos_current_user.rs (kill_any_running_fixture), crates/ah-mux/src/kitty.rs (the non-Linux kitty test-instance cleanup)
+  :END:
+
+* Observed
+
+  Four test clean-ups select the processes they kill with =pkill -f=, which
+  matches against every process's whole command line on the host, not only
+  the processes the test started:
+
+  - =launcher_reaps_failed_daemon_restarts.rs=, the root guard's =Drop=:
+    =pkill -KILL -f <the test's temporary root>= (the module doc says "the
+    test's root by a =pkill -f= of its path, on success and on panic alike").
+  - =launch_with_held_database_migration_lock.rs=, the same guard's =Drop=:
+    =pkill -KILL -f <the test's temporary root>=.
+  - =desktop_macos_current_user.rs=, =kill_any_running_fixture=:
+    =/usr/bin/pkill -f Fixture.app/Contents/MacOS/fixture=. The pattern names
+    no run at all: it kills the fixture of every concurrent run of this test
+    on the host, from any checkout.
+  - =crates/ah-mux/src/kitty.rs=, the =#[cfg(not(target_os = "linux"))]=
+    branch of the stale kitty test-instance clean-up:
+    =pkill -f "kitty --listen-on unix:<socket>"=.
+
+  A temporary-root or socket path in the pattern makes an accidental match
+  unlikely but not impossible: any process whose command line contains that
+  text is killed, including an agent session whose prompt or arguments quote
+  it (an agent investigating the test, a log tail, an editor), which is
+  exactly the failure below.
+
+  Not run in this review, on the operator's instruction (do not run a test
+  that kills by pattern).
+
+* Expected
+
+  Operator rule (dotfiles =docs/old-school-tmux-home-fleet-development.md=,
+  the process-killing rule, commit 5126e11, 2026-11-13): never =pkill= or
+  =killall= by program name and never =pkill -f=; "This holds for test code
+  too: a test kills only the PIDs it started." The incident behind the rule:
+  on 2026-11-13 at 15:06:17Z a sub-agent on home-pc ran =pkill -f nothing=
+  and ended every agent session whose prompt (passed in its argv) contained
+  the word "nothing": power-metering, prc-channels, exf-flake and
+  acq-approval, exits 143 and 137. The commit attributes that =pkill= to an
+  ah-cli tmux test; the sub-agent's transcript shows it was the first command
+  of the sub-agent's own shell call, ahead of a =remote_agent_matrix= test run,
+  and no test in this repository ran it (the four below kill by other
+  patterns). It shows how far any pattern reaches on a fleet host, which is
+  why the tests here must not use one either.
+
+  The repository already follows this elsewhere:
+  =scripts/xvfb-run-test.sh= (=cleanup_owned_wezterm_mux_servers=) selects
+  wezterm mux servers by the private socket in their environment,
+  =crates/ah-mux/src/wezterm.rs= deliberately does not =pkill -f
+  wezterm-mux-server=, and =live_e2e_session_via_lr3_image.rs= forbids
+  stopping servers by name. =launcher_reaps_failed_daemon_restarts.rs=
+  already tears its processes down through
+  =ah_test_process_tree::ProcessTree= (environment marker, process group,
+  parent links); the =pkill -f= of the root is a second sweep on top of it.
+
+* Evidence
+
+  #+begin_example
+  git grep -nE '"pkill"|SYSTEM_PKILL' -- crates
+  #+end_example
+
+* Suggested direction
+
+  - Drop the =pkill -f <root>= sweeps and rely on =ProcessTree=, which already
+    identifies the test's processes by an environment marker it set; where
+    something escapes it, extend =ProcessTree= rather than sweep by name.
+  - =desktop_macos_current_user.rs=: record the fixture's PID when the test
+    launches it (or the PID the launch reports) and kill that one.
+  - =kitty.rs= (=kill_stale_test_kitty=): the instance it reaps was started
+    by an earlier run that nextest killed, so the current run has no PID for
+    it. Have the run that starts kitty write its PID beside the worktree's
+    socket, and have the clean-up signal that PID only after confirming it is
+    still a kitty listening on that socket. The trade-off: a PID file can go
+    stale, which the confirmation covers.
+
+* Resolution
+
+  - ecbd23f8e: =launch_with_held_database_migration_lock.rs= and
+    =launcher_reaps_failed_daemon_restarts.rs= drop the =pkill -KILL -f <root>=
+    sweep and stop the stand-in agent through =common/recorded_process.rs=:
+    its PID with its =/proc/<pid>/stat= start time, signalled only while both
+    match. =PrivateDaemon::stop= signals the PID-file PID only while that
+    process's environment holds =AH_HOME=<home>=; it now checks that again
+    before every later signal, so a daemon that has exited and had its PID
+    reused is never signalled. =desktop_macos_current_user.rs= records the
+    fixture instance it opened (exact executable path and start time) and
+    stops only that one.
+  - 284f9e261: =live_anti_halting_record.rs= and the recorded harness
+    (=tests/anti-halting-recorded-harness/src/stuck_commands.rs=) drop
+    =pkill -P=. A =sleep= shim first on the stalled command's =PATH= records
+    its own PID and execs the real =sleep=, and each stand-in kills that PID,
+    with no start-time check: the =sleep= runs 600 s and only the stand-in
+    ends it, so it is alive whenever it is killed. The harness's stuck command
+    is =bash -c= with one simple command, which execs it, so =kill "$stuck"=
+    ends it.
+  - 4c7e5cb87: =ah-mux='s stale test kitty is stopped through the process
+    group it recorded, checked against its start time; the Linux =/proc= argv
+    scan and the non-Linux =pkill -f= it replaced both selected by command
+    line.
+  - =tests/prune-cargo-target-units-test= and
+    =tests/sweep-cargo-target-lru-test=, which =just test-sweep-cargo-target=
+    runs on the host, killed their holders with =pkill -P <pid>= and then
+    =kill <pid>=, and kept a holder they had already stopped and reaped on
+    the list the =EXIT= trap stops again; the sweep test also added PIDs read
+    from PID files, of processes it had not forked. Both now record each
+    holder with its start identity (=scripts/lib/test-started-processes.sh=,
+    on =ah_process_start_identity=), stop it only while that still matches,
+    and forget it once stopped. A holder that forks (the prune test's two
+    build sessions, and its fake =cargo=, =zsh= and =.cargo-wrapped= scripts,
+    which fork their =sleep=) runs under =setsid= and is stopped by the
+    process group it leads.
+  - Each of the two scripts marks its run (=AH_TEST_STARTED_MARKER=) and ends
+    with a case that fails if any process holding the marker still runs once
+    everything recorded is stopped, and stops those too.
+
+  The guard, =crates/ah-cli/tests/kill_only_started_pids.rs=:
+
+  - =test_code_never_kills_by_name_pattern_or_parentage= scans every crate's
+    =tests= directory and the top-level =tests= tree: Rust, shell, Python and
+    JavaScript, and files without an extension whose =#!= names a shell or
+    Python. It fails on a non-comment line holding =pkill=, =killall= or
+    =pgrep= (a =pgrep= result is what a two-step kill feeds to =kill=), except
+    a line that runs it in a guest VM through the computer-use scripts' =vm=
+    helper, and seven lines allowed by name with a reason (a read-only
+    probe, processes chosen by the run's own =XDG_RUNTIME_DIR=, a guest
+    heredoc, and prose). An allowance that stops matching fails it too.
+  - =the_scan_flags_each_form_the_earlier_tests_used= checks the scanner on
+    each form above, including =child=$(pgrep -P "$stuck")=, and on the lines
+    it must leave alone.
+  - =a_stat_line_yields_its_start_time_whatever_the_process_name= checks the
+    =/proc/<pid>/stat= parse on names with spaces and parentheses.
+  - =a_recorded_process_is_not_signalled_once_its_pid_names_another_process=
+    and =a_private_daemon_stop_signals_only_a_process_of_its_namespace= (no
+    =AH_HOME=, a sibling path, its own) check the two Rust helpers.
+
+  Revert checks, 2026-11-14 (details in the commits):
+  - With the pre-fix versions of the files ecbd23f8e and 284f9e261 changed,
+    the scan fails naming each of their kills.
+  - With the start-time check removed from =RecordedProcess::kill= and the
+    =AH_HOME= check removed from =PrivateDaemon::stop=, their tests fail.
+  - With the fake holders started without =setsid=, the prune test's
+    final case fails on the =sleep= each one forked.
+
+  Not covered by the scan: non-test sources (=kitty.rs= above, fixed by hand)
+  and processes chosen by an environment entry, which the scan cannot tell
+  from a pattern and which it allows by name.
+
+* Related
+
+  - Found by the same search, test code outside the four above:
+    =scripts/test_probe_agent_credential_switch.py=
+    (=pkill -f "^sleep <marker>$"=, run only when the test is already failing).
+  - =webui/e2e-tests/start-servers.sh= killing every checkout's dev server
+    (fixed in =08d8c70d2cc=: it now stops only the process group it
+    recorded) and
+    =issues/2026-10-23-a-clean-restart-in-one-worktree-destroys-the-zfs-test-tree-every-other-worktree-is-using.org=:
+    the same class of defect in a harness script and a recipe.

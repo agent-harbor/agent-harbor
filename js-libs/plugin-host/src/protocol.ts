@@ -23,8 +23,11 @@ const Ajv2020 = _Ajv2020 as unknown as typeof _Ajv2020.default;
 
 /** The protocol version this host build implements. */
 export const PROTOCOL_MAJOR = 1;
-/** The highest minor of {@link PROTOCOL_MAJOR} this host understands. */
-export const PROTOCOL_MINOR = 0;
+/**
+ * The highest minor of {@link PROTOCOL_MAJOR} this host understands: 1, the
+ * `slot/upsert` method and the manifest's slot `location`.
+ */
+export const PROTOCOL_MINOR = 1;
 
 /** Absolute path to the shared JSON Schema (single source of truth). */
 export const SHARED_SCHEMA_PATH = fileURLToPath(
