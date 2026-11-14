@@ -980,6 +980,11 @@ fn authorize_approval_request_tail(method: &Method, tail: &str) -> Result<(), Se
     match rest {
         None => allow_method(method, &[Method::GET]),
         Some("decision" | "withdraw") => allow_method(method, &[Method::POST]),
+        // The agent's guarded actions on the request's prepared surface and the
+        // verification of a confirmation page (APR-AREQ3). The surface's handle
+        // and heartbeat (`surface`, `surface/heartbeat`) are a person's: the
+        // handle is full control of the page, payment fields included.
+        Some("surface/actions" | "surface/verify") => allow_method(method, &[Method::POST]),
         Some(_) => Err(sdk_forbidden()),
     }
 }
@@ -1297,6 +1302,22 @@ mod tests {
         assert!(!allowed(Method::PUT, "/approval-requests/7/decision"));
         assert!(!allowed(Method::POST, "/approval-requests/"));
         assert!(!allowed(Method::POST, "/approval-requests/7/other"));
+        // The agent's guarded surface actions, but never the person's handle.
+        assert!(allowed(
+            Method::POST,
+            "/approval-requests/7/surface/actions"
+        ));
+        assert!(allowed(Method::POST, "/approval-requests/7/surface/verify"));
+        assert!(!allowed(
+            Method::GET,
+            "/approval-requests/7/surface/actions"
+        ));
+        assert!(!allowed(Method::GET, "/approval-requests/7/surface"));
+        assert!(!allowed(Method::POST, "/approval-requests/7/surface"));
+        assert!(!allowed(
+            Method::POST,
+            "/approval-requests/7/surface/heartbeat"
+        ));
         // Capability policy and grants are a person's.
         for path in [
             "/capability-policy",

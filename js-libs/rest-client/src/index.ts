@@ -421,6 +421,8 @@ export type {
   ApprovalActorKind,
   ApprovalAuditEntry,
   ApprovalDecisionRecord,
+  ApprovalCompletion,
+  ApprovalSurface,
   ApprovalPendingGrant,
   ApprovalRequest,
   ApprovalRequestListResponse,

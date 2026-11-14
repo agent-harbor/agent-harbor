@@ -614,6 +614,11 @@ pub struct ServerConfig {
     /// ([`crate::session_credentials`]). `None` uses the vault of the
     /// daemon's credential registry (`credential_registry`), when it has one.
     pub session_credentials: Option<crate::session_credentials::SharedSessionCredentials>,
+    /// Where the payment methods Agent Harbor fills from are kept
+    /// ([`crate::payment_methods`], APR-AREQ5). `None` uses the vault of the
+    /// daemon's credential registry (`credential_registry`), when it has one;
+    /// without either, no payment is ever filled.
+    pub payment_methods: Option<crate::payment_methods::SharedPaymentMethods>,
 
     /// SDS9: the helper process that reads the Apple Messages store for its
     /// history adapter (`ah history read-apple-messages`; the daemon never
@@ -1359,6 +1364,7 @@ impl Default for ServerConfig {
             data_access_policy: Default::default(),
             endpoint_credentials: None,
             session_credentials: None,
+            payment_methods: None,
             history_store_reader: None,
             endpoint_approval_timeout: crate::endpoint_brokers::DEFAULT_APPROVAL_TIMEOUT,
             step_up_factors_path: None,
