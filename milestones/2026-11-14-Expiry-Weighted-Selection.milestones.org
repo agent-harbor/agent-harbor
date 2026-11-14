@@ -215,3 +215,26 @@
       description: Live bindings by days-to-reset and the unspent share per completed window are within the MAS-AREQ7 measures, proxy-hosted sessions only (local launches are not visible).
       status: pending
       allowed_mocks: none (the live fleet)
+
+* Decisions that shape later campaigns
+
+  The operator decided the open rows of [[file:../specs/Credentials-Management.md][Credentials-Management.md]]
+  § Operator decisions (OD-1 to OD-35) on 2026-11-14. None of them is built by this campaign, which ships only
+  the weekly-reset ordering of MAS-AREQ7. The rows that bind the rest of MAS, and so a second milestones file
+  that this campaign does not write, are:
+
+  - Admission (MAS-AREQ2): OD-5 (the binding window of 24 hours or less, never an invented 5-hour limit, AL48-SEL),
+    OD-10 (no fixed ceiling: a dynamic cap from admission, a very conservative hard cap only as a fail-safe),
+    OD-11 (one provider-neutral reading rule), OD-13 (a single admission owner), OD-15, OD-17 (the request fields).
+  - Enforcement: OD-16 and OD-22 (enforce at once, Codex entitlement in advise until probed, OD-4).
+  - Entitlement (MAS-AREQ6): OD-19 to OD-24, OD-27.
+  - Reserve planner (MAS-AREQ1): OD-3, OD-9, OD-14, OD-18 (the hub is the planner owner; hub redundancy is open, see the issue
+    on it), OD-6 (description words as features, configurable).
+  - Queue and interactive launches (MAS-AREQ4): OD-12 (backfill across classes), OD-25 (the interactive gate).
+  - Banked resets: OD-28 to OD-35 (automatic claims after one supervised claim, Claude advisory, consume more while a
+    credit exists); the policy is in the banked-reset section of the spec.
+  - Not selection: OD-30 became RLP-AREQ8 in Remote-LLM-Proxy.md (Luna fallback as a user setting) and has its own issue.
+
+  That second file needs the executor table, the dependency order (admission before entitlement and the reserve planner, banked
+  resets last) and the tests for the interactive gate, the automatic claim policy and the uniform reading rule, none of which
+  are in the test strategy yet.
