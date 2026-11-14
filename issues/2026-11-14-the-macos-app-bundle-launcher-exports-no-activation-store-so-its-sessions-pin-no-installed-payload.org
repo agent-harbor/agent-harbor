@@ -1,0 +1,56 @@
+#+TITLE: The macOS app bundle's stable launcher exports no activation store, so its daemon and sessions pin no installed payload
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor =agents= @ =aa9b0f4068b= (code reading; not reproduced on an installed app bundle)
+  :area: =electron-app/build-resources/ah-macos-launcher.sh= (shipped as =Contents/Resources/cli/ah-launcher=)
+  :END:
+
+* Observed
+
+  The macOS stable launcher runs =~/Library/Application Support/Agent Harbor/current/bin/ah=
+  or =versions/<current.json version>/bin/ah=, or falls back to the bundled
+  =Resources/cli/ah=. It exports none of the activation-store variables.
+  Each Linux launcher does export them before it runs an activated payload
+  (=packaging/nfpm/launchers/agent-harbor-launcher=,
+  =packaging/portable/ah-launcher=, =packaging/appimage/ah-launcher=):
+  =AH_ACTIVATION_STORE=, =AH_RUNTIME_ROOT=, =AH_RUNTIME_ROOT_CHANNEL=,
+  =AH_RUNTIME_VERSION= and =AH_RUNNER_VERSION=.
+
+  As a result, an =ah= started through the macOS app bundle's launcher behaves
+  like a development build:
+
+  - managed-launch admission
+    (=ah_session_supervision::runtime::resolve_managed_runtime_for_executable=)
+    classifies every session as =DevelopmentSource=. It pins the executable's
+    path and hash, not the installed-version payload, so the obligation holds
+    no live reference that blocks activation cleanup
+    (=specs/Agent-Session-Supervision.md= §3: "The runtime or installed-version
+    payload named by an open obligation is a live resource reference");
+  - =ah daemon serve= records no daemon live reference (it needs
+    =AH_ACTIVATION_STORE=);
+  - the host has no current build (=specs/Live-Upgrades.md= § "What is
+    current" reads it from =AH_ACTIVATION_STORE=).
+
+  Until =2026-11-14-a-daemon-a-source-built-ah-spawned-refuses-every-session-it-launches=
+  was fixed, the same launch refused every session instead, because the CLI's
+  =AH_DAEMON_PAYLOAD_VERSION= was counted as an installed marker. That marker
+  never made this path resolve as installed.
+
+* Expected
+
+  When the launcher runs a payload from the activation store, it exports the
+  same package-manager-neutral store contract as the Linux launchers, so that
+  the daemon and every session it launches pin the activated payload. The
+  bundled fallback (no activated payload) needs a decision: it is package
+  source, not an activation, so it should either export nothing or activate
+  first.
+
+* Notes
+
+  Exporting =AH_ACTIVATION_STORE= also turns on current-build governance and
+  daemon live references on every app-bundle Mac. That has to be checked
+  against an installed bundle (=crates/ah-activation-store/tests/m5_platform_package_matrix.rs=
+  stages the macOS layout) before the launcher changes.

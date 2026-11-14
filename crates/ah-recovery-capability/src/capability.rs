@@ -437,4 +437,15 @@ impl RecoveryCapability {
     pub fn resume_recipe(&self) -> Option<&LaunchRecipe> {
         self.operations.resume.recipe()
     }
+
+    /// Whether the entry promises supervision: it is `Supported` and names
+    /// its evidence test. Every other disposition (`Unproven`, `Blocked`, or
+    /// a `Supported` that names no test) promises nothing, wherever it is
+    /// shown or counted (§6, §13: an unsupported cell cannot pass).
+    pub fn supervision_promised(&self) -> bool {
+        matches!(
+            &self.disposition,
+            TestDisposition::Supported { evidence_test } if !evidence_test.trim().is_empty()
+        )
+    }
 }

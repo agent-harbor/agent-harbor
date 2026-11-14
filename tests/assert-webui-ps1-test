@@ -123,15 +123,20 @@ expect_in_output exits "stub: refusing to start"
 expect_in_output exits "exited (code 3)"
 
 # 3. ah never listens: time out, and show the server's own log.
-# A distinctive duration, so the leak check below matches only this stub.
-make_stub hangs 'echo "stub: still migrating" >>"$log"; exec sleep 6011'
+# The stub records its PID before it becomes `sleep` (same process), so the
+# leak check below looks at, and kills, exactly the process this case
+# started; nothing is matched by name or pattern.
+make_stub hangs "echo \$\$ >'${work}/hangs.pid'; echo \"stub: still migrating\" >>\"\$log\"; exec sleep 6011"
 run_case hangs 3
 [ "$case_status" -ne 0 ] || fail "hangs: expected FAIL, got PASS"
 expect_in_output hangs "stub: still migrating"
 expect_in_output hangs "did not become reachable"
 sleep 1
-if pgrep -f '^sleep 6011$' >/dev/null 2>&1; then
-  pkill -f '^sleep 6011$' || true
+hangs_pid="$(cat "${work}/hangs.pid" 2>/dev/null || true)"
+[ -n "$hangs_pid" ] || fail "hangs: the stub never ran (no ${work}/hangs.pid)"
+# Still the stub's `sleep` (not a PID reused since): then it leaked.
+if [ "$(ps -o args= -p "$hangs_pid" 2>/dev/null || true)" = "sleep 6011" ]; then
+  kill "$hangs_pid" 2>/dev/null || true
   fail "hangs: the server process was still running after the script exited"
 fi
 

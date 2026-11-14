@@ -264,6 +264,10 @@ test_cli_package() {
         fi
       fi
 
+        # Job control (set -m) starts the server in a process group of its own,
+        # so the cleanup below signals exactly that group (PGID = WEBUI_PID) and
+        # never matches processes by name or pattern.
+        set -m
         if ah server start --help >/dev/null 2>&1; then
           ah server start --no-access-point-loop --rest-port 18080 --rest-host 127.0.0.1 &
           WEBUI_PID=$!
@@ -271,6 +275,7 @@ test_cli_package() {
           ah webui --port 18080 --host 127.0.0.1 &
           WEBUI_PID=$!
         fi
+        set +m
 
         # Wait for the HTTP listener to come up (up to 30s)
         up=0
@@ -292,11 +297,10 @@ test_cli_package() {
         ROOT_BODY=$(curl --max-time 10 -s http://127.0.0.1:18080/ || echo "")
 
         # Force kill with SIGKILL after SIGTERM to ensure cleanup
-        kill ${WEBUI_PID} 2>/dev/null || true
+        kill -TERM -- "-${WEBUI_PID}" 2>/dev/null || true
         sleep 1
-        kill -9 ${WEBUI_PID} 2>/dev/null || true
+        kill -KILL -- "-${WEBUI_PID}" 2>/dev/null || true
         wait ${WEBUI_PID} 2>/dev/null || true
-        pkill -f ah 2>/dev/null || true
 
         if echo "${ROOT_BODY}" | grep -qi "WebUI not available"; then
           echo "ERROR: ah webui served the 'WebUI not available' page - CSR bundle NOT embedded in this package" >&2
@@ -598,6 +602,10 @@ test_combined_package() {
       fi
 
       if command -v curl >/dev/null 2>&1; then
+        # Job control (set -m) starts the server in a process group of its own,
+        # so the cleanup below signals exactly that group (PGID = WEBUI_PID) and
+        # never matches processes by name or pattern.
+        set -m
         if ah server start --help >/dev/null 2>&1; then
           ah server start --no-access-point-loop --rest-port 18080 --rest-host 127.0.0.1 &
           WEBUI_PID=$!
@@ -605,6 +613,7 @@ test_combined_package() {
           ah webui --port 18080 --host 127.0.0.1 &
           WEBUI_PID=$!
         fi
+        set +m
 
         # Wait for the HTTP listener to come up (up to 30s)
         up=0
@@ -626,11 +635,10 @@ test_combined_package() {
         ROOT_BODY=$(curl --max-time 10 -s http://127.0.0.1:18080/ || echo "")
 
         # Force kill with SIGKILL after SIGTERM to ensure cleanup
-        kill ${WEBUI_PID} 2>/dev/null || true
+        kill -TERM -- "-${WEBUI_PID}" 2>/dev/null || true
         sleep 1
-        kill -9 ${WEBUI_PID} 2>/dev/null || true
+        kill -KILL -- "-${WEBUI_PID}" 2>/dev/null || true
         wait ${WEBUI_PID} 2>/dev/null || true
-        pkill -f ah 2>/dev/null || true
 
         if echo "${ROOT_BODY}" | grep -qi "WebUI not available"; then
           echo "ERROR: ah webui served the 'WebUI not available' page - CSR bundle NOT embedded in this package" >&2
@@ -854,6 +862,10 @@ test_single_package() {
       fi
 
       if command -v curl >/dev/null 2>&1; then
+        # Job control (set -m) starts the server in a process group of its own,
+        # so the cleanup below signals exactly that group (PGID = WEBUI_PID) and
+        # never matches processes by name or pattern.
+        set -m
         if ah server start --help >/dev/null 2>&1; then
           ah server start --no-access-point-loop --rest-port 18080 --rest-host 127.0.0.1 &
           WEBUI_PID=$!
@@ -861,6 +873,7 @@ test_single_package() {
           ah webui --port 18080 --host 127.0.0.1 &
           WEBUI_PID=$!
         fi
+        set +m
 
         # Wait for the HTTP listener to come up (up to 30s)
         up=0
@@ -882,11 +895,10 @@ test_single_package() {
         ROOT_BODY=$(curl --max-time 10 -s http://127.0.0.1:18080/ || echo "")
 
         # Force kill with SIGKILL after SIGTERM to ensure cleanup
-        kill ${WEBUI_PID} 2>/dev/null || true
+        kill -TERM -- "-${WEBUI_PID}" 2>/dev/null || true
         sleep 1
-        kill -9 ${WEBUI_PID} 2>/dev/null || true
+        kill -KILL -- "-${WEBUI_PID}" 2>/dev/null || true
         wait ${WEBUI_PID} 2>/dev/null || true
-        pkill -f ah 2>/dev/null || true
 
         if echo "${ROOT_BODY}" | grep -qi "WebUI not available"; then
           echo "ERROR: ah webui served the 'WebUI not available' page - CSR bundle NOT embedded in this package" >&2

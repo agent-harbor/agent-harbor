@@ -3476,15 +3476,30 @@
 *** Verification
     - test_name: test_session_supervision_registry_covers_agent_software
       description: Every AgentSoftware variant and supported backend has exactly one versioned recovery classification, wake behavior, completion predicate, and test disposition.
-      status: pending
+      file: crates/ah-recovery-capability/tests/registry_coverage.rs
+      command: just test-rust-package ah-recovery-capability
+      status: passing
+      vacuity_guard: Every AgentSoftware is looked up through every Backend, and every entry's revision id, wake behavior, completion predicate, disposition, probe plan and supervision promise are checked one by one; the probe-failure, digest, unreadable-version, range and undeclared-probe refusals are each asserted by their wire tag.
+      negative_control: Unknown and ambiguous names, unclassified backends and a Supported entry that names no evidence test are refused or not promised; a reordered recipe or a changed env binding changes the digest.
+      evidence: =just test-rust-package ah-recovery-capability= passed 3/3 on 2026-11-14.
 
     - test_name: test_session_supervision_resume_argv_golden_matrix
       description: Golden argv/env tests cover exact resume identities, cwd, model, sandbox, approval, prompt/no-prompt behavior, and secret redaction for every supported recipe and version boundary.
-      status: pending
+      file: crates/ah-recovery-capability/tests/resume_argv_golden.rs
+      command: just test-rust-package ah-recovery-capability
+      status: passing
+      vacuity_guard: Every registry entry with a resume launch recipe renders 18 cases against its golden file, and each tested range is probed below the minimum, at the minimum's pre-release, at both bounds and above the maximum; a cell outside the range must carry the version_outside_range refusal and an undeclared range the no_tested_version_range refusal.
+      negative_control: A canary credential is resolved for every secret reference and must appear in no printed, serialized or golden form, while still reaching the child environment.
+      evidence: =just test-rust-package ah-recovery-capability= passed 3/3 on 2026-11-14.
 
     - test_name: test_session_supervision_registry_is_single_source
       description: Contract checks prove admission, ProductionResumeMachinery, executor launch, direct launchers, capability reporting, and generated E2E cells consume the same registry.
+      file: crates/ah-cli/tests/session_supervision_registry_single_source.rs
+      command: just test-rust-package-focused ah-cli session_supervision_registry
       status: pending
+      vacuity_guard: Every native resume recipe is driven through the forker, the executor relaunch, the live-upgrade resume, the archived resume and the process fork; every report row is compared with its entry; the e2e resume cells must equal the registry's seeded resume software; and every entry's admission records that entry's own revision, with the exact version for an in-range probe and the refusal for an unplanned entry.
+      negative_control: An unknown agent is refused by every surface, and the mock agent resumes only through the test-only recipe.
+      evidence: The test passes (=just test-rust-package-focused ah-cli -E 'test(session_supervision_registry) | test(no_resume_flag_literal) | (binary(session_supervision_ahr_import) & test(test_session_supervision_ahr_))'=, 2026-11-14), but it does not yet cover the description: it checks only which agents the generated E2E cells cover, and those cells still spell their resume argv by hand in =tests/e2e-tests/acp-client-runs-scenario/tests/resume_from_ahr_matrix.rs= instead of rendering the registry's recipe (M2 P5).
 
     - test_name: test_session_supervision_native_resume_history_matrix
       description: Real supported binaries resume their exact durable id through the production recipe and the first mocked-LLM request contains the required AHR/native history; gaps are reported but cannot pass.

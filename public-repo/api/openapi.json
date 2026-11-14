@@ -2374,6 +2374,212 @@
           }
         }
       },
+      "AccountPickerAccount": {
+        "type": "object",
+        "description": "One account of the agent, as the picker lists it.",
+        "required": [
+          "account",
+          "current"
+        ],
+        "properties": {
+          "account": {
+            "type": "string",
+            "description": "The registry name."
+          },
+          "authMode": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What kind of credential the account holds (`subscription`, `api_key`,\n`issued_token`); `null` when the facts state none."
+          },
+          "current": {
+            "type": "boolean",
+            "description": "Whether it is the session's account now (`sessionId` only)."
+          },
+          "disabled": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountPickerDisabled",
+                "description": "`null` for an account the operator can choose."
+              }
+            ]
+          },
+          "headroom": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountPickerHeadroom",
+                "description": "The binding window and its remaining share; `null` with no reading."
+              }
+            ]
+          },
+          "plan": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The plan as the account limits data states it; `null` when it states\nnone."
+          },
+          "resetsAtMs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When the binding window resets (Unix milliseconds); `null` when\nunknown."
+          }
+        }
+      },
+      "AccountPickerDisabled": {
+        "type": "object",
+        "description": "The reason an account is listed but cannot be chosen.",
+        "required": [
+          "reason",
+          "message"
+        ],
+        "properties": {
+          "message": {
+            "type": "string",
+            "description": "The reason in words, as a client shows it (`5-hour limit, resets in 12m`)."
+          },
+          "reason": {
+            "$ref": "#/components/schemas/AccountPickerDisabledReason",
+            "description": "The kind of reason."
+          },
+          "untilMs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "For `limited`: when the limit resets (Unix milliseconds)."
+          }
+        }
+      },
+      "AccountPickerDisabledReason": {
+        "type": "string",
+        "description": "Why an account cannot be chosen (`disabled.reason`).",
+        "enum": [
+          "limited",
+          "policy",
+          "current",
+          "unavailable"
+        ]
+      },
+      "AccountPickerHeadroom": {
+        "type": "object",
+        "description": "The binding window of an account: the one with the least remaining share.",
+        "required": [
+          "window",
+          "remainingFraction"
+        ],
+        "properties": {
+          "remainingFraction": {
+            "type": "number",
+            "format": "double",
+            "description": "The remaining share of the window, 0 to 1."
+          },
+          "window": {
+            "type": "string",
+            "description": "The window (`5h`, `weekly`, `daily`, `monthly`)."
+          }
+        }
+      },
+      "AccountPickerItems": {
+        "type": "object",
+        "description": "The answer of `GET /api/v1/account-picker`.",
+        "required": [
+          "agent",
+          "pinned",
+          "strategies",
+          "accounts"
+        ],
+        "properties": {
+          "accounts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AccountPickerAccount"
+            },
+            "description": "Every account of the agent the caller may see, in the order of the\naccount limits page."
+          },
+          "agent": {
+            "type": "string",
+            "description": "The agent the items are for."
+          },
+          "pinned": {
+            "type": "boolean",
+            "description": "Whether the session (`sessionId`) was launched with a named account;\n`false` without a session."
+          },
+          "strategies": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AccountPickerStrategy"
+            },
+            "description": "The strategies the serving component offers, the default first, then\n`highest-limit` and `round-robin`."
+          }
+        }
+      },
+      "AccountPickerQuery": {
+        "type": "object",
+        "description": "Query of `GET /api/v1/account-picker`. Unknown fields are ignored: clients\nappend routing hints (the selected team) to every URL.",
+        "properties": {
+          "agent": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The agent type whose accounts are listed (`claude`, `codex`, …).\nRequired: the server answers `400` without it."
+          },
+          "repo": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For a launch with no session yet: the repository whose LLM policy\napplies. With neither this nor `sessionId`, only the agent's own limits\nand status count."
+          },
+          "sessionId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The session being switched: the repository LLM policy that applies is\nthe session's, `current` marks its account and `pinned` says whether it\nwas launched with a named account."
+          }
+        }
+      },
+      "AccountPickerStrategy": {
+        "type": "object",
+        "description": "One automatic-selection strategy the serving component offers\n(ASTR-AREQ1 of `specs/Remote-LLM-Proxy-Account-Selection.md`).",
+        "required": [
+          "name",
+          "title",
+          "description",
+          "default"
+        ],
+        "properties": {
+          "default": {
+            "type": "boolean",
+            "description": "Whether this is the default strategy (`balanced`)."
+          },
+          "description": {
+            "type": "string",
+            "description": "One line saying what the strategy does."
+          },
+          "name": {
+            "type": "string",
+            "description": "The name requests carry (`balanced`, `highest-limit`, `round-robin`)."
+          },
+          "title": {
+            "type": "string",
+            "description": "The title the picker shows (`Balanced (default)`)."
+          }
+        }
+      },
       "AccountPlan": {
         "type": "object",
         "description": "An account's plan tier after Anthropic's 2026-10-30 rename (milestone\nAL48): Max 5x is Max, Max 20x is Ultra. Served for `anthropic` accounts.",
@@ -4422,6 +4628,46 @@
           "policy_changed"
         ]
       },
+      "ApprovalCompletion": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "The person says it is done: approving the request on the card is the\nconfirmation. The default.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "person_confirms"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Agent Harbor verifies it: the surface's page has reached a page at or\nunder `url` (same origin, path at a segment boundary), a page only the\ncompleted step leads to, such as an order confirmation. Agent Harbor\nreads the page's address itself, and refuses an agent's action that\nwould open such a page.",
+            "required": [
+              "url",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "page_url_starts_with"
+                ]
+              },
+              "url": {
+                "type": "string",
+                "description": "The prefix of the confirmation page."
+              }
+            }
+          }
+        ],
+        "description": "How the person's step on an approval request's surface is known to be done\n(APR-AREQ3: \"the person's confirmation or a confirmation Agent Harbor can\nverify\")."
+      },
       "ApprovalDecisionRecord": {
         "type": "object",
         "description": "The answer to a request. Present once the request is `Completed`.",
@@ -4573,6 +4819,17 @@
           "step": {
             "$ref": "#/components/schemas/ApprovalStep",
             "description": "What will happen."
+          },
+          "surface": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ApprovalSurface",
+                "description": "The live surface prepared up to the person's step, when there is one."
+              }
+            ]
           }
         }
       },
@@ -4752,6 +5009,17 @@
             "$ref": "#/components/schemas/ApprovalStep",
             "description": "What will happen."
           },
+          "surface": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ApprovalSurface",
+                "description": "The live surface prepared up to the person's step, when there is one\n(`GET /api/v1/approval-requests/{id}/surface` hands a viewer its\nhandle). It is never recorded."
+              }
+            ]
+          },
           "taskId": {
             "type": [
               "string",
@@ -4903,6 +5171,30 @@
           "contract",
           "captcha"
         ]
+      },
+      "ApprovalSurface": {
+        "type": "object",
+        "description": "The live page an approval request carries, prepared up to the person's step\n(APR-AREQ3). It is not recorded.",
+        "required": [
+          "url"
+        ],
+        "properties": {
+          "completion": {
+            "$ref": "#/components/schemas/ApprovalCompletion",
+            "description": "How completion is known."
+          },
+          "paymentMethod": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The id of the vault payment method (APR-AREQ5) Agent Harbor fills the\npayment fields from when the session holds the payment capability that\ncovers this request. The id only: the details never leave the vault\nexcept into the page's own fields."
+          },
+          "url": {
+            "type": "string",
+            "description": "The page the surface opens on (http or https)."
+          }
+        }
       },
       "ApprovalVerdict": {
         "type": "string",
@@ -7432,6 +7724,17 @@
           "step": {
             "$ref": "#/components/schemas/ApprovalStep",
             "description": "What will happen."
+          },
+          "surface": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ApprovalSurface",
+                "description": "A live page prepared up to the person's step (APR-AREQ3)."
+              }
+            ]
           },
           "taskId": {
             "type": [
@@ -25821,6 +26124,183 @@
           "dismissed",
           "expired"
         ]
+      },
+      "SurfaceAction": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Open a page.",
+            "required": [
+              "url",
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "navigate"
+                ]
+              },
+              "url": {
+                "type": "string",
+                "description": "An http or https URL."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Click an element.",
+            "required": [
+              "selector",
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "click"
+                ]
+              },
+              "selector": {
+                "type": "string",
+                "description": "A CSS selector naming exactly one element."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Put text into a field that is not a payment, identity or address field.",
+            "required": [
+              "selector",
+              "text",
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "type"
+                ]
+              },
+              "selector": {
+                "type": "string",
+                "description": "A CSS selector naming exactly one field."
+              },
+              "text": {
+                "type": "string",
+                "description": "The text."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "List the page's form fields and how each is classified. Never values.",
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "fields"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Fill the page's payment fields from the request's vault payment method.\nAllowed only when a payment grant of the session covered the request\n(within its caps and payees) and the page is on the request's site.",
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "fill_payment"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "One action an agent asks Agent Harbor to take on a request's surface\n(`POST /api/v1/approval-requests/{id}/surface/actions`). There is no raw\nkeyboard input and no script: typing is `type`, and it is refused for\npayment, identity and address fields (APR-AREQ3)."
+      },
+      "SurfaceActionResult": {
+        "type": "object",
+        "description": "What a surface action did. Never carries a field's value.",
+        "required": [
+          "url"
+        ],
+        "properties": {
+          "fields": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SurfaceField"
+            },
+            "description": "For `fields`: the page's form fields and their classification."
+          },
+          "filled": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "For `fill_payment`: the payment fields Agent Harbor filled, by role."
+          },
+          "leftForPerson": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "For `fill_payment`: the sensitive fields left for the person, by class."
+          },
+          "url": {
+            "type": "string",
+            "description": "The page's address after the action."
+          }
+        }
+      },
+      "SurfaceField": {
+        "type": "object",
+        "description": "A form field of a surface's page, as an agent may see it: what the page says\nit is and how Agent Harbor classifies it. Never a value.",
+        "required": [
+          "selector",
+          "tag",
+          "inputType",
+          "name",
+          "label",
+          "class",
+          "agentMayType"
+        ],
+        "properties": {
+          "agentMayType": {
+            "type": "boolean",
+            "description": "Whether an agent may type into it (false for every class but `other`)."
+          },
+          "class": {
+            "type": "string",
+            "description": "`payment`, `identity`, `address` or `other`."
+          },
+          "inputType": {
+            "type": "string",
+            "description": "The input type."
+          },
+          "label": {
+            "type": "string",
+            "description": "The label text."
+          },
+          "name": {
+            "type": "string",
+            "description": "The `name` attribute."
+          },
+          "selector": {
+            "type": "string",
+            "description": "A selector that names exactly this field."
+          },
+          "tag": {
+            "type": "string",
+            "description": "`input`, `textarea`, `select` or `contenteditable`."
+          }
+        }
       },
       "SwitchOsAccountHandoff": {
         "type": "object",

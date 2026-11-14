@@ -5798,6 +5798,17 @@ _Serves: `RAR-AREQ3`, `RAR-AREQ6`_
 >   persisted policy.
 > - **Migration (item 3).** See
 >   [Session-Leadership-Migration.md](Session-Leadership-Migration.md) step 6.
+> - **Passthrough continuation (items 1-2 in remote mode).** A launch whose
+>   operator arguments continue an agent conversation (`--resume <id>`, with
+>   or without `--fork-session`; `codex exec resume|fork <id>`) is a new AH
+>   session with no persisted account. It names the conversation to the
+>   remote proxy (`continues_native_session`), which binds it to the account
+>   that last served that conversation, read from the requests' own
+>   conversation headers
+>   ([Remote-LLM-Proxy-Account-Selection.md decision Q119](Remote-LLM-Proxy-Account-Selection.md#decisions)).
+>   A fork therefore starts on its parent's account, and a fork of a fork on
+>   the same one. A continuation that names no id (`--continue`, a bare
+>   `--resume`, `--last`) and a local-mode launch are not covered.
 
 A session's account association is persisted in:
 

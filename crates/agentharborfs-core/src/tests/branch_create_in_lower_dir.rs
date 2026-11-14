@@ -430,3 +430,73 @@ fn link_hardlinks_a_lower_only_file_on_the_process_branch() {
     let link_attr = core.getattr(&pid, p("/src/lib_link_root.rs")).expect("the new link resolves");
     assert_eq!(link_attr.nlink, 2, "both names share one inode (nlink==2)");
 }
+
+// Root-cause regression: setting an extended attribute on a file that exists
+// only in the overlay's lower layer must copy the file up first, exactly as
+// chmod/chown/link do. xattr_set / xattr_remove resolved the node and then
+// required it in the branch node table, which a not-yet-copied-up lower file
+// has no entry in, so `setfattr <pristine-workspace-file>` failed ENOENT. The
+// `ensure_overlay_copy_up` doc comment already lists setxattr/removexattr as
+// callers, but the functions never called it.
+#[test]
+fn xattr_set_copies_up_a_lower_only_file() {
+    let (temp, core, pid, _branch) = overlay();
+    let p = Path::new;
+    core.xattr_set(&pid, p("/src/lib.rs"), "user.test", b"hi")
+        .expect("setxattr on a lower-only file must copy it up, not ENOENT");
+    assert_eq!(
+        core.xattr_get(&pid, p("/src/lib.rs"), "user.test").expect("getxattr"),
+        b"hi",
+    );
+    // Copy-up, not in-place: the lower file content is untouched.
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join("lower/src/lib.rs")).unwrap(),
+        "LOWER",
+    );
+}
+
+// Root-cause regression: the remaining branch-explicit mutating ops
+// (truncate_in_branch, xattr_set_in_branch, xattr_remove_in_branch — the
+// FSKit/WinFSP paths) must also copy a lower-only file up before mutating it.
+// Each resolved the node and required it in the branch table (NotFound for a
+// not-yet-copied-up lower file), so they failed ENOENT on a pristine file,
+// exactly as set_mode_in_branch / link_in_branch did before their fixes.
+#[test]
+fn truncate_in_branch_copies_up_a_lower_only_file() {
+    let (temp, core, pid, branch) = overlay();
+    let p = Path::new;
+    assert_ne!(branch, BranchId::DEFAULT);
+    core.truncate_in_branch(branch, &pid, p("/src/lib.rs"), 2)
+        .expect("truncate a lower-only file through /branches/<id>/ must copy it up, not ENOENT");
+    let attrs = core
+        .getattr_in_branch(branch, &pid, p("/src/lib.rs"))
+        .expect("stat the truncated file");
+    assert_eq!(attrs.len, 2, "the file was truncated to 2 bytes");
+    // Copy-up, not in-place: the lower file is untouched.
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join("lower/src/lib.rs")).unwrap(),
+        "LOWER",
+    );
+}
+
+#[test]
+fn xattr_in_branch_set_then_remove_on_a_lower_only_file() {
+    let (_temp, core, pid, branch) = overlay();
+    let p = Path::new;
+    assert_ne!(branch, BranchId::DEFAULT);
+    // set must copy up the lower-only file, not ENOENT.
+    core.xattr_set_in_branch(branch, &pid, p("/src/lib.rs"), "user.b", b"v")
+        .expect("setxattr_in_branch on a lower-only file must copy it up, not ENOENT");
+    assert_eq!(
+        core.xattr_list_in_branch(branch, &pid, p("/src/lib.rs")).expect("listxattr"),
+        vec!["user.b".to_string()],
+    );
+    // remove the attribute we just set (the file is now upper).
+    core.xattr_remove_in_branch(branch, &pid, p("/src/lib.rs"), "user.b")
+        .expect("removexattr_in_branch of an existing attr succeeds");
+    assert!(
+        core.xattr_list_in_branch(branch, &pid, p("/src/lib.rs"))
+            .expect("listxattr")
+            .is_empty()
+    );
+}

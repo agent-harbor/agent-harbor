@@ -13541,8 +13541,28 @@ impl AgentStartArgs {
                 let persisted = session_record.as_ref().map(|record| record.account_affinity());
                 let llm_policy = self.resolve_remote_llm_policy(persisted.as_ref()).await?;
                 let hint = persisted.and_then(|persisted| persisted.associated_account);
+                // The host serves only `balanced`: an unserved strategy is
+                // refused before a capture session is opened, not run as it.
+                super::remote_llm_proxy::refuse_unserved_strategy(
+                    self.accounts_strategy,
+                    self.account.as_deref(),
+                )?;
+                // RAR-AREQ6, decision Q119: a passthrough `--resume <id>` (or
+                // `--fork-session`, `codex exec resume|fork <id>`) is a new AH
+                // session, which neither the proxy's AH-session record nor the
+                // hint names; the conversation id lets the proxy keep it on
+                // the account that holds the conversation's prompt cache.
+                // Keyed on the launched agent: the ACP client's passthrough
+                // arguments are its own, not its bridged agent's, so it names
+                // no conversation.
+                let continued = super::remote_llm_proxy::continued_native_session(
+                    self.agent,
+                    &self.passthrough_args,
+                );
                 let opened = super::remote_llm_proxy::open_capture_session(
-                    launch.with_session_context(llm_policy, hint),
+                    launch
+                        .with_session_context(llm_policy, hint)
+                        .with_continued_native_session(continued),
                     self.session_id.as_deref(),
                     self.account.as_deref(),
                     true,
@@ -14335,7 +14355,7 @@ impl AgentStartArgs {
         if host_home_implicit
             && credentials_config.selection_strategy == ah_credentials::SelectionStrategy::Default
         {
-            credentials_config.selection_strategy = ah_credentials::SelectionStrategy::Auto;
+            credentials_config.selection_strategy = ah_credentials::SelectionStrategy::Balanced;
         }
 
         let resolution_config = AccountResolutionConfig {

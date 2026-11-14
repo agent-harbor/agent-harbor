@@ -48,8 +48,8 @@ use ah_rest_api_contract::{
     APPROVAL_CATEGORIES, ApprovalActorKind, ApprovalAuditEntry, ApprovalAuditEvent,
     ApprovalDecisionRecord, ApprovalDecisionRequest, ApprovalDocument, ApprovalListQuery,
     ApprovalOutcome, ApprovalRequest, ApprovalRequestLinks, ApprovalRequestList, ApprovalStep,
-    ApprovalStepKind, ApprovalVerdict, CreateApprovalRequest, LoginStatus, PendingGrant,
-    SessionEvent, WithdrawApprovalRequest,
+    ApprovalStepKind, ApprovalSurface, ApprovalVerdict, CreateApprovalRequest, LoginStatus,
+    PendingGrant, SessionEvent, WithdrawApprovalRequest,
 };
 use axum::{
     Extension, Json,
@@ -241,6 +241,7 @@ pub(crate) fn request_response(record: &LoginRequestRecord) -> ServerResult<Appr
         task_id: record.task_id.clone(),
         session_id: record.session_id.clone(),
         requested_by: document.requested_by,
+        surface: document.surface,
         created_at: record.created_at.clone(),
         completed_at: record.completed_at.clone(),
         expires_at: record.expires_at.clone(),
@@ -395,6 +396,9 @@ pub(crate) async fn expire_record(
         }
     };
     if updated.kind == RequestKind::Approval {
+        if approval_document(&updated).is_ok_and(|d| d.surface.is_some()) {
+            retire_surface(&updated.id.0.to_string());
+        }
         if let Some(pending) = &pending_grant {
             cancel_use(
                 state,
@@ -492,6 +496,10 @@ pub(crate) async fn raise_approval(
         }
     }
 
+    if let Some(surface) = &body.surface {
+        validate_surface(surface, &body.step)?;
+    }
+
     // An agent's request belongs to the task its token is scoped to.
     let (task_id, session_id) = match (&caller.task_scope, sdk) {
         (Some(task), Some(sdk)) => (
@@ -506,6 +514,7 @@ pub(crate) async fn raise_approval(
         step: body.step.clone(),
         evidence: body.evidence.clone(),
         requested_by: Some(caller.id.clone()),
+        surface: body.surface.clone(),
         decision: None,
         covered_by: None,
         pending_grant: None,
@@ -547,7 +556,75 @@ pub(crate) async fn raise_approval(
             record = apply_cover(state, tenant, &record, &covered).await.unwrap_or(record);
         }
     }
+    // The surface the person (or, for a payment a grant covered, Agent Harbor)
+    // completes the step on: provisioned by the login request's surface
+    // provider while it is needed, that is while the request waits for a
+    // person, and after a grant completed a payment whose vault fill is still
+    // to run.
+    if let Some(surface) = &body.surface {
+        let covered_payment = record.status == DbStatus::Completed
+            && surface.payment_method.is_some()
+            && approval_document(&record).is_ok_and(|d| d.covered_by.is_some());
+        if record.is_pending() || covered_payment {
+            crate::handlers::login::maybe_auto_provision_approval_surface(
+                &record.id.0.to_string(),
+                tenant.org_id().as_str(),
+                &surface.url,
+            );
+        }
+    }
     Ok(record)
+}
+
+/// Validate the surface a request carries (APR-AREQ3, APR-AREQ5): an http(s)
+/// page, a confirmation URL that is one too, and a payment method only for a
+/// payment step that names the site the payment is made on, which the surface's
+/// page must be on, since the vault fill is bound to that site.
+fn validate_surface(surface: &ApprovalSurface, step: &ApprovalStep) -> ServerResult<()> {
+    let page = ah_approval_surface::completion::parse_web_url(&surface.url)
+        .map_err(|why| ServerError::BadRequest(format!("surface.url: {why}")))?;
+    if let ah_rest_api_contract::ApprovalCompletion::PageUrlStartsWith { url } = &surface.completion
+    {
+        ah_approval_surface::completion::parse_web_url(url)
+            .map_err(|why| ServerError::BadRequest(format!("surface.completion.url: {why}")))?;
+    }
+    let Some(method) = surface.payment_method.as_deref() else {
+        return Ok(());
+    };
+    if !ah_approval_surface::payment::valid_method_id(method) {
+        return Err(ServerError::BadRequest(format!(
+            "surface.paymentMethod '{method}' is not a valid payment method id"
+        )));
+    }
+    if step.kind != ApprovalStepKind::Payment {
+        return Err(ServerError::BadRequest(
+            "a payment method belongs to a payment step".to_string(),
+        ));
+    }
+    let site = step.site.as_deref().filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+        ServerError::BadRequest(
+            "a payment with a payment method must name the site it is made on (step.site)"
+                .to_string(),
+        )
+    })?;
+    let authority = ah_approval_surface::PaymentAuthority::for_site(site)
+        .map_err(|why| ServerError::BadRequest(format!("step.site: {why}")))?;
+    if page.host_str().map(str::to_ascii_lowercase).as_deref() != Some(authority.host()) {
+        return Err(ServerError::BadRequest(
+            "the surface opens on another site than the payment's (step.site)".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Tear down a request's surface once the request is over: its browser, its
+/// noVNC host and its registry entries. A request without a surface has
+/// nothing to tear down.
+pub(crate) fn retire_surface(request_id: &str) {
+    let request_id = request_id.to_string();
+    tokio::spawn(async move {
+        crate::handlers::login::reap_login_surface(&request_id).await;
+    });
 }
 
 /// Render a message step's text from the workspace's approved template and the
@@ -755,6 +832,13 @@ pub(crate) async fn settle_granted_step(
         })
         .await
         .ok()?;
+    // A surface of a payment the vault is to fill stays open for the fill; any
+    // other surface ends with the request.
+    if approval_document(&updated)
+        .is_ok_and(|d| d.surface.as_ref().is_some_and(|s| s.payment_method.is_none()))
+    {
+        retire_surface(&updated.id.0.to_string());
+    }
     if let (Some(session_id), Ok(document)) =
         (updated.session_id.as_deref(), approval_document(&updated))
     {
@@ -829,7 +913,7 @@ async fn announce_to_session(
 
 /// Resume the session a request parked, with `message`. A step the server
 /// announced itself (`announced`) also records the release the inbox folds on.
-async fn release_session(
+pub(crate) async fn release_session(
     state: &AppState,
     session_id: &str,
     announced: bool,
@@ -1109,6 +1193,10 @@ pub async fn decide_approval_request(
         )
         .await;
     }
+    // The person's answer ends the surface.
+    if document.surface.is_some() {
+        retire_surface(&updated.id.0.to_string());
+    }
     // Resume the parked session with the decision.
     if let Some(session_id) = updated.session_id.as_deref() {
         let message = decision_message(&updated, &document, &decision);
@@ -1137,6 +1225,23 @@ fn decision_message(
             decision.reason.as_deref().unwrap_or("no reason given"),
             document.step.summary
         ),
+        ApprovalOutcome::Approved if document.surface.is_some() => {
+            if document.covered_by.is_some() {
+                // A payment grant covered the step: Agent Harbor fills it, the
+                // agent only asks.
+                format!(
+                    "Approval request {id} is covered by your payment grant. Fill the payment on the prepared page with the `fill_payment` surface action (POST /api/v1/approval-requests/{id}/surface/actions); Agent Harbor fills the payment fields from the vault and you never see the details: {summary}",
+                    id = record.id,
+                    summary = document.step.summary
+                )
+            } else {
+                format!(
+                    "Approval request {id} was confirmed by a person: they completed this step on the prepared page. Do not repeat it, and do not type into its payment, identity or address fields: {summary}",
+                    id = record.id,
+                    summary = document.step.summary
+                )
+            }
+        }
         ApprovalOutcome::Approved => {
             let mut message = format!(
                 "Approval request {} was approved by a person. You may take this step: {}",
@@ -1212,6 +1317,9 @@ pub async fn withdraw_approval_request(
             "cancelled",
         )
         .await;
+    }
+    if approval_document(&updated).is_ok_and(|d| d.surface.is_some()) {
+        retire_surface(&updated.id.0.to_string());
     }
     if let Some(session_id) = updated.session_id.as_deref() {
         // A person's withdrawal releases the parked session; the requester's own

@@ -1,0 +1,97 @@
+#+TITLE: The scored account policy excludes every Claude candidate on m1-mini and falls back to most-recently-used
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-13
+  :observed_in: agent-harbor @ f4fd7c137 (=ah= 0.6.17, release channel), on m1-mini; the code cited is agent-harbor @ a25cd9a762 (=agents=)
+  :area: crates/ah-credentials/src/selection.rs (score_account), crates/ah-cli/src/agent/credential_selection.rs (select_via_policy), crates/ah-credentials/src/health.rs (probe_claude_credentials)
+  :END:
+
+* Observed
+
+  An ACP server session on m1-mini (VMP-M5's smoke check of the brain
+  bench's =--brain-ah-acp-server= route, local mode, 29 stored Claude
+  accounts) selected its account like this:
+
+  #+begin_example
+  INFO ah_cli::agent::credential_selection: Accounts known to be at a usage limit are not selected while another is free agent=claude at_limit=["<account-2>", "<account-10>", "<account-15>", "<account-24>", "<account-27>"]
+  WARN ah_cli::agent::credential_selection: Scored policy excluded every candidate; falling back to most-recently-used agent=claude candidate_count=24
+  INFO ah_cli::agent::account_resolution: Using account '<account-1>' for Claude (scored-policy excluded every account; fell back to most-recently-used)
+  #+end_example
+
+  24 accounts had room, and the scored policy still excluded all of them.
+
+  This is not specific to the access point. The adapter's selection
+  (=launch_credentials::select_for_adapter=, 63e0503de) runs
+  =AgentStartArgs::select_launch_account=, the selection =ah claude= runs,
+  extracted verbatim, as a host-home, unsandboxed, non-interactive launch
+  without =--account=; no input of the scored policy (accounts, live
+  session counts, limit snapshots, rotation state) is supplied differently
+  for an adapter. An =ah claude= launch on m1-mini with the same registry
+  should log the same fallback. That was not run (the agent may not touch
+  m1-mini); it is inferred from the code.
+
+* Why (inferred, not measured)
+
+  =score_account= hard-excludes a candidate that is not =Active=, has
+  =concurrent_sessions >= max_concurrent_per_account= (2), is inside its
+  back-off (=telemetry.next_verify_after > now=), or is past
+  =telemetry.expires_at=. The log says neither which exclusion applied nor
+  to which account.
+
+  The likely one is =expires_at=. For a claude.ai login,
+  =probe_claude_credentials= (=ah credentials verify= and auto-verify) records
+  =telemetry.expires_at= from =validate_or_refresh_claude_oauth=, which is the
+  *access token's* expiry, about eight hours after it was issued or
+  refreshed. An account not launched or verified in the last eight hours is
+  then "past expiry" and excluded, although its refresh token makes it
+  usable: the launch refreshes it (=specs/Credentials-Management.md=, "Claude's
+  launch preflight refreshes an expired OAuth token"). On a host with many
+  accounts, most of them are in that state most of the time.
+
+  The other two are possible and cannot be excluded from the log: live
+  session counts at 2 or more for every account (counted on every device,
+  decision Q86), or a back-off on every account. m3's registry (33 accounts,
+  28 Claude) records no =expires_at= for any of them, so the hypothesis
+  cannot be checked there; it needs m1-mini's registry.
+
+* Expected
+
+  =specs/Credentials-Management.md= § "Account Selection in =ah agent
+  start=", rule 6: "A signed-out account is not usable" names an expired
+  access token *with no refresh token*; an account whose access token
+  expired but whose refresh token is valid is usable. The scored policy's
+  hard exclusion "past =telemetry.expires_at=" (same spec, the scored
+  policy's "Hard exclusions") should therefore not exclude it when
+  =expires_at= is a refreshable access token's expiry. The fallback is
+  specified ("=Auto= falls back to most-recently-used when every candidate
+  is hard-excluded"), but here it replaced the policy's choice among 24
+  usable accounts with the most recently used one, which defeats the
+  policy's spread and depletion goals.
+
+* Evidence
+
+  - The log above: =ah-access-point-smoke.redacted.log= of the VMP-M5 bench
+    agent (2026-11-13, m1-mini).
+  - To confirm the cause, read-only on m1-mini: for each Claude account in
+    =accounts.toml=, compare =telemetry.expires_at= and
+    =telemetry.next_verify_after= with now, and read the daemon database's
+    live session counts per account (=SessionStore::live_account_session_counts=).
+
+* Suggested direction
+
+  - Log, at the fallback, each candidate's exclusion reason, so the next
+    occurrence names its cause.
+  - Do not hard-exclude on an =expires_at= that is a refreshable access
+    token's expiry: either record the refresh token's expiry (or none) as
+    =telemetry.expires_at= for a claude.ai login, or keep the access-token
+    expiry in a separate field the policy does not read. The trade-off: the
+    first changes what =ah credentials list= shows as an account's expiry;
+    the second adds a field.
+
+* Related
+
+  - =issues/2026-11-13-the-access-point-drops-every-claude-agent-acp-session-update.org=
+    (found in the same smoke check).
+  - =issues/2026-11-04-a-launch-with-every-account-at-its-limit-hangs-blank-and-never-says-why.org=.

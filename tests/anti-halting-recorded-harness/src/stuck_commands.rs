@@ -630,7 +630,10 @@ fn write_agent(fixture: &mut Fixture, run: &StuckCommandRun<'_>) -> PathBuf {
     let unblock = fixture.unblock.display().to_string();
     let body = match run.scenario.kind {
         // A hang: start it once in the background, wait for the test, then
-        // end it and its tree.
+        // end it. `bash -c` with one simple command `exec`s it, so `$stuck`
+        // is the program itself, and no `stuck-binaries` program starts a
+        // process of its own: the PID the stand-in started is the whole tree.
+        // (It used to `pkill -P` as well; a test kills only PIDs it started.)
         StuckKind::Hangs | StuckKind::Floods => format!(
             // `< /dev/tty`: the recorder gives this script a PTY, and a
             // command an agent runs has one too. Without it bash hands an
@@ -644,7 +647,6 @@ fn write_agent(fixture: &mut Fixture, run: &StuckCommandRun<'_>) -> PathBuf {
              \"$BASH\" -c '{program} {arguments}' < /dev/tty >> \"$AH_STUCK_OUTPUT\" 2>&1 &\n\
              stuck=$!\n\
              for _ in $(seq 1 1800); do [ -e '{unblock}' ] && break; sleep 0.1; done\n\
-             pkill -P \"$stuck\" || true\n\
              kill \"$stuck\" 2>/dev/null || true\n\
              wait \"$stuck\" 2>/dev/null || true\n\
              echo agent-done\n",

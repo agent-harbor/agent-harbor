@@ -2080,6 +2080,34 @@ impl RestClient {
         .await
     }
 
+    /// What the account picker lists for `agent`
+    /// (`GET /api/v1/account-picker?agent=…[&sessionId=…][&repo=…]`,
+    /// `specs/REST-Service/API.md` § "Account Picker Items"). `session_id` is
+    /// the session being switched, `repo` the repository of a launch with no
+    /// session yet; the query is built with escaping, so a repository URL
+    /// travels intact.
+    pub async fn get_account_picker(
+        &self,
+        agent: &str,
+        session_id: Option<&str>,
+        repo: Option<&str>,
+    ) -> RestClientResult<ah_rest_api_contract::AccountPickerItems> {
+        let mut path =
+            url::Url::parse("http://localhost/api/v1/account-picker").expect("static path parses");
+        {
+            let mut pairs = path.query_pairs_mut();
+            pairs.append_pair("agent", agent);
+            if let Some(session_id) = session_id {
+                pairs.append_pair("sessionId", session_id);
+            }
+            if let Some(repo) = repo {
+                pairs.append_pair("repo", repo);
+            }
+        }
+        let path = format!("{}?{}", path.path(), path.query().unwrap_or_default());
+        self.get(&path).await
+    }
+
     /// Change a session's priority (`PATCH /api/v1/sessions/{id}`).
     ///
     /// The server records a `priority_changed` timeline event when the level

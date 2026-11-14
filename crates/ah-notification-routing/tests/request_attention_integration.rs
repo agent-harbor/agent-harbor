@@ -70,6 +70,7 @@ fn sample_opts() -> RequestHumanAttentionOpts {
         response_schema: None,
         expires_in_secs: None,
         visual_handoff_url: Some("https://host.example/screencast/integ".to_string()),
+        answer_by_person: false,
     }
 }
 
@@ -479,4 +480,345 @@ async fn a_withdrawn_request_refuses_a_late_answer() {
     assert!(late.is_none(), "a late answer must be refused");
     let row = daemon.get_notification("tenant-A", id).await.unwrap().unwrap();
     assert_eq!(row.state, NotificationState::Retracted);
+}
+
+// ---------------------------------------------------------------------------
+// Requests only the person answers (a browser handoff; `person_answer`)
+// ---------------------------------------------------------------------------
+
+const VIEW_URL: &str = "http://127.0.0.1:41234/handoff/00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+fn person_opts() -> RequestHumanAttentionOpts {
+    RequestHumanAttentionOpts {
+        visual_handoff_url: Some(VIEW_URL.to_string()),
+        answer_by_person: true,
+        ..handoff_opts(Some(30))
+    }
+}
+
+/// An ordinary answer (`record_response`, what the daemon's `/respond`
+/// without a person's credential and any other in-process caller use) is
+/// refused and leaves the request open; the person's answer
+/// (`record_person_answer`) completes it, carries a proof bound to the view
+/// URL, and the waiter's own copy of the URL verifies it.
+#[tokio::test]
+async fn a_person_answered_request_refuses_an_ordinary_answer() {
+    let (router, store, tmp) = fresh_router_with_webui_inbox().await;
+    let daemon = second_handle(&tmp).await;
+    let (id_tx, id_rx) = tokio::sync::oneshot::channel();
+    let answers = {
+        let daemon = daemon.clone();
+        tokio::spawn(async move {
+            let id: uuid::Uuid = id_rx.await.expect("published id");
+            let refused = ah_notification_routing::record_response(
+                &daemon,
+                &SinkRegistry::new(),
+                "tenant-A",
+                id,
+                ah_notification_routing::ResponsePayload::Selection {
+                    choice_id: "done".to_string(),
+                },
+                None,
+            )
+            .await;
+            assert!(
+                matches!(refused, Err(RouterError::PersonAnswerRequired(refused_id)) if refused_id == id),
+                "an ordinary answer must be refused: {refused:?}"
+            );
+            let level = ah_notification_routing::record_level_triggered_response(
+                &daemon,
+                &SinkRegistry::new(),
+                "tenant-A",
+                id,
+                ah_notification_routing::ResponsePayload::Acknowledge,
+                None,
+            )
+            .await;
+            assert!(
+                matches!(level, Err(RouterError::PersonAnswerRequired(_))),
+                "{level:?}"
+            );
+            let open = daemon.get_notification("tenant-A", id).await.unwrap().unwrap();
+            assert!(
+                !open.state.is_terminal(),
+                "the request stays open: {:?}",
+                open.state
+            );
+            ah_notification_routing::record_person_answer(
+                &daemon,
+                &SinkRegistry::new(),
+                "tenant-A",
+                id,
+                ah_notification_routing::ResponsePayload::Selection {
+                    choice_id: "done".to_string(),
+                },
+                ah_notification_routing::PersonAnswerVia::Inbox,
+                "ui:test",
+            )
+            .await
+            .expect("person answer")
+            .expect("open request");
+            id
+        })
+    };
+    let resolved = ah_notification_routing::request_human_attention_via_store(
+        &router,
+        NotificationRecipient::User("user-1".to_string()),
+        person_opts(),
+        None,
+        std::time::Duration::from_millis(20),
+        move |notification| {
+            let _ = id_tx.send(notification.id);
+        },
+    )
+    .await
+    .expect("resolved");
+    let id = answers.await.expect("answers");
+    assert_eq!(resolved.notification.id, id);
+    assert_eq!(resolved.notification.payload.extras["answer_by"], "person");
+    let row = store.get_notification("tenant-A", id).await.unwrap().unwrap();
+    assert_eq!(row.payload.extras["person_answer"]["via"], "inbox");
+    assert_eq!(row.payload.extras["person_answer"]["responder"], "ui:test");
+    ah_notification_routing::verify_person_answer(&row, VIEW_URL).expect("the proof verifies");
+    assert_eq!(
+        ah_notification_routing::verify_person_answer(&row, &format!("{VIEW_URL}0")),
+        Err(ah_notification_routing::PersonAnswerError::WrongProof)
+    );
+    // A second answer to the completed request is the 409 path.
+    let again = ah_notification_routing::record_person_answer(
+        &daemon,
+        &SinkRegistry::new(),
+        "tenant-A",
+        id,
+        ah_notification_routing::ResponsePayload::Acknowledge,
+        ah_notification_routing::PersonAnswerVia::Inbox,
+        "ui:test",
+    )
+    .await
+    .expect("idempotent");
+    assert!(again.is_none());
+}
+
+/// A writer that bypasses the router and completes the request straight in
+/// the store (what an agent with write access to the database could do)
+/// leaves no proof, so the waiter does not take it for the person's answer.
+#[tokio::test]
+async fn a_raw_store_answer_carries_no_proof() {
+    let (router, store, tmp) = fresh_router_with_webui_inbox().await;
+    let daemon = second_handle(&tmp).await;
+    let (id_tx, id_rx) = tokio::sync::oneshot::channel();
+    let forger = {
+        let daemon = daemon.clone();
+        tokio::spawn(async move {
+            let id: uuid::Uuid = id_rx.await.expect("published id");
+            let deliveries = daemon.list_deliveries(id).await.expect("deliveries");
+            daemon
+                .update_delivery_state(
+                    deliveries[0].id,
+                    ah_notification_routing::DeliveryState::Responded,
+                    Some(&ah_notification_routing::ResponsePayload::Selection {
+                        choice_id: "done".to_string(),
+                    }),
+                )
+                .await
+                .expect("forge delivery");
+            daemon
+                .update_notification_state("tenant-A", id, NotificationState::Completed)
+                .await
+                .expect("forge completion");
+        })
+    };
+    let resolved = ah_notification_routing::request_human_attention_via_store(
+        &router,
+        NotificationRecipient::User("user-1".to_string()),
+        person_opts(),
+        None,
+        std::time::Duration::from_millis(20),
+        move |notification| {
+            let _ = id_tx.send(notification.id);
+        },
+    )
+    .await
+    .expect("the store reports a response");
+    forger.await.expect("forger");
+    assert_eq!(
+        ah_notification_routing::verify_person_answer(&resolved.notification, VIEW_URL),
+        Err(ah_notification_routing::PersonAnswerError::NoProof)
+    );
+    // A forged proof that is not bound to this handoff's URL fails too.
+    store
+        .set_payload_extra(
+            "tenant-A",
+            resolved.notification.id,
+            "person_answer",
+            serde_json::json!({ "proof": "00".repeat(32) }),
+        )
+        .await
+        .unwrap();
+    let row = store
+        .get_notification("tenant-A", resolved.notification.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        ah_notification_routing::verify_person_answer(&row, VIEW_URL),
+        Err(ah_notification_routing::PersonAnswerError::WrongProof)
+    );
+}
+
+/// What only the person may see is stripped for anyone else, and the secret
+/// leaves the store once the handoff ends; an ordinary request is untouched.
+#[tokio::test]
+async fn the_view_url_is_redacted_for_others_and_scrubbed_at_the_end() {
+    let (router, store, _tmp) = fresh_router_with_webui_inbox().await;
+    let mut opts = person_opts();
+    opts.expect_response = false;
+    let mut body = ah_notification_routing::build_new_notification(
+        &NotificationRecipient::User("user-1".to_string()),
+        &opts,
+    );
+    body.expect_response = true;
+    let published = ah_notification_routing::NotificationRouter::publish(&router, body)
+        .await
+        .expect("publish");
+    let mut seen = store.get_notification("tenant-A", published.id).await.unwrap().unwrap();
+    ah_notification_routing::redact_person_only_extras(&mut seen);
+    let redacted = seen.payload.extras["visual_handoff_url"].as_str().unwrap();
+    assert!(!redacted.contains("/handoff/"), "{redacted}");
+    let mut ordinary = store.get_notification("tenant-A", published.id).await.unwrap().unwrap();
+    ordinary.payload.extras.as_object_mut().unwrap().remove("answer_by");
+    ah_notification_routing::redact_person_only_extras(&mut ordinary);
+    assert_eq!(ordinary.payload.extras["visual_handoff_url"], VIEW_URL);
+
+    ah_notification_routing::scrub_person_answer_secret(&store, "tenant-A", published.id)
+        .await
+        .expect("scrub");
+    let row = store.get_notification("tenant-A", published.id).await.unwrap().unwrap();
+    assert!(row.payload.extras.get("visual_handoff_url").is_none());
+    assert_eq!(row.payload.extras["answer_by"], "person");
+    // With the secret gone, nobody can record a person's answer any more.
+    let late = ah_notification_routing::record_person_answer(
+        &store,
+        &SinkRegistry::new(),
+        "tenant-A",
+        published.id,
+        ah_notification_routing::ResponsePayload::Acknowledge,
+        ah_notification_routing::PersonAnswerVia::Inbox,
+        "ui:test",
+    )
+    .await;
+    assert!(
+        matches!(late, Err(RouterError::PersonAnswerUnavailable(_))),
+        "{late:?}"
+    );
+    // Scrubbing an unknown request is not an error.
+    ah_notification_routing::scrub_person_answer_secret(&store, "tenant-A", uuid::Uuid::now_v7())
+        .await
+        .expect("unknown id");
+}
+
+/// The view URL is the person's alone: a sink other than the inbox (whose
+/// reads the daemon redacts for everyone but the person) gets the request
+/// with the URL redacted. Here a route delivers the request into the user's
+/// chat session as well, which injects it into an agent's chat; with the
+/// URL in it, that agent could open the view and press Done as the person.
+/// The inbox row keeps the URL for the person's credential.
+#[tokio::test]
+async fn sinks_other_than_the_inbox_never_receive_the_view_url() {
+    use ah_notification_routing::sinks::chat_session_dispatch::ActiveSession;
+    use ah_notification_routing::sinks::chat_session_test_dispatch::TestChatSessionDispatch;
+    use ah_notification_routing::{
+        ChatSessionSink, FanoutMode, MatchFilter, NewNotificationRoute, OwnerScope, SinkKind,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let url = format!("sqlite:{}", tmp.path().join("nr.sqlite").display());
+    let options = SqliteConnectOptions::from_str(&url).expect("parse url").create_if_missing(true);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(2)
+        .connect_with(options)
+        .await
+        .expect("pool");
+    let store = Arc::new(NotificationStore::new(pool));
+    store.run_migrations().await.expect("migrate");
+    let dispatch = Arc::new(TestChatSessionDispatch::new());
+    dispatch.set_active_session(
+        "tenant-A",
+        "user-1",
+        Some(ActiveSession {
+            session_id: "manager-session".to_string(),
+            org_id: "tenant-A".to_string(),
+            user_id: "user-1".to_string(),
+        }),
+    );
+    let registry = SinkRegistry::new();
+    registry.register(Arc::new(WebUiInboxSink::new(store.clone())));
+    registry.register(Arc::new(ChatSessionSink::new(dispatch.clone())));
+    for (sink_kind, priority) in [(SinkKind::ChatSession, 10), (SinkKind::WebUiInbox, 20)] {
+        store
+            .create_route(
+                "tenant-A",
+                NewNotificationRoute {
+                    owner_scope: OwnerScope::User,
+                    owner_id: "user-1".to_string(),
+                    name: None,
+                    match_filter: MatchFilter::default(),
+                    sink_kind,
+                    sink_config: serde_json::json!({}),
+                    priority,
+                    fanout: FanoutMode::AllMatching,
+                    failover: None,
+                    enabled: true,
+                },
+            )
+            .await
+            .expect("route");
+    }
+    let router = BasicNotificationRouter::new(store.clone(), registry, "tenant-A".to_string());
+
+    // Person-answered: the chat gets the request without the URL.
+    let body = ah_notification_routing::build_new_notification(
+        &NotificationRecipient::User("user-1".to_string()),
+        &person_opts(),
+    );
+    let published = ah_notification_routing::NotificationRouter::publish(&router, body)
+        .await
+        .expect("publish");
+    let injected = dispatch.injected();
+    assert_eq!(injected.len(), 1, "the route must reach the chat sink");
+    let token = VIEW_URL.rsplit('/').next().unwrap();
+    assert!(
+        !injected[0].rendered_body.contains(token),
+        "the chat (an agent's context) received the view token: {}",
+        injected[0].rendered_body
+    );
+    assert!(
+        injected[0].rendered_body.contains("signed-in Agent Harbor inbox"),
+        "the chat points to the inbox: {}",
+        injected[0].rendered_body
+    );
+    let row = store.get_notification("tenant-A", published.id).await.unwrap().unwrap();
+    assert_eq!(
+        row.payload.extras["visual_handoff_url"], VIEW_URL,
+        "the inbox row keeps the URL for the person"
+    );
+
+    // An ordinary request's link still reaches the chat.
+    let ordinary = ah_notification_routing::build_new_notification(
+        &NotificationRecipient::User("user-1".to_string()),
+        &RequestHumanAttentionOpts {
+            answer_by_person: false,
+            ..person_opts()
+        },
+    );
+    ah_notification_routing::NotificationRouter::publish(&router, ordinary)
+        .await
+        .expect("publish ordinary");
+    let injected = dispatch.injected();
+    assert_eq!(injected.len(), 2);
+    assert!(
+        injected[1].rendered_body.contains(VIEW_URL),
+        "{}",
+        injected[1].rendered_body
+    );
 }
