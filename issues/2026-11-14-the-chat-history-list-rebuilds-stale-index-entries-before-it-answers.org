@@ -1,0 +1,106 @@
+#+TITLE: The chat-history list rebuilds stale session-index entries before it answers
+
+* Issue
+  :PROPERTIES:
+  :status: fixed by this commit
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor 0957d4d60c (pin 21); hub macbook-2012
+  :area: crates/ah-rest-server/src/handlers/chat_history.rs (index_recorded_sessions); crates/ah-rest-server/src/session_index.rs (catch_up); crates/ah-local-db/src/chat_history/session_index.rs (session_index_backlog)
+  :END:
+
+* Observed
+
+  On the hub, =GET /api/v1/chat-history/sessions= takes 79 s with =limit=1=
+  and 94 s with =limit=100= (recorded in
+  =2026-11-14-the-hub-webui-over-plain-http-asks-for-the-password-on-every-task-page.org=,
+  "Also seen on the hub"). The WebUI's history reads never complete.
+
+  The query that answers the request is not the cost. Read-only on the hub's
+  =daemon.sqlite= (20 GB, through =sqlite3 -readonly=):
+
+  - =chat_sessions= holds 3,704 rows, all =coding=; =sessions= 3,695;
+    =recordings_index= 3,704. The sealed summary and payload blobs of a
+    sample of 50 rows total 18.5 KB, so a full scan reads little.
+  - The list's own statement (=list_sessions_structured_with=: the session
+    row columns, =ORDER BY updated_at DESC, session_id ASC LIMIT 100=) runs
+    in 21 ms. Its plan is =SCAN chat_sessions= with =USE TEMP B-TREE FOR
+    ORDER BY=: =LIMIT= is pushed into SQL, and only the unfiltered order has
+    no index (=idx_chat_sessions_org_updated= leads with =org_id=, which the
+    list does not bind). With =kind=coding= the plan is =SEARCH ... USING
+    INDEX idx_chat_sessions_kind_updated=. Rows are decrypted only up to
+    =limit=. The schema's indexes match what =ensure_schema= and the
+    migrations create.
+
+  The cost is what the handler does before the query. It calls
+  =index_recorded_sessions= (=session_index::catch_up= with a budget of 32),
+  which rebuilds, one at a time and before answering, every session whose
+  entry is missing or older than its recording. On the hub that backlog is
+  never empty:
+
+  - 9 sessions, all =status = 'running'= and none finalized, have an entry
+    whose =index_source_seq= is 1 to 12 behind the recording's
+    =acknowledged_seq= (for example =0e297d83…=: 13,790 vs 13,778). No
+    session lacks an entry.
+  - Their entries stay stale because the live append's incremental indexing
+    fails: the hub's log holds 863 =session index: appending events failed
+    … database is locked= warnings (codes 5 and 517) in 30 minutes, for 14
+    live sessions, all nine among them. A later append that succeeds
+    catches an entry up, so which sessions are stale changes, but the
+    backlog is never empty.
+  - Each rebuild waits for the session's events lock (held by its recording
+    appends), then for the server's one rebuild turn (FSA13), reads the
+    whole =events.ahr= (19 MB for the nine), seals the entry, and writes it
+    in batches through SQLite's one writer, which the hub's appends and
+    SVID renewals contend for (283 =SVID renewal failed … database is
+    locked= in the same 30 minutes).
+
+  So every list costs nine full rebuilds under contention, whatever its
+  =limit=, and the next list costs them again because the sessions are live.
+
+  The read is not audited because =ContentRead::commit= writes the audit
+  record after the response is built. A client that gives up first drops the
+  handler future, so nothing is charged or audited. That is consistent (no
+  content was served), and it goes away with the latency.
+
+* Expected
+
+  specs/Encrypted-Chat-History-Database.md §7.1 lists the sessions newest
+  first with the routing filters in SQL and =limit= pushed down, so a list
+  costs its page. specs/Fleet-Session-Archive.md §4 "How a rebuild writes"
+  (FSA13) requires that rebuilds never stall other requests behind the
+  writer. §4 "When" also said the chat-history routes rebuild up to 32
+  stale entries before answering. The two conflict for a live session,
+  whose entry is stale between every two appends.
+
+* Fixed here
+
+  The chat-history routes (=index_recorded_sessions=, shared by
+  =/api/v1/chat-history/*= and =/api/v1/history/*=) now call
+  =session_index::catch_up_unlisted=. It indexes before answering only the
+  sessions with no entry (up to 32), which a list could not show otherwise,
+  and starts the per-tenant background catch-up for the rest, stale entries
+  included. =EncryptedChatHistoryStore::session_index_backlog_scoped= with
+  =SessionIndexBacklogScope::Missing= selects them. Search and excerpt
+  (=/api/v1/search/sessions=) keep the synchronous catch-up. Both specs are
+  amended.
+
+  Test:
+  =handlers::chat_history::tests::the_session_list_does_not_wait_for_stale_entry_rebuilds=.
+  A session without an entry is indexed by the first list. Its recording
+  then moves past the entry, and the test holds the server's rebuild turn
+  while it lists again. The list must answer, with the entry listed and not
+  rebuilt. After the turn is released, the background catch-up must bring
+  the entry up to the recording. On the unfixed code the second list waits
+  for the turn and never answers.
+
+* Not fixed here
+
+  - Live appends failing to index with =database is locked= is what keeps
+    the hub's backlog non-empty. The background task now rebuilds those
+    entries off the request path.
+  - Every history request still opens the store, which runs the schema
+    statements and a =BEGIN IMMEDIATE= maintenance transaction
+    (=run_open_maintenance=). That takes the writer on a read path.
+  - The unfiltered list order (=updated_at DESC, session_id=) has no index.
+    It is a 21 ms scan and sort of 3,704 rows today, linear in the number of
+    sessions.

@@ -814,9 +814,9 @@ pub use vm_lifecycle::{
 /// (`specs/Fleet-Session-Archive.md` §4, FSA5).
 pub use chat_history::session_index::{
     IndexedTurnKind, MatchTier, PreparedSessionIndex, SessionExcerptTurn, SessionExcerptWindow,
-    SessionIndexAppend, SessionIndexAppendOutcome, SessionIndexBacklogItem, SessionIndexDocument,
-    SessionIndexEntry, SessionIndexExcerpt, SessionIndexHit, SessionIndexMetadata,
-    SessionIndexQuery, SessionIndexSearch,
+    SessionIndexAppend, SessionIndexAppendOutcome, SessionIndexBacklogItem,
+    SessionIndexBacklogScope, SessionIndexDocument, SessionIndexEntry, SessionIndexExcerpt,
+    SessionIndexHit, SessionIndexMetadata, SessionIndexQuery, SessionIndexSearch,
 };
 /// Encrypted and `zstd`-compressed chat & coding session history store, `.ahr`
 /// archive encryption at rest, HMAC-SHA-256 blind-index search, and background

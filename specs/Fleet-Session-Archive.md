@@ -1022,16 +1022,30 @@ stores, searches and excerpts entries).
   (`ah server start`) and the standalone `ah-rest-server`, whose history key
   storage is configured; a server built from `ServerConfig::default()` (tests,
   embeds) does not index on upload, so an upload never provisions a key in an
-  OS credential store as a side effect. Whatever the flag, a search, an
-  excerpt and the chat-history routes first index the tenant's sessions whose
-  entry is missing or older than their recording (an entry stores the
-  recording's `acknowledged_seq` it was built from, `index_source_seq`):
-  up to 32 of them, most recently started first, before answering, and the
-  rest in one background task per tenant. That covers the recordings the
-  server writes itself (`push_event`, the delivery worker), which no upload
-  route sees, and any upload whose indexing failed. On a single-user server it
-  also covers the recordings it holds without a session row (its own
-  recorder's).
+  OS credential store as a side effect. Whatever the flag, a search and an
+  excerpt first index the tenant's sessions whose entry is missing or older
+  than their recording (an entry stores the recording's `acknowledged_seq` it
+  was built from, `index_source_seq`): up to 32 of them, most recently
+  started first, before answering, and the rest in one background task per
+  tenant. The chat-history routes (`/api/v1/chat-history/*`,
+  `/api/v1/history/*`) index before answering only the sessions with **no**
+  entry, up to 32, which a listing could not show otherwise; an entry that is
+  only older than its recording is listed as it is, and the background task
+  they start refreshes it (`session_index::catch_up_unlisted`). That covers
+  the recordings the server writes itself (`push_event`, the delivery
+  worker), which no upload route sees, and any upload whose indexing failed.
+  On a single-user server it also covers the recordings it holds without a
+  session row (its own recorder's).
+
+  Why the chat-history routes do not refresh stale entries first: every live
+  session's entry is stale between its appends, and stays stale while its
+  appends fail to index. Each rebuild waits for the session's events lock
+  and the server's one rebuild turn, and writes through SQLite's one writer,
+  so a list that rebuilt them cost the backlog, not its page. The fleet hub's
+  `GET /api/v1/chat-history/sessions` took 79 s with `limit=1` for nine live
+  sessions whose 19 MB of recordings it rebuilt on every request, while the
+  query that answers it took 21 ms (issue
+  `2026-11-14-the-chat-history-list-rebuilds-stale-index-entries-before-it-answers`).
 
 - **Never twice.** An append adds only events whose `event_idx` is newer than
   the newest the entry holds, and writes the entry back with a
