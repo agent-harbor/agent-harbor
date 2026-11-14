@@ -2348,6 +2348,15 @@ journal as many turns with fixed replies, at no token cost.
   versions.
 - **Agents.** Claude Code, Gemini CLI and Qwen Code (one session file per
   session ID). Codex, goose and opencode are never reconstructed.
+- **On the agent's own file.** The file need not be written from nothing. A
+  real first turn makes the agent write its file, with every environment
+  record it would replay. Each journal entry is then appended to that file as a
+  user turn with the fixed reply, cloned from the file's own records, at no
+  token cost, and each event is a process fork of the file, as in B. This is
+  option E without the proxy's feed stage: the feeds never reach the
+  provider, because they are never sent. When the first turn carries only
+  the preamble and the seed is appended too (**C-seed**), the first fork
+  writes the seed once (measured 2026-11-14, § Results, part 2).
 
 ### D. agy over its language-server RPC
 
@@ -2465,9 +2474,12 @@ on top of B, D or E, for every agent whose fork or resume diverges early.
      breakpoint there. Its later requests, resumes and forks carry the same
      text at the same position, but as a plain string, so their bytes differ
      there (measured 2026-11-14 on the live request bodies). G gives every
-     later request of that conversation the first request's form back, so the
-     first fork stops writing the seed again. A request that dropped the
-     message would get it inserted in place.
+     later request of that conversation the first request's form back. A
+     request that dropped the message would get it inserted in place. That the
+     first fork then stops writing the seed again was measured once and did
+     not reproduce: in seven later runs the first fork wrote the same ~7,400
+     tokens with G as without it (§ Results, part 2). The re-encoding is
+     real, but it is not what makes the first fork miss.
   3. **Dates and other early-varying fields** that a fork or resume made on a
      later day carries: Claude Code's environment date, Codex's environment
      context, Gemini CLI's first message. Each one found is added to this
