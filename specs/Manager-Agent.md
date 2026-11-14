@@ -688,7 +688,7 @@ last**, and only ever appends to it between two rolling restarts.
 session may be a fresh session given the seed, a native fork of a session already
 holding it, a reconstructed session, one made through an agent's RPC, or one forked
 from a baseline the LLM proxy holds in memory. **The mechanism is chosen per agent**
-(operator decision, 2026-11-14): each agent gets the most efficient mechanism that can be
+(`FM-AREQ34`, operator decision 2026-11-14): each agent gets the most efficient mechanism that can be
 built for it, using every technique, so the Manager's agent decides which mechanism
 makes its sessions. The candidates and their measurements are in [How a Manager
 Session Is Made: Candidates Under
