@@ -131,6 +131,11 @@ pub struct ForkRun {
 impl ForkRun {
     /// Start a proxy for `agent` playing [`agent_fork_scenario`].
     pub async fn start(label: &str, agent: AgentType) -> Result<Self> {
+        Self::start_with(label, agent, agent_fork_scenario()).await
+    }
+
+    /// Start a proxy for `agent` playing `scenario`.
+    pub async fn start_with(label: &str, agent: AgentType, scenario: PathBuf) -> Result<Self> {
         let dir = tempfile::Builder::new()
             .prefix(&format!("ah-agent-fork-{label}-"))
             .tempdir()
@@ -148,13 +153,7 @@ impl ForkRun {
             .with_spawn_timeout(Duration::from_secs(30))
             .with_health_check_timeout(Duration::from_secs(15));
         let proxy = orchestrator
-            .spawn_proxy_for_agent_with_options(
-                agent_fork_scenario(),
-                0,
-                agent,
-                None,
-                Some(&request_log),
-            )
+            .spawn_proxy_for_agent_with_options(scenario, 0, agent, None, Some(&request_log))
             .await
             .context("spawn the LLM API Proxy")?;
         let port = proxy.port();
