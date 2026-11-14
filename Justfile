@@ -3127,13 +3127,21 @@ check-ah-fs-snapshots-daemon:
 clean-restart-ah-fs-snapshots-daemon:
     just stop-ah-fs-snapshots-daemon
     just cleanup-test-filesystems
-    # Sweep only THIS worktree's leftovers. This used to be two `sudo killall`
-    # calls, which match by binary name and so killed every sibling worktree's
-    # daemon too -- the daemon is per worktree, not per host.
-    # The - prefix means errors from the command are ignored.
-    - ./scripts/kill-worktree-ah-fs-snapshots-daemons.sh
+    # Sweep only THIS worktree's leftovers, and only processes a recorded
+    # launch started. This used to be two `sudo killall` calls, which match by
+    # binary name and so killed every sibling worktree's daemon too -- the
+    # daemon is per worktree, not per host. The sweep exits 1 when a daemon no
+    # record accounts for is still running, which stops the clean restart
+    # before it recreates the filesystems under it.
+    ./scripts/kill-worktree-ah-fs-snapshots-daemons.sh
     just create-test-filesystems
     just start-ah-fs-snapshots-daemon
+
+# Contract test: the daemon start/stop/sweep scripts stop only the daemon they
+# recorded (PID + start time), never one found by name or pattern. Uses
+# stand-in processes; needs no sudo and touches no running daemon.
+test-ah-fs-snapshots-daemon-records:
+    ./scripts/test-ah-fs-snapshots-daemon-records.sh
 
 # ===== Development Workflow Commands =====
 

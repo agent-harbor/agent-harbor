@@ -112,6 +112,8 @@ TARGET_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 
 # Prefer NixOS's setuid sudo wrapper over the plain store copy.
 source "$SCRIPT_DIR/lib/suid-wrappers-path.sh"
+# Record the launched daemon's PID so the stop scripts signal only it.
+source "$SCRIPT_DIR/lib/recorded-daemon-process.sh"
 
 # ── FUSE availability detection ──────────────────────────────────────────────
 # macOS mounts the AgentHarborFS dev filesystem via *interpose* (a userspace dylib
@@ -265,6 +267,31 @@ if "$CLI_BIN" --socket-path "$SOCKET_PATH" ping 2>/dev/null; then
   exit 1
 fi
 
+# The launched daemon's PID and start time. The stop scripts signal only the
+# process recorded here, and only while it is still that process; they never
+# look the daemon up by name or command line (see
+# scripts/lib/recorded-daemon-process.sh). The record sits next to the socket,
+# in this worktree's own runtime directory. It must not be `$SOCKET_PATH.pid`:
+# that is the daemon's own PID sidecar (socket_path.with_extension("pid") in
+# crates/ah-fs-snapshots-daemon/src/main.rs), which the daemon overwrites with
+# a bare PID at startup and deletes on exit.
+DAEMON_RECORD="$SOCKET_PATH.launched"
+# Written by the launched process itself (`echo $$` before it execs the
+# daemon) when it is started through `sudo -b`, which does not report the PID.
+LAUNCH_PID_FILE="$SOCKET_PATH.launch-pid"
+
+# A daemon this script launched earlier that no longer answers its socket
+# (wedged, or still starting) would be orphaned by a second launch: the new
+# record replaces its record, and nothing could stop it any more.
+if PREVIOUS="$(ahfsd_live_record "$DAEMON_RECORD")" && [ -n "$PREVIOUS" ]; then
+  echo "A previously launched daemon is still running but not answering on $SOCKET_PATH:"
+  echo "  PID ${PREVIOUS%% *} (started ${PREVIOUS#* })"
+  echo "Stop it first with: just stop-ah-fs-snapshots-daemon"
+  exit 1
+fi
+ahfsd_remove_file "$DAEMON_RECORD"
+ahfsd_remove_file "$LAUNCH_PID_FILE"
+
 # Clean up stale socket if it exists
 if [ -e "$SOCKET_PATH" ]; then
   echo "Warning: found stale socket, removing..."
@@ -351,12 +378,28 @@ if command -v systemd-run >/dev/null 2>&1; then
     --allowed-btrfs-path "$CACHE_DIR/btrfs_mount"
   # Record which unit name was used so the stop script can target it.
   printf '%s\n' "$UNIT_NAME" | sudo tee "$UNIT_TRACK_FILE" >/dev/null
+  # The unit's main process is the daemon. `systemctl show` needs no
+  # privileges; MainPID stays 0 until systemd has forked it.
+  LAUNCHED_PID=""
+  for _ in {1..50}; do
+    LAUNCHED_PID="$(systemctl show -p MainPID --value "$UNIT_NAME" 2>/dev/null || true)"
+    case "$LAUNCHED_PID" in
+    '' | 0 | *[!0-9]*) LAUNCHED_PID="" ;;
+    *) break ;;
+    esac
+    sleep 0.1
+  done
 else
   # Fallback for systems without systemd-run.
   if [ "$OS_NAME" = "Darwin" ]; then
     # macOS does not provide prlimit/choom or systemd; launch the daemon directly.
     if [ "$NEED_SUDO" = "1" ]; then
+      # `sudo -b` does not report the PID of what it started. The launched
+      # shell writes its own PID, then execs the daemon (through `env`, which
+      # execs too), so the PID it wrote is the daemon's.
+      # shellcheck disable=SC2016 # $$ and $@ are expanded by the inner shell.
       sudo -b \
+        /bin/sh -c 'echo "$$" >"$0"; exec "$@"' "$LAUNCH_PID_FILE" \
         env \
         PATH="$DAEMON_PATH" \
         RUST_LOG="${AH_DAEMON_RUST_LOG:-info}" \
@@ -382,9 +425,14 @@ else
         "${ALLOWED_ZFS_ARGS[@]}" \
         --allowed-btrfs-path "$CACHE_DIR/btrfs_mount" \
         >/dev/null 2>&1 &
+      # `env` execs the daemon, so the job's PID is the daemon's.
+      LAUNCHED_PID="$!"
     fi
   else
     # Linux: apply prlimit + choom when available, then run detached under sudo.
+    # As on macOS, the launched shell writes its PID and execs the chain;
+    # prlimit and choom exec the daemon, so that PID is the daemon's.
+    # shellcheck disable=SC2016 # $$ and $@ are expanded by the inner shell.
     sudo -b \
       PATH="$DAEMON_PATH" \
       RUST_LOG="${AH_DAEMON_RUST_LOG:-info}" \
@@ -393,6 +441,7 @@ else
       AGENTHARBORFS_INTERPOSE_RUNTIME_DIR="$RUNTIME_INTERPOSE_DIR" \
       AGENTHARBORFS_FUSE_RUNTIME_DIR="$FUSE_RUNTIME_DIR" \
       AGENTHARBORFS_FUSE_PROFILE_OPS_FILE="${AGENTHARBORFS_FUSE_PROFILE_OPS_FILE:-}" \
+      /bin/sh -c 'echo "$$" >"$0"; exec "$@"' "$LAUNCH_PID_FILE" \
       prlimit --nofile=131072:524288 --as=unlimited \
       choom -n -1000 -- \
       "$DAEMON_BIN" --socket-path "$SOCKET_PATH" --log-level "${AH_DAEMON_LOG_LEVEL:-info}" --log-dir "$LOG_DIR" \
@@ -400,6 +449,26 @@ else
       --allowed-btrfs-path "$CACHE_DIR/btrfs_mount" \
       >/dev/null 2>&1
   fi
+fi
+
+# Record the daemon's PID before waiting for it, so that a daemon which never
+# becomes ready can still be stopped.
+if [ -z "${LAUNCHED_PID:-}" ]; then
+  for _ in {1..50}; do
+    LAUNCHED_PID="$(ahfsd_read_file "$LAUNCH_PID_FILE" | head -1)"
+    case "$LAUNCHED_PID" in
+    '' | *[!0-9]*) LAUNCHED_PID="" ;;
+    *) break ;;
+    esac
+    sleep 0.1
+  done
+  ahfsd_remove_file "$LAUNCH_PID_FILE"
+fi
+if [ -n "${LAUNCHED_PID:-}" ] && ahfsd_record_pid "$DAEMON_RECORD" "$LAUNCHED_PID"; then
+  echo "Daemon PID: $LAUNCHED_PID (recorded in $DAEMON_RECORD)"
+else
+  echo "WARNING: could not record the launched daemon's PID in $DAEMON_RECORD." >&2
+  echo "         stop-ah-fs-snapshots-daemon.sh will refuse to stop an unrecorded daemon." >&2
 fi
 
 # Wait for daemon to be ready by polling with daemonctl ping
