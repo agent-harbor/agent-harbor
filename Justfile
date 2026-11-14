@@ -4777,6 +4777,12 @@ test-public-channels-workflow-contract:
 test-bump-nixpkgs-package:
     @"{{root-dir}}/tests/bump-nixpkgs-package-test"
 
+# Pin the safety properties of the one-shot aarch64-darwin verification
+# workflow for the nixpkgs fork package (read-only, no secrets, own runners,
+# timeout, platform and version checks).
+test-verify-fork-package-darwin-contract:
+    @bash "{{root-dir}}/tests/verify-fork-package-darwin-contract-test"
+
 # Report the version each public release channel serves (default: latest tag).
 # Probes the live channels anonymously; exits non-zero if any lags or is unreadable.
 [positional-arguments]
