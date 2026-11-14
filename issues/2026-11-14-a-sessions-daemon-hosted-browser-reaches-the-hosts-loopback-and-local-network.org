@@ -1,0 +1,71 @@
+#+TITLE: A session's daemon-hosted browser reaches the host's loopback services and local network, which the session's sandbox keeps from the agent
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor @ 6d4a7f478 (with the AQ6 daemon-hosted browser change on top)
+  :area: electron-app/src/main/automation-rpc.ts (network gate), electron-app/src/main/browser-automation/daemon-ports.ts, crates/ah-cli/src/browser_session.rs
+  :END:
+
+* Observed
+
+  Measured with =a_session_browser_never_reaches_the_daemons_own_ports=
+  (=crates/ah-cli/tests/browser_handoff.rs=) before its fix: a session
+  granted =browser-profile:<name>= ran a script whose =browser.goto= loaded
+  =http://127.0.0.1:<daemon REST port>/api/v1/sessions= (also through
+  =localhost=, =daemon.localhost= and =0.0.0.0=) and read the daemon's
+  session listing from the page. The daemon's REST port takes the
+  unauthenticated single-user path on loopback, so that page could drive the
+  whole daemon. That case is fixed: the helper's browser now refuses every
+  request to the daemon's own ports on a local address.
+
+  Inferred from the code, not measured: everything else on the host's
+  loopback and local network stays reachable. The browser runs outside the
+  session's sandbox, and the script decides what it loads, so a session can
+  read (and, through =browser.fetch= or page script on that origin, write)
+  any HTTP service bound to loopback that the sandbox's per-port loopback
+  rule keeps from it (a development server, a database's HTTP console, a
+  container engine's TCP API, the =/json= listing of the browser's own
+  DevTools port), and any address on the local network. A session launched
+  with =--allow-network false= that is granted a profile gets the network
+  through the daemon, limited only by the profile's site modes. A name that
+  resolves to a public address when checked and to a local one when
+  connected is not caught for the daemon's ports outside the resolver
+  cache's lifetime.
+
+  Related, defence in depth: the daemon's proxy of a handoff's view
+  (=crates/ah-rest-server/src/handoff_view_proxy.rs=) serves the upstream
+  page in the daemon's own origin with the upstream's script nonce. Any
+  person-answered notification whose =visual_handoff_url= has a view's shape
+  is proxied; =POST /api/v1/notifications= on the loopback REST port takes
+  such a body from an unauthenticated caller, so a process that can reach
+  that port can put a page of its own in front of the person, in the
+  daemon's origin.
+
+* Expected
+
+  Not specified. =specs/Browser-Automation/Browser-Command.md= § "From inside
+  a sandbox" says the helper drives the profile "exactly as a person's =ah
+  browser= at the terminal does", with the profile's site modes;
+  =specs/Sensitive-Data-Sources.md= § "The sandbox removes every other path"
+  and the per-port loopback rule (the
+  =test_sandbox_reaches_only_the_host_loopback_ports_it_names= test) say what
+  a session may reach. Proposed: a daemon-hosted run refuses loopback,
+  private and link-local destinations (by address after resolution) unless
+  the profile's site modes name them, and inherits the session's network
+  policy; the proxy serves a view only for a request the daemon's browser
+  host raised.
+
+* Suggested direction
+
+  Extend =daemon-ports.ts= from the daemon's ports to every local
+  destination, with an explicit per-profile allowance for the fixture and
+  intranet sites a profile is meant for; pass the session's =allow-network=
+  to the helper; record the raising host on the request in a way an
+  unauthenticated caller cannot set, and have the proxy require it.
+
+* Related
+
+  - specs/Browser-Automation/Browser-Command.md § "From inside a sandbox"
+  - issues/2026-11-13-an-agent-on-the-host-can-reach-an-approval-surface-through-the-novnc-proxy-and-its-devtools-port-and-type-the-fields-the-guard-refuses.org

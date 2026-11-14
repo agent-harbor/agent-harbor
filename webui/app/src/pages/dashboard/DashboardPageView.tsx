@@ -11,6 +11,7 @@ import { Meta, Title } from '@solidjs/meta';
 import { For, Show, type JSX } from 'solid-js';
 
 import { DashboardLoading } from '../../components/dashboard/DashboardLoading';
+import { BrowserHandoffInbox } from '../../components/inbox/BrowserHandoffInbox';
 import LivePluginInbox from '../../components/plugins/LivePluginInbox';
 import { SessionCardServicesProvider } from '../../contexts/SessionCardServicesContext';
 import { TaskFeed } from '../../components/task-feed/TaskFeed';
@@ -64,6 +65,14 @@ export function DashboardPageView(props: { vm: DashboardPageVM }) {
               )}
             </For>
           </nav>
+        )}
+      </Show>
+      {/* BRW-AREQ2: a browser handoff waiting for the person, with its live
+          page behind the daemon's authenticated proxy. Nothing renders while
+          none waits. */}
+      <Show when={vm.browserHandoffs}>
+        {handoffs => (
+          <BrowserHandoffInbox fetcher={handoffs().list} responder={handoffs().respond} />
         )}
       </Show>
       <Show when={vm.ready()} fallback={<DashboardLoading />}>

@@ -801,7 +801,10 @@ at its run's own directories: Linux `~/.local/state/agent-harbor` and
 runs in `ah server start` / `ah daemon serve` before the log or the database
 is opened, and in the spawner before it opens a `--log-file` as the
 daemon's stderr. Outside the test harness an explicit `--log-file` or
-`AH_HOME` is honoured as before.
+`AH_HOME` is honoured as before. A test daemon given only an `AH_HOME` of its
+own passes: the daemon an `ah` command auto-starts logs to
+`$AH_HOME/daemon.log`
+([Logging-Guidelines.md § Daemon log location](Logging-Guidelines.md#daemon-log-location)).
 
 Three rules keep the binding effective. A test that scrubs its child's
 environment of `AH_*` variables keeps `AH_TEST_SUITE_*`. And a daemon of the

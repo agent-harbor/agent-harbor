@@ -5396,7 +5396,7 @@ fn daemon_spawn_args_for_recording() -> (
         .map(PathBuf::from)
         .or_else(|| std::env::current_exe().ok())
         .unwrap_or_else(|| PathBuf::from("ah"));
-    let log_file = ah_logging::get_standard_log_path_for_component("daemon");
+    let log_file = ah_logging::daemon_log_path();
     if let Some(parent) = log_file.parent() {
         let _ = std::fs::create_dir_all(parent);
     }

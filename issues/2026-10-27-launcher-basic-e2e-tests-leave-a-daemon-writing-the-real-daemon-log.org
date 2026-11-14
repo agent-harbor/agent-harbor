@@ -80,6 +80,15 @@
   (6dd9b4987b) shows the shape that does not leak: its =Fixture= stops the
   daemon named by =AH_HOME/server.pid= on drop, pass or fail.
 
+* Update (2026-11-14): the log half is fixed
+
+  The daemon an =ah= command auto-starts now logs to =$AH_HOME/daemon.log=
+  when =AH_HOME= is set (=ah_logging::daemon_log_path=,
+  =specs/Logging-Guidelines.md= § "Daemon log location"), so the daemon
+  =launcher_basic.rs= leaks no longer appends to the caller's
+  =~/Library/Logs/daemon.log=. The leaked daemon itself is not fixed: the
+  launch helper still never stops it. This issue stays open for that.
+
 * Related
 
   - issues/2026-10-25-the-daemon-log-ignores-the-daemons-isolated-state.org

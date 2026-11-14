@@ -424,6 +424,13 @@ impl Controller {
         let mut cmd = Command::new(AH);
         cmd.current_dir(self.root.join("work"))
             .env("AH_HOME", self.root.join("ah-home"))
+            // `ah server start` is not an auto-started daemon: with no log
+            // file it logs to the standard acp-access-point.log, which with
+            // the real HOME is the user's own log directory, and the
+            // test-harness guard refuses that (outside dev mode, which moves
+            // it into a worktree namespace). Every `ah` here logs in the
+            // test's root instead.
+            .env("AH_LOG_FILE", self.root.join("ah.log"))
             .env("XDG_STATE_HOME", self.state.path())
             .env("AH_DAEMON_PID_FILE", self.pid_file())
             .env("AH_DAEMON_CONTROL_SOCK", self.root.join("d.sock"))
