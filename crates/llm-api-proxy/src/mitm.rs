@@ -563,8 +563,8 @@ impl UsageHeaders {
     /// record reads.
     pub fn keep(request: &[(String, String)], response: &[(String, String)]) -> Self {
         use ah_llm_cost::live_usage::{
-            CLAUDE_AGENT_ID_HEADER, CLAUDE_CODE_APP_HEADER, CLAUDE_REQUEST_CLASS_HEADER,
-            CODEX_SUBAGENT_HEADER,
+            ANTHROPIC_BETA_HEADER, CLAUDE_AGENT_ID_HEADER, CLAUDE_CODE_APP_HEADER,
+            CLAUDE_REQUEST_CLASS_HEADER, CODEX_SUBAGENT_HEADER,
         };
         let request = request
             .iter()
@@ -577,6 +577,11 @@ impl UsageHeaders {
                     // are its side calls (`classify_request_role`).
                     "user-agent",
                     CLAUDE_CODE_APP_HEADER,
+                    // A request's ask for the 1M window
+                    // (`ah_llm_cost::occupancy::effective_context_window`) and
+                    // the beta set the context breakdown reports (M4). Not a
+                    // credential.
+                    ANTHROPIC_BETA_HEADER,
                 ]
                 .iter()
                 .any(|kept| name.eq_ignore_ascii_case(kept))
@@ -897,6 +902,7 @@ impl MitmInterceptor {
                 collection_mode: config.collection_mode,
                 overload_policy: crate::overload::OverloadPolicy::default(),
                 monitors: crate::traffic_capture::ExchangeMonitors::default(),
+                context_holder: None,
             },
         })
     }
@@ -979,6 +985,7 @@ impl MitmInterceptor {
                 collection_mode: config.collection_mode,
                 overload_policy: crate::overload::OverloadPolicy::default(),
                 monitors: crate::traffic_capture::ExchangeMonitors::default(),
+                context_holder: None,
             },
         })
     }
@@ -1006,6 +1013,16 @@ impl MitmInterceptor {
         monitors: crate::traffic_capture::ExchangeMonitors,
     ) -> Self {
         self.context.monitors = monitors;
+        self
+    }
+
+    /// Keep the latest request bodies in `holder` (LRC-AREQ4).
+    #[must_use]
+    pub(crate) fn with_context_holder(
+        mut self,
+        holder: Arc<crate::context_breakdown::ContextHolder>,
+    ) -> Self {
+        self.context.context_holder = Some(holder);
         self
     }
 
@@ -1174,6 +1191,20 @@ impl TlsMitmProxy {
         monitors: crate::traffic_capture::ExchangeMonitors,
     ) -> Self {
         self.interceptor = self.interceptor.with_exchange_monitors(monitors);
+        self
+    }
+
+    /// Keep, in memory only, the body of this listener's latest completed
+    /// `main` request and of the one in flight, in `holder`, for the on-demand
+    /// context breakdown (`specs/LLM-Request-Capture.md` LRC-AREQ4). The
+    /// capture wrapper serves the holder on an owner-only channel
+    /// (`crate::context_breakdown::local`).
+    #[must_use]
+    pub fn with_context_holder(
+        mut self,
+        holder: Arc<crate::context_breakdown::ContextHolder>,
+    ) -> Self {
+        self.interceptor = self.interceptor.with_context_holder(holder);
         self
     }
 
@@ -1483,6 +1514,11 @@ struct MitmProxyContext {
     /// `[anti_halting.proxy_silence]`). Two independent opt-ins, so the
     /// monitors may hold either, both or neither.
     monitors: crate::traffic_capture::ExchangeMonitors,
+    /// The holder of the latest request bodies of this listener's session, for
+    /// the on-demand context breakdown (`crate::context_breakdown`, LRC-AREQ4):
+    /// set by the local capture wrapper, which serves the channel the daemon and
+    /// the recorder ask on. The remote proxy keeps its own through its hooks.
+    context_holder: Option<Arc<crate::context_breakdown::ContextHolder>>,
 }
 
 /// Per-connection rewriting of what an intercepted request presents upstream,
@@ -2721,6 +2757,55 @@ fn publish_usage(
     if let Some(hooks) = &context.upstream_hooks {
         hooks.record_usage(capture, request_body, response_body, detour);
     }
+    if let Some(holder) = &context.context_holder {
+        hold_for_context_breakdown(holder, capture, request_body, response_body);
+    }
+}
+
+/// LRC-AREQ4: a local capture's completed `main` request with usage is the one
+/// a context breakdown describes; its body stays in this process's memory.
+/// Reads the exchange exactly as the usage record of the recorder's feed does
+/// (`llm_api_call_data_with`, [`ah_llm_usage::usage_event`]), so the request id,
+/// role, usage and window are the record's own.
+fn hold_for_context_breakdown(
+    holder: &crate::context_breakdown::ContextHolder,
+    capture: &MitmCapture,
+    request_body: &[u8],
+    response_body: &[u8],
+) {
+    let call = llm_api_call_data_with(capture, request_body, response_body, None);
+    let event = ah_llm_usage::usage_event(
+        &ah_llm_usage::CapturedUsage {
+            request_id: &call.usage_facts.request_id,
+            role: &call.usage_facts.role,
+            model: &call.model,
+            raw_usage_json: &call.raw_usage_json,
+            input_tokens: call.input_tokens,
+            output_tokens: call.output_tokens,
+            estimated: call.usage_facts.estimated,
+            started_at_ns: call.request_started_at_ns,
+            completed_at_ns: call.received_at_ns,
+            context_window_tokens: effective_window_of(
+                capture,
+                &String::from_utf8_lossy(&call.model),
+            ),
+            ..Default::default()
+        },
+        ah_llm_usage::UsageSource::LocalProxy,
+    );
+    let user_agent = capture
+        .usage_headers
+        .request
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+        .map_or("", |(_, value)| value.as_str());
+    holder.hold_completed(&crate::context_breakdown::HoldCompleted {
+        session: ah_context_channel::LOCAL_SESSION_KEY,
+        record: &event,
+        body: request_body,
+        path: &capture.path,
+        user_agent,
+    });
 }
 
 /// Whether a request for `origin_host` may be served on this connection
@@ -2946,6 +3031,11 @@ where
     {
         refusal.write_http11(stream).await?;
         return Ok(());
+    }
+    // LRC-AREQ4: the request in flight is kept aside, in memory only, until its
+    // usage completes.
+    if let Some(holder) = &context.context_holder {
+        holder.hold_in_flight(ah_context_channel::LOCAL_SESSION_KEY, &request.body);
     }
     if let Some(hooks) = &context.upstream_hooks {
         hooks.observe_agent_request(&origin_host, &request.headers, &request.body);
@@ -3363,6 +3453,9 @@ async fn handle_h2_request(
             .flow_control()
             .release_capacity(chunk.len())
             .context("release h2 flow-control window")?;
+    }
+    if let Some(holder) = &context.context_holder {
+        holder.hold_in_flight(ah_context_channel::LOCAL_SESSION_KEY, &request_body);
     }
     if let Some(hooks) = &context.upstream_hooks {
         hooks.observe_agent_request(&origin_host, &request_headers, &request_body);
@@ -6811,6 +6904,26 @@ pub(crate) fn llm_api_call_data_with(
     }
 }
 
+/// The context window a captured request ran with, for its usage record's
+/// `contextWindowTokens` (`ah_llm_cost::occupancy::effective_context_window`):
+/// 1M when its `anthropic-beta` header asked for it or its model id is a
+/// `[1m]` variant, else the price table's window, else `None`.
+pub(crate) fn effective_window_of(capture: &MitmCapture, model: &str) -> Option<u64> {
+    let table = ah_llm_cost::PriceTable::builtin_shared()?;
+    ah_llm_cost::occupancy::effective_context_window(
+        table,
+        model,
+        capture
+            .usage_headers
+            .request
+            .iter()
+            .filter(|(name, _)| {
+                name.eq_ignore_ascii_case(ah_llm_cost::live_usage::ANTHROPIC_BETA_HEADER)
+            })
+            .map(|(_, value)| value.as_str()),
+    )
+}
+
 /// The `LlmApiCall` of one exchange the AHR traffic capture holds, for a
 /// proxy path that emits none of its own (HD-AREQ5: the forwarding proxy's
 /// Responses traffic). The same reading of the request and response as the
@@ -8789,6 +8902,7 @@ mod tests {
             collection_mode: None,
             overload_policy: crate::overload::OverloadPolicy::default(),
             monitors: crate::traffic_capture::ExchangeMonitors::default(),
+            context_holder: None,
         };
 
         let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
@@ -9030,6 +9144,7 @@ mod tests {
             collection_mode: None,
             overload_policy: crate::overload::OverloadPolicy::default(),
             monitors: crate::traffic_capture::ExchangeMonitors::default(),
+            context_holder: None,
         };
 
         let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
@@ -11617,6 +11732,7 @@ data: [DONE]
             collection_mode: None,
             overload_policy: crate::overload::OverloadPolicy::default(),
             monitors: crate::traffic_capture::ExchangeMonitors::default(),
+            context_holder: None,
         }
     }
 

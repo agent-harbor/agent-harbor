@@ -350,6 +350,11 @@ async fn visible_candidates(
 /// on, for its remote proxy's usage records (LRC-AREQ1).
 const PROXY_USAGE_EVENTS_ROUTE: &str = "/sessions/:id/events";
 
+/// The route of the context breakdown, which the middleware likewise lets
+/// through for a session with no hub row that a remote proxy bound to the
+/// caller (LRC-AREQ4): the handler authorizes it itself.
+const CONTEXT_BREAKDOWN_ROUTE: &str = "/sessions/:id/context-breakdown";
+
 /// Marks a `GET /api/v1/sessions/{id}/events` request that
 /// [`session_team_scope_middleware`] admitted only for the remote proxy's
 /// usage records of a session the hub holds no row for (LRC-AREQ1).
@@ -571,7 +576,10 @@ pub(crate) async fn session_team_scope_middleware(
     // appearing later is not served on it. A session with a row is never
     // admitted here: its ordinary team and ownership check above decides.
     let mut req = req;
-    if !authorized && matched_path.as_str().ends_with(PROXY_USAGE_EVENTS_ROUTE) {
+    if !authorized
+        && (matched_path.as_str().ends_with(PROXY_USAGE_EVENTS_ROUTE)
+            || matched_path.as_str().ends_with(CONTEXT_BREAKDOWN_ROUTE))
+    {
         let bound_to_caller = state
             .proxy_usage
             .owner_of(tenant_ctx.org_id().as_str(), &session_id)
@@ -610,6 +618,12 @@ pub(crate) async fn session_team_scope_middleware(
             selected_team = team_ctx.team().map(|team| team.as_str()).unwrap_or("<org-level>"),
             "selected team does not own requested session"
         );
+        // The context breakdown's `404` carries its code (API.md § Context
+        // Breakdown): `session_not_found`, never told apart from a session the
+        // caller may not read.
+        if matched_path.as_str().ends_with(CONTEXT_BREAKDOWN_ROUTE) {
+            return crate::handlers::context_breakdown::session_not_found().into_response();
+        }
         // Fail as not-found so a caller cannot use team selection to enumerate
         // session ids belonging to another team in the same organization. A
         // handle or prefix the path resolver replaced by this id is named as

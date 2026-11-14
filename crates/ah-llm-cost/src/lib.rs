@@ -30,9 +30,18 @@
 //!   spending rate (LRC-AREQ2), priced with every multiplier of § Pricing
 //!   parity;
 //! - [`warmth`]: a stopped session's cache-warmth estimate
-//!   (`specs/Inbox-Prioritization.md` § "Cache Warmth").
+//!   (`specs/Inbox-Prioritization.md` § "Cache Warmth");
+//! - [`context_breakdown`], [`context_files`], [`context_request`] and
+//!   [`shell_words`]: the on-demand context breakdown of a request, which files
+//!   and line ranges are still in it, and the offline counting it reconciles
+//!   to the provider's total (`specs/LLM-Request-Capture.md` LRC-AREQ4);
+//! - [`tokenizer_data`]: the vendored tokenizer vocabulary and the record of
+//!   where each tokenizer comes from.
 
 pub mod classify;
+pub mod context_breakdown;
+pub mod context_files;
+pub mod context_request;
 pub mod live_usage;
 pub mod observation;
 pub mod occupancy;
@@ -40,8 +49,13 @@ pub mod prices;
 pub mod prompt;
 pub mod quota;
 pub mod session_cost;
+pub mod shell_words;
 pub mod spend;
 pub mod surfaces;
+pub mod tokenizer_data;
+
+#[cfg(test)]
+mod test_log;
 pub mod usage;
 pub mod warmth;
 

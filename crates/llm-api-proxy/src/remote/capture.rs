@@ -337,6 +337,21 @@ impl CaptureSessionError {
     }
 }
 
+/// What is told, by capture-session id, when a session closes (expired,
+/// evicted or its token revoked): the context breakdown's body store drops the
+/// session's bodies (LRC-AREQ4).
+pub type ClosedObserver = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// The observer of the sessions of one [`CaptureSessions`], set once.
+#[derive(Default)]
+pub struct ClosedObserverSlot(std::sync::OnceLock<ClosedObserver>);
+
+impl std::fmt::Debug for ClosedObserverSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ClosedObserverSlot")
+    }
+}
+
 /// One issued capture session.
 #[derive(Debug)]
 pub struct CaptureSession {
@@ -358,6 +373,8 @@ pub struct CaptureSession {
     /// record is rewritten only when the session's account changes
     /// ([`CaptureSessions::note_conversation`]).
     conversations: Mutex<HashMap<String, String>>,
+    /// Told when the session closes.
+    observer: Arc<ClosedObserverSlot>,
 }
 
 /// One line of `requests.jsonl`.
@@ -455,6 +472,7 @@ impl CaptureSession {
         dir: PathBuf,
         limits: CaptureSessionLimits,
         last_used: DateTime<Utc>,
+        observer: Arc<ClosedObserverSlot>,
     ) -> Self {
         let binding = Binding {
             account: record.account.clone(),
@@ -470,6 +488,7 @@ impl CaptureSession {
             closed: AtomicBool::new(false),
             append: Mutex::new(()),
             conversations: Mutex::new(HashMap::new()),
+            observer,
         }
     }
 
@@ -648,6 +667,9 @@ impl CaptureSession {
     fn close(&self, reason: &'static str, at: DateTime<Utc>) {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
+        }
+        if let Some(observer) = self.observer.0.get() {
+            observer(&self.record.capture_session_id);
         }
         let renamed = std::fs::rename(
             self.dir.join(SESSION_FILE),
@@ -915,6 +937,8 @@ pub struct CaptureSessions {
     native_pruned_at: Mutex<std::time::Instant>,
     limits: CaptureSessionLimits,
     sessions: Mutex<HashMap<String, Arc<CaptureSession>>>,
+    /// Shared with every session: told when one closes.
+    observer: Arc<ClosedObserverSlot>,
 }
 
 impl CaptureSessions {
@@ -940,7 +964,25 @@ impl CaptureSessions {
                 ..limits
             },
             sessions: Mutex::new(HashMap::new()),
+            observer: Arc::default(),
         })
+    }
+
+    /// Tell `observer`, by capture-session id, whenever a session closes
+    /// (expired, evicted, token revoked). Set once; a second call is ignored
+    /// and returns `false`.
+    pub fn set_closed_observer(&self, observer: ClosedObserver) -> bool {
+        self.observer.0.set(observer).is_ok()
+    }
+
+    /// Whether capture session `id`, which this proxy holds in memory, is
+    /// closed or past its idle TTL or maximum age at `now`. A session this
+    /// proxy does not hold in memory (never issued here, or issued before a
+    /// restart) is not known to have ended.
+    pub fn is_ended_at(&self, id: &str, now: DateTime<Utc>) -> bool {
+        self.lock()
+            .get(id)
+            .is_some_and(|session| session.is_closed() || session.is_expired_at(now))
     }
 
     /// How many sessions are open at `now`: in memory, not closed and not
@@ -1225,6 +1267,7 @@ impl CaptureSessions {
             dir,
             self.limits,
             now,
+            Arc::clone(&self.observer),
         ));
         let mut sessions = self.lock();
         self.sweep_expired(&mut sessions, now);
@@ -1285,6 +1328,7 @@ impl CaptureSessions {
                     dir,
                     self.limits,
                     last_used,
+                    Arc::clone(&self.observer),
                 ));
                 session.touch_at(now)?;
                 self.make_room(&mut sessions, &device.identity.device_id, now);

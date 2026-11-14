@@ -271,6 +271,9 @@ impl ViewerContextBreakdown {
         mut usage: crate::view_model::context_breakdown::SessionUsage,
         settings: &Settings,
     ) -> Self {
+        // A recording has no live session behind it: the breakdown says so and
+        // the viewer asks nothing (SVSB-AREQ3, § Context breakdown).
+        usage.mark_session_ended();
         apply_cost_settings(&mut usage, settings);
         Self {
             usage,
@@ -337,7 +340,7 @@ impl ViewerContextBreakdown {
                 frame,
                 frame.area(),
                 anchor,
-                self.usage.breakdown(),
+                &self.usage,
                 theme,
             ));
         } else if self.cost_popup {

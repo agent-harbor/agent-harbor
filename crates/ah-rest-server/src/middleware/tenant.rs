@@ -400,6 +400,20 @@ pub async fn tenant_middleware(
                 reason = %reason,
                 "authentication rejected"
             );
+            // LRC-AREQ4: the context breakdown's `401` carries its code
+            // (`unauthorized`, API.md § Context Breakdown) like its other
+            // errors.
+            if matches!(error_response, TenantError::Unauthorized(_))
+                && method_for_audit == Method::GET
+                && path_for_audit.starts_with("/api/v1/sessions/")
+                && path_for_audit.ends_with("/context-breakdown")
+            {
+                return crate::error::ServerError::from(crate::error::ContextBreakdownError::new(
+                    ah_rest_api_contract::ContextBreakdownErrorCode::Unauthorized,
+                    "no credential",
+                ))
+                .into_response();
+            }
             // Return the error response
             error_response.into_response()
         }
@@ -620,7 +634,9 @@ fn is_tenant_exempt_path(path: &str) -> bool {
 }
 
 /// The remote LLM proxy's service routes (`POST /api/v1/llm-proxy/tokens/introspect`,
-/// `PUT /api/v1/llm-proxy/registration`, `POST /api/v1/llm-proxy/usage`). They authenticate the proxy's
+/// `PUT /api/v1/llm-proxy/registration`, `POST /api/v1/llm-proxy/usage`, and the
+/// context-breakdown asks `GET /api/v1/llm-proxy/context-requests` and `POST
+/// /api/v1/llm-proxy/context-requests/{id}`). They authenticate the proxy's
 /// service token themselves (`handlers::llm_proxy`), which no user resolver
 /// would accept, and take their organization from that token. Method-aware:
 /// `GET /api/v1/llm-proxy/registration` is a user route and is resolved
@@ -629,6 +645,14 @@ fn is_llm_proxy_service_request(method: &Method, path: &str) -> bool {
     (method == Method::POST && path == crate::handlers::llm_proxy::INTROSPECT_PATH)
         || (method == Method::PUT && path == crate::handlers::llm_proxy::REGISTRATION_PATH)
         || (method == Method::POST && path == crate::handlers::llm_proxy::USAGE_PATH)
+        // LRC-AREQ4: the proxy polls for context-breakdown asks and answers them.
+        || (method == Method::GET
+            && path == ah_rest_api_contract::LLM_PROXY_CONTEXT_REQUESTS_PATH)
+        || (method == Method::POST
+            && path
+                .strip_prefix(ah_rest_api_contract::LLM_PROXY_CONTEXT_REQUESTS_PATH)
+                .and_then(|rest| rest.strip_prefix('/'))
+                .is_some_and(|id| !id.is_empty() && !id.contains('/')))
 }
 
 fn is_public_sso_path(path: &str) -> bool {

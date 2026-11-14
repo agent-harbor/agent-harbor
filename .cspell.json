@@ -1958,6 +1958,7 @@
     "nexe",
     "nextest",
     "nextval",
+    "NFKC",
     "nfpm",
     "nftables",
     "NILFS",
@@ -2803,6 +2804,7 @@
     "Sexp",
     "sgamp",
     "Shamir",
+    "Shantanu",
     "SHASUMS",
     "shellapi",
     "shellwords",
@@ -3747,6 +3749,7 @@
     "zulip",
     "Zulip",
     "zulipchat",
+    "Zurawicki",
     "Zuzu",
     "zwlr"
   ]

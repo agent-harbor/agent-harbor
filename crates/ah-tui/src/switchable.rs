@@ -815,6 +815,30 @@ impl SwitchableSession {
     /// `keys:toggle-context-sidebar` in the native view, or the palette.
     pub fn open_context_popup(&mut self) {
         self.context_popup = true;
+        // Opening the popup asks the endpoint for the files and parts
+        // (LRC-AREQ4); the usage rows are drawn at once, and the answer is
+        // kept per request, so reopening asks nothing again.
+        self.activity.open_context_breakdown();
+    }
+
+    /// Ask `source` for the context breakdown whenever the popup or the `F2`
+    /// sidebar opens (LRC-AREQ4).
+    pub fn set_context_source(
+        &mut self,
+        source: std::sync::Arc<dyn crate::view_model::context_endpoint::ContextBreakdownSource>,
+    ) {
+        self.activity.set_context_source(source);
+    }
+
+    /// Whether the endpoint answered since the last check: the live loop
+    /// redraws the popup or sidebar that is showing it.
+    pub fn context_breakdown_changed(&self) -> bool {
+        self.activity.context_usage().endpoint().changed()
+    }
+
+    /// How many asks the viewer made of the context breakdown endpoint.
+    pub fn context_breakdown_asks(&self) -> usize {
+        self.activity.context_usage().endpoint().asks()
     }
 
     fn close_context_popup(&mut self) {
@@ -1589,7 +1613,7 @@ impl SwitchableSession {
         // model's breakdown in either view: the one view model the `F2`
         // sidebar reads too.
         let context_popup = self.context_popup;
-        let breakdown = self.activity.context_breakdown();
+        let breakdown = self.activity.context_usage();
         let context_popup_rect = &mut self.context_popup_rect;
         *context_popup_rect = None;
         // The frame's hardware cursor (`specs/ah-agent-record.md` §6.0.6):
@@ -2552,10 +2576,15 @@ impl SwitchableSession {
     }
 
     /// Keys while the context breakdown popup is open (§ Popups): it takes
-    /// every key, none reaches the agent, and `Esc` closes it.
+    /// every key, none reaches the agent, `Esc` closes it and `r` asks the
+    /// endpoint again (the answer is marked stale when a later main request
+    /// completes; the viewer never asks by itself).
     fn handle_context_popup_key(&mut self, key: KeyEvent) -> LiveKeyOutcome {
-        if key.code == ratatui::crossterm::event::KeyCode::Esc {
-            self.close_context_popup();
+        use ratatui::crossterm::event::KeyCode;
+        match key.code {
+            KeyCode::Esc => self.close_context_popup(),
+            KeyCode::Char('r') | KeyCode::Char('R') => self.activity.refresh_context_breakdown(),
+            _ => {}
         }
         LiveKeyOutcome::Consumed
     }

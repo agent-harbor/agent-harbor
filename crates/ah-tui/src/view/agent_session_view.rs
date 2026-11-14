@@ -1417,7 +1417,7 @@ fn render_context_sidebar(
     // The context breakdown, one column in from each side.
     let mut lines: Vec<Line<'_>> = vec![heading(" Context".to_string())];
     for line in crate::view::context_breakdown::breakdown_lines(
-        vm.context_breakdown(),
+        vm.context_usage(),
         width.saturating_sub(2),
         theme,
     ) {

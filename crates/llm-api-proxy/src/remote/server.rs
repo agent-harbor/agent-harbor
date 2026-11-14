@@ -782,6 +782,7 @@ impl RemoteProxyServer {
             coordinator: super::switch_coordinator::SwitchCoordinator::default(),
             traffic: Default::default(),
             usage: std::sync::OnceLock::new(),
+            context: std::sync::OnceLock::new(),
         });
         // Account health (decision Q95) is kept in the store's health file,
         // restored here so an unhealthy mark survives a restart, and read by
@@ -871,6 +872,28 @@ impl RemoteProxyServer {
     /// once; a second call is ignored and returns `false`.
     pub fn set_usage_sink(&self, sink: Arc<dyn super::usage_feed::UsageSink>) -> bool {
         self.shared.accounts.usage.set(sink).is_ok()
+    }
+
+    /// Keep the latest request bodies of each capture session in memory and
+    /// answer the hub's asks for a context breakdown with `holder`
+    /// (`crate::context_breakdown`, `specs/LLM-Request-Capture.md`
+    /// LRC-AREQ4): bodies are dropped when their capture session closes. Set
+    /// once; a second call is ignored and returns `false`.
+    pub fn set_context_holder(&self, holder: Arc<crate::context_breakdown::ContextHolder>) -> bool {
+        let closed = Arc::clone(&holder);
+        self.shared
+            .capture_sessions
+            .set_closed_observer(Arc::new(move |id: &str| closed.end_session(id)));
+        self.shared.accounts.context.set(holder).is_ok()
+    }
+
+    /// The liveness check of the context breakdown poller: whether a capture
+    /// session (held in memory here) is closed or past its limits, so the
+    /// poller answers `session_ended` for it. Owns what it reads, so it
+    /// outlives a call to [`Self::run`].
+    pub fn capture_session_ended(&self) -> Arc<dyn Fn(&str) -> bool + Send + Sync> {
+        let sessions = Arc::clone(&self.shared.capture_sessions);
+        Arc::new(move |id: &str| sessions.is_ended_at(id, chrono::Utc::now()))
     }
 
     /// Check accounts that answered a `401` through `check`

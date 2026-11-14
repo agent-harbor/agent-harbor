@@ -2345,6 +2345,62 @@ impl RestClient {
         SessionEventStream::connect(self, session_id).await
     }
 
+    /// `GET /api/v1/sessions/{id}/context-breakdown` (LRC-AREQ4): the context
+    /// breakdown of the session's last `main` request, computed on demand
+    /// where its plaintext is (the answer may take seconds). `request_id` is
+    /// the request the caller's figure describes (without it the holder
+    /// answers for the last one); `refresh` recomputes instead of answering
+    /// from the holder's cache.
+    ///
+    /// A refusal is a [`ContextBreakdownClientError`]: the status, the body's
+    /// `code` (and the code's own fields) and `Retry-After`, which the
+    /// generic [`RestClientError`] would drop.
+    pub async fn get_context_breakdown(
+        &self,
+        session_id: &str,
+        request_id: Option<&str>,
+        refresh: bool,
+    ) -> Result<ah_rest_api_contract::ContextBreakdown, ContextBreakdownClientError> {
+        let mut url = self
+            .base_url
+            .join(&format!("/api/v1/sessions/{session_id}/context-breakdown"))
+            .map_err(|error| ContextBreakdownClientError::transport(error.to_string()))?;
+        {
+            let mut query = url.query_pairs_mut();
+            if let Some(request_id) = request_id {
+                query.append_pair("requestId", request_id);
+            }
+            if refresh {
+                query.append_pair("refresh", "true");
+            }
+        }
+        let response = self
+            .send_authenticated(self.http_client.get(url))
+            .await
+            .map_err(|error| ContextBreakdownClientError::transport(error.to_string()))?;
+        let status = response.status();
+        let retry_after_secs = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse().ok());
+        let text = response
+            .text()
+            .await
+            .map_err(|error| ContextBreakdownClientError::transport(error.to_string()))?;
+        if status.is_success() {
+            return serde_json::from_str(&text).map_err(|error| {
+                ContextBreakdownClientError::transport(format!("the answer is malformed: {error}"))
+            });
+        }
+        Err(ContextBreakdownClientError {
+            status: Some(status.as_u16()),
+            problem: serde_json::from_str(&text).ok(),
+            retry_after_secs,
+            transport: None,
+        })
+    }
+
     /// Stream session events via SSE after a durable event cursor.
     pub async fn stream_session_events_after(
         &self,
@@ -3267,6 +3323,47 @@ impl RestClient {
         pairs.join("&")
     }
 }
+
+/// Why [`RestClient::get_context_breakdown`] failed: the server refused (its
+/// status, and the body's `code` and the code's own fields when the body is a
+/// context-breakdown problem), or the request did not complete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextBreakdownClientError {
+    /// The HTTP status; `None` when the request never completed.
+    pub status: Option<u16>,
+    /// The body's `code`, `reason` and `latestRequestId`.
+    pub problem: Option<ah_rest_api_contract::ContextBreakdownProblem>,
+    /// The `Retry-After` of a `429`, seconds.
+    pub retry_after_secs: Option<u64>,
+    /// What went wrong when there was no answer to read.
+    pub transport: Option<String>,
+}
+
+impl ContextBreakdownClientError {
+    fn transport(detail: String) -> Self {
+        Self {
+            status: None,
+            problem: None,
+            retry_after_secs: None,
+            transport: Some(detail),
+        }
+    }
+}
+
+impl std::fmt::Display for ContextBreakdownClientError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match (&self.problem, self.status, &self.transport) {
+            (Some(problem), _, _) => {
+                write!(f, "context breakdown refused: {}", problem.code.as_str())
+            }
+            (None, Some(status), _) => write!(f, "context breakdown refused (HTTP {status})"),
+            (None, None, Some(detail)) => write!(f, "context breakdown request failed: {detail}"),
+            (None, None, None) => f.write_str("context breakdown request failed"),
+        }
+    }
+}
+
+impl std::error::Error for ContextBreakdownClientError {}
 
 fn header_to_string(headers: &HeaderMap, name: &str) -> Option<String> {
     headers.get(name).and_then(|value| value.to_str().ok()).map(ToOwned::to_owned)

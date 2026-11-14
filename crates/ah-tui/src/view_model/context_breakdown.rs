@@ -12,10 +12,13 @@
 //! (LRC-AREQ3), the compactions are listed with the occupancy before and
 //! after each.
 //!
-//! The rest of the breakdown (the share of each prompt part, the cache
-//! lifetime and expiry, the cost if the cache went cold) is computed by the
-//! proxy that holds the request's plaintext (LRC-AREQ4) and does not reach
-//! the viewer yet; the breakdown says so instead of showing a figure.
+//! The rest of the breakdown (the files still in the context with their line
+//! ranges, the share of each prompt part, the cache lifetime and expiry, the
+//! cost if the cache went cold) is computed on demand by the component that
+//! holds the request's plaintext (LRC-AREQ4) and asked for when the operator
+//! opens the popup or the sidebar ([`crate::view_model::context_endpoint`]);
+//! [`ContextBreakdownViewModel::rows_with`] draws it beside the usage rows,
+//! which never wait for it.
 //!
 //! The same usage source ([`SessionUsage`]) carries the session cost
 //! (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ6, SVSB-AREQ10): the cost
@@ -33,6 +36,11 @@ use ah_llm_cost::occupancy::{
 };
 use ah_llm_cost::session_cost::{CostChoice, LineagePrior, SessionCost};
 use ah_llm_usage::UsageLedger;
+
+use crate::view_model::context_endpoint::{
+    ContextBreakdownSource, ContextEndpoint, EndpointView, estimate_footnote, format_cost,
+    format_count, format_duration, format_ranges, largest_label, lifetime_label, part_label,
+};
 
 /// The built-in price table, whose `context_window` column gives each
 /// model's window; parsed once. Should the shipped table fail to parse (its
@@ -86,6 +94,9 @@ pub struct SessionUsage {
     native_session_ids: std::collections::BTreeSet<String>,
     /// Whether the agent's launch resumed a conversation (its reports say).
     launch_resumed: bool,
+    /// What the endpoint answered (`GET .../context-breakdown`), asked when the
+    /// operator opens the popup or the sidebar.
+    endpoint: ContextEndpoint,
 }
 
 /// How many times [`SessionUsage`] built its breakdown and its cost ledger,
@@ -119,6 +130,7 @@ impl Clone for SessionUsage {
             native_session_id: self.native_session_id.clone(),
             native_session_ids: self.native_session_ids.clone(),
             launch_resumed: self.launch_resumed,
+            endpoint: self.endpoint.clone(),
         }
     }
 }
@@ -322,6 +334,77 @@ impl SessionUsage {
         self.attached.then(|| self.percent())
     }
 
+    /// Ask `source` for the context breakdown when the operator opens the popup
+    /// or the sidebar (LRC-AREQ4).
+    pub fn set_context_source(&mut self, source: std::sync::Arc<dyn ContextBreakdownSource>) {
+        self.endpoint.set_source(source);
+    }
+
+    /// The session has ended (a recording, the replay viewer): the breakdown
+    /// says so and asks nothing.
+    pub fn mark_session_ended(&mut self) {
+        self.endpoint.ended();
+    }
+
+    /// The endpoint's state.
+    pub fn endpoint(&self) -> &ContextEndpoint {
+        &self.endpoint
+    }
+
+    /// The request the viewer's figure describes: the latest main request
+    /// that reported usage, when it has an id to ask by.
+    pub fn latest_main_request_id(&self) -> Option<&str> {
+        self.breakdown()
+            .occupancy
+            .as_ref()
+            .map(|occupancy| occupancy.request_id.as_str())
+            .filter(|id| !id.is_empty())
+    }
+
+    /// The operator opened the popup or the sidebar: ask for the breakdown of
+    /// the request the figure describes, unless it is already kept (asks
+    /// nothing a second time for the same request).
+    pub fn open_context(&self) {
+        self.endpoint.on_open(self.latest_main_request_id());
+    }
+
+    /// `r`: ask again, recomputing at the holder.
+    pub fn refresh_context(&self) {
+        self.endpoint.refresh(self.latest_main_request_id());
+    }
+
+    /// How many main requests completed after `request_id` (the stale mark of
+    /// an answer that describes an earlier one).
+    fn main_requests_after(&self, request_id: &str) -> usize {
+        let records = self.ledger.records();
+        let Some(at) = records.iter().position(|record| record.request_id == request_id) else {
+            return 0;
+        };
+        let finished = records[at].completed_at_ms;
+        records
+            .iter()
+            .enumerate()
+            .filter(|(index, record)| {
+                record.role == ah_llm_usage::RequestRole::Main
+                    && record.usage.is_some()
+                    && (record.completed_at_ms > finished
+                        || (record.completed_at_ms == finished && *index > at))
+            })
+            .count()
+    }
+
+    /// What the endpoint's rows draw now (the answer, its age, how stale it is).
+    pub fn endpoint_view(&self) -> EndpointView {
+        self.endpoint.view(self.latest_main_request_id(), |id| {
+            self.main_requests_after(id)
+        })
+    }
+
+    /// The breakdown's rows as the popup and the sidebar draw them now.
+    pub fn rows(&self) -> Vec<BreakdownRow> {
+        self.breakdown().rows_with(&self.endpoint_view())
+    }
+
     /// How many times the breakdown and the cost ledger were built, for the
     /// tests that guard the lazy rebuild.
     pub fn build_counts(&self) -> (usize, usize) {
@@ -483,6 +566,9 @@ pub struct BreakdownRow {
     pub label: String,
     /// The figure, right of the label; empty for headings and notes.
     pub value: String,
+    /// The label is a file path with its ranges, which a narrow view cuts at
+    /// the start so the file name and ranges stay visible.
+    pub path: bool,
 }
 
 impl BreakdownRow {
@@ -491,6 +577,7 @@ impl BreakdownRow {
             kind: BreakdownRowKind::Heading,
             label: label.into(),
             value: String::new(),
+            path: false,
         }
     }
 
@@ -499,6 +586,15 @@ impl BreakdownRow {
             kind: BreakdownRowKind::Figure,
             label: label.into(),
             value: value.into(),
+            path: false,
+        }
+    }
+
+    /// A file row: a path and its ranges, then its token count.
+    fn file(label: impl Into<String>, value: impl Into<String>) -> Self {
+        Self {
+            path: true,
+            ..Self::figure(label, value)
         }
     }
 
@@ -507,6 +603,7 @@ impl BreakdownRow {
             kind: BreakdownRowKind::Note,
             label: label.into(),
             value: String::new(),
+            path: false,
         }
     }
 }
@@ -558,18 +655,28 @@ impl ContextBreakdownViewModel {
         self.occupancy.as_ref().map_or(0, |occupancy| occupancy.percent)
     }
 
+    /// The rows the breakdown is drawn as when nothing was asked of the
+    /// endpoint (a view with no source): [`Self::rows_with`] over an
+    /// unavailable endpoint.
+    pub fn rows(&self) -> Vec<BreakdownRow> {
+        self.rows_with(&EndpointView::Unavailable)
+    }
+
     /// The rows the breakdown is drawn as, top to bottom
     /// (`specs/Session-Viewer-Status-Bar.md` § Context breakdown): the
-    /// occupancy against the window; the cached, written and uncached
-    /// shares; the parts of the prompt, the cache lifetime and the cost if
-    /// cold (not available before the proxy reports them, LRC-AREQ4); the
-    /// compactions with the occupancy before and after each.
-    pub fn rows(&self) -> Vec<BreakdownRow> {
+    /// occupancy against the window and the cached, written and uncached
+    /// shares, which come from the usage records the viewer already holds and
+    /// never wait; then what the endpoint answered ([`EndpointView`]): the
+    /// files still in the context with their line ranges, the parts, the
+    /// largest tool results and attachments, the cache lifetime, the time
+    /// left and the cost if cold, or a loading state or an error in words;
+    /// then the compactions with the occupancy before and after each.
+    pub fn rows_with(&self, endpoint: &EndpointView) -> Vec<BreakdownRow> {
         let mut rows = Vec::new();
         match &self.occupancy {
             Some(occupancy) => {
                 let window = match occupancy.window.basis {
-                    WindowBasis::Catalog | WindowBasis::OneMillionVariant => {
+                    WindowBasis::Record | WindowBasis::Catalog | WindowBasis::OneMillionVariant => {
                         format_window(occupancy.window.tokens)
                     }
                     WindowBasis::Default => {
@@ -601,12 +708,7 @@ impl ContextBreakdownViewModel {
             }
             None => rows.push(BreakdownRow::note("No main-conversation request yet")),
         }
-        rows.push(BreakdownRow::heading("Prompt parts"));
-        rows.push(BreakdownRow::note("Not reported for this session"));
-        rows.push(BreakdownRow::heading("Cache"));
-        rows.push(BreakdownRow::note(
-            "Lifetime, expiry, cost if cold: not reported",
-        ));
+        endpoint_rows(&mut rows, endpoint);
         rows.push(BreakdownRow::heading("Compactions"));
         if self.compactions.is_empty() {
             rows.push(BreakdownRow::note("None"));
@@ -633,5 +735,133 @@ impl ContextBreakdownViewModel {
             rows.push(BreakdownRow::note("Estimated: a response stream was cut"));
         }
         rows
+    }
+}
+
+/// The endpoint's rows (LRC-AREQ4's content as `specs/Session-Viewer-Status-Bar.md`
+/// § Context breakdown lists it), or the loading state, the error in words, or
+/// the placeholders of a view that cannot ask.
+fn endpoint_rows(rows: &mut Vec<BreakdownRow>, endpoint: &EndpointView) {
+    match endpoint {
+        EndpointView::Unavailable => {
+            rows.push(BreakdownRow::heading("Prompt parts"));
+            rows.push(BreakdownRow::note("Not reported for this session"));
+            rows.push(BreakdownRow::heading("Cache"));
+            rows.push(BreakdownRow::note(
+                "Lifetime, expiry, cost if cold: not reported",
+            ));
+        }
+        EndpointView::Ended => {
+            rows.push(BreakdownRow::heading("Files in context"));
+            rows.push(BreakdownRow::note(
+                "the session has ended, so its request is no longer held",
+            ));
+        }
+        EndpointView::Loading => {
+            rows.push(BreakdownRow::heading("Files in context"));
+            rows.push(BreakdownRow::note("counting\u{2026}"));
+        }
+        EndpointView::Failed(error) => {
+            rows.push(BreakdownRow::heading("Files in context"));
+            rows.push(BreakdownRow::note(error.words()));
+        }
+        EndpointView::Ready {
+            answer,
+            age,
+            stale_by,
+        } => {
+            rows.push(BreakdownRow::heading("Files in context"));
+            if *stale_by > 0 {
+                let requests = if *stale_by == 1 {
+                    "request"
+                } else {
+                    "requests"
+                };
+                rows.push(BreakdownRow::note(format!(
+                    "stale: {stale_by} {requests} old, press r"
+                )));
+            }
+            if answer.files.is_empty() {
+                rows.push(BreakdownRow::note("No files"));
+            }
+            for file in &answer.files {
+                let ranges = format_ranges(file.ranges.as_deref(), file.ranges_truncated);
+                let label = if ranges.is_empty() {
+                    file.path.clone()
+                } else {
+                    format!("{} {ranges}", file.path)
+                };
+                rows.push(BreakdownRow::file(
+                    label,
+                    format_count(file.tokens, file.estimated),
+                ));
+            }
+            if answer.files_omitted.count > 0 {
+                rows.push(BreakdownRow::figure(
+                    format!("+{} more files", answer.files_omitted.count),
+                    format_count(answer.files_omitted.tokens, answer.counting.estimated),
+                ));
+            }
+            rows.push(BreakdownRow::heading("Prompt parts"));
+            for part in &answer.parts {
+                // The tools part is shown by set: built-in and each MCP server.
+                if part.kind == ah_rest_api_contract::ContextBreakdownPartKind::Tools
+                    && !answer.tool_sets.is_empty()
+                {
+                    rows.push(BreakdownRow::figure(
+                        part_label(part.kind),
+                        format_count(part.tokens, part.estimated),
+                    ));
+                    for set in &answer.tool_sets {
+                        rows.push(BreakdownRow::figure(
+                            format!("  {} ({})", set.label, set.tools),
+                            format_count(set.tokens, part.estimated),
+                        ));
+                    }
+                } else {
+                    rows.push(BreakdownRow::figure(
+                        part_label(part.kind),
+                        format_count(part.tokens, part.estimated),
+                    ));
+                }
+            }
+            if !answer.largest_items.is_empty() {
+                rows.push(BreakdownRow::heading("Largest results"));
+                for item in &answer.largest_items {
+                    let (label, tokens, estimated) = largest_label(item);
+                    rows.push(BreakdownRow::figure(label, format_count(tokens, estimated)));
+                }
+            }
+            if answer.other_tool_results.count > 0 {
+                rows.push(BreakdownRow::figure(
+                    format!("Other tool results ({})", answer.other_tool_results.count),
+                    format_count(answer.other_tool_results.tokens, answer.counting.estimated),
+                ));
+            }
+            rows.push(BreakdownRow::heading("Cache"));
+            let cache = &answer.cache;
+            rows.push(BreakdownRow::figure(
+                "Lifetime",
+                lifetime_label(cache.lifetime),
+            ));
+            if let Some(expires_in_ms) = cache.expires_in_ms {
+                // A duration at the moment of the answer, counted down against
+                // the viewer's own clock from its receipt.
+                let left = expires_in_ms
+                    .saturating_sub(u64::try_from(age.as_millis()).unwrap_or(u64::MAX));
+                let value = if cache.expired || left == 0 {
+                    "expired".to_string()
+                } else {
+                    format_duration(left)
+                };
+                rows.push(BreakdownRow::figure("Expires in", value));
+            }
+            if let Some(cost) = answer.cost_if_cold_micro_usd {
+                rows.push(BreakdownRow::figure("Cost if cold", format_cost(cost)));
+            }
+            if let Some(footnote) = estimate_footnote(answer) {
+                rows.push(BreakdownRow::note(footnote));
+            }
+        }
     }
 }
