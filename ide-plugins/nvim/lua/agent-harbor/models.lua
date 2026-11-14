@@ -63,6 +63,7 @@ M.schemas = {
     "agentharborfsBranchId",
     "baseSnapshot",
     "headSnapshot",
+    "resumable",
   },
   SessionEvent = {
     "type",

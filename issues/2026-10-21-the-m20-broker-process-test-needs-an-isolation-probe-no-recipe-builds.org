@@ -43,3 +43,20 @@
   Found while reviewing Credential-Automation M23 part T2B, whose
   =llm-api-proxy= run hit it; the same test fails on the baseline without that
   change.
+
+  2026-11-14 update:
+  Re-checked on a clean =origin/agents= (d7d781a4160, no local changes):
+  =just test-rust-package-focused llm-api-proxy t_a_granted_session_runs_the_broker_under_its_own_account=
+  still fails with the same "M18 isolation probe must be built alongside this
+  test" panic (Expected =<CARGO_TARGET_DIR>/debug/ah-credential-broker-isolation-probe=),
+  so the single-test loop of the package is broken on the baseline. The whole
+  package run, =just test-rust-package llm-api-proxy=, passed on a tree at
+  =origin/agents= c8403858946 (1420 run, 1420 passed, this test among them), so
+  the full recipe now reaches a built probe where the focused one does not.
+  Found while reviewing the Expiry-Weighted-Selection milestone EWS4; its
+  changes do not touch the probe or the recipes. After
+  =cargo build -p ah-credential-broker --bins= the focused run passes.
+
+* Related
+
+  - [[file:../milestones/2026-11-14-Expiry-Weighted-Selection.milestones.org][Expiry-Weighted-Selection]] (EWS4 hit it)

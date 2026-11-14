@@ -32,6 +32,20 @@ Paths:
   the provider with the agent's own login. Claude Code reaches it through
   ANTHROPIC_BASE_URL. Usage comes from the agent's own JSON output, which reports
   the provider's usage of every request.
+- `fleet-local` (Codex): as `fleet`, `ah codex --account <name>`, but `ah` runs this
+  script in place of Codex (`AH_CODEX_BINARY`), which starts the local proxy between
+  Codex and `ah`'s relay:
+
+      codex exec -> local llm-api-proxy (E) -> ah relay -> fleet proxy -> ChatGPT
+
+  `AH_CODEX_DISABLE_WEBSOCKETS=1` makes `ah` launch Codex on its HTTP-only ChatGPT
+  provider (crates/ah-agents/src/codex.rs, `configure_no_websocket_provider`): the
+  built-in provider speaks Responses over a WebSocket, which the feed stage does not
+  read. Codex reaches the local proxy through HTTPS_PROXY, and trusts it through
+  CODEX_CA_CERTIFICATE (`--inject-codex-ca`); the proxy reaches `ah`'s relay through
+  the HTTPS_PROXY and CA `ah` prepared. B on this path is E's baseline: the
+  WebSocket transport sends deltas (`previous_response_id`), so the `fleet` B row is
+  a different wire. Usage comes from Codex's own `--json` output.
 
 Nothing here reads, stores or prints a credential: the agents use their own logins, or
 the fleet proxy's.
@@ -47,6 +61,7 @@ import argparse
 import json
 import os
 import random
+import shutil
 import subprocess
 import sys
 import time
@@ -131,6 +146,9 @@ class Runner:
 
     def wrapper(self, name: str, call_dir: Path) -> tuple[list[str], dict[str, str]]:
         env = clean_env()
+        if self.path == "fleet-local":
+            command, extra = self.fleet_local_wrapper(name, call_dir)
+            return command, {**env, **extra}
         if self.path == "fleet":
             # The caller's own HOME: a resumed or forked session must find the
             # baseline's session file, which an isolated HOME per launch loses.
@@ -166,6 +184,32 @@ class Runner:
             env["AH_TEST_MANAGER_NORMALIZE_STATE"] = str(self.out / "normalize-state.json")
         return command + ["--", self.agent], env
 
+    def fleet_local_wrapper(self, name: str, call_dir: Path) -> tuple[list[str], dict[str, str]]:
+        """`ah codex --account` with this script as Codex (module docs, `fleet-local`)."""
+        real = shutil.which("codex")
+        if not real:
+            raise SystemExit("codex is not on PATH")
+        config = {"codex": str(Path(real).resolve()), "proxy_bin": str(Path(self.args.proxy_bin).resolve()),
+                  "call_dir": str(call_dir), "feed": self.option in ("E", "E-warm"),
+                  "ledger": str(self.out / "feed-ledger.jsonl"), "normalize": self.args.normalize,
+                  "normalize_ledger": str(self.out / "normalize-ledger.jsonl"),
+                  "normalize_state": str(self.out / "normalize-state.json")}
+        config_path = call_dir / "codex-shim.json"
+        config_path.write_text(json.dumps(config, indent=2))
+        shim = self.out / "codex-shim.sh"
+        if not shim.exists():
+            shim.write_text(f"#!/bin/sh\nexec {sys.executable} {Path(__file__).resolve()} codex-inner \"$@\"\n")
+            shim.chmod(0o755)
+        # No `--account` by default: `ah codex` cannot name a fleet Codex account
+        # (issues/2026-11-14-ah-codex-cannot-name-a-fleet-codex-account-and-ah-codex-disable-websockets-does-nothing-for-a-held-login.org),
+        # so the hub picks one per launch, as it did for the fleet B row.
+        pin = (["--account", Path(self.args.account_file).read_text().strip()]
+               if self.args.account_file else [])
+        env = {"AH_CODEX_BINARY": str(shim), "AH_CODEX_DISABLE_WEBSOCKETS": "1",
+               CODEX_SHIM_CONFIG_ENV: str(config_path)}
+        return ["ah", "codex", "--name", name, "--home-isolation", "host", "--no-sandbox",
+                *pin, "--"], env
+
     def call(self, role: str, agent_args: list[str]) -> dict[str, Any]:
         index = len(self.calls)
         name = f"mfp-{self.option}-{self.agent}-{self.path}-{self.run_id}-{index:02d}-{role}".lower()
@@ -190,6 +234,77 @@ class Runner:
         if proc.returncode != 0:
             raise RuntimeError(f"{role} failed (exit {proc.returncode}); see {call_dir}")
         return record
+
+
+CODEX_SHIM_CONFIG_ENV = "MFP_CODEX_SHIM_CONFIG"
+CHATGPT = "https://chatgpt.com"
+SHIM_PROVIDER = "mfp_chatgpt_http"
+
+
+def cmd_codex_inner(argv: list[str]) -> int:
+    """Run as Codex by `ah` (`fleet-local`): Codex under the local proxy.
+
+    Records which transport `ah` chose (the HTTP-only provider and the disabled
+    WebSocket features; variable names and auth.json keys only, never a value) in
+    the call's transport.json. The feed stage cannot read the WebSocket transport,
+    so when `ah` did not choose the HTTP-only provider the shim chooses an
+    equivalent one."""
+    config = json.loads(Path(os.environ[CODEX_SHIM_CONFIG_ENV]).read_text())
+    if not argv or argv[0] in ("--version", "-V", "--help", "-h"):
+        os.execv(config["codex"], [config["codex"], *argv])
+    call_dir = Path(config["call_dir"])
+    joined = " ".join(argv)
+    transport = {"http_provider": "model_provider=\"agent_harbor_openai_http\"" in joined,
+                 "websockets_disabled": "responses_websockets" in argv and "responses_websockets_v2" in argv,
+                 "account_id_env": "AH_CODEX_CHATGPT_ACCOUNT_ID" in os.environ,
+                 "subcommand": next((a for a in argv if a in ("exec", "resume", "fork")), None),
+                 # Names only: which credential variables and auth file ah prepared.
+                 "env_names": sorted(k for k in os.environ if any(t in k for t in ("OPENAI", "CODEX", "CHATGPT"))),
+                 "codex_home": "CODEX_HOME" in os.environ,
+                 "relay_env": sorted(k for k in ("HTTPS_PROXY", "https_proxy", "SSL_CERT_FILE") if k in os.environ)}
+    auth = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "auth.json"
+    try:
+        transport["auth_json_keys"] = sorted(json.loads(auth.read_text()).keys())
+    except (OSError, ValueError):
+        transport["auth_json_keys"] = None
+    (call_dir / "transport.json").write_text(json.dumps(transport, indent=2))
+    # `ah` adds its HTTP-only provider only when it can read a ChatGPT access token
+    # from the auth.json it reads; for a login the fleet holds it does not (measured
+    # 2026-11-14, codex 0.167.1), and Codex would fall back to the WebSocket. Then the
+    # shim selects the equivalent provider itself: a custom provider never uses the
+    # WebSocket (`supports_websockets` defaults to false), and `requires_openai_auth`
+    # makes Codex send the auth.json login, which the fleet proxy replaces.
+    if not transport["http_provider"]:
+        argv = ["-c", f"model_providers.{SHIM_PROVIDER}={{ name = \"MFP ChatGPT HTTP\", "
+                f"base_url = \"{CHATGPT}/backend-api/codex\", wire_api = \"responses\", "
+                "requires_openai_auth = true }",
+                "-c", f"model_provider=\"{SHIM_PROVIDER}\"", *argv]
+    transport["provider"] = "ah" if transport["http_provider"] else SHIM_PROVIDER
+    (call_dir / "transport.json").write_text(json.dumps(transport, indent=2))
+    env = dict(os.environ)
+    if config["feed"]:
+        env["AH_TEST_MANAGER_FEED_MARKER"] = FEED_MARKER
+        env["AH_TEST_MANAGER_FEED_LEDGER"] = config["ledger"]
+    if config.get("normalize"):
+        # Technique G (rule `codex_item_id`): one state file across the run's proxy
+        # processes stands in for the one proxy instance that sees them all.
+        env["AH_TEST_MANAGER_NORMALIZE"] = "1"
+        env["AH_TEST_MANAGER_NORMALIZE_LEDGER"] = config["normalize_ledger"]
+        env["AH_TEST_MANAGER_NORMALIZE_STATE"] = config["normalize_state"]
+    # The relay's CA: `ah` hands it to Codex as CODEX_CA_CERTIFICATE (the MITM
+    # replaces that with its own CA for the child), and to other agents as SSL_CERT_FILE.
+    relay_ca = os.environ.get("SSL_CERT_FILE") or os.environ.get("CODEX_CA_CERTIFICATE", "")
+    command = [config["proxy_bin"], "raw-tls-mitm-launch", "--out-dir", str(call_dir / "mitm"),
+               "--origin", "192.0.2.1:443", "--inherit-child-stdio", "--agent", "codex",
+               "--inject-codex-ca", "--route", f"chatgpt.com={CHATGPT}"]
+    if relay_ca:
+        command += ["--upstream-ca-cert", relay_ca]
+    for assignment in ("HTTPS_PROXY=http://{mitm_addr}", "https_proxy=http://{mitm_addr}",
+                       "NO_PROXY=localhost,127.0.0.1,::1", "no_proxy=localhost,127.0.0.1,::1"):
+        command += ["--child-env-template", assignment]
+    command += ["--", config["codex"], *argv]
+    os.execve(command[0], command, env)
+    return 0  # not reached
 
 
 # Variables a parent session leaks into its children: its own proxy relay and CA,
@@ -405,6 +520,10 @@ def cmd_run(args: argparse.Namespace) -> int:
 # provider table, citing https://docs.anthropic.com/en/docs/build-with-claude/prompt-caching.
 ANTHROPIC_WRITE_1H = 2.0
 ANTHROPIC_READ_SONNET_5_5 = 0.05
+# OpenAI: cached input at 0.1x of input on the GPT-5 family, and no cache-write
+# charge (https://openai.com/api/pricing/). Codex reports no cache writes.
+OPENAI_READ = 0.1
+OPENAI_WRITE = 0.0
 
 
 def codex_per_call(calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -439,9 +558,11 @@ def summarize(run: Path) -> dict[str, Any]:
     if ledger.exists():
         warm = [json.loads(line).get("warm_call") or {} for line in ledger.read_text().splitlines()]
         warm = [w.get("usage") or {} for w in warm if w]
+    write_price, read_price = ((OPENAI_WRITE, OPENAI_READ) if meta["agent"] == "codex"
+                               else (ANTHROPIC_WRITE_1H, ANTHROPIC_READ_SONNET_5_5))
     def equivalent(rows: list[dict[str, Any]], extra: list[dict[str, Any]]) -> float:
-        value = sum((r.get("input") or 0) + ANTHROPIC_WRITE_1H * (r.get("cache_write") or 0)
-                    + ANTHROPIC_READ_SONNET_5_5 * (r.get("cache_read") or 0) for r in rows)
+        value = sum((r.get("input") or 0) + write_price * (r.get("cache_write") or 0)
+                    + read_price * (r.get("cache_read") or 0) for r in rows)
         value += sum((w.get("input_tokens") or 0)
                      + ANTHROPIC_WRITE_1H * (w.get("cache_creation_input_tokens") or 0)
                      + ANTHROPIC_READ_SONNET_5_5 * (w.get("cache_read_input_tokens") or 0)
@@ -449,6 +570,9 @@ def summarize(run: Path) -> dict[str, Any]:
         return value
     return {
         **{k: meta[k] for k in ("option", "agent", "path")},
+        "upkeep_input": total(upkeep, "input"),
+        "fed_locally": len([c for c in upkeep if c["role"] == "feed" and not (c.get("prompt_tokens") or 0)
+                            and meta["agent"] == "codex"]),
         "events": len(events),
         "event_read": total(events, "cache_read"), "event_write": total(events, "cache_write"),
         "event_input": total(events, "input"),
@@ -482,7 +606,7 @@ def main() -> int:
     run = sub.add_parser("run")
     run.add_argument("--agent", choices=["claude", "codex"], required=True)
     run.add_argument("--option", choices=["A", "B", "C", "C-seed", "E", "E-warm"], required=True)
-    run.add_argument("--path", choices=["fleet", "local"], required=True)
+    run.add_argument("--path", choices=["fleet", "local", "fleet-local"], required=True)
     run.add_argument("--out", required=True)
     run.add_argument("--proxy-bin", default="target/debug/llm-api-proxy")
     run.add_argument("--shim", default=None)
@@ -493,14 +617,18 @@ def main() -> int:
                      help="fleet path: a file naming the account every launch uses (never printed)")
     report = sub.add_parser("report")
     report.add_argument("runs", nargs="+")
+    if sys.argv[1:2] == ["codex-inner"]:
+        return cmd_codex_inner(sys.argv[2:])
     args = parser.parse_args()
     if args.command == "report":
         return cmd_report(args)
     if args.command == "run":
-        if args.option.startswith("E") and args.path != "local":
-            parser.error("option E runs only on the local path (the feed stage is test-only)")
-        if args.normalize and args.path != "local":
-            parser.error("--normalize runs only on the local path (the stage is test-only)")
+        if args.option.startswith("E") and args.path == "fleet":
+            parser.error("option E needs the local proxy: path local or fleet-local (the feed stage is test-only)")
+        if args.path == "fleet-local" and args.agent != "codex":
+            parser.error("path fleet-local is wired for codex only")
+        if args.normalize and args.path == "fleet":
+            parser.error("--normalize needs the local proxy: path local or fleet-local (the stage is test-only)")
         return cmd_run(args)
     return 2
 

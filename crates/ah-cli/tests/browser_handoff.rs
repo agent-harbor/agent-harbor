@@ -125,6 +125,16 @@ impl World {
                 "updatedAt": now,
                 "createdBy": ["ah-cli-test"],
                 "loginExpectations": [],
+                // The fixture sites are on loopback. A daemon-hosted run's
+                // browser reaches a local address only for a site the
+                // profile's own site modes name (the session's sandbox
+                // reaches none), so the profile names them.
+                "siteModes": {
+                    "sites": [
+                        { "site": "shop.localhost", "mode": "agent" },
+                        { "site": "login.localhost", "mode": "agent" },
+                    ]
+                },
             }))
             .unwrap(),
         )
@@ -1660,15 +1670,21 @@ impl Daemon {
                     .with_env("TMPDIR", world.tmp.path().to_string_lossy())
                     .with_current_dir(repo_root())
                     .with_store(store)
-                    .with_daemon_ports([main_port, session_port]);
+                    .with_daemon_ports([main_port, session_port])
+                    .with_handoff_hosts(Arc::clone(&state.handoff_hosts))
+                    .with_ledger(database.with_file_name("browser-session-instances.json"));
             state.browser_hosts = Some(Arc::new(hosts));
+            // As `ah daemon` does: an ended session's kept instances stop.
+            let _ = ah_rest_server::browser_hosts::spawn_session_reaper(state.clone());
             let cloned = state.clone();
             let mut config = config.clone();
             config.bind_addr = main_listener.local_addr().expect("main addr");
             let server = ah_rest_server::Server::with_state(config, state).await.expect("server");
             let bound = server.bind_with_listener(main_listener).await.expect("bind");
             let base = format!("http://{}", bound.local_addr());
-            let session_url = format!("http://{}/api/v1", listener.local_addr().expect("addr"));
+            let session_url = ah_rest_server::data_auth::session_listener_url(
+                listener.local_addr().expect("addr"),
+            );
             let bound = bound.with_session_listener(listener);
             tokio::spawn(async move {
                 let _ = bound.serve().await;
@@ -1717,6 +1733,16 @@ impl Daemon {
             .mint_session_capability_token(&id, &sources)
             .expect("token");
         (id, token)
+    }
+
+    /// End session `id`, as its launch's end records it.
+    fn end_session(&self, id: &str) {
+        self.runtime.block_on(async {
+            let store = &self.state.session_store;
+            let mut session = store.get_session(id).await.expect("get").expect("session");
+            session.session.status = ah_rest_api_contract::SessionStatus::Completed;
+            store.update_session(id, &session).await.expect("update");
+        });
     }
 
     /// The person's UI credential (what the desktop app holds).
@@ -1877,6 +1903,15 @@ fn proxied_page(
     })
 }
 
+/// The one-time socket ticket the daemon put in a proxied page.
+fn view_ticket(page: &str) -> Option<String> {
+    let start = page.find(r#"<meta name="ah-view-ticket" content=""#)?
+        + r#"<meta name="ah-view-ticket" content=""#.len();
+    let rest = &page[start..];
+    let ticket = &rest[..rest.find('"')?];
+    ticket.bytes().all(|b| b.is_ascii_hexdigit()).then(|| ticket.to_string())
+}
+
 /// The live page's processes: every Electron process below this test
 /// process (the daemon's helpers run as its children here, as they run as
 /// `ah daemon`'s), each with its ancestors' command lines.
@@ -1996,13 +2031,44 @@ fn proxied_person(
             }
             thread::sleep(Duration::from_millis(200));
         };
-        if status != 200 || !body.contains("<canvas") || !csp.contains("connect-src 'self'") {
+        if status != 200
+            || !body.contains("<canvas")
+            || !csp.contains("connect-src 'self'")
+            || !csp.starts_with("sandbox allow-scripts;")
+            || csp.contains("allow-same-origin")
+        {
             person.fail(format!(
                 "the person's live page through the daemon: {status} {csp} {body:.200}"
             ));
         }
+        // The page runs in an opaque origin (CSP `sandbox`), so its socket
+        // presents `Origin: null` and the one-time ticket the page carries.
+        let ticket = view_ticket(&body)
+            .unwrap_or_else(|| person.fail(format!("the page carries no ticket: {body:.300}")));
         let host = format!("127.0.0.1:{}", daemon.main_port);
         let path = format!("/api/v1/notifications/{id}/remote-view/ws");
+        let ticketed = format!("{path}?ticket={ticket}");
+        if ViewSocket::try_open(&host, &ticketed, &[("Origin", "http://evil.example")]).is_ok() {
+            person.fail("the proxy accepted a ticket from a foreign Origin");
+        }
+        let ticket = {
+            // Each page load is issued a ticket of its own.
+            let (_, _, body) =
+                proxied_page(&daemon, id, &[("authorization", authorization.as_str())]);
+            view_ticket(&body).unwrap_or_else(|| person.fail("no fresh ticket"))
+        };
+        let ticketed = format!("{path}?ticket={ticket}");
+        let page_socket = ViewSocket::try_open(&host, &ticketed, &[("Origin", "null")])
+            .unwrap_or_else(|head| {
+                person.fail(format!("the page's own socket was refused: {head}"))
+            });
+        drop(page_socket);
+        if ViewSocket::try_open(&host, &ticketed, &[("Origin", "null")]).is_ok() {
+            person.fail("a view ticket opened a second socket");
+        }
+        if ViewSocket::try_open(&host, &path, &[("Origin", "null")]).is_ok() {
+            person.fail("the proxy opened a socket without a ticket or credential");
+        }
         if ViewSocket::try_open(
             &host,
             &path,
@@ -2837,4 +2903,464 @@ fn browser_handoff_inside_the_real_macos_agent_sandbox() {
             "the sandboxed session should list its two handoffs: {listed}"
         ));
     }
+}
+
+/// Issue 2026-11-14 (local network): a session's daemon-hosted browser
+/// reaches no local service its profile's site modes do not name. A second
+/// loopback service (as a development server or a container engine's API
+/// would be) is refused by IP literal, by `localhost` and by another
+/// `*.localhost` name, by `goto` and by `fetch`, and so is the named site's
+/// own port under a name the profile does not name; every refusal is a
+/// `network_refused` event. The site the profile names stays reachable.
+#[test]
+fn a_session_browser_reaches_no_local_service_its_profile_does_not_name() {
+    let world = World::new("a_session_browser_reaches_no_local_service_its_profile_does_not_name");
+    require_automation_host(&world);
+    let site = challenge_site();
+    let other = challenge_site();
+    let daemon = Daemon::start(&world, &world.tmp.path().join("daemon/daemon.sqlite"));
+    let (session_id, token) = daemon.session(&[&profile_grant()]);
+    let targets: Vec<String> = vec![
+        format!("http://127.0.0.1:{}/item", other.port),
+        format!("http://localhost:{}/item", other.port),
+        format!("http://dev.localhost:{}/item", other.port),
+        format!("http://127.0.0.1:{}/item", site.port),
+        format!("http://[::1]:{}/item", other.port),
+    ];
+    let script = format!(
+        r#"
+const TARGETS = {targets};
+const SITE = {site:?};
+const reached = [];
+const codes = [];
+for (const url of TARGETS) {{
+  try {{
+    await browser.goto(url);
+    const text = await browser.evaluate('document.body ? document.body.innerText : ""');
+    reached.push({{ how: 'goto', url, text: String(text).slice(0, 200) }});
+  }} catch (e) {{ codes.push(e.code ?? String(e)); }}
+}}
+await browser.goto(SITE + '/item');
+const lot = await browser.evaluate('document.getElementById("lot") ? document.getElementById("lot").textContent : null');
+for (const url of TARGETS) {{
+  try {{
+    const answer = await browser.fetch(url);
+    reached.push({{ how: 'fetch', url, status: answer.status ?? null }});
+  }} catch (e) {{ codes.push(e.code ?? String(e)); }}
+}}
+return {{ reached, lot, codes }};
+"#,
+        targets = serde_json::to_string(&targets).expect("targets"),
+        site = format!("http://shop.localhost:{}", site.port),
+    );
+    let envelope = world.run_script_under(
+        "local-network",
+        None,
+        &script,
+        &[
+            ("AH_SESSION_TOKEN", token.as_str()),
+            ("AH_DAEMON_SESSION_URL", daemon.session_url.as_str()),
+            ("AH_SESSION_ID", session_id.as_str()),
+        ],
+    );
+    if envelope["status"] != "ok" {
+        world.fail(format!("run-script failed: {}", envelope["error"]));
+    }
+    let payload = &envelope["result"]["payload"];
+    if payload["lot"] != "LOT-7: 8x accelerator server" {
+        world.fail(format!(
+            "the profile's own site must stay reachable: {payload}"
+        ));
+    }
+    if payload["reached"].as_array().is_none_or(|reached| !reached.is_empty()) {
+        world.fail(format!(
+            "the daemon-hosted browser reached a local service its profile does not name: {}",
+            payload["reached"]
+        ));
+    }
+    if other.saw("GET", "/item") {
+        world.fail("a refused request reached the other loopback service");
+    }
+    let codes = payload["codes"].as_array().cloned().unwrap_or_default();
+    if codes.len() != 2 * targets.len() || codes.iter().any(|code| code != "NETWORK_REFUSED") {
+        world.fail(format!("every refusal is NETWORK_REFUSED: {codes:?}"));
+    }
+    let refused = envelope["events"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|event| event["type"] == "network_refused")
+        .count();
+    if refused == 0 {
+        world.fail(format!("no network_refused event: {}", envelope["events"]));
+    }
+}
+
+/// Issue 2026-11-14 (instances outlive the session): the instance a session
+/// keeps (`ah browser instance new`) is stopped when the session ends, and a
+/// run of the session whose session ends while its `ah browser` keeps the
+/// connection open is stopped promptly, its open request withdrawn.
+#[test]
+fn an_ended_sessions_instances_and_runs_are_stopped() {
+    let world = World::new("an_ended_sessions_instances_and_runs_are_stopped");
+    require_automation_host(&world);
+    let site = challenge_site();
+    let daemon = Daemon::start(&world, &world.tmp.path().join("daemon/daemon.sqlite"));
+    let entities = || {
+        fs::read_dir(world.runtime_dir.join("browser-entities"))
+            .map(|dir| dir.flatten().count())
+            .unwrap_or(0)
+    };
+
+    // A kept instance.
+    let (kept_id, kept_token) = daemon.session(&[&profile_grant()]);
+    let session_env = |id: &str, token: &str| {
+        vec![
+            ("AH_SESSION_TOKEN".to_string(), token.to_string()),
+            (
+                "AH_DAEMON_SESSION_URL".to_string(),
+                daemon.session_url.clone(),
+            ),
+            ("AH_SESSION_ID".to_string(), id.to_string()),
+        ]
+    };
+    let env = session_env(&kept_id, &kept_token);
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let output = world.run_with_env(
+        "instance-new",
+        &["browser", "instance", "new", "--profile", PROFILE, "--json"],
+        "",
+        &env,
+    );
+    if !output.status.success() || entities() == 0 {
+        world.fail(format!(
+            "instance new: {} {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    let ended_at = Instant::now();
+    daemon.end_session(&kept_id);
+    while entities() != 0 || !running_browser_processes().is_empty() {
+        if ended_at.elapsed() > Duration::from_secs(60) {
+            world.fail(format!(
+                "the ended session's instance is still running: entities={} processes={:#?}",
+                entities(),
+                running_browser_processes()
+            ));
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+    world.log(format!(
+        "kept instance stopped {:?} after its session ended",
+        ended_at.elapsed()
+    ));
+
+    // A run whose session ends while its connection stays open.
+    let (run_id, run_token) = daemon.session(&[&profile_grant()]);
+    let script = format!(
+        r#"
+await browser.goto({base:?} + '/item');
+await ah.requestHumanAttention({{ kind: 'captcha', title: 'Bot check', expires_in_secs: 180 }});
+return 'answered';
+"#,
+        base = format!("http://shop.localhost:{}", site.port)
+    );
+    let mut command = world.command();
+    command
+        .envs(session_env(&run_id, &run_token))
+        .args([
+            "browser",
+            "run-script",
+            "--profile",
+            PROFILE,
+            "--json",
+            "--timeout",
+            "240",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(OpenOptions::new().append(true).open(&world.log_path).expect("the test log"));
+    let mut client = command.spawn().expect("spawn ah browser");
+    client
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(script.as_bytes())
+        .expect("script");
+    let person = world.person();
+    let id = wait_for_daemon_request(&daemon, &person, 1);
+    let ended_at = Instant::now();
+    daemon.end_session(&run_id);
+    let store = daemon.state.notification_routes.clone().expect("store");
+    loop {
+        let row = daemon
+            .runtime
+            .block_on(store.get_notification(ORG, id))
+            .expect("read the request")
+            .expect("the request");
+        let left = running_browser_processes()
+            .into_iter()
+            .filter(|command| !command.contains("browser run-script"))
+            .collect::<Vec<_>>();
+        if row.state.is_terminal() && left.is_empty() && entities() == 0 {
+            break;
+        }
+        if ended_at.elapsed() > Duration::from_secs(60) {
+            world.fail(format!(
+                "the run outlived its session with its connection open: state={:?} \
+                 processes={left:#?}",
+                row.state
+            ));
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+    world.log(format!(
+        "run stopped {:?} after its session ended",
+        ended_at.elapsed()
+    ));
+    // The session's `ah browser`, still connected, hears that the run stopped.
+    let output = ah_process_output::ReliableWaitWithOutput::reliable_wait_with_output(client)
+        .expect("ah browser");
+    let envelope: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+    world.log(format!("the session's envelope: {envelope}"));
+    if envelope["status"] == "ok" {
+        world.fail(format!(
+            "a run whose session ended must not succeed: {envelope}"
+        ));
+    }
+}
+
+/// Issue 2026-11-14 (direct launches), end to end on macOS: a REAL `ah
+/// daemon serve` in an isolated `AH_HOME` whose configuration offers the
+/// profile to agents, and a directly launched, default-sandboxed `ah claude
+/// --data-source browser-profile:<name> --allow-network true` whose stand-in
+/// agent runs `ah browser run-script`. Nothing in the test mints a token: the
+/// launcher asks the daemon over its control socket, the agent finds
+/// `AH_SESSION_TOKEN`, `AH_DAEMON_SESSION_URL` and `AH_SESSION_ID` in its
+/// environment, and the run is served by the real daemon's helper (the agent's
+/// sandbox cannot run Electron itself). Once the launch ends, the session it
+/// had is over: its token is refused.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_directly_launched_sandboxed_agent_browses_through_the_real_daemon() {
+    let world = World::new("a_directly_launched_sandboxed_agent_browses_through_the_real_daemon");
+    require_automation_host(&world);
+    let site = challenge_site();
+    let root = world.tmp.path().canonicalize().expect("canonical tmp");
+    let home = root.join("home");
+    let ah_home = root.join("ah-home");
+    let repo = root.join("repo");
+    for dir in [&home, &ah_home, &repo] {
+        fs::create_dir_all(dir).expect("dir");
+    }
+    for args in [
+        &["init", "-q"][..],
+        &[
+            "-c",
+            "user.email=t@example.invalid",
+            "-c",
+            "user.name=T",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "init",
+        ][..],
+    ] {
+        let status = Command::new("git").args(args).current_dir(&repo).status().expect("git");
+        assert!(status.success(), "git {args:?}");
+    }
+    fs::write(
+        ah_home.join("config.toml"),
+        format!("[data-sources.\"browser-profile:{PROFILE}\"]\nagent-access = \"granted\"\n"),
+    )
+    .expect("config");
+    let ah = assert_cmd::cargo::cargo_bin("ah");
+    // The isolated environment both the daemon and the launch run in.
+    let isolate = |command: &mut Command| {
+        for (name, _) in std::env::vars_os() {
+            let Some(name) = name.to_str() else { continue };
+            let ambient = ["AH_", "_AH_", "ANTHROPIC_", "CLAUDE", "XDG_", "ELECTRON_"]
+                .iter()
+                .any(|prefix| name.starts_with(prefix));
+            if ambient && !["AH_DEV_MODE", "AH_SANDBOX_TOOLS_DIR"].contains(&name) {
+                command.env_remove(name);
+            }
+        }
+        for name in [
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+            "ALL_PROXY",
+        ] {
+            command.env_remove(name);
+        }
+        command
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("XDG_DATA_HOME", home.join(".local/share"))
+            .env("XDG_CACHE_HOME", home.join(".cache"))
+            .env("AH_HOME", &ah_home)
+            .env("AH_CACHE_HOME", ah_home.join("cache"))
+            .env("AGENT_BROWSER_PROFILES_DIR", &world.profiles_dir)
+            .env("AH_AUTOMATION_SESSIONS_DIR", &world.runtime_dir)
+            .env("TMPDIR", &root)
+            .env("AH_LOG_LEVEL", "info");
+    };
+
+    // The real daemon, as `ah daemon serve` (its helpers find the Electron
+    // host relative to the checkout it runs in).
+    let daemon_log = world.log_path.with_extension("daemon.log");
+    let mut serve = Command::new(&ah);
+    isolate(&mut serve);
+    serve
+        .args(["daemon", "serve", "--idle-timeout", "0"])
+        .current_dir(repo_root())
+        .stdin(Stdio::null())
+        .stdout(OpenOptions::new().create(true).append(true).open(&daemon_log).expect("log"))
+        .stderr(OpenOptions::new().create(true).append(true).open(&daemon_log).expect("log"));
+    struct KillOnDrop(std::process::Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let daemon = KillOnDrop(serve.spawn().expect("ah daemon serve"));
+    let socket = ah_home.join("daemon.sock");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while std::os::unix::net::UnixStream::connect(&socket).is_err() {
+        if Instant::now() > deadline {
+            world.fail(format!(
+                "ah daemon serve never listened on {} (log: {})",
+                socket.display(),
+                daemon_log.display()
+            ));
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    world.log(format!("daemon pid {} listening", daemon.0.id()));
+
+    let script = root.join("browse.js");
+    fs::write(
+        &script,
+        format!(
+            "await browser.goto({base:?} + '/item');\n\
+             return {{ lot: await browser.evaluate('document.getElementById(\"lot\") ? \
+             document.getElementById(\"lot\").textContent : null') }};\n",
+            base = format!("http://shop.localhost:{}", site.port)
+        ),
+    )
+    .expect("script");
+    let out = repo.join("observed");
+    let q = |text: &Path| shell_words::quote(&text.to_string_lossy()).into_owned();
+    let agent = root.join("browser-agent");
+    fs::write(
+        &agent,
+        format!(
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo '1.2.3 (Claude Code)'; exit 0; fi
+OUT={out}
+mkdir -p "$OUT"
+printf '%s' "$AH_SESSION_TOKEN" > "$OUT/token"
+printf '%s' "$AH_DAEMON_SESSION_URL" > "$OUT/url"
+printf '%s' "$AH_SESSION_ID" > "$OUT/session"
+{ah} browser run-script --profile {profile} --json --timeout 240 < {script} > "$OUT/envelope.json" 2> "$OUT/run.stderr"
+echo $? > "$OUT/run.status"
+exit 0
+"#,
+            out = q(&out),
+            ah = q(&ah),
+            profile = PROFILE,
+            script = q(&script),
+        ),
+    )
+    .expect("agent");
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::set_permissions(&agent, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let mut command = Command::new(&ah);
+    isolate(&mut command);
+    command
+        .args([
+            "claude",
+            "--no-record",
+            "--non-interactive",
+            "--working-copy",
+            "in-place",
+            "--allow-network",
+            "true",
+            "--data-source",
+        ])
+        .arg(format!("browser-profile:{PROFILE}"))
+        .arg("--cwd")
+        .arg(&repo)
+        .arg("read a listing")
+        .current_dir(&repo)
+        .env("ANTHROPIC_API_KEY", "sk-ant-not-a-real-key")
+        .env("AH_CLAUDE_BINARY", &agent)
+        .env("AH_REQUEST_CAPTURE", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let launched =
+        ah_process_output::ReliableOutput::reliable_output(&mut command).expect("ah claude");
+    let read = |name: &str| fs::read_to_string(out.join(name)).unwrap_or_default();
+    world.log(format!(
+        "ah claude: {}\nstdout={}\nstderr={}\nrun.status={} run.stderr={}\nenvelope={}\ndaemon log: {}",
+        launched.status,
+        String::from_utf8_lossy(&launched.stdout),
+        String::from_utf8_lossy(&launched.stderr),
+        read("run.status"),
+        read("run.stderr"),
+        read("envelope.json"),
+        daemon_log.display(),
+    ));
+    let (token, url, session) = (read("token"), read("url"), read("session"));
+    if token.is_empty() || url.is_empty() || session.is_empty() {
+        world.fail(format!(
+            "the sandboxed agent got no session from the daemon: token={} url={url:?} \
+             session={session:?}",
+            !token.is_empty()
+        ));
+    }
+    let envelope: Value = serde_json::from_str(&read("envelope.json"))
+        .unwrap_or_else(|err| world.fail(format!("the agent's envelope is not JSON: {err}")));
+    if envelope["status"] != "ok"
+        || envelope["result"]["payload"]["lot"] != "LOT-7: 8x accelerator server"
+    {
+        world.fail(format!(
+            "the agent's run through the real daemon: {envelope}"
+        ));
+    }
+    // The launch is over, so is its session: the daemon refuses its token.
+    let root_url = ah_rest_server::data_auth::session_listener_root(&url).expect("url");
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("rt");
+    let status_now = || {
+        runtime.block_on(async {
+            reqwest::Client::new()
+                .get(format!("{root_url}api/v1/browser-instances"))
+                .header("authorization", format!("AhSessionToken {token}"))
+                .send()
+                .await
+                .map(|response| response.status().as_u16())
+                .unwrap_or(0)
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut status = status_now();
+    while status != 401 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(200));
+        status = status_now();
+    }
+    if status != 401 {
+        world.fail(format!(
+            "the ended launch's session token is still accepted: {status}"
+        ));
+    }
+    drop(daemon);
 }

@@ -1552,6 +1552,7 @@ dependencies = [
  "nix 0.30.1",
  "nucleo-matcher",
  "once_cell",
+ "oq-core",
  "orgize",
  "pbkdf2",
  "pem",
@@ -1759,6 +1760,7 @@ dependencies = [
  "ah-rest-api-contract",
  "ah-safety-harness",
  "ah-test-paths",
+ "ah-test-private-daemon",
  "ah-test-process-tree",
  "anyhow",
  "chrono",
@@ -1929,6 +1931,23 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "which 7.0.3",
+]
+
+[[package]]
+name = "ah-context-channel"
+version = "0.6.17"
+dependencies = [
+ "ah-ipc",
+ "ah-rest-api-contract",
+ "futures",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -2217,6 +2236,7 @@ name = "ah-domain-types"
 version = "0.6.17"
 dependencies = [
  "ah-automation-pacing",
+ "ah-lib-loader",
  "ah-process-output",
  "chrono",
  "clap",
@@ -2225,6 +2245,7 @@ dependencies = [
  "jsonschema 0.29.1",
  "libc",
  "once_cell",
+ "oq-core",
  "postcard",
  "quote",
  "regex",
@@ -3111,6 +3132,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-mcp-connector"
+version = "0.6.17"
+dependencies = [
+ "ah-mcp-connector",
+ "async-trait",
+ "rcgen",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tokio-rustls 0.26.4",
+ "url",
+]
+
+[[package]]
 name = "ah-mcp-egress"
 version = "0.6.17"
 dependencies = [
@@ -3892,6 +3930,7 @@ dependencies = [
  "ah-command-trace-proto",
  "ah-config-types",
  "ah-connectivity",
+ "ah-context-channel",
  "ah-core",
  "ah-cred-test-server",
  "ah-credentials",
@@ -3916,6 +3955,7 @@ dependencies = [
  "ah-lib-loader",
  "ah-llm-cost",
  "ah-llm-traffic",
+ "ah-llm-usage",
  "ah-local-db",
  "ah-logging",
  "ah-manager-agent",
@@ -4409,6 +4449,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-session-view"
+version = "0.6.17"
+dependencies = [
+ "ah-domain-types",
+ "ah-execution-profiles",
+ "ah-fs-snapshots-daemon",
+ "ah-process-output",
+ "ci-skip-tracker",
+ "nix 0.30.1",
+ "proptest",
+ "sandbox-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+]
+
+[[package]]
 name = "ah-snapshot-service"
 version = "0.6.17"
 dependencies = [
@@ -4571,6 +4630,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-test-private-daemon"
+version = "0.6.17"
+dependencies = [
+ "ah-logging",
+ "ah-process-output",
+ "libc",
+ "nix 0.29.0",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
 name = "ah-test-process-tree"
 version = "0.6.17"
 dependencies = [
@@ -4625,6 +4696,7 @@ dependencies = [
  "ah-command-trace-proto",
  "ah-command-trace-server",
  "ah-config-types",
+ "ah-context-channel",
  "ah-core",
  "ah-credentials",
  "ah-domain-types",
@@ -6818,13 +6890,13 @@ dependencies = [
 
 [[package]]
 name = "bstr"
-version = "1.12.1"
+version = "1.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63044e1ae8e69f3b5a92c736ca6269b8d12fa7efe39bf34ddb06d102cf0e2cab"
+checksum = "6bb31b46c14244e20ee9984b11bf5c992b91fb6939fea616e3512c8baecdbe5f"
 dependencies = [
  "memchr",
  "regex-automata",
- "serde",
+ "serde_core",
 ]
 
 [[package]]
@@ -7661,6 +7733,7 @@ dependencies = [
  "thiserror 1.0.69",
  "toml 0.8.2",
  "toml_edit 0.20.2",
+ "whoami 2.1.2",
  "windows-sys 0.60.2",
 ]
 
@@ -9474,6 +9547,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "fancy-regex"
+version = "0.19.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d301f5bf187b3c295fce6468d3875037a0bccc5f6b151c63cac2f85babf21912"
+dependencies = [
+ "bit-set 0.8.0",
+ "regex-automata",
+ "regex-syntax",
+]
+
+[[package]]
 name = "fastembed"
 version = "5.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10841,6 +10925,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "hifijson"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "242402749acf71e6f32f5857598b7002c4058a4e3c3b22b4c7d51cab9aea754e"
+
+[[package]]
 name = "hkdf"
 version = "0.12.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11992,6 +12082,53 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
+name = "jaq-core"
+version = "3.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "723ad9253808e95daa2d10ad5b258ac4e65c07003e223e08d1d8734c2942d606"
+dependencies = [
+ "dyn-clone",
+ "once_cell",
+ "typed-arena",
+]
+
+[[package]]
+name = "jaq-json"
+version = "2.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4be2f53207ffb1313a2d2ad819cfa8bfaa7936cb85a110eda10fd5da822cec94"
+dependencies = [
+ "bstr",
+ "bytes",
+ "foldhash 0.1.5",
+ "hifijson",
+ "indexmap 2.14.0",
+ "jaq-core",
+ "jaq-std",
+ "num-bigint",
+ "num-traits",
+ "ryu",
+ "self_cell",
+]
+
+[[package]]
+name = "jaq-std"
+version = "3.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "56b378d4f7587d332111a92608348db6d6b9b8f7cb5ee1d2bd162ec715d7c5bf"
+dependencies = [
+ "aho-corasick",
+ "base64 0.22.1",
+ "bstr",
+ "jaq-core",
+ "jiff",
+ "libm",
+ "log",
+ "regex-bites",
+ "urlencoding",
+]
+
+[[package]]
 name = "jetscii"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -12004,10 +12141,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4603d3033e49e2b0e31229fcab20a5d40089c607d975cd9c80551dc69eed9102"
 dependencies = [
  "jiff-static",
+ "jiff-tzdb-platform",
  "log",
  "portable-atomic",
  "portable-atomic-util",
  "serde_core",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -12019,6 +12158,21 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.117",
+]
+
+[[package]]
+name = "jiff-tzdb"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fa8377070c6bae868759445e5a77f66d84f0b72f3a054bfb00e6d038b8282da7"
+
+[[package]]
+name = "jiff-tzdb-platform"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "875a5a69ac2bab1a891711cf5eccbec1ce0341ea805560dcd90b7a2e925132e8"
+dependencies = [
+ "jiff-tzdb",
 ]
 
 [[package]]
@@ -12343,11 +12497,13 @@ dependencies = [
  "ah-core",
  "ah-fs-snapshots-traits",
  "ah-local-db",
+ "ah-logging",
  "ah-process-output",
  "ah-recorder",
  "ah-rest-api-contract",
  "ah-rest-server",
  "ah-test-paths",
+ "ah-test-private-daemon",
  "anyhow",
  "assert_cmd",
  "ci-skip-tracker",
@@ -12680,6 +12836,7 @@ dependencies = [
  "ah-command-trace-proto",
  "ah-command-trace-server",
  "ah-config-types",
+ "ah-context-channel",
  "ah-core",
  "ah-cred-test-server",
  "ah-credential-broker",
@@ -12735,6 +12892,7 @@ dependencies = [
  "rcgen",
  "regex",
  "reqwest 0.12.28",
+ "rustc-hash 2.1.2",
  "rustls-pemfile 2.2.0",
  "sandbox-landlock",
  "serde",
@@ -12746,6 +12904,7 @@ dependencies = [
  "sqlx",
  "tempfile",
  "thiserror 2.0.18",
+ "tiktoken-rs",
  "tokio",
  "tokio-rustls 0.26.4",
  "tokio-test",
@@ -12756,6 +12915,7 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "unicode-normalization",
  "uuid",
  "webpki-roots 0.26.11",
  "which 7.0.3",
@@ -14575,6 +14735,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
+name = "oq-core"
+version = "0.1.0"
+source = "git+https://github.com/agent-harbor/oq.git?rev=fb039741fdb769aa62fb90ef61d9a7bf5ca4a0cc#fb039741fdb769aa62fb90ef61d9a7bf5ca4a0cc"
+dependencies = [
+ "jaq-core",
+ "jaq-json",
+ "jaq-std",
+ "orgize",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "toml 0.9.12+spec-1.1.0",
+]
+
+[[package]]
 name = "orbclient"
 version = "0.3.55"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -16104,9 +16279,9 @@ dependencies = [
 
 [[package]]
 name = "regex"
-version = "1.12.4"
+version = "1.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f1292b7759ae1cb9ec195452d1390a074f0cd8541ab7a5a8c31cd6db45d4a6ba"
+checksum = "f020237b6c8eed93db2e2cb53c00c60a8e1bc73da7d073199a1180401450218d"
 dependencies = [
  "aho-corasick",
  "memchr",
@@ -16116,14 +16291,20 @@ dependencies = [
 
 [[package]]
 name = "regex-automata"
-version = "0.4.14"
+version = "0.4.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e1dd4122fc1595e8162618945476892eefca7b88c52820e74af6262213cae8f"
+checksum = "ad8553b9b26413251cbf30e620595c7a41b3887f03da04579c0e6b0d6a06b4b2"
 dependencies = [
  "aho-corasick",
  "memchr",
  "regex-syntax",
 ]
+
+[[package]]
+name = "regex-bites"
+version = "0.1.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6a15a2fa0bfda9361941c45550896ae87b15cc6c8c939ea350079670332e211"
 
 [[package]]
 name = "regex-syntax"
@@ -18791,6 +18972,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "tiktoken-rs"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2aeff724640cfe13037336ddf35befdffd2909cbdb65cf041cc8a4cf8c584cfa"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "bstr",
+ "fancy-regex 0.19.2",
+ "regex",
+ "rustc-hash 2.1.2",
+]
+
+[[package]]
 name = "time"
 version = "0.3.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -19107,6 +19302,21 @@ dependencies = [
  "serde_spanned 0.6.9",
  "toml_datetime 0.6.3",
  "toml_edit 0.20.2",
+]
+
+[[package]]
+name = "toml"
+version = "0.9.12+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cf92845e79fc2e2def6a5d828f0801e29a2f8acc037becc5ab08595c7d5e9863"
+dependencies = [
+ "indexmap 2.14.0",
+ "serde_core",
+ "serde_spanned 1.1.1",
+ "toml_datetime 0.7.5+spec-1.1.0",
+ "toml_parser",
+ "toml_writer",
+ "winnow 0.7.15",
 ]
 
 [[package]]
@@ -19675,6 +19885,12 @@ checksum = "cb30dbbd9036155e74adad6812e9898d03ec374946234fbcebd5dfc7b9187b90"
 dependencies = [
  "rustc-hash 2.1.2",
 ]
+
+[[package]]
+name = "typed-arena"
+version = "2.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6af6ae20167a9ece4bcb41af5b80f8a1f1df981f6391189ce00fd257af04126a"
 
 [[package]]
 name = "typed-index-collections"

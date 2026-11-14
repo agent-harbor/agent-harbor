@@ -333,6 +333,18 @@ DESCRIPTION
   `ah logout --server` that removes it: while its session lasts, the daemon
   would only enroll the machine again.
 
+  A declared enrollment (`[servers.<name>] enroll = true`, Self-Hosted-Fleet.md
+  §3.2.1) is not undone by a logout: the declaration wins. `ah logout` still
+  removes the session and locks the vault, but it keeps the server's automatic
+  enrollment and its identity, and the per-user daemon, poked right after,
+  signs in again with the entry's API key. Instead of being silently undone,
+  the logout says so, once per declared server it signed out of ("The
+  declaration wins: this computer stays enrolled …"), and `--json` lists those
+  servers as `declared_enrollments_kept`. To sign out for good, remove
+  `enroll = true` (or the entry) from the configuration first. A server counts
+  as declared when this command's configuration declares it or when the daemon
+  reports it as declared.
+
 OPTIONS
   --server <NAME|URL>          Target server to log out from (default: active server)
   --forget-device              De-enroll and unregister the device from the platform
