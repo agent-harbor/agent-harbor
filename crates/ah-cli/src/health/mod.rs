@@ -12,6 +12,7 @@ pub(crate) mod checks;
 mod credentials;
 mod daemon_check;
 mod daemon_fix;
+mod daemon_resources;
 pub(crate) mod desktop_check;
 mod environment;
 mod formatters;
