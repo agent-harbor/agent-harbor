@@ -26,7 +26,7 @@
 import { ErrorBoundary, Show, type JSX } from 'solid-js';
 
 import { classifyAppError, describeAppError } from '~/lib/app-error-kinds';
-import { getLoginRedirectPolicy, getLoginRoute, redirectToLogin } from '~/lib/auth-redirect';
+import { getLoginRedirectPolicy, getLoginRoute, handleUnauthorized } from '~/lib/auth-redirect';
 
 const PANEL_CLASS =
   'w-full max-w-md rounded-lg border border-bdr bg-surface-card p-6 text-center shadow-sm';
@@ -119,8 +119,9 @@ function AppErrorFallback(props: { error: unknown; reset: () => void }) {
 
   if (kind() === 'unauthenticated') {
     // The transport normally starts this navigation. Repeat it here (the call is
-    // idempotent) so a 401 raised outside the API client still lands on sign-in.
-    redirectToLogin();
+    // idempotent) so a 401 raised outside the API client still lands on sign-in;
+    // on a single-user hub only once the session check finds it signed out.
+    handleUnauthorized();
   }
 
   return (
