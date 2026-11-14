@@ -30,6 +30,34 @@ This document captures how Agent Harbor implements the Agent Client Protocol (AC
    - Session state stores: snapshot provider, working copy mode, exec path, cleanup token, sandbox policy.
 2. **No workspace?** If snapshotting is disabled (`fs-snapshots=disable`) and working copy is in-place, the server still records that choice but does not copy the FS.
 
+### Session ids
+
+ACP lets the agent choose a session's id: the `sessionId` of the
+`session/new` response is the agent's
+([Session Setup](https://agentclientprotocol.com/protocol/session-setup#creating-a-session),
+`NewSessionResponse` in the [schema](https://agentclientprotocol.com/protocol/schema#newsessionresponse)).
+An ACP server pools adapter processes and serves several clients' sessions
+from one adapter, so it gives each client a session id of its own, unique
+across the server, and keeps the adapter's id behind it:
+
+- The server answers the client's `session/new` with its own id, and offers
+  that id to the adapter in `params._meta.sessionId`. An adapter may adopt it
+  (Agent Harbor's `mock-agent` does) or choose its own (`claude-agent-acp`
+  ignores `_meta.sessionId`); both are served.
+- The server keeps, per adapter process, a two-way map from each client-facing
+  id to the id the adapter's `session/new` response returned. It learns the
+  adapter's id while reading that response, before any later message of the
+  adapter, so an update the adapter sends right after it is delivered.
+- Every message forwarded to the adapter carries the adapter's id in
+  `params.sessionId` (`session/prompt`, `session/cancel`, `session/set_mode`,
+  `session/set_model`, `session/set_config_option`, and any other
+  session-scoped method), and every message forwarded to the client carries
+  the client-facing id in `params.sessionId` or `result.sessionId`
+  (`session/update`, `session/request_permission`, `fs/*`, `terminal/*` and
+  responses). When the adapter adopted the offered id the two are equal.
+- A message the adapter sends for an id no session of that adapter maps to is
+  dropped and logged ("message for unknown session").
+
 ### Credentials
 
 Approved 2026-11-12 by Zahary Karadjov (the operator's answer to VMP-M5 Q11:
@@ -99,12 +127,11 @@ launch of the account on the host, so a token one of them refreshes is the
 token the next reads, as for host-home launches. In remote mode the relay is the
 adapter's wrapper process, so it lives exactly as long as the pooled adapter.
 
-**Proposed, awaiting the operator's approval:** a server's startup model
+**Approved 2026-11-13 by Zahary Karadjov:** a server's startup model
 probe (`initialize` and `session/new` only, no prompt) consumes no quota and
-runs its adapter without an account, with the server's own environment. The
-approved text above admits no such exception; until it is decided, this is
-how the access-point loop behaves today, and it is recorded as an open point
-of `issues/2026-11-12-an-acp-server-launch-runs-its-agent-without-account-selection.org`.
+runs its adapter without an account, with the server's own environment. This
+is the one exception to the rule above that selection runs before any
+third-party agent process starts.
 
 **Selection failure.** A selection that fails (a refused capture session, a
 policy that leaves no permitted account, an unreadable named account) fails

@@ -430,3 +430,27 @@ fn link_hardlinks_a_lower_only_file_on_the_process_branch() {
     let link_attr = core.getattr(&pid, p("/src/lib_link_root.rs")).expect("the new link resolves");
     assert_eq!(link_attr.nlink, 2, "both names share one inode (nlink==2)");
 }
+
+// Root-cause regression: setting an extended attribute on a file that exists
+// only in the overlay's lower layer must copy the file up first, exactly as
+// chmod/chown/link do. xattr_set / xattr_remove resolved the node and then
+// required it in the branch node table, which a not-yet-copied-up lower file
+// has no entry in, so `setfattr <pristine-workspace-file>` failed ENOENT. The
+// `ensure_overlay_copy_up` doc comment already lists setxattr/removexattr as
+// callers, but the functions never called it.
+#[test]
+fn xattr_set_copies_up_a_lower_only_file() {
+    let (temp, core, pid, _branch) = overlay();
+    let p = Path::new;
+    core.xattr_set(&pid, p("/src/lib.rs"), "user.test", b"hi")
+        .expect("setxattr on a lower-only file must copy it up, not ENOENT");
+    assert_eq!(
+        core.xattr_get(&pid, p("/src/lib.rs"), "user.test").expect("getxattr"),
+        b"hi",
+    );
+    // Copy-up, not in-place: the lower file content is untouched.
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join("lower/src/lib.rs")).unwrap(),
+        "LOWER",
+    );
+}
