@@ -27,6 +27,7 @@ use crate::capability::{
     RecoveryCapability, RequestHistory, StateAuthority, TestDisposition,
 };
 use crate::key::{Backend, CapabilityKey, VersionRange};
+use crate::migration::{CompatibleMigration, RecoverySelection};
 use crate::recipe::{
     ArgPart, CwdPolicy, EnvBinding, EnvValue, IdFormat, LaunchRecipe, OptionPreservation,
     ParserConventions, PathRole, PromptSlot, RenderError, RenderInput, SecretRef, ValueSlot,
@@ -100,6 +101,19 @@ pub enum Refusal {
     /// production session writer for it (§7.3: no AHR import mode), so there
     /// is no session Agent Harbor can write for that recipe to resume.
     NoSessionWriter { key: String, store: String },
+    /// A session record lacks a field recovery needs to re-resolve its
+    /// capability (the software, integration kind or capability revision).
+    RecordIncomplete { field: String },
+    /// The record's integration kind names no backend.
+    UnknownIntegrationKind { kind: String },
+    /// The recorded capability revision is not the registry's current one and
+    /// no compatible migration lists the pair (§6: recovery uses the recorded
+    /// revision unless a compatible migration is explicitly proven).
+    RevisionNotMigrated { recorded: String, current: String },
+    /// The record's admission refused the capability selection (it records
+    /// `refused:<refusal>`), so the launch was never promised supervision
+    /// and recovery does not promise it afterwards (SS-7, SS-8).
+    SelectionRefusedAtAdmission { selection: String },
 }
 
 impl std::fmt::Display for Refusal {
@@ -146,6 +160,22 @@ impl std::fmt::Display for Refusal {
                 f,
                 "Agent Harbor has no session writer for {key}, so it cannot produce the native \
                  store ({store}) its resume reads"
+            ),
+            Self::RecordIncomplete { field } => {
+                write!(f, "the session record has no {field} to recover with")
+            }
+            Self::UnknownIntegrationKind { kind } => {
+                write!(f, "integration kind {kind:?} names no recovery backend")
+            }
+            Self::RevisionNotMigrated { recorded, current } => write!(
+                f,
+                "the recorded capability {recorded} is not the current {current}, and no \
+                 compatible migration lists the pair"
+            ),
+            Self::SelectionRefusedAtAdmission { selection } => write!(
+                f,
+                "the launch recorded its capability selection as {selection:?}, so it was never \
+                 promised supervision"
             ),
         }
     }
@@ -285,7 +315,30 @@ impl Registry {
         backend: Backend,
         probe: &ProbeOutcome,
     ) -> Result<Selection<'_>, Refusal> {
-        let capability = self.classify_name(name, backend)?;
+        select_entry(self.classify_name(name, backend)?, probe)
+    }
+
+    /// [`Self::select`] for canonical `software`, as admission has it.
+    pub fn select_software(
+        &self,
+        software: AgentSoftware,
+        backend: Backend,
+        probe: &ProbeOutcome,
+    ) -> Result<Selection<'_>, Refusal> {
+        select_entry(self.classification(software, backend)?, probe)
+    }
+
+    /// What must be probed before `software` through `backend` can be
+    /// selected. An entry that declares no probe, or no tested version range,
+    /// can never be selected whatever a probe returns, so it is refused here
+    /// and nothing is run (§6: a probe must succeed before supervision is
+    /// promised; an undeclared range matches no version).
+    pub fn probe_plan(
+        &self,
+        software: AgentSoftware,
+        backend: Backend,
+    ) -> Result<&ProbeSpec, Refusal> {
+        let capability = self.classification(software, backend)?;
         let key = capability.key.to_string();
         if let ProbeSpec::Undeclared { reason } = &capability.probe {
             return Err(Refusal::ProbeUndeclared {
@@ -293,42 +346,59 @@ impl Registry {
                 reason: reason.clone(),
             });
         }
-        let (version_output, executable_digest) = match probe {
-            ProbeOutcome::Failed { reason } => {
-                return Err(Refusal::ProbeFailed {
-                    reason: reason.clone(),
-                });
-            }
-            ProbeOutcome::Succeeded {
-                version_output,
-                executable_digest,
-            } => (version_output, executable_digest),
-        };
-        if !is_sha256_address(executable_digest) {
-            return Err(Refusal::ProbeDigestInvalid {
-                digest: executable_digest.clone(),
+        if matches!(capability.key.versions, VersionRange::Undeclared) {
+            return Err(Refusal::NoTestedVersionRange { key });
+        }
+        Ok(&capability.probe)
+    }
+
+    /// Re-resolve a recorded capability revision at recovery (§6, §4 step
+    /// 10). The entry for `software` through `backend` is the registry's
+    /// current one. Recovery proceeds only when
+    ///
+    /// - `recorded_revision` is the current entry's revision, or
+    ///   `migrations` lists exactly the pair (recorded, current): pairs are
+    ///   not chained, so every accepted step is a stated one; and
+    /// - the fresh `probe` selects the current entry, exactly as admission
+    ///   does (succeeded, valid digest, version inside the tested range).
+    ///
+    /// Anything else is a [`Refusal`]; nothing falls back to the current
+    /// entry on its own.
+    pub fn select_for_recovery<'a>(
+        &'a self,
+        software: AgentSoftware,
+        backend: Backend,
+        recorded_revision: &str,
+        probe: &ProbeOutcome,
+        migrations: &[CompatibleMigration<'_>],
+    ) -> Result<RecoverySelection<'a>, Refusal> {
+        let capability = self.classification(software, backend)?;
+        let current = capability.revision_id();
+        let migrated = if recorded_revision == current {
+            false
+        } else if migrations
+            .iter()
+            .any(|migration| migration.from == recorded_revision && migration.to == current)
+        {
+            true
+        } else {
+            return Err(Refusal::RevisionNotMigrated {
+                recorded: recorded_revision.to_string(),
+                current,
             });
-        }
-        let version =
-            parse_agent_version(version_output).ok_or_else(|| Refusal::VersionUnreadable {
-                output: version_output.clone(),
-            })?;
-        match &capability.key.versions {
-            VersionRange::Undeclared => return Err(Refusal::NoTestedVersionRange { key }),
-            range if !range.contains(&version) => {
-                return Err(Refusal::VersionOutsideRange {
-                    key,
-                    version: version.to_string(),
-                });
-            }
-            _ => {}
-        }
-        Ok(Selection {
-            capability,
-            version,
-            executable_digest: executable_digest.clone(),
-            revision_id: capability.revision_id(),
+        };
+        Ok(RecoverySelection {
+            selection: select_entry(capability, probe)?,
+            recorded_revision: recorded_revision.to_string(),
+            migrated,
         })
+    }
+
+    /// A registry of exactly `entries`, for tests that change an entry (a
+    /// recipe bump) and must see what recovery then decides. Production code
+    /// reads [`registry`] only.
+    pub fn from_entries(entries: Vec<RecoveryCapability>) -> Self {
+        Self { entries }
     }
 
     /// The native resume recipe of canonical `software`: the resume
@@ -395,12 +465,12 @@ impl Registry {
     /// refuses or offers explicit best-effort.
     pub fn admit_supervised(&self, selection: &Selection<'_>) -> Result<Admission, Refusal> {
         let capability = selection.capability;
+        if capability.supervision_promised() {
+            return Ok(Admission::Supervised {
+                revision_id: selection.revision_id.clone(),
+            });
+        }
         match (&capability.disposition, &capability.incompatibility) {
-            (TestDisposition::Supported { evidence_test }, _) if !evidence_test.is_empty() => {
-                Ok(Admission::Supervised {
-                    revision_id: selection.revision_id.clone(),
-                })
-            }
             (_, IncompatibilityPolicy::BestEffortWithConsent { weaker_behavior }) => {
                 Ok(Admission::BestEffortRequiresConsent {
                     revision_id: selection.revision_id.clone(),
@@ -438,7 +508,59 @@ pub fn canonical_software(name: &str) -> Result<AgentSoftware, Refusal> {
     }
 }
 
-fn is_sha256_address(text: &str) -> bool {
+/// Select `capability` for a probe outcome: the probe must have succeeded,
+/// name a valid executable digest and a version inside the tested range.
+fn select_entry<'a>(
+    capability: &'a RecoveryCapability,
+    probe: &ProbeOutcome,
+) -> Result<Selection<'a>, Refusal> {
+    let key = capability.key.to_string();
+    if let ProbeSpec::Undeclared { reason } = &capability.probe {
+        return Err(Refusal::ProbeUndeclared {
+            key,
+            reason: reason.clone(),
+        });
+    }
+    let (version_output, executable_digest) = match probe {
+        ProbeOutcome::Failed { reason } => {
+            return Err(Refusal::ProbeFailed {
+                reason: reason.clone(),
+            });
+        }
+        ProbeOutcome::Succeeded {
+            version_output,
+            executable_digest,
+        } => (version_output, executable_digest),
+    };
+    if !is_sha256_address(executable_digest) {
+        return Err(Refusal::ProbeDigestInvalid {
+            digest: executable_digest.clone(),
+        });
+    }
+    let version =
+        parse_agent_version(version_output).ok_or_else(|| Refusal::VersionUnreadable {
+            output: version_output.clone(),
+        })?;
+    match &capability.key.versions {
+        VersionRange::Undeclared => return Err(Refusal::NoTestedVersionRange { key }),
+        range if !range.contains(&version) => {
+            return Err(Refusal::VersionOutsideRange {
+                key,
+                version: version.to_string(),
+            });
+        }
+        _ => {}
+    }
+    Ok(Selection {
+        capability,
+        version,
+        executable_digest: executable_digest.clone(),
+        revision_id: capability.revision_id(),
+    })
+}
+
+/// Whether `text` is `sha256:` followed by 64 lowercase hex digits.
+pub fn is_sha256_address(text: &str) -> bool {
     text.strip_prefix("sha256:").is_some_and(|hex| {
         hex.len() == 64 && hex.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
     })

@@ -56,6 +56,17 @@ export const DATA_ENDPOINT_PATH_PREFIXES = [
  */
 export const READ_ONLY_DATA_ENDPOINT_PATH_PREFIXES = ['/api/v1/credentials'];
 
+/**
+ * Path prefixes where the GUI token is the **person's** credential, beyond the
+ * data endpoints: the daemon's notification surface. A request only the person
+ * may answer (a browser handoff, `specs/Browser-Automation/Browser-Command.md`
+ * § "Who can answer") is answered, and its live-page link read, only with the
+ * person's UI credential, mirroring
+ * `ah_rest_server::notification_routes::inject_person_credential`. Ordinary
+ * notifications need no credential; the token changes nothing for them.
+ */
+export const PERSON_ANSWER_PATH_PREFIXES = ['/api/v1/notifications'];
+
 /** Whether `method` is a read (`GET`, `HEAD`), as the daemon classifies it. */
 function isReadMethod(method: string | undefined): boolean {
   const upper = (method ?? '').toUpperCase();
@@ -179,9 +190,11 @@ export interface HeaderHook {
 /** The URL patterns of the daemon's data endpoints under `credential.url`. */
 export function dataEndpointPatterns(credential: GuiCredential): string[] {
   const origin = new URL(credential.url).origin;
-  return [...DATA_ENDPOINT_PATH_PREFIXES, ...READ_ONLY_DATA_ENDPOINT_PATH_PREFIXES].map(
-    prefix => `${origin}${prefix}*`,
-  );
+  return [
+    ...DATA_ENDPOINT_PATH_PREFIXES,
+    ...READ_ONLY_DATA_ENDPOINT_PATH_PREFIXES,
+    ...PERSON_ANSWER_PATH_PREFIXES,
+  ].map(prefix => `${origin}${prefix}*`);
 }
 
 /**
@@ -206,6 +219,7 @@ export function isDataEndpointRequest(
   const { pathname } = url;
   return (
     DATA_ENDPOINT_PATH_PREFIXES.some(prefix => underPrefix(pathname, prefix)) ||
+    PERSON_ANSWER_PATH_PREFIXES.some(prefix => underPrefix(pathname, prefix)) ||
     (isReadMethod(method) &&
       READ_ONLY_DATA_ENDPOINT_PATH_PREFIXES.some(prefix => underPrefix(pathname, prefix)))
   );

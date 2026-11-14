@@ -112,6 +112,9 @@ alive. Resuming the last pause bumps `last_active_at`, so the idle window
 restarts when the wait ends. Markers are files of their own, not fields of the
 discovery file, so a concurrent `touch` (a read-modify-write of that file by
 another `ah`) cannot drop a pause. Removing the entity removes its markers.
+For a durable browser instance the holder is the `ah browser` that sent the
+script, not the instance's host: the host only forwards the handoff to it,
+and checks the same markers in its own idle loop.
 (`ah desktop` sessions do not pause yet.)
 
 #### Reaper trade-offs by kind

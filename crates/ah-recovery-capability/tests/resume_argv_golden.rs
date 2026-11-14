@@ -310,9 +310,15 @@ fn check_launch(
     }
 }
 
-fn boundary_versions(range: &VersionRange) -> Vec<(&'static str, String)> {
+/// The version-boundary cells of `range`, each with the refusal tag it must
+/// produce (`None`: selected). Inside the range (strictly between the bounds,
+/// when the range has room), at each bound, and just outside each bound: the
+/// previous patch, the bound's own pre-release (which SemVer orders before
+/// it) and the next patch. An undeclared range selects no version at all.
+fn boundary_versions(range: &VersionRange) -> Vec<(&'static str, String, Option<&'static str>)> {
+    const OUTSIDE: Option<&str> = Some("version_outside_range");
     let VersionRange::Tested { min, max } = range else {
-        return vec![("any", "1.0.0".to_string())];
+        return vec![("any", "1.0.0".to_string(), Some("no_tested_version_range"))];
     };
     let mut below = min.clone();
     if below.patch > 0 {
@@ -322,14 +328,23 @@ fn boundary_versions(range: &VersionRange) -> Vec<(&'static str, String)> {
     } else {
         below.major = below.major.saturating_sub(1);
     }
+    let mut below_pre = min.clone();
+    below_pre.pre = semver::Prerelease::new("rc.1").expect("a valid pre-release");
     let mut above = max.clone();
     above.patch += 1;
-    vec![
-        ("below_min", below.to_string()),
-        ("at_min", min.to_string()),
-        ("at_max", max.to_string()),
-        ("above_max", above.to_string()),
-    ]
+    let mut cells = vec![
+        ("below_min", below.to_string(), OUTSIDE),
+        ("below_min_prerelease", below_pre.to_string(), OUTSIDE),
+        ("at_min", min.to_string(), None),
+    ];
+    let mut inside = min.clone();
+    inside.patch += 1;
+    if inside < *max {
+        cells.push(("inside", inside.to_string(), None));
+    }
+    cells.push(("at_max", max.to_string(), None));
+    cells.push(("above_max", above.to_string(), OUTSIDE));
+    cells
 }
 
 fn golden_path(entry: &RecoveryCapability) -> PathBuf {
@@ -378,7 +393,7 @@ fn test_session_supervision_resume_argv_golden_matrix() {
         }
 
         let mut boundaries = serde_json::Map::new();
-        for (name, version) in boundary_versions(&entry.key.versions) {
+        for (name, version, expected_refusal) in boundary_versions(&entry.key.versions) {
             let probe = ProbeOutcome::Succeeded {
                 version_output: format!("{} {version}", recipe.program),
                 executable_digest: DIGEST.to_string(),
@@ -393,9 +408,18 @@ fn test_session_supervision_resume_argv_golden_matrix() {
                     }
                     Err(refusal) => json!({ "refused": refusal, "version": version }),
                 };
-            let in_range = matches!(name, "at_min" | "at_max");
-            if result.get("selected").is_some() != in_range {
-                failures.push(format!("{key} {name}: boundary result {result}"));
+            // Selected exactly inside the range, and otherwise refused with
+            // the refusal that names why.
+            let refusal_tag = result.get("refused").and_then(|refused| refused.get("refusal"));
+            let as_expected = match expected_refusal {
+                None => result.get("selected").is_some(),
+                Some(tag) => refusal_tag.and_then(Value::as_str) == Some(tag),
+            };
+            if !as_expected {
+                failures.push(format!(
+                    "{key} {name}: boundary result {result}, expected {}",
+                    expected_refusal.unwrap_or("selected")
+                ));
             }
             boundaries.insert(name.to_string(), result);
         }

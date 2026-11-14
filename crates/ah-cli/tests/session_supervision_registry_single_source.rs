@@ -8,8 +8,9 @@
 //! The test lives in `ah-cli` because this is where the consumers meet:
 //! `ah-core`'s session forker, `ah-rest-server`'s executor relaunch, `ah-cli`'s
 //! live-upgrade resume and archived-session resume, `ah-agents`' process
-//! fork, `ah-session-supervision`'s capability report and the e2e harness's
-//! resume matrix cells. For every registry entry with a native resume recipe,
+//! fork, `ah-session-supervision`'s capability report and launch admission
+//! (`admission_capability`, which the REST first launch records from), and
+//! the e2e harness's resume matrix cells. For every registry entry with a native resume recipe,
 //! each surface is driven through its public function and must produce
 //! exactly the argv (or answer) the registry renders; agents the registry
 //! does not resume must be refused by every surface (fail closed).
@@ -374,6 +375,71 @@ fn test_session_supervision_registry_is_single_source() {
         "the mock agent's recipe is test-only".to_string(),
         &mut log,
     );
+
+    // (10) Admission records the registry's own decision: a probe inside an
+    // entry's tested range selects that entry's revision and exact version;
+    // an entry that cannot be planned records the refusal and its classified
+    // revision, never another entry's.
+    for entry in registry.entries() {
+        let key = entry.key.to_string();
+        let (software, backend) = (entry.key.software, entry.key.backend);
+        let decided = match registry.probe_plan(software, backend) {
+            Ok(_) => {
+                let ah_recovery_capability::VersionRange::Tested { min, .. } = &entry.key.versions
+                else {
+                    check(
+                        false,
+                        format!("{key}: planned without a tested range"),
+                        &mut log,
+                    );
+                    continue;
+                };
+                let probe = ah_recovery_capability::ProbeOutcome::Succeeded {
+                    version_output: format!("agent {min}"),
+                    executable_digest: format!("sha256:{}", "0".repeat(64)),
+                };
+                let decided = ah_session_supervision::admission_capability(
+                    software,
+                    backend,
+                    Ok(&probe),
+                    "latest",
+                );
+                check(
+                    decided.as_ref().is_ok_and(|decided| {
+                        decided.selection == "selected"
+                            && decided.agent_version_constraint == format!("={min}")
+                    }),
+                    format!("{key}: admission of an in-range probe {decided:?}"),
+                    &mut log,
+                );
+                decided
+            }
+            Err(refusal) => {
+                let decided = ah_session_supervision::admission_capability(
+                    software,
+                    backend,
+                    Err(&refusal),
+                    "latest",
+                );
+                check(
+                    decided.as_ref().is_ok_and(|decided| {
+                        decided.selection.starts_with("refused:")
+                            && decided.agent_version_constraint == "latest"
+                    }),
+                    format!("{key}: admission of an unplanned entry {decided:?}"),
+                    &mut log,
+                );
+                decided
+            }
+        };
+        check(
+            decided
+                .as_ref()
+                .is_ok_and(|decided| decided.capability_revision == entry.revision_id()),
+            format!("{key}: admission records the entry's own revision"),
+            &mut log,
+        );
+    }
 
     log.finish(&failures);
 }
