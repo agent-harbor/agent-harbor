@@ -228,17 +228,19 @@ work="$(cd "$work" && pwd -P)"
 root="$work/cargo-target"
 mkdir -p "$root" "$work/checkouts" "$work/cargo-home"
 
-holders=()
+# The processes this test starts, stopped only while each is still the process
+# it recorded (scripts/lib/test-started-processes.sh): never by parentage,
+# name or pattern, and never again once stopped.
+# shellcheck source=scripts/lib/cargo-target-holders.sh
+. "$repo_root/scripts/lib/cargo-target-holders.sh"
+# shellcheck source=scripts/lib/test-started-processes.sh
+. "$repo_root/scripts/lib/test-started-processes.sh"
 kill_holders() {
-  local pid
-  for pid in "${holders[@]:-}"; do
-    [[ -n "$pid" ]] || continue
-    pkill -P "$pid" 2>/dev/null
-    kill "$pid" 2>/dev/null
-    wait "$pid" 2>/dev/null
-  done
-  holders=()
+  ah_started_stop_all
 }
+# Every process this run starts carries its marker; the final case checks that
+# none of them is still running.
+ah_started_mark_run
 trap 'kill_holders; rm -rf "$work"' EXIT
 
 # ── Fixture ───────────────────────────────────────────────────────────────
@@ -664,9 +666,9 @@ for u in $h_units; do
 done
 (cd / && FIXTURE_HOLD_UNTIL="$work/release-h" exec "$held_test_bin" --exact tests::hold >"$work/held-test.out" 2>&1) &
 held_test_pid=$!
-holders+=("$held_test_pid")
+ah_started_record "$held_test_pid"
 (cd / && exec 7<"$held_rlib" && exec sleep 300) &
-holders+=("$!")
+ah_started_record "$!"
 # shellcheck disable=SC2016 # evaluated by wait_for
 wait_for 10 '[[ "$(readlink "/proc/$held_test_pid/exe" 2>/dev/null)" == "$held_test_bin" ]]' ||
   log "the held test binary never started"
@@ -728,18 +730,16 @@ session_script='
   touch "$7"
   exec sleep 300'
 before_d="$(units_of "$tgt")"
-bash -c "$session_script" _ "$pruner" "$tgt" d-1 "$co_d" "$log_file" "$work/cargo-home" "$work/d-built" &
+setsid bash -c "$session_script" _ "$pruner" "$tgt" d-1 "$co_d" "$log_file" "$work/cargo-home" "$work/d-built" &
 d_pid=$!
-holders+=("$d_pid")
+ah_started_record "$d_pid"
 # shellcheck disable=SC2016 # evaluated by wait_for
 wait_for 120 '[[ -e "$work/d-built" ]]' || log "session D never finished building"
 d_units="$(new_units "$before_d" "$(units_of "$tgt")")"
-pkill -P "$d_pid" 2>/dev/null
-kill "$d_pid" 2>/dev/null
-wait "$d_pid" 2>/dev/null
-bash -c "$session_script" _ "$pruner" "$tgt" l-1 "$co_l" "$log_file" "$work/cargo-home" "$work/l-built" &
+ah_started_stop "$d_pid"
+setsid bash -c "$session_script" _ "$pruner" "$tgt" l-1 "$co_l" "$log_file" "$work/cargo-home" "$work/l-built" &
 l_pid=$!
-holders+=("$l_pid")
+ah_started_record "$l_pid"
 # shellcheck disable=SC2016 # evaluated by wait_for
 wait_for 120 '[[ -e "$work/l-built" ]]' || log "session L never finished building"
 all_units="$(units_of "$tgt")"
@@ -753,7 +753,7 @@ nested_units="$(units_of "$nested")"
 remember_units "$tgt"
 remember_units "$nested"
 (cd / && CARGO_TARGET_DIR="$nested" exec sleep 300) &
-holders+=("$!")
+ah_started_record "$!"
 shift_time 3
 status="$(run_pruner --target="$tgt" --cap=0)"
 ok="yes"
@@ -802,14 +802,12 @@ grep -q 'test result: ok' <<<"$rerun" || {
 
 # The live suite ends without recording (killed); a running cargo holds the
 # profile's lock.
-pkill -P "$l_pid" 2>/dev/null
-kill "$l_pid" 2>/dev/null
-wait "$l_pid" 2>/dev/null
+ah_started_stop "$l_pid"
 (cd / && exec python3 -c 'import fcntl, sys, time
 f = open(sys.argv[1]); fcntl.flock(f, fcntl.LOCK_EX); open(sys.argv[2], "w").close(); time.sleep(300)' \
   "$tgt/debug/.cargo-lock" "$work/lock-taken") &
 lock_pid=$!
-holders+=("$lock_pid")
+ah_started_record "$lock_pid"
 # shellcheck disable=SC2016 # evaluated by wait_for
 wait_for 5 '[[ -e "$work/lock-taken" ]]' || log "the lock holder never took the lock"
 shift_time 3
@@ -826,8 +824,7 @@ grep -qi 'defer' <<<"$deferred_out" || {
   ok="no"
   detail="$detail; the held .cargo-lock was not reported as deferring the profile"
 }
-kill "$lock_pid" 2>/dev/null
-wait "$lock_pid" 2>/dev/null
+ah_started_stop "$lock_pid"
 status="$(run_pruner --target="$tgt" --cap=0)"
 pruned_after=0
 for u in $l_units; do
@@ -1014,18 +1011,21 @@ detail=""
 for variant in env-cargo-nextest cwd-cargo env-cargo-lsof env-cargo-wrapped target-dir-argv idle-shell; do
   make_aged_target
   backend=""
+  # Each fake is a `sh` script that forks its `sleep`: run under setsid it
+  # leads a process group of its own, which is how the stop reaches that
+  # child without selecting it by parentage.
   case "$variant" in
-  env-cargo-nextest) (cd / && CARGO_TARGET_DIR="$age_tgt" exec "$fakebin/cargo-nextest" 300) & ;;
-  cwd-cargo) (cd "$age_checkout/crates/app" && exec env -u CARGO_TARGET_DIR -u CARGO_BUILD_TARGET_DIR "$fakebin/cargo" 300) & ;;
+  env-cargo-nextest) (cd / && CARGO_TARGET_DIR="$age_tgt" exec setsid "$fakebin/cargo-nextest" 300) & ;;
+  cwd-cargo) (cd "$age_checkout/crates/app" && exec setsid env -u CARGO_TARGET_DIR -u CARGO_BUILD_TARGET_DIR "$fakebin/cargo" 300) & ;;
   env-cargo-lsof)
-    (cd / && CARGO_BUILD_TARGET_DIR="$age_tgt" exec "$fakebin/cargo" 300) &
+    (cd / && CARGO_BUILD_TARGET_DIR="$age_tgt" exec setsid "$fakebin/cargo" 300) &
     backend=lsof
     ;;
-  env-cargo-wrapped) (cd / && CARGO_TARGET_DIR="$age_tgt" exec "$fakebin/.cargo-wrapped" 300) & ;;
-  target-dir-argv) (cd / && exec env -u CARGO_TARGET_DIR -u CARGO_BUILD_TARGET_DIR "$fakebin/cargo" nextest run --target-dir "$age_tgt") & ;;
-  idle-shell) (cd / && CARGO_TARGET_DIR="$age_tgt" exec "$fakebin/zsh" 300) & ;;
+  env-cargo-wrapped) (cd / && CARGO_TARGET_DIR="$age_tgt" exec setsid "$fakebin/.cargo-wrapped" 300) & ;;
+  target-dir-argv) (cd / && exec setsid env -u CARGO_TARGET_DIR -u CARGO_BUILD_TARGET_DIR "$fakebin/cargo" nextest run --target-dir "$age_tgt") & ;;
+  idle-shell) (cd / && CARGO_TARGET_DIR="$age_tgt" exec setsid "$fakebin/zsh" 300) & ;;
   esac
-  holders+=("$!")
+  ah_started_record "$!"
   sleep 0.3
   status="$(AH_CARGO_TARGET_HOLDERS="$backend" run_pruner --target="$age_tgt" "${HUGE_CAP[@]}" --max-unused-days=3)"
   log "--- case 7 ($variant) exit=$status"
@@ -1047,6 +1047,9 @@ for variant in env-cargo-nextest cwd-cargo env-cargo-lsof env-cargo-wrapped targ
   kill_holders
 done
 check "a_live_cargo_defers_age_pruning_of_its_target" "$ok" "${detail#; }"
+
+# ── Final case: nothing this run started is still running ─────────────────
+ah_started_check_no_leftovers
 
 # ── Result ────────────────────────────────────────────────────────────────
 if ((failures == 0)); then
