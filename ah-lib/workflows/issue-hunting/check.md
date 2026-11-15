@@ -38,8 +38,11 @@ one from the sources.
    correction to a document, not an issue.
 5. **Classify what remains,** using the two tables below.
 
-Do not search the issue tracker for duplicates: that has been done. Do not design the fix or
-the test. Do not edit any file. If you come across the campaign's own notes, its ledger or
+Do not look for a duplicate of this claim in the issue tracker: that has been done. Do read
+the issue records its citations name. Do not design the fix or the test. Do not edit any file
+of the repositories. A run may use a scratch copy and install what it needs there, and it
+fetches nothing from a repository or host that was not named to you. Leave nothing behind, in
+the repositories or beside them. If you come across the campaign's own notes, its ledger or
 another checker's answer, do not read them.
 
 Keep the check in proportion. It is a check of one claim, not a second review of the project.
@@ -92,10 +95,10 @@ Answer with a single JSON object and nothing else:
 `verdict` is `UPHELD` when the sources support the claim as written, `CORRECTED` when they
 support it once every entry in `corrections` is applied, and `NOT_UPHELD` otherwise. `found` is
 `verbatim`, `reworded` or `absent`, for every citation: an answer that leaves a quote unchecked
-is not a check. `measured` is empty unless you ran something. When you did,
-quote enough of the output to show whether the failure is the one the claim states: a claim you
-watched fail is filed as a demonstrated defect, with no further test before it is fixed. `kind`
-and `severity` describe the claim as you would correct it.
+is not a check. `corrections` is empty when the verdict is `UPHELD`. `measured` is empty unless
+you ran something. When you did, give the literal command and enough of its literal output to
+show whether the failure is the one the claim states: a claim you watched fail is filed as a
+demonstrated defect. `kind` and `severity` describe the claim as you would correct it.
 
 Answer in this shape even when the claim falls apart at the first quote. The campaign reads
 `verdict` and `clears_bar` to decide whether anything is filed, and an answer it cannot read
