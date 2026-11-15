@@ -386,6 +386,27 @@ enum WorkspaceProvisioningOutcome {
         target_rest_url: String,
         target_workspace_identity: String,
     },
+    /// The session ran as a child VM session in a cloud VM launched from its
+    /// image ([`ProviderNativeImageLaunchHandoff::DelegatedVmSession`]).
+    DelegatedVmSession(DelegatedVmSessionOutcome),
+}
+
+/// What a cloud VM image launch reports about the child VM session that ran
+/// the agent ([`ProviderNativeImageLaunchHandoff::DelegatedVmSession`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DelegatedVmSessionOutcome {
+    child_session_id: String,
+    executor_id: String,
+    status: String,
+    exit_code: Option<i32>,
+    detail: String,
+}
+
+impl DelegatedVmSessionOutcome {
+    /// The child ran the agent to a zero exit.
+    fn succeeded(&self) -> bool {
+        self.status == "agent_exited" && self.exit_code == Some(0)
+    }
 }
 
 impl ProvisionedWorkspaceCleanup {
@@ -459,6 +480,10 @@ impl WorkspaceProvisioningOutcome {
                  with workspace identity '{}'",
                 target_rest_url,
                 target_workspace_identity
+            ),
+            Self::DelegatedVmSession(outcome) => anyhow::bail!(
+                "expected local workspace provisioning outcome, got delegated VM session '{}'",
+                outcome.child_session_id
             ),
         }
     }
@@ -5724,6 +5749,11 @@ impl TaskExecutor {
                     .await?;
                     return Ok(());
                 }
+                Ok(WorkspaceProvisioningOutcome::DelegatedVmSession(outcome)) => {
+                    self.record_delegated_vm_session(session_id, &mut internal_session, &outcome)
+                        .await?;
+                    return Ok(());
+                }
                 Err(e) => {
                     error!(
                         "Workspace provisioning failed for task {}: {}",
@@ -6916,6 +6946,91 @@ impl TaskExecutor {
             .await
     }
 
+    /// Finish a session that ran as a child VM session in a cloud VM launched
+    /// from its image: the session completes when the child's agent exited
+    /// with 0 and fails otherwise, and records the child it handed off to in
+    /// a delegation event (the child's own record holds the run).
+    async fn record_delegated_vm_session(
+        &self,
+        session_id: &str,
+        internal_session: &mut InternalSession,
+        outcome: &DelegatedVmSessionOutcome,
+    ) -> Result<()> {
+        let status = if outcome.succeeded() {
+            SessionStatus::Completed
+        } else {
+            SessionStatus::Failed
+        };
+        let ended_at = chrono::Utc::now();
+        let ts = ended_at.timestamp_millis() as u64;
+        internal_session.session.status = status.clone();
+        internal_session.session.ended_at = Some(ended_at);
+        self.session_store.update_session(session_id, internal_session).await?;
+        let payload = serde_json::json!({
+            "childSessionId": outcome.child_session_id,
+            "executorId": outcome.executor_id,
+            "status": outcome.status,
+            "exitCode": outcome.exit_code,
+            "detail": outcome.detail,
+        });
+        self.session_store
+            .add_session_event(session_id, SessionEvent::status(status.clone(), ts))
+            .await?;
+        self.session_store
+            .add_session_event(
+                session_id,
+                SessionEvent::delegation(
+                    if outcome.succeeded() {
+                        "completed"
+                    } else {
+                        "failed"
+                    }
+                    .to_string(),
+                    Some("Ran the session in a cloud VM launched from its image".to_string()),
+                    0,
+                    1,
+                    Some(payload.to_string()),
+                    ts,
+                ),
+            )
+            .await?;
+        self.session_store
+            .add_session_event(
+                session_id,
+                SessionEvent::log(
+                    if outcome.succeeded() {
+                        SessionLogLevel::Info
+                    } else {
+                        SessionLogLevel::Error
+                    },
+                    format!(
+                        "Ran in cloud VM executor {} as session {}: {} (exit code {:?}){}",
+                        outcome.executor_id,
+                        outcome.child_session_id,
+                        outcome.status,
+                        outcome.exit_code,
+                        if outcome.detail.is_empty() {
+                            String::new()
+                        } else {
+                            format!(": {}", outcome.detail)
+                        }
+                    ),
+                    None,
+                    ts,
+                ),
+            )
+            .await?;
+        info!(
+            session_id = %session_id,
+            child_session_id = %outcome.child_session_id,
+            executor_id = %outcome.executor_id,
+            status = %outcome.status,
+            exit_code = ?outcome.exit_code,
+            "Session ran as a child VM session in a cloud VM launched from its image"
+        );
+        Ok(())
+    }
+
     async fn fail_task_start_after_workspace_error(
         &self,
         session_id: &str,
@@ -7486,6 +7601,23 @@ impl TaskExecutor {
                                 )
                             });
                         }
+                        ProviderNativeImageLaunchHandoff::DelegatedVmSession {
+                            child_session_id,
+                            executor_id,
+                            status,
+                            exit_code,
+                            detail,
+                        } => {
+                            return Ok(WorkspaceProvisioningOutcome::DelegatedVmSession(
+                                DelegatedVmSessionOutcome {
+                                    child_session_id,
+                                    executor_id,
+                                    status,
+                                    exit_code,
+                                    detail,
+                                },
+                            ));
+                        }
                     };
                     if workspace_path.as_os_str().is_empty() {
                         anyhow::bail!(
@@ -7637,6 +7769,19 @@ impl TaskExecutor {
                 ) = match handoff {
                     ProviderNativeImageLaunchHandoff::LocalWorkspace { workspace_path } => {
                         (workspace_path, delta_apply_rest_url, None, None)
+                    }
+                    ProviderNativeImageLaunchHandoff::DelegatedVmSession {
+                        child_session_id,
+                        ..
+                    } => {
+                        anyhow::bail!(
+                            "the provider-native launch of clean starting point '{}' selected \
+                             artifact '{}' ran the session in a cloud VM (child session '{}'), \
+                             which cannot apply a dirty source-only delta first",
+                            selected_clean_starting_point_id,
+                            selected_clean_artifact_id,
+                            child_session_id
+                        );
                     }
                     ProviderNativeImageLaunchHandoff::RemoteRestAccessPoint {
                         target_rest_url,
@@ -11794,12 +11939,24 @@ fn validate_exact_launch_image_record(
     );
 }
 
+/// The artifact shapes a session may name exactly (`from_snapshot` = a
+/// starting-point id). A local-runtime session may name a local VM image, and
+/// (NSP10) a cloud VM image, which the `cloud-vm-image` route launches in the
+/// cloud (`specs/Cloud-VM-Adapters.md` § "Cloud VM image starting points").
+/// Only an exact selection reaches a cloud image: automatic selection maps
+/// no runtime to one. Whether it ever should (a cloud launch costs money) is
+/// pending a manager decision (`specs/Cloud-VM-Adapters.md` § "Cloud VM image
+/// starting points").
 fn exact_launch_runtime_selectors(session: &Session) -> Vec<StartingPointRuntimeSelector> {
     let mut selectors = session_runtime_selector(session).into_iter().collect::<Vec<_>>();
     if session.runtime.runtime_type == RuntimeType::Local {
         selectors.push(StartingPointRuntimeSelector::new(
             StartingPointArtifactKind::LocalVmImage,
             StartingPointExecutionEnvironmentKind::LocalVm,
+        ));
+        selectors.push(StartingPointRuntimeSelector::new(
+            StartingPointArtifactKind::CloudVmImage,
+            StartingPointExecutionEnvironmentKind::CloudVm,
         ));
     }
     selectors

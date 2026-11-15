@@ -16,6 +16,7 @@
 # - checks.ah-observability-test: NixOS VM test for observability services
 # - checks.ah-fleet-hub-test: NixOS VM test for the OSS fleet hub + declarative enrollment
 # - checks.ah-fleet-hub-volume-eval-test: evaluation test of the hub's appliance mode
+# - checks.ah-fleet-hub-volume-test: NixOS VM test of the hub's appliance mode (separate data volume)
 
 { inputs, ... }:
 {
@@ -30,7 +31,12 @@
 
       # Individual module exports (for selective imports)
       ah-access-point = import ./nixos-modules/ah-access-point.nix;
-      ah-postgresql = import ./nixos-modules/ah-postgresql.nix;
+      # ah-postgresql and ah-fleet-hub are exported as paths, not `import`ed
+      # functions: ah-fleet-hub imports ah-postgresql by path (its `postgresql`
+      # database profile sets that module's options), and only a path import is
+      # de-duplicated by the module system, so a host importing both exports
+      # does not declare services.agent-harbor.postgresql twice.
+      ah-postgresql = ./nixos-modules/ah-postgresql.nix;
       ah-load-balancer = import ./nixos-modules/ah-load-balancer.nix;
       # ah-autoscaler removed (Durable-Execution-State-and-HA M7): the
       # custom CPU-threshold node autoscaler is retired. Node/VM-count
@@ -40,7 +46,7 @@
       ah-observability = import ./nixos-modules/ah-observability.nix;
       ah-user-daemon = import ./nixos-modules/ah-user-daemon.nix;
       ah-enrollment-daemon = import ./nixos-modules/ah-enrollment-daemon.nix;
-      ah-fleet-hub = import ./nixos-modules/ah-fleet-hub.nix;
+      ah-fleet-hub = ./nixos-modules/ah-fleet-hub.nix;
       ah-breakage-ingest = import ./nixos-modules/ah-breakage-ingest.nix;
     };
 
@@ -77,6 +83,16 @@
         # test-nixos-fleet-hub` runs the same test against a local build.
         pkgs.lib.optionalAttrs (self'.packages ? ah) {
           ah-fleet-hub-test = import ./nixos-modules/tests/ah-fleet-hub-test.nix {
+            inherit pkgs system;
+            ahPackage = self'.packages.ah;
+          };
+        }
+        // pkgs.lib.optionalAttrs (self'.packages ? ah) {
+          # One-Click-Cloud-Launchers M1: the hub's appliance mode booted in a
+          # VM with a real separate data volume (the evaluation counterpart is
+          # ah-fleet-hub-volume-eval-test). `just test-nixos-fleet-hub-volume`
+          # runs the same test against a local build.
+          ah-fleet-hub-volume-test = import ./nixos-modules/tests/ah-fleet-hub-volume-test.nix {
             inherit pkgs system;
             ahPackage = self'.packages.ah;
           };

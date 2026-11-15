@@ -1146,10 +1146,12 @@ Current implementation notes:
   explicit CLI/session paths, not continuously refreshed by the server for a
   project-configured branch set.
 - The cloud reusable-image adapter model is specified here as of 2026-06-30.
-  REST task launch now has a deterministic fail-closed `cloud-vm-image` route
-  for the supported cloud orchestrator ids, but implementation still needs to
-  bridge concrete cloud VM adapters' native image launch operations with
-  provider-native task handoff, size/cost reporting, and crash-safe cleanup.
+  REST task launch has a `cloud-vm-image` route for the supported cloud
+  orchestrator ids. As of NSP10 (2026-11-15) an exactly selected `aws-ec2`
+  image launches through the daemon's AWS launcher and runs the session as a
+  child VM session ([Cloud-VM-Adapters.md § "Cloud VM image starting points"](Cloud-VM-Adapters.md#cloud-vm-image-starting-points));
+  the other providers still fail closed, and size/cost reporting for cloud
+  image artifacts remains open.
 - The shared idempotent recipe action contract is lowered by the current
   Dockerfile/BuildKit and local VM recipe builders. Cloud build planning retains
   the same action contract, but no in-repository production consumer currently
