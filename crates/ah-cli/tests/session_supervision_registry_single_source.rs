@@ -551,65 +551,80 @@ fn test_session_supervision_registry_is_single_source() {
 
     // (10) Admission records the registry's own decision: a probe inside an
     // entry's tested range selects that entry's revision and exact version;
-    // an entry that cannot be planned records the refusal and its classified
-    // revision, never another entry's.
+    // a probe no entry selects (outside every tested range of the pair, or
+    // of a pair that cannot be planned) records the refusal and the pair's
+    // classified revision, never another entry's.
     for entry in registry.entries() {
         let key = entry.key.to_string();
         let (software, backend) = (entry.key.software, entry.key.backend);
-        let decided = match registry.probe_plan(software, backend) {
-            Ok(_) => {
-                let ah_recovery_capability::VersionRange::Tested { min, .. } = &entry.key.versions
-                else {
+        let classified = registry
+            .classification(software, backend)
+            .map(|classification| classification.revision_id())
+            .ok();
+        let probe = |version: &str| ah_recovery_capability::ProbeOutcome::Succeeded {
+            version_output: format!("agent {version}"),
+            executable_digest: format!("sha256:{}", "0".repeat(64)),
+        };
+        let (decided, expected_revision) =
+            match (registry.probe_plan(software, backend), &entry.key.versions) {
+                (Ok(_), ah_recovery_capability::VersionRange::Tested { min, .. }) => {
+                    let decided = ah_session_supervision::admission_capability(
+                        software,
+                        backend,
+                        Ok(&probe(&min.to_string())),
+                        "latest",
+                    );
                     check(
-                        false,
-                        format!("{key}: planned without a tested range"),
+                        decided.as_ref().is_ok_and(|decided| {
+                            decided.selection == "selected"
+                                && decided.agent_version_constraint == format!("={min}")
+                        }),
+                        format!("{key}: admission of an in-range probe {decided:?}"),
                         &mut log,
                     );
-                    continue;
-                };
-                let probe = ah_recovery_capability::ProbeOutcome::Succeeded {
-                    version_output: format!("agent {min}"),
-                    executable_digest: format!("sha256:{}", "0".repeat(64)),
-                };
-                let decided = ah_session_supervision::admission_capability(
-                    software,
-                    backend,
-                    Ok(&probe),
-                    "latest",
-                );
-                check(
-                    decided.as_ref().is_ok_and(|decided| {
-                        decided.selection == "selected"
-                            && decided.agent_version_constraint == format!("={min}")
-                    }),
-                    format!("{key}: admission of an in-range probe {decided:?}"),
-                    &mut log,
-                );
-                decided
-            }
-            Err(refusal) => {
-                let decided = ah_session_supervision::admission_capability(
-                    software,
-                    backend,
-                    Err(&refusal),
-                    "latest",
-                );
-                check(
-                    decided.as_ref().is_ok_and(|decided| {
-                        decided.selection.starts_with("refused:")
-                            && decided.agent_version_constraint == "latest"
-                    }),
-                    format!("{key}: admission of an unplanned entry {decided:?}"),
-                    &mut log,
-                );
-                decided
-            }
-        };
+                    (decided, Some(entry.revision_id()))
+                }
+                (Ok(_), ah_recovery_capability::VersionRange::Undeclared) => {
+                    // A version no tested range of the pair holds.
+                    let decided = ah_session_supervision::admission_capability(
+                        software,
+                        backend,
+                        Ok(&probe("0.0.1")),
+                        "latest",
+                    );
+                    check(
+                        decided.as_ref().is_ok_and(|decided| {
+                            decided.selection == "refused:version_outside_range"
+                                && decided.agent_version_constraint == "latest"
+                        }),
+                        format!("{key}: admission of an out-of-range probe {decided:?}"),
+                        &mut log,
+                    );
+                    (decided, classified.clone())
+                }
+                (Err(refusal), _) => {
+                    let decided = ah_session_supervision::admission_capability(
+                        software,
+                        backend,
+                        Err(&refusal),
+                        "latest",
+                    );
+                    check(
+                        decided.as_ref().is_ok_and(|decided| {
+                            decided.selection.starts_with("refused:")
+                                && decided.agent_version_constraint == "latest"
+                        }),
+                        format!("{key}: admission of an unplanned entry {decided:?}"),
+                        &mut log,
+                    );
+                    (decided, classified.clone())
+                }
+            };
         check(
-            decided
-                .as_ref()
-                .is_ok_and(|decided| decided.capability_revision == entry.revision_id()),
-            format!("{key}: admission records the entry's own revision"),
+            decided.as_ref().is_ok_and(|decided| {
+                Some(&decided.capability_revision) == expected_revision.as_ref()
+            }),
+            format!("{key}: admission records the selected or classified revision"),
             &mut log,
         );
     }

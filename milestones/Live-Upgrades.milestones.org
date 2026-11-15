@@ -1282,7 +1282,11 @@
       fleet viewers, the share/join viewer and the in-process TUI follower still
       end with their stream (their handling is not built).
     - Open from reviews / issues filed: a dim suggestion in Claude's empty composer may read as a draft;
-      a runner hosted as its own systemd unit refuses (=unit-hosted-runner=);
+      a runner hosted as its own systemd unit no longer refuses: it starts its
+      successor as a unit of its own, =ah-runner-<id>-<generation>=
+      (2026-11-14, branch =lu-m6-unit-runners=; spec amendment proposed,
+      awaiting approval); the first runner's own unit is still named
+      =ah-runner-<id>=, without the generation rule 1 asks for;
       the hand-off's sandbox, mounts and account fields stay empty (a
       sandboxed launch now refuses the hand-over, =sandbox-not-adoptable=,
       proposed amendment awaiting the operator; the account is

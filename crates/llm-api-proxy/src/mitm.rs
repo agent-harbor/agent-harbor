@@ -578,8 +578,9 @@ impl UsageHeaders {
                     CLAUDE_REQUEST_CLASS_HEADER,
                     CLAUDE_AGENT_ID_HEADER,
                     CODEX_SUBAGENT_HEADER,
-                    // Which agent sent it: Claude Code's tool-less requests
-                    // are its side calls (`classify_request_role`).
+                    // Which agent sent it: the side-call catalogue matches a
+                    // request's side calls by its agent and version
+                    // (`classify_request_role`, LRC-AREQ1).
                     "user-agent",
                     CLAUDE_CODE_APP_HEADER,
                     // A request's ask for the 1M window
@@ -3952,6 +3953,16 @@ where
         },
     )
     .await;
+    // LRC-AREQ1: what each turn's usage record reads from the headers: the
+    // agent's role hints of the upgrade request, which hold for the socket.
+    // None of the upgrade answer's: its request id would name every turn of
+    // the socket alike (the hub drops a repeated request id as a duplicate),
+    // so each turn is named by its own `response.completed` id
+    // (`ah_llm_cost::live_usage::provider_request_id`); and its usage-window
+    // headers (`x-codex-*`) are the windows as the socket opened, which a
+    // later turn's record must not report as its own (Codex is sent fresh
+    // ones as `codex.rate_limits` events, which this relay does not read).
+    let ws_usage_headers = UsageHeaders::keep(&request.headers, &[]);
     // Account Limits Dashboard AL2: a provider that answers over a WebSocket
     // sends its limit headers once, on the upgrade response.
     record_account_limit_headers(
@@ -4028,6 +4039,9 @@ where
     // started at its `response.create` and finished at its
     // `response.completed`.
     let mut ws_otel: Option<WsTurnSpan> = None;
+    // LRC-AREQ1: when the turn in flight's `response.create` was relayed,
+    // for its usage record's timing.
+    let mut ws_turn_started_at_ns: u64 = 0;
 
     'relay: loop {
         tokio::select! {
@@ -4101,6 +4115,7 @@ where
                     &mut request_summary,
                 );
                 if websocket_response_create(&message) {
+                    ws_turn_started_at_ns = now_unix_nanos();
                     latest_request_payload = websocket_payload_bytes(&message);
                     // A turn the socket moved past without completing ends
                     // its span unfinished.
@@ -4303,6 +4318,62 @@ where
                             &origin_host,
                             &path,
                         );
+                        let turn_request: &[u8] = if latest_request_payload.is_empty() {
+                            &request_summary
+                        } else {
+                            &latest_request_payload
+                        };
+                        // One finished turn — completed, or cut short
+                        // (`response.incomplete`) and still billed — is one 200
+                        // exchange of this socket, timed from its
+                        // `response.create`. Its usage arrives whole in this
+                        // frame, so that is also when usage was first seen.
+                        let turn_capture = websocket_response_billed(&message).then(|| {
+                            let finished_at_ns = now_unix_nanos();
+                            // A turn whose `response.create` this relay did
+                            // not see is timed as instantaneous, not from 1970.
+                            let started_at_ns = if ws_turn_started_at_ns == 0 {
+                                finished_at_ns
+                            } else {
+                                ws_turn_started_at_ns
+                            };
+                            MitmCapture {
+                                origin_host: origin_host.clone(),
+                                upstream_url: ws_url.clone(),
+                                method: request.method.clone(),
+                                path: path.clone(),
+                                status: reqwest::StatusCode::OK.as_u16(),
+                                request_body_bytes: turn_request.len(),
+                                response_body_bytes: websocket_payload_bytes(&message).len(),
+                                timing: RequestTiming {
+                                    request_started_at_ns: started_at_ns,
+                                    latency_ms: finished_at_ns.saturating_sub(started_at_ns)
+                                        / 1_000_000,
+                                    credential_wait_ms: 0,
+                                    // The turn's overload absorption, as the
+                                    // HTTP paths report theirs.
+                                    rate_limit_wait_ms: ws_waited.as_millis() as u64,
+                                    first_usage_at_ns: finished_at_ns,
+                                },
+                                usage_headers: ws_usage_headers.clone(),
+                            }
+                        });
+                        if let Some(capture) = &turn_capture {
+                            ws_turn_started_at_ns = 0;
+                            // LRC-AREQ1: the turn's usage record, as the HTTP
+                            // paths publish theirs; none for Codex's connection
+                            // warm-up, which is no inference request.
+                            if !websocket_create_is_warmup(turn_request) {
+                                publish_usage(
+                                    &context,
+                                    inference_endpoint,
+                                    capture,
+                                    turn_request,
+                                    &websocket_payload_bytes(&message),
+                                    None,
+                                );
+                            }
+                        }
                         if websocket_response_completed(&message) {
                             if ws_absorbed > 0 {
                                 emit_overload_absorbed_event(
@@ -4315,11 +4386,6 @@ where
                                 ws_waited = std::time::Duration::ZERO;
                             }
                             let completed_payload = websocket_payload_bytes(&message);
-                            let turn_request = if latest_request_payload.is_empty() {
-                                &request_summary
-                            } else {
-                                &latest_request_payload
-                            };
                             // Spend settlement (`specs/Spend-Circuit-Breakers.md`
                             // §"Boundary 1", item 3): one `response.completed` is
                             // one served turn, settled on its own usage.
@@ -4366,30 +4432,22 @@ where
                                     .as_ref()
                                     .and_then(crate::traffic_capture::ObservedExchange::captured_exchange_id),
                             );
-                            // One `response.completed` is one served turn: ledger
-                            // it as a 200 exchange of this socket.
-                            record_account_cache_exchange(
-                                &context,
-                                inference_endpoint,
-                                AccountCacheExchange {
-                                    capture: &MitmCapture {
-                                        origin_host: origin_host.clone(),
-                                        upstream_url: ws_url.clone(),
-                                        method: request.method.clone(),
-                                        path: path.clone(),
-                                        status: reqwest::StatusCode::OK.as_u16(),
-                                        request_body_bytes: turn_request.len(),
-                                        response_body_bytes: completed_payload.len(),
-                                        timing: RequestTiming::default(),
-        usage_headers: UsageHeaders::default(),
+                            // One `response.completed` is one served turn:
+                            // ledger it as a 200 exchange of this socket.
+                            if let Some(capture) = &turn_capture {
+                                record_account_cache_exchange(
+                                    &context,
+                                    inference_endpoint,
+                                    AccountCacheExchange {
+                                        capture,
+                                        active: active_credential.as_ref(),
+                                        forwarded_headers: &forwarded_headers,
+                                        request_body: turn_request,
+                                        response_body: &completed_payload,
+                                        retry_after: None,
                                     },
-                                    active: active_credential.as_ref(),
-                                    forwarded_headers: &forwarded_headers,
-                                    request_body: turn_request,
-                                    response_body: &completed_payload,
-                                    retry_after: None,
-                                },
-                            );
+                                );
+                            }
                         }
                     }
                     let turn_ended = ws_traffic.is_some() && websocket_turn_ended(&message);
@@ -4710,6 +4768,30 @@ fn websocket_turn_ended(message: &WsMessage) -> bool {
                     | "error"
             )
         })
+}
+
+/// Whether `message` ends a turn the provider billed: a completed one, or one
+/// cut short by a limit (`response.incomplete`, whose `response.usage` is
+/// still charged; <https://platform.openai.com/docs/api-reference/responses-streaming/response/incomplete>).
+/// A failed turn (`response.failed`, `error`) is not.
+fn websocket_response_billed(message: &WsMessage) -> bool {
+    websocket_response_completed(message)
+        || websocket_payload_json(message)
+            .as_ref()
+            .and_then(|payload| payload.get("type"))
+            .and_then(|value| value.as_str())
+            == Some("response.incomplete")
+}
+
+/// Whether a `response.create` is Codex's connection warm-up: `generate`
+/// false asks the provider to set the socket up without generating, and
+/// Codex calls it "connection setup, not an inference request"
+/// (`codex-rs/core/src/client.rs`, `ResponseCreateWsRequest::generate`).
+fn websocket_create_is_warmup(create: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(create).is_ok_and(|create| {
+        create.get("generate").or_else(|| create.pointer("/response/generate"))
+            == Some(&serde_json::Value::Bool(false))
+    })
 }
 
 fn websocket_response_completed(message: &WsMessage) -> bool {
@@ -10947,6 +11029,248 @@ mod tests {
         assert_eq!(data.output_tokens, 7);
     }
 
+    /// The upstream hooks of a test that records every
+    /// [`UpstreamRequestHooks::record_usage`] call, and forwards the agent's
+    /// headers unchanged.
+    /// One [`UpstreamRequestHooks::record_usage`] call: the capture, the
+    /// request body and the response body.
+    type RecordedUsage = (MitmCapture, Vec<u8>, Vec<u8>);
+
+    #[derive(Default)]
+    struct UsageRecordingHooks {
+        usage: std::sync::Mutex<Vec<RecordedUsage>>,
+    }
+
+    impl UpstreamRequestHooks for UsageRecordingHooks {
+        fn rewrite_upstream_url(&self, _url: &mut reqwest::Url) {}
+
+        fn rewrite_upstream_headers<'a>(
+            &'a self,
+            _origin_host: &'a str,
+            headers: &'a [(String, String)],
+        ) -> futures::future::BoxFuture<'a, std::result::Result<UpstreamHeaders, UpstreamRefusal>>
+        {
+            Box::pin(async move {
+                Ok(UpstreamHeaders {
+                    headers: headers.to_vec(),
+                    credential_generation: None,
+                })
+            })
+        }
+
+        fn observe_upstream_status<'a>(
+            &'a self,
+            _origin_host: &'a str,
+            _status: u16,
+            _attempt: UpstreamAttempt<'a>,
+        ) -> futures::future::BoxFuture<'a, ()> {
+            Box::pin(async {})
+        }
+
+        fn record_exchange(&self, _capture: &MitmCapture, _detour: Option<&str>) {}
+
+        fn record_usage(
+            &self,
+            capture: &MitmCapture,
+            request_body: &[u8],
+            response_body: &[u8],
+            _detour: Option<&str>,
+        ) {
+            self.usage.lock().expect("usage records").push((
+                capture.clone(),
+                request_body.to_vec(),
+                response_body.to_vec(),
+            ));
+        }
+    }
+
+    /// An OpenAI Responses WebSocket upstream like Codex's: its upgrade
+    /// answer carries a request id and a usage-window header (once, for the
+    /// whole socket). A warm-up `response.create` (`generate: false`) is
+    /// answered `response.completed` with id `resp_warmup` and no tokens;
+    /// every other one, the `N`th, with `response.created`, one text delta
+    /// and its end (id `resp_turn<N>`, `100 × N` input tokens and `N` output
+    /// tokens): `response.incomplete` when its text asks to be cut short,
+    /// else `response.completed`.
+    // The upgrade callback's `Err` is tungstenite's own handshake answer type
+    // (`accept_hdr_async`), which this test cannot shrink.
+    #[allow(clippy::result_large_err)]
+    async fn spawn_codex_websocket_upstream() -> String {
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind upstream");
+        let address = listener.local_addr().expect("upstream address");
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let answer = |_: &Request, mut response: Response| {
+                        let headers = response.headers_mut();
+                        headers.insert("x-request-id", HeaderValue::from_static("req_upgrade"));
+                        headers.insert(
+                            "x-codex-primary-used-percent",
+                            HeaderValue::from_static("12"),
+                        );
+                        Ok(response)
+                    };
+                    let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(socket, answer).await
+                    else {
+                        return;
+                    };
+                    let mut turn = 0_u64;
+                    while let Some(Ok(message)) = ws.next().await {
+                        if !message.is_text() {
+                            continue;
+                        }
+                        let text = message.to_text().unwrap_or_default().to_string();
+                        if text.contains("\"generate\":false") {
+                            let warmup = serde_json::json!({"type": "response.completed",
+                                "response": {"id": "resp_warmup", "status": "completed",
+                                    "output": [], "usage": {"input_tokens": 0,
+                                        "output_tokens": 0, "total_tokens": 0}}});
+                            if ws.send(WsMessage::Text(warmup.to_string())).await.is_err() {
+                                return;
+                            }
+                            continue;
+                        }
+                        turn += 1;
+                        let id = format!("resp_turn{turn}");
+                        let (end, status) = if text.contains("cut short") {
+                            ("response.incomplete", "incomplete")
+                        } else {
+                            ("response.completed", "completed")
+                        };
+                        let usage = serde_json::json!({"input_tokens": 100 * turn,
+                            "input_tokens_details": {"cached_tokens": 0},
+                            "output_tokens": turn, "total_tokens": 101 * turn});
+                        let events = [
+                            serde_json::json!({"type": "response.created", "response": {
+                                "id": id, "status": "in_progress", "output": []}}),
+                            serde_json::json!({"type": "response.output_text.delta",
+                                "item_id": "msg_1", "output_index": 0, "content_index": 0,
+                                "delta": "done"}),
+                            serde_json::json!({"type": end, "response": {
+                                "id": id, "status": status, "output": [],
+                                "usage": usage}}),
+                        ];
+                        for event in events {
+                            if ws.send(WsMessage::Text(event.to_string())).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        format!("http://{address}")
+    }
+
+    /// LRC-AREQ1: every turn a Codex WebSocket serves is an inference request
+    /// with its own usage record, exactly like a turn served over HTTP/1.1 or
+    /// HTTP/2 — the remote proxy's usage feed reads them from
+    /// [`UpstreamRequestHooks::record_usage`]. Each record names its own
+    /// turn's response id as the request id (the hub refuses a batch with an
+    /// empty one, and drops a repeated one as a duplicate), not the upgrade
+    /// answer's request id that every turn of the socket shares, and reports
+    /// none of the upgrade answer's usage windows (they are the socket's
+    /// opening ones, stale by a later turn). A turn cut short
+    /// (`response.incomplete`) is billed and recorded; Codex's warm-up
+    /// (`generate: false`) is no inference request and is not.
+    #[tokio::test]
+    async fn every_websocket_turn_reaches_the_hooks_usage_record() {
+        let mut log = TestLog::new("every_websocket_turn_reaches_the_hooks_usage_record");
+        let backend_url = spawn_codex_websocket_upstream().await;
+        let hooks = Arc::new(UsageRecordingHooks::default());
+        let mut context = plain_context();
+        context.routes = Arc::new(HashMap::from([(
+            "api.openai.com".to_string(),
+            MitmRoute {
+                upstream_base_url: backend_url.clone(),
+                custom_backend_base_url: Some(backend_url),
+            },
+        )]));
+        context.upstream_hooks = Some(hooks.clone() as Arc<dyn UpstreamRequestHooks>);
+
+        let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
+        let server_task = tokio::spawn(async move {
+            let mut server_io = server_io;
+            handle_http11_connection(&mut server_io, context).await
+        });
+        let exchange = async move {
+            let (mut ws, _) =
+                tokio_tungstenite::client_async("ws://api.openai.com/v1/responses", client_io)
+                    .await
+                    .expect("upgrade through the MITM");
+            let creates = [
+                serde_json::json!({"type": "response.create", "model": "gpt-5.5",
+                    "input": [], "generate": false}),
+                serde_json::json!({"type": "response.create", "model": "gpt-5.5",
+                    "input": [{"type": "message", "role": "user",
+                        "content": [{"type": "input_text", "text": "question 1"}]}],
+                    "stream": true}),
+                serde_json::json!({"type": "response.create", "model": "gpt-5.5",
+                    "input": [{"type": "message", "role": "user",
+                        "content": [{"type": "input_text", "text": "question 2, cut short"}]}],
+                    "stream": true}),
+            ];
+            for create in creates {
+                ws.send(WsMessage::Text(create.to_string())).await.expect("send turn");
+                loop {
+                    let message = ws.next().await.expect("turn event").expect("read turn event");
+                    if websocket_response_billed(&message) {
+                        break;
+                    }
+                }
+            }
+            ws.close(None).await.expect("close the socket");
+            while ws.next().await.is_some() {}
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(15), exchange)
+            .await
+            .expect("two turns within 15 s");
+        let relay = tokio::time::timeout(std::time::Duration::from_secs(15), server_task)
+            .await
+            .expect("the relay ends with the socket")
+            .expect("relay task");
+        log.record("relay", &relay);
+
+        let usage = hooks.usage.lock().expect("usage records").clone();
+        let calls: Vec<_> = usage
+            .iter()
+            .map(|(capture, request, response)| {
+                llm_api_call_data_with(capture, request, response, None)
+            })
+            .collect();
+        log.record("usage calls", &calls);
+        assert_eq!(
+            calls.len(),
+            2,
+            "one usage record per served turn, none for the warm-up"
+        );
+        for (index, (call, (capture, _, _))) in calls.iter().zip(&usage).enumerate() {
+            let turn = index as u64 + 1;
+            assert_eq!(
+                String::from_utf8_lossy(&call.usage_facts.request_id),
+                format!("resp_turn{turn}"),
+                "turn {turn}: its own response id, not the upgrade's request id"
+            );
+            assert_eq!(call.model_str().expect("model"), "gpt-5.5");
+            assert_eq!(call.input_tokens, 100 * turn);
+            assert_eq!(call.output_tokens, turn);
+            assert_eq!(capture.origin_host, "api.openai.com");
+            assert_eq!(capture.path, "/v1/responses");
+            assert!(
+                capture.timing.request_started_at_ns > 0
+                    && capture.timing.first_usage_at_ns >= capture.timing.request_started_at_ns,
+                "turn {turn}: timed from its response.create: {:?}",
+                capture.timing
+            );
+            assert!(
+                call.usage_facts.window_headers_json.is_empty(),
+                "turn {turn}: none of the socket's opening windows: {}",
+                String::from_utf8_lossy(&call.usage_facts.window_headers_json)
+            );
+        }
+    }
+
     #[test]
     fn llm_api_call_data_reads_openai_responses_sse_completed_usage() {
         let mut capture = test_capture();
@@ -11932,12 +12256,20 @@ data: [DONE]
         runtime: crate::request_shield::RequestShieldRuntime,
     ) -> MitmProxyContext {
         MitmProxyContext {
+            request_shield_runtime: Some(Arc::new(runtime)),
+            ..plain_context()
+        }
+    }
+
+    /// A context with no routes, no hooks and nothing observing it.
+    fn plain_context() -> MitmProxyContext {
+        MitmProxyContext {
             routes: Arc::new(HashMap::new()),
             http_client: reqwest::Client::new(),
             upstream_ca_cert_path: None,
             capture_tx: None,
             event_tx: None,
-            request_shield_runtime: Some(Arc::new(runtime)),
+            request_shield_runtime: None,
             response_rehydrator: None,
             telemetry: None,
             shield_event_tx: None,

@@ -79,8 +79,14 @@ fn a_successful_foreground_launch_assembles_its_report_and_publishes_session_fin
 /// The failing twin of
 /// [`a_successful_foreground_launch_assembles_its_report_and_publishes_session_finished`]:
 /// the stand-in exits 3, the launch fails, and the report and the
-/// `session.finished` event both carry `failed` with the exit status as the
-/// failure.
+/// `session.finished` event both carry `interrupted` with the exit status as
+/// the failure.
+///
+/// `interrupted`, not `failed`: an agent that exits non-zero, was not killed
+/// by a signal and was not stopped has crashed, and its execution ends
+/// `interrupted` (`specs/Session-Activity-States.md` § "How an execution ends
+/// (operator decisions, 2026-11-12)", decision 2), with its exit kept as the
+/// failure reason.
 ///
 /// @tag ah-cli
 /// @tag e2e
@@ -95,7 +101,8 @@ fn a_failing_foreground_launch_assembles_its_report_and_publishes_session_finish
         fixture.describe(&launched)
     );
     let session_id = fixture.launched_session_id(&launched);
-    let report = fixture.assert_settled(&session_id, "failed");
+    // Decision 2 of 2026-11-12 (see the doc comment).
+    let report = fixture.assert_settled(&session_id, "interrupted");
     let failure = report["failure"].as_str().unwrap_or_default();
     assert!(
         failure.contains("non-zero status: 3"),
@@ -107,10 +114,10 @@ fn a_failing_foreground_launch_assembles_its_report_and_publishes_session_finish
 /// settles: the report is `finished`, not left `running`, and
 /// `session.finished` is published.
 ///
-/// Which verdict a terminated launch carries is not what this asserts (the
-/// recorder reports the agent's signalled exit, which the launch settles as a
-/// failure, and an operator's `ah session stop` as `cancelled`); only that it
-/// is not `succeeded`.
+/// Which verdict a terminated launch carries is not what this asserts (a
+/// launch that receives `SIGTERM` settles `interrupted`, operator decision 1 of
+/// 2026-11-12 in `specs/Session-Activity-States.md`, and one an operator
+/// stopped as a stop); only that it is not `succeeded`.
 ///
 /// @tag ah-cli
 /// @tag e2e

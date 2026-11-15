@@ -5987,7 +5987,8 @@ fn stop_refusal_for(
     }
 }
 
-/// Whether this process is a transient `ah-runner-*` user service.
+/// Whether this process is a transient `ah-runner-*` user service, whose
+/// successor must then be a unit of its own (`upgrade_stop::spawn_successor`).
 fn runner_is_unit_hosted() -> bool {
     std::fs::read_to_string("/proc/self/cgroup")
         .is_ok_and(|text| crate::runner_handover::unit_hosted_from_cgroup(&text))
@@ -8796,7 +8797,6 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         &crate::runner_handover::HostFacts {
             embedded_viewer: false,
             private_session_socket: _own_session_socket.is_some(),
-            unit_hosted: runner_is_unit_hosted(),
         },
     );
     let upgrade_runner = upgrade_runner_for(&args, stop_refusal);
@@ -9243,6 +9243,19 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
             .await
             .context("Failed to start passthrough recorder")?,
     };
+    // OpenTelemetry (M7): while the session exports, the recorder samples
+    // its agent's process tree, on a thread of its own, for the session's
+    // `ah.session.cpu.utilization` and `ah.session.io.bytes`. A recording
+    // that exports nothing starts no sampler, and a remote command-exec
+    // recording (no local agent) samples nothing. Declared after
+    // `_finish_telemetry`, so on an early return it is dropped — its last
+    // window emitted — before the session span ends.
+    let passthrough_resource_sampler = passthrough_telemetry
+        .as_ref()
+        .zip(recorder.child_pid())
+        .and_then(|(telemetry, pid)| {
+            ah_recorder::resource_sampler::ResourceSampler::for_session(telemetry, pid)
+        });
 
     // OpenTelemetry (M3): the agent's commands, from the command trace,
     // become `ah.command_exec` spans (the foreground recorder's
@@ -9934,6 +9947,11 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         control_bridge.map(|config| tokio::spawn(crate::passthrough_control_bridge::run(config)));
     // Run until completion.
     let recorder_result = recorder.run().await;
+    // The agent has exited (or was handed over): the sampler takes its last
+    // sample and emits its last window, off the runtime's threads.
+    if let Some(sampler) = passthrough_resource_sampler {
+        let _ = tokio::task::spawn_blocking(move || sampler.stop()).await;
+    }
     let handed_over = matches!(&recorder_result, Ok(result) if result.handed_over);
     if !handed_over {
         // The session ends without handing over (a stop request after the
@@ -12038,6 +12056,15 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // agent-commands feed's to say.
     let agent_pid = recorder.child_pid();
     debug!(agent_pid = ?agent_pid, "Recorded process PID");
+    // OpenTelemetry (M7): while the session exports, sample the recorded
+    // process's tree (the agent and everything it runs) on a thread of its
+    // own, off this PTY loop, for `ah.session.cpu.utilization` and
+    // `ah.session.io.bytes`. Declared after `recorder_telemetry`, so on an
+    // early return it is dropped — its last window emitted — first.
+    let mut resource_sampler =
+        recorder_telemetry.as_ref().zip(agent_pid).and_then(|(telemetry, pid)| {
+            ah_recorder::resource_sampler::ResourceSampler::for_session(telemetry, pid)
+        });
 
     let terminal_marker_trace_path = env::var("AH_SNAPSHOT_TRACE_LOG").ok();
     let write_terminal_marker_trace = |msg: &str| {
@@ -12429,7 +12456,6 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             // A recorder that draws its viewer is the viewer: nothing replaces it.
             embedded_viewer: !args.headless,
             private_session_socket: _own_session_socket.is_some(),
-            unit_hosted: runner_is_unit_hosted(),
         },
     );
     let mut upgrade_runner = upgrade_runner_for(&args, stop_refusal);
@@ -14260,10 +14286,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         // upgrade (OD-4).
                         if activity.record().ui == ah_agent_activity::Ui::IdlePrompt {
                             if let Some(declaration) = recorded_declaration {
-                                let screen = session.visible_text();
-                                let rows: Vec<&str> = screen.lines().collect();
+                                let screen = session.visible_texts();
                                 activity.apply(ah_agent_activity::Signal::Draft(
-                                    ah_agent_activity::read_draft(declaration, &rows),
+                                    composer_reading(Some(declaration), Some(&screen)),
                                 ));
                             }
                         }
@@ -15643,6 +15668,11 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         if let Err(error) = session.flush_fusion_all() {
             warn!(%error, "Failed to flush fusion buffer at session end");
         }
+    }
+    // OpenTelemetry (M7): the resource sampler's last window, before the
+    // session ends.
+    if let Some(sampler) = resource_sampler.take() {
+        let _ = tokio::task::spawn_blocking(move || sampler.stop()).await;
     }
     // OpenTelemetry (M3): the last turn and the session span end here, with
     // the session's cumulative prevented-halts count.
@@ -20791,6 +20821,158 @@ mod fm1_recorder_fusion_tests {
 
 #[cfg(all(test, unix))]
 mod passthrough_otel_tests;
+
+/// OpenTelemetry M7 on the foreground recorder (`execute`, `ah agent record`
+/// without `--passthrough`): it samples its recorded process's tree as the
+/// passthrough recorder does (`passthrough_otel_tests`, which holds the
+/// shared workload).
+///
+/// The one stand-in is the in-process OTLP collector (no network, no vendor
+/// account). The recorder's dependencies are the production headless ones
+/// (`ah_cli::tui::TuiArgs::get_headless_record_dependencies` builds the same
+/// set: an in-memory catalog, the local agent catalog, the null task
+/// manager), which a headless recording does not consult; the agent is a
+/// real shell under a real PTY, its work real processes and files.
+#[cfg(all(test, target_os = "linux"))]
+mod foreground_resource_sampler_tests {
+    use super::passthrough_otel_tests::m7::{
+        WRITTEN, busy_script, cpu_points, disk_backed_dir, io_bytes, peak,
+    };
+    use super::*;
+    use ah_otel::test_support::{OtlpHttpReceiver, TestLog};
+
+    /// The foreground recorder starts its agent under the command
+    /// supervisor by re-executing its own image (`/proc/self/exe` with
+    /// `ah_proc_contain::command_supervisor::ARGUMENT`), which here is this
+    /// test binary, not `ah`. So this binary serves that re-exec the way
+    /// `ah`'s `main` does — the production supervisor, before any runtime
+    /// thread starts — and exits with its code; in every other process it
+    /// does nothing.
+    #[ctor::ctor]
+    fn serve_the_command_supervisor_re_exec() {
+        match ah_proc_contain::command_supervisor::run_if_requested() {
+            Ok(Some(exit)) => std::process::exit(exit.code),
+            Ok(None) => {}
+            Err(error) => {
+                // The supervisor's stderr is the agent's terminal; there is
+                // no logger in this pre-main hook.
+                use std::io::Write as _;
+                let _ = writeln!(std::io::stderr(), "command supervisor: {error}");
+                std::process::exit(126);
+            }
+        }
+    }
+
+    async fn headless_record_dependencies() -> TuiDependencies {
+        let db_manager = ah_core::DatabaseManager::with_path("sqlite::memory:")
+            .await
+            .expect("in-memory database");
+        let registry = ah_core::RepositoryRegistry::new(
+            db_manager.database().clone(),
+            ah_core::RepositoryRegistryConfig::default(),
+        )
+        .expect("repository registry");
+        let workspace_files: Arc<dyn ah_core::WorkspaceFilesEnumerator> =
+            Arc::new(ah_core::EmptyWorkspaceFilesEnumerator);
+        TuiDependencies {
+            workspace_terms: Arc::new(ah_core::DefaultWorkspaceTermsEnumerator::new(Arc::clone(
+                &workspace_files,
+            ))),
+            workspace_files,
+            workspace_workflows: Arc::new(ah_workflows::WorkflowProcessor::new(
+                ah_workflows::WorkflowConfig::default(),
+            )),
+            task_manager: crate::acp_client::NullTaskManager::new(),
+            session_launcher: None,
+            repositories_enumerator: Arc::new(ah_core::LocalRepositoriesEnumerator::new(Arc::new(
+                registry,
+            ))),
+            branches_enumerator: Arc::new(ah_core::LocalBranchesEnumerator::new(db_manager)),
+            agents_enumerator: Arc::new(ah_core::LocalAgentCatalog::new(
+                ah_core::LocalAgentCatalogConfig {
+                    executable_paths: vec![],
+                    health_check_timeout: Duration::from_secs(5),
+                    query_third_party_apis: false,
+                    cache_ttl: Duration::from_secs(300),
+                    experimental_features: vec![],
+                },
+            )),
+            settings: crate::settings::Settings::default(),
+            tui_config: Default::default(),
+            current_repository: None,
+            experimental_features: vec![],
+            terminal_config: None,
+            account_limits: None,
+            inbox: None,
+            account_picker: None,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn foreground_recorder_samples_its_agents_cpu_and_io_to_the_otlp_collector() {
+        let mut log = TestLog::new("foreground-recorder-resource-sampler");
+        let receiver = OtlpHttpReceiver::start().await;
+        let telemetry_emitter = super::passthrough_otel_tests::emitter(&receiver);
+        let dir = disk_backed_dir();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let out_file = tmp.path().join("out.ahr");
+        let mut args = super::session_metadata_tests::minimal_record_args();
+        args.command = "/bin/sh".to_string();
+        args.args = vec!["-c".to_string(), busy_script(dir.path())];
+        args.headless = true;
+        args.out_file = Some(out_file.clone());
+        args.otel = Some(ah_recorder::telemetry::RecorderOtelSetup {
+            emitter: telemetry_emitter.clone(),
+            attributes: ah_recorder::telemetry::SessionAttributes {
+                session_id: Some("sess-fg".into()),
+                role: Some("implementer".into()),
+                ..Default::default()
+            },
+        });
+        let deps = headless_record_dependencies().await;
+        let recording = tokio::task::spawn_blocking(move || {
+            // The recorder is !Send; it runs on a thread of its own.
+            tokio::runtime::Handle::current().block_on(execute(deps, args))
+        });
+        let result = tokio::time::timeout(Duration::from_secs(120), recording)
+            .await
+            .expect("the recorder exits")
+            .expect("recorder thread");
+        log.record("recorder result", &result);
+        result.expect("the foreground recording succeeds");
+        assert!(
+            telemetry_emitter.pipeline().flush(Duration::from_secs(20)).await,
+            "flush"
+        );
+
+        let cpu = cpu_points(&receiver, "sess-fg");
+        let written = io_bytes(&receiver, "sess-fg", "write");
+        let read = io_bytes(&receiver, "sess-fg", "read");
+        log.record("metrics", (&cpu, &written, &read));
+        assert!(peak(&cpu) > 0.0, "{cpu:?}");
+        let written = written.expect("ah.session.io.bytes write");
+        assert!(
+            written >= WRITTEN as f64,
+            "write bytes {written} < the {WRITTEN} bytes the grandchild wrote"
+        );
+        assert!(read.is_some(), "ah.session.io.bytes read");
+
+        // Negative control: the recorded terminal output is the child's,
+        // byte for byte (the PTY turns each newline into CR LF).
+        let output: Vec<u8> = ah_recorder::AhrReader::new(&out_file)
+            .and_then(|mut reader| reader.read_all_events())
+            .expect("read the recording")
+            .into_iter()
+            .filter_map(|event| match event {
+                ah_recorder::AhrEvent::Data { data, .. } => Some(data),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        log.record("terminal output", String::from_utf8_lossy(&output));
+        assert_eq!(String::from_utf8_lossy(&output), "m7-begin\r\nm7-end\r\n");
+    }
+}
 
 #[cfg(test)]
 mod native_session_lease_tests {

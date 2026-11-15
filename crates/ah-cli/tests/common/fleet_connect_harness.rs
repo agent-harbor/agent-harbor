@@ -447,6 +447,11 @@ async fn start_platform_bound_forced(
         // wildcard binds, so the harness uses it rather than inventing one.
         .env("AH_FLEET_SERVER_EXTRA_SANS", &bind.advertise_host)
         .env("AH_PREWARM_ENABLED", "false")
+        // `RUST_LOG` overrides `--log-level` (`ah_logging`'s `EnvFilter`), so
+        // an ambient `RUST_LOG=error` in the developer's shell would empty the
+        // tracing log above and turn every assertion that reads it into a
+        // silent miss.
+        .env_remove("RUST_LOG")
         .env_remove("AH_PLATFORM_BOT_TOKEN")
         .env_remove("AH_PLATFORM_BOT_TOKEN_FILE")
         .env_remove("AH_REMOTE_SERVER")
@@ -758,6 +763,8 @@ pub struct UserHost {
     /// Working directory for `ah` invocations, when the command must not run in
     /// the developer's own checkout.
     workspace: Option<PathBuf>,
+    /// Further environment every `ah` this host runs gets ([`Self::with_env`]).
+    extra_env: Vec<(String, std::ffi::OsString)>,
 }
 
 impl UserHost {
@@ -807,6 +814,7 @@ impl UserHost {
             invocations,
             api_key: None,
             workspace: None,
+            extra_env: Vec::new(),
         })
     }
 
@@ -827,6 +835,14 @@ impl UserHost {
     /// checkout — a test that edits the repository it is testing.
     pub fn with_workspace(mut self, dir: PathBuf) -> Self {
         self.workspace = Some(dir);
+        self
+    }
+
+    /// Give every `ah` this host runs — the daemon included — `key=value`, as a
+    /// service manager's `Environment=` would (the managed configuration file,
+    /// `AH_MANAGED_CONFIG`, say).
+    pub fn with_env(mut self, key: &str, value: impl Into<std::ffi::OsString>) -> Self {
+        self.extra_env.push((key.to_string(), value.into()));
         self
     }
 
@@ -854,6 +870,10 @@ impl UserHost {
             // (`daemon_log_path`); a suite-level `AH_LOG_FILE` would move it
             // to the run's shared log instead.
             .env_remove("AH_LOG_FILE")
+            // Nor may an ambient `RUST_LOG` filter it: it overrides the
+            // daemon's default level, and an assertion that reads the daemon
+            // log would then pass or fail on the developer's shell.
+            .env_remove("RUST_LOG")
             .env("AH_DAEMON_PID_FILE", &self.pid_file)
             .env("AH_DAEMON_CONTROL_SOCK", &self.control_sock)
             .env("AH_DAEMON_DB_PATH", &self.db_path)
@@ -871,7 +891,16 @@ impl UserHost {
             .env("AH_INSECURE_TLS", "1")
             .env_remove("AH_REMOTE_SERVER")
             .env_remove("AH_REST_BASE_URL")
+            // The developer's own managed file (`/etc/agent-harbor/users/…`)
+            // must not reach the test; a test that wants one names it.
+            .env(
+                "AH_MANAGED_CONFIG",
+                self.ah_home.join("no-managed-config.toml"),
+            )
             .stdin(Stdio::null());
+        for (key, value) in &self.extra_env {
+            cmd.env(key, value);
+        }
         cmd
     }
 

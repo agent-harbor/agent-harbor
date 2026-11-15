@@ -181,6 +181,10 @@ pub struct UnifiedServerConfig {
     /// command already loaded ([`crate::llm_proxy_client::server_llm_proxy_section`]).
     /// `None` loads the configuration when the server starts.
     pub llm_proxy: Option<ah_rest_server::config::TomlLlmProxyConfig>,
+    /// The leaf certificate the fleet listener in this process serves (empty
+    /// when there is none). Cloud launches derive their guests' server TLS
+    /// pin from it (`crate::agent::cloud_callbacks`).
+    pub fleet_server_leaf: crate::agent::cloud_callbacks::ServerLeafCertificate,
 }
 
 pub(crate) fn nonempty_env(name: &str) -> Option<String> {
@@ -999,6 +1003,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         recording_upload_tokens,
         account_limits_scheduler,
         llm_proxy,
+        fleet_server_leaf,
     } = config;
 
     // Account limits (AL11): the REST refresh routes run on the refresh
@@ -1705,6 +1710,23 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         recording_index_pool = Some(state.db.pool().clone());
         prompt_subscriber_controller = state.task_controller.clone();
         state.tray_metrics = Some(tray_metrics.clone());
+        // The sessions whose launch narrowed the browser's network below
+        // their stored request keep it narrowed across a restart
+        // (`ah_rest_server::browser_network`). A ledger that cannot be read
+        // stops the daemon: without it those sessions' browsers would reach
+        // the network their sandboxes do not.
+        let narrowed_networks_ledger =
+            std::path::Path::new(&lease_db_path).with_file_name("browser-session-networks.json");
+        state
+            .direct_sessions
+            .narrowed_networks()
+            .persist_at(narrowed_networks_ledger.clone())
+            .with_context(|| {
+                format!(
+                    "reading the narrowed browser network ledger {}",
+                    narrowed_networks_ledger.display()
+                )
+            })?;
         // A session's `ah browser` runs its scripts in browser hosts this
         // daemon starts outside the session's sandbox
         // (`crate::browser_session`, `specs/Browser-Automation/Browser-Command.md`
@@ -2049,11 +2071,13 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                             crate::agent::session_isolation::SessionIsolationConfig::from_env()
                                 .resolved_tenant_trust(),
                     };
-                    let l =
-                        crate::agent::cloud_vm_session_launcher::DaemonCloudVmSessionLauncher::new(
-                            db.pool().clone(),
-                            identity,
-                        );
+                    // NSP9: cloud guests call back on the configured public
+                    // address and pin the fleet listener's certificate.
+                    let l = crate::agent::cloud_vm_session_launcher::DaemonCloudVmSessionLauncher::with_server_leaf(
+                        db.pool().clone(),
+                        identity,
+                        fleet_server_leaf.clone(),
+                    );
                     tracing::info!(
                         "M2: CloudVmSessionLauncher installed; vm-sessions/launch routes \
                          cloud orchestrator ids through the durable lease layer"
@@ -2838,7 +2862,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     let fleet_context = match loaded_config
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("configuration unavailable"))
-        .and_then(crate::fleet::FleetContext::for_host)
+        .and_then(crate::fleet::FleetContext::for_daemon)
     {
         Ok(ctx) => Some(ctx),
         Err(err) => {
@@ -2930,11 +2954,12 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                     // field is refreshed: the state directory and the session
                     // path are process-scoped and changing them under a live
                     // connection pool would be a different daemon.
+                    //
+                    // The declarations (`[servers.<name>] enroll = true`,
+                    // Self-Hosted-Fleet.md §3.2.1) are re-read with it, so a
+                    // poke after a configuration change applies the change.
                     match crate::config::load_config(None, None, None) {
-                        Ok(cfg) => {
-                            ctx.accept_remote_tasks =
-                                crate::fleet::accept_remote_tasks_from_config(&cfg);
-                        }
+                        Ok(cfg) => ctx.refresh_from_config(&cfg),
                         Err(err) => warn!(
                             error = %format!("{err:#}"),
                             "could not re-read daemon.accept-remote-tasks; reconciling with \
@@ -3504,6 +3529,15 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             drop(reconciling);
         })
     });
+    // Self-Hosted-Fleet.md §3.2.1: a declared enrollment is this daemon's to
+    // keep, with nobody to run `ah login` when the first attempt fails. The
+    // retry loop runs a pass only while one is unsettled, backing off, and is
+    // aborted with the daemon. Only a daemon that started with a declaration
+    // runs it; one added later applies at the next start or `ah` poke.
+    let fleet_declared_retry = fleet_context
+        .clone()
+        .filter(|ctx| !ctx.declared.entries.is_empty())
+        .map(|ctx| tokio::spawn(crate::fleet::declared::maintain(ctx, fleet_pool.clone())));
 
     // Phase 4b: signal the launcher / upgrade coordinator that we are ready.
     // Every readiness invariant now holds (PID file written, all IPC endpoints bound, the
@@ -3570,6 +3604,17 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         idle_holds.push(crate::daemon::idle::idle_hold(move || {
             let pool = pool.clone();
             async move { pool.has_active_enrollment().await.then_some("an active fleet enrollment") }
+        }));
+    }
+    // A declared enrollment (Self-Hosted-Fleet.md §3.2.1) holds the daemon up
+    // even while it is not connected: this daemon is what retries it, and an
+    // idle exit (status 0) is one the service manager does not restart.
+    if fleet_context
+        .as_ref()
+        .is_some_and(|ctx| ctx.accept_remote_tasks && !ctx.declared.entries.is_empty())
+    {
+        idle_holds.push(crate::daemon::idle::idle_hold(|| async {
+            Some("a declared fleet enrollment")
         }));
     }
     let idle_activity = activity.clone();
@@ -3669,6 +3714,10 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // not be in the middle of minting a new enrollment it is about to say
     // goodbye to.
     if let Some(handle) = fleet_startup_pass {
+        handle.abort();
+        let _ = handle.await;
+    }
+    if let Some(handle) = fleet_declared_retry {
         handle.abort();
         let _ = handle.await;
     }
@@ -4491,6 +4540,7 @@ mod tests {
             recording_upload_tokens: None,
             account_limits_scheduler: false,
             llm_proxy: None,
+            fleet_server_leaf: Default::default(),
         };
 
         assert_send(run_unified_server(config));

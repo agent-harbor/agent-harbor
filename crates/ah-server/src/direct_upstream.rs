@@ -3342,6 +3342,7 @@ mod tests {
         );
         let answer = ah_rest_server::handlers::direct_sessions::register_direct_session(
             axum::Extension(tenant.clone()),
+            None,
             axum::extract::State(hub.clone()),
             axum::extract::Path("s-named".to_string()),
             headers,
@@ -3453,6 +3454,7 @@ mod tests {
         );
         let answer = ah_rest_server::handlers::direct_sessions::register_direct_session(
             axum::Extension(ah_local_db::TenantContext::default()),
+            None,
             axum::extract::State(hub.clone()),
             axum::extract::Path(session_id.to_string()),
             headers,

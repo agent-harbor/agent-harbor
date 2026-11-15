@@ -57,6 +57,7 @@
 #![deny(missing_docs)]
 
 pub mod aws;
+pub mod aws_credentials;
 pub mod azure;
 pub mod carrier;
 pub mod cloud_images;
@@ -73,6 +74,7 @@ pub mod nomad;
 pub mod oci;
 pub mod openstack;
 pub mod ovh;
+pub mod sigv4;
 
 pub use carrier::{BootstrapCarrier, CarrierPayload, choose_carrier};
 pub use cloud_images::{

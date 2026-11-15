@@ -323,10 +323,27 @@ pub(crate) fn store_error(error: ah_local_db::Error) -> ServerError {
 // Loading with scope
 // =============================================================================
 
+/// Whether `caller` may read or act on `record`. A person may (the tenant scope
+/// of every query keeps it to their organization). An agent sees only its own:
+/// the requests of the task its token is scoped to, or, for an agent
+/// credential with no task scope (a JWT with the `agent` role), those it raised
+/// itself. A request carries the exact message, the evidence and the
+/// counterparties, so another session's must not leak to an agent, and an agent
+/// that cannot load a request cannot withdraw it or drive its surface either.
+pub(crate) fn caller_may_see(caller: &Caller, record: &LoginRequestRecord) -> bool {
+    match &caller.task_scope {
+        Some(task) => record.task_id.as_deref() == Some(task.as_str()),
+        None if caller.kind == ApprovalActorKind::Agent => {
+            record.owner.as_deref() == Some(caller.id.as_str())
+        }
+        None => true,
+    }
+}
+
 /// The approval request `raw_id`, expired on the spot if its expiry has
 /// passed (so a requester long-polling the resource sees `Expired` without
-/// waiting for the sweep). `NotFound` for another kind, another tenant, or an
-/// SDK caller's other task.
+/// waiting for the sweep). `NotFound` for another kind, another tenant, or a
+/// request the agent caller may not see ([`caller_may_see`]).
 pub(crate) async fn load_request(
     state: &AppState,
     tenant: &TenantContext,
@@ -339,10 +356,7 @@ pub(crate) async fn load_request(
         .get(id)
         .await?
         .filter(|record| record.kind == RequestKind::Approval)
-        .filter(|record| match &caller.task_scope {
-            Some(task) => record.task_id.as_deref() == Some(task.as_str()),
-            None => true,
-        })
+        .filter(|record| caller_may_see(caller, record))
         .ok_or_else(|| ServerError::NotFound(format!("Approval request '{raw_id}' not found")))?;
     // A granted step whose cancel window has run out runs now.
     let record = settle_granted_step(state, tenant, &record, &now_timestamp())
@@ -454,6 +468,80 @@ pub async fn create_approval_request(
     Ok(Json(request_response(&record)?))
 }
 
+/// The session an approval request is raised for, and so whose capability
+/// grants may cover it (APR-AREQ4: a grant is the session's own).
+///
+/// An agent's request belongs to the session its token was issued to; a body
+/// naming another is ignored, and when the token carries none the body's
+/// session is accepted only if it is a session of the token's task. An agent
+/// credential with no task scope has nothing to check a session against, so it
+/// cannot name one. A person may name any session: the decision is theirs.
+/// A refused attempt is a `403`, audited, and stores and spends nothing.
+pub(crate) async fn request_session(
+    state: &AppState,
+    tenant: &TenantContext,
+    caller: &Caller,
+    sdk: Option<&SdkAuthContext>,
+    requested: Option<&String>,
+) -> ServerResult<Option<String>> {
+    let requested = requested.filter(|id| !id.trim().is_empty());
+    let refuse = |reason: &str| {
+        tracing::warn!(
+            target: "ah_audit",
+            event = "agent_session_refused",
+            actor = %caller.id,
+            session = requested.map(String::as_str).unwrap_or(""),
+            reason,
+            "an agent named a session that is not its own"
+        );
+        ServerError::Forbidden(reason.to_string())
+    };
+    let (Some(task), Some(sdk)) = (&caller.task_scope, sdk) else {
+        if caller.kind == ApprovalActorKind::Agent && requested.is_some() {
+            return Err(refuse(
+                "an agent credential not scoped to a task cannot name a session",
+            ));
+        }
+        return Ok(requested.cloned());
+    };
+    let Some(session) = sdk.session_id.as_ref().filter(|id| !id.trim().is_empty()).or(requested)
+    else {
+        return Ok(None);
+    };
+    if !crate::sdk_auth::session_belongs_to_task(state, tenant, session, task).await? {
+        return Err(refuse("the session is not a session of this task"));
+    }
+    Ok(Some(session.clone()))
+}
+
+/// The task an approval request is raised under. An agent's request belongs to
+/// the task its token is scoped to (a body naming another is ignored). An agent
+/// credential with no task scope has no task of its own, so it cannot name one:
+/// a request tagged with another task would appear in that task's agent's list.
+/// A person may name any task. A refusal is a `403` and audited.
+pub(crate) fn request_task(
+    caller: &Caller,
+    requested: Option<&String>,
+) -> ServerResult<Option<String>> {
+    let requested = requested.filter(|id| !id.trim().is_empty());
+    match (&caller.task_scope, requested) {
+        (Some(task), _) => Ok(Some(task.clone())),
+        (None, Some(_)) if caller.kind == ApprovalActorKind::Agent => {
+            let reason = "an agent credential not scoped to a task cannot name a task";
+            tracing::warn!(
+                target: "ah_audit",
+                event = "agent_task_refused",
+                actor = %caller.id,
+                task = requested.map(String::as_str).unwrap_or(""),
+                reason,
+                "an agent named a task that is not its own"
+            );
+            Err(ServerError::Forbidden(reason.to_string()))
+        }
+        (None, requested) => Ok(requested.cloned()),
+    }
+}
+
 /// Raise an approval request for `caller` (the body of
 /// [`create_approval_request`], shared with the other server paths that take an
 /// irreversible outward step, such as the first email to a new address). Applies
@@ -464,6 +552,30 @@ pub(crate) async fn raise_approval(
     tenant: &TenantContext,
     caller: &Caller,
     sdk: Option<&SdkAuthContext>,
+    body: CreateApprovalRequest,
+) -> ServerResult<LoginRequestRecord> {
+    // An agent's request belongs to the task and session its token is scoped
+    // to; it cannot name another session and spend that session's grants.
+    let session_id = request_session(state, tenant, caller, sdk, body.session_id.as_ref()).await?;
+    let task_id = request_task(caller, body.task_id.as_ref())?;
+    // Boxed: this future is awaited from long handler chains, and the check
+    // above must not add its state to the stack of every caller's future.
+    Box::pin(raise_approval_for_session(
+        state, tenant, caller, session_id, task_id, body,
+    ))
+    .await
+}
+
+/// [`raise_approval`] for a session the caller has already resolved with
+/// [`request_session`] and the task with [`request_task`], or that the server
+/// itself owns (a reminder raised under the session and task that own its
+/// thread): `body.session_id` and `body.task_id` are ignored.
+pub(crate) async fn raise_approval_for_session(
+    state: &AppState,
+    tenant: &TenantContext,
+    caller: &Caller,
+    session_id: Option<String>,
+    task_id: Option<String>,
     body: CreateApprovalRequest,
 ) -> ServerResult<LoginRequestRecord> {
     let category = parse_category(&body.category)?;
@@ -499,15 +611,6 @@ pub(crate) async fn raise_approval(
     if let Some(surface) = &body.surface {
         validate_surface(surface, &body.step)?;
     }
-
-    // An agent's request belongs to the task its token is scoped to.
-    let (task_id, session_id) = match (&caller.task_scope, sdk) {
-        (Some(task), Some(sdk)) => (
-            Some(task.clone()),
-            body.session_id.clone().or(sdk.session_id.clone()),
-        ),
-        _ => (body.task_id.clone(), body.session_id.clone()),
-    };
 
     let document = ApprovalDocument {
         category: category.as_str().to_string(),
@@ -959,10 +1062,8 @@ pub async fn list_approval_requests(
         .await?;
     let mut items = Vec::new();
     for record in records {
-        if let Some(task) = &caller.task_scope {
-            if record.task_id.as_deref() != Some(task.as_str()) {
-                continue;
-            }
+        if !caller_may_see(&caller, &record) {
+            continue;
         }
         let record = if record.is_pending() && is_past(record.expires_at.as_deref()) {
             expire_record(&state, &tenant, &record).await.unwrap_or(record)

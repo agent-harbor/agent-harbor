@@ -1686,6 +1686,7 @@ name = "ah-cloud-vm"
 version = "0.6.17"
 dependencies = [
  "ah-cloud-bootstrap",
+ "ah-process-output",
  "ah-vm",
  "anyhow",
  "async-trait",
@@ -1694,6 +1695,7 @@ dependencies = [
  "hex",
  "mockall 0.13.1",
  "reqwest 0.12.28",
+ "roxmltree",
  "serde",
  "serde_json",
  "serde_urlencoded",
@@ -1760,6 +1762,7 @@ dependencies = [
  "ah-rest-api-contract",
  "ah-safety-harness",
  "ah-test-paths",
+ "ah-test-private-daemon",
  "ah-test-process-tree",
  "anyhow",
  "chrono",
@@ -3617,10 +3620,12 @@ dependencies = [
  "ah-core",
  "ah-credentials",
  "ah-domain-types",
+ "ah-hang-diag",
  "ah-ipc",
  "ah-otel",
  "ah-passthrough-protocol",
  "ah-proc-contain",
+ "ah-proc-inspect",
  "ah-process-output",
  "ah-rest-api-contract",
  "ah-safety-harness",
@@ -4634,6 +4639,18 @@ version = "0.6.17"
 dependencies = [
  "ah-process-output",
  "tempfile",
+]
+
+[[package]]
+name = "ah-test-private-daemon"
+version = "0.6.17"
+dependencies = [
+ "ah-logging",
+ "ah-process-output",
+ "libc",
+ "nix 0.29.0",
+ "serde_json",
+ "tracing",
 ]
 
 [[package]]
@@ -7728,6 +7745,7 @@ dependencies = [
  "thiserror 1.0.69",
  "toml 0.8.2",
  "toml_edit 0.20.2",
+ "whoami 2.1.2",
  "windows-sys 0.60.2",
 ]
 
@@ -12497,6 +12515,7 @@ dependencies = [
  "ah-rest-api-contract",
  "ah-rest-server",
  "ah-test-paths",
+ "ah-test-private-daemon",
  "anyhow",
  "assert_cmd",
  "ci-skip-tracker",
