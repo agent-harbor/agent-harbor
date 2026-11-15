@@ -43,6 +43,7 @@ pub mod suggestions;
 pub mod switch_os;
 pub mod telemetry_otel;
 pub mod types;
+pub mod usage_summary;
 pub mod validation;
 pub mod workflow;
 pub mod workflow_graph;
@@ -96,6 +97,7 @@ pub use switch_os::{
 };
 pub use telemetry_otel::*;
 pub use types::*;
+pub use usage_summary::*;
 
 /// Generate OpenAPI schema for the API contract types
 #[cfg(feature = "utoipa")]
@@ -829,6 +831,18 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             account_picker::AccountPickerDisabled,
             account_picker::AccountPickerAccount,
             account_picker::AccountPickerItems,
+            usage_summary::SessionUsageSummary,
+            usage_summary::SessionUsageCost,
+            usage_summary::SessionUsageLineage,
+            usage_summary::SessionUsageCostRow,
+            usage_summary::SessionUsageCostByKind,
+            usage_summary::SessionUsageCostByBasis,
+            usage_summary::SessionUsageRate,
+            usage_summary::SessionUsageRateHistory,
+            usage_summary::SessionUsageContext,
+            usage_summary::SessionUsageContextWindow,
+            usage_summary::SessionUsageCompaction,
+            usage_summary::UsageSummaryEnd,
             account_limits::AccountLimitWindowUpdated,
             account_limits::AccountCredentialsUpdated,
             account_limits::AccountLimitObservationsBatch,

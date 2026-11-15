@@ -29,6 +29,7 @@ fn test_creds() -> AwsCredentials {
         secret_access_key: "TESTSECRET".to_string(),
         session_token: None,
         region: "us-east-1".to_string(),
+        expiration: None,
     }
 }
 

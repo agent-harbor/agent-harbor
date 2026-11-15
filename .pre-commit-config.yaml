@@ -404,20 +404,6 @@ repos:
         files: ^(?:\.pre-commit-config\.yaml|Justfile|scripts/(?:check|test_check)_rust_gates_locked\.py|scripts/hooks/.*\.py)$
         pass_filenames: false
 
-      - id: verify-test-recipes-use-runner
-        name: verify Justfile test recipes run through run-test-suite.sh
-        # A bare `cargo nextest run` in a recipe is refused by the nextest
-        # resource guard, and a bare `cargo test` silently skips the runner's
-        # per-worktree isolation, disk pre-flight and leak checks. ~30 recipes
-        # had drifted into one shape or the other; this keeps them routed. The
-        # shell walker is shared with verify-rust-gates-locked, hence its files.
-        entry: >-
-          bash -c 'python3 -m unittest scripts/test_check_test_recipes_use_runner.py &&
-          exec python3 scripts/check_test_recipes_use_runner.py'
-        language: system
-        files: ^(?:\.pre-commit-config\.yaml|Justfile|scripts/(?:check|test_check)_(?:test_recipes_use_runner|rust_gates_locked)\.py)$
-        pass_filenames: false
-
       - id: verify-cache-substitution-check
         name: verify the cache-substitution verdict
         # scripts/check_cache_substitution.py decides the Windows

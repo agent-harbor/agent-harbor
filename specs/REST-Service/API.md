@@ -2035,6 +2035,37 @@ part of the session event stream.
   `404` as above, `503` `holder_unreachable` for a local-MITM session whose
   records only its own device's daemon holds when the caller reached the hub.
 
+**As implemented (M12a).** `ah_rest_server::usage_summary` builds the summary and
+`handlers::usage_summary` serves both routes.
+
+- The records are the session's history (the store's events and its `events.ahr`) and the
+  records the hub holds for the session's remote proxy, pinned to the session's launcher on
+  record (or, for a session with no row, to the user they are bound to); a record in both
+  sources, or a transcript copy of a proxy record, is counted once by `requestId`. The
+  spending rate counts a session from its first request (`session_start_ms` is not given).
+- `usageSource` is `true` when the server holds a usage record of the session (or a gap
+  marker) or a remote proxy of the organization announced it for the caller, and `false`
+  otherwise; the native recorder's attached-before-any-record state is not visible to the
+  server.
+- `lineage` is omitted: the server holds no cost of the sessions a conversation continues.
+  `context.window.source` is `record` when the usage record carries its own context window,
+  else `catalog`, `one-million-variant` or `default`.
+- A caller the session's row rules admit (a member of the owning team; for a session no team
+  owns, an organization owner or operator, or any user of a deployment without organization
+  roles) reads
+  the same records the session event stream carries to that caller: the launcher's proxy
+  records, and none of another user's. The routes widen nothing for a session with a row; for a
+  session with no row only the user its records are bound to is admitted.
+- A shared view (`?view=shared`, `?st=`) gets `404`, as the usage records do on the session
+  event stream.
+- The stream follows the session's broadcaster (read-only), its `events.ahr` (checked for
+  growth every 250 ms) and the remote proxy's records; it publishes and writes nothing. It
+  closes without `end` when everything it followed has ended without the session ending (a
+  proxy binding removed for a session with no row), so the client reconnects and is admitted
+  afresh.
+- `503` `holder_unreachable` is not answered: the hub has no record of which sessions are
+  local-MITM, so it serves the records it holds.
+
 <a id="session-usage-summary-stream"></a>
 
 ##### The usage-summary stream
@@ -2068,8 +2099,10 @@ Frames:
 - `event: end`, `data`: `{"reason": "session_ended"}`, sent once after the
   final `summary` of a session in a terminal status; the server then closes the
   response, and a client that gets it does not reconnect.
-- a `: keep-alive` comment every 15 s, so a quiet stream (an idle session whose
-  rate has fallen to zero) is told from a dead one.
+- a `: keep-alive` comment every 15 s by default, so a quiet stream (an idle
+  session whose rate has fallen to zero) is told from a dead one. The period is
+  the server setting `usage-summary.keep-alive-millis`
+  ([Configuration.md](../Configuration.md)); the stream tests set it short.
 
 **Connect and reconnect.** The first frame is a `summary` sent at once, whatever
 the session is doing. Frames carry no `id`, a `Last-Event-ID` header is
