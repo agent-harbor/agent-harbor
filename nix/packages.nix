@@ -126,8 +126,8 @@
           hash = "sha256-4rlVPEyeCtziEJbVMlpxSaKrCh2J90a4C8dT508Zs5Y=";
         };
         "oq-core-0.1.0" = {
-          rev = "fb039741fdb769aa62fb90ef61d9a7bf5ca4a0cc";
-          hash = "sha256-XBACTYfo0aYIQmoVcnaR9PmdQZogGq/lTdzFOpTJ0N8=";
+          rev = "4a2b979480ea1bf1c2ef28133762b5e0006dabd8";
+          hash = "sha256-nvKBdu/PZ/b0UHGQxqPRw1GAfDtxJENQwGgmEUcG66Y=";
         };
         "tokio-1.52.3" = {
           rev = "15756c882a7b9ab8e0a7bb51972e708a45e5afb1";
@@ -193,6 +193,56 @@
         inherit (pkgs) rustPlatform fetchurl;
         inherit (pkgs.buildPackages) perl;
       };
+
+      # The `oq` CLI (https://github.com/agent-harbor/oq), which the TypeScript
+      # packages run as a subprocess (`js-libs/milestones-file`,
+      # `packages/workflow-sdk/src/manager-journal.ts`; operator decision
+      # 2026-11-08, ah-lib/specs/Milestones-Files.md § "Declarative
+      # Org-Document Schema & oq"). It is built from the SAME source the Rust
+      # side links as `oq-core`: the URL and revision come from that crate's
+      # Cargo.lock entry and the source hash from `gitDeps` above (already
+      # checked against the lock), so the CLI and the crate cannot drift apart:
+      # a pin move is the Cargo.lock change, the `gitDeps` source hash and the
+      # `cargoHash` below.
+      #
+      # `cargoHash` vendors oq's own Cargo.lock (registry crates only) without
+      # import-from-derivation. When the pin moves and this hash is not
+      # updated, cargoSetupHook refuses the build because the vendored
+      # Cargo.lock differs from the source's, so a stale hash cannot silently
+      # build the previous dependency set.
+      oq =
+        let
+          lockEntry =
+            lib.findFirst (package: package.name == "oq-core" && lib.hasPrefix "git+" (package.source or ""))
+              (throw "nix/packages.nix: Cargo.lock has no git-sourced oq-core entry")
+              (builtins.fromTOML (builtins.readFile ../Cargo.lock)).package;
+          # `git+<url>?rev=<rev>#<rev>`
+          sourceUrl = lib.removePrefix "git+" (lib.head (lib.splitString "?" lockEntry.source));
+          src = pkgs.fetchgit {
+            url = sourceUrl;
+            rev = lockGitRevs."oq-core-${lockEntry.version}";
+            inherit (gitDeps."oq-core-${lockEntry.version}") hash;
+          };
+        in
+        workspaceRustPlatform.buildRustPackage {
+          pname = "oq";
+          inherit (lockEntry) version;
+          inherit src;
+          cargoHash = "sha256-pL3MU21k+qPpePoQYSHb5czFPaSnz+EfoeduJUYqaK0=";
+          cargoBuildFlags = [
+            "-p"
+            "oq"
+          ];
+          # oq's own suite runs in its repository's CI; here it would only
+          # re-test a reviewed, published revision on every dev-shell build.
+          doCheck = false;
+          meta = {
+            description = "Query, edit and validate Org documents (jq for Org)";
+            homepage = "https://github.com/agent-harbor/oq";
+            license = lib.licenses.asl20;
+            mainProgram = "oq";
+          };
+        };
 
       # LC_RPATH to the Nix ONNX Runtime for every darwin binary that links it.
       #
@@ -3153,6 +3203,9 @@
         # #692: `nix build .#cargo-target-prune`; what a host timer runs.
         inherit cargo-target-prune;
         pjdfstest = pjdfstest;
+        # The `oq` Org query/validation CLI at the revision Cargo.lock pins for
+        # `oq-core`; on the dev shell's PATH for the TypeScript oq consumers.
+        inherit oq;
         sosumi-docs-downloader = inputs'.sosumi-docs-downloader.packages.sosumi-docs-downloader;
         doc2dash = doc2dash;
         # M16: AI coding agents package for bundling (codex, codex-acp, claude-code-acp)

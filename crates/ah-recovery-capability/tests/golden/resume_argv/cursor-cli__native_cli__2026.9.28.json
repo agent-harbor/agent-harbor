@@ -1,0 +1,192 @@
+{
+  "cases": {
+    "approval_bypass": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "no approval flag is stated for cursor-agent",
+        "setting": "approval"
+      }
+    },
+    "approval_native": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "no approval flag is stated for cursor-agent",
+        "setting": "approval"
+      }
+    },
+    "bypass_both": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "the cursor launcher passes no sandbox flag",
+        "setting": "sandbox"
+      }
+    },
+    "cwd_relative": {
+      "refused": {
+        "error": "cwd_not_absolute"
+      }
+    },
+    "id_latest": {
+      "launch": {
+        "argv": [
+          "--resume",
+          "latest"
+        ],
+        "cwd": "/work/project dir",
+        "env": {
+          "CURSOR_API_KEY": "<redacted:agent-credential:cursor-cli>"
+        },
+        "program": "cursor-agent"
+      }
+    },
+    "id_leading_dash": {
+      "refused": {
+        "error": "option_like_value",
+        "what": "native id"
+      }
+    },
+    "id_missing": {
+      "refused": {
+        "error": "missing_native_id"
+      }
+    },
+    "id_nul": {
+      "refused": {
+        "error": "nul_byte",
+        "what": "native id"
+      }
+    },
+    "id_with_spaces": {
+      "launch": {
+        "argv": [
+          "--resume",
+          "my session name"
+        ],
+        "cwd": "/work/project dir",
+        "env": {
+          "CURSOR_API_KEY": "<redacted:agent-credential:cursor-cli>"
+        },
+        "program": "cursor-agent"
+      }
+    },
+    "minimal": {
+      "launch": {
+        "argv": [
+          "--resume",
+          "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {
+          "CURSOR_API_KEY": "<redacted:agent-credential:cursor-cli>"
+        },
+        "program": "cursor-agent"
+      }
+    },
+    "model": {
+      "launch": {
+        "argv": [
+          "--model",
+          "test-model-1",
+          "--resume",
+          "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {
+          "CURSOR_API_KEY": "<redacted:agent-credential:cursor-cli>"
+        },
+        "program": "cursor-agent"
+      }
+    },
+    "model_option_like": {
+      "refused": {
+        "error": "option_like_value",
+        "what": "model"
+      }
+    },
+    "no_credential_held": {
+      "launch": {
+        "argv": [
+          "--resume",
+          "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {},
+        "program": "cursor-agent"
+      }
+    },
+    "prompt": {
+      "refused": {
+        "error": "prompt_not_supported"
+      }
+    },
+    "prompt_option_like": {
+      "refused": {
+        "error": "prompt_not_supported"
+      }
+    },
+    "sandbox_bypass": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "the cursor launcher passes no sandbox flag",
+        "setting": "sandbox"
+      }
+    },
+    "sandbox_native": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "the cursor launcher passes no sandbox flag",
+        "setting": "sandbox"
+      }
+    },
+    "store_path_missing": {
+      "launch": {
+        "argv": [
+          "--resume",
+          "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {
+          "CURSOR_API_KEY": "<redacted:agent-credential:cursor-cli>"
+        },
+        "program": "cursor-agent"
+      }
+    }
+  },
+  "key": "cursor-cli/native_cli@2026.9.28..=2026.9.28",
+  "program": "cursor-agent",
+  "revision_id": "cursor-cli/native_cli@2026.9.28..=2026.9.28#r1+sha256:640160d8b62108b295030dc669770e82a6246e1d7dca27d40974cec2319e1b20",
+  "version_boundaries": {
+    "above_max": {
+      "refused": {
+        "key": "cursor-cli/native_cli@2026.9.28..=2026.9.28",
+        "refusal": "version_outside_range",
+        "version": "2026.9.29"
+      },
+      "version": "2026.9.29"
+    },
+    "at_max": {
+      "selected": "cursor-cli/native_cli@2026.9.28..=2026.9.28#r1+sha256:640160d8b62108b295030dc669770e82a6246e1d7dca27d40974cec2319e1b20",
+      "version": "2026.9.28"
+    },
+    "at_min": {
+      "selected": "cursor-cli/native_cli@2026.9.28..=2026.9.28#r1+sha256:640160d8b62108b295030dc669770e82a6246e1d7dca27d40974cec2319e1b20",
+      "version": "2026.9.28"
+    },
+    "below_min": {
+      "refused": {
+        "key": "cursor-cli/native_cli@2026.9.28..=2026.9.28",
+        "refusal": "version_outside_range",
+        "version": "2026.9.27"
+      },
+      "version": "2026.9.27"
+    },
+    "below_min_prerelease": {
+      "refused": {
+        "key": "cursor-cli/native_cli@2026.9.28..=2026.9.28",
+        "refusal": "version_outside_range",
+        "version": "2026.9.28-rc.1"
+      },
+      "version": "2026.9.28-rc.1"
+    }
+  }
+}

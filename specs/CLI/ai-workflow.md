@@ -313,6 +313,8 @@ ah spec new [OPTIONS] [DESCRIPTION]        # rigid — generate a document suite
 ah spec refine [OPTIONS] [<bundle-glob>]   # agentic (default) — review to convergence
 ah spec consolidate [OPTIONS] [<bundle-glob>]  # smart — redundancy/contradiction pass
 ah spec status [<bundle-glob>]             # render the refinement ledger
+ah spec bootstrap-index [--workspace <path>] [--output <path>]
+                                           # deterministic Workspace Index + standing state
 
 SYNOPSIS
   ah spec "Build me a clone of product P"          # shortcut for `ah spec new`
@@ -333,6 +335,17 @@ DESCRIPTION
               per-subsystem ledger.
   consolidate Removal/simplification/contradiction-resolution pass only.
   status      Render per-subsystem convergence signals from the ledger.
+  bootstrap-index
+              Generate or refresh the workspace's deterministic Workspace Index
+              (`manager_agent.context.workspace-index-path`, default
+              `.ah/workspace-index.md`: `# Part 1 — Workspace & Project Overview`
+              and `# Part 2 — Specification Index`) from the root `README*` files
+              and the `specs/` and `ah-lib/specs/` Markdown of the workspace root
+              and every repository nested beneath it, and create
+              `<manager-journal-dir>/standing-state.org` when it is absent (an
+              existing one is retained byte for byte). No model, server or
+              timestamp is involved. Authoritative definition:
+              [Spec Index Agent → ah spec bootstrap-index](../Spec-Index-Agent.md#ah-spec-bootstrap-index).
 
 INTERNAL SUB-TOOLS (hidden from `--help`; not a stable surface)
   The refinement loop body runs in ah-lib and calls back into `ah` for the three
@@ -357,6 +370,13 @@ INTERNAL SUB-TOOLS (hidden from `--help`; not a stable surface)
 ARGUMENTS
   DESCRIPTION                Project description (new; optional if --from-features given)
   bundle-glob                Select subsystem bundles by name (refine/consolidate/status)
+
+OPTIONS (bootstrap-index)
+  --workspace <PATH>         Workspace root to scan (default: the effective
+                             `--repo`, otherwise the current directory)
+  --output <PATH>            Index file; relative paths resolve from the workspace
+                             root, and an explicit path may lie outside it
+                             (default: `manager_agent.context.workspace-index-path`)
 
 OPTIONS (new)
   --from-features <DIR>      Use existing feature catalog as input
@@ -472,6 +492,9 @@ ah spec refine commercial-model --reviewers chatgpt,gemini
 
 # Inspect convergence signals across subsystems
 ah spec status
+
+# Generate or refresh the Manager's Workspace Index for the current workspace
+ah spec bootstrap-index
 ```
 
 ### ah plan (milestone plan lifecycle)

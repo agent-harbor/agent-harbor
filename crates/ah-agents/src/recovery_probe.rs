@@ -619,4 +619,96 @@ mod tests {
             "{unnegotiated:?}"
         );
     }
+
+    /// SS-7 and SS-9 for an ACP adapter that does not negotiate the
+    /// capability its entry requires: the repository's own ACP agent
+    /// (`crates/mock-agent`, the product test harness's scripted ACP agent,
+    /// not a stand-in for a third-party service) is probed by the real
+    /// `initialize` handshake with `loadSession` advertised and withheld. The
+    /// withheld capability fails the probe, and the registry's selection
+    /// turns that into its typed `probe_failed` refusal naming the
+    /// capability, so the session is never loaded through an adapter that
+    /// cannot load it. The advertised one passes the negotiation.
+    #[tokio::test]
+    async fn an_acp_adapter_without_load_session_is_refused() {
+        let mock_agent = ah_test_paths::require_executable("mock-agent");
+        let scenario = ah_test_paths::workspace_root()
+            .join("tests")
+            .join("scenarios")
+            .join("session")
+            .join("prompt_turn_basic.yaml");
+        let entry = registry()
+            .classification(AgentSoftware::Acp, Backend::AcpAdapter)
+            .expect("the generic ACP adapter entry");
+        assert_eq!(
+            entry.probe,
+            ProbeSpec::ProtocolNegotiation {
+                required_capabilities: vec!["loadSession".to_string()],
+            },
+            "the ACP entry requires loadSession"
+        );
+        let command = |load_session: bool| AcpLaunchCommand {
+            binary: mock_agent.clone(),
+            args: vec![
+                "--scenario".to_string(),
+                scenario.display().to_string(),
+                format!("--load-session={load_session}"),
+                "--grace-period-ms=0".to_string(),
+            ],
+        };
+        let home = tempfile::tempdir().expect("tempdir");
+        let environment = LaunchEnvironment {
+            set: vec![("HOME".to_string(), home.path().display().to_string())],
+            removed: Vec::new(),
+        };
+
+        let withheld = probe(
+            AgentSoftware::Acp,
+            Backend::AcpAdapter,
+            &entry.probe,
+            &environment,
+            Some(&command(false)),
+        )
+        .await;
+        assert!(
+            matches!(&withheld, ProbeOutcome::Failed { reason } if reason.contains("loadSession")),
+            "{withheld:?}"
+        );
+        let refusal = registry()
+            .select_software(AgentSoftware::Acp, Backend::AcpAdapter, &withheld)
+            .expect_err("an adapter without loadSession is refused");
+        assert!(
+            matches!(&refusal, ah_recovery_capability::Refusal::ProbeFailed { reason }
+                if reason.contains("did not negotiate the required capability loadSession")),
+            "{refusal:?}"
+        );
+        assert_eq!(
+            serde_json::to_value(&refusal).expect("serialize")["refusal"],
+            "probe_failed"
+        );
+
+        let advertised = probe(
+            AgentSoftware::Acp,
+            Backend::AcpAdapter,
+            &entry.probe,
+            &environment,
+            Some(&command(true)),
+        )
+        .await;
+        let ProbeOutcome::Succeeded {
+            executable_digest, ..
+        } = &advertised
+        else {
+            panic!("the mock ACP agent advertising loadSession was not probed: {advertised:?}");
+        };
+        assert_eq!(executable_digest, &sha256_of(&mock_agent));
+        // Negotiation is not admission: the ACP entry declares no tested
+        // range, so selection still refuses it (fail closed until proof).
+        assert!(
+            registry()
+                .select_software(AgentSoftware::Acp, Backend::AcpAdapter, &advertised)
+                .is_err(),
+            "{advertised:?}"
+        );
+    }
 }

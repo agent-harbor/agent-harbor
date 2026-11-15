@@ -10,6 +10,7 @@ pub mod audit;
 pub mod background;
 pub mod branch;
 pub mod cloud_callbacks;
+pub mod cloud_image_task_backend;
 pub mod cloud_vm_session_launcher;
 pub mod command;
 pub mod command_dispatch_worker;

@@ -421,7 +421,14 @@ that publishes no state at all.
      a rate-limit park (RAR5) reach a recorder as a stop over its
      task-manager connection (`TaskManagerMessage::Signal`), sent before the
      daemon retires or signals the session's process, which the recorder
-     reads as a stop request, whatever the signal number;
+     reads as a stop request, whatever the signal number. A recorder whose
+     connection is not attached when the stop is made (it is still
+     connecting, or reconnecting) is sent the stop when it attaches within
+     a minute of the stop, while the row still holds the stop (`stopping`,
+     `stopped` or `cancelled`); a row a resume has moved on since is not
+     stopped again (amended 2026-11-15 when building it: a recorder that
+     starts the daemon itself connects with backoff, and its agent can
+     already run);
    - every other stop the daemon makes (a stop or cancel of a session whose
      launch it signals, `DetachedOwnerStop`) writes `stopping` to the
      session row before it signals anything. A row that reads `stopping` (or

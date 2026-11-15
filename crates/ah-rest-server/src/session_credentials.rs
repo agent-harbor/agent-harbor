@@ -94,8 +94,8 @@ pub fn forget_on_lifecycle_event(
 pub type SharedSessionCredentials = Arc<dyn SessionCredentials>;
 
 /// The production store: the vault in the daemon's credential registry
-/// directory, unlocked with `AH_VAULT_PASSPHRASE` when the daemon was given
-/// one and with the OS keystore otherwise, as `VaultEndpointCredentials`
+/// directory, unlocked with `AH_VAULT_PASSPHRASE` (or `AH_VAULT_PASSPHRASE_FILE`)
+/// when the daemon was given one and with the OS keystore otherwise, as `VaultEndpointCredentials`
 /// unlocks it. The vault is opened, unlocked and locked again for each
 /// operation, so no unlocked session outlives it.
 pub struct VaultSessionCredentials {
@@ -129,10 +129,11 @@ impl VaultSessionCredentials {
     }
 
     /// The store of a daemon whose credential registry lives in
-    /// `credentials_dir`, with the passphrase from `AH_VAULT_PASSPHRASE` if
-    /// the daemon's environment holds one.
+    /// `credentials_dir`, with the passphrase from `AH_VAULT_PASSPHRASE`, or the file
+    /// `AH_VAULT_PASSPHRASE_FILE` names, if the daemon's environment holds one
+    /// (`ah_vault::passphrase_from_environment`).
     pub fn from_environment(credentials_dir: PathBuf) -> Self {
-        Self::new(credentials_dir, std::env::var("AH_VAULT_PASSPHRASE").ok())
+        Self::new(credentials_dir, ah_vault::passphrase_from_environment())
     }
 
     fn unlocked(&self) -> Result<ah_vault::Vault, String> {
@@ -208,4 +209,114 @@ pub fn status_ends_the_credential(status: &ah_rest_api_contract::SessionStatus) 
         status,
         SessionStatus::Completed | SessionStatus::Failed | SessionStatus::Cancelled
     )
+}
+
+#[cfg(test)]
+mod tests {
+    //! The daemon's vault-backed stores take the vault passphrase from the
+    //! environment as the daemon's own vault unlock does
+    //! (`ah_vault::passphrase_from_environment`): a headless deployment that
+    //! names only `AH_VAULT_PASSPHRASE_FILE` (Self-Hosted-Fleet.md §3.2.1,
+    //! "Vault") must not leave them locked.
+
+    use super::*;
+    use crate::endpoint_brokers::{EndpointCredentials as _, VaultEndpointCredentials};
+    use crate::payment_methods::{PaymentMethods as _, VaultPaymentMethods};
+    use crate::sub_session_workspace::tests::TestLog;
+    use ah_config_types::data_sources::CredentialReference;
+    use std::path::Path;
+
+    const PASS: &str = "correct horse battery staple";
+
+    /// A credentials directory holding a vault created with [`PASS`], locked.
+    fn vault_dir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut vault = ah_vault::Vault::open(dir.path());
+        vault.create(PASS).expect("create the vault");
+        vault.lock();
+        dir
+    }
+
+    /// A file holding `content`, in a directory of its own.
+    fn passphrase_file(content: &str) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("vault-passphrase");
+        std::fs::write(&path, content).expect("write the passphrase file");
+        (dir, path)
+    }
+
+    /// Whether each of the three stores built `from_environment` over
+    /// `credentials` unlocks the vault: each makes a call that fails with "the
+    /// vault holds no …" once unlocked and "could not be unlocked" otherwise.
+    fn stores_unlock(credentials: &Path, log: &mut TestLog) -> [bool; 3] {
+        let session = VaultSessionCredentials::from_environment(credentials.to_path_buf())
+            .load("no-such-session")
+            .err()
+            .unwrap_or_default();
+        let payment = VaultPaymentMethods::from_environment(credentials.to_path_buf())
+            .load("no-such-method")
+            .err()
+            .unwrap_or_default();
+        let endpoint = VaultEndpointCredentials::from_environment(credentials.to_path_buf())
+            .resolve(&CredentialReference::parse("vault:no-such-credential").expect("reference"))
+            .err()
+            .unwrap_or_default();
+        log.record(format!(
+            "session: {session}\npayment: {payment}\nendpoint: {endpoint}"
+        ));
+        [session, payment, endpoint].map(|error| error.contains("the vault holds no"))
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn the_stores_unlock_with_the_passphrase_file() {
+        let mut log = TestLog::new("session_credentials_stores_unlock_with_the_passphrase_file");
+        let _env = crate::test_env::EnvSnapshot::take();
+        let vault = vault_dir();
+        let (_secrets, file) = passphrase_file(&format!("{PASS}\n"));
+        std::env::remove_var(ah_vault::VAULT_PASSPHRASE_ENV);
+        std::env::set_var(ah_vault::VAULT_PASSPHRASE_FILE_ENV, &file);
+        assert_eq!(
+            stores_unlock(vault.path(), &mut log),
+            [true; 3],
+            "the passphrase file must unlock every store"
+        );
+
+        // The variable wins over the file: a wrong one leaves them locked
+        // even beside the right file.
+        std::env::set_var(ah_vault::VAULT_PASSPHRASE_ENV, "not the passphrase");
+        assert_eq!(
+            stores_unlock(vault.path(), &mut log),
+            [false; 3],
+            "AH_VAULT_PASSPHRASE must win over the file"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn an_empty_or_missing_passphrase_file_leaves_the_stores_locked() {
+        let mut log =
+            TestLog::new("session_credentials_an_empty_or_missing_passphrase_file_leaves_locked");
+        let _env = crate::test_env::EnvSnapshot::take();
+        let vault = vault_dir();
+        std::env::remove_var(ah_vault::VAULT_PASSPHRASE_ENV);
+
+        let (_secrets, empty) = passphrase_file("\n");
+        std::env::set_var(ah_vault::VAULT_PASSPHRASE_FILE_ENV, &empty);
+        assert_eq!(
+            stores_unlock(vault.path(), &mut log),
+            [false; 3],
+            "an empty file"
+        );
+
+        std::env::set_var(
+            ah_vault::VAULT_PASSPHRASE_FILE_ENV,
+            empty.with_file_name("absent"),
+        );
+        assert_eq!(
+            stores_unlock(vault.path(), &mut log),
+            [false; 3],
+            "a missing file"
+        );
+    }
 }

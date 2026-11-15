@@ -295,15 +295,37 @@ fn test_session_supervision_registry_is_single_source() {
     }
 
     // (7) The e2e resume matrix cells are the registry's seeded resume
-    // targets, and every matrix the resume test includes is one of them.
+    // targets (AHR-import cells) and its native-id resume targets (native-id
+    // cells), each kind exactly, and every matrix the resume test includes is
+    // an AHR-import cell.
     let cells = resume_cells::resume_cells();
-    let cell_software: Option<HashSet<AgentSoftware>> = cells
-        .as_ref()
-        .ok()
-        .map(|cells| cells.iter().map(|cell| cell.software).collect());
+    let native_id: HashSet<AgentSoftware> =
+        registry.native_id_resume_software().into_iter().collect();
+    let cells_of = |kind: resume_cells::CellKind| -> Option<HashSet<AgentSoftware>> {
+        cells.as_ref().ok().map(|cells| {
+            cells
+                .iter()
+                .filter(|cell| cell.kind == kind)
+                .map(|cell| cell.software)
+                .collect()
+        })
+    };
     check(
-        cell_software.as_ref() == Some(&seeded),
-        format!("e2e resume cells {cells:?} vs registry {seeded:?}"),
+        cells_of(resume_cells::CellKind::AhrImport).as_ref() == Some(&seeded),
+        format!("e2e AHR-import resume cells {cells:?} vs registry {seeded:?}"),
+        &mut log,
+    );
+    check(
+        cells_of(resume_cells::CellKind::NativeId).as_ref() == Some(&native_id)
+            && seeded.is_disjoint(&native_id),
+        format!("e2e native-id resume cells {cells:?} vs registry {native_id:?}"),
+        &mut log,
+    );
+    // Copilot and Cursor are native-id resume only (SS-9).
+    check(
+        native_id.contains(&AgentSoftware::Copilot)
+            && native_id.contains(&AgentSoftware::CursorCli),
+        format!("Copilot and Cursor are native-id cells: {native_id:?}"),
         &mut log,
     );
     let matrix_test = fs::read_to_string(
@@ -313,8 +335,23 @@ fn test_session_supervision_registry_is_single_source() {
     .expect("read the resume matrix test");
     let idents: BTreeSet<&str> = cells
         .as_ref()
+        .map(|cells| {
+            cells
+                .iter()
+                .filter(|cell| cell.kind == resume_cells::CellKind::AhrImport)
+                .map(|cell| cell.tool_ident)
+                .collect()
+        })
+        .unwrap_or_default();
+    let all_idents: BTreeSet<&str> = cells
+        .as_ref()
         .map(|cells| cells.iter().map(|cell| cell.tool_ident).collect())
         .unwrap_or_default();
+    check(
+        cells.as_ref().is_ok_and(|cells| all_idents.len() == cells.len()),
+        format!("every resume cell has its own name: {all_idents:?}"),
+        &mut log,
+    );
     let mut included_idents = BTreeSet::new();
     for included in matrix_test.split("\"/").skip(1) {
         if let Some(ident) = included
@@ -361,9 +398,13 @@ fn test_session_supervision_registry_is_single_source() {
         .map(|cells| resume_cells::native_history_matrix_source(cells))
         .unwrap_or_default();
     for cell in cells.as_deref().unwrap_or_default() {
+        let runner = match cell.kind {
+            resume_cells::CellKind::AhrImport => "run_native_resume_history_cell",
+            resume_cells::CellKind::NativeId => "run_native_id_resume_cell",
+        };
         let dispatch = format!(
             "async fn {}() -> anyhow::Result<()> {{\n    \
-             super::run_native_resume_history_cell(ah_domain_types::AgentSoftware::{:?}).await",
+             super::{runner}(ah_domain_types::AgentSoftware::{:?}).await",
             cell.tool_ident, cell.software
         );
         check(
@@ -376,11 +417,11 @@ fn test_session_supervision_registry_is_single_source() {
         );
     }
     check(
-        generated.matches("#[tokio::test").count() == idents.len() && !idents.is_empty(),
+        generated.matches("#[tokio::test").count() == all_idents.len() && !idents.is_empty(),
         format!(
             "native resume history matrix has {} tests for {} cells",
             generated.matches("#[tokio::test").count(),
-            idents.len()
+            all_idents.len()
         ),
         &mut log,
     );
@@ -399,7 +440,11 @@ fn test_session_supervision_registry_is_single_source() {
     // redacted in every printed form.
     for cell in cells.as_deref().unwrap_or_default() {
         let software = cell.software;
-        let resume = registry.seeded_resume(software).expect("a cell resumes natively");
+        let resume = match cell.kind {
+            resume_cells::CellKind::AhrImport => registry.seeded_resume(software),
+            resume_cells::CellKind::NativeId => registry.native_resume(software),
+        }
+        .expect("a cell resumes natively");
         let passthrough = resume.passthrough_args(NATIVE_ID).expect("the id renders");
         check(
             resume_cells::launcher_selection_args(software, NATIVE_ID).ok()
@@ -497,7 +542,7 @@ fn test_session_supervision_registry_is_single_source() {
     }
     let compact = compact_source(&matrix_test);
     for software in [
-        "Claude", "Codex", "Goose", "Opencode", "Gemini", "Qwen", "Grok",
+        "Claude", "Codex", "Goose", "Opencode", "Gemini", "Qwen", "Grok", "Copilot",
     ] {
         check(
             compact.contains(&format!(

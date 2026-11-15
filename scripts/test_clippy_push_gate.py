@@ -24,6 +24,9 @@ report shows the gate's decision on a passing push too. `RemoteMovedTests`
 pin the hook that fails, before the lint, a push the remote already moved
 past.
 `CompileTimeReaderTests` pin which `..` literals count as compile-time reads.
+A push of a branch registered with the landing queue is not linted (rule 0):
+the queue's push of the merged batch to `agents` is where the whole-workspace
+lint runs. Every other push is.
 """
 
 from __future__ import annotations
@@ -85,6 +88,8 @@ HOOK_SCRIPTS = (
     "scripts/hooks/cargo_disk_guard.py",
     "scripts/check-cargo-subcommand-toolchain.sh",
     "dev-bin/cargo",
+    # Rule 0 reads the landing-queue registry through it.
+    "scripts/land_queue.py",
 )
 
 
@@ -685,6 +690,44 @@ class PushGateTests(PushGateFixture, unittest.TestCase):
     """The gate's rules, through `git push`, in the default fixture."""
 
     # -- the gate ----------------------------------------------------------
+
+    def register_with_the_queue(self, branch: str, state: str = "active") -> None:
+        """A record store above our clone holding a registration of ``branch`` (rule 0)."""
+
+        store = self.tmp / ".repro" / "records"
+        entry = store / "landing" / "agent-harbor" / "branches" / f"{branch}.toml"
+        entry.parent.mkdir(parents=True, exist_ok=True)
+        if not (store / ".git").exists():
+            self.git(store, "init", "-q", "-b", "latest")
+        entry.write_text(
+            f'schema = "agent-harbor.landing.branch.v1"\nrepo = "agent-harbor"\nbranch = "{branch}"\n'
+            f'session = "host:window@manager"\ntarget = "agents"\nstate = "{state}"\n'
+        )
+
+    def test_only_a_push_of_a_registered_branch_skips_the_lint(self) -> None:
+        # Rule 0: a session pushes its registered branch with the changed-file
+        # checks only; the landing queue's push of the merged batch to agents
+        # runs the whole-workspace lint. Every other push stays gated.
+        self.commit(self.us, {"crates/alpha/src/lib.rs": NEEDLESS_RETURN}, "a lint, pushed to a topic branch")
+        status, output, linted = self.push(args=("origin", "HEAD:refs/heads/topic"))
+        self.assertNotEqual(status, 0, output)  # unregistered: gated, and the lint blocks it
+        self.assertIn("alpha", linted, output)
+        self.register_with_the_queue("topic", state="closed")
+        status, output, linted = self.push(args=("origin", "HEAD:refs/heads/topic"))
+        self.assertNotEqual(status, 0, output)  # a closed registration is not one
+        self.register_with_the_queue("topic")
+        status, output, linted = self.push(args=("origin", "HEAD:refs/heads/topic"))
+        self.assertEqual(status, 0, output)
+        self.assertEqual(linted, set(), output)
+        self.assertIn("registered with the landing queue", output)
+        # The push's decision report (report-<commit>.log) is not a pass.
+        entries = [p for p in self.cache_dir().glob("*") if not p.name.startswith("report-")] if self.cache_dir().exists() else []
+        self.assertEqual(entries, [], "nothing recorded")
+        # The same commit pushed directly to agents is linted, and the lint blocks it.
+        status, output, linted = self.push()
+        self.assertNotEqual(status, 0, output)
+        self.assertIn("alpha", linted, output)  # cargo stops at alpha's error
+        self.assertRegex(output, LINT)
 
     def test_a_first_push_lints_the_whole_workspace(self) -> None:
         self.commit(self.us, {"crates/alpha/src/lib.rs": "pub fn value() -> i32 {\n    2\n}\n"}, "our change")

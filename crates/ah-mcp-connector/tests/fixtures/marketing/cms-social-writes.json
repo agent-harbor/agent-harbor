@@ -1,0 +1,93 @@
+[
+  {
+    "hand_authored": true,
+    "source": "https://developer.wordpress.org/rest-api/reference/posts/#create-a-post",
+    "method": "POST",
+    "path": "/wp/v2/sites/example.wordpress.com/posts",
+    "request_body": {
+      "title": "Q4 launch recap",
+      "content": "<p>What shipped.</p>",
+      "excerpt": "What shipped.",
+      "slug": "q4-launch-recap",
+      "status": "future",
+      "date_gmt": "2026-11-20T14:00:00"
+    },
+    "status": 201,
+    "body": {
+      "id": 4141,
+      "date_gmt": "2026-11-20T14:00:00",
+      "modified_gmt": "2026-11-15T09:40:00",
+      "slug": "q4-launch-recap",
+      "status": "future",
+      "type": "post",
+      "link": "https://example.wordpress.com/?p=4141",
+      "title": {
+        "rendered": "Q4 launch recap"
+      }
+    }
+  },
+  {
+    "hand_authored": true,
+    "source": "https://developer.wordpress.org/rest-api/reference/posts/#update-a-post",
+    "method": "POST",
+    "path": "/wp/v2/sites/example.wordpress.com/posts/4140",
+    "request_body": {
+      "status": "publish"
+    },
+    "body": {
+      "id": 4140,
+      "date_gmt": "2026-11-15T09:45:00",
+      "modified_gmt": "2026-11-15T09:40:00",
+      "slug": "q4-launch-recap",
+      "status": "publish",
+      "type": "post",
+      "link": "https://example.wordpress.com/?p=4140",
+      "title": {
+        "rendered": "Q4 launch recap"
+      }
+    }
+  },
+  {
+    "hand_authored": true,
+    "source": "https://developers.webflow.com/data/reference/cms/collection-items/staged-items/publish-item",
+    "method": "POST",
+    "path": "/v2/collections/6501f2b8a8d6c1e5d0a1b2c3/items/publish",
+    "status": 202,
+    "body": {
+      "publishedItemIds": [
+        "6501f3c0b9e7d2f6e1b2c3d6"
+      ],
+      "errors": []
+    }
+  },
+  {
+    "hand_authored": true,
+    "source": "https://docs.x.com/x-api/posts/create-post",
+    "method": "POST",
+    "path": "/2/tweets",
+    "status": 201,
+    "body": {
+      "data": {
+        "id": "1857000000000000001",
+        "text": "Agent Harbor 0.7 is out.",
+        "edit_history_tweet_ids": [
+          "1857000000000000001"
+        ]
+      }
+    }
+  },
+  {
+    "hand_authored": true,
+    "source": "https://learn.microsoft.com/en-us/linkedin/marketing/community-management/shares/posts-api",
+    "method": "POST",
+    "path": "/rest/posts",
+    "status": 201,
+    "headers": [
+      [
+        "x-restli-id",
+        "urn:li:share:7263000000000000000"
+      ]
+    ],
+    "body": null
+  }
+]

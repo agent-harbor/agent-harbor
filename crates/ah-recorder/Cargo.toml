@@ -10,6 +10,11 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
+[features]
+# `resource_sampler::test_support`: which samplers this process started, for
+# the recorder tests in `ah-tui` that check one ran (or did not).
+test-support = []
+
 [[bin]]
 name = "inspect_ahr"
 path = "../../tests/tools/inspect_ahr.rs"
@@ -97,7 +102,13 @@ tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# The session resource sampler (`src/resource_sampler.rs`) reads each
+# process's CPU time with `ah-proc-inspect`'s `/proc/<pid>/stat` parser and its
+# file bytes with the anti-halting progress sampler's `IoSampler` and
+# `TmpfsWriteTracker`, rather than a sampler of its own.
+ah-hang-diag = { workspace = true }
 ah-proc-contain = { workspace = true }
+ah-proc-inspect = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 ah-proc-contain = { workspace = true }

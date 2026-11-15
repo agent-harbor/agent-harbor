@@ -95,6 +95,112 @@ impl TrafficCounters {
     }
 }
 
+/// What the proxy counts of the new bindings it makes (`MAS-AREQ7`,
+/// `specs/Credentials-Management.md` § Expiry-weighted ordering, the
+/// requirement's "Observation"): one count per account, decision reason,
+/// days-to-reset bucket and whether the weekly reset ordering decided it. The
+/// capture-session answer's `selection_reason` is not otherwise exported.
+///
+/// The key set is bounded: the accounts the proxy serves times the eight
+/// decision reasons, the five buckets and two flags.
+#[derive(Debug, Default)]
+pub struct BindingCounters {
+    counts: std::sync::Mutex<std::collections::BTreeMap<BindingKey, u64>>,
+}
+
+/// One series of [`BindingCounters`]: the labels of the exported metric.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct BindingKey {
+    agent: String,
+    account: String,
+    reason: &'static str,
+    days_to_reset: &'static str,
+    reset_ordering_decided: bool,
+}
+
+impl BindingCounters {
+    /// Count one new binding of `account` of `agent` made as `decision` says.
+    /// The bucket is that of the account's **weekly** window
+    /// ([`BindingDecision::days_to_reset_bucket`]).
+    pub fn record(&self, agent: &str, account: &str, decision: &super::selection::BindingDecision) {
+        let key = BindingKey {
+            agent: agent.to_string(),
+            account: account.to_string(),
+            reason: decision.reason.as_str(),
+            days_to_reset: decision.days_to_reset_bucket(),
+            reset_ordering_decided: decision.reset_ordering_decided,
+        };
+        let mut counts = self.counts.lock().unwrap_or_else(|poison| poison.into_inner());
+        let count = counts.entry(key).or_insert(0);
+        *count = count.saturating_add(1);
+    }
+
+    /// The counts now, in label order.
+    pub fn snapshot(&self) -> Vec<BindingCount> {
+        let counts = self.counts.lock().unwrap_or_else(|poison| poison.into_inner());
+        counts
+            .iter()
+            .map(|(key, count)| BindingCount {
+                agent: key.agent.clone(),
+                account: key.account.clone(),
+                reason: key.reason.to_string(),
+                days_to_reset: key.days_to_reset.to_string(),
+                reset_ordering_decided: key.reset_ordering_decided,
+                count: *count,
+            })
+            .collect()
+    }
+}
+
+/// The new bindings of one account for one decision reason and days-to-reset
+/// bucket ([`BindingCounters`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BindingCount {
+    /// The account's agent (`cli_arg` spelling).
+    pub agent: String,
+    /// The account's name: the existing account label.
+    pub account: String,
+    /// The decision reason, the `selection_reason` spelling (`policy`,
+    /// `load_fallback`, `only_account`, …).
+    pub reason: String,
+    /// The bucket of the account's weekly reset when it was bound
+    /// ([`ah_account_limits::DAYS_TO_RESET_BUCKETS`]).
+    pub days_to_reset: String,
+    /// Whether the weekly reset ordering decided the binding.
+    pub reset_ordering_decided: bool,
+    /// New bindings since the start.
+    pub count: u64,
+}
+
+/// Render the binding counts as the `account_bindings_total` family (shared by
+/// [`render_metrics`] and the tests that render them alone). Labels: the
+/// existing `agent` and `account`, the decision `reason`, the `days_to_reset`
+/// bucket and `reset_ordering_decided`: no other account detail.
+pub fn render_bindings(text: &mut PrometheusText, bindings: &[BindingCount]) {
+    text.family(
+        "account_bindings_total",
+        MetricKind::Counter,
+        "New capture-session bindings since the proxy started, by decision reason, the days \
+         to the account's weekly reset (0-1, 1-2, 2-4, 4-7, unknown) and whether the weekly \
+         reset ordering decided the binding.",
+        bindings.iter().map(|binding| {
+            (
+                vec![
+                    ("agent", binding.agent.clone()),
+                    ("account", binding.account.clone()),
+                    ("reason", binding.reason.clone()),
+                    ("days_to_reset", binding.days_to_reset.clone()),
+                    (
+                        "reset_ordering_decided",
+                        binding.reset_ordering_decided.to_string(),
+                    ),
+                ],
+                binding.count as f64,
+            )
+        }),
+    );
+}
+
 /// The traffic counters ([`TrafficCounters`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct TrafficStatus {
@@ -131,6 +237,12 @@ pub struct RemoteStatus {
     pub sessions: SessionsStatus,
     /// Every account the proxy holds state about, sorted by agent and name.
     pub accounts: Vec<AccountStatus>,
+    /// New bindings by decision reason and the days to the account's weekly
+    /// reset ([`BindingCounters`], `MAS-AREQ7`); only the series counted at
+    /// least once. Metrics only: it is skipped in the JSON status document,
+    /// whose payload EWS5 leaves unchanged (the operator's no-wire-change rule).
+    #[serde(skip)]
+    pub bindings: Vec<BindingCount>,
     /// Runtime switching.
     pub switching: SwitchingStatus,
     /// The limit reporter's buffer, when the proxy reports to a server.
@@ -531,6 +643,7 @@ impl RemoteStatus {
                 attached_shims,
             },
             accounts: by_id.into_values().collect(),
+            bindings: accounts.bindings.snapshot(),
             switching: SwitchingStatus {
                 attached_shims,
                 not_adopted,
@@ -767,6 +880,7 @@ pub fn render_metrics(status: &RemoteStatus) -> String {
         }),
     );
 
+    render_bindings(&mut text, &status.bindings);
     text.single(
         "capture_sessions_active",
         MetricKind::Gauge,
@@ -952,6 +1066,14 @@ mod tests {
                 open_connections: 3,
                 attached_shims: 0,
             },
+            bindings: vec![BindingCount {
+                agent: "claude".to_string(),
+                account: "work".to_string(),
+                reason: "policy".to_string(),
+                days_to_reset: "0-1".to_string(),
+                reset_ordering_decided: true,
+                count: 4,
+            }],
             accounts: vec![
                 AccountStatus {
                     agent: "claude".to_string(),
@@ -1106,6 +1228,7 @@ mod tests {
             "ah_llm_proxy_account_limited{agent=\"claude\",account=\"work\"} 1",
             "ah_llm_proxy_account_window_utilization_ratio{agent=\"claude\",account=\"work\",window=\"rolling_5h\",scope=\"\"} 0.8",
             "ah_llm_proxy_account_window_reset_timestamp_seconds{agent=\"claude\",account=\"work\",window=\"rolling_5h\",scope=\"\"} 1900000000.5",
+            "ah_llm_proxy_account_bindings_total{agent=\"claude\",account=\"work\",reason=\"policy\",days_to_reset=\"0-1\",reset_ordering_decided=\"true\"} 4",
             "ah_llm_proxy_capture_sessions_active 2",
             "ah_llm_proxy_account_live_sessions{agent=\"claude\",account=\"work\"} 2",
             "ah_llm_proxy_live_tokens_active 1",

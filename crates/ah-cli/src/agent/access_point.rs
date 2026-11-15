@@ -4337,6 +4337,38 @@ pub struct LiveSvid {
     pub session: Option<ah_local_db::SvidSessionScope>,
 }
 
+/// When the organization of the SVID with serial `serial_hex` enrolled the
+/// executor it names: the first SVID that organization issued to that
+/// executor id ([`ah_local_db::IssuedSvidStore::first_issued_at_for_tenant_and_vm`]).
+/// A rotation or renewal adds a later row, so a machine that reconnects keeps
+/// its first instant. `None` when the issuance store does not hold the serial
+/// (a workstation gateway admits such an executor under its local tenant) or
+/// cannot be read: an unknown enrollment verifies no compute order.
+async fn executor_enrolled_at(
+    database: &Database,
+    serial_hex: &str,
+) -> Option<chrono::DateTime<Utc>> {
+    let store = ah_local_db::IssuedSvidStore::new(database.pool());
+    let presented = match store.get_by_serial(serial_hex).await {
+        Ok(Some(row)) => row,
+        Ok(None) => return None,
+        Err(error) => {
+            debug!(serial = %serial_hex, error = %error, "the SVID issuance store could not be read for the enrollment instant");
+            return None;
+        }
+    };
+    match store
+        .first_issued_at_for_tenant_and_vm(&presented.tenant, &presented.vm_id)
+        .await
+    {
+        Ok(first) => first.and_then(|seconds| chrono::DateTime::<Utc>::from_timestamp(seconds, 0)),
+        Err(error) => {
+            debug!(serial = %serial_hex, error = %error, "the first SVID issuance could not be read");
+            None
+        }
+    }
+}
+
 /// Check the SVID a connection presents (or, after a renewal, answers for)
 /// against the issuance store, and resolve the organization it authorizes.
 ///
@@ -5147,6 +5179,25 @@ pub async fn handle_executor_connection(
         org_id = %authoritative_tenant_id,
         "the gateway accepted an executor connection"
     );
+
+    // A machine a compute order bought may have enrolled: record it on the
+    // approved order it matches (AQ8, FBAL-AREQ9). The facts are what its
+    // verified connection reported, and its enrollment instant is the first
+    // SVID its organization issued it (the issuance store, never the Hello),
+    // so a machine enrolled before an order's approval, or one that merely
+    // reconnects, verifies nothing. The check never affects the connection.
+    if let Some(db) = database.as_deref() {
+        let enrolled_at = executor_enrolled_at(db, &cert_identity.serial_hex).await;
+        let facts = ah_rest_server::compute_orders::ExecutorFacts::from_hello(
+            &executor_id,
+            &hello_data.labels,
+            &hello_data.resources,
+            &hello_data.features,
+            enrolled_at,
+        );
+        ah_rest_server::compute_orders::report_enrollment(db, &authoritative_tenant_id, &facts)
+            .await;
+    }
 
     // And make it placeable. Fleet assignment resolves
     // `fleet.required_hosts` against the REST host registry, so an executor

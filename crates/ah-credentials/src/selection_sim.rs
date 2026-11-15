@@ -1,0 +1,1788 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! A minimal deterministic closed-loop simulator of account selection: the
+//! subset of layer L-b of `specs/Account-Selection-Test-Strategy.md`
+//! (`#sel-layers`) that milestone EWS6 needs to run experiment `X14`
+//! (`specs/Credentials-Management.md` § Expiry-weighted ordering) and the
+//! property runs of `SEL-P-S31` and `SEL-P-L22`. It is test support
+//! (feature `test-support`), not product code, and it is not the planned
+//! `selection-sim` crate: it has no oracle faults, no estimator, no planner
+//! and no offline reference.
+//!
+//! # What it does
+//!
+//! A [`Trace`] is a fleet of accounts of one agent ([`SimAccount`]: weekly
+//! resets, the share of the weekly and 5-hour windows one live session
+//! spends per hour, presence, status, back-off, limit-book holds and tier)
+//! and a workload of
+//! sessions ([`SimSession`]: arrival and departure). [`simulate`] advances a
+//! virtual clock in steps of [`Trace::step_seconds`]; nothing reads the
+//! system clock. At every step, in this order:
+//!
+//! 1. weekly windows whose reset has come reset to 0 used (the reset times
+//!    are the account's, recorded or generated), and 5-hour windows whose
+//!    5 hours are over close;
+//! 2. sessions whose departure has come end;
+//! 3. the selector's view of each account's windows is refreshed
+//!    ([`Telemetry`]);
+//! 4. arriving sessions are bound, one at a time in session order, by
+//!    [`place`]: the **real** selection library (`select_assignments_with_tiers`,
+//!    then `rank_load_fallback`) composed the way the proxy host composes
+//!    steps 4 and 5 of `specs/Remote-LLM-Proxy-Account-Selection.md` § Which
+//!    account a session gets (`crates/llm-api-proxy/src/remote/selection.rs`,
+//!    `rank_candidates`), with the shipped hard exclusions and the cap of
+//!    [`crate::PolicyWeights::max_concurrent_per_account`];
+//! 5. every live session on an account that is not at a limit spends its
+//!    account's per-session share of the weekly window and, where the
+//!    account has one, of the 5-hour window, which opens at the first spend
+//!    after the previous one closed and closes 5 hours later (the Claude
+//!    5-hour window); a window that reaches its limit holds the account
+//!    (the proxy's limit book after a 429) until it resets, as does a hold
+//!    of [`SimAccount::holds`] that the readings do not show;
+//! 6. the sessions of an account that is held are re-bound by the runtime
+//!    switch (alternates only: never the current account, never a held one)
+//!    while an alternate exists; otherwise they stall and spend nothing. The
+//!    sessions of an account that leaves the fleet are re-bound the same
+//!    way, at the start of the step, and its open weekly window ends with
+//!    what it spent;
+//! 7. the measures sample the step.
+//!
+//! The selector sees only the [`crate::AccountCandidate`]s built from the
+//! simulated state (the proxy host's limit book), never the trace itself. A
+//! [`SimObserver`] sees every decision, which is how the property runs and
+//! the site-parity check inspect it.
+//!
+//! # Inputs
+//!
+//! [`Trace::from_recording`] infers a trace from the recorded proxy series
+//! ([`crate::replay::Recording`], milestone EWS2); its documentation states
+//! every modelling assumption. [`generate_trace`] draws a synthetic trace
+//! from a seed for the property runs: one seed, and one stream per random
+//! process derived from `(seed, process name)` with [`SplitMix64`], so a
+//! failing seed replays bit for bit.
+//!
+//! # Measures
+//!
+//! [`SimOutcome`] carries the counts of measures (a) to (d) of `MAS-AREQ7`
+//! under [`MeasureDefinition`], and the window ends `FM-23` sums.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use chrono::{DateTime, Utc};
+
+use crate::account_limits::AccountLimits;
+use crate::replay::{
+    CompletedWindow, FIVE_HOUR_WINDOW, LimitReading, LoadBucket, Metric, RESET_TOLERANCE_SECONDS,
+    Recording, WEEKLY_WINDOW,
+};
+use crate::rotation::RotationState;
+use crate::selection::{
+    AccountCandidate, LoadFallbackDecider, PolicyWeights, rank_load_fallback,
+    select_assignments_with_tiers,
+};
+use crate::types::{Account, AccountStatus, AgentSoftware, RateLimitInfo};
+
+/// The length of the weekly window, seconds.
+pub const WEEK_SECONDS: f64 = 7.0 * 86_400.0;
+/// The length of the Claude 5-hour window, seconds.
+pub const FIVE_HOURS_SECONDS: f64 = 5.0 * 3_600.0;
+const DAY: f64 = 86_400.0;
+
+/// Why a trace cannot be built.
+#[derive(Debug, thiserror::Error)]
+pub enum SimError {
+    #[error("the recording holds no sample")]
+    EmptyRecording,
+    #[error("the recording holds no account of the agent {0}")]
+    NoAccounts(String),
+}
+
+// ============================================================================
+// Randomness
+// ============================================================================
+
+/// SplitMix64 (<https://prng.di.unimi.it/splitmix64.c>): a counter-based
+/// generator, the seeding generator the test strategy names. One stream per
+/// random process ([`SplitMix64::stream`]), so adding a process never
+/// perturbs another stream. The strategy seeds ChaCha8 from it; this
+/// simulator draws from SplitMix64 directly, which is enough for test
+/// traces and needs no dependency.
+#[derive(Debug, Clone)]
+pub struct SplitMix64 {
+    state: u64,
+}
+
+impl SplitMix64 {
+    /// A generator seeded with `seed`.
+    pub fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    /// The stream of the random process `process` of run `seed`: the seed
+    /// mixed with the FNV-1a hash of the process name
+    /// (<http://www.isthe.com/chongo/tech/comp/fnv/>).
+    pub fn stream(seed: u64, process: &str) -> Self {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in process.bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        let mut stream = Self::new(seed ^ hash);
+        stream.next_u64();
+        stream
+    }
+
+    /// The next 64 random bits.
+    pub fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    /// Uniform in `[0, 1)`, 53 bits.
+    pub fn next_f64(&mut self) -> f64 {
+        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    /// Uniform in `[low, high)`.
+    pub fn uniform(&mut self, low: f64, high: f64) -> f64 {
+        low + (high - low) * self.next_f64()
+    }
+
+    /// True with probability `p`.
+    pub fn chance(&mut self, p: f64) -> bool {
+        self.next_f64() < p
+    }
+
+    /// Uniform in `0..n` (`0` when `n` is 0).
+    pub fn below(&mut self, n: u64) -> u64 {
+        if n == 0 { 0 } else { self.next_u64() % n }
+    }
+
+    /// Exponentially distributed with mean `mean`.
+    pub fn exponential(&mut self, mean: f64) -> f64 {
+        -mean * (1.0 - self.next_f64()).ln()
+    }
+
+    /// Poisson distributed with mean `mean` (Knuth's method; small means).
+    pub fn poisson(&mut self, mean: f64) -> u32 {
+        let limit = (-mean).exp();
+        let mut product = self.next_f64();
+        let mut count = 0;
+        while product > limit && count < 10_000 {
+            product *= self.next_f64();
+            count += 1;
+        }
+        count
+    }
+}
+
+// ============================================================================
+// Traces
+// ============================================================================
+
+/// The weekly window of a simulated account.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WeeklyModel {
+    /// Every weekly reset of the account, Unix seconds, ascending, covering
+    /// the trace.
+    pub resets: Vec<f64>,
+    /// The used share when the account joins the trace.
+    pub initial_used: f64,
+    /// The share of the weekly window one live session spends per hour.
+    pub burn_per_session_hour: f64,
+    /// Whether the selector receives a weekly reading. `false` models an
+    /// account that reports none (`MAS-INV4`): its window still binds it.
+    pub reported: bool,
+}
+
+/// The 5-hour window of a simulated account. An account without one has no
+/// 5-hour limit: none is invented (AL48-SEL) and the selector receives no
+/// 5-hour reading.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FiveHourModel {
+    /// The share of the 5-hour window one live session spends per hour.
+    pub burn_per_session_hour: f64,
+    /// A window open when the account joins: `(used share, closes at)`.
+    pub initial: Option<(f64, f64)>,
+}
+
+/// One account of a trace.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SimAccount {
+    pub name: String,
+    /// The registry status; the proxy considers only `Active` accounts.
+    pub status: AccountStatus,
+    /// The preference tier (lower is preferred), as the proxy host derives
+    /// it (policy tier, then its configured default account).
+    pub tier: usize,
+    /// The account is in the fleet from `present_from` to `present_until`
+    /// (sample times, inclusive).
+    pub present_from: i64,
+    pub present_until: i64,
+    pub weekly: Option<WeeklyModel>,
+    pub five_hour: Option<FiveHourModel>,
+    /// Intervals `[from, until)` in which the health probe backs the account
+    /// off (`next_verify_after` is `until`): a hard exclusion of the scored
+    /// selection.
+    pub backoff: Vec<(i64, i64)>,
+    /// Intervals `[from, until)` in which the proxy's limit book holds the
+    /// account for a reason its weekly and 5-hour readings do not show (a
+    /// 429 from another window, a credential fault): it is held, and its
+    /// readings still show room.
+    pub holds: Vec<(i64, i64)>,
+}
+
+/// One session of a trace.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SimSession {
+    pub id: u64,
+    /// When it asks for an account, Unix seconds.
+    pub arrival: i64,
+    /// When it ends, Unix seconds (after `arrival`).
+    pub departure: i64,
+    /// A session already live when the trace starts, on this account (an
+    /// index into [`Trace::accounts`]): bound without a decision.
+    pub initial_account: Option<usize>,
+}
+
+/// A fleet and its workload.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Trace {
+    pub step_seconds: i64,
+    /// The first and last step, Unix seconds.
+    pub start: i64,
+    pub end: i64,
+    pub accounts: Vec<SimAccount>,
+    /// Sessions in arrival order.
+    pub sessions: Vec<SimSession>,
+}
+
+/// How [`Trace::from_recording`] reads a recording.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordedTraceOptions {
+    /// The account agent whose fleet is replayed: `claude`. The other agents'
+    /// accounts are selected independently and have no usable weekly series
+    /// in the recording (EWS2).
+    pub agent: String,
+    /// Two consecutive readings further apart than this many steps are not a
+    /// spending interval (a gap in the recording).
+    pub max_pair_gap_steps: i64,
+    /// A burn rate is estimated only from at least this many session-hours;
+    /// otherwise the fleet median is used.
+    pub min_session_hours: f64,
+}
+
+impl Default for RecordedTraceOptions {
+    fn default() -> Self {
+        Self {
+            agent: "claude".to_string(),
+            max_pair_gap_steps: 3,
+            min_session_hours: 1.0,
+        }
+    }
+}
+
+/// What [`Trace::from_recording`] inferred for one account.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordedAccountFit {
+    pub account: String,
+    /// Weekly share per live session-hour, when estimable.
+    pub weekly_rate: Option<f64>,
+    /// The session-hours behind it, and the positive increments of the
+    /// used share over them.
+    pub weekly_session_hours: f64,
+    pub weekly_increments: f64,
+    /// 5-hour share per live session-hour; `None` means no 5-hour window is
+    /// modelled.
+    pub five_hour_rate: Option<f64>,
+    pub five_hour_session_hours: f64,
+}
+
+/// A trace inferred from a recording, with what was inferred.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordedTrace {
+    pub trace: Trace,
+    pub fits: Vec<RecordedAccountFit>,
+    /// The weekly rate given to an account without an estimate.
+    pub median_weekly_rate: f64,
+    /// Sessions that arrive after the start (each is one binding).
+    pub arrivals: usize,
+    /// Sessions live at the start (bound as recorded, no decision).
+    pub initial_sessions: usize,
+}
+
+/// One spending estimate: positive increments of the used share over the
+/// live session-hours of the intervals they were measured on.
+#[derive(Debug, Default, Clone, Copy)]
+struct BurnEstimate {
+    increments: f64,
+    session_hours: f64,
+}
+
+impl BurnEstimate {
+    fn rate(self, min_session_hours: f64) -> Option<f64> {
+        (self.session_hours >= min_session_hours && self.increments > 0.0)
+            .then(|| self.increments / self.session_hours)
+    }
+}
+
+fn estimate_burn(
+    readings: &[LimitReading],
+    live: Option<&BTreeMap<i64, u32>>,
+    limited: impl Fn(i64) -> bool,
+    max_gap_seconds: i64,
+) -> BurnEstimate {
+    let current: Vec<(i64, f64, f64)> = readings
+        .iter()
+        .filter(|reading| reading.is_current())
+        .filter_map(|reading| Some((reading.at, reading.utilization?, reading.reset_at?)))
+        .collect();
+    let mut estimate = BurnEstimate::default();
+    for pair in current.windows(2) {
+        let ((t0, u0, r0), (t1, u1, r1)) = (pair[0], pair[1]);
+        // Not one spending interval: a gap, another window, or an account
+        // held at a limit (its sessions stall and spend nothing).
+        if t1 - t0 > max_gap_seconds || (r1 - r0).abs() > RESET_TOLERANCE_SECONDS || limited(t0) {
+            continue;
+        }
+        estimate.increments += (u1 - u0).max(0.0);
+        let sessions = live.and_then(|samples| samples.get(&t0)).copied().unwrap_or(0);
+        estimate.session_hours += f64::from(sessions) * (t1 - t0) as f64 / 3600.0;
+    }
+    estimate
+}
+
+fn median(values: &mut [f64]) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_by(f64::total_cmp);
+    let middle = values.len() / 2;
+    Some(if values.len().is_multiple_of(2) {
+        (values[middle - 1] + values[middle]) / 2.0
+    } else {
+        values[middle]
+    })
+}
+
+impl Trace {
+    /// Infers a trace from a recording of the proxy's series.
+    ///
+    /// **Modelling assumptions** (each is a choice of this replay, stated so
+    /// the backtest can be judged by it):
+    ///
+    /// * **Fleet.** The accounts of `options.agent` that have a `limited`,
+    ///   `healthy` or window series. An account is in the fleet from its
+    ///   first to its last sample of any series. All are `Active` and tier 0
+    ///   (the fleet configures no default account, `MAS-AREQ7`). The
+    ///   recording has no unhealthy sample, so no back-off is modelled.
+    /// * **Weekly resets** are the recorded ones (the window instances of
+    ///   [`Recording::windows`]), extended by whole weeks before and after.
+    ///   The used share when the account joins is its first current weekly
+    ///   reading; after that it is simulated. An account with no weekly
+    ///   window instance has no weekly model.
+    /// * **Spending.** Every live session of an account spends the same
+    ///   share of its windows per hour: the account's recorded positive
+    ///   increments of the used share, over the recorded live session-hours
+    ///   of the same intervals (consecutive current readings at most
+    ///   `max_pair_gap_steps` apart, of one window instance, not while the
+    ///   account was held). All recorded spending is attributed to the
+    ///   proxy's sessions, so spending outside the proxy is folded into the
+    ///   rate. A session's rate depends on the account it is on (the plan's
+    ///   size), not on the session. Below `min_session_hours` of evidence
+    ///   the weekly rate is the fleet median.
+    /// * **5-hour window.** An account whose `rolling_5h` series yields a
+    ///   rate has a 5-hour window, opened by the first spend after the
+    ///   previous one closed and closed 5 hours later; one open when the
+    ///   account joins starts from that reading. An account with no rate
+    ///   (no series, or never seen spending in it) has no 5-hour limit
+    ///   modelled and the selector receives no 5-hour reading for it.
+    /// * **Demand.** The recorded live-session gauge, summed over session
+    ///   agents, is the workload: a rise of an account's count by `k` at a
+    ///   sample is `k` arrivals, a fall by `k` ends its `k` oldest sessions
+    ///   (first in, first out). A step with no sample of any series (the
+    ///   proxy host was down) changes nothing. The sessions live at the
+    ///   start stay on their recorded account. Arrival and departure times,
+    ///   not accounts, carry over to the simulation: the simulated selection
+    ///   binds every arrival again. The gauge counts a session as live
+    ///   while it was used in the last 30 minutes, so these are the
+    ///   sessions the selector counts as load.
+    pub fn from_recording(
+        recording: &Recording,
+        options: &RecordedTraceOptions,
+    ) -> Result<RecordedTrace, SimError> {
+        let (start, end) = recording.time_range().ok_or(SimError::EmptyRecording)?;
+        let step = recording.step_seconds();
+        let agent = options.agent.as_str();
+
+        let mut sampled: BTreeSet<i64> = BTreeSet::new();
+        let mut presence: BTreeMap<String, (i64, i64)> = BTreeMap::new();
+        let mut live: BTreeMap<String, BTreeMap<i64, u32>> = BTreeMap::new();
+        let mut fleet: BTreeSet<String> = BTreeSet::new();
+        for (key, samples) in recording.series() {
+            let (Some(first), Some(last)) = (samples.keys().next(), samples.keys().next_back())
+            else {
+                continue;
+            };
+            sampled.extend(samples.keys().copied());
+            let span = presence.entry(key.account.clone()).or_insert((*first, *last));
+            span.0 = span.0.min(*first);
+            span.1 = span.1.max(*last);
+            match key.metric {
+                Metric::LiveSessions => {
+                    let counts = live.entry(key.account.clone()).or_default();
+                    for (at, value) in samples {
+                        *counts.entry(*at).or_insert(0) += value.max(0.0).round() as u32;
+                    }
+                }
+                Metric::Limited
+                | Metric::Healthy
+                | Metric::WindowUtilizationRatio
+                | Metric::WindowResetTimestampSeconds
+                    if key.agent == agent =>
+                {
+                    fleet.insert(key.account.clone());
+                }
+                _ => {}
+            }
+        }
+        if fleet.is_empty() {
+            return Err(SimError::NoAccounts(options.agent.clone()));
+        }
+
+        let max_gap = options.max_pair_gap_steps.max(1) * step;
+        let mut fits = Vec::new();
+        let mut weekly_estimates = Vec::new();
+        for account in &fleet {
+            let limited = |at: i64| recording.limited_at(account, agent, at).unwrap_or(false);
+            let weekly = estimate_burn(
+                &recording.window_readings(account, agent, WEEKLY_WINDOW, ""),
+                live.get(account),
+                limited,
+                max_gap,
+            );
+            let five_hour = estimate_burn(
+                &recording.window_readings(account, agent, FIVE_HOUR_WINDOW, ""),
+                live.get(account),
+                limited,
+                max_gap,
+            );
+            weekly_estimates.push(weekly);
+            fits.push(RecordedAccountFit {
+                account: account.clone(),
+                weekly_rate: weekly.rate(options.min_session_hours),
+                weekly_session_hours: weekly.session_hours,
+                weekly_increments: weekly.increments,
+                five_hour_rate: five_hour.rate(options.min_session_hours),
+                five_hour_session_hours: five_hour.session_hours,
+            });
+        }
+        let mut rates: Vec<f64> = fits.iter().filter_map(|fit| fit.weekly_rate).collect();
+        let median_weekly_rate = median(&mut rates).unwrap_or(0.0);
+
+        let mut accounts = Vec::new();
+        for (account, fit) in fleet.iter().zip(&fits) {
+            let (present_from, present_until) =
+                presence.get(account).copied().unwrap_or((start, end));
+            let instances = recording.windows(account, agent, WEEKLY_WINDOW, "");
+            let weekly = instances.first().map(|first| {
+                let mut resets: Vec<f64> = instances.iter().map(|w| w.reset_at).collect();
+                let mut earlier = first.reset_at - WEEK_SECONDS;
+                while earlier > start as f64 - WEEK_SECONDS {
+                    resets.insert(0, earlier);
+                    earlier -= WEEK_SECONDS;
+                }
+                let mut later = resets.last().copied().unwrap_or(first.reset_at) + WEEK_SECONDS;
+                while later < end as f64 + 2.0 * WEEK_SECONDS {
+                    resets.push(later);
+                    later += WEEK_SECONDS;
+                }
+                let initial_used = recording
+                    .window_readings(account, agent, WEEKLY_WINDOW, "")
+                    .into_iter()
+                    .filter(|reading| reading.is_current() && reading.at >= present_from)
+                    .find_map(|reading| reading.utilization)
+                    .unwrap_or(0.0);
+                WeeklyModel {
+                    resets,
+                    initial_used: initial_used.clamp(0.0, 1.0),
+                    burn_per_session_hour: fit.weekly_rate.unwrap_or(median_weekly_rate),
+                    reported: true,
+                }
+            });
+            let five_hour = fit.five_hour_rate.map(|rate| FiveHourModel {
+                burn_per_session_hour: rate,
+                initial: recording
+                    .window_readings(account, agent, FIVE_HOUR_WINDOW, "")
+                    .into_iter()
+                    .find(|reading| {
+                        reading.is_current()
+                            && reading.utilization.is_some()
+                            && reading.at >= present_from
+                            && reading.at <= present_from + step
+                    })
+                    .and_then(|reading| {
+                        Some((reading.utilization?.clamp(0.0, 1.0), reading.reset_at?))
+                    }),
+            });
+            accounts.push(SimAccount {
+                name: account.clone(),
+                status: AccountStatus::Active,
+                tier: 0,
+                present_from,
+                present_until,
+                weekly,
+                five_hour,
+                backoff: Vec::new(),
+                holds: Vec::new(),
+            });
+        }
+
+        // Sessions: first in, first out per account.
+        let mut sessions: Vec<SimSession> = Vec::new();
+        let mut initial_sessions = 0;
+        for (index, account) in fleet.iter().enumerate() {
+            let counts = live.get(account);
+            let mut queue: VecDeque<usize> = VecDeque::new();
+            let mut previous: u32 = 0;
+            for at in &sampled {
+                let now = counts.and_then(|c| c.get(at)).copied().unwrap_or(0);
+                if *at == start {
+                    for _ in 0..now {
+                        queue.push_back(sessions.len());
+                        sessions.push(SimSession {
+                            id: 0,
+                            arrival: start,
+                            departure: i64::MAX,
+                            initial_account: Some(index),
+                        });
+                        initial_sessions += 1;
+                    }
+                } else if now > previous {
+                    for _ in previous..now {
+                        queue.push_back(sessions.len());
+                        sessions.push(SimSession {
+                            id: 0,
+                            arrival: *at,
+                            departure: i64::MAX,
+                            initial_account: None,
+                        });
+                    }
+                } else {
+                    for _ in now..previous {
+                        if let Some(ended) = queue.pop_front() {
+                            sessions[ended].departure = *at;
+                        }
+                    }
+                }
+                previous = now;
+            }
+            for open in queue {
+                sessions[open].departure = end + step;
+            }
+        }
+        sessions.sort_by_key(|session| (session.arrival, session.initial_account.is_none()));
+        for (id, session) in sessions.iter_mut().enumerate() {
+            session.id = id as u64;
+        }
+        let arrivals = sessions.len() - initial_sessions;
+        Ok(RecordedTrace {
+            trace: Trace {
+                step_seconds: step,
+                start,
+                end,
+                accounts,
+                sessions,
+            },
+            fits,
+            median_weekly_rate,
+            arrivals,
+            initial_sessions,
+        })
+    }
+}
+
+/// The ranges [`generate_trace`] draws from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GeneratorConfig {
+    pub min_accounts: usize,
+    pub max_accounts: usize,
+    /// Trace length, days.
+    pub days: f64,
+    pub step_seconds: i64,
+    /// The fleet-wide arrival rate is drawn from `[1, max)` per hour.
+    pub max_arrivals_per_hour: f64,
+    /// The mean session length is drawn from `[0.3, max)` hours.
+    pub max_mean_session_hours: f64,
+    /// Probability that an account reports no weekly reading.
+    pub p_unreported_weekly: f64,
+    /// Probability that an account has no 5-hour limit.
+    pub p_no_five_hour: f64,
+    /// Probability that an account is not `Active`.
+    pub p_inactive: f64,
+    /// Probability that an account is backed off once.
+    pub p_backoff: f64,
+    /// Probability that the limit book holds an account once for a reason
+    /// its readings do not show.
+    pub p_hold: f64,
+    /// Probability that an account joins after the start.
+    pub p_late_join: f64,
+    /// Tiers are drawn from `0..=max_tier`.
+    pub max_tier: usize,
+}
+
+impl Default for GeneratorConfig {
+    fn default() -> Self {
+        Self {
+            min_accounts: 3,
+            max_accounts: 8,
+            days: 3.0,
+            step_seconds: 300,
+            max_arrivals_per_hour: 8.0,
+            max_mean_session_hours: 2.0,
+            p_unreported_weekly: 0.15,
+            p_no_five_hour: 0.2,
+            p_inactive: 0.1,
+            p_backoff: 0.15,
+            p_hold: 0.2,
+            p_late_join: 0.1,
+            max_tier: 0,
+        }
+    }
+}
+
+/// A synthetic trace drawn from `seed`: accounts with weekly resets spread
+/// over the week, used shares from fresh to spent (some below the 2% floor
+/// of the overdue boost, some at the limit), accounts with no weekly
+/// reading, without a 5-hour limit, not active, backed off for a while,
+/// held by the limit book for a while for a reason their readings do not
+/// show, or joining late, and Poisson arrivals with exponential session
+/// lengths.
+pub fn generate_trace(seed: u64, config: &GeneratorConfig) -> Trace {
+    let mut fleet = SplitMix64::stream(seed, "fleet");
+    let mut workload = SplitMix64::stream(seed, "sessions");
+    let mut holds = SplitMix64::stream(seed, "holds");
+    let step = config.step_seconds.max(1);
+    let start: i64 = 1_800_000_000 - 1_800_000_000 % step;
+    let end = start + ((config.days * DAY) as i64 / step) * step;
+    let count = config.min_accounts
+        + fleet.below((config.max_accounts.saturating_sub(config.min_accounts) + 1) as u64)
+            as usize;
+    let mut accounts = Vec::with_capacity(count);
+    for index in 0..count {
+        let first_reset = start as f64 + fleet.uniform(0.0, WEEK_SECONDS);
+        let resets: Vec<f64> = (-1..4).map(|k| first_reset + f64::from(k) * WEEK_SECONDS).collect();
+        let initial_used = if fleet.chance(0.15) {
+            fleet.uniform(0.97, 1.0)
+        } else {
+            fleet.uniform(0.0, 0.95)
+        };
+        let weekly = WeeklyModel {
+            resets,
+            initial_used,
+            burn_per_session_hour: fleet.uniform(0.002, 0.02),
+            reported: !fleet.chance(config.p_unreported_weekly),
+        };
+        let five_hour = (!fleet.chance(config.p_no_five_hour)).then(|| FiveHourModel {
+            burn_per_session_hour: fleet.uniform(0.02, 0.15),
+            initial: fleet.chance(0.5).then(|| {
+                (
+                    fleet.uniform(0.0, 1.0),
+                    start as f64 + fleet.uniform(600.0, FIVE_HOURS_SECONDS),
+                )
+            }),
+        });
+        let status = if fleet.chance(config.p_inactive) {
+            if fleet.chance(0.5) {
+                AccountStatus::Inactive
+            } else {
+                AccountStatus::Expired
+            }
+        } else {
+            AccountStatus::Active
+        };
+        let backoff = if fleet.chance(config.p_backoff) {
+            let from = start + (fleet.uniform(0.0, config.days * DAY) as i64 / step) * step;
+            vec![(from, from + fleet.uniform(3600.0, 12.0 * 3600.0) as i64)]
+        } else {
+            Vec::new()
+        };
+        let present_from = if fleet.chance(config.p_late_join) {
+            start + (fleet.uniform(0.0, config.days * DAY / 2.0) as i64 / step) * step
+        } else {
+            start
+        };
+        accounts.push(SimAccount {
+            name: format!("acct-{:02}", index + 1),
+            status,
+            tier: fleet.below(config.max_tier as u64 + 1) as usize,
+            present_from,
+            present_until: end,
+            weekly: Some(weekly),
+            five_hour,
+            backoff,
+            holds: if holds.chance(config.p_hold) {
+                let from = start + (holds.uniform(0.0, config.days * DAY) as i64 / step) * step;
+                vec![(from, from + holds.uniform(1800.0, 6.0 * 3600.0) as i64)]
+            } else {
+                Vec::new()
+            },
+        });
+    }
+    // Names are not in reset order: shuffle them so the name and reset
+    // tie-breaks disagree as often as they agree.
+    for index in (1..accounts.len()).rev() {
+        let other = fleet.below(index as u64 + 1) as usize;
+        let (left, right) = (accounts[index].name.clone(), accounts[other].name.clone());
+        accounts[index].name = right;
+        accounts[other].name = left;
+    }
+
+    let arrivals_per_hour = workload.uniform(1.0, config.max_arrivals_per_hour.max(1.0));
+    let mean_hours = workload.uniform(0.3, config.max_mean_session_hours.max(0.3));
+    let mut sessions = Vec::new();
+    let active_at_start: Vec<usize> = accounts
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| a.present_from == start && a.status == AccountStatus::Active)
+        .map(|(i, _)| i)
+        .collect();
+    for _ in 0..workload.below(2 * count as u64) {
+        if active_at_start.is_empty() {
+            break;
+        }
+        let account = active_at_start[workload.below(active_at_start.len() as u64) as usize];
+        let length = ((workload.exponential(mean_hours) * 3600.0) as i64 / step + 1) * step;
+        sessions.push(SimSession {
+            id: 0,
+            arrival: start,
+            departure: start + length,
+            initial_account: Some(account),
+        });
+    }
+    let mut at = start + step;
+    while at <= end {
+        for _ in 0..workload.poisson(arrivals_per_hour * step as f64 / 3600.0) {
+            let length = ((workload.exponential(mean_hours) * 3600.0) as i64 / step + 1) * step;
+            sessions.push(SimSession {
+                id: 0,
+                arrival: at,
+                departure: at + length,
+                initial_account: None,
+            });
+        }
+        at += step;
+    }
+    for (id, session) in sessions.iter_mut().enumerate() {
+        session.id = id as u64;
+    }
+    Trace {
+        step_seconds: step,
+        start,
+        end,
+        accounts,
+        sessions,
+    }
+}
+
+// ============================================================================
+// Decisions
+// ============================================================================
+
+/// Why a decision is made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecisionPurpose {
+    /// A new session asks for an account (a binding).
+    Arrival,
+    /// The runtime switch of a session whose account is at a limit or left
+    /// the fleet: alternates only.
+    Rebind,
+}
+
+/// Everything one decision sees: the proxy host's inputs.
+#[derive(Debug, Clone, Copy)]
+pub struct DecisionView<'a> {
+    pub now: DateTime<Utc>,
+    pub purpose: DecisionPurpose,
+    /// The accounts in the fleet now, in name order, each with the
+    /// selector's view of its windows (`limits`; `limit_reached` set while
+    /// it is held) and its live sessions.
+    pub candidates: &'a [AccountCandidate],
+    /// Index-aligned: the account is held at a limit (the limit book).
+    pub limited: &'a [bool],
+    /// Index-aligned preference tiers.
+    pub tiers: &'a [usize],
+    /// The session's current account, never returned (a rebind).
+    pub exclude: Option<usize>,
+    pub weights: &'a PolicyWeights,
+    pub rotation: &'a RotationState,
+    pub agent: &'a AgentSoftware,
+}
+
+impl DecisionView<'_> {
+    /// A runtime switch: no load fallback onto a held account.
+    pub fn alternates_only(&self) -> bool {
+        self.purpose == DecisionPurpose::Rebind
+    }
+
+    /// The indices the proxy considers: `Active`, not excluded.
+    pub fn eligible(&self) -> Vec<usize> {
+        (0..self.candidates.len())
+            .filter(|i| self.candidates[*i].account.status == AccountStatus::Active)
+            .filter(|i| Some(*i) != self.exclude)
+            .collect()
+    }
+
+    /// The pool of the scored selection: eligible and not held, in
+    /// candidate order.
+    pub fn scored_pool(&self) -> Vec<usize> {
+        self.eligible()
+            .into_iter()
+            .filter(|i| !self.limited.get(*i).copied().unwrap_or(false))
+            .collect()
+    }
+}
+
+/// Which stage bound the session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlacementKind {
+    /// Step 4: the scored selection.
+    Scored,
+    /// Step 5: the load fallback, with the key that put the account first.
+    LoadFallback(LoadFallbackDecider),
+}
+
+/// The account a decision binds: an index into [`DecisionView::candidates`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Placement {
+    pub account: usize,
+    pub kind: PlacementKind,
+}
+
+/// The account the proxy host binds (the first of its candidate order with
+/// no named account, affinity or hint): the scored selection
+/// (`select_assignments_with_tiers`) over the eligible accounts the limit
+/// book does not hold, else the first of the load fallback
+/// (`rank_load_fallback`) over every eligible account, a held one only when
+/// the decision is not a runtime switch. `None` when no account is eligible.
+pub fn place(view: &DecisionView<'_>) -> Option<Placement> {
+    let pool = view.scored_pool();
+    let subset = |indices: &[usize]| -> (Vec<AccountCandidate>, Vec<usize>) {
+        (
+            indices.iter().map(|i| view.candidates[*i].clone()).collect(),
+            indices.iter().map(|i| view.tiers.get(*i).copied().unwrap_or(0)).collect(),
+        )
+    };
+    let (pool_candidates, pool_tiers) = subset(&pool);
+    if let Some(first) = select_assignments_with_tiers(
+        &pool_candidates,
+        1,
+        view.weights,
+        view.rotation,
+        view.agent,
+        view.now,
+        &pool_tiers,
+    )
+    .into_iter()
+    .next()
+    {
+        let position = pool_candidates
+            .iter()
+            .position(|candidate| candidate.account.name == first.account_name)?;
+        return Some(Placement {
+            account: pool[position],
+            kind: PlacementKind::Scored,
+        });
+    }
+    let eligible = view.eligible();
+    let (rest, rest_tiers) = subset(&eligible);
+    let flags: Vec<bool> = eligible
+        .iter()
+        .map(|i| view.limited.get(*i).copied().unwrap_or(false))
+        .collect();
+    rank_load_fallback(&rest, &flags, &rest_tiers, view.weights)
+        .into_iter()
+        .find(|(index, _)| !(view.alternates_only() && flags[*index]))
+        .map(|(index, decider)| Placement {
+            account: eligible[index],
+            kind: PlacementKind::LoadFallback(decider),
+        })
+}
+
+/// Sees every decision of a run.
+pub trait SimObserver {
+    fn on_decision(&mut self, view: &DecisionView<'_>, placement: Option<&Placement>);
+}
+
+/// Observes nothing.
+impl SimObserver for () {
+    fn on_decision(&mut self, _view: &DecisionView<'_>, _placement: Option<&Placement>) {}
+}
+
+// ============================================================================
+// Configuration and measures
+// ============================================================================
+
+/// How the selector's view follows the simulated windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Telemetry {
+    /// The view is the simulated state at every step (the proxy reads the
+    /// limit headers of every response).
+    Fresh,
+    /// The view of an account is refreshed only in a step after it served a
+    /// session or when it reaches a limit; an idle account keeps its last
+    /// reading, past its reset too (the lagging end-of-window readings of
+    /// EWS2).
+    UntilUsed,
+}
+
+/// The definitions of the `MAS-AREQ7` measures as the simulator counts
+/// them (`specs/Credentials-Management.md#mas-areq7`, _Measure_).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MeasureDefinition {
+    /// (a): a candidate counts when it holds at least this unspent weekly
+    /// share (10%).
+    pub min_unspent_share: f64,
+    /// (a): a binding counts when the counted candidates' resets differ by
+    /// at least this (6 hours).
+    pub min_reset_gap_seconds: f64,
+    /// Two resets this close are the same reset.
+    pub same_reset_seconds: f64,
+    /// (d): "under one day to its weekly reset".
+    pub near_reset_seconds: f64,
+    /// (d): "four to seven days left".
+    pub far_from_seconds: f64,
+    pub far_to_seconds: f64,
+    /// (d): an account counts while its used share is below this: "unspent
+    /// quota", at the 2% floor of the overdue boost.
+    pub load_max_used: f64,
+    /// The EWS2 baseline's load definition (Claude accounts under 50%
+    /// spent), counted beside it for comparison.
+    pub baseline_load_max_used: f64,
+}
+
+impl Default for MeasureDefinition {
+    fn default() -> Self {
+        Self {
+            min_unspent_share: 0.10,
+            min_reset_gap_seconds: 6.0 * 3600.0,
+            same_reset_seconds: RESET_TOLERANCE_SECONDS,
+            near_reset_seconds: DAY,
+            far_from_seconds: 4.0 * DAY,
+            far_to_seconds: 7.0 * DAY,
+            load_max_used: 0.98,
+            baseline_load_max_used: 0.5,
+        }
+    }
+}
+
+/// How a run is configured.
+#[derive(Debug, Clone)]
+pub struct SimConfig {
+    pub weights: PolicyWeights,
+    pub telemetry: Telemetry,
+    pub measures: MeasureDefinition,
+}
+
+impl SimConfig {
+    /// `weights` with fresh telemetry and the default measures.
+    pub fn new(weights: PolicyWeights) -> Self {
+        Self {
+            weights,
+            telemetry: Telemetry::Fresh,
+            measures: MeasureDefinition::default(),
+        }
+    }
+}
+
+/// Measure (a): the bindings of new sessions where at least two admitted
+/// candidates (eligible, not held, not backed off, with a current weekly
+/// reading) hold at least the minimum unspent share and their resets differ
+/// by at least the minimum gap.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OrderingTally {
+    /// Bindings that count.
+    pub counted: u64,
+    /// Bound to the counted candidate with the earliest reset.
+    pub earliest: u64,
+    /// Bound to a counted candidate whose reset is less than the minimum gap
+    /// after the earliest one (a looser reading, reported beside it).
+    pub within_gap: u64,
+    /// Not the earliest, and every earliest candidate was at the cap.
+    pub missed_at_cap: u64,
+    /// Not the earliest for another reason (the other score terms or the
+    /// load fallback's order).
+    pub missed_other: u64,
+}
+
+impl OrderingTally {
+    /// The share of counted bindings that went to the earliest reset.
+    pub fn share(&self) -> Option<f64> {
+        (self.counted > 0).then(|| self.earliest as f64 / self.counted as f64)
+    }
+}
+
+/// Measure (c): the 5-hour windows that saw at least one binding, and those
+/// of them in which the account reached its limit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FiveHourTally {
+    pub windows: u64,
+    pub windows_with_binding: u64,
+    pub limited_with_binding: u64,
+    pub limited: u64,
+}
+
+impl FiveHourTally {
+    /// Windows with a binding that reached the limit, over windows with a
+    /// binding (the `MAS-AREQ2` measure).
+    pub fn limit_rate(&self) -> Option<f64> {
+        (self.windows_with_binding > 0)
+            .then(|| self.limited_with_binding as f64 / self.windows_with_binding as f64)
+    }
+}
+
+/// A weekly window that reset during the run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EndedWindow {
+    pub account: String,
+    pub reset_at: f64,
+    /// The used share just before the reset.
+    pub end_used: f64,
+}
+
+/// What a run measured.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SimOutcome {
+    pub arrivals: u64,
+    /// Arrivals bound by the scored selection and by the load fallback.
+    pub scored: u64,
+    pub load_fallback: u64,
+    /// Arrivals left unbound (no eligible account).
+    pub unbound: u64,
+    /// Sessions moved by the runtime switch.
+    pub rebinds: u64,
+    /// Session-steps spent on a held account.
+    pub stalled_session_steps: u64,
+    pub weekly_limit_hits: u64,
+    pub ordering: OrderingTally,
+    pub five_hour: FiveHourTally,
+    pub ended_windows: Vec<EndedWindow>,
+    /// (d) under [`MeasureDefinition::load_max_used`].
+    pub near_reset_load: LoadBucket,
+    pub far_from_reset_load: LoadBucket,
+    /// (d) under [`MeasureDefinition::baseline_load_max_used`].
+    pub near_reset_load_baseline: LoadBucket,
+    pub far_from_reset_load_baseline: LoadBucket,
+    /// Per account, in trace order.
+    pub accounts: Vec<AccountTotals>,
+    pub step_seconds: i64,
+}
+
+/// What one account did in a run.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AccountTotals {
+    pub name: String,
+    /// Live session-hours bound to it, and those it served (not held).
+    pub session_hours: f64,
+    pub served_session_hours: f64,
+    /// The weekly share it spent, summed over its windows.
+    pub weekly_spent: f64,
+    pub weekly_limits: u64,
+    pub five_hour_limits: u64,
+    /// New sessions bound to it.
+    pub bindings: u64,
+}
+
+/// The unspent weekly share at the end of a set of completed windows.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UnspentAtReset {
+    /// `sum(1 - end used)`, account-weeks.
+    pub unspent: f64,
+    /// Completed windows found among the run's ended windows.
+    pub matched: usize,
+    /// Completed windows the run did not end.
+    pub missing: usize,
+}
+
+impl SimOutcome {
+    /// Near-reset over far-from-reset sessions per account-hour (measure
+    /// (d)).
+    pub fn load_ratio(&self) -> Option<f64> {
+        Some(
+            self.near_reset_load.sessions_per_account_hour()?
+                / self.far_from_reset_load.sessions_per_account_hour()?,
+        )
+    }
+
+    /// [`Self::load_ratio`] under the baseline's load definition.
+    pub fn load_ratio_baseline_definition(&self) -> Option<f64> {
+        Some(
+            self.near_reset_load_baseline.sessions_per_account_hour()?
+                / self.far_from_reset_load_baseline.sessions_per_account_hour()?,
+        )
+    }
+
+    /// The unspent share at the reset of each of `windows` (the completed
+    /// windows of a baseline, by account and reset), as this run ended them
+    /// (measure (b), `FM-23`).
+    pub fn unspent_at_reset(&self, windows: &[CompletedWindow]) -> UnspentAtReset {
+        let mut result = UnspentAtReset {
+            unspent: 0.0,
+            matched: 0,
+            missing: 0,
+        };
+        for window in windows {
+            match self.ended_windows.iter().find(|ended| {
+                ended.account == window.account
+                    && (ended.reset_at - window.reset_at).abs() <= RESET_TOLERANCE_SECONDS
+            }) {
+                Some(ended) => {
+                    result.matched += 1;
+                    result.unspent += (1.0 - ended.end_used).max(0.0);
+                }
+                None => result.missing += 1,
+            }
+        }
+        result
+    }
+}
+
+// ============================================================================
+// The run
+// ============================================================================
+
+fn time(seconds: f64) -> DateTime<Utc> {
+    DateTime::<Utc>::from_timestamp_millis((seconds * 1000.0).round() as i64).unwrap_or_default()
+}
+
+/// A used share as the percentage a provider reports: rounded down, so 100%
+/// means the limit is reached.
+fn percent(used: f64) -> u8 {
+    (used * 100.0).floor().clamp(0.0, 100.0) as u8
+}
+
+#[derive(Debug, Clone)]
+struct FiveHourWindow {
+    used: f64,
+    closes_at: f64,
+    bindings: u64,
+    limited: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct AccountState {
+    joined: bool,
+    left: bool,
+    weekly_used: f64,
+    next_reset: usize,
+    five: Option<FiveHourWindow>,
+    pending_bindings: u64,
+    sessions: BTreeSet<usize>,
+    served_last_step: bool,
+    seen_weekly: Option<RateLimitInfo>,
+    seen_five: Option<RateLimitInfo>,
+}
+
+impl AccountState {
+    fn weekly_reset(&self, model: &WeeklyModel) -> Option<f64> {
+        model.resets.get(self.next_reset).copied()
+    }
+
+    /// Until when the account is held at a limit at `at`, Unix seconds: the
+    /// latest of its weekly window at the limit, its 5-hour window at the
+    /// limit and a hold its readings do not show.
+    fn held_until(&self, account: &SimAccount, at: i64) -> Option<f64> {
+        let five = self.five.as_ref().filter(|w| w.used >= 1.0).map(|w| w.closes_at);
+        [self.held_beyond_five_hour(account, at), five]
+            .into_iter()
+            .flatten()
+            .reduce(f64::max)
+    }
+
+    /// [`Self::held_until`] without the 5-hour window (what holds an account
+    /// whose 5-hour limit is absent, `AccountLimits::limit_reached_beyond_five_hour`).
+    fn held_beyond_five_hour(&self, account: &SimAccount, at: i64) -> Option<f64> {
+        let weekly = account
+            .weekly
+            .as_ref()
+            .filter(|_| self.weekly_used >= 1.0)
+            .and_then(|model| self.weekly_reset(model));
+        let other = account
+            .holds
+            .iter()
+            .filter(|(from, until)| *from <= at && at < *until)
+            .map(|(_, until)| *until as f64)
+            .reduce(f64::max);
+        [weekly, other].into_iter().flatten().reduce(f64::max)
+    }
+
+    fn weekly_reading(&self, account: &SimAccount, at: i64) -> Option<RateLimitInfo> {
+        let model = account.weekly.as_ref()?;
+        Some(RateLimitInfo {
+            usage_percent: Some(percent(self.weekly_used)),
+            reset_at: self.weekly_reset(model).map(time),
+            window_seconds: Some(WEEK_SECONDS as u32),
+            observed_at: time(at as f64),
+            ..RateLimitInfo::default()
+        })
+    }
+
+    fn five_hour_reading(&self, account: &SimAccount, at: i64) -> Option<RateLimitInfo> {
+        account.five_hour.as_ref()?;
+        Some(match &self.five {
+            Some(window) => RateLimitInfo {
+                usage_percent: Some(percent(window.used)),
+                reset_at: Some(time(window.closes_at)),
+                window_seconds: Some(FIVE_HOURS_SECONDS as u32),
+                observed_at: time(at as f64),
+                ..RateLimitInfo::default()
+            },
+            // No window open: nothing spent in the last five hours.
+            None => RateLimitInfo {
+                usage_percent: Some(0),
+                window_seconds: Some(FIVE_HOURS_SECONDS as u32),
+                observed_at: time(at as f64),
+                ..RateLimitInfo::default()
+            },
+        })
+    }
+
+    fn refresh_view(&mut self, account: &SimAccount, at: i64) {
+        self.seen_weekly = self.weekly_reading(account, at);
+        self.seen_five = self.five_hour_reading(account, at);
+    }
+}
+
+struct Run<'a> {
+    trace: &'a Trace,
+    config: &'a SimConfig,
+    agent: AgentSoftware,
+    rotation: RotationState,
+    base: Vec<Account>,
+    states: Vec<AccountState>,
+    /// The account each session is bound to.
+    bound: Vec<Option<usize>>,
+    outcome: SimOutcome,
+}
+
+/// The fleet as the selector sees it at one instant.
+struct Snapshot {
+    accounts: Vec<usize>,
+    candidates: Vec<AccountCandidate>,
+    limited: Vec<bool>,
+    tiers: Vec<usize>,
+}
+
+impl Snapshot {
+    fn position(&self, account: usize) -> Option<usize> {
+        self.accounts.iter().position(|a| *a == account)
+    }
+}
+
+impl Run<'_> {
+    fn present(&self, account: usize, at: i64) -> bool {
+        let a = &self.trace.accounts[account];
+        a.present_from <= at && at <= a.present_until
+    }
+
+    fn snapshot(&self, at: i64) -> Snapshot {
+        let mut snapshot = Snapshot {
+            accounts: Vec::new(),
+            candidates: Vec::new(),
+            limited: Vec::new(),
+            tiers: Vec::new(),
+        };
+        for (index, account) in self.trace.accounts.iter().enumerate() {
+            if !self.present(index, at) {
+                continue;
+            }
+            let state = &self.states[index];
+            let held = state.held_until(account, at);
+            let mut registry = self.base[index].clone();
+            registry.telemetry.next_verify_after = account
+                .backoff
+                .iter()
+                .find(|(from, until)| *from <= at && at < *until)
+                .map(|(_, until)| time(*until as f64));
+            let hold = held.map(|until| RateLimitInfo {
+                usage_percent: Some(100),
+                reset_at: Some(time(until)),
+                observed_at: time(at as f64),
+                ..RateLimitInfo::default()
+            });
+            let beyond_five_hour =
+                state.held_beyond_five_hour(account, at).map(|until| RateLimitInfo {
+                    usage_percent: Some(100),
+                    reset_at: Some(time(until)),
+                    observed_at: time(at as f64),
+                    ..RateLimitInfo::default()
+                });
+            snapshot.candidates.push(AccountCandidate {
+                account: registry,
+                limits: AccountLimits {
+                    weekly: state
+                        .seen_weekly
+                        .clone()
+                        .filter(|_| account.weekly.as_ref().is_some_and(|m| m.reported)),
+                    rolling_5h: state.seen_five.clone(),
+                    limit_reached: hold,
+                    limit_reached_beyond_five_hour: beyond_five_hour,
+                    ..AccountLimits::default()
+                },
+                concurrent_sessions: state.sessions.len() as u32,
+                overdue_target_seconds: None,
+            });
+            snapshot.limited.push(held.is_some());
+            snapshot.tiers.push(account.tier);
+            snapshot.accounts.push(index);
+        }
+        snapshot
+    }
+
+    fn bind(&mut self, session: usize, account: usize, snapshot: &mut Snapshot) {
+        if let Some(previous) = self.bound[session].replace(account) {
+            self.states[previous].sessions.remove(&session);
+            if let Some(position) = snapshot.position(previous) {
+                let count = &mut snapshot.candidates[position].concurrent_sessions;
+                *count = count.saturating_sub(1);
+            }
+        }
+        let state = &mut self.states[account];
+        state.sessions.insert(session);
+        match state.five.as_mut() {
+            Some(window) => window.bindings += 1,
+            None => state.pending_bindings += 1,
+        }
+        if let Some(position) = snapshot.position(account) {
+            snapshot.candidates[position].concurrent_sessions += 1;
+        }
+    }
+
+    fn decide(
+        &mut self,
+        at: i64,
+        purpose: DecisionPurpose,
+        exclude: Option<usize>,
+        snapshot: &Snapshot,
+        observer: &mut dyn SimObserver,
+    ) -> Option<Placement> {
+        let view = DecisionView {
+            now: time(at as f64),
+            purpose,
+            candidates: &snapshot.candidates,
+            limited: &snapshot.limited,
+            tiers: &snapshot.tiers,
+            exclude: exclude.and_then(|account| snapshot.position(account)),
+            weights: &self.config.weights,
+            rotation: &self.rotation,
+            agent: &self.agent,
+        };
+        let placement = place(&view);
+        observer.on_decision(&view, placement.as_ref());
+        if purpose == DecisionPurpose::Arrival {
+            tally_ordering(
+                &view,
+                placement.as_ref(),
+                &self.config.measures,
+                &mut self.outcome.ordering,
+            );
+        }
+        placement
+    }
+
+    /// Re-binds the sessions of `accounts` (held, or gone from the fleet)
+    /// while an alternate exists.
+    fn rebind(&mut self, at: i64, accounts: &[usize], observer: &mut dyn SimObserver) {
+        if accounts.is_empty() {
+            return;
+        }
+        let mut snapshot = self.snapshot(at);
+        for account in accounts {
+            let sessions: Vec<usize> = self.states[*account].sessions.iter().copied().collect();
+            for session in sessions {
+                // Cheap check first: is there any alternate the switch may take?
+                let alternate = snapshot.accounts.iter().enumerate().any(|(position, other)| {
+                    other != account
+                        && !snapshot.limited[position]
+                        && snapshot.candidates[position].account.status == AccountStatus::Active
+                });
+                if !alternate {
+                    break;
+                }
+                let Some(placement) = self.decide(
+                    at,
+                    DecisionPurpose::Rebind,
+                    Some(*account),
+                    &snapshot,
+                    observer,
+                ) else {
+                    break;
+                };
+                let target = snapshot.accounts[placement.account];
+                self.bind(session, target, &mut snapshot);
+                self.outcome.rebinds += 1;
+            }
+        }
+    }
+
+    fn step(
+        &mut self,
+        at: i64,
+        observer: &mut dyn SimObserver,
+        next_arrival: &mut usize,
+        departures: &[usize],
+        next_departure: &mut usize,
+    ) {
+        let trace = self.trace;
+        let step = trace.step_seconds;
+        // 1. Joins, weekly resets and 5-hour closes.
+        let mut gone = Vec::new();
+        for index in 0..trace.accounts.len() {
+            let account = &trace.accounts[index];
+            let present = self.present(index, at);
+            let state = &mut self.states[index];
+            if !present {
+                if state.joined && !state.sessions.is_empty() {
+                    gone.push(index);
+                }
+                // An account that leaves the fleet ends its open window with
+                // what it spent: the last reading before the reset, as the
+                // baseline reads a window whose account stopped reporting.
+                if state.joined && !state.left {
+                    state.left = true;
+                    if let Some(reset) = account.weekly.as_ref().and_then(|m| state.weekly_reset(m))
+                    {
+                        self.outcome.ended_windows.push(EndedWindow {
+                            account: account.name.clone(),
+                            reset_at: reset,
+                            end_used: state.weekly_used,
+                        });
+                    }
+                }
+                continue;
+            }
+            if !state.joined {
+                state.joined = true;
+                if let Some(model) = &account.weekly {
+                    state.weekly_used = model.initial_used;
+                    state.next_reset = model.resets.partition_point(|reset| *reset <= at as f64);
+                }
+                if let Some((used, closes_at)) =
+                    account.five_hour.as_ref().and_then(|model| model.initial)
+                {
+                    if closes_at > at as f64 {
+                        state.five = Some(FiveHourWindow {
+                            used,
+                            closes_at,
+                            bindings: 0,
+                            limited: used >= 1.0,
+                        });
+                    }
+                }
+                state.refresh_view(account, at);
+            }
+            if let Some(model) = &account.weekly {
+                while let Some(reset) = state.weekly_reset(model).filter(|r| *r <= at as f64) {
+                    self.outcome.ended_windows.push(EndedWindow {
+                        account: account.name.clone(),
+                        reset_at: reset,
+                        end_used: state.weekly_used,
+                    });
+                    state.weekly_used = 0.0;
+                    state.next_reset += 1;
+                }
+            }
+            if state.five.as_ref().is_some_and(|w| w.closes_at <= at as f64) {
+                let window = state.five.take().expect("checked");
+                close_five_hour(&window, &mut self.outcome.five_hour);
+            }
+        }
+        // 2. Departures.
+        while *next_departure < departures.len()
+            && trace.sessions[departures[*next_departure]].departure <= at
+        {
+            let session = departures[*next_departure];
+            if let Some(account) = self.bound[session].take() {
+                self.states[account].sessions.remove(&session);
+            }
+            *next_departure += 1;
+        }
+        // 3. The selector's view.
+        for index in 0..trace.accounts.len() {
+            if !self.present(index, at) {
+                continue;
+            }
+            let account = &trace.accounts[index];
+            let state = &mut self.states[index];
+            if self.config.telemetry == Telemetry::Fresh || state.served_last_step {
+                state.refresh_view(account, at);
+            }
+        }
+        self.rebind(at, &gone, observer);
+        // 4. Arrivals.
+        let mut snapshot = self.snapshot(at);
+        while *next_arrival < trace.sessions.len() && trace.sessions[*next_arrival].arrival <= at {
+            let index = *next_arrival;
+            *next_arrival += 1;
+            let session = &trace.sessions[index];
+            if session.departure <= at {
+                continue;
+            }
+            if let Some(account) = session.initial_account.filter(|a| self.present(*a, at)) {
+                self.bind(index, account, &mut snapshot);
+                continue;
+            }
+            self.outcome.arrivals += 1;
+            match self.decide(at, DecisionPurpose::Arrival, None, &snapshot, observer) {
+                Some(placement) => {
+                    match placement.kind {
+                        PlacementKind::Scored => self.outcome.scored += 1,
+                        PlacementKind::LoadFallback(_) => self.outcome.load_fallback += 1,
+                    }
+                    let account = snapshot.accounts[placement.account];
+                    self.outcome.accounts[account].bindings += 1;
+                    self.bind(index, account, &mut snapshot);
+                }
+                None => self.outcome.unbound += 1,
+            }
+        }
+        // 5. Spending.
+        let hours = step as f64 / 3600.0;
+        for index in 0..trace.accounts.len() {
+            let account = &trace.accounts[index];
+            let present = self.present(index, at);
+            let state = &mut self.states[index];
+            let sessions = state.sessions.len() as f64;
+            let held = state.held_until(account, at).is_some();
+            state.served_last_step = false;
+            if !present || sessions == 0.0 {
+                state.pending_bindings = 0;
+                continue;
+            }
+            self.outcome.accounts[index].session_hours += sessions * hours;
+            if held {
+                self.outcome.stalled_session_steps += state.sessions.len() as u64;
+                state.pending_bindings = 0;
+                continue;
+            }
+            state.served_last_step = true;
+            let totals = &mut self.outcome.accounts[index];
+            totals.served_session_hours += sessions * hours;
+            if let Some(model) = &account.weekly {
+                let before = state.weekly_used;
+                state.weekly_used += sessions * model.burn_per_session_hour * hours;
+                if state.weekly_used >= 1.0 {
+                    state.weekly_used = 1.0;
+                    self.outcome.weekly_limit_hits += 1;
+                    totals.weekly_limits += 1;
+                }
+                totals.weekly_spent += state.weekly_used - before;
+            }
+            if let Some(model) = &account.five_hour {
+                let pending = std::mem::take(&mut state.pending_bindings);
+                let window = state.five.get_or_insert(FiveHourWindow {
+                    used: 0.0,
+                    closes_at: at as f64 + FIVE_HOURS_SECONDS,
+                    bindings: pending,
+                    limited: false,
+                });
+                window.used += sessions * model.burn_per_session_hour * hours;
+                if window.used >= 1.0 && !window.limited {
+                    totals.five_hour_limits += 1;
+                }
+                if window.used >= 1.0 {
+                    window.used = 1.0;
+                    window.limited = true;
+                }
+            }
+            state.pending_bindings = 0;
+            if state.held_until(account, at).is_some() {
+                // The 429 carries the limit headers: the view is current.
+                state.refresh_view(account, at);
+            }
+        }
+        // 6. The runtime switch, for every held account with sessions (the
+        // newly held, and the stalled whose sessions retry).
+        let switching: Vec<usize> = (0..trace.accounts.len())
+            .filter(|index| {
+                self.present(*index, at)
+                    && !self.states[*index].sessions.is_empty()
+                    && self.states[*index].held_until(&trace.accounts[*index], at).is_some()
+            })
+            .collect();
+        self.rebind(at, &switching, observer);
+        // 7. Measure (d).
+        let measures = &self.config.measures;
+        for index in 0..trace.accounts.len() {
+            if !self.present(index, at) {
+                continue;
+            }
+            let account = &trace.accounts[index];
+            let state = &self.states[index];
+            let Some(reset) = account.weekly.as_ref().and_then(|m| state.weekly_reset(m)) else {
+                continue;
+            };
+            let left = reset - at as f64;
+            let sessions = state.sessions.len() as u64;
+            let near = left < measures.near_reset_seconds;
+            let far = (measures.far_from_seconds..=measures.far_to_seconds).contains(&left);
+            for (limit, near_bucket, far_bucket) in [
+                (
+                    measures.load_max_used,
+                    &mut self.outcome.near_reset_load,
+                    &mut self.outcome.far_from_reset_load,
+                ),
+                (
+                    measures.baseline_load_max_used,
+                    &mut self.outcome.near_reset_load_baseline,
+                    &mut self.outcome.far_from_reset_load_baseline,
+                ),
+            ] {
+                if state.weekly_used >= limit {
+                    continue;
+                }
+                let bucket = if near {
+                    near_bucket
+                } else if far {
+                    far_bucket
+                } else {
+                    continue;
+                };
+                bucket.account_samples += 1;
+                bucket.session_samples += sessions;
+            }
+        }
+    }
+}
+
+fn close_five_hour(window: &FiveHourWindow, tally: &mut FiveHourTally) {
+    tally.windows += 1;
+    if window.limited {
+        tally.limited += 1;
+    }
+    if window.bindings > 0 {
+        tally.windows_with_binding += 1;
+        if window.limited {
+            tally.limited_with_binding += 1;
+        }
+    }
+}
+
+/// Counts one arrival for measure (a).
+fn tally_ordering(
+    view: &DecisionView<'_>,
+    placement: Option<&Placement>,
+    measures: &MeasureDefinition,
+    tally: &mut OrderingTally,
+) {
+    let now_ms = view.now.timestamp_millis();
+    let counted: Vec<(usize, f64)> = view
+        .scored_pool()
+        .into_iter()
+        .filter(|i| {
+            let telemetry = &view.candidates[*i].account.telemetry;
+            telemetry.next_verify_after.is_none_or(|after| view.now >= after)
+                && telemetry.expires_at.is_none_or(|expires| view.now < expires)
+        })
+        .filter_map(|i| {
+            let weekly = view.candidates[i].limits.weekly.as_ref()?;
+            let reset = weekly.reset_at.filter(|reset| reset.timestamp_millis() > now_ms)?;
+            let unspent = 1.0 - f64::from(weekly.usage_percent?) / 100.0;
+            (unspent >= measures.min_unspent_share)
+                .then(|| (i, reset.timestamp_millis() as f64 / 1000.0))
+        })
+        .collect();
+    if counted.len() < 2 {
+        return;
+    }
+    let earliest = counted.iter().map(|(_, r)| *r).fold(f64::INFINITY, f64::min);
+    let latest = counted.iter().map(|(_, r)| *r).fold(f64::NEG_INFINITY, f64::max);
+    if latest - earliest < measures.min_reset_gap_seconds {
+        return;
+    }
+    tally.counted += 1;
+    let bound_reset = placement
+        .and_then(|p| counted.iter().find(|(i, _)| *i == p.account))
+        .map(|(_, reset)| *reset);
+    if bound_reset.is_some_and(|reset| reset - earliest <= measures.same_reset_seconds) {
+        tally.earliest += 1;
+        tally.within_gap += 1;
+        return;
+    }
+    if bound_reset.is_some_and(|reset| reset - earliest < measures.min_reset_gap_seconds) {
+        tally.within_gap += 1;
+    }
+    let all_earliest_at_cap = counted
+        .iter()
+        .filter(|(_, reset)| reset - earliest <= measures.same_reset_seconds)
+        .all(|(i, _)| {
+            view.candidates[*i].concurrent_sessions >= view.weights.max_concurrent_per_account
+        });
+    if all_earliest_at_cap {
+        tally.missed_at_cap += 1;
+    } else {
+        tally.missed_other += 1;
+    }
+}
+
+/// Runs `trace` under `config`, showing every decision to `observer`.
+pub fn simulate(trace: &Trace, config: &SimConfig, observer: &mut dyn SimObserver) -> SimOutcome {
+    let agent = AgentSoftware::Claude;
+    let epoch = time(trace.start as f64);
+    let base = trace
+        .accounts
+        .iter()
+        .map(|account| {
+            let mut registry = Account::new(account.name.clone(), agent);
+            registry.status = account.status.clone();
+            registry.created = epoch;
+            registry.last_used = epoch;
+            registry
+        })
+        .collect();
+    let mut run = Run {
+        trace,
+        config,
+        agent,
+        rotation: RotationState::default(),
+        base,
+        states: vec![AccountState::default(); trace.accounts.len()],
+        bound: vec![None; trace.sessions.len()],
+        outcome: SimOutcome {
+            step_seconds: trace.step_seconds,
+            accounts: trace
+                .accounts
+                .iter()
+                .map(|account| AccountTotals {
+                    name: account.name.clone(),
+                    ..AccountTotals::default()
+                })
+                .collect(),
+            ..SimOutcome::default()
+        },
+    };
+    let mut departures: Vec<usize> = (0..trace.sessions.len()).collect();
+    departures.sort_by_key(|i| (trace.sessions[*i].departure, *i));
+    let (mut next_arrival, mut next_departure) = (0, 0);
+    let mut at = trace.start;
+    while at <= trace.end {
+        run.step(
+            at,
+            observer,
+            &mut next_arrival,
+            &departures,
+            &mut next_departure,
+        );
+        at += trace.step_seconds.max(1);
+    }
+    for state in &run.states {
+        if let Some(window) = &state.five {
+            close_five_hour(window, &mut run.outcome.five_hour);
+        }
+    }
+    run.outcome
+}

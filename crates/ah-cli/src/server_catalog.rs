@@ -277,7 +277,7 @@ fn refuse_pinned_server_write(
 }
 
 /// The user-scope config file the catalog is written to.
-fn user_config_path(config: &ConfigResult) -> PathBuf {
+pub(crate) fn user_config_path(config: &ConfigResult) -> PathBuf {
     if !config.paths.user.exists()
         && config.paths.user == config_core::paths::platform_user_config_path()
     {
@@ -292,7 +292,7 @@ fn user_config_path(config: &ConfigResult) -> PathBuf {
 /// Resolve the local daemon's REST base URL to signal, best-effort. Returns
 /// `None` when no target can be resolved (the mutation still succeeds; the
 /// signal is simply skipped).
-fn daemon_reload_base_url(config: &ConfigResult) -> Option<String> {
+pub(crate) fn daemon_reload_base_url(config: &ConfigResult) -> Option<String> {
     crate::rest_cli::RestTargetArgs::default()
         .client_or_local_daemon(&config.config)
         .ok()
@@ -380,7 +380,7 @@ fn absolutize_key_file(path: PathBuf) -> PathBuf {
 /// stay out of. If the link's directory is itself a symlink (GNU stow folded
 /// it into the checkout), `keys/` would land in the checkout too, so that case
 /// is refused with a pointer to `--api-key-file`.
-fn store_api_key_file(config_path: &Path, name: &str, key: &str) -> Result<PathBuf> {
+pub(crate) fn store_api_key_file(config_path: &Path, name: &str, key: &str) -> Result<PathBuf> {
     let valid_name = !name.starts_with('.')
         && name
             .chars()

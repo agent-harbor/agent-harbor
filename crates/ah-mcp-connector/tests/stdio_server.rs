@@ -328,13 +328,16 @@ async fn the_binary_refuses_bad_command_lines_and_unknown_connectors_without_wri
             2,
             "unexpected argument",
         ),
-        // No production connector exists yet; the test build serves only
-        // the fixture, and the error lists what it serves.
+        // A connector this build does not serve (no built-in connector is
+        // called `netsuite`); the error lists what the test build serves: the
+        // finance, marketing and legal connectors and the fixture.
         (
-            &["stripe", "--mode", "write-gated"],
+            &["netsuite", "--mode", "write-gated"],
             &[],
             2,
-            "unknown connector `stripe`; this build serves: fixture",
+            "unknown connector `netsuite`; this build serves: stripe, quickbooks, xero, mercury-brex, \
+             hubspot, salesforce, google-analytics, cms-social, google-workspace, notion, \
+             docusign-pandadoc, fixture",
         ),
         (
             &["fixture", "--mode", "read-only"],

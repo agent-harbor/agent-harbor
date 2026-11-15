@@ -84,6 +84,8 @@ pub mod safety_controller;
 /// `ah server set-password`: the WebUI sign-in password (Self-Hosted-Fleet §3.9).
 pub mod set_password;
 
+pub mod bootstrap_token;
+
 use anyhow::Result;
 use clap::{Args, Subcommand};
 
@@ -227,6 +229,11 @@ pub enum ServerCommands {
     /// an argument or an environment variable; stores only its hash.
     #[command(name = "set-password")]
     SetPassword(set_password::SetPasswordArgs),
+    /// Generate (`--init`) or show the one-time token with which a freshly
+    /// booted self-hosted hub is claimed by its owner
+    /// (`ah login --server <url> --bootstrap-token <token>`).
+    #[command(name = "bootstrap-token")]
+    BootstrapToken(bootstrap_token::BootstrapTokenArgs),
 }
 
 impl ServerArgs {
@@ -283,6 +290,7 @@ impl ServerArgs {
             Some(ServerCommands::ActivateRoot(args)) => args.run().await,
             Some(ServerCommands::Footprint(args)) => args.run().await,
             Some(ServerCommands::SetPassword(args)) => args.run(config).await,
+            Some(ServerCommands::BootstrapToken(args)) => args.run().await,
             // Backwards-compatible flat form `ah server <access-point-flags>`:
             // identical to `ah server start <flags>`, so apply the same
             // SC2 unified-server defaults.

@@ -1,0 +1,77 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# extension.toml - the built-in `quickbooks-accounting` Department SaaS
+# Connector (specs/Department-SaaS-Connectors.md, "Finance & Billing
+# Connectors"; milestone M4).
+#
+# Served by the `quickbooks` handler of `ah-mcp-connector`, behind the
+# Connector Tool Gateway. Every tool names the company (`realm_id`); how a
+# session learns it without the agent passing it is an open item of M4.
+#
+# Not declared yet: `broker_only` (decision G), [[trigger_adapters]] for the
+# Intuit webhook and the uncategorized-transaction poll (decisions L and N),
+# a `service` key on [[credentials]] (decision H). A launch refuses this
+# connector until credential brokering lands (operator decision C).
+name = "quickbooks-accounting"
+version = "1.0.0"
+title = "QuickBooks Online Accounting Connector"
+description = "Read-only QuickBooks Online chart of accounts, vendor bills, balance sheet, profit and loss, general ledger and trial balance, and write-gated journal-entry, bill-categorization and invoice proposals."
+readme = "README.md"
+categories = ["saas-connector"]
+
+[[skills]]
+path = "skills/quickbooks-bookkeeping.md"
+
+[[mcp_servers]]
+name = "quickbooks"
+type = "stdio"
+command = "ah-mcp-connector"
+args = ["quickbooks", "--mode", "${options.access_mode}"]
+
+[[credentials]]
+name = "qbo-oauth"
+kind = "oauth_subscription"
+scopes = ["com.intuit.quickbooks.accounting"]
+inject_as = { env = "QUICKBOOKS_ACCESS_TOKEN" }
+
+[[options]]
+key = "access_mode"
+type = "enum"
+enum = ["read-only", "write-gated"]
+default = "write-gated"
+label = "Connector access policy mode"
+
+[[options]]
+key = "artifact_inbox_dir"
+type = "string"
+default = "departments/finance/inbox/quickbooks"
+label = "Workspace directory for ingested QuickBooks reports and bills"
+
+[connector_policy]
+department = "finance"
+allowed_egress_hosts = ["quickbooks.api.intuit.com"]
+shield_patterns = ["tax_id_ein_ssn", "routing_number", "crm_contact_pii"]
+read_only_tools = [
+  "quickbooks.accounts.list",
+  "quickbooks.bills.list",
+  "quickbooks.reports.balance_sheet",
+  "quickbooks.reports.profit_and_loss",
+  "quickbooks.reports.general_ledger",
+  "quickbooks.reports.trial_balance",
+]
+write_gated_tools = [
+  { tool = "quickbooks.journal_entries.create", approval_category = "spend.approve", amount_field = "$.total_usd", artifact_dir = "departments/finance/outbox/journal-entries" },
+  { tool = "quickbooks.bills.categorize", approval_category = "spend.approve", artifact_dir = "departments/finance/outbox/bill-categorizations" },
+  { tool = "quickbooks.invoices.create", approval_category = "spend.approve", artifact_dir = "departments/finance/outbox/invoices" },
+]
+forbidden_tools = [
+  "quickbooks.bill_payments.create",
+  "quickbooks.payments.create",
+  "quickbooks.transfers.create",
+  "quickbooks.company.delete",
+]
+
+[requires]
+mcp = true
+skills = true
+credentials = true
