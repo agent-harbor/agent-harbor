@@ -1320,6 +1320,31 @@
       does not exec the runner. =ah-tui= =forced_recorded_stop_signals_only_supervisor=
       times out (5 s fixture) in a full parallel run on a loaded host and
       passes alone.
+    - State on 2026-11-15 (session lu-m6c). Landed on =agents=: the e2e
+      fixes for a resumed Claude runner (=53a9d141fd=); AHR event indexes
+      allocated per session from the recording, so a delivered prompt and its
+      echo no longer share one (=c63fc48eb0=); slice 3c, the eager trigger
+      end to end against the real daemon (=f7f434d166=); the operator's
+      approval of the viewer-check, step-4 viewer and eager amendments
+      (=d5360eab2f=); the control bridge stopped, not aborted, at a hand-over
+      (=dde434e68f=); a sandboxed launch refused (=sandbox-not-adoptable=,
+      =046a005ea8=); unit-hosted runners handing over to a unit of their own
+      (=3cec18b445=); a dim suggestion left out of Claude's draft
+      (=27580faea0=). Not built, waiting on the operator: =--now= (issue
+      =2026-11-15-ah-upgrade-now-...=), the account a successor binds
+      (=2026-11-14-a-live-upgrade-hand-off-carries-no-account-selection-...=),
+      the Codex id format and the other agents' quits and sub-agent signal
+      (=2026-11-14-live-upgrades-of-agents-other-than-claude-...=), and the
+      three items already pending (exit 75 vs 0 after a rollback, the
+      partial-draft abort, late input ending a turn). Amendments still
+      "proposed": the step-4 argv rule, =sandbox-not-adoptable=, the unit
+      successor (with its divergence from rules 2 and 5), dim text in the
+      draft, the takeover-is-not-sufficient note, the Codex, OpenCode and
+      Grok-Build declaration notes, and the slice 3a/3b and other viewer-gap
+      paragraphs. Pre-existing failures seen on a clean tree:
+      =test_ni_m8_concurrent_recordings_each_count_their_own_sub_agents_native=,
+      =tmux_areq2=/=tmux_areq3= under load, the recorder-hijack test's leaked
+      daemon, =ds011_draft_card_text_entry= (issues filed).
     - Lab: =just test-rust-package-focused <crate> [--test <bin>] [-E filter]=
       (=--lib= for ah-cli and ah-rest-server lib runs); e2e harness
       =crates/ah-cli/tests/runner_upgrade_resume_lu_m6.rs=,
