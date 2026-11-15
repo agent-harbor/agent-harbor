@@ -201,7 +201,9 @@ impl TrustedScope {
             // Ambient process inputs are not a durable, auditable approval, and
             // the built-in defaults layer carries only the default enablement
             // Agent Harbor's own Extensions declare — never anyone's consent.
-            Scope::BuiltIn | Scope::Env | Scope::CliConfig | Scope::Flags => {
+            // The managed file can be named by an environment variable, so it
+            // is no more a durable approval than the environment itself.
+            Scope::BuiltIn | Scope::Managed | Scope::Env | Scope::CliConfig | Scope::Flags => {
                 return Err(GrantError::UntrustedApprovalScope(scope));
             }
         };

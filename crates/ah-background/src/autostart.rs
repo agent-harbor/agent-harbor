@@ -24,8 +24,9 @@ use md5::{Digest as _, Md5};
 pub use ah_core::resident::autostart::{
     AutostartAction, AutostartApp, AutostartError, AutostartOutcome, AutostartPaths,
     AutostartState, AutostartStatus, BACKGROUND_APP, CommandOutput, CommandRunner, CommandSpec,
-    LEGACY_TIER1_APP, LingerState, StartScope, SystemCommandRunner, WINDOWS_RUN_KEY_PATH,
-    render_linux_systemd_unit, render_macos_launchd_plist, render_windows_run_value,
+    LEGACY_TIER1_APP, LingerState, LinuxStartTarget, StartScope, SystemCommandRunner,
+    WINDOWS_RUN_KEY_PATH, render_linux_systemd_unit, render_macos_launchd_plist,
+    render_windows_run_value,
 };
 
 /// The Tier-1 launcher's launchd label and plist stem.
@@ -39,8 +40,13 @@ pub const SYSTEMD_UNIT_NAME: &str = BACKGROUND_APP.systemd_unit_name;
 pub const WINDOWS_RUN_VALUE_NAME: &str = BACKGROUND_APP.display_name;
 
 /// The Tier-1 launcher's registration, pointing at `binary_path`.
+///
+/// Bound to the graphical session on Linux: Tier 1 needs the session's display
+/// and must stop at logout while that display still exists
+/// (specs/Agent-Harbor-GUI.md § "Background Process Login Start From an
+/// AppImage", rule 4).
 pub fn background_spec(binary_path: impl Into<PathBuf>) -> AutostartSpec {
-    AutostartSpec::new(BACKGROUND_APP, binary_path)
+    AutostartSpec::new(BACKGROUND_APP, binary_path).with_graphical_session()
 }
 
 /// The argument that makes a packaged AppImage start the Background Process
@@ -85,6 +91,7 @@ pub fn appimage_background_spec(
         .with_args([APPIMAGE_BACKGROUND_PROCESS_ARG])
         .with_environment(environment)
         .with_condition_file_is_executable(image)
+        .with_graphical_session()
 }
 
 /// The directory the AppImage runtime extracts `image` into under `base`:

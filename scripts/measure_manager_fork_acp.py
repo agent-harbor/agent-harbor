@@ -2,9 +2,9 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 
-"""Measure Manager option B over ACP `session/fork` against the REAL provider
-(milestone M12; specs/Manager-Agent.md, How a Manager Session Is Made, options B,
-E and G).
+"""Measure the Manager's native fork over ACP `session/fork` against the REAL provider
+(milestone M12; specs/Manager-Agent.md, How a Manager Session Is Made: native fork,
+proxy-fed baseline and prefix normalization).
 
 One ACP agent process holds a baseline session fed the Manager journal (the same
 journal and events as scripts/measure_manager_fork_live.py). Every event is a
@@ -15,11 +15,11 @@ https://agentclientprotocol.com/rfds/session-fork), asked the event's question.
 - `E`: the feed turns are answered by the locally run llm-api-proxy built with the
   TEST-ONLY `manager-feed-poc` feature (crates/llm-api-proxy/src/manager_feed_poc.rs),
   so no feed reaches the provider. Anthropic Messages agents only.
-- `--normalize` adds technique G (crates/llm-api-proxy/src/manager_prefix_norm_poc.rs).
+- `--normalize` adds prefix normalization (crates/llm-api-proxy/src/manager_prefix_norm_poc.rs).
 
 The agent runs under `llm-api-proxy raw-tls-mitm-launch` with its own login:
 
-    ACP agent -> local llm-api-proxy (E, G) -> provider
+    ACP agent -> local llm-api-proxy (feed stage, prefix normalization) -> provider
 
 Token figures are the agent's own: the `usage` of each `session/prompt` result
 (input, cache read and cache write tokens; ACP's PromptResponse usage).
@@ -27,7 +27,7 @@ Token figures are the agent's own: the `usage` of each `session/prompt` result
 Nothing here reads, stores or prints a credential.
 
 Usage:
-  measure_manager_fork_acp.py run --agent claude-code-acp --option B [--normalize] \
+  measure_manager_fork_acp.py run --agent claude-code-acp --mechanism native-fork [--normalize] \
       --proxy-bin BIN --out DIR
   measure_manager_fork_acp.py report DIR...
 """
@@ -101,7 +101,7 @@ class Run:
         spec = AGENTS[self.args.agent]
         env = clean_env()
         env.update(spec["env"])
-        if self.args.option == "E":
+        if self.args.mechanism == "proxy-fed-baseline":
             env["AH_TEST_MANAGER_FEED_MARKER"] = FEED_MARKER
             env["AH_TEST_MANAGER_FEED_LEDGER"] = str(self.out / "feed-ledger.jsonl")
         if self.args.normalize:
@@ -175,12 +175,12 @@ class Run:
 
 def cmd_run(args: argparse.Namespace) -> int:
     run = Run(args)
-    option = args.option + ("+G" if args.normalize else "")
-    meta = {"agent": args.agent, "option": option, "path": "local", "seed_entries": SEED_ENTRIES,
+    mechanism = args.mechanism + ("+prefix-normalization" if args.normalize else "")
+    meta = {"agent": args.agent, "mechanism": mechanism, "path": "local", "seed_entries": SEED_ENTRIES,
             "events": EVENTS, "feeds_between": FEEDS_BETWEEN_EVENTS,
             "started": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
     (run.out / "meta.json").write_text(json.dumps(meta, indent=2))
-    print(f"run {option} {args.agent} -> {run.out}", flush=True)
+    print(f"run {mechanism} {args.agent} -> {run.out}", flush=True)
     status: dict[str, Any] = {"ok": False}
     try:
         run.start()
@@ -211,7 +211,7 @@ def summarize(run: Path) -> dict[str, Any]:
 
     prompt = total(events, "input") + total(events, "cache_read") + total(events, "cache_write")
     first = events[0] if events else {}
-    return {"option": meta["option"], "agent": meta["agent"], "events": len(events),
+    return {"mechanism": meta.get("mechanism") or meta["option"], "agent": meta["agent"], "events": len(events),
             "event_read": total(events, "cache_read"), "event_write": total(events, "cache_write"),
             "event_uncached": total(events, "input"),
             "event_read_share": round(total(events, "cache_read") / max(prompt, 1), 3),
@@ -237,7 +237,7 @@ def main() -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     run = sub.add_parser("run")
     run.add_argument("--agent", choices=sorted(AGENTS), required=True)
-    run.add_argument("--option", choices=["B", "E"], required=True)
+    run.add_argument("--mechanism", choices=["native-fork", "proxy-fed-baseline"], required=True)
     run.add_argument("--normalize", action="store_true")
     run.add_argument("--proxy-bin", required=True)
     run.add_argument("--out", required=True)

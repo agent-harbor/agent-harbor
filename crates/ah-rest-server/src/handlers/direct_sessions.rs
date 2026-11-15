@@ -56,6 +56,7 @@ use tracing::{debug, info, warn};
 use crate::config::DeploymentMode;
 use crate::daemon_channel::AttachDelivery;
 use crate::error::ServerError;
+use crate::middleware::tenant::AuthenticatedTenantPrincipal;
 use crate::state::AppState;
 
 /// The longest device id accepted.
@@ -206,10 +207,18 @@ pub async fn direct_session(
     tenant: &TenantContext,
     session_id: &str,
 ) -> Result<Option<DirectSessionRecord>, ServerError> {
+    direct_session_in_org(state, tenant.org_id().as_str(), session_id).await
+}
+
+/// [`direct_session`] by organization id.
+pub(crate) async fn direct_session_in_org(
+    state: &AppState,
+    org_id: &str,
+    session_id: &str,
+) -> Result<Option<DirectSessionRecord>, ServerError> {
     if matches!(state.config.deployment_mode, DeploymentMode::MultiTenant) {
         return Ok(None);
     }
-    let org_id = tenant.org_id().as_str();
     let mut tx = state.db.begin_tenant_tx(org_id).await?;
     let row = DirectSessions::get(tx.as_mut(), org_id, session_id).await?;
     tx.commit().await.map_err(ah_local_db::Error::from)?;
@@ -447,6 +456,7 @@ fn session_record(session_id: &str, registration: &DirectSessionRegistration) ->
 /// `PUT /api/v1/sessions/{id}/direct`.
 pub async fn register_direct_session(
     Extension(tenant_ctx): Extension<TenantContext>,
+    principal: Option<Extension<AuthenticatedTenantPrincipal>>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
     headers: HeaderMap,
@@ -519,12 +529,19 @@ pub async fn register_direct_session(
                 .insert_on(tx.as_mut(), &record)
                 .await
             {
+                // LRC-AREQ1: the session's launcher on record is the user
+                // this registration is authenticated as, the user the
+                // registering machine's own device token is issued by, so
+                // that the remote proxy's usage records for it are taken.
                 Ok(()) => DirectSessions::insert(
                     tx.as_mut(),
                     &org_id,
                     &session_id,
                     &origin,
                     registration.agent.as_deref(),
+                    principal
+                        .as_ref()
+                        .and_then(|Extension(principal)| principal.user_id.as_deref()),
                 )
                 .await
                 .map_err(internal)?,

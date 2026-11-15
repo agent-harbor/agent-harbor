@@ -68,9 +68,9 @@ pub use audio::{
 pub use autostart::{
     APP_ID, APP_NAME, APPIMAGE_BACKGROUND_PROCESS_ARG, AutostartAction, AutostartError,
     AutostartOutcome, AutostartPaths, AutostartState, AutostartStatus, BACKGROUND_APP,
-    CommandOutput, CommandRunner, CommandSpec, LingerState, PruneReport, SYSTEMD_UNIT_NAME,
-    StartScope, SystemCommandRunner, WINDOWS_RUN_KEY_PATH, WINDOWS_RUN_VALUE_NAME,
-    appimage_background_spec, appimage_extraction_dir, background_spec,
+    CommandOutput, CommandRunner, CommandSpec, LingerState, LinuxStartTarget, PruneReport,
+    SYSTEMD_UNIT_NAME, StartScope, SystemCommandRunner, WINDOWS_RUN_KEY_PATH,
+    WINDOWS_RUN_VALUE_NAME, appimage_background_spec, appimage_extraction_dir, background_spec,
     background_spec_for_current_exe, install_for_current_platform, install_linux, install_macos,
     install_report_line, install_windows, prepare_appimage_extract_base,
     prune_appimage_extractions, render_linux_systemd_unit, render_macos_launchd_plist,

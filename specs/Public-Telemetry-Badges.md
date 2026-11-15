@@ -389,7 +389,24 @@ or `/finalize`:
      opening of this section), not when a badge rollup is next materialized; so a merge
      delivered after the frames of the session that opened the request matches its row. A merge
      delivered before any session's frames named the request matches nothing and, by the rule
-     above, is not kept for later.
+     above, is not kept for later. An `append` records the attribution events of its batch,
+     retransmitted frames included, and `/finalize` those of the whole recording before the
+     recording is marked finalized, so a commit and its patch id or message digest event that
+     two batches separated are joined at the latest then. The writes are the ledger's own
+     idempotent ones: re-ingesting frames changes no row, and the rows are those a replay of
+     the same events would write. A failed ledger write answers the `append` or `/finalize`
+     with `500` after the frames are stored, so the client's resend redoes it. A session of an
+     organization its owner hid (§ "Badge Scope Across Organizations") is recorded under that
+     organization: by the organization rule above its rows do not count while it stays hidden,
+     and they count once the owner shows it again, which the uploaded frames could not give back
+     later (they are not among the stored session events a materialization replays). Such an
+     observation takes no row over from another organization: a row moves only to a feeding
+     session's organization. A session of an organization that opted out of badges records
+     nothing. Events that reach the server other than
+     as recording frames (events the server records for a session it runs itself, such as
+     its own Git capture of the session's workspace) are written when
+     the owner's rollup is next materialized, which replays the owner's stored session events
+     through the same writes.
 
 ---
 

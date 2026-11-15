@@ -786,7 +786,11 @@ DESCRIPTION
   Fork, alias and practice roll-ups are planned (EP15).
 
 ARGS
-  RECORDING   The session's AHR file
+  RECORDING   The session's AHR file, or the id of a session recorded on
+              this machine. An argument that is an existing file is that
+              file; a bare word (no separator, no extension) that is not is
+              looked up as a session id in the local recordings directory,
+              and an id with no recording there is an error that says so.
 
 OPTIONS
   --price-table <PATH>    Price with this table (TOML) instead of the one

@@ -127,6 +127,7 @@ async fn register(
 ) -> StatusCode {
     let answer: Result<Response, Response> = direct_sessions::register_direct_session(
         Extension(TenantContext::default()),
+        None,
         State(state.clone()),
         Path(session_id.to_string()),
         headers,

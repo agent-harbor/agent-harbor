@@ -124,6 +124,9 @@ tracing-subscriber = { workspace = true }
 ah-proc-inspect = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
+# `spawn::spawn_in_user_unit` reads `systemd-run`'s and `systemctl`'s output
+# without `Command::output` (#681).
+ah-process-output = { workspace = true }
 libc = { workspace = true }
 
 # `tests/detached_child_reaping.rs` asks which spawned pids are still children

@@ -75,10 +75,15 @@ if is_final_removal "$@"; then
   if [ -n "$uninstall_home" ] && [ -d "$uninstall_home" ]; then
     unit_dir="${XDG_CONFIG_HOME:-$uninstall_home/.config}/systemd/user"
     # agent-harbor-tier1 is the background process's registration from before
-    # it was renamed (ah-tier1 -> ah-background).
+    # it was renamed (ah-tier1 -> ah-background). The background process's
+    # enable link is under graphical-session.target.wants when it was
+    # registered from a session with that target, else under
+    # default.target.wants (specs/Agent-Harbor-GUI.md, "Background Process
+    # Login Start From an AppImage", rule 4); both are removed.
     for unit in agent-harbor-daemon.service agent-harbor-background.service agent-harbor-tier1.service; do
       rm -f "$unit_dir/$unit" 2>/dev/null || true
       rm -f "$unit_dir/default.target.wants/$unit" 2>/dev/null || true
+      rm -f "$unit_dir/graphical-session.target.wants/$unit" 2>/dev/null || true
     done
     # macOS profiles can exist on a machine served by these archives too
     # (Homebrew on Linux aside, the cask's `zap` covers the normal path); the
