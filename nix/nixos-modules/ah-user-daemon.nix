@@ -6,6 +6,14 @@
 # This module installs a systemd user service definition and a user activation
 # hook. The hook performs the Nix-specific GC-root orchestration and then calls
 # the package-manager-neutral installed-version activation command.
+#
+# `accounts.<name>` declares, for one named account, a headless enrollment the
+# per-user daemon keeps (Self-Hosted-Fleet.md §3.2.1): the module writes the
+# account's managed configuration file /etc/agent-harbor/users/<name>.toml
+# (specs/Configuration.md § The managed layer), enables lingering so the
+# account's user manager and the daemon start at boot, and, when a vault
+# passphrase file is named, writes /etc/agent-harbor/users/<name>.env, which
+# the shared unit loads for that account alone (`EnvironmentFile=` with `%u`).
 
 {
   config,
@@ -15,6 +23,45 @@
 }:
 let
   cfg = config.services.agent-harbor.user-daemon;
+  tomlFormat = pkgs.formats.toml { };
+  managed = import ../lib/agent-harbor-managed-config.nix { inherit lib tomlFormat; };
+  optionPrefix = "services.agent-harbor.user-daemon";
+  # The account's per-account files, beside the system file
+  # (/etc/agent-harbor/config.toml): the managed layer, and the environment
+  # file the unit loads by the user manager's account name (`%u`).
+  managedConfigDir = "agent-harbor/users";
+  environmentFileUnitPath = "/etc/${managedConfigDir}/%u.env";
+  accountSubmodule =
+    { name, ... }:
+    {
+      options = managed.declarationOptions // {
+        autostart = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
+          description = ''
+            Write `[daemon] autostart = true` for ${name}, so the startup service
+            runs the daemon (a declared enrollment does not imply it,
+            Self-Hosted-Fleet.md §3.2.1).
+          '';
+        };
+
+        linger = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
+          description = ''
+            Enable lingering for ${name} (`users.users.${name}.linger`), so the
+            account's systemd user manager, and with it the daemon, starts at
+            boot rather than at the account's first login. This sets an option
+            of `users.users.${name}`, so the account must be declared there;
+            turn it off for an account created outside NixOS and run
+            `loginctl enable-linger` instead.
+          '';
+        };
+      };
+    };
+  accountsWithEnvironment = lib.filterAttrs (
+    _: account: account.vaultPassphraseFile != null
+  ) cfg.accounts;
   activationStore = cfg.activationStore;
   gcRootsDir = cfg.gcRootsDir;
   daemonGcRoot = "${gcRootsDir}/daemon-${builtins.baseNameOf "${cfg.package}"}";
@@ -85,10 +132,82 @@ in
       defaultText = lib.literalExpression ''"${pkgs.nix}/bin/nix-store"'';
       description = "nix-store executable used to register indirect GC roots for live Agent Harbor package roots.";
     };
+
+    accounts = lib.mkOption {
+      type = lib.types.attrsOf (lib.types.submodule accountSubmodule);
+      default = { };
+      example = lib.literalExpression ''
+        {
+          alice = {
+            servers.hub = {
+              url = "https://hub.example.com";
+              apiKeyFile = "/run/secrets/agent-harbor-hub.key";
+            };
+            vaultPassphraseFile = "/run/secrets/agent-harbor-vault-passphrase";
+          };
+        }
+      '';
+      description = ''
+        Accounts whose per-user daemon this host configures, keyed by login
+        name. For each one the module writes the account's managed
+        configuration file, `/etc/agent-harbor/users/<name>.toml`, which every
+        `ah` the account runs reads and no other account does; it holds paths,
+        never secrets. A server with `enroll` keeps the host enrolled with no
+        `ah login` (Self-Hosted-Fleet.md §3.2.1).
+
+        The daemon re-reads the declarations on each retry and on every `ah`
+        command that pokes it, so a changed server list applies at the next
+        `ah` command or daemon start; NixOS does not restart user units on
+        switch (`restartIfChanged = false`). A changed `vaultPassphraseFile`
+        path applies when the account's daemon next starts
+        (`systemctl --user restart agent-harbor-daemon` as the account, or a
+        reboot); a new passphrase in the same file needs no restart.
+      '';
+    };
   };
 
   config = lib.mkIf cfg.enable {
     environment.systemPackages = [ cfg.package ];
+
+    assertions =
+      lib.concatLists (
+        lib.mapAttrsToList (
+          name: account: managed.secretPathAssertions "${optionPrefix}.accounts.${name}" account
+        ) cfg.accounts
+      )
+      ++ [
+        {
+          assertion = cfg.accounts == { } || cfg.enableService;
+          message = "${optionPrefix}.accounts declares accounts whose daemon the startup service runs; set ${optionPrefix}.enableService = true.";
+        }
+      ]
+      ++ lib.mapAttrsToList (name: _: {
+        # The managed file's name is the account's login name; the daemon
+        # refuses one that could leave the directory (config-core paths.rs).
+        assertion = builtins.match "[A-Za-z0-9_][A-Za-z0-9_.-]*" name != null && name != "..";
+        message = "${optionPrefix}.accounts.\"${name}\" is not an account name the managed file can be named after.";
+      }) cfg.accounts;
+
+    # The managed layer of each account (holds paths only, so the store and
+    # /etc being world-readable is fine), and the environment file that hands
+    # that account's daemon, and no other, its vault passphrase file.
+    environment.etc =
+      lib.mapAttrs' (
+        name: account:
+        lib.nameValuePair "${managedConfigDir}/${name}.toml" {
+          source = tomlFormat.generate "agent-harbor-managed-${name}.toml" (managed.managedSettings account);
+        }
+      ) cfg.accounts
+      // lib.mapAttrs' (
+        name: account:
+        lib.nameValuePair "${managedConfigDir}/${name}.env" {
+          text = "AH_VAULT_PASSPHRASE_FILE='${account.vaultPassphraseFile}'\n";
+        }
+      ) accountsWithEnvironment;
+
+    users.users = lib.mapAttrs (_: _: { linger = true; }) (
+      lib.filterAttrs (_: account: account.linger) cfg.accounts
+    );
 
     system.userActivationScripts.agentHarborActivateInstalledVersion.text = ''
       mkdir -p ${doubleQuote activationStoreShell} ${doubleQuote gcRootsDirShell}
@@ -163,6 +282,16 @@ in
 
       serviceConfig = {
         Type = "simple";
+        # The unit is shared by every account, so a setting meant for one
+        # account's daemon comes from a file named by the account (`%u`). Only
+        # an account declared with a vaultPassphraseFile has one; the `-`
+        # makes it optional for everyone else. It holds only
+        # AH_VAULT_PASSPHRASE_FILE=<path>, never the passphrase. An
+        # environment file rather than a configuration key because both
+        # readers of the passphrase, the daemon's vault unlock and the REST
+        # server's credential stores, resolve it from the environment, before
+        # and apart from configuration.
+        EnvironmentFile = "-${environmentFileUnitPath}";
         ExecStart = "${cfg.package}/bin/ah server start --no-access-point-loop --at-startup";
         Restart = "on-failure";
         RestartSec = 2;

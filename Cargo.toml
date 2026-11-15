@@ -962,7 +962,7 @@ vt100 = { git = "https://github.com/blocksense-network/vt100-rust", branch = "ag
 
 [patch.crates-io]
 agent-client-protocol-schema = { path = "./vendor/agent-client-protocol-schema" }
-# crossterm 0.28.1 + one fix in its Unix mio event source: after a read that
+# crossterm 0.28.1 + two patches. First, in its Unix mio event source: after a read that
 # fills its 1 KiB buffer it returned the first event without draining the tty,
 # and the tty is registered edge-triggered, so the rest of a larger burst
 # (a typed note) stayed unread until the next key arrived. The live recorder's
@@ -971,6 +971,11 @@ agent-client-protocol-schema = { path = "./vendor/agent-client-protocol-schema" 
 # pieces the terminal sent"). The patch remembers a full read and reads the
 # tty again before the next poll. 0.29.0 has the same loop. Drop this once a
 # crossterm release reads the rest of a full buffer.
+# Second patch: the parser decodes xterm's modifyOtherKeys reports
+# (`CSI 27 ; modifiers ; code ~`, tmux's default `extended-keys-format`),
+# which 0.28 and 0.29 drop as unknown special keys, so the live recorder's
+# leader arrives in that form too (specs/ah-agent-record.md §6.0.5 LRK-AREQ2).
+# Drop it once a crossterm release parses the form.
 crossterm = { path = "./vendor/crossterm" }
 # This fork adds architecture-aware Detours library selection while retaining
 # the published 0.2.0 manifest: its only direct dependency is windows 0.48.
