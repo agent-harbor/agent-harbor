@@ -1,0 +1,346 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Evaluation test of the fleet hub's appliance mode
+# (services.agent-harbor.fleet-hub.dataVolume / database.backend / bootstrap;
+# specs/One-Click-Cloud-Launchers.md § Appliance Architecture & Persistent
+# Volume Layout, milestone M1).
+#
+# It evaluates the module in a set of NixOS configurations and checks, without
+# booting a VM or building anything:
+#
+#   1. the `/var/lib/ah` hierarchy (config/, identity/, bootstrap/, api-keys/,
+#      db/, recordings/, vault/, acme/ and their sub-directories) is declared
+#      with the specified modes and the hub's account as owner;
+#   2. every unit that touches the volume (hub, first boot, SQLite snapshot,
+#      PostgreSQL) carries `RequiresMountsFor=/var/lib/ah`, and the hub runs the
+#      layout/mount enforcement as root before it starts;
+#   3. the sqlite profile keeps the database in `db/`, snapshots it hourly and
+#      leaves PostgreSQL off; the postgresql profile enables
+#      `services.agent-harbor.postgresql` with its data under
+#      `/var/lib/ah/postgresql/16`, orders the hub after it and drops the
+#      snapshot job;
+#   4. the first-boot unit generates the bootstrap token before the hub and the
+#      hub requires it; the hub's environment names the state directory and the
+#      tmpfs directory of the plaintext token;
+#   5. a device makes the module declare the `ext4` mount with `nosuid,nodev`;
+#   6. without `dataVolume.enable` nothing of the above appears: the classic
+#      layout and units are unchanged;
+#   7. the evaluation-time refusals.
+#
+# Stub justification: `package` is a shell script named `ah`; nothing is built
+# or run. What is under test is the module's rendering. The binary's own
+# behaviour is covered elsewhere: `ah server bootstrap-token` and the redemption
+# route by crates/ah-rest-server/tests/oss_bootstrap_token.rs and
+# crates/ah-cli/tests/login_bootstrap_token_e2e.rs, and the unit scripts' effect
+# on a booted system by the fleet-hub VM test (ah-fleet-hub-test.nix).
+#
+# Run this test with:
+#   nix build .#checks.x86_64-linux.ah-fleet-hub-volume-eval-test
+# or, without a Linux builder, evaluate its findings (an empty string passes):
+#   nix eval --raw .#checks.x86_64-linux.ah-fleet-hub-volume-eval-test.EVAL_PROBLEMS
+
+{
+  pkgs ? import <nixpkgs> { },
+  system ? pkgs.stdenv.hostPlatform.system,
+}:
+
+let
+  inherit (pkgs) lib;
+
+  stub = pkgs.writeShellScriptBin "ah" "exit 0";
+
+  base = {
+    boot.loader.grub.enable = false;
+    fileSystems."/" = {
+      device = "none";
+      fsType = "tmpfs";
+    };
+    system.stateVersion = "25.05";
+    services.agent-harbor.fleet-hub = {
+      enable = true;
+      package = stub;
+      gatewayUrl = "https://hub.example.com:9443";
+      fleet.listen = "0.0.0.0:9443";
+    };
+  };
+
+  evaluate =
+    module:
+    (import (pkgs.path + "/nixos/lib/eval-config.nix") {
+      inherit system pkgs;
+      modules = [
+        ../ah-fleet-hub.nix
+        ../ah-postgresql.nix
+        base
+        module
+      ];
+    }).config;
+
+  failedAssertions = config: map (a: a.message) (lib.filter (a: !a.assertion) config.assertions);
+
+  set = attrs: { services.agent-harbor.fleet-hub = attrs; };
+
+  check = name: ok: lib.optional (!ok) name;
+
+  # -- Configurations ------------------------------------------------------
+
+  sqliteConfig = evaluate (set {
+    dataVolume.enable = true;
+    rest.host = "0.0.0.0";
+  });
+  withDevice = evaluate (set {
+    dataVolume = {
+      enable = true;
+      device = "/dev/disk/by-label/ah-data";
+    };
+  });
+  postgresConfig = evaluate (set {
+    dataVolume.enable = true;
+    database.backend = "postgresql";
+  });
+  classicConfig = evaluate { };
+
+  hub = config: config.systemd.services.ah-fleet-hub;
+  mountsFor = unit: unit.unitConfig.RequiresMountsFor or [ ];
+  rules = config: config.systemd.tmpfiles.rules;
+  hasRule = config: rule: lib.elem rule (rules config);
+  hasAny = config: prefix: lib.any (lib.hasPrefix prefix) (rules config);
+
+  # -- 1: the hierarchy ------------------------------------------------------
+
+  hierarchy = {
+    "config" = "0700";
+    "identity" = "0700";
+    "identity/tls-internal" = "0700";
+    "bootstrap" = "0700";
+    "api-keys" = "0700";
+    "db" = "0700";
+    "db/backups" = "0700";
+    "recordings" = "0750";
+    "vault" = "0700";
+    "vault/blobs" = "0700";
+    "acme" = "0700";
+  };
+
+  hierarchyProblems =
+    lib.concatLists (
+      lib.mapAttrsToList (
+        dir: mode:
+        check "hierarchy: /var/lib/ah/${dir} is not declared ${mode} ah:ah" (
+          hasRule sqliteConfig "d /var/lib/ah/${dir} ${mode} ah ah -"
+        )
+      ) hierarchy
+    )
+    ++ check "hierarchy: the root of the volume is not 0700 ah:ah" (
+      hasRule sqliteConfig "d /var/lib/ah 0700 ah ah -"
+    )
+    ++ check "hierarchy: the service account is not `ah`" (
+      sqliteConfig.users.users ? ah && sqliteConfig.users.groups ? ah
+    )
+    ++ check "hierarchy: the state directory is not the volume" (
+      sqliteConfig.services.agent-harbor.fleet-hub.stateDir == "/var/lib/ah"
+    )
+    ++ check "hierarchy: the identity files are not named as the spec names them" (
+      let
+        identity = sqliteConfig.services.agent-harbor.fleet-hub.identity;
+      in
+      identity.caCertPath == "/var/lib/ah/identity/ca.crt"
+      && identity.caKeyPath == "/var/lib/ah/identity/ca.key"
+      && identity.tokenKeyPath == "/var/lib/ah/identity/token.key"
+    );
+
+  # -- 2: the mount dependency ------------------------------------------------
+
+  mountProblems =
+    check "hub: RequiresMountsFor does not name /var/lib/ah" (
+      lib.elem "/var/lib/ah" (mountsFor (hub sqliteConfig))
+    )
+    ++ check "hub: does not enforce the layout as root before it starts" (
+      let
+        pre = (hub sqliteConfig).serviceConfig.ExecStartPre;
+      in
+      lib.length pre == 1 && lib.hasPrefix "+" (lib.head pre)
+    )
+    ++ check "first boot: RequiresMountsFor does not name /var/lib/ah" (
+      lib.elem "/var/lib/ah" (mountsFor sqliteConfig.systemd.services.ah-hub-first-boot)
+    )
+    ++ check "snapshot: RequiresMountsFor does not name /var/lib/ah" (
+      lib.elem "/var/lib/ah" (mountsFor sqliteConfig.systemd.services.ah-hub-sqlite-backup)
+    )
+    ++ check "postgresql: RequiresMountsFor does not name /var/lib/ah" (
+      lib.elem "/var/lib/ah" (mountsFor postgresConfig.systemd.services.postgresql)
+    )
+    ++ check "hub: the volume's state directory is not StateDirectory=ah" (
+      (hub sqliteConfig).serviceConfig.StateDirectory == "ah"
+    );
+
+  # -- 3: the database profiles -------------------------------------------------
+
+  databaseProblems =
+    check "sqlite: the database is not db/daemon.sqlite" (
+      (hub sqliteConfig).environment.AH_DAEMON_DB_PATH == "/var/lib/ah/db/daemon.sqlite"
+    )
+    ++ check "sqlite: no hourly snapshot timer" (
+      sqliteConfig.systemd.timers.ah-hub-sqlite-backup.timerConfig.OnCalendar == "hourly"
+      && lib.elem "timers.target" sqliteConfig.systemd.timers.ah-hub-sqlite-backup.wantedBy
+    )
+    ++ check "sqlite: the snapshot job is not a oneshot as the hub's account" (
+      let
+        sc = sqliteConfig.systemd.services.ah-hub-sqlite-backup.serviceConfig;
+      in
+      sc.Type == "oneshot" && sc.User == "ah"
+    )
+    ++ check "sqlite: the snapshot job may write outside db/backups" (
+      sqliteConfig.systemd.services.ah-hub-sqlite-backup.serviceConfig.ReadWritePaths == [
+        "/var/lib/ah/db/backups"
+      ]
+    )
+    ++ check "sqlite: PostgreSQL is enabled" (!sqliteConfig.services.postgresql.enable)
+    ++ check "postgresql: services.agent-harbor.postgresql is not enabled" (
+      postgresConfig.services.agent-harbor.postgresql.enable
+    )
+    ++ check "postgresql: the data directory is not /var/lib/ah/postgresql/16" (
+      postgresConfig.services.postgresql.dataDir == "/var/lib/ah/postgresql/16"
+    )
+    ++ check "postgresql: /var/lib/ah/postgresql is not owned by postgres" (
+      hasRule postgresConfig "d /var/lib/ah/postgresql 0700 postgres postgres -"
+    )
+    ++ check "postgresql: the hub does not start after PostgreSQL" (
+      lib.elem "postgresql.service" (hub postgresConfig).after
+    )
+    ++ check "postgresql: the sqlite snapshot job is still scheduled" (
+      !(postgresConfig.systemd.timers ? ah-hub-sqlite-backup)
+    )
+    ++ check "sqlite: the PostgreSQL parent directory is declared" (
+      !(hasAny sqliteConfig "d /var/lib/ah/postgresql")
+    );
+
+  # -- 4: first boot -------------------------------------------------------------
+
+  firstBoot = sqliteConfig.systemd.services.ah-hub-first-boot;
+
+  firstBootProblems =
+    check "first boot: does not run `ah server bootstrap-token --init`" (
+      lib.hasSuffix "/bin/ah server bootstrap-token --init" firstBoot.serviceConfig.ExecStart
+    )
+    ++ check "first boot: is not a oneshot that stays active" (
+      firstBoot.serviceConfig.Type == "oneshot" && firstBoot.serviceConfig.RemainAfterExit
+    )
+    ++ check "first boot: is not ordered before the hub" (
+      lib.elem "ah-fleet-hub.service" firstBoot.before
+    )
+    ++ check "first boot: the hub does not require it" (
+      lib.elem "ah-hub-first-boot.service" (hub sqliteConfig).requires
+      && lib.elem "ah-hub-first-boot.service" (hub sqliteConfig).after
+    )
+    ++ check "first boot: the plaintext directory is removed with the unit" (
+      firstBoot.serviceConfig.RuntimeDirectoryPreserve == "yes"
+      && firstBoot.serviceConfig.RuntimeDirectory == "ah-bootstrap"
+      && firstBoot.serviceConfig.RuntimeDirectoryMode == "0700"
+    )
+    ++ check "hub: the environment does not name the state directory and the tmpfs directory" (
+      let
+        env = (hub sqliteConfig).environment;
+      in
+      env.AH_HUB_STATE_DIR == "/var/lib/ah" && env.AH_BOOTSTRAP_RUNTIME_DIR == "/run/ah-bootstrap"
+    )
+    ++ check "hub: cannot unlink the plaintext token (its directory is read-only)" (
+      lib.elem "/run/ah-bootstrap" (hub sqliteConfig).serviceConfig.ReadWritePaths
+    )
+    ++
+      check
+        "appliance: the evaluation is refused (a non-loopback hub needs no API key with a bootstrap token)"
+        (failedAssertions sqliteConfig == [ ]);
+
+  # -- 5: the device -------------------------------------------------------------
+
+  deviceProblems =
+    check "device: the volume is not mounted ext4 at /var/lib/ah" (
+      withDevice.fileSystems."/var/lib/ah".fsType == "ext4"
+      && withDevice.fileSystems."/var/lib/ah".device == "/dev/disk/by-label/ah-data"
+    )
+    ++ check "device: the mount is not nosuid,nodev" (
+      lib.all (opt: lib.elem opt withDevice.fileSystems."/var/lib/ah".options) [
+        "nosuid"
+        "nodev"
+      ]
+    )
+    ++ check "device: no mount is declared without a device" (
+      !(sqliteConfig.fileSystems ? "/var/lib/ah")
+    );
+
+  # -- 6: the classic layout is untouched -------------------------------------
+
+  classicProblems =
+    check "classic: the state directory changed" (
+      classicConfig.services.agent-harbor.fleet-hub.stateDir == "/var/lib/agent-harbor-hub"
+    )
+    ++ check "classic: the account changed" (classicConfig.users.users ? ah-hub)
+    ++ check "classic: a first-boot unit appeared" (
+      !(classicConfig.systemd.services ? ah-hub-first-boot)
+    )
+    ++ check "classic: a snapshot timer appeared" (
+      !(classicConfig.systemd.timers ? ah-hub-sqlite-backup)
+    )
+    ++ check "classic: the hub requires a mount" (mountsFor (hub classicConfig) == [ ])
+    ++ check "classic: the hub enforces a layout" (
+      (hub classicConfig).serviceConfig.ExecStartPre == [ ]
+    )
+    ++ check "classic: the identity file names changed" (
+      classicConfig.services.agent-harbor.fleet-hub.identity.caCertPath
+      == "/var/lib/agent-harbor-hub/identity/executor-ca.crt"
+    )
+    ++ check "classic: the database moved" (
+      !((hub classicConfig).environment ? AH_DAEMON_DB_PATH)
+      && !((hub classicConfig).environment ? AH_HUB_STATE_DIR)
+    );
+
+  # -- 7: refusals ---------------------------------------------------------------
+
+  expectFailure =
+    name: module: needle:
+    let
+      failed = failedAssertions (evaluate module);
+    in
+    check "refusal: ${name} was accepted" (lib.any (m: lib.hasInfix needle m) failed);
+
+  refusalProblems =
+    expectFailure "a state directory other than the volume" (set {
+      dataVolume.enable = true;
+      stateDir = "/var/lib/elsewhere";
+    }) "stateDir must be dataVolume.path"
+    ++ expectFailure "the bootstrap token without the data volume" (set {
+      bootstrap.enable = true;
+    }) "enable dataVolume as well"
+    ++ expectFailure "a non-loopback REST listener with no credential and no bootstrap token" (set {
+      rest.host = "0.0.0.0";
+    }) "requires apiKeyFile, apiKeyFiles or bootstrap.enable"
+    ++ expectFailure "a relative volume path" (set {
+      dataVolume = {
+        enable = true;
+        path = "var/lib/ah";
+      };
+      stateDir = "var/lib/ah";
+    }) "absolute path";
+
+  evalProblems =
+    hierarchyProblems
+    ++ mountProblems
+    ++ databaseProblems
+    ++ firstBootProblems
+    ++ deviceProblems
+    ++ classicProblems
+    ++ refusalProblems;
+in
+pkgs.runCommand "ah-fleet-hub-volume-eval-test"
+  {
+    EVAL_PROBLEMS = lib.concatStringsSep "\n" evalProblems;
+  }
+  ''
+    if [ -n "$EVAL_PROBLEMS" ]; then
+      printf '%s\n' "$EVAL_PROBLEMS" >&2
+      exit 1
+    fi
+    touch "$out"
+  ''

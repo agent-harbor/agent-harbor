@@ -198,7 +198,11 @@ fi
 # until then the daemon has no hub (`local_only`), as before.
 ACCOUNT_LIMITS_HUB_CONFIG="$TEST_RUN_DIR/account-limits-hub.json"
 rm -f "$ACCOUNT_LIMITS_HUB_CONFIG"
-"$MOCK_SERVER_BIN" \
+# The mock stores user preferences like the real server (a JSON file). Keep that file in this
+# run's directory: without it a spec that writes a preference (the Show real cost choice,
+# WPAR-AREQ1) would overwrite the developer's own ~/.config/agent-harbor/preferences.json.
+AH_USER_PREFERENCES_PATH="$TEST_RUN_DIR/user-preferences.json" \
+  "$MOCK_SERVER_BIN" \
   --bind 127.0.0.1:0 \
   --cors \
   --log-level info \

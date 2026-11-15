@@ -194,6 +194,12 @@ fn initialize_shim() {
         disable_auto_propagation();
     }
 
+    // A child may leave the session by carrying the marker only where no exec
+    // veto is configured: with one, every child must meet the hooks.
+    if crate::exec_veto::config().is_none() {
+        stackable_hooks::auto_propagation::honour_leave_marker();
+    }
+
     if is_sandboxed {
         // No recorder I/O and no self-report: the image's seccomp filter
         // kills the process on a syscall it did not list.

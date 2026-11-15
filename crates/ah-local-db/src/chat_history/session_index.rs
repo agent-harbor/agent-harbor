@@ -585,6 +585,32 @@ pub struct SessionIndexBacklogItem {
     pub acknowledged_seq: i64,
 }
 
+/// Which sessions a backlog query returns
+/// ([`EncryptedChatHistoryStore::session_index_backlog_scoped`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionIndexBacklogScope {
+    /// Every session whose entry is missing or older than its recording:
+    /// what a search must cover.
+    MissingOrStale,
+    /// Only the sessions without an entry row: what a listing of the
+    /// entries cannot show. A stale entry is listed as it is.
+    Missing,
+}
+
+impl SessionIndexBacklogScope {
+    /// The predicate on the entry `c` and the recording `r`, after the
+    /// tenant's own condition.
+    const fn entry_predicate(self) -> &'static str {
+        match self {
+            Self::MissingOrStale => {
+                "(c.session_id IS NULL OR c.index_source_seq IS NULL \
+                 OR COALESCE(r.acknowledged_seq, 0) > c.index_source_seq)"
+            }
+            Self::Missing => "c.session_id IS NULL",
+        }
+    }
+}
+
 /// A session search ([`EncryptedChatHistoryStore::search_session_index`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionIndexQuery {
@@ -1460,21 +1486,46 @@ impl EncryptedChatHistoryStore {
         include_rowless_recordings: bool,
         limit: usize,
     ) -> ChatHistoryResult<Vec<SessionIndexBacklogItem>> {
+        Self::session_index_backlog_scoped(
+            conn,
+            org_id,
+            include_rowless_recordings,
+            SessionIndexBacklogScope::MissingOrStale,
+            limit,
+        )
+        .await
+    }
+
+    /// [`Self::session_index_backlog`], restricted to `scope`, in the same
+    /// order.
+    ///
+    /// # Errors
+    ///
+    /// The database error.
+    pub async fn session_index_backlog_scoped(
+        conn: &mut sqlx::AnyConnection,
+        org_id: &str,
+        include_rowless_recordings: bool,
+        scope: SessionIndexBacklogScope,
+        limit: usize,
+    ) -> ChatHistoryResult<Vec<SessionIndexBacklogItem>> {
         let limit = i64::try_from(limit.max(1)).unwrap_or(i64::MAX);
+        let entry_predicate = scope.entry_predicate();
         // `sessions.org_id` is a `uuid` on PostgreSQL and text on SQLite;
         // compared as text in both.
         let sql = portable_conn(
             conn,
-            "SELECT s.id AS session_id, COALESCE(r.acknowledged_seq, 0) AS acknowledged_seq \
-             FROM sessions s \
-             LEFT JOIN recordings_index r ON r.session_id = s.id \
-             LEFT JOIN chat_sessions c \
-                    ON c.session_id = s.id AND c.org_id = CAST(s.org_id AS TEXT) \
-             WHERE CAST(s.org_id AS TEXT) = ? \
-               AND (c.session_id IS NULL OR c.index_source_seq IS NULL \
-                    OR COALESCE(r.acknowledged_seq, 0) > c.index_source_seq) \
-             ORDER BY s.started_at DESC, s.id ASC \
-             LIMIT ?",
+            &format!(
+                "SELECT s.id AS session_id, COALESCE(r.acknowledged_seq, 0) AS acknowledged_seq \
+                 FROM sessions s \
+                 LEFT JOIN recordings_index r ON r.session_id = s.id \
+                 LEFT JOIN chat_sessions c \
+                        ON c.session_id = s.id AND c.org_id = CAST(s.org_id AS TEXT) \
+                 WHERE CAST(s.org_id AS TEXT) = ? \
+                   AND {entry_predicate} \
+                 ORDER BY s.started_at DESC, s.id ASC \
+                 LIMIT ?"
+            ),
         );
         let rows = sqlx::query(&sql).bind(org_id).bind(limit).fetch_all(&mut *conn).await?;
         let mut items = Vec::with_capacity(rows.len());
@@ -1487,17 +1538,20 @@ impl EncryptedChatHistoryStore {
         }
         if include_rowless_recordings && (items.len() as i64) < limit {
             let rest = limit - items.len() as i64;
+            // `COALESCE` in the shared predicate is a no-op here:
+            // `recordings_index.acknowledged_seq` is `NOT NULL`.
             let sql = portable_conn(
                 conn,
-                "SELECT r.session_id AS session_id, r.acknowledged_seq AS acknowledged_seq \
-                 FROM recordings_index r \
-                 LEFT JOIN sessions s ON s.id = r.session_id \
-                 LEFT JOIN chat_sessions c ON c.session_id = r.session_id AND c.org_id = ? \
-                 WHERE s.id IS NULL \
-                   AND (c.session_id IS NULL OR c.index_source_seq IS NULL \
-                        OR r.acknowledged_seq > c.index_source_seq) \
-                 ORDER BY r.session_id ASC \
-                 LIMIT ?",
+                &format!(
+                    "SELECT r.session_id AS session_id, r.acknowledged_seq AS acknowledged_seq \
+                     FROM recordings_index r \
+                     LEFT JOIN sessions s ON s.id = r.session_id \
+                     LEFT JOIN chat_sessions c ON c.session_id = r.session_id AND c.org_id = ? \
+                     WHERE s.id IS NULL \
+                       AND {entry_predicate} \
+                     ORDER BY r.session_id ASC \
+                     LIMIT ?"
+                ),
             );
             let rows = sqlx::query(&sql).bind(org_id).bind(rest).fetch_all(&mut *conn).await?;
             for row in &rows {

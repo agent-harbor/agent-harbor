@@ -7730,6 +7730,31 @@ impl TaskExecutor {
         let mut cmd = tokio::process::Command::new(&ah_path);
         apply_agent_env_overrides(&mut cmd, &self.agent_env_overrides);
         cmd.env("AH_BRANCH_EPHEMERAL_OWNER", "1");
+        // The obligation above went to THIS server's ledger, which is the
+        // daemon's default database only when this is the daemon's own server.
+        // Tell the allocator's `--branch-id` guard which file to read (after
+        // the operator overrides, which must not redirect it). A ledger that is
+        // not a SQLite file (PostgreSQL, in memory) cannot be named to another
+        // process, so the allocator falls back to the daemon's database and
+        // refuses a branch that database does not name: such a server cannot
+        // provision a workspace through `ah branch create` until the hosted
+        // ledger path lands (specs/Agent-Session-Supervision.md section 3.1,
+        // rule 7).
+        match self.db.sqlite_file_path().await {
+            Ok(Some(ledger)) => {
+                cmd.env(ah_local_db::WORKSPACE_RESERVATION_LEDGER_ENV, ledger);
+            }
+            Ok(None) => {
+                cmd.env_remove(ah_local_db::WORKSPACE_RESERVATION_LEDGER_ENV);
+            }
+            Err(error) => {
+                return Err(anyhow::anyhow!(
+                    "cannot tell the workspace allocator which ledger holds session {}'s \
+                     obligation: {error}",
+                    session.id
+                ));
+            }
+        }
         if let Some(cache_home) = workspace_cache_home.as_ref() {
             cmd.env("AH_CACHE_HOME", cache_home);
             info!(
