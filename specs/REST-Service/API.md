@@ -1707,6 +1707,25 @@ with `ah <agent>` (`ah acp client` for `acp`, `ah agent start` for the
 internal types), which runs the selection, remote or local, before the agent
 process starts and binds the choice to the task's session.
 
+#### Create Task / Session: the Manager's baseline conversation
+
+☐ Proposed (2026-11-15), for the operator; it implements the operator's decision of
+2026-11-14 ([Manager-Agent.md FM-AREQ36](../Manager-Agent.md#fm-areq36-claude-codes-manager-sessions-are-made-by-the-proxy-fed-baseline)).
+An entry of `agents[]` may carry `managerFeed` in its `settings` map:
+`{ "conversation": <uuid>, "launch": "start" | "resume" | "fork", "stateDir": <absolute path> }`.
+It names one process of the Manager's proxy-fed baseline conversation
+([Manager-Agent.md § the proxy-fed baseline host](../Manager-Agent.md#the-seed-fixed-order-append-only-fm-areq22)). The
+executor hands Claude Code `--session-id <uuid>`, `--resume <uuid>` or `--resume <uuid>
+--fork-session` as arguments after the launcher's `--`. Only the Manager's own launches
+(launch caller `manager`) may carry it, and only for Claude Code launched natively by
+this server. Any other caller, agent, an executor placement or an orchestrated engine
+is a `400` that says why, and so is a value that does not parse. The setting would
+otherwise let a client start, resume or fork a conversation by its id. The launch
+checks the same thing again. A session whose execution contract was not admitted for
+the caller `manager` is refused when it starts. This also covers
+`POST /api/v1/sessions`, which has no contract, and an SDK sub-session, which never
+inherits the setting.
+
 #### Context Breakdown
 
 Approved by the operator on 2026-11-11
