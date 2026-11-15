@@ -88,10 +88,14 @@ says was read.
       candidate's `reasoning`, or your opinion of the claim.
    4. Apply the verdict. `UPHELD`: file the claim as written. `CORRECTED`: apply every
       correction, then file. `NOT_UPHELD`, or `clears_bar` false: do not file. What is real and
-      below the bar goes on that document's corrections list.
-   5. File it as a provisional issue, with the checker's kind and severity, and say in its
-      evidence that the check was made and what it changed. Push at once. If a bound is
-      reached, hold the finding in the ledger and file it when a place frees.
+      below the bar goes on that document's corrections list, and so does stale text that the
+      code or a recorded decision already settles.
+   5. If the checker's `measured` shows the failure the claim states, the finding has been
+      demonstrated: file it as an open issue with that command and output, and send it to no
+      confirmer. Otherwise file it as a provisional issue. Either way, use the checker's kind
+      and severity, and say in the evidence that the check was made and what it changed. Push
+      at once. If a bound is reached, hold the finding in the ledger and file it when a place
+      frees.
 3. **Findings that wait on a decision.** A finding in the text alone, or one whose test cannot
    be written until the owner chooses which statement governs, is filed once per decision and
    marked as awaiting a decision. Its record states the question, the possible answers with
@@ -111,6 +115,9 @@ answers:
 
 - read the failing output yourself, and accept `CONFIRMED` only if it shows the stated reason
   and not a failure in setup;
+- when `expectation_proposed` is set, the test shows what the software does and the owner has
+  still to agree that it is wrong: say so in the record's status, and list the proposal under
+  the decisions needed;
 - make the record true if the confirmer could not: the confirmation section, the corrections,
   the status;
 - for `BEHAVIOUR_CORRECT`, close the issue as invalid, after noting on the corrections list

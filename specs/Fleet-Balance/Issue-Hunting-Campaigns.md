@@ -169,7 +169,9 @@ confirms a finding may go on to fix it.
    something that does not work, two implementers would build incompatibly, or
    a user would be harmed. The finding is filed as the checker corrected it. A
    finding the checker did not uphold, or upheld only below the bar, is not
-   filed.
+   filed. A checker that can settle the claim by a short run of the software
+   does so. A finding it watched fail is filed `open` with that command and
+   output, and needs no confirming session.
 2. **File as provisional.** The finding is filed with
    `ah agent issue new --status provisional`
    ([Agentic-Issue-Tracking.md → `ah agent issue new`](../Agentic-Issue-Tracking.md#ah-agent-issue-new)),
@@ -247,8 +249,8 @@ A project overrides them as it overrides any other workflow template.
 > [!NOTE]
 > The split is sized from a measurement. In the first test drive of this
 > lifecycle, on projects of different kinds, every confirmation that finished
-> upheld its finding: none of the first nine overturned one that had passed
-> its check. In the session that reported its token use by step, hunting took
+> upheld its finding: none of the first thirteen overturned one that had
+> passed its check. In the session that reported its token use by step, hunting took
 > 20% of the sub-agent tokens, the independent checks 42% and the
 > confirmations 38%. The check is where findings were dropped and corrected,
 > so it keeps the stronger agent. Confirmation changed no verdict, so it goes

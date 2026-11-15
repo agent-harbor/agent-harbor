@@ -36,7 +36,9 @@ it. Where the record is not enough to work from, what it lacks is part of your a
    or says "Not specified. Proposed:". Where two statements conflict and the project's own
    order of authority does not say which governs, do not choose. The outcome is
    `NEEDS_DECISION`, and `question` states the question, the possible answers with the
-   statements behind each, and what each answer would change.
+   statements behind each, and what each answer would change. Where the expectation is a
+   proposal, write the test against the proposal, say in the test's header that it encodes a
+   proposal, and set `expectation_proposed` in your answer.
 5. **Write the adversarial test.**
    - It encodes the expected behaviour, and is built to provoke the specific failure the issue
      describes.
@@ -98,6 +100,7 @@ Answer with a single JSON object and nothing else:
     "branch": "",
     "commit": "",
     "base_commit": "",
+    "sibling_commits": "",
     "command": "",
     "platform": "",
     "toolchain": ""
@@ -107,6 +110,7 @@ Answer with a single JSON object and nothing else:
   "record_corrections": ["<what the test showed the record to have wrong>"],
   "side_findings": ["<anything else you measured that bears on the fix>"],
   "record_lacked": ["<what you had to work out that the record should have said>"],
+  "expectation_proposed": false,
   "tracker_updated": false,
   "blocked_by": "",
   "question": "",
@@ -114,7 +118,8 @@ Answer with a single JSON object and nothing else:
 }
 ```
 
-`home` is `expected-failure`, `branch` or `patch`. `patch` carries the whole test as a patch
+`home` is `expected-failure`, `branch` or `patch`. `sibling_commits` names the commit of each
+other repository the test was built against. `patch` carries the whole test as a patch
 when `home` is `patch`, and is empty otherwise. `blocked_by` is filled for `COULD_NOT_RUN`, and
 `question` for `NEEDS_DECISION`. `record_lacked` may be empty. It is read as a measure of the
 record, not of you.

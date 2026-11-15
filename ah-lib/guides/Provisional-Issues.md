@@ -92,12 +92,14 @@ Use the record shape of [Recording-Issues.md](Recording-Issues.md), with these a
 - `* Confirmation`, after `* Related`, says what would demonstrate the finding: the repository
   that owns the behaviour, the entry point to drive, the input or sequence that provokes the
   failure, and the output that would show the stated reason. It has one assertion for each claim
-  in `* Observed`. It opens with "Not yet confirmed." until the test exists. A sentence that
-  would fit any finding of the same kind is not a plan.
+  in `* Observed`. It says where a test of that kind belongs in the repository, whether the
+  comparison is exact, and which platforms and variants the test must cover. It opens with "Not
+  yet confirmed." until the test exists. A sentence that would fit any finding of the same kind
+  is not a plan.
 
 | Kind            | Meaning                                                                                                                            |
 | --------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| `divergence`    | The implementation behaves differently from what a document states                                                                 |
+| `divergence`    | The implementation behaves differently from what a document, or the code's own documented contract, states                         |
 | `contradiction` | Two statements in the project's documents cannot both hold                                                                         |
 | `mistake`       | A claim that is wrong about an operating system, a tool, a protocol or arithmetic, or requirements that cannot all be met together |
 | `design`        | A design choice that the reasoning says produces a wrong result, an insecure state or avoidable cost, with a concrete alternative  |
@@ -127,9 +129,10 @@ issue is filed:
 2. **Re-read every quote at the current head of its document.** A quote that is no longer there
    is not evidence.
 3. **Search** for an existing record, open or resolved, and for a plan that already covers the
-   work ([Recording-Issues.md](Recording-Issues.md) § "Before filing — in this order"). For a
-   contradiction, search also for text that reconciles the two statements: a plan, a recorded
-   decision, a later section.
+   work ([Recording-Issues.md](Recording-Issues.md) § "Before filing — in this order"). Look
+   also on branches where finished work waits to land, such as a release or stabilisation
+   branch: the fix may already be there. For a contradiction, search also for text that
+   reconciles the two statements: a plan, a recorded decision, a later section.
 4. **Have a reader who has not seen your reasoning check it.** In an Agent Harbor session that
    reader is a fresh session or sub-agent. Give the reader the claim in a sentence or two, each
    citation with its document and section (or file and symbol) and the commit it was read at,
@@ -143,11 +146,14 @@ issue is filed:
 
 5. **File what the reader upheld.** Apply the reader's corrections, and say under `* Evidence`
    that the check was made and what it changed. If the reader did not reach the conclusion, or
-   what it upheld is below the bar, do not file.
+   what it upheld is below the bar, do not file. If the reader ran the software and its output
+   shows the stated reason, the finding has been measured: file it `open` with that command and
+   output. The test is then owed by whoever fixes it (§ "Fixing: the regression test").
 
 **The bar.** A finding is worth an issue when a competent implementer following the text would
 build something that does not work, when two implementers would build incompatibly, or when a
-user or operator would be harmed.
+user or operator would be harmed. The bar is for findings made by reading. A defect you measured
+is recorded as [Recording-Issues.md](Recording-Issues.md) says.
 
 A finding below the bar is fixed directly when you are certain and the document is yours to
 change. Otherwise it goes on a list of proposed corrections for that document. Keep one list
@@ -188,7 +194,11 @@ rule 6.
    outranks design, a document the project names as normative outranks a subsystem document, and
    a later dated decision by the owner outranks earlier text. When nothing settles it, the choice
    is the owner's. Record the question as § "Findings with no behaviour behind them" describes
-   and stop there: an agent does not make this decision.
+   and stop there: an agent does not make this decision. Where `* Expected` is a proposal ("Not
+   specified. Proposed:"), the test encodes the proposal and says so in its header. It shows
+   what the software does today. Whether that is a defect is still the owner's to say: the
+   record's qualifier says that the expectation is proposed, and the fix begins with the owner
+   accepting it.
 7. **Write the adversarial test.**
    - It encodes the expected behaviour, and is built to provoke the specific failure the issue
      describes: the second user, the crash between two writes, the planted link, the edit that
@@ -206,8 +216,9 @@ rule 6.
      interrupted session then loses nothing. § "Where the failing test lives" says where that
      commit goes.
 8. **Record the confirmation.** Fill in `* Confirmation`: the test's path and repository, the
-   commit it ran at, the command, the platform, the binary and its version, the failing output,
-   and what the test does not cover. Correct the rest of the record where the test showed it to
+   commit it ran at, the commits of any sibling repositories it was built against, the command,
+   the platform, the binary and its version, the failing output, and what the test does not
+   cover. Correct the rest of the record where the test showed it to
    be wrong: a narrower trigger, a different expected value, a claim that did not hold. Anything
    else you measured on the way that bears on the fix goes under `* Evidence`, dated. Then set
    `:status:` to `open`, or to `in_progress` if you are going on to fix it. In an Agent Harbor
