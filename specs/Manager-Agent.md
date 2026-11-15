@@ -762,16 +762,31 @@ seed and then the event part as its prompt, no repository, and the agent and mod
 `ah.manager.role = evaluation` and runs in the default organization, as its owner on a
 single-user deployment. Every session runs in one fixed directory outside any git
 repository, so the agent's start-up puts the same context ahead of the seed each time.
-A directory inside a repository is refused, because the agent would add the
-repository's changing status there. Ending a session cancels its task. Its events and
-status are the server's own sessions'.
+The directory must be an absolute path that the server's execution settings allow for
+a workspace. A directory inside a repository is refused, because the agent would add
+the repository's changing status there. It is checked before the directory is
+created, through links, and counts a `.git` entry of any kind (a directory, a worktree's
+or submodule's file, a link). It is checked again before every spawn, because the
+Manager's own agent may make a repository there. ☐ Open: an instruction file an agent
+reads from the directory or one above it (`AGENTS.md`, `CLAUDE.md`) is not checked for,
+and one written there changes every later spawn's prefix (part 1 below).
+
+Ending a session cancels its task, found from the session's record, and a cancel that
+fails is retried twice, one second and then two seconds later. At the server's start,
+every running session labelled `evaluation` that a previous run left is ended. An
+evaluation does not survive a restart, and the scheduler would otherwise continue that
+session's turn end like any other's. They are listed before this run's Manager is
+installed, so none of this run's sessions is among them. Its events and status are the
+server's own sessions'. The launch has no idempotency key and no binding, so no
+binding's budget counts the Manager's sessions.
 
 The server starts this Manager when its configuration resolves a Manager agent and
 names where the Manager's sessions are made from: the workspace whose journal seeds
 them and the directory they run in. Without the second, it reports
-`manager_session_unavailable`. An ACP launch of the Manager counts as an agent the
-table does not list, because `manager.agent` names no ACP command for the server to
-read. ☐ Open, for the operator: which workspace the per-user daemon's Manager reads
+`manager_session_unavailable`. It also reports that code, with the reason, when it
+could not start the Manager. It does not start one on a multi-tenant server, which has
+no single organization for it to serve, or for an ACP agent, since `manager.agent`
+names no ACP command to launch one with. ☐ Open, for the operator: which workspace the per-user daemon's Manager reads
 its seed from, since one machine may enroll several. Until that is decided, the daemon
 names none and starts no Manager.
 
@@ -2104,11 +2119,11 @@ These points the decisions above leave to the implementation:
   session with a Manager role, which go to the operator. The fresh spawn
   host is built (§ The seed, "the fresh spawn host"); a server installs
   this Manager when it is told where its sessions are made from. The host
-  must also end, at the server's start, every
-  running session labelled `evaluation` that a previous run left (an
-  evaluation does not survive a restart), and retry an end that failed:
-  such a session would otherwise outlive its hold, and its turn end would
-  be continued like any other's.
+  ends, at the server's start, every running session labelled
+  `evaluation` that a previous run left (an evaluation does not survive a
+  restart), and retries an end that failed: such a session would
+  otherwise outlive its hold, and its turn end would be continued like
+  any other's.
 - **Which boundary.** A task's Manager settings (`CreateTaskRequest.manager`:
   its `--auto-answer` set and `--auto-answer-timing`) are stored with its
   session, so they apply after a restart too. A session with no stored set
