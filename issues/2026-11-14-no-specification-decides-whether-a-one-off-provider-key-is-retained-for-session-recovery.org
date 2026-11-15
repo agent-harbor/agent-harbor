@@ -1,0 +1,95 @@
+#+TITLE: No specification decides whether a one-off provider key is retained for session recovery
+
+* Issue
+  :PROPERTIES:
+  :status: open (needs an operator decision; M1 ships option (a), see Suggested direction)
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor @ 16b3e8f7dd6 (agents)
+  :area: specs/Agent-Session-Supervision.md (§3.1 rule 3, SS-3), crates/ah-session-supervision (=redact_launch_arguments=), crates/ah-local-db/src/session_obligations.rs (capsule validator), crates/ah-credentials/src/references.rs
+  :END:
+
+* Observed
+
+  A launch can carry a provider key that no registered account owns: an explicit
+  one-off key (=--llm-api-key=, =--api-key=) or a key the launching process
+  received in its environment. The launch capsule is the only durable record of
+  how to launch the session again, and §3 allows a secret to be stored only as a
+  reference. Today the capsule handles such a key as follows:
+
+  - an option that takes a credential is removed from the recorded arguments
+    together with its value (=redact_launch_arguments=, §3.1 rule 1);
+  - the environment is recorded as variable names only (=environment_key_allowlist=,
+    sorted, de-duplicated, no values);
+  - no =credential-ref:= is created for it, no shadow account is registered and no
+    vault is asked to hold it;
+  - the capsule validator accepts only =secret://=, =vault://= and
+    =credential-ref:= provider references, so a plaintext key cannot enter the
+    ledger even by mistake.
+
+  The consequence is that a session launched with a one-off key records no way to
+  recover that key. A recovery that needs it finds none and reports the
+  missing-credential case of SS-3 (=BlockedRecoveryKind::CredentialUnavailable=);
+  the obligation stays open and the owner can supply the key again. No code path
+  writes the key anywhere, and nothing refuses such a launch.
+
+* Expected
+
+  Not specified. §3.1 rule 3 of =specs/Agent-Session-Supervision.md= says so
+  itself: "Whether and how AH retains such a credential so that recovery can reuse
+  it is not decided here: it is an open requirement of M1. Until it is decided
+  nothing is retained, and a recovery that needs the credential finds none, which
+  is the missing-credential case of SS-3." SS-3 settles only that the blocked
+  recovery is non-terminal. The behaviour above is that stated default, made
+  explicit; it is not a product decision.
+
+  Proposed: keep the behaviour until the credential work decides the policy, and
+  then state the chosen option in rule 3 and replace "an open requirement of M1"
+  there, because milestone M1 closes without the decision.
+
+* Evidence
+
+  - =crates/ah-rest-server/src/executor/tests/managed_launch.rs=,
+    =test_session_supervision_rest_capsule_never_holds_secret_values=: a secret
+    planted in the executor environment overrides and the request's provider key
+    reach the launched process and appear in no durable supervision column; only
+    the key names are recorded.
+  - =crates/ah-session-supervision/tests/session_supervision_m1.rs=,
+    =test_session_supervision_local_launch_persists_capsule_before_spawn=: a
+    planted credential option is redacted from the capsule.
+  - Run on 2026-11-14 (see the M1 verification entries of
+    =milestones/Agent-Session-Supervision.milestones.org=).
+
+  That a recovery reports =CredentialUnavailable= is read from the specification
+  and the blocked-recovery type; no recovery pass exists yet to run it (M5).
+
+* Suggested direction
+
+  The options, for the operator to choose when the credential work takes this up:
+
+  - (a) Record the variable name only and report a missing credential (today).
+    Nothing sensitive is ever stored; the cost is that a session started with a
+    one-off key cannot recover unattended and waits in =recovery_blocked= until
+    the owner supplies the key again.
+  - (b) Keep the key sealed in a credential store until the obligation closes.
+    Recovery is unattended; the cost is a new store of long-lived secrets whose
+    lifetime is tied to obligation closure (including the deletion and abandonment
+    paths of SS-2), a key-management and unlock story, and an enterprise-permit
+    question for keys the organisation did not register.
+  - (c) Refuse a one-off key for any launch that needs recovery. No stored secret
+    and no silent recovery gap; the cost is that a launch with a one-off key
+    cannot be a supervised session at all, which collides with SS-1 (every AH
+    launch surface is covered) unless unsupervised launches are admitted.
+
+  Whatever is chosen must not persist plaintext in the capsule, create shadow
+  accounts, impose a vault unlock or bypass enterprise permits unless the decision
+  says so explicitly.
+
+* Related
+
+  - =specs/Agent-Session-Supervision.md= §3.1 rule 3, SS-3.
+  - =milestones/Agent-Session-Supervision.milestones.org= M1 Implementation
+    Details (Credentials) and Outstanding Tasks; M5 owns the recovery that meets
+    the missing credential.
+  - =issues/2026-11-02-llm-api-proxy-proxy-relays-any-client-on-its-own-provider-key.org=
+    concerns a different path (a proxy relaying a client's own key) and is not
+    this one.

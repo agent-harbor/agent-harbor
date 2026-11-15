@@ -723,3 +723,100 @@ async fn the_opencode_gateway_key_is_presented_in_the_header_the_request_carries
         );
     }
 }
+
+/// Issue `2026-11-14-the-hub-refuses-every-opencode-vault-account-as-an-unsupported-credential`:
+/// the accounts `ah accounts add kimi|zai|minimax` seals are OpenCode accounts
+/// whose payload is a coding-plan member (`specs/Account-Onboarding.md`), a
+/// credential the proxy deliberately does not present
+/// (`CODING_PLAN_OPENCODE_MEMBERS`: a Moonshot key sent as Anthropic's would
+/// reach a third party). The refusal stays, but it must say what it refused:
+/// the kind of credential (the member's provider id, never the key), what the
+/// proxy does serve, and what to do, so the operator is not left with the
+/// bare code. A served account of the same agent is still served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unserved_opencode_credential_is_refused_naming_its_kind_and_the_way_out() {
+    let mut log =
+        TestLog::new("an_unserved_opencode_credential_is_refused_naming_its_kind_and_the_way_out");
+    let work = tempfile::tempdir().expect("tempdir");
+    let setup = ProxySetup::bare(work.path());
+    for (name, payload) in [
+        (
+            "plan-zai",
+            serde_json::json!({ "zai-coding-plan": { "type": "api", "key": "fake-zai-plan-key" } }),
+        ),
+        (
+            "plan-kimi",
+            serde_json::json!({ "kimi-code": { "type": "api", "key": "fake-kimi-plan-key" } }),
+        ),
+        (
+            "other",
+            serde_json::json!({ "openrouter": { "type": "api", "key": "fake-openrouter-key" } }),
+        ),
+        (
+            "zen",
+            serde_json::json!({ "opencode": { "type": "api", "key": "fake-zen-key" } }),
+        ),
+    ] {
+        setup.add_account(ah_credentials::AgentSoftware::Opencode, name, payload).await;
+    }
+    let proxy = setup.start(&mut log, "unserved").await;
+    let ca_pem = setup.ca_pem();
+
+    for (account, kind) in [
+        ("plan-zai", "zai-coding-plan"),
+        ("plan-kimi", "kimi-code"),
+        ("other", "openrouter"),
+    ] {
+        let request = serde_json::json!({
+            "ah_session_id": format!("ses-{account}"), "agent": "opencode", "account": account
+        });
+        let response = open_capture_session(proxy.addr(), &ca_pem, VALID_TOKEN, &request).await;
+        let body = response.body_text();
+        log.check(
+            response.status == 403 && body.contains("remote_proxy_unsupported_credential"),
+            format!(
+                "{account}: refused as an unsupported credential ({})",
+                response.status
+            ),
+        );
+        let message = serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|json| json["message"].as_str().map(str::to_string))
+            .unwrap_or_default();
+        log.check(
+            message.contains(kind),
+            format!("{account}: the refusal names the credential kind {kind:?}: {message}"),
+        );
+        log.check(
+            message.contains("Zen") && message.contains("direct-agents"),
+            format!("{account}: the refusal says what is served and what to do: {message}"),
+        );
+        log.check(
+            !body.contains("fake-"),
+            format!("{account}: the refusal carries no key"),
+        );
+    }
+
+    let request = serde_json::json!({
+        "ah_session_id": "ses-zen", "agent": "opencode", "account": "zen"
+    });
+    let served = open_capture_session(proxy.addr(), &ca_pem, VALID_TOKEN, &request).await;
+    log.check(
+        served.status == 201,
+        format!(
+            "a served OpenCode account still opens a session ({})",
+            served.status
+        ),
+    );
+    let output = proxy.output();
+    for key in [
+        "fake-zai-plan-key",
+        "fake-kimi-plan-key",
+        "fake-openrouter-key",
+    ] {
+        log.check(
+            !output.contains(key),
+            format!("the proxy log holds no {key}"),
+        );
+    }
+}

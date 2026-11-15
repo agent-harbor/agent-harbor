@@ -1,8 +1,10 @@
 ---
 title: Session Analytics
 status: Draft
-last_updated: 2026-06-24
+last_updated: 2026-11-14
 ---
+
+<!-- cspell:ignore cutime cstime -->
 
 # Session Analytics
 
@@ -115,11 +117,24 @@ feedback API.
 
 - **Definition.** For each tracked process, the ratio of CPU time consumed to time spent
   blocked in I/O, over a sampling window. Highlights I/O-bound vs. compute-bound work.
-- **Data source.** The anti-halting progress sampler
+- **Data source.** Two samplers. Per command: the anti-halting progress sampler
   ([`Agent-Anti-Halting.md`](Agent-Anti-Halting.md)) keyed by PID, correlated to commands via
-  the trace shim's `CommandStart`/`ppid` ([`Command-Execution-Tracing.md`](Command-Execution-Tracing.md)).
-- **Cadence.** Per the sampler's existing interval (~500ms default); analytics consumes the
-  same samples (no additional probing).
+  the trace shim's `CommandStart`/`ppid` ([`Command-Execution-Tracing.md`](Command-Execution-Tracing.md));
+  it samples only a command suspected of stalling. Per session: the recorder's **session
+  resource sampler** ([`OpenTelemetry-Observability-Export.md`](OpenTelemetry-Observability-Export.md)
+  § "OpenTelemetry Metrics", "The session resource sampler"), which samples the recorded
+  agent's whole process tree continuously — cumulative CPU time (`utime + stime` with the
+  waited-for children's `cutime + cstime`) and file bytes read and written (`/proc/<pid>/io`
+  `read_bytes` / `write_bytes` plus tmpfs write bytes, defined as the growth of the tmpfs and
+  ramfs files the tree holds open for writing, whoever writes them, each file counted once
+  however many processes hold it) — while the session exports telemetry,
+  on Linux. It reuses the progress sampler's readers (`IoSampler`, and `TmpfsFileScan` beside
+  `TmpfsWriteTracker`); it is additional probing, beside the on-demand anti-halting sampler,
+  approved by the operator on 2026-11-12. Its windows are session-wide (the whole tree
+  summed), so they feed the session's `ah.session.cpu.utilization` and `ah.session.io.bytes`,
+  not this per-process ratio, which is derived from per-process samples.
+- **Cadence.** The anti-halting sampler at its own interval (~500ms default) while a command
+  is suspected stuck; the session resource sampler once a second for the whole session.
 - **Important caveat (current reality).** The sampler today records CPU **time**
   (`/proc/<pid>/stat` utime+stime) and I/O **bytes** (`/proc/<pid>/io`), but **not I/O-wait
   time** — `delayacct_blkio_ticks` / PSI are not sampled. So a true CPU-seconds /

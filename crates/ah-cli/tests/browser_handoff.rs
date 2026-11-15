@@ -2698,6 +2698,140 @@ fn a_sessions_instances_are_its_own() {
     }
 }
 
+/// AQ6: inside a session the daemon's browser host reads files with the
+/// daemon's rights, outside the session's sandbox, so a script's
+/// `browser.setInputFiles` of a host path is refused (`FILE_INPUT_REFUSED`),
+/// on a per-run page and on the session's durable instance alike, and the
+/// file never reaches the page; `ah browser instance info|attach|shell`,
+/// which read the host's instance registry and would hand out a host shell,
+/// are refused before they read anything.
+#[test]
+fn a_session_cannot_upload_host_files_or_inspect_the_hosts_instances() {
+    let world = World::new("a_session_cannot_upload_host_files_or_inspect_the_hosts_instances");
+    require_automation_host(&world);
+    let site = challenge_site();
+    let daemon = Daemon::start(&world, &world.tmp.path().join("daemon/daemon.sqlite"));
+    let (session_id, token) = daemon.session(&[&profile_grant()]);
+    let envs = [
+        ("AH_SESSION_TOKEN", token.as_str()),
+        ("AH_DAEMON_SESSION_URL", daemon.session_url.as_str()),
+        ("AH_SESSION_ID", session_id.as_str()),
+    ];
+    let host_file = world.tmp.path().join("host-only-secret.txt");
+    fs::write(&host_file, "HOST-ONLY-SECRET").expect("host file");
+    let script = format!(
+        r#"
+await browser.goto({base:?} + '/item');
+await browser.evaluate(`(() => {{
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.id = 'upload';
+  document.body.appendChild(input);
+  return true;
+}})()`);
+let code = null;
+let message = null;
+try {{
+  await browser.setInputFiles('#upload', [{path:?}]);
+}} catch (e) {{
+  code = e.code ?? null;
+  message = String(e.message);
+}}
+const files = await browser.evaluate('document.getElementById("upload").files.length');
+return {{ code, message, files }};
+"#,
+        base = format!("http://shop.localhost:{}", site.port),
+        path = host_file.to_string_lossy(),
+    );
+    let check_refused = |label: &str, envelope: &Value| {
+        if envelope["status"] != "ok" {
+            world.fail(format!("{label}: run-script failed: {}", envelope["error"]));
+        }
+        let payload = &envelope["result"]["payload"];
+        if payload["code"] != "FILE_INPUT_REFUSED"
+            || payload["files"] != 0
+            || payload["message"].as_str().is_none_or(|m| !m.contains("sandbox"))
+        {
+            world.fail(format!(
+                "{label}: a session's setInputFiles of a host path must be refused: {payload}"
+            ));
+        }
+        if envelope.to_string().contains("HOST-ONLY-SECRET") {
+            world.fail(format!("{label}: the host file's content reached the run"));
+        }
+    };
+    let envelope = world.run_script_under("upload-per-run", None, &script, &envs);
+    check_refused("per-run", &envelope);
+
+    let created = world.run_with_env(
+        "instance-new",
+        &["browser", "instance", "new", "--profile", PROFILE, "--json"],
+        "",
+        &envs,
+    );
+    let created: Value = serde_json::from_slice(&created.stdout)
+        .unwrap_or_else(|err| world.fail(format!("instance new is not JSON: {err}")));
+    let instance_id = created["id"].as_str().unwrap_or_default().to_string();
+    if instance_id.is_empty() {
+        world.fail(format!("instance new: {created}"));
+    }
+    let envelope = world.run_script_under("upload-durable", None, &script, &envs);
+    if envelope["instance_id"] != instance_id.as_str() {
+        world.fail(format!(
+            "the run must use the session's instance: {envelope}"
+        ));
+    }
+    check_refused("durable instance", &envelope);
+
+    for (label, args) in [
+        (
+            "info",
+            vec![
+                "browser",
+                "instance",
+                "info",
+                instance_id.as_str(),
+                "--json",
+            ],
+        ),
+        ("info-profile", vec!["browser", "instance", "info", PROFILE]),
+        (
+            "attach",
+            vec!["browser", "instance", "attach", instance_id.as_str()],
+        ),
+        (
+            "shell",
+            vec!["browser", "instance", "shell", instance_id.as_str()],
+        ),
+    ] {
+        let output = world.run_with_env(&format!("instance-{label}"), &args, "", &envs);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if output.status.success()
+            || !stderr.contains("inside an agent session the daemon runs the session's browser")
+        {
+            world.fail(format!(
+                "`ah browser instance {label}` must be refused inside a session: status {}, {stderr}",
+                output.status
+            ));
+        }
+        if !output.stdout.is_empty() {
+            world.fail(format!(
+                "`ah browser instance {label}` printed something inside a session: {}",
+                String::from_utf8_lossy(&output.stdout)
+            ));
+        }
+    }
+    let killed = world.run_with_env(
+        "instance-kill",
+        &["--json", "browser", "instance", "kill", PROFILE],
+        "",
+        &envs,
+    );
+    if !killed.status.success() {
+        world.fail("the session's instance must stop");
+    }
+}
+
 /// The `python3`-free stand-in agent of the real-sandbox cell: a shell
 /// script that, as the agent, runs `ah browser run-script` (and `ah browser
 /// handoffs list`) with the session's credentials, and records what it saw

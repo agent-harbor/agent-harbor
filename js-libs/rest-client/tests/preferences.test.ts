@@ -78,4 +78,24 @@ describe('test_rest_client_user_preferences', () => {
       }),
     );
   });
+
+  it('writes only show_real_cost for the Show real cost choice (WPAR-AREQ1)', async () => {
+    const storedPreference: UserPreferences = { theme: 'dark', show_real_cost: false };
+    const fetchMock = vi.fn(async () => {
+      return new Response(JSON.stringify(storedPreference), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+    const client = new ApiClient({
+      baseUrl: 'http://localhost:8080/api/v1',
+      fetch: fetchMock as typeof fetch,
+    });
+
+    expect(await client.updateUserPreferences({ show_real_cost: false })).toEqual(storedPreference);
+    expect(fetchMock).toHaveBeenCalledWith(
+      'http://localhost:8080/api/v1/user/preferences',
+      expect.objectContaining({ method: 'PUT', body: '{"show_real_cost":false}' }),
+    );
+  });
 });

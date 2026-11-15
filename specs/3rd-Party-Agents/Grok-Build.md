@@ -1533,3 +1533,10 @@ records for each version range.
 | `draft`            | assumption: read from the input line on screen.                                                                                                                            |
 | `quirks`           | no `AH_GROK_BINARY` override, so the pending-upgrade check resolves it from the search path only.                                                                          |
 | `tested_versions`  | 1.0.70 (resume_behavior measured in the lab).                                                                                                                              |
+
+_Amendment (LU-M6 other agents, proposed by the LU-M6 session; awaiting
+approval):_ `quit`: the lab quit 1.0.70 at its idle prompt with `Ctrl+q`, a
+key and not a typed line (`specs/evidence/live-upgrades-lu-m5/resume-behavior.md`);
+`/exit` is not measured. A quit the runner can type is a line submitted with
+Enter (Live-Upgrades.md § Per-agent declarations), so Grok declares none to
+the runner until a line is measured or the spec admits a key.

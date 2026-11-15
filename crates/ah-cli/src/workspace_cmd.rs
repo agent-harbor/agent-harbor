@@ -2991,7 +2991,9 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let args = init_args("solo-full-company", |a| {
-            a.with = vec!["stripe-finance".into(), "mercury-brex-treasury".into()];
+            // The template recommends `cms-social-publisher`, which no store
+            // holds until M5 packages it (the M4 finance connectors are built in).
+            a.with = vec!["stripe-finance".into(), "cms-social-publisher".into()];
         });
         let output =
             run_init_with(&args, dir.path(), &store, &Provenance::default()).expect("init");
@@ -3001,7 +3003,7 @@ mod tests {
             Some(true)
         );
         assert!(
-            config["extensions"].get("mercury-brex-treasury").is_none(),
+            config["extensions"].get("cms-social-publisher").is_none(),
             "an uninstalled connector is not enabled"
         );
         let recorded: Vec<&str> = at(&config, &["workspace_template", "connectors"])
@@ -3010,13 +3012,13 @@ mod tests {
             .iter()
             .filter_map(toml::Value::as_str)
             .collect();
-        assert_eq!(recorded, ["mercury-brex-treasury", "stripe-finance"]);
+        assert_eq!(recorded, ["cms-social-publisher", "stripe-finance"]);
         assert!(
             output.contains("ah credentials add --service stripe-finance --credential stripe-restricted-key --kind api_key"),
             "{output}"
         );
         assert!(
-            output.contains("connector 'mercury-brex-treasury' is not installed"),
+            output.contains("connector 'cms-social-publisher' is not installed"),
             "{output}"
         );
 
@@ -3058,10 +3060,12 @@ mod tests {
              [[credentials]]\nname = \"stripe-restricted-key\"\nkind = \"api_key\"\n\
              inject_as = { env = \"STRIPE_API_KEY\" }\n",
         );
+        // `netsuite-accounting` is a connector no store holds (the packaged
+        // finance connectors are built in, so they would resolve).
         install(
             "finance-suite",
             "categories = [\"department-preset\"]\n\
-             depends_on = [\"stripe-finance\", \"quickbooks-accounting\"]\n",
+             depends_on = [\"stripe-finance\", \"netsuite-accounting\"]\n",
         );
         let store = template_store(vec![store_root.path().to_path_buf()]);
 
@@ -3074,7 +3078,7 @@ mod tests {
             .expect_err("a preset with an uninstalled member");
         let message = format!("{error:#}");
         assert!(
-            message.contains("'finance-suite' depends on 'quickbooks-accounting'"),
+            message.contains("'finance-suite' depends on 'netsuite-accounting'"),
             "{message}"
         );
         assert!(message.contains("known Extensions:"), "{message}");
@@ -3083,7 +3087,7 @@ mod tests {
         // Install the missing member: the whole stack is enabled, and the
         // credentials of the connectors in it are reported.
         install(
-            "quickbooks-accounting",
+            "netsuite-accounting",
             "categories = [\"saas-connector\"]\n\n[connector_policy]\ndepartment = \"finance\"\nallowed_egress_hosts = [\"quickbooks.api.intuit.com\"]\nread_only_tools = [\"quickbooks.accounts.list\"]\n",
         );
         let dir = tempfile::tempdir().unwrap();
@@ -3093,7 +3097,7 @@ mod tests {
         for name in [
             "finance-suite",
             "stripe-finance",
-            "quickbooks-accounting",
+            "netsuite-accounting",
             "accounting-operations",
         ] {
             assert_eq!(

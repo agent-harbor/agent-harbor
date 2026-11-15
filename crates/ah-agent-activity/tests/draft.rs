@@ -159,12 +159,13 @@ fn rows(screen: &str) -> Vec<&str> {
 #[test]
 fn only_codex_declares_that_its_draft_is_readable_when_empty_only() {
     for declaration in ah_agent_activity::DECLARATIONS {
-        let expected = if declaration.agent == "codex" {
-            DraftSource::EmptyOnly {
+        let expected = match declaration.agent {
+            "codex" => DraftSource::EmptyOnly {
                 placeholder: "Ask Codex to do anything",
-            }
-        } else {
-            DraftSource::Screen
+            },
+            // Claude Code may draw a dim suggestion in its empty composer.
+            "claude-code" => DraftSource::ScreenDimSuggestion,
+            _ => DraftSource::Screen,
         };
         assert_eq!(declaration.draft, expected, "{}", declaration.agent);
     }

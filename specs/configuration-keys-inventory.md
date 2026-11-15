@@ -642,6 +642,14 @@ Configuration keys:
 
 **Subsystem Config Type**: `TomlLlmProxyConfig` → `ServerConfig::llm_proxy_allow_plain_http`
 
+- `usage-summary.keep-alive-millis` (integer, default `15000`, positive) - How often the
+  usage-summary stream sends a `: keep-alive` comment while it has nothing else to send.
+  `ah-rest-server` reads it from its `--config` TOML file
+  - **Sources**: Configuration.md §"`[usage-summary]` Section (server)", REST-Service/API.md
+    §"The usage-summary stream"
+
+**Subsystem Config Type**: `TomlUsageSummaryConfig` → `ServerConfig::usage_summary_keep_alive_millis`
+
 ## Implementation Notes
 
 1. **Configuration Loading**: The `ah-cli` crate is responsible for loading configuration from all layers (system, user, repo, repo-user, environment, CLI flags) and creating the unified `Config` struct.

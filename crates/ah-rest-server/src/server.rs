@@ -460,6 +460,11 @@ impl Server {
         // Inbox Prioritization M6: the Manager's evaluation scheduler
         // (`specs/Manager-Agent.md` § The evaluation scheduler). Started only
         // when the server was given a Manager LLM.
+        // Its Manager makes a fresh session per evaluation when the server is
+        // told where they are made from (`crate::manager_fresh_spawn`).
+        if let Err(error) = crate::manager_fresh_spawn::install(&state).await {
+            state.config.manager_evaluation.refuse(format!("{error:#}"));
+        }
         if let Some(scheduler) = crate::evaluation_scheduler::start_evaluation_scheduler(&state) {
             dependency_tasks.push(
                 task_names::MANAGER_EVALUATION_SCHEDULER,
@@ -1472,6 +1477,9 @@ impl Server {
                 "/browser-instances/:profile",
                 delete(crate::browser_hosts::kill_instance),
             )
+            // A launch narrows its session's browser network below the
+            // stored request (`crate::browser_network`); never widens it.
+            .route("/browser-network", post(crate::browser_network::narrow))
             // The person opens a handoff's live page through the daemon,
             // behind their UI credential, from wherever they reach it
             // (`crate::handoff_view_proxy`).
@@ -1993,6 +2001,9 @@ impl Server {
                 "/sessions/:id/events",
                 get(handlers::sessions::stream_session_events),
             )
+            // The session's usage summary and its own stream, never part of
+            // the event stream (`usage_summary_routes`).
+            .merge(usage_summary_routes())
             .route(
                 "/sessions/:id/events/history",
                 get(handlers::sessions::get_session_events_history),
@@ -3035,6 +3046,9 @@ impl Server {
             // User preferences
             .route("/user/preferences", get(handlers::user::get_preferences))
             .route("/user/preferences", put(handlers::user::update_preferences))
+            // Public Telemetry Badges M4: the JSON badge (public) and the
+            // settings endpoints (`telemetry_badge_routes`).
+            .merge(telemetry_badge_routes())
             // Tray-icon metrics SSE feed (M8)
             .route("/metrics/tokens", get(handlers::metrics::tokens_stream));
 
@@ -3275,6 +3289,12 @@ impl Server {
 
         // Combine all routes
         let mut router = Router::new()
+            // Public Telemetry Badges M4: the SVG badge sits outside `/api`
+            // (`handlers::badges`; tenant-exempt, it needs no credential).
+            .route(
+                "/badges/users/:handle/telemetry.svg",
+                get(handlers::badges::get_badge_svg),
+            )
             .nest("/api/v1", api_routes)
             .nest("/api", onboard_routes)
             .merge(matrix_appservice_routes)
@@ -4545,6 +4565,26 @@ fn start_imap_inbound_source(
     Ok(source.map(|(source, interval)| std::sync::Arc::new(source).spawn(interval).abort_handle()))
 }
 
+/// The usage summary routes, relative to `/api/v1` (API.md § Session Usage
+/// Summary): the one-shot read and its own SSE stream, which is never part of
+/// the session event stream. Built in a function of its own, like
+/// [`llm_proxy_routes`], so its router temporaries do not enlarge
+/// `build_app`'s frame, which debug builds keep close to a test thread's
+/// stack size (two server tests that start a server from their body overflow
+/// a 2 MiB thread when these routes are chained inline).
+#[inline(never)]
+fn usage_summary_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/sessions/:id/usage-summary",
+            get(handlers::usage_summary::get_usage_summary),
+        )
+        .route(
+            "/sessions/:id/usage-summary/stream",
+            get(handlers::usage_summary::stream_usage_summary),
+        )
+}
+
 /// The remote LLM proxy routes, relative to `/api/v1` (specs/Remote-LLM-Proxy.md,
 /// milestone M3): device tokens, device revocation, the proxy service token,
 /// introspection and the CA fingerprint report. Mounted on the open server
@@ -4603,6 +4643,31 @@ fn llm_proxy_routes() -> Router<AppState> {
                 .layer(axum::extract::DefaultBodyLimit::max(
                     ah_rest_api_contract::CONTEXT_BREAKDOWN_BYTES_MAX + 4096,
                 )),
+        )
+}
+
+/// The telemetry badge routes, relative to `/api/v1`
+/// (`specs/Public-Telemetry-Badges.md` § "HTTP Endpoints & Caching
+/// Contract", badge milestone M4): the public JSON badge, the signed-in
+/// user's settings and the organization opt-out (`handlers::badges`). Served
+/// on every plane; on the real-hosted one the badge stores run on the badge
+/// service pool. Built in a function of its own, like [`llm_proxy_routes`],
+/// to keep its router temporaries out of `build_app`'s frame.
+#[inline(never)]
+fn telemetry_badge_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/users/:handle/telemetry-badge.json",
+            get(handlers::badges::get_badge_json),
+        )
+        .route(
+            "/user/telemetry-badge-config",
+            get(handlers::badges::get_badge_config).put(handlers::badges::put_badge_config),
+        )
+        .route(
+            "/org/telemetry-badge-settings",
+            get(handlers::badges::get_org_badge_settings)
+                .put(handlers::badges::put_org_badge_settings),
         )
 }
 

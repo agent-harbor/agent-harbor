@@ -762,6 +762,21 @@ carried across the restart ([OD-4](#od-4-a-half-typed-prompt-at-the-checkpoint))
   itself loses nothing but that sentence. Its footer, indented like a draft's rows, can still make a draft
   of more than three extra rows read as unknown and block (an open item,
   LU-M5).
+  _Amendment (LU-M6 dim suggestion, proposed by the LU-M6 session; awaiting
+  approval):_ text the terminal draws dim (faint, SGR 2) in the input row of
+  an agent whose declaration's `draft` says so (`ScreenDimSuggestion`: Claude
+  Code, which can draw a suggestion after the prompt of an empty input line)
+  is that suggestion, not typed text, and is not part of the draft. The
+  runner takes the input row's cell attributes from the terminal model it
+  already keeps: an empty composer showing a suggestion reads as empty, at
+  the checkpoint and when the line is read back after it is cleared for the
+  quit (§ Stop and resume), and text typed before a dim tail is the draft
+  alone. The prompt and the composer's edges are found from the text
+  whatever its attributes, and an input row whose prompt glyph is itself dim
+  is not readable. Every other agent's input row is read as text (codex's
+  placeholder stays matched by `EmptyOnly`). The suggestion's appearance in a
+  real Claude Code is not measured yet; the rule is modelled on dim-SGR
+  rendering.
 - **Restore.** After the resume is confirmed and before the runner sends
   `RunnerReplaced` (so before viewers flush the keystrokes they buffered,
   step 6 of § Stop and resume), the runner types the draft back into the
@@ -856,6 +871,13 @@ from the code or the specs but not yet observed.
 >   and its sessions reach no `eager` checkpoint until one is verified. Codex
 >   and OpenCode reach one only with the takeover transport
 >   (`interactive_background` enabled, not `mode = "monitor"`).
+>   _Amendment (LU-M6 other agents, proposed by the LU-M6 session; awaiting
+>   approval):_ the takeover transport is necessary, not sufficient. No
+>   declaration but Claude Code's has a `sub_agent_report`, so `sub_agents`
+>   is unobservable for every other agent (§ Safe checkpoint) and their
+>   sessions reach no `eager` checkpoint with it either, until a sub-agent
+>   signal is declared and measured
+>   (`issues/2026-11-14-live-upgrades-of-agents-other-than-claude-need-lab-measurements-and-a-sub-agent-signal.org`).
 > - Only the native recorder runs the agent under the supervisor; the
 >   passthrough recorder has no tree to read, and observes neither class
 >   through it. macOS has no reader yet (`tool_executions` unobservable there

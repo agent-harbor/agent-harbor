@@ -30,6 +30,8 @@
 //! - 3: ppid
 //! - 13: utime (in clock ticks)
 //! - 14: stime (in clock ticks)
+//! - 15: cutime (in clock ticks; waited-for children)
+//! - 16: cstime (in clock ticks; waited-for children)
 //! - 21: starttime (in clock ticks since boot)
 //! - 22: vsize (virtual memory size in bytes)
 //! - 23: rss (resident set size in pages)
@@ -67,6 +69,14 @@ pub struct ProcStat {
 
     /// System time in clock ticks.
     pub stime: u64,
+
+    /// User time of the children this process waited for (and of their own
+    /// waited-for descendants), in clock ticks. proc(5) `cutime`.
+    pub cutime: u64,
+
+    /// System time of the children this process waited for (and of their
+    /// own waited-for descendants), in clock ticks. proc(5) `cstime`.
+    pub cstime: u64,
 
     /// Number of threads in this process.
     pub num_threads: u32,
@@ -117,6 +127,18 @@ impl ProcStat {
     /// Returns total CPU time (user + system) in clock ticks.
     pub fn total_cpu_ticks(&self) -> u64 {
         self.utime + self.stime
+    }
+
+    /// Returns the CPU time (user + system) of this process and of every
+    /// child it waited for, in clock ticks: [`Self::total_cpu_ticks`] plus
+    /// `cutime` and `cstime`. Unlike the process's own time, this total
+    /// does not drop when a child exits and is reaped: the kernel adds the
+    /// child's time to the parent's `cutime`/`cstime` in `wait(2)`.
+    pub fn total_cpu_ticks_with_reaped_children(&self) -> u64 {
+        self.utime
+            .saturating_add(self.stime)
+            .saturating_add(self.cutime)
+            .saturating_add(self.cstime)
     }
 }
 
@@ -236,6 +258,14 @@ pub fn parse_stat_content(content: &str) -> Result<ProcStat, InspectError> {
         .parse()
         .map_err(|e| InspectError::parse(format!("stat: invalid stime '{}': {}", fields[12], e)))?;
 
+    // Parse cutime and cstime (fields 13 and 14)
+    let cutime: u64 = fields[13].parse().map_err(|e| {
+        InspectError::parse(format!("stat: invalid cutime '{}': {}", fields[13], e))
+    })?;
+    let cstime: u64 = fields[14].parse().map_err(|e| {
+        InspectError::parse(format!("stat: invalid cstime '{}': {}", fields[14], e))
+    })?;
+
     // Parse num_threads (field 17)
     let num_threads: u32 = fields[17].parse().map_err(|e| {
         InspectError::parse(format!("stat: invalid num_threads '{}': {}", fields[17], e))
@@ -263,11 +293,23 @@ pub fn parse_stat_content(content: &str) -> Result<ProcStat, InspectError> {
         ppid,
         utime,
         stime,
+        cutime,
+        cstime,
         num_threads,
         starttime,
         vsize,
         rss,
     })
+}
+
+/// The clock ticks per second that `/proc/[pid]/stat` times are counted in
+/// (`sysconf(_SC_CLK_TCK)`, proc(5)); 100, the usual value, if the call
+/// fails.
+pub fn clock_ticks_per_sec() -> u64 {
+    // SAFETY: sysconf takes no pointers and is safe to call with this
+    // constant.
+    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    if ticks > 0 { ticks as u64 } else { 100 }
 }
 
 /// Reads and parses `/proc/[pid]/stat`.
@@ -349,6 +391,19 @@ mod tests {
         assert_eq!(stat.map(|s| s.comm.as_str()), Some("test (nested)"));
         assert_eq!(stat.map(|s| s.ppid), Some(100));
         assert_eq!(stat.map(|s| s.num_threads), Some(4));
+    }
+
+    /// `cutime` / `cstime` (fields 16 and 17 of proc(5)) are the waited-for
+    /// children's time, kept apart from the process's own.
+    #[test]
+    fn test_parse_stat_reaped_children_time() {
+        let line = "42 (sh) S 1 42 42 0 -1 4194304 10 0 0 0 7 3 300 45 20 0 1 0 999 1000 10 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0";
+        let stat = parse_stat_content(line).expect("parses");
+        assert_eq!((stat.utime, stat.stime), (7, 3));
+        assert_eq!((stat.cutime, stat.cstime), (300, 45));
+        assert_eq!(stat.total_cpu_ticks(), 10);
+        assert_eq!(stat.total_cpu_ticks_with_reaped_children(), 355);
+        assert_eq!(stat.starttime, 999);
     }
 
     #[test]
