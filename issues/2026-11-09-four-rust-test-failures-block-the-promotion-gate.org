@@ -528,3 +528,203 @@
   Strawberry Perl is absent and that a Windows build reaching =ah-local-db=
   will fail on openssl-src -- moot for this job, whose own comment records
   that the Justfile already excludes =ah-cli= and =ah-tui= from Windows tests.
+
+* The three cells that survived three Linux draws, and what each one is
+
+  Draws 1--3 on =f8d1da83ef= left three recurring cells. I had been reading
+  them as a lottery, which was wrong in the same direction the WITHDRAWN
+  section above was wrong: the varying failure *set* across draws hid the fact
+  that these three are near-deterministic.
+  =test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process= failed 3/3.
+  Each has a cause in the tree, and none of them is contention.
+
+** 1. The hang diagnostic's L0 answers =Unknown= when the host is loaded
+
+   =ah-command-trace-server anti_halting::tests::
+   test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process= fails on the
+   =hang_busyloop_cpu= fixture with =left: Unknown, right: BusyLoop=
+   (tests.rs:1651). That fixture is a pure spin, no syscalls at all, so by the
+   test's own comment only L0's reading can name it.
+
+   Linux L0 gathers its evidence like this (=linux/l0_quick.rs=):
+
+   #+begin_src rust
+     if !budget.is_expired() { evidence.process_state = ...; }
+     if !budget.is_expired() { evidence.syscall = ...; }
+     if !budget.is_expired() { evidence.wchan = ...; }
+     if !budget.is_expired() { evidence.stdin_type = ...; }
+   #+end_src
+
+   =budget= is =DiagnosticBudget::l0()=: =Instant::now() + 200ms=, a *wall
+   clock*, created by the engine before it walks the process tree. On a loaded
+   host the 200 ms is gone before the first =/proc= read, every field stays
+   =None=, and =synthesize_classification= over all-=None= evidence takes the
+   =_ => {}= arm and returns =Unknown= at confidence 0.0 with nothing
+   recorded. No later level repairs it: =merge_classifications= correctly
+   refuses to let =Unknown= supersede, L1 refines this same classification,
+   and L2 is unavailable on an ordinary runner (no CAP_SYS_ADMIN).
+
+   Two things confirm the mechanism rather than inferring it. First, the
+   macOS backend takes =_budget= and ignores it (=engine/macos_backend.rs:129=),
+   which is why aarch64-darwin is green on the same cell. Second, the thing I
+   assumed was *not* true: I thought a starved spinner would stop reading =R=
+   in =/proc/<pid>/stat=. A 400-sample probe of a pure spinner on
+   gpu-server-001 at load 80 read =R= 400/400 times, and =wchan= =0= 400/400.
+   Load does not touch the state field; it only steals the 200 ms.
+
+   This is the campaign's shape once more, and the most consequential instance
+   of it, because here the clock is in the *product*, not in a test: hang
+   diagnosis exists for a machine in trouble, and a machine in trouble is
+   loaded. The fix gives L0 a floor its clock cannot remove -- the state read,
+   which cannot block and is the one the fallback keys on, happens before the
+   budget is consulted at all; the budget still curtails everything after it;
+   and a reading cut short now says so, so a starved =Unknown= is
+   distinguishable from a broken sampler. The engine already took this care one
+   level up, classifying the tree's first process before consulting the clock
+   (=index > 0 && budget.is_expired()=, =engine/mod.rs:555=).
+
+
+   =test_l0_budget_respected= should have caught this and could not: it
+   asserted only =result.is_ok()=, which an evidence-free =Unknown= satisfies.
+   It is now =test_l0_budget_costs_the_optional_reads_not_the_reading= and
+   asserts the floor.
+
+   Verified on x86_64-linux (home-pc), where this module is the one that
+   compiles: the 21 L0 cells pass, and =ah-hang-diag= whole is *669 tests run,
+   669 passed, 0 skipped*. The new cell has teeth -- with the state read put
+   back behind the budget it goes red on its own assertion.
+
+** 2. =hostile_markup_converts_in_linear_time=: the sixth of the shape
+
+   This one was already named, with its measurement, in =c17bbec3e8=
+   (2.364645073 s against a 2 s budget) and left unconverted. It times one
+   pass over each hostile input against a fixed budget, which cannot tell a
+   quadratic pass from a loaded host.
+
+   Complexity is a ratio, so the assertion is now a ratio: each case is
+   measured at an eighth and at a half of the repetition count the old form
+   used, and the growth over that 4x of input must stay under =MAX_GROWTH=
+   (10x). A linear pass grows by about 4, a quadratic one by about 16, and the
+   bound sits between them, far from both, so the host's speed cancels. Each
+   size is the best of two passes, because interference can only make a pass
+   look slower. The larger input is *smaller* than the one this test already
+   ran, so nothing here nests deeper or allocates more than was already
+   proved safe. A =SMALL_CEILING= of 20 s keeps a genuine quadratic
+   regression failing with its numbers rather than being killed by nextest's
+   cap and reported as a timeout with no cause.
+
+   Measured, and the measurement is the point: forcing =MAX_GROWTH= to 0 makes
+   every case print what it actually observed --
+
+   : skipped elements    93750 ->  375000 bytes   4.85ms ->  18.10ms   3.7x
+   : bare ampersands     75000 ->  300000 bytes  14.76ms ->  59.34ms   4.0x
+   : unclosed links     340000 -> 1360000 bytes   7.43ms ->  28.88ms   3.9x
+   : nested lists         5625 ->   22500 bytes   0.96ms ->   3.87ms   4.0x
+   : nested quotes        6251 ->   25001 bytes   0.42ms ->   1.57ms   3.8x
+   : code spans          37500 ->  150000 bytes  10.18ms ->  40.34ms   4.0x
+   : unclosed emphasis   30000 ->  120000 bytes   3.30ms ->  13.37ms   4.0x
+
+   -- 3.7 to 4.0 for 4x the input, on measurements of 0.4 to 59 ms, which is
+   far above timer noise. The 10x bound has 2.5x of headroom over observed
+   linear behaviour and a quadratic pass at ~16x is caught cleanly. The cell
+   runs in 0.651 s.
+
+** 3. =bundle_every_byte_flip_rejected=: a hypothesis I measured and dropped
+
+   =ah-local-db chat_history::bundle::tests::bundle_every_byte_flip_rejected=
+   is the odd one out: it asserts nothing about elapsed time. It flips every
+   byte of a bundle in turn and requires each flip to be rejected, and it
+   TIMEOUTed at nextest's 60 s cap (=TIMEOUT [60.026s]=).
+
+   My hypothesis was that the sweep is one unoptimized Ed25519 verification
+   per byte, and that the remedy was the one this repository already uses
+   beside =rsa= and =num-bigint-dig= -- =[profile.dev.package.*] opt-level =
+   3= for the signature primitives, which =aes-gcm=, =sha2=, =blake2= and
+   =argon2= already have and the dalek crates did not.
+
+   *The measurement killed it, so the change is not here.* On aarch64-darwin,
+   dev profile, same cell:
+
+   | signature primitives | cell |
+   | opt-level 0 (as shipped) | 0.602 s |
+   | opt-level 3 (the proposed change) | 0.367 s |
+
+   1.6x, not the ~100x that a 0.6 s cell needs to reach a 60 s cap. The
+   implementation *is* =ed25519-dalek= (=ah_vault_crypto::sign::
+   ProvenanceSigner= wraps its =SigningKey=), and the cargo profile *is* dev
+   (=--profile single= is a nextest profile; =CARGO_DEBUG_ENV= only sets
+   =CARGO_PROFILE_DEV_DEBUG=0=), so the test was valid and the answer is
+   simply that dalek at opt-level 0 was never this cell's bottleneck. The
+   bundle is small -- roughly 0.3 ms per =open= -- and =sha2= and =aes-gcm=
+   were already optimized.
+
+   So this cell needs no change in the tree, and I am recording the negative
+   result rather than landing a 1.6x speedup behind a causal claim it does not
+   support.
+
+   What the TIMEOUTs then are. They are not a stable set, which is the tell:
+
+   : draw 1  bundle_every_byte_flip_rejected                       60.026s
+   : draw 2  ah-domain-types default_model_ids_have_one_source_of_truth  60.071s
+   : draw 2  ah-cli vm::recipe::run_vm_starting_point_* x3         60.080-60.272s
+
+   Draw 2's three =vm::recipe= cells are at scheduler indices 8618, 8620 and
+   8621 -- admitted together. =.config/nextest.toml= already documents exactly
+   this shape for the devshell =nix eval= family ("four =ah-core= members at
+   consecutive scheduler indices (9673-9676, i.e. admitted together)"), where
+   heavy neighbours admitted in the same batch starve each other into the cap.
+   A cell that needs 0.6 s of CPU reaching 60 s of wall clock is that, on a
+   host where 86% of the CPU belongs to other work -- collateral of the
+   contention described below, not a defect of its own. It is the one of the
+   three recurring cells with nothing to fix.
+
+* What the CI host's CPU is actually spent on
+
+  The prescription at the end of the WITHDRAWN section -- "fewer concurrent
+  jobs on gpu-server-001, or this suite given a lane of its own" -- assumed
+  the contention is CI against itself. It is not, and the lever it names
+  cannot reach the problem.
+
+  First, which host to measure. The gate's Linux shard runs on
+  *gpu-server-002*, not gpu-server-001: =runner_name= for the failing job on
+  both of the last two draws (132543205685, 132435107807) is
+  =gpu-server-002-agent-harbor-002=. I had been probing gpu-server-001, which
+  is where the =Build package= job lands. Both are bare-metal self-hosted
+  runners, not GARM containers.
+
+  A CPU census on *gpu-server-002*, the gate host, at load
+  =31.81 29.88 29.58=: *1654% of CPU in total, of which runner-related
+  processes are 231%* -- 86% of the machine is not CI. The largest single
+  consumer is an =electron= at 261%, with =nimsuggest= at 102%, three =nim=
+  at 98/70/58%, =.reprobuild-wra= at 88.6%, =gh= at 41%, =node= at 40/36%
+  and =.ah-wrapped= at 27.7%. That is an interactive development session, an
+  editor and a language server among it, on the host the gate measures its
+  timings on.
+
+  gpu-server-001 corroborates it at a different hour and a higher load
+  (=102.66 72.57 65.85=): *2248% total, 542% runner-related*, the other 1706%
+  being five =nix= processes (110/101/94.1/86/65.5%) under uid 1001001, a
+  codetracer =rustc= at 62.9%, =nim js= at 58.1%, three =cc1= at 42--46%,
+  =just editor-build= at 39.8% and an =ah claude= session at 38.2%.
+
+  Memory is not the constraint on either: gpu-server-002 had 60 of 125 GiB
+  free. Nor does the GARM per-container floor reach these jobs -- the =garm-*=
+  runners take only the =test-distro= matrix and =summary=, while every heavy
+  nix build and the Rust gate itself run on bare metal. The peak-RSS
+  comparison against the 10240 MB floor that was owed to infra-fc is
+  therefore moot for this workload, and the original script could not have
+  answered it anyway: =/usr/bin/time -v nix build= measures the nix client,
+  while the compilation happens in the daemon's builders.
+
+  A 5-hour census of both hosts found them never simultaneously under load
+  40 (0/31 samples), and a single test cell could not finish a build-and-run
+  there in 5.5 hours (the triage attempt was killed at its 20000 s cap having
+  printed only its header).
+
+  So no CI-side setting reclaims this: the capacity is being spent by other
+  campaigns using the CI hosts as general build compute. That is a fleet
+  scheduling matter for main-manager, not a =ci.yml= concurrency change or
+  another nextest resource group -- and it is recorded here mainly so that the
+  next session does not spend a round on the lever the earlier section
+  proposed. The three fixes above are the part that belongs in the tree, and
+  they are what make the cells indifferent to it.
