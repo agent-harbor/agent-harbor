@@ -42,7 +42,9 @@ repository lands work on. A search result is not a reading.
 - **Plan the demonstration.** `confirmation_plan` says how someone who has only your record
   would make the defect happen: the repository that owns the behaviour, the entry point to
   drive, the input or sequence that provokes the failure, the output that would show the
-  stated reason, and one assertion for each claim you make.
+  stated reason, and one assertion for each claim you make. `test_home` says where a test of
+  that kind belongs in the repository, and `covers` names the platforms and variants the test
+  must include and whether its comparison is exact.
 - **Leave requirements alone.** A candidate that would change something the developer has
   stated as a requirement is not a defect. Report it in `questions`.
 - **Finding nothing is a result.** Do not fill a quota.
@@ -71,7 +73,9 @@ Answer with a single JSON object and nothing else:
         "entry_point": "",
         "provocation": "",
         "expected_output": "",
-        "assertions": [""]
+        "assertions": [""],
+        "test_home": "",
+        "covers": ""
       }
     }
   ],

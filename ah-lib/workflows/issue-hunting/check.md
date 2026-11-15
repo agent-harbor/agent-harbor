@@ -26,8 +26,9 @@ one from the sources.
    there word for word, is there in other words, or is not there.
 2. **Look for what defeats the claim.** Text elsewhere that reconciles the statements. A plan or
    a recorded decision that already settles the matter. A test that already covers the
-   behaviour. Code that handles the case the claim says is unhandled. Read around each
-   citation, not only the cited lines.
+   behaviour. Code that handles the case the claim says is unhandled. A fix that is already
+   made on a branch which has not landed yet. Read around each citation, not only the cited
+   lines.
 3. **Run it, when that is cheap.** If a short run of the software would settle the claim and
    you can run it here, do so, and quote the command and its output. Do not start a long build
    for this.
@@ -42,7 +43,7 @@ the test. Do not edit any file.
 
 | Kind            | Meaning                                                                                                                            |
 | --------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| `divergence`    | The implementation behaves differently from what a document states                                                                 |
+| `divergence`    | The implementation behaves differently from what a document, or the code's own documented contract, states                         |
 | `contradiction` | Two statements in the project's documents cannot both hold                                                                         |
 | `mistake`       | A claim that is wrong about an operating system, a tool, a protocol or arithmetic, or requirements that cannot all be met together |
 | `design`        | A design choice that the reasoning says produces a wrong result, an insecure state or avoidable cost, with a concrete alternative  |
@@ -82,8 +83,10 @@ Answer with a single JSON object and nothing else:
 
 `verdict` is `UPHELD` when the sources support the claim as written, `CORRECTED` when they
 support it once every entry in `corrections` is applied, and `NOT_UPHELD` otherwise. `found` is
-`verbatim`, `reworded` or `absent`. `measured` is empty unless you ran something. `kind` and
-`severity` describe the claim as you would correct it.
+`verbatim`, `reworded` or `absent`. `measured` is empty unless you ran something. When you did,
+quote enough of the output to show whether the failure is the one the claim states: a claim you
+watched fail is filed as a demonstrated defect, with no further test before it is fixed. `kind`
+and `severity` describe the claim as you would correct it.
 
 Answer in this shape even when the claim falls apart at the first quote. The campaign reads
 `verdict` and `clears_bar` to decide whether anything is filed, and an answer it cannot read
