@@ -78,7 +78,7 @@ use crate::apply_recorded_child_logging_defaults;
 use crate::command_exec::{SpawnAck, SpawnRequest};
 #[cfg(unix)]
 use crate::pty_utils::{PtyMasterHandle, PtyMasterReader, PtyMasterWriter};
-use crate::screen_snapshot::ScreenModel;
+use crate::screen_snapshot::{ScreenModel, ScreenText};
 use crate::{AhrWriter, PtyEvent, RecordingSession, WriterConfig};
 #[cfg(not(windows))]
 use crate::{PtyRecorder, PtyRecorderConfig};
@@ -698,6 +698,12 @@ impl SessionBacklog {
     /// The text of the modelled screen, without formatting.
     pub fn screen_text(&self) -> String {
         self.screen.screen().contents()
+    }
+
+    /// The text of the modelled screen, and the same text with every dim cell
+    /// blank, read under one lock so they describe the same frame.
+    pub fn screen_texts(&self) -> ScreenText {
+        ScreenText::of(self.screen.screen())
     }
 
     /// Resize the terminal model to the agent's new grid.
@@ -1734,6 +1740,13 @@ impl FollowerFeed {
     /// (the activity record reads the idle prompt from it).
     pub fn screen_text(&self) -> String {
         self.backlog.lock().map(|backlog| backlog.screen_text()).unwrap_or_default()
+    }
+
+    /// [`Self::screen_text`] with the dim-blanked text beside it, from one look
+    /// at the screen (the draft reader needs both, Live-Upgrades.md § Safe
+    /// checkpoint, "Capture").
+    pub fn screen_texts(&self) -> ScreenText {
+        self.backlog.lock().map(|backlog| backlog.screen_texts()).unwrap_or_default()
     }
 
     /// Send `message` to the followers connected now. It is **not** kept in the

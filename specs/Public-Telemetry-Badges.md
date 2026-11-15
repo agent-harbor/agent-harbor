@@ -1,7 +1,7 @@
 ---
 title: Public Telemetry Badges
 status: Draft
-last_updated: 2026-11-14
+last_updated: 2026-11-15
 ---
 
 # Public Telemetry Badges
@@ -389,7 +389,24 @@ or `/finalize`:
      opening of this section), not when a badge rollup is next materialized; so a merge
      delivered after the frames of the session that opened the request matches its row. A merge
      delivered before any session's frames named the request matches nothing and, by the rule
-     above, is not kept for later.
+     above, is not kept for later. An `append` records the attribution events of its batch,
+     retransmitted frames included, and `/finalize` those of the whole recording before the
+     recording is marked finalized, so a commit and its patch id or message digest event that
+     two batches separated are joined at the latest then. The writes are the ledger's own
+     idempotent ones: re-ingesting frames changes no row, and the rows are those a replay of
+     the same events would write. A failed ledger write answers the `append` or `/finalize`
+     with `500` after the frames are stored, so the client's resend redoes it. A session of an
+     organization its owner hid (§ "Badge Scope Across Organizations") is recorded under that
+     organization: by the organization rule above its rows do not count while it stays hidden,
+     and they count once the owner shows it again, which the uploaded frames could not give back
+     later (they are not among the stored session events a materialization replays). Such an
+     observation takes no row over from another organization: a row moves only to a feeding
+     session's organization. A session of an organization that opted out of badges records
+     nothing. Events that reach the server other than
+     as recording frames (events the server records for a session it runs itself, such as
+     its own Git capture of the session's workspace) are written when
+     the owner's rollup is next materialized, which replays the owner's stored session events
+     through the same writes.
 
 ---
 
@@ -500,7 +517,13 @@ On the hosted platform the badge relations (`user_telemetry_badge_configs`,
 `org_telemetry_badge_settings`) are user-scoped data that crosses tenants: one user's badge
 spans organizations, and a public badge is resolved from a handle, not from a signed user.
 Only the dedicated badge service path reads or writes them
-([Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md), class B).
+([Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md), class B). To serve a badge there, the
+service lists the owner's sessions per organization — the organizations the platform's
+membership resolver (`user_memberships`) names for the owner and those the owner's ledger rows
+count under — in that organization's signed request transaction, and reads their events
+there; the badge service role holds nothing on `sessions`, `tasks` or `session_events`. A
+session in an organization the owner has left and whose ledger names no row there is no
+longer listed.
 
 ### Configuration Schema (`TelemetryBadgeConfig`)
 
@@ -537,6 +560,10 @@ repositories); saving it invalidates the materialized rollup like any other sett
 `hidden_org_ids` lists the organizations the user hid from their badge (§ "Badge Scope
 Across Organizations"); it defaults to empty and is stored sorted and without duplicates.
 
+`handle` is 1 to 39 ASCII letters, digits, `-` and `_`, starting with a letter or digit (a
+GitHub login fits), and is stored lowercase: `Zah` and `zah` are one handle, so no user can
+hold a look-alike of another's badge address, and the handle is always one URL path segment.
+
 ### Privacy & Redaction Rules
 
 1. **Default-Off Gate**:
@@ -546,8 +573,8 @@ Across Organizations"); it defaults to empty and is stored sorted and without du
    their badge disabled.
 2. **Per-Category Masking**:
    If a user enables the badge (`enabled = true`) but disables a specific category (for example,
-   `expose_git_throughput = false` or `expose_deep_research = false`), the server zeroes that
-   category in `telemetry-badge.json` and renders `— (private)` in the corresponding SVG card
+   `expose_git_throughput = false` or `expose_deep_research = false`), the server nulls that
+   category in `telemetry-badge.json` (`null`, never a `0` that would read as a real count) and renders `— (private)` in the corresponding SVG card
    slot rather than leaking the underlying numbers.
    The cached / input / output split (`expose_token_breakdown`) is shown only when
    `expose_token_counts` is also on, because the split sums to the total it would otherwise
@@ -595,6 +622,18 @@ Serves the rendered SVG card. Mounted on both the public/hosted router (`agent-h
 | `theme`   | `dark`, `light`    | User's `default_theme` (`dark`) | Selects the dark (`#0B0F19` slate) or light (`#F8FAFC` paper) palette |
 | `compact` | `true`, `false`    | `false`                         | When `true`, renders a single-row 880×128 compact card                |
 
+Any other value of a parameter is answered `400 Bad Request` before the handle is looked up,
+so the refusal says nothing about the handle. On the full card `window` outlines the cards of
+that window with the theme's accent (`7d`: Cards 1 and 5; `30d`: Cards 2, 3, 4 and 6; `90d`:
+Cards 7 and 8) and is named in the document's `<title>` and `aria-label`; the compact card
+shows that window alone: `LLM TOKENS (<window>)`, `AUTONOMOUS SESSIONS (<window>)`,
+`GIT THROUGHPUT (<window>)` and Card 8, laid out as Row 1.
+
+The handle is matched case-insensitively (handles are stored lowercase, § "Configuration
+Schema"). A handle that is not well formed, a handle nobody holds and a disabled badge get
+the same `404` (§ "Default-Off Gate"): one constant body per route, no `ETag`, and the same
+headers otherwise; the JSON route's constant body is `{"error":"telemetry badge unavailable"}`.
+
 **Response Headers (`200 OK`):**
 
 ```http
@@ -610,6 +649,16 @@ Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'
 
 - **Conditional Requests (`If-None-Match`)**:
   The `ETag` is computed deterministically over `(SCHEMA_VERSION, handle, window, theme, compact, rollup_bucket_5min, config_revision, metric_values)`. If the client or GitHub image proxy sends a matching `If-None-Match` header, the server returns `304 Not Modified` with an empty body in `< 1 ms`.
+  Concretely the tag is `"ah-badge-v<SCHEMA_VERSION>-<h>"`, where `<h>` is the first 16
+  hexadecimal digits of SHA-256 over those inputs, the metric values entering as the response
+  body itself (the rendered SVG, or the JSON of §2, both already redacted), so a tag is a
+  function of public values alone. `If-None-Match` is compared weakly against each listed tag
+  and `*` matches (RFC 9110 §13.1.2). The JSON route carries a tag of the same form (without
+  window, theme and layout) and the same caching headers.
+- **Header address**: the `<host>` of the header subtitle is the server's configured public
+  address (`public_base_url`, else the hosted canonical origin) without its scheme, and the
+  subtitle shows the bare path when neither is configured. It is never taken from the
+  request's `Host`, which the client chooses and an edge cache would then serve to everyone.
 - **Rate Limiting & Pre-Computed Materialization**:
   The per-user badge rollup is materialized in memory and in `badge_user_rollups` at most once
   every 5 minutes (or invalidated when the user updates `TelemetryBadgeConfig`), so repeated
@@ -634,6 +683,16 @@ no reported count (the total is then a lower bound) and `false` when every count
 reported one. When the total is unknown (no repository reported a count) both fields are absent;
 `tests` is never `0` for an unknown total.
 
+The body is `{schema_version, handle, default_window, evaluated_at, active_projects,
+active_repos, windows: {"7d", "30d", "90d"}, codebase}`; each window carries `tokens_total`,
+`tokens_cached`, `tokens_input`, `tokens_output`, `agent_families`, `autonomous_sessions`,
+`prevented_halts`, `deep_research_briefs`, `deep_research_providers`, `commits`,
+`lines_added`, `lines_removed`, `pull_requests_opened` and `pull_requests_merged`, and
+`codebase` carries `code_loc`, `doc_loc`, `tests` and `tests_partial`. A category the user
+keeps private is `null` (the whole `codebase` object for `expose_codebase_totals`), never `0`,
+so a reader can tell a hidden category from an empty one. `evaluated_at` is the start of the
+5-minute bucket the rollup was materialized in.
+
 ### 3. `GET /api/v1/user/telemetry-badge-config` & `PUT /api/v1/user/telemetry-badge-config`
 
 Authenticated endpoints allowing the logged-in user to read and update their `TelemetryBadgeConfig`,
@@ -642,6 +701,21 @@ preview their live SVG, or immediately flush their materialized badge cache.
 Organizations"); `PUT` accepts `hidden_org_ids`. An organization administrator sets the
 organization's opt-out through an authenticated organization-scoped endpoint of the same
 milestone.
+
+- Both answer `{...TelemetryBadgeConfig, revision, organizations}`, where each organization
+  is `{org_id, included, hidden, opted_out}`. The badge is the signed-in principal's (on a
+  single-user installation, the deployment owner's when the principal names no user); a
+  multi-tenant request that names no user is refused with `403`.
+- `PUT` replaces the whole configuration (an absent field takes its default). It refuses
+  with `400` a handle that is not well formed, an enabled badge without a handle, and more
+  than 256 hidden organizations or an id longer than 128 characters; a handle another user
+  holds is `409`. An empty handle means none. `hidden_org_ids` is stored sorted and without
+  duplicates.
+- `GET /api/v1/org/telemetry-badge-settings` answers `{"badges_opt_out": bool}` for the
+  request's organization to any authenticated member; `PUT` with the same body sets it and is
+  refused with `403` unless the caller is an administrator of that organization (role `owner`,
+  `admin` or `platform_admin`, or a role granting the executor-management permission: the
+  gate configuration changes use).
 
 ---
 
@@ -678,6 +752,21 @@ and `ui-monospace, SFMono-Regular, monospace`) with zero external asset fetches:
      (for example `1,204+ tests`) and `telemetry-badge.json` sets `tests_partial: true`. When it
      is unknown the sub-label omits the test part (`<doc_loc> doc LOC`) and
      `telemetry-badge.json` carries no test total; neither shows `0 tests`.
+
+Rendering rules: token and line counts use SI suffixes (`k`, `M`, `B`) with three significant
+digits, truncated rather than rounded so a badge never overstates (`999,999` is `999k`), and
+without trailing zeros; counts of things (runs, briefs, commits, requests, tests) are grouped by
+thousands (`4,180`), with the singular noun for one. `<PR>` on Cards 5 and 6 is the requests
+opened in the window. `<avg>` on Card 7 is the 90-day commit count divided by 90, rounded half
+up. A sub-label longer than 34 characters (the longest the reference design sets) is cut with
+an ellipsis; an empty agent-family or provider list shows `—`; providers show by name
+(`ChatGPT Pro`, `Gemini Deep Research`, `Claude Research`, `Perplexity`). A private category
+renders `— (private)` in each of its slots (value and sub-label); with
+`expose_project_and_repo_counts` off the header subtitle shows the address alone. Every text
+node and attribute is XML-escaped, the handle included. The light theme uses the dark theme's
+roles on a `#F8FAFC` → `#E2E8F0` ground: white cards with `#E2E8F0` outlines, `#0F172A`
+titles and values, and darker steps of the dark accents (`#0284C7`, `#0369A1`, `#4F46E5`,
+`#DB2777`, `#059669`).
 
 ---
 

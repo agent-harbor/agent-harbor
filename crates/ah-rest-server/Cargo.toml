@@ -127,6 +127,9 @@ ah-ipc = { workspace = true }
 # under the workflow-command contract (EP2).
 ah-lib-loader = { workspace = true }
 ah-llm-cost = { workspace = true }
+# The wire usage record's ledger feed: the usage summary counts each request
+# once through the same conversion every other ledger reader uses.
+ah-llm-usage = { workspace = true }
 # Project materializers: the closure a profile preview plans (WA2/WA4).
 ah-project-materializer = { workspace = true }
 # Session prompt assembly shared with the CLI launchers (Enabled-Practices EP2).
@@ -508,6 +511,8 @@ piper = "0.2"
 # Email-Channel M1: RSA key parsing for the integration test
 # fixture's DKIM signer (matches the unit-test dev-dep on
 # ah-bot-manager).
+# Public Telemetry Badges M4: the badge tests parse the served SVG as XML.
+roxmltree = "0.20"
 rsa = { version = "0.9", features = ["pem"] }
 serde_yaml = { workspace = true }
 serial_test = "3"

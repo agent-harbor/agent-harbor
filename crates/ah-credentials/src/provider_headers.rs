@@ -464,6 +464,51 @@ pub fn opencode_credential_info(
 pub const CODING_PLAN_OPENCODE_MEMBERS: &[&str] =
     &["kimi-code", "moonshotai", "zai-coding-plan", "minimax"];
 
+/// What an OpenCode account stores that the remote proxy has no credential to
+/// present for, named for the operator: the member ids of its payload (the
+/// provider ids OpenCode files a login under, such as `zai-coding-plan`),
+/// never a key or any other value. `None` when the payload holds a
+/// credential the proxy serves ([`opencode_credential_info`]), so a caller
+/// asks it only after a refusal, to say why.
+///
+/// A coding-plan member is named as such: those accounts are what `ah
+/// accounts add kimi|zai|minimax` seals ([`CODING_PLAN_OPENCODE_MEMBERS`]),
+/// and are refused on purpose.
+pub fn describe_unserved_opencode_credential(credentials: &serde_json::Value) -> Option<String> {
+    if opencode_credential_info(credentials).is_some() {
+        return None;
+    }
+    let members: Vec<&str> = credentials
+        .as_object()
+        .map(|object| {
+            object
+                .iter()
+                .filter(|(_, value)| value.is_object())
+                .map(|(member, _)| member.as_str())
+                // Provider ids are short lowercase words; anything else is
+                // not a name an operator should see echoed from a payload.
+                .filter(|member| {
+                    !member.is_empty()
+                        && member.len() <= 48
+                        && member
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let plan: Vec<&str> = members
+        .iter()
+        .copied()
+        .filter(|m| CODING_PLAN_OPENCODE_MEMBERS.contains(m))
+        .collect();
+    Some(match (plan.as_slice(), members.as_slice()) {
+        ([], []) => "no OpenCode login or key it recognises".to_string(),
+        ([], members) => format!("an OpenCode login for {}", members.join(", ")),
+        (plan, _) => format!("an OpenCode coding-plan key ({})", plan.join(", ")),
+    })
+}
+
 /// The provider key of an OpenCode account (OpenAI before Anthropic before
 /// Google), if it stores one. Never a coding-plan key
 /// ([`CODING_PLAN_OPENCODE_MEMBERS`]).
@@ -1537,6 +1582,38 @@ mod tests {
         )
         .expect("credential");
         assert_eq!(info.auth_mode, AuthMode::OAuthSubscription);
+    }
+
+    /// A refused OpenCode account is described by its kind, from member ids
+    /// alone: a coding-plan key (what `ah accounts add kimi|zai|minimax`
+    /// seals) by its plan, another unserved login by its provider id, an
+    /// empty payload as holding nothing recognisable, and a served account as
+    /// nothing to describe. No value of the payload ever appears.
+    #[test]
+    fn an_unserved_opencode_credential_is_described_by_kind_and_never_by_value() {
+        let described =
+            |payload: serde_json::Value| describe_unserved_opencode_credential(&payload);
+        let plan = described(json!({"zai-coding-plan": {"type": "api", "key": "fake-secret-1"}}))
+            .expect("unserved");
+        assert!(
+            plan.contains("coding-plan") && plan.contains("zai-coding-plan"),
+            "{plan}"
+        );
+        let other = described(json!({"openrouter": {"type": "api", "key": "fake-secret-2"}}))
+            .expect("unserved");
+        assert!(other.contains("openrouter"), "{other}");
+        assert!(described(json!({})).expect("unserved").contains("recognises"));
+        // A member id that is not a plain provider id is not echoed.
+        let odd =
+            described(json!({"bad id\nwith newline": {"key": "fake-secret-3"}})).expect("unserved");
+        assert!(!odd.contains("newline"), "{odd}");
+        for text in [&plan, &other, &odd] {
+            assert!(!text.contains("fake-secret"), "{text}");
+        }
+        assert_eq!(
+            described(json!({"opencode": {"type": "api", "key": "fake-zen"}})),
+            None
+        );
     }
 
     /// OpenCode stores its own key as `auth.json` `opencode.key` (Zen) or

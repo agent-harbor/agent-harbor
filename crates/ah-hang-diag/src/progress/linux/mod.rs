@@ -15,7 +15,9 @@
 //! - **CPU time** (`cpu.rs`): User and system CPU time from `/proc/[pid]/stat`
 //! - **I/O bytes** (`io.rs`): Read/write bytes from `/proc/[pid]/io`, plus
 //!   writes to tmpfs files, which that file does not charge, from the
-//!   positions of the process's writable tmpfs descriptors (`tmpfs_writes.rs`)
+//!   positions of the process's writable tmpfs descriptors (`tmpfs_writes.rs`,
+//!   which also lists the tmpfs files themselves for callers that count each
+//!   file once across processes)
 //! - **File changes** (`files.rs`): File create/modify/delete via inotify
 //! - **Syscall rate** (`syscall.rs`): Syscall changes from `/proc/[pid]/syscall`
 //! - **Network bytes** (`network.rs`): Socket queue sizes from `/proc/[pid]/net/tcp*`
@@ -67,7 +69,7 @@ pub use io::{IoBytesSample, IoSampleError, IoSampler};
 pub use iowait::IoWaitSampler;
 pub use network::{NetworkBytesSample, NetworkSampleError, NetworkSampler};
 pub use syscall::{SyscallSample, SyscallSampleError, SyscallSampler, SyscallState};
-pub use tmpfs_writes::TmpfsWriteTracker;
+pub use tmpfs_writes::{OpenTmpfsFile, TmpfsFileScan, TmpfsWriteTracker};
 
 /// Configuration for the Linux progress sampler.
 #[derive(Debug, Clone)]

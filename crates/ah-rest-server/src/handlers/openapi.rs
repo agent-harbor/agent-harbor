@@ -153,6 +153,8 @@ use utoipa::OpenApi;
         crate::handlers::session_llm_traffic::stream_llm_traffic,
         crate::handlers::session_llm_traffic::export_llm_traffic,
         crate::handlers::session_llm_traffic::get_llm_traffic_availability,
+        crate::handlers::usage_summary::get_usage_summary,
+        crate::handlers::usage_summary::stream_usage_summary,
     ),
     components(
         schemas(
@@ -396,6 +398,7 @@ use utoipa::OpenApi;
     ),
     tags(
         (name = "health", description = "Health check and status endpoints (no authentication required)"),
+        (name = "usage-summary", description = "A session's cost, spending rate and context occupancy, computed by the server from its usage records, and the SSE stream that pushes each change; never part of the session event stream (REST-Service/API.md § Session Usage Summary)"),
         (name = "llm-traffic", description = "A session's captured LLM traffic: the exchanges, their detail, a live stream and exports (specs/LLM-Traffic-Visualizer.md)"),
         (name = "tasks", description = "Task management endpoints"),
         (name = "extras", description = "Extras management endpoints (list/info/add/remove/install/publish)"),

@@ -1,7 +1,9 @@
 #+TITLE: A dim suggestion in Claude Code's empty composer may read as a draft
 * Issue
   :PROPERTIES:
-  :status: filed (LU-M6 slice 2b review fixes)
+  :status: resolved
+  :resolved: 2026-11-15
+  :fixed_by: fix(agent-activity): leave a dim suggestion out of Claude's draft
   :recorded: 2026-11-10
   :observed_in: agent-harbor lu-m6
   :area: crates/ah-tui, specs/Live-Upgrades.md § Stop and resume
@@ -23,3 +25,23 @@
   An empty composer with a suggestion reads as empty. The terminal model would
   have to expose the cell attributes (dim) to the draft reader, as codex's
   placeholder is matched by =DraftSource::EmptyOnly=.
+
+* Resolution
+
+  The terminal model the recorders keep (=vt100=) gives the draft reader the
+  screen's text twice from one look: plain, and with every dim (SGR 2) cell
+  blank (=ah_recorder::screen_snapshot::ScreenText=). Claude Code's
+  declaration says its empty composer may show a dim suggestion
+  (=DraftSource::ScreenDimSuggestion=), so =read_draft_undimmed= finds the
+  input row in the plain text and reads what follows the prompt from the
+  dim-blanked row: a suggestion in an empty composer reads as empty, and text
+  typed before a dim tail is the draft alone. The checkpoint's reading and the
+  clearing step before the quit both use it. Other agents read the plain text
+  as before; codex's placeholder keeps its =EmptyOnly= rule. The proposed
+  amendment is in =specs/Live-Upgrades.md= § Safe checkpoint, "Capture".
+
+  The suggestion's appearance in a real Claude Code is still unmeasured: the
+  tests (=composer_draft_tests= in =crates/ah-tui/src/record/upgrade_stop.rs=)
+  feed the terminal model bytes modelled on the dim-SGR rendering, not
+  captured ones. If Claude Code draws its suggestion by colour alone, or with
+  an inverse cursor cell that is not dim, it would still read as a draft.

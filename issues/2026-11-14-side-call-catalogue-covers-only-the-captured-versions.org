@@ -1,0 +1,27 @@
+#+TITLE: Claude Code titles of uncaptured versions count as main since the side-call catalogue replaced the tool-less rule
+
+* Observed
+  Before the side-call catalogue, a tool-less Claude Code request (by its =claude-cli/=
+  user agent or =x-app: cli=) was =auxiliary=, so Claude Code's title and suggestion
+  calls of any version were left out of the occupancy. The catalogue
+  (=crates/ah-llm-cost/src/side_call_catalogue.json=, LRC-AREQ1 "The side-call catalogue")
+  matches a side call only at a captured version. It holds Claude Code 2.1.322 only, so
+  the title of Claude Code 2.1.312 or any other version not captured now
+  classifies =main=, and it moves =N% ctx= as a main turn would.
+
+* Expected
+  The spec says an unrecognised side call stays =main= until its signature is added,
+  so this is the intended behaviour of the catalogue. The gap is that no uncaptured
+  Claude Code version has an entry, and the regression from the old rule is not stated
+  anywhere a reviewer would see it.
+
+* Action needed
+  Capture the title and suggestion calls of each Claude Code version still in the
+  fleet (=nix/agent-versions.nix=), and add entries, or decide that the catalogue covers
+  only the current version and record that decision in =specs/LLM-Request-Capture.md=.
+  Pending a human decision.
+
+* Evidence
+  - =crates/ah-llm-cost/src/side_call_catalogue.json= (one captured version per entry)
+  - =crates/ah-llm-cost/src/live_usage.rs= =classify_request_role=, rule 4 replaced
+  - =crates/ah-llm-cost/tests/fixtures/side-calls/claude-code/2.1.322/= (title, main, suggestion)

@@ -800,6 +800,13 @@ async fn run() -> Result<()> {
             AgentCommands::Enroll(ref args) => args.clone().run().await,
             AgentCommands::Start(ref args) => {
                 let mut args = *args.clone();
+                // `--agent` named on the command line is the agent that runs;
+                // only a defaulted one lets `--account` decide it.
+                args.launch_affinity.agent_pinned = matches
+                    .subcommand_matches("agent")
+                    .and_then(|agent| agent.subcommand_matches("start"))
+                    .and_then(|start| start.value_source("agent"))
+                    .is_some_and(|source| source != clap::parser::ValueSource::DefaultValue);
                 // Apply global --non-interactive flag
                 if cli.non_interactive {
                     args.non_interactive = true;

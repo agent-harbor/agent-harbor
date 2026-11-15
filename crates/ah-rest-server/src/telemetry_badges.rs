@@ -5,26 +5,46 @@
 //! badge milestone M2): materializing a user's badge rollup and gating it by
 //! their settings.
 //!
+//! - [`record_session_attribution`] writes the per-user ledger
+//!   (`ah_local_db::BadgeLedgerStore`, which deduplicates across sessions,
+//!   rebases and cherry-picks) at recording ingest: the recording routes
+//!   (`crate::handlers::recording`, `append` and `/finalize`) hand it the
+//!   attribution events of the frames they receive, and it records them for
+//!   the session's owner and drops that owner's materialized rollup (§2,
+//!   "Ledger timing"). A forge merge delivered after the session's frames
+//!   therefore finds the request's row (`crate::badge_forge_webhook`) whether
+//!   or not a rollup was computed since.
 //! - [`user_badge_rollup`] returns the user's rollup for the current 5-minute
 //!   bucket. The first read of a bucket replays the user's sessions (the
-//!   sessions of the tasks they created), records their attributed commits
-//!   and requests in the per-user ledger (`ah_local_db::BadgeLedgerStore`,
-//!   which deduplicates across sessions, rebases and cherry-picks), computes
-//!   the rollup at the bucket's start and stores it in `badge_user_rollups`;
-//!   every other read of that bucket under the same settings revision is
-//!   served from the stored row, so repeated badge hits never replay events
-//!   (§ "Rate Limiting & Pre-Computed Materialization").
+//!   sessions of the tasks they created) — their attributed commits and
+//!   requests go through the same idempotent ledger writes, which keeps the
+//!   sessions whose events never travel as recording frames (the server's
+//!   own Git capture, events recorded before the ingest-time write) counted —
+//!   computes the rollup at the bucket's start from the ledger and stores it
+//!   in `badge_user_rollups`; every other read of that bucket under the same
+//!   settings revision is served from the stored row, so repeated badge hits
+//!   never replay events (§ "Rate Limiting & Pre-Computed Materialization").
 //! - [`public_user_badge_rollup`] applies the default-off gate and the
-//!   per-category redaction (§ "Privacy & Redaction Rules").
-//! - [`save_telemetry_badge_config`] is what `PUT
-//!   /api/v1/user/telemetry-badge-config` (badge milestone M4) calls: it saves
-//!   the settings and drops the materialized rollup in one transaction, so
-//!   the next read is recomputed under the new settings immediately.
-//! - [`save_org_badge_opt_out`] is what an organization administrator's
-//!   opt-out (badge milestone M4) calls: it records the setting and drops
-//!   every materialized rollup in one transaction.
-//! - [`badge_org_inclusions`] is the list of organizations a user's badge
+//!   per-category redaction (§ "Privacy & Redaction Rules");
+//!   [`public_badge_for_handle`] does the same for the public endpoints,
+//!   from a handle.
+//! - [`save_telemetry_badge_config_on`] is what `PUT
+//!   /api/v1/user/telemetry-badge-config` calls: it saves the settings and
+//!   drops the materialized rollup in one transaction, so the next read is
+//!   recomputed under the new settings immediately.
+//! - [`save_org_badge_opt_out_on`] is what an organization administrator's
+//!   opt-out (`PUT /api/v1/org/telemetry-badge-settings`) calls: it records
+//!   the setting and drops every materialized rollup in one transaction.
+//! - [`badge_org_inclusions_on`] is the list of organizations a user's badge
 //!   settings show, each with whether it feeds the badge.
+//!
+//! **Where it reads.** A [`BadgeService`] names the request database, the
+//! pool of the badge relations and the session store. On a single-database
+//! deployment the badge relations live in the one database. On the
+//! real-hosted plane they are class B (`specs/Hosted-Tenant-Isolation.md`),
+//! reached only through the badge service pool, and a user's sessions are
+//! read per organization in that organization's signed request transaction
+//! (the badge role holds nothing on `sessions`, `tasks` or their events).
 //!
 //! **Whose badge.** A badge belongs to a [`BadgeOwner`]: a user, whose
 //! sessions are those of the tasks they created, in every organization they
@@ -34,23 +54,25 @@
 //! ([`crate::handlers::executor_enrollment::owner_principal`]) — also owns
 //! the sessions of tasks with no recorded creator (§ "Who the user is").
 //!
-//! No endpoint is mounted here; the handlers that serve these values belong
-//! to badge milestone M4. Fingerprints stay inside the ledger and the
+//! The endpoints are `crate::handlers::badges`, the renderer
+//! `crate::telemetry_badge_svg`. Fingerprints stay inside the ledger and the
 //! computation: the rollup carries aggregates only.
 
 use crate::DeploymentMode;
 use crate::handlers::executor_enrollment::{SINGLE_USER_PRINCIPAL_ID, owner_principal};
 use crate::models::SessionStore;
 use ah_analytics::{
-    BadgeSessionInput, BadgeSessionRunState, PublicBadgeRollup, UserBadgeRollup,
+    BadgeObservations, BadgeSessionInput, BadgeSessionRunState, PublicBadgeRollup, UserBadgeRollup,
     badge_rollup_bucket_start, compute_user_badge_rollup, ledger_observations, public_badge_rollup,
 };
 use ah_domain_types::telemetry_badge::{
-    BadgeOrgExclusions, BadgeOrgInclusion, TelemetryBadgeConfig,
+    BadgeOrgExclusions, BadgeOrgInclusion, BadgeTheme, BadgeWindow, TelemetryBadgeConfig,
+    normalize_badge_handle,
 };
 use ah_local_db::{
-    BadgeLedgerStore, BadgeObserver, BadgeOrgSettingsStore, BadgeUserRollupStore, Database,
-    MaterializedBadgeRollup, TelemetryBadgeConfigStore,
+    BadgeLedgerStore, BadgeObserver, BadgeOrgSettingsStore, BadgeSessionOwnership,
+    BadgeUserRollupStore, Database, DatabaseBackend, MaterializedBadgeRollup,
+    StoredTelemetryBadgeConfig, TelemetryBadgeConfigStore,
 };
 use ah_rest_api_contract::{SessionEvent, SessionStatus};
 
@@ -113,6 +135,64 @@ pub fn run_state_of(status: &SessionStatus) -> BadgeSessionRunState {
     }
 }
 
+/// Where the badge service reads and writes: the deployment's request
+/// database (`sessions`, `tasks` and their events), the pool the badge
+/// relations are reached through, and the session store.
+#[derive(Clone, Copy)]
+pub struct BadgeService<'a> {
+    /// The deployment's request database. On the real-hosted plane its
+    /// connections are the request login, which reads a user's sessions one
+    /// organization at a time in that organization's signed transaction.
+    pub db: &'a Database,
+    /// The pool the badge stores run on
+    /// ([`crate::state::AppState::badge_store_pool`]): the badge service's
+    /// own pool on the real-hosted plane, the deployment's database
+    /// elsewhere.
+    pub badge_pool: &'a sqlx::AnyPool,
+    /// The session store a single-database deployment reads its sessions'
+    /// status, agent and events through.
+    pub sessions: &'a dyn SessionStore,
+}
+
+impl<'a> BadgeService<'a> {
+    /// The badge service of the server whose state is `state`.
+    pub fn of(state: &'a crate::state::AppState) -> Self {
+        Self {
+            db: state.db.as_ref(),
+            badge_pool: state.badge_store_pool(),
+            sessions: state.session_store.as_ref(),
+        }
+    }
+
+    /// A single-database deployment's badge service: the badge relations
+    /// live in `db` itself.
+    pub fn local(db: &'a Database, sessions: &'a dyn SessionStore) -> Self {
+        Self {
+            db,
+            badge_pool: db.pool(),
+            sessions,
+        }
+    }
+
+    /// Whether the request database is the real-hosted plane's: PostgreSQL
+    /// whose request connections reach tenant rows only inside a signed
+    /// organization transaction.
+    fn hosted(&self) -> bool {
+        self.db.backend() == DatabaseBackend::Postgres && self.db.has_tenant_transaction_context()
+    }
+}
+
+/// A materialized rollup and what it was computed under.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BadgeRollupView {
+    /// The unredacted rollup, evaluated at [`Self::bucket_start`].
+    pub rollup: UserBadgeRollup,
+    /// The owner's settings and their revision, as read for this rollup.
+    pub config: StoredTelemetryBadgeConfig,
+    /// The 5-minute bucket the rollup was evaluated at.
+    pub bucket_start: u64,
+}
+
 /// `owner`'s badge rollup for the bucket containing `now` (Unix seconds),
 /// materialized at most once per bucket and settings revision.
 pub async fn user_badge_rollup(
@@ -121,15 +201,33 @@ pub async fn user_badge_rollup(
     owner: &BadgeOwner,
     now: u64,
 ) -> anyhow::Result<UserBadgeRollup> {
+    Ok(badge_rollup(BadgeService::local(db, sessions), owner, now).await?.rollup)
+}
+
+/// `owner`'s badge rollup for the bucket containing `now` (Unix seconds),
+/// with the settings it was computed under: the stored row when its bucket
+/// and settings revision match, else computed and stored (§ "Rate Limiting
+/// & Pre-Computed Materialization").
+pub async fn badge_rollup(
+    service: BadgeService<'_>,
+    owner: &BadgeOwner,
+    now: u64,
+) -> anyhow::Result<BadgeRollupView> {
     let user_id = owner.user_id.as_str();
-    let stored_config = TelemetryBadgeConfigStore::new(db.pool()).get(user_id).await?;
+    let stored_config = TelemetryBadgeConfigStore::new(service.badge_pool).get(user_id).await?;
     let revision = stored_config.revision;
     let bucket = badge_rollup_bucket_start(now);
-    let rollups = BadgeUserRollupStore::new(db.pool());
+    let rollups = BadgeUserRollupStore::new(service.badge_pool);
     if let Some(stored) = rollups.get(user_id).await? {
         if stored.bucket_start == bucket && stored.config_revision == revision {
             match serde_json::from_str(&stored.rollup) {
-                Ok(rollup) => return Ok(rollup),
+                Ok(rollup) => {
+                    return Ok(BadgeRollupView {
+                        rollup,
+                        config: stored_config,
+                        bucket_start: bucket,
+                    });
+                }
                 // A row an older build wrote in another shape: recompute it.
                 Err(error) => tracing::warn!(
                     %error,
@@ -138,17 +236,9 @@ pub async fn user_badge_rollup(
             }
         }
     }
-    let org_settings = BadgeOrgSettingsStore::new(db.pool());
+    let org_settings = BadgeOrgSettingsStore::new(service.badge_pool);
     let opted_out = org_settings.opted_out_org_ids().await?;
-    let rollup = materialize(
-        db,
-        sessions,
-        owner,
-        &stored_config.config,
-        &opted_out,
-        bucket,
-    )
-    .await?;
+    let rollup = materialize(service, owner, &stored_config.config, &opted_out, bucket).await?;
     rollups
         .put(
             user_id,
@@ -170,15 +260,135 @@ pub async fn user_badge_rollup(
     if org_settings.opted_out_org_ids().await? != opted_out {
         rollups.invalidate(user_id).await?;
     }
-    Ok(rollup)
+    Ok(BadgeRollupView {
+        rollup,
+        config: stored_config,
+        bucket_start: bucket,
+    })
+}
+
+/// One of a badge owner's sessions, as the materialization replays it.
+struct ReplayedSession {
+    session_id: String,
+    org_id: String,
+    agent_family: Option<&'static str>,
+    run_state: BadgeSessionRunState,
+    events: Vec<SessionEvent>,
+}
+
+/// The sessions `owner` owns in the organizations `feeds` admits, with
+/// their status, agent and events.
+///
+/// A single-database deployment lists them in one query and reads each
+/// through the session store. On the real-hosted plane the badge service
+/// role holds nothing on `sessions`, `tasks` or `session_events`, and the
+/// request login sees one organization at a time: the owner's sessions are
+/// listed per organization — those they are an active member of
+/// ([`member_org_ids`]) and those their ledger rows count under — in that
+/// organization's signed request transaction, and read there.
+async fn owner_sessions(
+    service: BadgeService<'_>,
+    owner: &BadgeOwner,
+    feeds: &(dyn Fn(&str) -> bool + Sync),
+) -> anyhow::Result<Vec<ReplayedSession>> {
+    let user_id = owner.user_id.as_str();
+    let mut replayed = Vec::new();
+    if !service.hosted() {
+        let ledger = BadgeLedgerStore::new(service.db.pool());
+        for owned in ledger.owned_sessions(user_id, owner.owns_unattributed_sessions).await? {
+            if !feeds(&owned.org_id) {
+                continue;
+            }
+            // Read under the session's own organization: a multi-tenant
+            // request store has no authority for an unscoped read. The row
+            // was just listed as `owned.org_id`'s, so an unscoped cached
+            // copy (single-user) is the same session.
+            let Some(session) = service
+                .sessions
+                .get_session_for_tenant(&owned.session_id, &owned.org_id, true)
+                .await?
+            else {
+                continue;
+            };
+            let events = service.sessions.get_session_events(&owned.session_id).await?;
+            replayed.push(ReplayedSession {
+                agent_family: Some(session.session.agent.agent.software.display_name()),
+                run_state: run_state_of(&session.session.status),
+                session_id: owned.session_id,
+                org_id: owned.org_id,
+                events,
+            });
+        }
+        return Ok(replayed);
+    }
+    let mut orgs: std::collections::BTreeSet<String> =
+        member_org_ids(service.db, user_id).await?.into_iter().collect();
+    orgs.extend(BadgeLedgerStore::new(service.badge_pool).ledger_org_ids(user_id).await?);
+    for org_id in orgs.into_iter().filter(|org_id| feeds(org_id)) {
+        let mut tx = service.db.begin_tenant_tx(&org_id).await?;
+        let rows = BadgeLedgerStore::owned_session_rows_on(
+            tx.as_mut(),
+            user_id,
+            owner.owns_unattributed_sessions,
+        )
+        .await?;
+        for row in rows {
+            // The signed context admits only `org_id`'s rows; anything else
+            // would be a policy defect, and is not counted under `org_id`.
+            if row.org_id != org_id {
+                continue;
+            }
+            let payloads =
+                BadgeLedgerStore::session_event_payloads_on(tx.as_mut(), &row.session_id).await?;
+            let events = payloads
+                .iter()
+                .filter_map(
+                    |payload| match serde_json::from_str::<SessionEvent>(payload) {
+                        Ok(event) => Some(event),
+                        Err(error) => {
+                            tracing::warn!(%error, "skipping an undecodable durable session event");
+                            None
+                        }
+                    },
+                )
+                .collect();
+            let agent = crate::models::agent_choice_from_config(row.agent_config.as_deref());
+            replayed.push(ReplayedSession {
+                agent_family: Some(agent.agent.software.display_name()),
+                run_state: run_state_of(
+                    &crate::models::DatabaseSessionStore::string_to_session_status(&row.status),
+                ),
+                session_id: row.session_id,
+                org_id: row.org_id,
+                events,
+            });
+        }
+        tx.commit().await?;
+    }
+    replayed.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+    Ok(replayed)
+}
+
+/// The organizations `user_id` is an active member of, read on the
+/// real-hosted plane through the platform's `user_memberships` resolver
+/// (`ah-platform-api` `schema/rls.sql`: a `SECURITY DEFINER` function the
+/// request login may execute that returns only the given user's active
+/// memberships in active organizations), as the tenant middleware resolves
+/// a signed-in user's organizations.
+async fn member_org_ids(db: &Database, user_id: &str) -> anyhow::Result<Vec<String>> {
+    use sqlx::Row;
+    let rows = sqlx::query("SELECT CAST(org_id AS TEXT) AS org_id FROM user_memberships($1)")
+        .bind(user_id)
+        .fetch_all(db.pool())
+        .await?;
+    rows.iter().map(|row| Ok(row.try_get::<String, _>("org_id")?)).collect()
 }
 
 /// Replay the owner's sessions of the organizations that feed their badge
 /// into the ledger, and compute the rollup at `evaluated_at` from those
 /// sessions and the ledger rows counted under a feeding organization.
 async fn materialize(
-    db: &Database,
-    sessions: &dyn SessionStore,
+    service: BadgeService<'_>,
     owner: &BadgeOwner,
     config: &TelemetryBadgeConfig,
     opted_out: &[String],
@@ -186,53 +396,37 @@ async fn materialize(
 ) -> anyhow::Result<UserBadgeRollup> {
     let user_id = owner.user_id.as_str();
     let exclusions = org_exclusions(opted_out, config);
-    let ledger = BadgeLedgerStore::new(db.pool());
-    let mut replayed: Vec<(
-        String,
-        Option<&'static str>,
-        BadgeSessionRunState,
-        Vec<SessionEvent>,
-    )> = Vec::new();
-    for owned in ledger.owned_sessions(user_id, owner.owns_unattributed_sessions).await? {
-        // A session of an organization that opted out, or that the owner
-        // hid, feeds nothing: not its tokens or runs, not the ledger.
-        if !exclusions.feeds(Some(&owned.org_id)) {
-            continue;
-        }
-        let session_id = owned.session_id;
-        let Some(session) = sessions.get_session(&session_id).await? else {
-            continue;
-        };
-        let events = sessions.get_session_events(&session_id).await?;
-        let observations = ledger_observations(&session_id, &events);
+    let ledger = BadgeLedgerStore::new(service.badge_pool);
+    // A session of an organization that opted out, or that the owner hid,
+    // feeds nothing: not its tokens or runs, not the ledger.
+    let replayed = owner_sessions(service, owner, &|org_id: &str| {
+        exclusions.feeds(Some(org_id))
+    })
+    .await?;
+    for session in &replayed {
+        // The same idempotent writes the recording ingest made
+        // ([`record_session_attribution`]): a session whose events reached
+        // the ledger then changes nothing here.
         let observer = BadgeObserver {
             user_id,
-            org_id: &owned.org_id,
+            org_id: &session.org_id,
             exclusions: &exclusions,
         };
-        for commit in &observations.commits {
-            ledger.record_commit(&observer, commit).await?;
-        }
-        for request in &observations.pull_requests {
-            ledger.record_pull_request(&observer, request).await?;
-        }
-        replayed.push((
-            session_id,
-            Some(session.session.agent.agent.software.display_name()),
-            run_state_of(&session.session.status),
-            events,
-        ));
+        record_observations(
+            &ledger,
+            &observer,
+            &ledger_observations(&session.session_id, &session.events),
+        )
+        .await?;
     }
     let inputs: Vec<BadgeSessionInput<'_>> = replayed
         .iter()
-        .map(
-            |(session_id, family, run_state, events)| BadgeSessionInput {
-                session_id,
-                agent_family: *family,
-                run_state: *run_state,
-                events,
-            },
-        )
+        .map(|session| BadgeSessionInput {
+            session_id: &session.session_id,
+            agent_family: session.agent_family,
+            run_state: session.run_state,
+            events: &session.events,
+        })
         .collect();
     // Rows counted under an organization that no longer feeds the badge (or
     // under none) are left out; a feeding organization's session that
@@ -253,6 +447,174 @@ async fn materialize(
     ))
 }
 
+/// Record `observations` in the ledger as `observer`'s: commits first, so a
+/// request whose head is one of them is matched by the commit ledger as soon
+/// as its row exists.
+async fn record_observations(
+    ledger: &BadgeLedgerStore<'_>,
+    observer: &BadgeObserver<'_>,
+    observations: &BadgeObservations,
+) -> ah_local_db::Result<()> {
+    for commit in &observations.commits {
+        ledger.record_commit(observer, commit).await?;
+    }
+    for request in &observations.pull_requests {
+        ledger.record_pull_request(observer, request).await?;
+    }
+    Ok(())
+}
+
+/// Where [`record_session_attribution`] reads and writes.
+#[derive(Clone, Copy)]
+pub struct BadgeIngest<'a> {
+    /// The deployment's request database. The session's owner is read from
+    /// its `sessions` and `tasks` rows, in the organization's signed tenant
+    /// transaction where the database has one (the hosted plane).
+    pub db: &'a Database,
+    /// The pool the badge stores run on
+    /// ([`crate::state::AppState::badge_store_pool`]): the badge service's
+    /// own pool on the real-hosted plane, the deployment's database
+    /// elsewhere.
+    pub badge_pool: &'a sqlx::AnyPool,
+    /// Whose sessions a task without a recorded creator is
+    /// ([`BadgeOwner::for_principal`]).
+    pub mode: DeploymentMode,
+}
+
+impl<'a> BadgeIngest<'a> {
+    /// The ingest of the server whose state is `state`.
+    pub fn of(state: &'a crate::state::AppState) -> Self {
+        Self {
+            db: state.db.as_ref(),
+            badge_pool: state.badge_store_pool(),
+            mode: state.config.deployment_mode,
+        }
+    }
+}
+
+/// What [`record_session_attribution`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BadgeIngestOutcome {
+    /// The events carry nothing the ledger records; nothing was read.
+    NothingToRecord,
+    /// The session belongs to no badge: it has no row or task, or (on a
+    /// multi-tenant deployment) its task records no creator.
+    NoOwner,
+    /// The session's organization opted out of badges: the ingest records
+    /// nothing of it (§2 "Ledger timing"; whether it should record it under
+    /// the opted-out organization, as it does for a hidden one, is pending
+    /// with the operator, badge milestone M3 Spec Changes).
+    OptedOutOrganization,
+    /// The observations were recorded in the owner's ledger and the owner's
+    /// materialized rollup dropped.
+    Recorded {
+        /// Commit observations recorded.
+        commits: usize,
+        /// Request observations recorded.
+        pull_requests: usize,
+    },
+}
+
+/// Write the deduplication ledger at recording ingest
+/// (`specs/Public-Telemetry-Badges.md` §2, "Ledger timing"): record the
+/// commit and request attribution `events` of `session_id` (whose recording
+/// the caller received in `org_id`'s tenant context) in its owner's ledger,
+/// under the ledger's own rules, and drop the owner's materialized rollup so
+/// the next badge read counts them.
+///
+/// The session's owner is the creator of its task, or on a single-user
+/// installation the local owner for a task without one (§ "Who the user
+/// is"), exactly as [`user_badge_rollup`] finds the owner's sessions. A
+/// session of an organization that opted out of badges records nothing; one
+/// of an organization the owner hid is recorded under it, and the rollup
+/// leaves those rows out until the owner shows it again.
+///
+/// Every write is idempotent (§2, Commit and Request ledger rules), so a
+/// retransmitted batch or the whole recording replayed at `/finalize`
+/// changes no row a first ingest wrote, and the rollup the ledger gives is
+/// the one a materialization-time replay of the same events gives. The
+/// events are joined only within `events` (a patch id or message digest is
+/// matched to its commit by [`ledger_observations`]), so a caller that hands
+/// over one batch at a time also hands over the whole recording once
+/// (`/finalize`), which fills in what a batch boundary separated.
+///
+/// The events are validated as the derivations validate them: a frame
+/// attributed to another session or carrying anything but digests is
+/// dropped. Nothing names a repository but its blinded fingerprints, which
+/// stay in the ledger.
+pub async fn record_session_attribution(
+    ingest: BadgeIngest<'_>,
+    org_id: &str,
+    session_id: &str,
+    events: &[SessionEvent],
+) -> anyhow::Result<BadgeIngestOutcome> {
+    let observations = ledger_observations(session_id, events);
+    if observations.commits.is_empty() && observations.pull_requests.is_empty() {
+        return Ok(BadgeIngestOutcome::NothingToRecord);
+    }
+    let Some(ownership) = session_ownership(ingest.db, org_id, session_id).await? else {
+        return Ok(BadgeIngestOutcome::NoOwner);
+    };
+    let Some(owner) =
+        BadgeOwner::for_principal(ingest.mode, ownership.created_by_user_id.as_deref())
+    else {
+        return Ok(BadgeIngestOutcome::NoOwner);
+    };
+    let user_id = owner.user_id.as_str();
+    let config = TelemetryBadgeConfigStore::new(ingest.badge_pool).get(user_id).await?.config;
+    let opted_out = BadgeOrgSettingsStore::new(ingest.badge_pool).opted_out_org_ids().await?;
+    if opted_out.contains(&ownership.org_id) {
+        return Ok(BadgeIngestOutcome::OptedOutOrganization);
+    }
+    // A session of an organization the owner hid is recorded under that
+    // organization: the rollup leaves its rows out while it stays hidden and
+    // counts them once the owner shows it again. Its uploaded frames are not
+    // in the stored session events the materialization replays, so skipping
+    // them here would lose them for good. The observer takes no row over
+    // from another organization (`BadgeObserver`).
+    let exclusions = org_exclusions(&opted_out, &config);
+    let observer = BadgeObserver {
+        user_id,
+        org_id: &ownership.org_id,
+        exclusions: &exclusions,
+    };
+    record_observations(
+        &BadgeLedgerStore::new(ingest.badge_pool),
+        &observer,
+        &observations,
+    )
+    .await?;
+    // The rollup stored before these writes is dropped. A computation that
+    // read the ledger before them and stores its rollup after this delete
+    // serves that rollup until its 5-minute bucket ends, as it would any
+    // event that arrived during the bucket; the next bucket reads the ledger
+    // again.
+    BadgeUserRollupStore::new(ingest.badge_pool).invalidate(user_id).await?;
+    Ok(BadgeIngestOutcome::Recorded {
+        commits: observations.commits.len(),
+        pull_requests: observations.pull_requests.len(),
+    })
+}
+
+/// The organization of `session_id` and its task's creator, read in
+/// `org_id`'s signed tenant transaction; on a PostgreSQL database without a
+/// tenant transaction context (a single-database deployment), on its pool,
+/// as [`BadgeLedgerStore::owned_sessions`] reads them.
+async fn session_ownership(
+    db: &Database,
+    org_id: &str,
+    session_id: &str,
+) -> anyhow::Result<Option<BadgeSessionOwnership>> {
+    if db.backend() == DatabaseBackend::Postgres && !db.has_tenant_transaction_context() {
+        let mut conn = db.pool().acquire().await?;
+        return Ok(BadgeLedgerStore::session_owner_on(&mut conn, session_id).await?);
+    }
+    let mut tx = db.begin_tenant_tx(org_id).await?;
+    let ownership = BadgeLedgerStore::session_owner_on(tx.as_mut(), session_id).await?;
+    tx.commit().await?;
+    Ok(ownership)
+}
+
 /// What `owner`'s public badge may show at `now`: `None` while the badge is
 /// disabled (the default), otherwise the rollup with every category the user
 /// did not opt into removed. A disabled badge computes nothing.
@@ -262,12 +624,77 @@ pub async fn public_user_badge_rollup(
     owner: &BadgeOwner,
     now: u64,
 ) -> anyhow::Result<Option<PublicBadgeRollup>> {
-    let config = TelemetryBadgeConfigStore::new(db.pool()).get(&owner.user_id).await?.config;
-    if !config.enabled {
+    let service = BadgeService::local(db, sessions);
+    let config = TelemetryBadgeConfigStore::new(service.badge_pool).get(&owner.user_id).await?;
+    if !config.config.enabled {
         return Ok(None);
     }
-    let rollup = user_badge_rollup(db, sessions, owner, now).await?;
-    Ok(public_badge_rollup(&config, &rollup))
+    let view = badge_rollup(service, owner, now).await?;
+    Ok(public_badge_rollup(&view.config.config, &view.rollup))
+}
+
+/// A badge the public endpoints may serve: the redacted rollup and what the
+/// response is keyed by. Nothing in it names a repository, project,
+/// organization, commit or session (§ "Privacy & Redaction Rules").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicBadge {
+    /// The handle, in its stored (normalized) form.
+    pub handle: String,
+    /// The window the badge highlights when the URL names none.
+    pub default_window: BadgeWindow,
+    /// The theme the badge uses when the URL names none.
+    pub default_theme: BadgeTheme,
+    /// The settings revision the rollup was computed under.
+    pub config_revision: i64,
+    /// The 5-minute bucket the rollup was evaluated at.
+    pub bucket_start: u64,
+    /// The rollup, every category the owner did not opt into removed.
+    pub rollup: PublicBadgeRollup,
+}
+
+/// The public badge of `handle` at `now`, for the unauthenticated endpoints
+/// (§ "HTTP Endpoints & Caching Contract" §1 and §2): `None` when no user
+/// holds the handle, when the handle is not a well-formed one, and when its
+/// owner keeps the badge disabled — the three are not told apart (§
+/// "Default-Off Gate"). The owner is resolved with [`BadgeOwner::for_user`]
+/// after the handle lookup, so a single-user installation's local owner
+/// also owns the sessions of tasks with no recorded creator.
+pub async fn public_badge_for_handle(
+    service: BadgeService<'_>,
+    mode: DeploymentMode,
+    handle: &str,
+    now: u64,
+) -> anyhow::Result<Option<PublicBadge>> {
+    let Some(handle) = normalize_badge_handle(handle) else {
+        return Ok(None);
+    };
+    let configs = TelemetryBadgeConfigStore::new(service.badge_pool);
+    let Some(user_id) = configs.user_for_handle(&handle).await? else {
+        return Ok(None);
+    };
+    // A disabled badge computes nothing.
+    if !configs.get(&user_id).await?.config.enabled {
+        return Ok(None);
+    }
+    let owner = BadgeOwner::for_user(mode, &user_id);
+    let view = badge_rollup(service, &owner, now).await?;
+    // The settings the rollup was read under decide: a save that disabled
+    // the badge or moved the handle in between wins.
+    let config = &view.config.config;
+    if config.handle.as_deref() != Some(handle.as_str()) {
+        return Ok(None);
+    }
+    let Some(rollup) = public_badge_rollup(config, &view.rollup) else {
+        return Ok(None);
+    };
+    Ok(Some(PublicBadge {
+        handle,
+        default_window: config.default_window,
+        default_theme: config.default_theme,
+        config_revision: view.config.revision,
+        bucket_start: view.bucket_start,
+        rollup,
+    }))
 }
 
 /// Save `user_id`'s badge settings and invalidate their materialized rollup
@@ -278,19 +705,41 @@ pub async fn save_telemetry_badge_config(
     user_id: &str,
     config: &TelemetryBadgeConfig,
 ) -> ah_local_db::Result<i64> {
-    TelemetryBadgeConfigStore::new(db.pool()).save(user_id, config).await
+    save_telemetry_badge_config_on(db.pool(), user_id, config).await
+}
+
+/// [`save_telemetry_badge_config`] on `badge_pool`
+/// ([`BadgeService::badge_pool`]), the badge service's own pool on the
+/// real-hosted plane: what `PUT /api/v1/user/telemetry-badge-config` calls.
+pub async fn save_telemetry_badge_config_on(
+    badge_pool: &sqlx::AnyPool,
+    user_id: &str,
+    config: &TelemetryBadgeConfig,
+) -> ah_local_db::Result<i64> {
+    TelemetryBadgeConfigStore::new(badge_pool).save(user_id, config).await
 }
 
 /// Set whether `org_id` opts out of badges (none of its sessions then feeds
 /// any user's badge) and invalidate every materialized rollup, in one
-/// transaction. Authorizing the caller as an administrator of `org_id` is the
-/// endpoint's (badge milestone M4).
+/// transaction. Authorizing the caller as an administrator of `org_id` is
+/// the endpoint's (`crate::handlers::badges`).
 pub async fn save_org_badge_opt_out(
     db: &Database,
     org_id: &str,
     opted_out: bool,
 ) -> ah_local_db::Result<()> {
-    BadgeOrgSettingsStore::new(db.pool()).save(org_id, opted_out).await
+    save_org_badge_opt_out_on(db.pool(), org_id, opted_out).await
+}
+
+/// [`save_org_badge_opt_out`] on `badge_pool` ([`BadgeService::badge_pool`]):
+/// what `PUT /api/v1/org/telemetry-badge-settings` calls once it has
+/// authorized an administrator of `org_id`.
+pub async fn save_org_badge_opt_out_on(
+    badge_pool: &sqlx::AnyPool,
+    org_id: &str,
+    opted_out: bool,
+) -> ah_local_db::Result<()> {
+    BadgeOrgSettingsStore::new(badge_pool).save(org_id, opted_out).await
 }
 
 /// The organizations `owner`'s badge settings list (§ "Badge Scope Across
@@ -303,13 +752,45 @@ pub async fn badge_org_inclusions(
     owner: &BadgeOwner,
 ) -> anyhow::Result<Vec<BadgeOrgInclusion>> {
     let config = TelemetryBadgeConfigStore::new(db.pool()).get(&owner.user_id).await?.config;
-    let hidden = config.normalized_hidden_org_ids();
-    let opted_out = BadgeOrgSettingsStore::new(db.pool()).opted_out_org_ids().await?;
-    let mut orgs: std::collections::BTreeSet<String> = BadgeLedgerStore::new(db.pool())
+    let session_orgs = BadgeLedgerStore::new(db.pool())
         .owner_org_ids(&owner.user_id, owner.owns_unattributed_sessions)
+        .await?;
+    inclusions(db.pool(), &config, session_orgs).await
+}
+
+/// [`badge_org_inclusions`] through `service`: on the real-hosted plane the
+/// owner's session organizations are read per organization in its signed
+/// request transaction, and the badge relations on the badge service pool.
+pub async fn badge_org_inclusions_on(
+    service: BadgeService<'_>,
+    owner: &BadgeOwner,
+) -> anyhow::Result<Vec<BadgeOrgInclusion>> {
+    if !service.hosted() {
+        return badge_org_inclusions(service.db, owner).await;
+    }
+    let config = TelemetryBadgeConfigStore::new(service.badge_pool)
+        .get(&owner.user_id)
+        .await?
+        .config;
+    let mut orgs: std::collections::BTreeSet<String> = owner_sessions(service, owner, &|_| true)
         .await?
         .into_iter()
+        .map(|session| session.org_id)
         .collect();
+    orgs.extend(BadgeLedgerStore::new(service.badge_pool).ledger_org_ids(&owner.user_id).await?);
+    inclusions(service.badge_pool, &config, orgs.into_iter().collect()).await
+}
+
+/// The inclusion list of `orgs` (the owner's session and ledger
+/// organizations) and the organizations `config` hides.
+async fn inclusions(
+    badge_pool: &sqlx::AnyPool,
+    config: &TelemetryBadgeConfig,
+    orgs: Vec<String>,
+) -> anyhow::Result<Vec<BadgeOrgInclusion>> {
+    let hidden = config.normalized_hidden_org_ids();
+    let opted_out = BadgeOrgSettingsStore::new(badge_pool).opted_out_org_ids().await?;
+    let mut orgs: std::collections::BTreeSet<String> = orgs.into_iter().collect();
     orgs.extend(hidden.iter().cloned());
     Ok(orgs
         .into_iter()

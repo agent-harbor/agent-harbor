@@ -86,7 +86,7 @@ pub use declaration::{
     declaration_for,
 };
 pub use discrepancy::{ActivityDiscrepancy, reconcile_running};
-pub use draft::{DraftStore, bracketed_paste, read_draft, read_screen_draft};
+pub use draft::{DraftStore, bracketed_paste, read_draft, read_draft_undimmed, read_screen_draft};
 pub use probe::{
     ProbeCache, ProbeCheck, ProbeObservation, ProbeOutcome, ProbeRunner, ProbeUnavailable, evaluate,
 };
