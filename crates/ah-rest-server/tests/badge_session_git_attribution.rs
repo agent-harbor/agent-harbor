@@ -329,6 +329,7 @@ async fn test_session_finalize_emits_attributed_git_commits_with_blinded_repo_fi
             event,
             SessionEvent::SessionGitCommitAttributed(_)
                 | SessionEvent::SessionGitCommitPatchId(_)
+                | SessionEvent::SessionGitCommitMessageDigest(_)
                 | SessionEvent::SessionRepoInventorySample(_)
         ) {
             let json = serde_json::to_string(event).expect("json");
@@ -350,8 +351,9 @@ async fn test_session_finalize_emits_attributed_git_commits_with_blinded_repo_fi
         .collect();
     assert_eq!(
         durable.len(),
-        5,
-        "two commits, their patch ids and one inventory sample; rows: {rows:?}"
+        7,
+        "two commits, their patch ids, their message digests and one inventory sample; \
+         rows: {rows:?}"
     );
     for payload in durable {
         assert_no_private_names(&log, "durable row", payload);

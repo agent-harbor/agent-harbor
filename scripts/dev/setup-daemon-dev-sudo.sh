@@ -10,8 +10,19 @@
 #
 # Security considerations:
 # - NOPASSWD entries are scoped to exact command paths (not wildcards)
-# - Only allows: daemon binary execution, daemon stop, daemon status check
+# - Only allows: daemon binary execution and launchctl control of agent-harbor
+#   services
 # - Does not grant general sudo access
+#
+# There is deliberately no grant for stopping the daemon. The stop and sweep
+# scripts signal only the PID a start script recorded (see
+# scripts/lib/recorded-daemon-process.sh), through `sudo -n kill` when that
+# PID is root's; they obtain sudo credentials up front and prompt once when
+# none are cached. A passwordless rule cannot be narrowed to "the recorded
+# daemon PID" -- `NOPASSWD: /bin/kill` would let this user signal any root
+# process -- so none is granted. The `pkill -f ah-fs-snapshots-daemon` rule
+# an earlier version installed matched every worktree's daemon by pattern
+# and is no longer used by anything; rerun this script to drop it.
 # - Sudoers file is validated before installation to prevent lockout
 #
 # Usage:
@@ -81,9 +92,6 @@ $CURRENT_USER ALL=(root) NOPASSWD: $DAEMON_DEBUG_BIN
 # Allow running the release daemon binary
 $CURRENT_USER ALL=(root) NOPASSWD: $DAEMON_RELEASE_BIN
 
-# Allow killing daemon processes (for restart)
-$CURRENT_USER ALL=(root) NOPASSWD: /usr/bin/pkill -f ah-fs-snapshots-daemon
-
 # Allow checking daemon status via launchctl (though this usually doesn't need sudo)
 $CURRENT_USER ALL=(root) NOPASSWD: $LAUNCHCTL_BIN list *agent-harbor*
 
@@ -120,7 +128,6 @@ echo ""
 echo "After installation, the following commands will work without password:"
 echo "  - sudo $DAEMON_DEBUG_BIN [args]"
 echo "  - sudo $DAEMON_RELEASE_BIN [args]"
-echo "  - sudo pkill -f ah-fs-snapshots-daemon"
 echo "  - sudo launchctl [stop|start|list] for agent-harbor services"
 echo ""
 echo "Proceed with installation? (y/N)"

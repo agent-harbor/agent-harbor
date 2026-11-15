@@ -155,12 +155,13 @@
   },
   "key": "goose/native_cli@undeclared",
   "program": "goose",
-  "revision_id": "goose/native_cli@undeclared#r1+sha256:80b13175d49be077c0738bca89c39c8fa5af5c34651128177ddf2c2501e6c57c",
+  "revision_id": "goose/native_cli@undeclared#r2+sha256:60de404950840516064e90b242c716ac015470737129f8a7e52ae5c658914de2",
   "version_boundaries": {
     "any": {
       "refused": {
-        "key": "goose/native_cli@undeclared",
-        "refusal": "no_tested_version_range"
+        "key": "goose/native_cli@1.50.1..=1.50.1",
+        "refusal": "version_outside_range",
+        "version": "1.0.0"
       },
       "version": "1.0.0"
     }

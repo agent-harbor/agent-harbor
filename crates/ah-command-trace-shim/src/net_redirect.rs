@@ -11,6 +11,13 @@
 //! macOS networking stacks can use either `connect(2)` or `connectx(2)`.
 //! The shim redirects both paths through the same literal socket-address rules
 //! so Rust clients that use Apple's extended connect syscall are captured too.
+//!
+//! A connect that matches no rule normally proceeds to its own destination.
+//! With [`ENV_CONNECT_REDIRECT_FAIL_CLOSED`] set, a TCP connect to a
+//! destination outside the host (not loopback, not unspecified) that matches
+//! no rule is refused instead (`ECONNREFUSED`), so a hermetic run whose
+//! provider traffic is redirected to a local MITM cannot fall through to a
+//! real host it did not redirect (`specs/SSH-Remote-Sessions.md` SRS-AREQ1).
 
 use once_cell::sync::OnceCell;
 use std::fs::OpenOptions;
@@ -27,6 +34,22 @@ pub const ENV_CONNECT_REDIRECTS: &str = "AH_CMDTRACE_CONNECT_REDIRECTS";
 /// runs inside the interposed `connect(2)` path.
 pub const ENV_CONNECT_REDIRECT_DEBUG: &str = "AH_CMDTRACE_CONNECT_REDIRECT_DEBUG";
 pub const ENV_CONNECT_REDIRECT_LOG: &str = "AH_CMDTRACE_CONNECT_REDIRECT_LOG";
+/// When truthy (`1`, `true`, `yes`, `on`), refuse every TCP connect to a
+/// non-local destination that matches no redirect rule (module docs). Off by
+/// default: production agents keep reaching hosts outside the capture (git,
+/// package registries, web tools); only a hermetic run turns it on.
+pub const ENV_CONNECT_REDIRECT_FAIL_CLOSED: &str = "AH_CMDTRACE_CONNECT_REDIRECT_FAIL_CLOSED";
+
+/// What the connect hooks do with one `connect(2)`/`connectx(2)` destination.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ConnectAction {
+    /// Connect to the given replacement sockaddr (bytes and length).
+    Redirect(Vec<u8>, libc::socklen_t),
+    /// Fail the call with `ECONNREFUSED` without touching the socket.
+    Refuse,
+    /// Connect to the requested destination unchanged.
+    Proceed,
+}
 
 #[derive(Debug, Clone, Copy)]
 struct RedirectRule {
@@ -36,10 +59,46 @@ struct RedirectRule {
 
 static REDIRECT_RULES: OnceCell<Option<Vec<RedirectRule>>> = OnceCell::new();
 static DEBUG_LOG_PATH: OnceCell<Option<String>> = OnceCell::new();
+static FAIL_CLOSED: OnceCell<bool> = OnceCell::new();
 
 /// Returns true when the redirect environment is present and parses cleanly.
 pub fn is_configured() -> bool {
     rules().is_some_and(|rules| !rules.is_empty())
+}
+
+/// Whether unmatched non-local connects are refused
+/// ([`ENV_CONNECT_REDIRECT_FAIL_CLOSED`]). Read once per process, like the rules.
+pub fn is_fail_closed() -> bool {
+    *FAIL_CLOSED.get_or_init(|| {
+        std::env::var(ENV_CONNECT_REDIRECT_FAIL_CLOSED).is_ok_and(|value| is_truthy(&value))
+    })
+}
+
+fn is_truthy(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+/// A destination on this host: loopback (including an IPv4-mapped loopback
+/// IPv6 address) or the unspecified address, which `connect(2)` treats as this
+/// host. Everything else may leave the host.
+fn is_local_destination(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
+        }
+    }
+}
+
+/// Whether a destination no rule matches is refused: only in fail-closed mode,
+/// and only when it can leave the host.
+fn refuses_unmatched(requested: SocketAddr, fail_closed: bool) -> bool {
+    fail_closed && !is_local_destination(requested.ip())
 }
 
 fn rules() -> Option<&'static [RedirectRule]> {
@@ -105,34 +164,64 @@ fn parse_literal_host(raw: &str) -> Option<IpAddr> {
     }
 }
 
-/// Returns a replacement sockaddr for `connect()` when a configured rule
-/// matches this TCP stream socket. Malformed or unsupported inputs fail open by
-/// returning `None`.
+/// Decide what a `connect()`/`connectx()` to `addr` does: redirect it when a
+/// configured rule matches this TCP stream socket's destination, refuse it when
+/// fail-closed mode is on and the destination is a non-local address no rule
+/// matches, and otherwise let it proceed. Malformed or unsupported inputs (a
+/// non-TCP socket, a non-IP address family) always proceed.
 ///
 /// # Safety
 ///
 /// `addr` must be either null or a valid sockaddr pointer for `addrlen` bytes,
 /// matching the invariants required by libc `connect(2)`.
-pub unsafe fn redirected_sockaddr(
+pub unsafe fn connect_action(
     fd: libc::c_int,
     addr: *const libc::sockaddr,
     addrlen: libc::socklen_t,
-) -> Option<(Vec<u8>, libc::socklen_t)> {
+) -> ConnectAction {
     if !is_tcp_stream_socket(fd) {
-        return None;
+        return ConnectAction::Proceed;
     }
 
-    let requested = unsafe { socket_addr_from_sockaddr(addr, addrlen)? };
-    let Some(rules) = rules() else {
-        log_connect(requested, None, "no-rules");
-        return None;
+    let Some(requested) = (unsafe { socket_addr_from_sockaddr(addr, addrlen) }) else {
+        return ConnectAction::Proceed;
     };
-    let Some(rule) = rules.iter().find(|rule| rule.from == requested) else {
-        log_connect(requested, None, "no-match");
-        return None;
-    };
-    log_connect(requested, Some(rule.to), "redirect");
-    sockaddr_from_socket_addr(rule.to)
+    let rule = rules().and_then(|rules| rules.iter().find(|rule| rule.from == requested));
+    if let Some(rule) = rule {
+        log_connect(requested, Some(rule.to), "redirect");
+        return match sockaddr_from_socket_addr(rule.to) {
+            Some((bytes, len)) => ConnectAction::Redirect(bytes, len),
+            None => ConnectAction::Proceed,
+        };
+    }
+    if refuses_unmatched(requested, is_fail_closed()) {
+        log_connect(requested, None, "refused");
+        return ConnectAction::Refuse;
+    }
+    log_connect(
+        requested,
+        None,
+        if rules().is_some() {
+            "no-match"
+        } else {
+            "no-rules"
+        },
+    );
+    ConnectAction::Proceed
+}
+
+/// Set the calling thread's `errno`, for a hook that fails a call itself.
+pub fn set_errno(value: libc::c_int) {
+    #[cfg(target_os = "linux")]
+    // SAFETY: this thread's errno slot.
+    unsafe {
+        *libc::__errno_location() = value;
+    }
+    #[cfg(not(target_os = "linux"))]
+    // SAFETY: this thread's errno slot.
+    unsafe {
+        *libc::__error() = value;
+    }
 }
 
 fn is_tcp_stream_socket(fd: libc::c_int) -> bool {
@@ -265,4 +354,51 @@ fn log_connect(requested: SocketAddr, redirected: Option<SocketAddr>, result: &s
         redirected,
         result
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_destinations_are_never_refused() {
+        for addr in [
+            "127.0.0.1:443",
+            "127.8.9.10:80",
+            "0.0.0.0:443",
+            "[::1]:443",
+            "[::]:443",
+            "[::ffff:127.0.0.1]:443",
+        ] {
+            let addr: SocketAddr = addr.parse().unwrap();
+            assert!(!refuses_unmatched(addr, true), "{addr} is local");
+        }
+    }
+
+    #[test]
+    fn non_local_destinations_are_refused_only_when_fail_closed() {
+        for addr in [
+            "192.0.2.10:443",
+            "10.0.0.1:22",
+            "[2001:db8::1]:443",
+            "[::ffff:192.0.2.10]:443",
+        ] {
+            let addr: SocketAddr = addr.parse().unwrap();
+            assert!(
+                refuses_unmatched(addr, true),
+                "{addr} is refused when fail-closed"
+            );
+            assert!(!refuses_unmatched(addr, false), "{addr} proceeds otherwise");
+        }
+    }
+
+    #[test]
+    fn fail_closed_spellings() {
+        for value in ["1", "true", "TRUE", " yes ", "on"] {
+            assert!(is_truthy(value), "{value:?}");
+        }
+        for value in ["", "0", "false", "off", "no", "2"] {
+            assert!(!is_truthy(value), "{value:?}");
+        }
+    }
 }

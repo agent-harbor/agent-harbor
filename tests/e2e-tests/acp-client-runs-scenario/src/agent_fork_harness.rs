@@ -131,6 +131,11 @@ pub struct ForkRun {
 impl ForkRun {
     /// Start a proxy for `agent` playing [`agent_fork_scenario`].
     pub async fn start(label: &str, agent: AgentType) -> Result<Self> {
+        Self::start_with(label, agent, agent_fork_scenario()).await
+    }
+
+    /// Start a proxy for `agent` playing `scenario`.
+    pub async fn start_with(label: &str, agent: AgentType, scenario: PathBuf) -> Result<Self> {
         let dir = tempfile::Builder::new()
             .prefix(&format!("ah-agent-fork-{label}-"))
             .tempdir()
@@ -148,13 +153,7 @@ impl ForkRun {
             .with_spawn_timeout(Duration::from_secs(30))
             .with_health_check_timeout(Duration::from_secs(15));
         let proxy = orchestrator
-            .spawn_proxy_for_agent_with_options(
-                agent_fork_scenario(),
-                0,
-                agent,
-                None,
-                Some(&request_log),
-            )
+            .spawn_proxy_for_agent_with_options(scenario, 0, agent, None, Some(&request_log))
             .await
             .context("spawn the LLM API Proxy")?;
         let port = proxy.port();
@@ -203,9 +202,17 @@ impl ForkRun {
     // ---- agent configurations -------------------------------------------
 
     /// Claude Code's CLI against this run.
+    ///
+    /// The binary is `$AH_TEST_CLAUDE` when set (a Claude Code version other
+    /// than the dev shell's, as `AH_TEST_AGY` names agy), else `claude` on
+    /// `PATH`.
     pub fn claude_cli(&self) -> Result<ClaudeCli> {
+        let program = match std::env::var_os("AH_TEST_CLAUDE") {
+            Some(path) => PathBuf::from(path),
+            None => require_binary("claude")?,
+        };
         Ok(ClaudeCli {
-            program: require_binary("claude")?,
+            program,
             home: self.home.clone(),
             work: self.work.clone(),
             base_url: self.base_url(),

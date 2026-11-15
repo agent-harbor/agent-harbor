@@ -62,13 +62,15 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use ah_agents::ahr_import::{
-    AhrImportCapability, ahr_import_capability, ahr_import_unsupported_reason,
+    AhrImportCapability, AhrImportFidelity, ahr_import_capability,
+    ahr_import_capability_for_version, ahr_import_unsupported_reason, continuation_target,
 };
 use ah_agents::claude_code::session_store::{ClaudeSessionStore, claude_resume_command};
 use ah_agents::codex_session::session_store::{
     CODEX_HOME_ENV, CodexSessionStore, codex_resume_command,
 };
 use ah_agents::session_identity::{IdentityOverrides, ResolvedIdentity};
+use ah_agents::session_writer_registry::{ToolNameMapping, production_writer_fidelity};
 use ah_core::ObservedEventKind;
 use ah_domain_types::AhrImportMode;
 use ah_recorder::Record;
@@ -182,6 +184,13 @@ pub struct AhrResumeResult {
     pub lossless: bool,
     /// Tool calls keep the source agent's tool names.
     pub keeps_source_tool_names: bool,
+    /// The versioned capability the import ran under: the registry revision
+    /// and tested versions, the tool-name mapping, the target's context
+    /// limit and compaction behaviour (`specs/Agent-Session-Supervision.md`
+    /// §7.3).
+    pub capability: AhrImportCapability,
+    /// `sha256:<hex>` of the session file as written to `path`.
+    pub artifact_digest: String,
     pub target_version: Option<TargetVersion>,
     pub identity: ResolvedIdentity,
     /// The command line `ah agent record` runs (`native` only).
@@ -337,8 +346,10 @@ pub async fn write_resumable_session(
 ) -> Result<AhrResumeResult> {
     let capability = capability_of(agent)?;
     let events = read_ahr_events(ahr)?;
-    let (mut timeline, source_identity, coverage) =
-        ahr_events_to_timeline_with_coverage(ahr, agent.to_agent_type(), &events)?;
+    let agent_type = agent.to_agent_type();
+    let (mut timeline, source_identity, mut coverage) =
+        ahr_events_to_timeline_with_coverage(ahr, agent_type.clone(), &events)?;
+    record_writer_fidelity(&mut coverage, &capability, &agent_type, &timeline);
     let has_conversation = timeline.events.iter().any(|event| {
         matches!(
             event.kind,
@@ -364,7 +375,14 @@ pub async fn write_resumable_session(
     }
     let identity = resolve_target_identity(&source_identity, &overrides, agent)?;
     let target_version = resolve_target_version(agent, target_version).await?;
-    let writer = writer_for_agent(agent, target_version.as_ref())?;
+    // The import runs under the registry entry of the version it writes for
+    // (§7.3: the capability is versioned), when one holds that version.
+    let capability = ahr_import_capability_for_version(
+        &agent_type,
+        target_version.as_ref().map(|version| version.version.as_str()),
+    )
+    .unwrap_or(capability);
+    let writer = resumable_session_writer(agent, target_version.as_ref())?;
     timeline.session.session_id = identity.session_id.clone();
     timeline.session.cwd = identity.cwd_or_empty();
     let content = writer
@@ -424,6 +442,7 @@ pub async fn write_resumable_session(
             (path, native_session_id, None, None)
         }
     };
+    let artifact_digest = artifact_digest(&path)?;
     Ok(AhrResumeResult {
         input: ahr.to_path_buf(),
         agent,
@@ -436,9 +455,127 @@ pub async fn write_resumable_session(
         lossless: coverage.lossless(),
         coverage,
         keeps_source_tool_names: capability.keeps_source_tool_names,
+        capability,
+        artifact_digest,
         target_version,
         identity,
         agent_argv,
+    })
+}
+
+/// The production writer of a session `agent` resumes. It is
+/// [`writer_for_agent`]'s, except for OpenCode: its store's schema differs
+/// between releases, so the session is written into the empty store the
+/// installed `opencode` (the binary an `ah opencode` launch runs) migrates
+/// itself (`ah_agents::opencode_session::schema_template_from_binary`).
+/// Without an installed binary the writer's minimal schema is used, which
+/// the release that resumes it may not read; that is reported.
+///
+/// # Errors
+///
+/// The installed binary does not produce a template, or the agent has no
+/// writer.
+fn resumable_session_writer(
+    agent: SessionFileAgent,
+    target_version: Option<&TargetVersion>,
+) -> Result<Box<dyn ah_core::AgentSessionWriter>> {
+    if agent != SessionFileAgent::Opencode {
+        return writer_for_agent(agent, target_version);
+    }
+    let binary = PathBuf::from(ah_agents::opencode::OpenCode::new().binary_path());
+    let installed = binary.is_absolute() || which::which(&binary).is_ok();
+    if !installed {
+        tracing::warn!(
+            binary = %binary.display(),
+            "no installed opencode: the session is written with the minimal schema, which an \
+             opencode release may not resume"
+        );
+        return writer_for_agent(agent, target_version);
+    }
+    let template = ah_agents::opencode_session::schema_template_from_binary(
+        &binary,
+        ah_agents::opencode_session::SCHEMA_TEMPLATE_TIMEOUT,
+    )
+    .with_context(|| {
+        format!(
+            "reading the store schema of the installed opencode ({})",
+            binary.display()
+        )
+    })?;
+    Ok(Box::new(
+        ah_agents::OpenCodeSessionWriter::with_schema_template(template),
+    ))
+}
+
+/// `sha256:<hex>` of the file at `path`: the digest of an import's written
+/// artifact, read back from where it was written.
+pub fn artifact_digest(path: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("reading the written session {}", path.display()))?;
+    Ok(format!("sha256:{}", hex::encode(Sha256::digest(&bytes))))
+}
+
+/// What the preflight of a continuation import into `agent` read: the
+/// capability it would run under and the coverage of the AHR. Nothing was
+/// written.
+#[derive(Debug, Clone, Serialize)]
+pub struct AhrImportPreflight {
+    /// The target agent.
+    pub agent: SessionFileAgent,
+    /// The capability the import would run under.
+    pub capability: AhrImportCapability,
+    /// What reading the AHR kept and left out.
+    pub coverage: AhrReadCoverage,
+}
+
+/// Record in `coverage` what the production writer of `agent_type` loses
+/// of `timeline` and which tool names it renames.
+fn record_writer_fidelity(
+    coverage: &mut AhrReadCoverage,
+    capability: &AhrImportCapability,
+    agent_type: &ah_core::AgentType,
+    timeline: &ah_core::ObservedEventTimeline,
+) {
+    coverage.record_writer_losses(&capability.losses_in(timeline));
+    if let Some(writer) = production_writer_fidelity(agent_type) {
+        coverage.record_tool_renames(writer.renamed_tools(timeline));
+    }
+}
+
+/// The fail-closed preflight of an AHR continuation import into `agent`
+/// (`specs/Agent-Session-Supervision.md` §7.3): an agent that is no
+/// continuation target is refused before the AHR is read; otherwise the AHR
+/// is read with the reader every import uses, and the import is judged under
+/// the default context policy. Nothing is written and nothing is allocated,
+/// so a refusal leaves no trace. The error of a refusal is an
+/// [`ah_agents::ahr_import::AhrImportRefusal`].
+///
+/// # Errors
+///
+/// The refusal, or a failure to read the AHR.
+pub fn preflight_continuation_import(
+    ahr: &Path,
+    agent: SessionFileAgent,
+) -> Result<AhrImportPreflight> {
+    let agent_type = agent.to_agent_type();
+    let capability = continuation_target(&agent_type)?;
+    let events = read_ahr_events(ahr)?;
+    let (timeline, _, mut coverage) =
+        ahr_events_to_timeline_with_coverage(ahr, agent_type.clone(), &events)?;
+    record_writer_fidelity(&mut coverage, &capability, &agent_type, &timeline);
+    capability.admit_under_default_context_policy(
+        &agent_type,
+        &AhrImportFidelity {
+            lossless: coverage.lossless(),
+            // Nothing measures a history in the target model's tokens yet.
+            history_tokens: None,
+        },
+    )?;
+    Ok(AhrImportPreflight {
+        agent,
+        capability,
+        coverage,
     })
 }
 
@@ -1595,13 +1732,41 @@ pub fn format_result(result: &ArchivedResumeResult) -> String {
                     coverage.raw_native_records
                 ));
             }
+            left_out.extend(
+                coverage
+                    .writer_losses
+                    .iter()
+                    .map(|(content, count)| format!("{content} x{count} (omitted by the writer)")),
+            );
             format!("not imported: {}", left_out.join(", "))
         }
     ));
-    out.push_str(
-        "  Tool names:  tool calls keep the source agent's tool names; they are not mapped to \
-         the target agent's tools\n",
-    );
+    match resumed.capability.tool_names {
+        ToolNameMapping::Identity => out.push_str(
+            "  Tool names:  tool calls keep the source agent's tool names; they are not mapped to \
+             the target agent's tools\n",
+        ),
+        ToolNameMapping::TargetTools => {
+            let renamed: Vec<String> = coverage
+                .renamed_tools
+                .iter()
+                .map(|(source, target)| format!("{source} -> {target}"))
+                .collect();
+            out.push_str(&format!(
+                "  Tool names:  known tools are renamed to the target agent's: {}\n",
+                if renamed.is_empty() {
+                    "none in this session".to_string()
+                } else {
+                    renamed.join(", ")
+                }
+            ));
+        }
+    }
+    out.push_str(&format!(
+        "  Capability:  {} (tested versions {})\n",
+        resumed.capability.registry_revision, resumed.capability.tested_versions
+    ));
+    out.push_str(&format!("  Artifact:    {}\n", resumed.artifact_digest));
     if let Some(version) = &resumed.target_version {
         out.push_str(&format!("  Version:     {version}\n"));
     }

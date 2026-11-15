@@ -315,7 +315,7 @@ pub(crate) fn reuse_inherited_drain_endpoint(
 /// A failure to bind is logged and leaves the binding as it was: the hook then
 /// keeps the direct database route, and the launch proceeds, because the
 /// agent's work is not the notification.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn bind_notification_drain_endpoint(
     binding: Option<ah_agents::notification_capability::HookBinding>,
 ) -> (
@@ -374,7 +374,7 @@ pub(crate) fn bind_notification_drain_endpoint(
 /// disagree about which queue they drain. A failure to bind is logged and leaves the spec on the
 /// database route: the launch proceeds, because the agent's work is not the
 /// notification.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn bind_proxy_note_drain_endpoint(
     spec: &mut ah_domain_types::proxy_note::ProxyNoteSpec,
 ) -> Option<crate::notification_drain::NotificationDrainEndpoint> {
@@ -413,7 +413,7 @@ pub(crate) fn bind_proxy_note_drain_endpoint(
 /// session, organization, database — is taken from the binding, as the note's
 /// spec takes it, so the note and the monitor's record cannot disagree about
 /// the queue. A failure to bind is logged and answered with `None`.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn bind_monitor_drain_endpoint(
     binding: &ah_agents::notification_capability::HookBinding,
 ) -> Option<crate::notification_drain::NotificationDrainEndpoint> {
@@ -535,6 +535,73 @@ pub(crate) fn notification_agent_type(agent: AgentSoftware) -> Option<ah_core::A
     AgentType::from_software(software).filter(|agent_type| *agent_type != AgentType::Cursor)
 }
 
+/// Why the `ah agent monitor` a bootstrap would start for `binding` could not
+/// read its session, when this process can tell it could not; `None` when it
+/// can, and when this process cannot tell
+/// (`specs/Agent-Notification-Channel.md` § "Proxy first-response monitor
+/// bootstrap", "The session resolves").
+///
+/// The bound command reads the session's record in the binding's database
+/// inside the binding's organization, as every in-session reader does
+/// ([`super::monitor::resolve_target`]), and a session it does not find there
+/// is refused. A bootstrap for such a session puts a monitor into the
+/// agent's conversation that fails at once, and the agent then reports the
+/// failure and re-arms it (issue
+/// `2026-10-22-on-macos-a-default-sandboxed-ah-claude-fails-with-eperm-and-the-event-monitor-cannot-read-its-session`:
+/// a recorded launch that registered no session row). So the same lookup is
+/// made here, before the bootstrap is armed: a database that does not exist,
+/// or one that holds no such session in that organization, declines it.
+///
+/// A database this process cannot read (one an enclosing sandbox hides, a
+/// read that fails) proves nothing, and leaves the bootstrap armed: the
+/// monitor may read through the endpoint its launch binds outside the
+/// sandbox.
+pub(crate) async fn bootstrapped_monitor_cannot_resolve(
+    binding: &ah_agents::notification_capability::HookBinding,
+) -> Option<String> {
+    use ah_notification_routing::{AgentSessionRecords as _, SqliteAgentSessionRecords};
+    let database = binding.database();
+    match std::fs::metadata(database) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Some(format!(
+                "there is no daemon database at {}",
+                database.display()
+            ));
+        }
+        Ok(metadata) if metadata.is_file() => {}
+        // Hidden here (a Linux sandbox's `/dev/null`, a Seatbelt deny), or
+        // unreadable for another reason.
+        _ => return None,
+    }
+    let org = binding.tenant().map_or_else(super::monitor::authenticated_org, str::to_string);
+    let unknown = |error: &dyn std::fmt::Display| {
+        tracing::debug!(
+            component = "ah-cli",
+            operation = "monitor_bootstrap",
+            session_id = binding.session_id(),
+            "could not check the session record before the monitor bootstrap; arming it: {error}"
+        );
+        None
+    };
+    let pool = match super::monitor::open_session_pool(database).await {
+        Ok(pool) => pool,
+        Err(error) => return unknown(&format!("{error:#}")),
+    };
+    let resolved = SqliteAgentSessionRecords::new(pool.clone())
+        .resolve_within_org(&org, binding.session_id())
+        .await;
+    pool.close().await;
+    match resolved {
+        Ok(Some(_)) => None,
+        Ok(None) => Some(format!(
+            "{} holds no session `{}` in organization `{org}`",
+            database.display(),
+            binding.session_id()
+        )),
+        Err(error) => unknown(&error),
+    }
+}
+
 /// The first-response `ah agent monitor` bootstrap for this launch (Agent
 /// Notification Channel M9, `native-stream`;
 /// `specs/Agent-Notification-Channel.md` § "Proxy first-response monitor
@@ -598,6 +665,17 @@ pub(crate) async fn monitor_bootstrap_for_launch(
         );
         return None;
     };
+    if let Some(reason) = bootstrapped_monitor_cannot_resolve(binding).await {
+        tracing::warn!(
+            component = "ah-cli",
+            operation = "monitor_bootstrap",
+            agent = executor.name(),
+            session_id = binding.session_id(),
+            "the session is not bootstrapped: the ah agent monitor it would start could not \
+             read it ({reason})"
+        );
+        return None;
+    }
     let version = match probed_version {
         Some(version) => version,
         None => probe_agent_version(executor, AGENT_VERSION_PROBE_TIMEOUT).await,
@@ -2420,6 +2498,54 @@ pub fn sandbox_daemon_session_access(
     access
 }
 
+/// How long a launch waits for the daemon to start its agent's browser
+/// session ([`AgentStartArgs::start_direct_browser_session`]), the daemon's
+/// start included.
+const BROWSER_SESSION_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The control connection a direct launch's browser session lives on
+/// (`ah_rest_server::direct_sessions`): the daemon ends the session when it
+/// closes, so the launch holds it until its agent is gone; if the launcher
+/// dies, the kernel closes it. Nothing is sent on it again.
+pub(crate) struct DirectBrowserSession {
+    #[allow(
+        dead_code,
+        reason = "held open, never used: its closing ends the session"
+    )]
+    stream: ah_ipc::BoxedIpcStream,
+}
+
+impl std::fmt::Debug for DirectBrowserSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DirectBrowserSession")
+    }
+}
+
+/// Whether a direct launch's browser session gets the network
+/// (`ah_rest_server::direct_sessions`): its browser's network is the public
+/// one or none, so a sandbox with the network restricted to an egress
+/// allowlist (Linux EX8b, `egress_allowlist_hosts`) gets none, never more
+/// than the sandbox reaches.
+pub(crate) fn direct_browser_session_network(
+    sandbox_allows_network: bool,
+    egress_allowlist_hosts: &[String],
+) -> bool {
+    sandbox_allows_network && egress_allowlist_hosts.is_empty()
+}
+
+/// The `browser-profile:<name>` sources of a launch's grant (`--data-source`
+/// and the daemon's `AH_DATA_SOURCE_GRANT`).
+pub(crate) fn granted_browser_profiles(grant: &[String]) -> Vec<String> {
+    grant
+        .iter()
+        .filter(|source| {
+            ah_config_types::data_sources::DataSourceName::parse(source)
+                .is_ok_and(|name| name.is_browser_profile())
+        })
+        .cloned()
+        .collect()
+}
+
 /// How long a launch waits for the daemon to mint its capture wrapper's
 /// limit-ingest capability (milestone AL2c), the daemon's start included. A
 /// launch that waits longer records no limits; it never fails over them.
@@ -2866,6 +2992,11 @@ impl HomeIsolationMode {
 /// (`RAR4`; see [`crate::agent::session_affinity`]).
 #[derive(Clone, Debug, Default)]
 pub struct LaunchAffinityState {
+    /// The agent of an `--account <agent>:<name>` label, which `run` reduced
+    /// to the bare name in `account`: it narrows the local lookup to that
+    /// agent's account, and a remote proxy launch refuses it unless its
+    /// account can serve the launched agent. `None` for a bare name.
+    pub explicit_account_agent: Option<AgentSoftware>,
     /// Live AH-managed sessions per account, for scored selection.
     pub live_session_counts: ah_credentials::LiveSessionCounts,
     /// The accounts' usage windows from the daemon database's account limits
@@ -2961,9 +3092,13 @@ pub struct AgentStartArgs {
 
     /// Credential account to use for authentication
     ///
-    /// Specifies which stored credential account to use when starting the agent.
-    /// The account name implies the agent type (e.g., an account stored for Claude
-    /// will automatically select the Claude agent unless --agent is explicitly specified).
+    /// Specifies which stored credential account to use when starting the agent:
+    /// its name or alias, or the `<agent>:<name>` label `ah accounts list` prints,
+    /// which names only that agent's account. The account implies the agent type
+    /// (e.g., an account stored for Claude will automatically select the Claude
+    /// agent unless --agent is explicitly specified). Through a remote LLM proxy
+    /// or on a server, whose side resolves the bare name for the launched agent,
+    /// a label must be the launched agent's (pass --agent).
     ///
     /// Account resolution follows this priority chain:
     /// 1. Explicit --account flag (this option)
@@ -3717,8 +3852,9 @@ pub(crate) const INTERNAL_ENV_VARS: &[&str] = &[
     // The command supervisor that started this launch, named to it on macOS
     // so that a stop the supervisor sent the whole tree is not forwarded to
     // the agent a second time (`ah_proc_contain::walk::tree_signal_sender`).
-    // Read when the launch installs its stop-signal handling, before this
-    // scrub; true of this hop only — an agent's own launches run under no
+    // Read once, at this scrub, and kept for the launch's own stop-signal
+    // handling and its capture wrapper (`launch_tree_signal_sender`); true of
+    // this hop only — an agent's own launches run under no
     // such supervisor, and one that inherited the pid would read that
     // process's every `kill(2)` as tree-wide and swallow it. Spelled out
     // because the constant's module is Unix-only; a test pins the two.
@@ -3773,8 +3909,61 @@ pub(crate) const INTERNAL_ENV_VARS: &[&str] = &[
 /// spawned or exec'd.
 #[allow(unused_unsafe)] // remove_var is unsafe in Rust 2024
 fn scrub_internal_env_vars() {
+    // Read before it goes: the launch still needs it after the scrub.
+    #[cfg(unix)]
+    let _ = launch_tree_signal_sender();
     for var in INTERNAL_ENV_VARS {
         std::env::remove_var(var);
+    }
+}
+
+/// Run `resolve` against this process's environment as it is, then
+/// [`scrub_internal_env_vars`], and answer what `resolve` produced.
+///
+/// Whatever is derived from a scrubbed variable (`AH_HOME`,
+/// `AH_DAEMON_DB_PATH`) has to be resolved inside `resolve`: afterwards the
+/// variables are gone and the resolution would silently fall back to the
+/// defaults. Taking the resolution as an argument makes that ordering part of
+/// the call rather than of the order of two statements a later edit could
+/// separate or swap. The macOS sandbox arm's
+/// hidden Agent Harbor state is the case this exists for: resolved after the
+/// scrub, an isolated `AH_HOME`'s databases and keys would not be hidden.
+fn scrub_internal_env_vars_after<T>(resolve: impl FnOnce() -> T) -> T {
+    let resolved = resolve();
+    scrub_internal_env_vars();
+    resolved
+}
+
+/// The command supervisor this launch runs under, as it named itself in
+/// `AH_TREE_SIGNAL_SENDER` (macOS; `ah_proc_contain::walk::tree_signal_sender`),
+/// read once: [`scrub_internal_env_vars`] takes the variable out of this
+/// process's environment, and the launch still needs it afterwards, to tell
+/// the supervisor's tree-wide stop from one addressed to it alone.
+#[cfg(unix)]
+pub(crate) fn launch_tree_signal_sender() -> Option<libc::pid_t> {
+    static SENDER: std::sync::OnceLock<Option<libc::pid_t>> = std::sync::OnceLock::new();
+    *SENDER.get_or_init(ah_proc_contain::walk::tree_signal_sender)
+}
+
+/// Name `sender`, the command supervisor this launch runs under, to the
+/// request-capture wrapper `command` starts (`llm-api-proxy
+/// raw-tls-mitm-launch`), which forwards stops to the agent as this launch
+/// forwards them to it, and must tell the supervisor's tree-wide stop apart
+/// as well (specs/LLM-Request-Capture.md, "When capture runs"). The wrapper
+/// reads the name and does not pass it to the agent. A command that is the
+/// agent itself is not given it: the agent's own launches run under no such
+/// supervisor ([`INTERNAL_ENV_VARS`]).
+#[cfg(unix)]
+pub(crate) fn name_tree_signal_sender_to_capture_wrapper(
+    command: &mut std::process::Command,
+    sender: Option<libc::pid_t>,
+) {
+    let Some(sender) = sender else {
+        return;
+    };
+    // The subcommand `agent_launchers` builds the wrapper with.
+    if command.get_args().any(|arg| arg == "raw-tls-mitm-launch") {
+        command.env("AH_TREE_SIGNAL_SENDER", sender.to_string());
     }
 }
 
@@ -4528,6 +4717,88 @@ fn agent_starting_point_repository(cwd: Option<&Path>) -> String {
 }
 
 impl AgentStartArgs {
+    /// AQ6 (`specs/Browser-Automation/Browser-Command.md` § "From inside a
+    /// sandbox"): start the browser session of a sandboxed launch granted a
+    /// browser profile, unless the launch already has a session token (the
+    /// daemon's executor launched it). The local daemon (started as for the
+    /// session's recorder) records the session for as long as the returned
+    /// connection is open and answers the agent's environment, which this
+    /// process takes on (`AH_SESSION_TOKEN`, `AH_DAEMON_SESSION_URL`,
+    /// `AH_DATA_SOURCE_GRANT`, `AH_SESSION_ID`), so both sandbox arms pass it
+    /// to the agent as they pass an executor's. `allow_network` is the
+    /// sandbox's: without it the session's browser has no network either.
+    /// A daemon that cannot be reached or refuses is not a failed launch: the
+    /// agent's `ah browser` then has no session, and the reason is printed.
+    /// The browser profiles a launch asks the daemon a browser session for
+    /// ([`Self::start_direct_browser_session`]): those its grant names, when
+    /// it is sandboxed and has no session token of its own; `None` otherwise.
+    fn direct_browser_profiles(&self) -> Option<Vec<String>> {
+        use ah_rest_server::data_auth::SESSION_TOKEN_ENV;
+        if !self.sandbox
+            || std::env::var(SESSION_TOKEN_ENV).is_ok_and(|token| !token.trim().is_empty())
+        {
+            return None;
+        }
+        let grant = crate::agent::data_source_grant::launch_grant(&self.data_sources, None).ok()?;
+        Some(granted_browser_profiles(&grant)).filter(|profiles| !profiles.is_empty())
+    }
+
+    /// `options` locate the local daemon, resolved before the launch's
+    /// environment scrub ([`Self::direct_browser_profiles`]).
+    #[allow(clippy::disallowed_methods)] // a one-line notice for the person
+    async fn start_direct_browser_session(
+        &mut self,
+        options: anyhow::Result<ah_server::client::EnsureDaemonOptions>,
+        allow_network: bool,
+    ) -> Option<DirectBrowserSession> {
+        let profiles = self.direct_browser_profiles()?;
+        let requested = self.session_id.clone().unwrap_or_default();
+        let start = async {
+            let options = options.map_err(|error| format!("{error:#}"))?;
+            let mut stream = ah_server::ensure_daemon_running(options)
+                .await
+                .map_err(|error| format!("{error:#}"))?;
+            let grant = ah_server::rpc::client::request_browser_session_on_stream(
+                &mut stream,
+                &requested,
+                &profiles,
+                allow_network,
+            )
+            .await?;
+            Ok::<_, String>((grant, stream))
+        };
+        let outcome = match tokio::time::timeout(BROWSER_SESSION_START_TIMEOUT, start).await {
+            Ok(outcome) => outcome,
+            Err(_) => Err("the local daemon did not answer in time".to_string()),
+        };
+        match outcome {
+            Ok((grant, stream)) => {
+                for (key, value) in &grant.env {
+                    std::env::set_var(key, value);
+                }
+                if self.session_id.is_none() {
+                    self.session_id = Some(grant.session_id.clone());
+                }
+                tracing::info!(
+                    session_id = %grant.session_id,
+                    profiles = ?profiles,
+                    allow_network,
+                    "the local daemon started this launch's browser session"
+                );
+                Some(DirectBrowserSession { stream })
+            }
+            Err(reason) => {
+                tracing::warn!(%reason, profiles = ?profiles, "no browser session for this launch");
+                eprintln!(
+                    "ah: the agent's `ah browser` has no session of the local daemon \
+                     ({}): {reason}",
+                    profiles.join(", ")
+                );
+                None
+            }
+        }
+    }
+
     /// The provider this launch snapshots continuously with (one snapshot after
     /// every file-changing tool call), or `None` — the default — when it does
     /// not ([`crate::continuous_snapshots::launch_continuous_provider`]).
@@ -4770,6 +5041,8 @@ impl AgentStartArgs {
             cmd.env(ah_logging::AH_LOG_FILE_ENV, log_path);
         }
         cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+        #[cfg(unix)]
+        name_tree_signal_sender_to_capture_wrapper(cmd.as_std_mut(), launch_tree_signal_sender());
         // Stdin is the one stream that must NOT be blindly inherited: agents that
         // take their prompt on stdin (Claude Code / Codex in `--print` mode) have
         // a redirect to a prompt file, and an unconditional `Stdio::inherit()`
@@ -4817,19 +5090,23 @@ impl AgentStartArgs {
             None
         };
         // This process is the launcher its callers know: a session stop, a
-        // closed terminal or a killed launcher addresses its PID. On Linux the
-        // command runs as its stand-in, so those signals reach the command
+        // closed terminal or a killed launcher addresses its PID. On Linux and
+        // macOS the command runs as its stand-in, so those signals reach the command
         // (the request-capture wrapper, which passes them on to the agent),
         // the command dies with this process, and the exit code is the
         // command's, as it would have been had the agent replaced this
         // process. See `ah_proc_contain::forward_signals`.
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let code = match &waited {
             Some(waited) => waited.exit_code(),
             None => {
                 let mut std_cmd = cmd.into_std();
+                let tree_sender = launch_tree_signal_sender();
                 let status = tokio::task::spawn_blocking(move || {
-                    ah_proc_contain::forward_signals::run_as_stand_in(&mut std_cmd)
+                    ah_proc_contain::forward_signals::run_as_stand_in_under(
+                        &mut std_cmd,
+                        tree_sender,
+                    )
                 })
                 .await
                 .context("the launch thread panicked")?
@@ -4837,7 +5114,7 @@ impl AgentStartArgs {
                 ah_proc_contain::forward_signals::stand_in_exit_code(status)
             }
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let code = match &waited {
             Some(waited) => waited.exit_code(),
             None => cmd
@@ -4903,9 +5180,9 @@ impl AgentStartArgs {
 
     /// Make the launch again after its agent met `limit` at start
     /// ([`crate::agent::limit_rollover`]), saying so on stderr, and return the
-    /// re-made launch's exit code. On Linux the re-made launch runs as this
-    /// process's stand-in, as the agent did (signals reach it, it dies with
-    /// this process).
+    /// re-made launch's exit code. On Linux and macOS the re-made launch runs
+    /// as this process's stand-in, as the agent did (signals reach it, it dies
+    /// with this process).
     #[allow(clippy::disallowed_methods)] // a one-line notice for the caller
     async fn rerun_after_limit_at_start(
         watch: &crate::agent::limit_rollover::LimitRolloverWatch,
@@ -4930,20 +5207,27 @@ impl AgentStartArgs {
             attempt = watch.attempt + 1,
             "The agent met a usage limit at start; re-making the launch on the next account"
         );
-        // Only the Linux stand-in borrows it mutably.
-        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        // Only the Unix launches borrow it mutably.
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut command = watch.rerun_command()?;
-        #[cfg(target_os = "linux")]
+        // The re-run is this launch again, under the same supervisor: it
+        // reads the name and takes it out of its environment as this one did.
+        #[cfg(unix)]
+        if let Some(sender) = launch_tree_signal_sender() {
+            command.env("AH_TREE_SIGNAL_SENDER", sender.to_string());
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
+            let tree_sender = launch_tree_signal_sender();
             let status = tokio::task::spawn_blocking(move || {
-                ah_proc_contain::forward_signals::run_as_stand_in(&mut command)
+                ah_proc_contain::forward_signals::run_as_stand_in_under(&mut command, tree_sender)
             })
             .await
             .context("the launch thread panicked")?
             .context("Failed to re-make the launch")?;
             Ok(ah_proc_contain::forward_signals::stand_in_exit_code(status))
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let status = tokio::process::Command::from(command)
                 .status()
@@ -7775,9 +8059,19 @@ impl AgentStartArgs {
         // Self-Hosted-Fleet M7: an `--account` on a placed session is delivered to
         // the executor by launcher projection, sealed for that machine, so the
         // server relays ciphertext only.
-        if let Some(account) = self.account.as_deref() {
-            self.attach_credential_projection(&mut request, account, target.rest_client())
-                .await?;
+        if let Some(name) = self.account.clone() {
+            // The projection reads exactly the account the label names (its
+            // agent was checked against `self.agent` at the top of `run`).
+            let account = super::account_resolution::LaunchAccount {
+                agent: self.launch_affinity.explicit_account_agent,
+                name,
+            };
+            self.attach_credential_projection(
+                &mut request,
+                &account.lookup_key(),
+                target.rest_client(),
+            )
+            .await?;
         }
         target
             .rest_client()
@@ -8114,6 +8408,32 @@ impl AgentStartArgs {
 
     /// Run the agent start command.
     pub async fn run(mut self) -> anyhow::Result<()> {
+        // `--account` as `ah accounts list` prints it (`<agent>:<name>`) or
+        // bare: reduced to the bare name every reader below takes, or refused
+        // with the reason, before any side effect (a remote proxy would
+        // otherwise refuse the label after a round trip). The label's agent
+        // is kept beside it: it narrows the local lookup to that agent's
+        // account (`select_launch_account`), and a remote proxy launch, whose
+        // host resolves the name for the launched agent, refuses a label of
+        // an account that cannot serve it. It never rewrites `--agent`: the
+        // launch's agent follows the resolved account exactly as it does for
+        // a bare name (`effective_agent_for_account` below). The ACP client's
+        // bridged agent, when known, must be served by the label's account.
+        if let Some(given) = self.account.take() {
+            let account = super::account_resolution::LaunchAccount::parse(&given)?;
+            // The ACP client's bridged agent, and a placed session's agent
+            // (a server's executor runs `self.agent`, and the projection reads
+            // the label's account), must be the label's: checked here, before
+            // the Direct API dispatch builds its REST client.
+            let account =
+                if self.agent == AgentSoftware::Acp || self.direct_remote_base_url().is_some() {
+                    account.for_agent(&given, self.credential_agent())?
+                } else {
+                    account
+                };
+            self.launch_affinity.explicit_account_agent = account.agent;
+            self.account = Some(account.name);
+        }
         // FC10: what a re-made launch needs if the agent meets a usage limit at
         // start (`crate::agent::limit_rollover`): the moves made so far, and
         // the environment before the scrub below and anything the launch sets
@@ -8633,14 +8953,16 @@ impl AgentStartArgs {
         //
         // The hook's drain advances a cursor in the daemon database, a write a
         // sandbox may deny the agent (the static Linux posture always does).
-        // So a launch that builds a Linux local sandbox — and spawns and
-        // waits on the agent, which keeps this process alive for the whole
-        // session — serves a drain endpoint scoped to exactly this session
-        // from outside the sandbox and binds the hook to it
+        // So a launch that builds a local sandbox — Linux's, or macOS's
+        // Seatbelt profile, which hides the daemon database (§5.2) — and
+        // spawns and waits on the agent, which keeps this process alive for
+        // the whole session, serves a drain endpoint scoped to exactly this
+        // session from outside the sandbox and binds the hook to it
         // (`crate::notification_drain`). It is bound here, before the hook is
         // installed, because its path is part of the install-time binding; the
-        // sandbox arm below carries its directory in, and it is dropped — the
-        // socket and its directory removed — when `run` returns. Every other
+        // sandbox arm below carries its directory in (Linux) or admits a
+        // connect to exactly its socket (macOS), and it is dropped — the
+        // socket and its directory removed — when the agent ends. Every other
         // arm `exec`s or does not sandbox, so its hook keeps the database
         // route the agent's own privileges allow.
         //
@@ -8680,7 +9002,7 @@ impl AgentStartArgs {
             Some(socket) => reuse_inherited_drain_endpoint(session_binding, socket),
             None => session_binding,
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let (session_binding, notification_drain_endpoint) = if inherited_drain_socket.is_none()
             && self.sandbox
             && self.sandbox_type == "local"
@@ -8810,9 +9132,9 @@ impl AgentStartArgs {
         // the daemon database, so its note claims events through a drain
         // endpoint outside: the one an enclosing `ah sandbox` handed down,
         // else one bound here.
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let mut proxy_note_drain_endpoint = None;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let proxy_runs_in_local_sandbox = self.sandbox
             && self.sandbox_type == "local"
             && self.request_capture_should_wrap_agent(agent_software);
@@ -8827,7 +9149,7 @@ impl AgentStartArgs {
                 );
                 spec.endpoint = Some(socket.clone());
             } else {
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 if proxy_runs_in_local_sandbox {
                     proxy_note_drain_endpoint = bind_proxy_note_drain_endpoint(spec);
                 }
@@ -8840,21 +9162,23 @@ impl AgentStartArgs {
         // every write how far it is about to deliver) to never deliver one
         // event twice or start a second monitor. So it records them through a
         // monitor drain endpoint bound outside the sandbox: the one an
-        // enclosing `ah sandbox` hands down, else, for this arm's own Linux
-        // local sandbox, one bound here. It reaches the monitor through the
+        // enclosing `ah sandbox` hands down, else, for this arm's own local
+        // sandbox (Linux, or macOS's Seatbelt profile), one bound here. It reaches the monitor through the
         // agent's environment. A session whose monitor would have neither
         // that route nor the database write gets no note: delivering it would
         // duplicate every event the monitor streams.
         //
         // Every sandbox also hides the daemon database from the agent
         // (`specs/Sensitive-Data-Sources.md` § "The sandbox removes every other
-        // path"), so the session's own monitor inside this arm's Linux local
-        // sandbox reads its queue through the same endpoint too: the arm binds
-        // one for every session it sandboxes, not only for one with a note.
-        #[cfg(target_os = "linux")]
+        // path"; on macOS `specs/Sandboxing/Local-Sandboxing-on-macOS.md`
+        // §5.2), so the session's own monitor inside this arm's local sandbox
+        // reads its queue through the same endpoint too: the arm binds one for
+        // every session it sandboxes, not only for one with a note.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let mut monitor_drain_endpoint = None;
-        let own_monitor_is_sandboxed =
-            cfg!(target_os = "linux") && self.sandbox && self.sandbox_type == "local";
+        let own_monitor_is_sandboxed = cfg!(any(target_os = "linux", target_os = "macos"))
+            && self.sandbox
+            && self.sandbox_type == "local";
         let monitor_socket = if self.proxy_note.is_some()
             || self.monitor_bootstrap.is_some()
             || tui_inject_armed
@@ -8862,7 +9186,7 @@ impl AgentStartArgs {
         {
             match inherited_monitor_socket.clone() {
                 Some(socket) => Some(socket),
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 None if self.sandbox && self.sandbox_type == "local" => {
                     monitor_drain_endpoint =
                         session_binding.as_ref().and_then(bind_monitor_drain_endpoint);
@@ -8888,11 +9212,13 @@ impl AgentStartArgs {
                     );
             }
             _ => {
-                // Only Linux's local sandbox is one this arm builds around
-                // the agent with the write denied; the other arms leave the
-                // agent this process's own access (`own_monitor_can_record`).
-                let agent_in_local_sandbox =
-                    cfg!(target_os = "linux") && self.sandbox && self.sandbox_type == "local";
+                // Only the local sandbox (Linux's, or macOS's Seatbelt
+                // profile) is one this arm builds around the agent with the
+                // database hidden; the other arms leave the agent this
+                // process's own access (`own_monitor_can_record`).
+                let agent_in_local_sandbox = cfg!(any(target_os = "linux", target_os = "macos"))
+                    && self.sandbox
+                    && self.sandbox_type == "local";
                 if let Some(spec) = self.proxy_note.as_ref() {
                     if !own_monitor_can_record(agent_in_local_sandbox, &spec.database).await {
                         tracing::warn!(
@@ -8905,7 +9231,7 @@ impl AgentStartArgs {
                              withheld: it would deliver every event the monitor streams"
                         );
                         self.proxy_note = None;
-                        #[cfg(target_os = "linux")]
+                        #[cfg(any(target_os = "linux", target_os = "macos"))]
                         {
                             proxy_note_drain_endpoint = None;
                         }
@@ -9235,7 +9561,39 @@ impl AgentStartArgs {
             }
         }
 
-        scrub_internal_env_vars();
+        // AQ6: where the local daemon a browser session is asked of lives,
+        // resolved from this process's `AH_HOME` (and the rest of its
+        // environment, which a daemon it has to start inherits) before the
+        // scrub below removes it; resolved after, it would name the default
+        // daemon of this user instead of this launch's.
+        let browser_daemon_options = self
+            .direct_browser_profiles()
+            .map(|_| crate::rest_cli::observer_local_daemon_ensure_options());
+
+        // §5.2 (specs/Sandboxing/Local-Sandboxing-on-macOS.md): Agent
+        // Harbor's own state, which the macOS sandbox arm below hides from the
+        // workload. Resolved from this process's `AH_HOME`,
+        // `AH_DAEMON_DB_PATH`, `HOME` and the session's database before the
+        // scrub removes the first two (`scrub_internal_env_vars_after`); the
+        // agent's managed `HOME` replaces the user's only in the agent's own
+        // environment.
+        #[cfg(target_os = "macos")]
+        let hidden_state_paths = scrub_internal_env_vars_after(|| {
+            if self.sandbox {
+                crate::sandbox::agent_harbor_hidden_state_paths(
+                    &session_binding
+                        .as_ref()
+                        .map(|binding| binding.database().to_path_buf())
+                        .into_iter()
+                        .chain(super::monitor::session_database_path().ok())
+                        .collect::<Vec<_>>(),
+                )
+            } else {
+                Vec::new()
+            }
+        });
+        #[cfg(not(target_os = "macos"))]
+        scrub_internal_env_vars_after(|| ());
         self.export_developer_cache_env();
 
         // If ACP with socket forwarding, use the special path
@@ -9383,6 +9741,30 @@ impl AgentStartArgs {
         if self.sandbox {
             tracing::info!("Sandbox mode enabled, preparing sandboxed execution");
 
+            // AQ6: a sandboxed launch granted a browser profile gets a
+            // session of the local daemon for its agent's `ah browser`, as a
+            // launch of the daemon's executor does. Held until this process
+            // exits: the session ends when the connection closes.
+            //
+            // The browser's network is `public` or `none`: a Linux sandbox
+            // whose egress Extras restrict to a host allowlist reaches less
+            // than the public network, so its browser gets none rather than
+            // more than the sandbox.
+            #[cfg(target_os = "linux")]
+            let browser_allow_network = direct_browser_session_network(
+                extras_effective_allow_network,
+                &extras_egress_allowlist_hosts,
+            );
+            #[cfg(not(target_os = "linux"))]
+            let browser_allow_network =
+                direct_browser_session_network(extras_effective_allow_network, &[]);
+            let _browser_session = match browser_daemon_options {
+                Some(options) => {
+                    self.start_direct_browser_session(options, browser_allow_network).await
+                }
+                None => None,
+            };
+
             #[cfg(target_os = "macos")]
             {
                 use ah_macos_launcher::MmapExecPolicy;
@@ -9500,7 +9882,24 @@ impl AgentStartArgs {
                 // `HOME`, which the profile grants (`configure_macos_launcher`
                 // and the agent's home below).
                 std::env::remove_var(ah_logging::AH_LOG_FILE_ENV);
+                // The private directory of every endpoint the agent is
+                // handed, carried in read-only (`LauncherConfig::deny_write`)
+                // as the Linux arm carries it: the agent connects to the
+                // socket, but cannot unlink it and bind a listener of its own
+                // in its place, which the `TMPDIR` write allowance the
+                // sockets sit under would otherwise permit.
+                let mut endpoint_dirs_read_only: Vec<PathBuf> = Vec::new();
+                let mut carry_read_only = |socket: &Path| {
+                    if let Some(dir) = socket.parent() {
+                        for form in crate::sandbox::seatbelt_path_forms(dir) {
+                            if !endpoint_dirs_read_only.contains(&form) {
+                                endpoint_dirs_read_only.push(form);
+                            }
+                        }
+                    }
+                };
                 if let Some(endpoint) = supervisor_notify_endpoint.as_ref() {
+                    carry_read_only(endpoint.socket_path());
                     let socket = endpoint.socket_path().to_path_buf();
                     tracing::info!(
                         socket = %socket.display(),
@@ -9514,6 +9913,41 @@ impl AgentStartArgs {
                         unix_socket_allow.push(canonical);
                     }
                     unix_socket_allow.push(socket);
+                }
+                // The notification channel's endpoints, bound outside the
+                // profile above (or handed down by an enclosing launcher for
+                // exactly this session): the hook's drain, the Active Proxy
+                // note's `proxy-inject` drain and the session's own monitor's.
+                // The profile hides the daemon database (§5.2), so these
+                // sockets are the only route the hook, the transparent-capture
+                // proxy and `ah agent monitor` inside have to the session's
+                // queue. Each is admitted by its exact path, as the Linux arm
+                // carries exactly each endpoint's private directory.
+                let notification_sockets: Vec<PathBuf> = [
+                    notification_drain_endpoint
+                        .as_ref()
+                        .map(|endpoint| endpoint.socket_path().to_path_buf())
+                        .or_else(|| inherited_drain_socket.clone()),
+                    proxy_note_drain_endpoint
+                        .as_ref()
+                        .map(|endpoint| endpoint.socket_path().to_path_buf())
+                        .or_else(|| inherited_proxy_drain_socket.clone()),
+                    monitor_socket.clone(),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                for socket in notification_sockets {
+                    tracing::info!(
+                        socket = %socket.display(),
+                        "macOS sandbox: admitting a connect to a notification channel endpoint"
+                    );
+                    carry_read_only(&socket);
+                    for form in crate::sandbox::seatbelt_path_forms(&socket) {
+                        if !unix_socket_allow.contains(&form) {
+                            unix_socket_allow.push(form);
+                        }
+                    }
                 }
 
                 // MACSB-AREQ2 (specs/Sandboxing/Local-Sandboxing-on-macOS.md):
@@ -9637,6 +10071,26 @@ impl AgentStartArgs {
                     launcher_config =
                         launcher_config.deny_read(path.to_string_lossy().into_owned());
                 }
+                // §5.2: Agent Harbor's own state is hidden in every profile and
+                // cannot be un-hidden. Each rule denies reading and writing the
+                // path and pins its ancestors against renaming
+                // (`ah_sandbox_macos::SbplBuilder::deny_read_subpath`); a
+                // write grant nested strictly inside one (a capture output
+                // directory under `recordings/`) is re-allowed after the
+                // denies, and the agent's managed HOME under `AH_HOME/agents`
+                // is not inside any of them.
+                tracing::info!(
+                    count = hidden_state_paths.len(),
+                    "macOS sandbox: hiding Agent Harbor's own state (§5.2)"
+                );
+                for path in &hidden_state_paths {
+                    launcher_config =
+                        launcher_config.deny_read(path.to_string_lossy().into_owned());
+                }
+                for dir in &endpoint_dirs_read_only {
+                    launcher_config =
+                        launcher_config.deny_write(dir.to_string_lossy().into_owned());
+                }
                 // MACSB-AREQ2: the loopback carve-outs (ignored when the
                 // network is allowed).
                 for port in loopback_tcp_ports {
@@ -9705,6 +10159,12 @@ impl AgentStartArgs {
                 // the model or the supervisor through this launch after it.
                 drop(model_egress_relay);
                 drop(supervisor_notify_endpoint);
+                // `std::process::exit` below runs no destructors, so the
+                // notification channel's endpoints are closed (their sockets
+                // and private directories removed) here, with the agent.
+                drop(notification_drain_endpoint);
+                drop(proxy_note_drain_endpoint);
+                drop(monitor_drain_endpoint);
                 let tmp_path = private_tmp.path().to_path_buf();
                 if let Err(error) = private_tmp.remove() {
                     tracing::warn!(
@@ -9713,7 +10173,7 @@ impl AgentStartArgs {
                         "Failed to remove the sandboxed launch's private temporary directory"
                     );
                 }
-                let code = crate::sandbox::stand_in_exit_code(status?);
+                let code = ah_proc_contain::forward_signals::stand_in_exit_code(status?);
                 std::process::exit(code);
             }
 
@@ -12246,6 +12706,8 @@ impl AgentStartArgs {
             &root,
             config,
             &option_overrides,
+            // Recorded on every approval proposal a connector's gateway holds.
+            self.session_id.as_deref(),
             |config| self.inject_launch_credentials(config, &resolved),
         )?;
 
@@ -13309,8 +13771,40 @@ impl AgentStartArgs {
                 let persisted = session_record.as_ref().map(|record| record.account_affinity());
                 let llm_policy = self.resolve_remote_llm_policy(persisted.as_ref()).await?;
                 let hint = persisted.and_then(|persisted| persisted.associated_account);
+                // The host serves only `balanced`: an unserved strategy is
+                // refused before a capture session is opened, not run as it.
+                super::remote_llm_proxy::refuse_unserved_strategy(
+                    self.accounts_strategy,
+                    self.account.as_deref(),
+                )?;
+                // The proxy host resolves the bare name for the launched
+                // agent, so a label of an account that cannot serve it is
+                // refused here, naming both agents, instead of binding a
+                // same-named account of the launched agent on the host.
+                if let Some(name) = &self.account {
+                    let account = super::account_resolution::LaunchAccount {
+                        agent: self.launch_affinity.explicit_account_agent,
+                        name: name.clone(),
+                    };
+                    let given = account.lookup_key();
+                    account.for_agent(&given, self.credential_agent())?;
+                }
+                // RAR-AREQ6, decision Q119: a passthrough `--resume <id>` (or
+                // `--fork-session`, `codex exec resume|fork <id>`) is a new AH
+                // session, which neither the proxy's AH-session record nor the
+                // hint names; the conversation id lets the proxy keep it on
+                // the account that holds the conversation's prompt cache.
+                // Keyed on the launched agent: the ACP client's passthrough
+                // arguments are its own, not its bridged agent's, so it names
+                // no conversation.
+                let continued = super::remote_llm_proxy::continued_native_session(
+                    self.agent,
+                    &self.passthrough_args,
+                );
                 let opened = super::remote_llm_proxy::open_capture_session(
-                    launch.with_session_context(llm_policy, hint),
+                    launch
+                        .with_session_context(llm_policy, hint)
+                        .with_continued_native_session(continued),
                     self.session_id.as_deref(),
                     self.account.as_deref(),
                     true,
@@ -14103,7 +14597,7 @@ impl AgentStartArgs {
         if host_home_implicit
             && credentials_config.selection_strategy == ah_credentials::SelectionStrategy::Default
         {
-            credentials_config.selection_strategy = ah_credentials::SelectionStrategy::Auto;
+            credentials_config.selection_strategy = ah_credentials::SelectionStrategy::Balanced;
         }
 
         let resolution_config = AccountResolutionConfig {
@@ -14112,6 +14606,13 @@ impl AgentStartArgs {
             explicit_account: self
                 .account
                 .clone()
+                .map(|name| {
+                    super::account_resolution::LaunchAccount {
+                        agent: self.launch_affinity.explicit_account_agent,
+                        name,
+                    }
+                    .lookup_key()
+                })
                 .or_else(|| self.launch_affinity.rebound_account.clone()),
             agent: self.credential_agent(),
             // Allow interactive prompts in interactive (non-batch) mode, never
@@ -17658,7 +18159,7 @@ impl AgentStartArgs {
             .map(PathBuf::from)
             .map(Ok)
             .unwrap_or_else(|| std::env::current_exe().context("locating current ah executable"))?;
-        let log_file = ah_logging::get_standard_log_path_for_component("daemon");
+        let log_file = ah_logging::daemon_log_path();
         if let Some(parent) = log_file.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating daemon log directory {}", parent.display()))?;

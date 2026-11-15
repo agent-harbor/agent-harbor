@@ -418,6 +418,12 @@ account limits dashboard, through `agent-harbor://account-limits`;
 and "Quit Agent Harbor". The app's application menu has the same "Account limits" entry at the
 top of its View menu.
 
+☐ Proposed (2026-11-09): a primary click on the icon opens the **fleet popup**
+instead of the menu, which moves to the secondary click and gains a first item,
+"Fleet overview…". The popup shows the balance of inference, compute and backlog
+and the fleet at a glance
+([Fleet-Balance/Fleet-Popup.md](Fleet-Balance/Fleet-Popup.md)).
+
 The legacy WebUI-status icon (shown while the WebUI subprocess is starting / errored / stopped) remains a template image so the menu bar still adapts to light/dark appearance during that phase. Once the WebUI is ready and the activity feed kicks in, the activity icon takes over with the platform-specific rendering described in the table above.
 
 ##### Data source

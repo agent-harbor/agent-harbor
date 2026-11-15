@@ -1,0 +1,40 @@
+#+TITLE: The final runner of an upgraded detached launch settles no report or finished notification
+* Issue
+  :PROPERTIES:
+  :status: partly fixed (LU-M6 slice 3c review fixes); the rest is open
+  :recorded: 2026-11-12
+  :observed_in: agent-harbor lu-m6c (LU-M6 slice 3c)
+  :area: crates/ah-cli/src/detach.rs (=LaunchSettlement=), crates/ah-cli/src/main.rs (=ah agent record --adopt=), specs/Live-Upgrades.md § Stop and resume step 3, specs/Sub-Session-Reporting.md
+  :END:
+
+* Observed
+
+  A detached launch runs its runner inside the launch process, and
+  =run_detachable= settles the session when the recorder returns (the row, the
+  stored report, =session.finished=, the run directory's owner marker). After an
+  agent upgrade the session runs on under a runner that is =ah agent record
+  --adopt=, not a launch.
+
+  Fixed in slice 3c: the old runner's exit no longer settles the session (it
+  ended the row =completed= while the conversation ran on), and the adopting
+  runner (new or rollback) takes over the settlement: it owns the run
+  directory's owner marker and, when its agent ends the session, finishes the
+  report, publishes =session.finished= and ends the row
+  (=eager_upgrade_resumes_conversation_claude= checks all four).
+
+* Still open
+
+  - The agent's final message of a detached run is recovered from the launch's
+    log (=detached-run.log=); the adopting runner does not write that log, so the
+    report of an upgraded run carries no conclusion.
+  - If the adopting runner dies, nothing finishes the report (it stays
+    =running=) or notifies a waiting parent; the daemon ends the row
+    =interrupted= after its grace.
+  - The settlement takes the unit name from the agent (=claude=), the launch's
+    command, which is the same in practice.
+
+* Expected
+
+  Sub-Session-Reporting.md § "How the result reaches the parent": a detached
+  run's end is reported once, to the parent that is waiting for it, whichever
+  runner the session ended under, with its conclusion.

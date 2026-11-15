@@ -1,0 +1,492 @@
+#+TITLE: Named Starting Points and the Cache Algebra Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: 2026-11-14: the first nixos-ci-bare-003 driver session was OOM-killed at 01:52 EET; the second session inherited the uncommitted WA3 work (both halves), landed the session-view half in =c14887cd6b=, and continues the server-preparation half. WA3 (in the workspace campaign file) is the first prerequisite and is driven by this campaign on nixos-ci-bare-003; NSP1 follows it. NSP9 starts at once on nixos-ci-bare-001. The Reprobuild-side milestones RBC1 to RBC6 (reprobuild-specs, =Cache-Sharing-And-Bundles.milestones.org=) run on nixos-ci-bare-001 (RBC6 on m3) and unblock NSP7 and NSP8.
+  :last_updated: 2026-11-14
+  :current_milestone: WA3 (in progress on nixos-ci-bare-003, started 2026-11-13; session-view half landed 2026-11-14), then NSP1
+  :executive_summary: Named starting points built from a workspace or a subset of one, prepared and kept current by Agent Harbor from a definition and a declared cache algebra (composable per-repository caches, or whole-workspace only); sessions contract a starting point, caches included, for focus or to admit agents that could not otherwise work in it; image-less targets receive bundles. Local work (real local filesystems, local VMs, containers and cloud-API mocks) comes before real AWS launches.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Named starting points, an abstract cache algebra with composable and whole-workspace modes, caches that follow a session's contraction, bundle transport where there are no images, and a path to real AWS sessions that is proven locally first.
+  :related_specs: [[file:../specs/Named-Starting-Points.md][Named Starting Points]], [[file:../specs/Workspace-Repositories.md][Workspace Repositories]], [[file:../specs/Session-Starting-Points.md][Session Starting Points]], [[file:../specs/Workspaces.md][Workspaces]], [[file:../specs/Cloud-VM-Adapters.md][Cloud VM Adapters]], [[file:../specs/Cloud-VM-Base-Images.md][Cloud VM Base Images]], [[file:2026-10-06-Workspace-and-Execution-Profiles.milestones.org][Workspace and Execution Profiles (WA3, WA2b)]], [[file:Session-Starting-Points.plan.org][Session Starting Points plan (M7, M8, M15, M23, M52)]], [[https://github.com/metacraft-labs/reprobuild-pm/blob/latest/milestones/Cache-Sharing-And-Bundles.milestones.org][Reprobuild Cache Sharing and Bundles (RBC2, RBC3)]]
+  :END:
+
+  The developer's decisions are the authoritative requirements NSP-AREQ1 to NSP-AREQ10 in [[file:../specs/Named-Starting-Points.md][Named Starting Points]]. This file says how the work gets there and how it is verified; it never defines the product. A behaviour a milestone needs that the spec does not state goes into the spec first.
+
+  *Verified starting state (2026-11-13, =agents= at 0acb6da1b).*
+  - WA1 (workspace catalog), WA2 (materializer protocol, plain Git adapter), WA4 and WA5 (profiles, admission) are implemented and used by production paths. WA3 is absent: nothing in session launch materializes a closure or parks a repository (=park_repositories= is called only from tests). WA2b (Reprobuild adapter) is absent and waits for Reprobuild commands.
+  - A starting point is still one repository and commit (=StartingPointProvider=); its only cache identity is the image =recipe_cache_key=. There is no cache algebra and nothing removes cache entries when repositories are excluded.
+  - AWS: =ah agent start --vm-orchestrator aws-ec2= reaches =RunInstances= but only against mocks. No session base AMI pipeline exists; subnet, security group, key pair, IAM profile and disk cannot be set; IMDS credentials are a stub and =aws login=, SSO and =credential_process= profiles are unsupported; a named profile's region is read from =[name]= instead of =[profile name]=; the REST =cloud-vm-image= route is a fail-closed stub; no real-AWS session run is recorded and the =live-aws= feature has no tests.
+
+  *Cross-file prerequisites* are in =:external_prereqs:= and are not =:depends_on:= (which names earlier milestones of this file only). WA3 and WA2b are driven from this campaign but their status is kept in the workspace campaign file.
+
+  *Test practice.* Follow [[file:../ah-lib/guides/Testing-Architecture.md][Testing Architecture]]: real filesystems, real Git, real compilers and real local VMs or containers; a mock needs an =allowed_mocks= justification. Safety properties (nothing excluded is reachable) are tested by *content*: a unique marker planted in the excluded repository's build output, scanned for in every byte the session can read, with the same scan on the full view as the vacuity guard. Each entry carries a vacuity guard and a negative control, and a falsifying mutation where it guards a safety property. Weaker, ignored or skipped tests are not accepted, and a skipped test is not a pass.
+
+* Campaign Executor Table
+
+| Host | OS | Workspace / Window | Milestone Queue (in order) |
+| --- | --- | --- | --- |
+| =nixos-ci-bare-003= | NixOS (ZFS) | =~/ah/fixes/nsp-workspaces= (=nsp-workspaces@nsp-mgr=) | =WA3= (workspace campaign file), =NSP1=, =NSP2=, =NSP3=, =NSP4=, =NSP5=, =NSP6= |
+| =nixos-ci-bare-001= | NixOS | =~/ah/fixes/nsp-aws= (=nsp-aws@nsp-mgr=) | =NSP9=, =NSP7= (after =NSP4= and =RBC3=), =NSP10= |
+| =nixos-ci-bare-001= | NixOS | =~/m/fixes/nsp-reprobuild= (=nsp-reprobuild@nsp-mgr=), a second window | =RBC1= to =RBC5= (reprobuild-specs file) |
+| =m3= | macOS (Apple Silicon) | =~/ah/nsp-adapter= (=nsp-adapter@nsp-mgr=) and =~/m/nsp-reprobuild-mac= (=nsp-reprobuild-mac@nsp-mgr=) | =RBC6= (after =RBC2=), then =WA2b= and =NSP8= |
+| manager (=nsp-mgr=) | any | the manager session | review gates, =NSP11= (external step) |
+
+Hosts were chosen on 2026-11-13 from =fleet-campaign load=: =home-pc=, =m4= and most others had no CPU headroom and =xps-nixos= was unreachable; =nixos-ci-bare-003= has ZFS and 1.3 TB free. If a host has no room when its turn comes, the manager reassigns the queue and records it here.
+
+* Milestones
+
+** NSP1: Named starting-point definitions
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: medium
+   :external_prereqs: 2026-10-06-Workspace-and-Execution-Profiles.milestones.org/WA3
+   :END:
+
+   Serves NSP-AREQ1, NSP-AREQ2, NSP-AREQ5. WA3 owns the starting-point descriptor (source revision, commit map, closure, materializer and version, recipe, platform and toolchain, tenant) and its cache-key test; this milestone owns the definition and its mapping to the descriptor's inputs, and is queued after WA3.
+
+*** Deliverables
+    - [ ] Definition schema (source workspace by =ws_<ULID>=, selection as repositories, monorepo path prefixes, or the name of an externally defined subset; materializer; recipe; cache algebra declaration; tracked refs) with a JSON Schema and golden file beside the materializer's, parsed from the workspace's configuration source and from the DB workspace layer.
+    - [ ] Materializer protocol extension (schema version bump with a conformance case) so =plan= accepts path prefixes of one repository; the plain Git adapter implements it.
+    - [ ] Resolution of a definition to WA3's descriptor inputs through the materializer's =describe=, =resolve= and =plan=; an externally defined subset resolves by name (the plain Git adapter's membership-file projects are the first source).
+    - [ ] Extend the existing =ah starting-points= command group (=ah-cli/src/starting_points.rs=) with =list=, =show= and =resolve= subcommands for named definitions, with the REST read endpoints behind them; no second command group is added.
+    - [ ] A changed definition (or a moved tracked ref) is detected as stale so that preparation (NSP3) is triggered.
+
+*** Spec Changes
+    - Governing spec: =specs/Named-Starting-Points.md=. Record the materializer protocol extension in =specs/Workspace-Repositories.md= (materializer protocol) in the same change.
+
+*** Verification
+    - test_name: test_definition_schema_golden_and_refusals
+      description: The schema accepts the documented definitions and refuses, with a diagnostic naming the field, a definition with an unknown materializer, two sources, an empty selection, a path prefix outside its repository, and a cache algebra mode that is not composable or whole-workspace.
+      status: pending
+      vacuity_guard: Every refusal case is asserted to fail for its own named reason, not for a generic parse error.
+      negative_control: The same definitions with the single fault corrected parse.
+    - test_name: e2e_nsp1_definition_inputs_reach_the_descriptor
+      description: Real Git repositories and the plain Git materializer. A definition's selection, materializer version and recipe are each asserted to appear in the WA3 descriptor it resolves to; two definitions that differ only in their name resolve to the same descriptor.
+      status: pending
+      vacuity_guard: The descriptor is asserted to contain a commit map entry for every selected repository.
+      negative_control: Changing the selection by one repository changes the descriptor.
+    - test_name: e2e_nsp1_external_subset_resolves_by_name
+      description: A definition naming a plain-Git project from the membership file resolves to the same repository set as the equivalent explicit selection; renaming the project in the file changes what the definition resolves to without editing the definition.
+      status: pending
+      negative_control: A name the file does not define is refused with the available names listed.
+    - test_name: e2e_nsp1_path_prefix_plan_and_conformance
+      description: The extended =plan= returns the closure for a path-prefix selection of a real monorepo fixture; a pre-extension materializer reporting the old schema version is refused with a diagnostic naming the version; the conformance suite carries a case for the extension.
+      status: pending
+      negative_control: A prefix that does not exist in the repository is refused.
+    - test_name: e2e_nsp1_cli_and_rest_agree
+      description: =ah starting-points= list, show and resolve and the REST endpoints return the same non-empty definitions and descriptors for an enrolled workspace, scoped by the caller's team.
+      status: pending
+      vacuity_guard: Both lists are asserted to contain the defined starting points.
+      negative_control: A caller of another team receives none of them.
+    - test_name: e2e_nsp1_changed_definition_is_stale
+      description: Editing a definition's selection, or moving a tracked ref, marks the prepared starting point stale and nothing else.
+      status: pending
+      negative_control: Touching an unrelated file of the workspace does not.
+
+*** Modules to Study & Entry Points
+    - =crates/ah-project-materializer= (=protocol.rs= =PlanParams=, =preparer.rs=, =conformance.rs=), =crates/ah-git-materializer/src/membership.rs= (projects, =.agents/projects.toml=), =specs/Schemas/project-materializer.v1.schema.json=.
+    - =crates/ah-domain-types/src/starting_point.rs=, =crates/ah-starting-point/src/provider.rs=, =crates/ah-cli/src/starting_points.rs=.
+    - =crates/ah-rest-server/src/handlers/workspaces.rs=, =crates/ah-cli/src/workspace_cmd.rs= for the enrolled-workspace and configuration-layer patterns.
+
+** NSP2: The cache algebra contract and its conformance suite
+   :PROPERTIES:
+   :status: planned
+   :depends_on: NSP1
+   :complexity: large
+   :END:
+
+   Serves NSP-AREQ4. The suite is the product: any cache backend (NSP8's included) must pass it.
+
+*** Deliverables
+    - [ ] The backend contract (=produce=, =combine=, =compatible= with a structured explanation, =contract=, =export=/=import=, the declared mode) as a Rust trait with a stable wire form and a JSON Schema plus golden file, versioned like the materializer protocol.
+    - [ ] A whole-workspace default backend and a composable reference backend (a fixture whose artifacts are per-repository directories of build outputs keyed by revision and flags).
+    - [ ] The conformance suite, and a standing set of deliberately broken backends the suite must reject.
+    - [ ] Artifact records store the starting-point name, member repositories and revisions, the backend's opaque identity and the parent artifacts of a combined artifact; identities are never reused for different contents.
+
+*** Verification
+    - test_name: test_cache_algebra_laws_composable_backend
+      description: Property test over generated repository sets and revisions with the composable reference backend: combining in any order and grouping gives the same identity; producing over a selection equals combining the per-repository productions; contracting a combined artifact equals producing over the remaining selection.
+      status: pending
+      vacuity_guard: Generated cases are asserted to include selections of one, two and several repositories, and artifacts that are not identical.
+      falsifying_mutation: Making =combine= order-dependent turns the commutativity property red.
+    - test_name: test_conformance_suite_rejects_broken_backends
+      description: The suite is run against deliberately broken backends (order-dependent =combine=; a =contract= that keeps the excluded repository's cache; an identity that omits the configuration; an =export= that includes artifacts not asked for) and each fails with the name of its own violated law.
+      status: pending
+      vacuity_guard: Each broken backend is asserted to differ from the correct one only in the named fault.
+      negative_control: The correct reference backends pass the same suite.
+    - test_name: test_identity_changes_with_every_semantic_input
+      description: Property test. Changing any repository revision, the build configuration (including a compile-time feature set), the toolchain identity or the tenant changes the artifact identity; changing only an incidental path does not.
+      status: pending
+      falsifying_mutation: Dropping the configuration from the identity turns the test red.
+    - test_name: e2e_nsp2_same_library_two_configurations_two_artifacts
+      description: A real two-binary Cargo workspace of tiny crates built offline, whose binaries enable different features of one library crate. Producing for each binary yields two distinct library artifacts, and =compatible= refuses to substitute one for the other with an explanation naming the feature; the whole-workspace backend produces one artifact per exact selection. A real compile is the point: the divergence is Cargo's own.
+      status: pending
+      vacuity_guard: The two library builds are asserted to differ in their compiled feature set (read from the build's own metadata), not only in a label.
+      negative_control: Two binaries enabling the same features share one library artifact under the composable backend.
+    - test_name: test_whole_workspace_backend_has_no_combine
+      description: The default backend reports mode whole-workspace, refuses =combine= with a stable error, and answers =contract= with rebuild.
+      status: pending
+      negative_control: The composable reference backend combines the same inputs.
+    - test_name: test_backend_wire_form_golden
+      description: The backend contract's wire form matches its golden file and a payload with an unknown operation or an older schema version is refused with a diagnostic naming the version.
+      status: pending
+    - test_name: test_artifact_record_immutability
+      description: Registering an artifact whose identity exists with different content or parents is refused and the original record is unchanged; registering identical content again succeeds idempotently.
+      status: pending
+      vacuity_guard: The refusal is asserted to leave the stored record byte-identical.
+      falsifying_mutation: Allowing an overwrite turns the test red.
+
+*** Modules to Study & Entry Points
+    - =crates/ah-domain-types/src/starting_point.rs= (=StartingPointArtifact=, =recipe_cache_key=), =crates/ah-vm-recipe/src/cache.rs= (the existing image-level key), =crates/ah-project-materializer/src/conformance.rs=, =crates/ah-project-materializer/src/protocol.rs= (versioning pattern).
+    - reprobuild-specs =Cache-Scope.milestones.org= and =Hermetic-Builds-And-Path-Independence.md= for what a backend must guarantee.
+
+** NSP3: Preparing a named starting point end to end
+   :PROPERTIES:
+   :status: planned
+   :depends_on: NSP1 NSP2
+   :complexity: large
+   :requires: os.linux
+   :external_prereqs: 2026-10-06-Workspace-and-Execution-Profiles.milestones.org/WA3
+   :END:
+
+   Serves NSP-AREQ1, NSP-AREQ2, NSP-AREQ3.
+
+*** Deliverables
+    - [ ] Preparation of a named starting point from its descriptor on the local executor: materialize the selection, run the recipe, run =produce= through the declared backend, and publish an immutable baseline and an artifact record, using WA3's baseline mechanics.
+    - [ ] Tracked-branch maintenance generalised from a repository to a starting point: refresh when any member's tracked ref moves, one updater per (starting point, execution environment, ref), the previous valid artifact kept and served until the replacement is published.
+    - [ ] Reuse: an unchanged descriptor and backend identity is not rebuilt; with a composable backend an unchanged member's artifact is reused when another member moves.
+    - [ ] Crash recovery: the new preparation stages (after =produce=, before the artifact record, after the record, before publication) have test-only abort points compiled out of release builds, and WA3's release-build guard test is extended to cover them.
+    - [ ] The path needs no Reprobuild: it runs with the plain Git materializer and the whole-workspace backend with no =repro= on =PATH=.
+
+*** Verification
+    - test_name: e2e_nsp3_prepare_with_plain_git_and_no_reprobuild
+      description: Real ZFS or Btrfs, a real multi-repository workspace, plain Git materializer, whole-workspace backend, =repro= absent from =PATH= (asserted). Preparing builds the selection and publishes a baseline and an artifact record carrying the starting-point name, members, revisions and backend identity; a session starts from it.
+      status: pending
+      vacuity_guard: The first preparation is asserted to have produced build outputs that the second asserts are untouched; =repro= is asserted not found.
+      negative_control: Changing one member's commit makes the second preparation rebuild.
+    - test_name: e2e_nsp3_composable_backend_reuses_unchanged_member
+      description: With the composable reference backend and three members, moving one member's tracked ref re-produces only that member's artifact and re-combines; the other two artifacts are asserted reused by identity.
+      status: pending
+      falsifying_mutation: Re-producing every member on any change turns the reuse assertion red.
+    - test_name: e2e_nsp3_tracked_ref_maintenance_single_updater
+      description: Two maintenance loops race to refresh the same (starting point, environment, ref) with a test hook that holds the first build open; exactly one builds, the other waits or serves the previous valid artifact, and a task launched meanwhile starts from the previous valid artifact, which stays published until replacement.
+      status: pending
+      vacuity_guard: The hook is asserted to have held the first build while the second attempted.
+      falsifying_mutation: Removing the per-key lock lets both build and turns the test red.
+    - test_name: e2e_nsp3_crash_at_the_new_stages
+      description: Kills preparation at each new abort point (after =produce=, before the artifact record, after the record, before publication); no baseline is published from a partial build, no artifact record points at missing content, no content is left without an owning record, and the next preparation completes.
+      status: pending
+      allowed_mocks: The abort points are test-only hooks that inject process death at deterministic stages, which a real crash cannot reach reproducibly. WA3's =e2e_wa3_crash_before_publish_discards_instance= covers its own stages; this covers only the stages this milestone adds.
+    - test_name: test_new_abort_points_absent_from_release_builds
+      description: Extends WA3's release-build guard: a release build contains none of the new abort-point hooks and ignores the control that triggers them.
+      status: pending
+      negative_control: A test build stops at the requested abort point.
+
+*** Modules to Study & Entry Points
+    - WA3 deliverables in =2026-10-06-Workspace-and-Execution-Profiles.milestones.org=; =crates/ah-starting-point/src= (provider, branch maintenance, =local_image_adapter.rs=); =crates/ah-fs-snapshots=.
+
+** NSP4: Contracting caches with repositories
+   :PROPERTIES:
+   :status: planned
+   :depends_on: NSP2 NSP3
+   :complexity: large
+   :requires: os.linux
+   :external_prereqs: Session-Starting-Points.plan.org/M7 Session-Starting-Points.plan.org/M8 Session-Starting-Points.plan.org/M15 Session-Starting-Points.plan.org/M23 Session-Starting-Points.plan.org/M52
+   :END:
+
+   Serves NSP-AREQ6, NSP-AREQ4.
+
+*** Deliverables
+    - [ ] The cache artifacts present in a contracted session are those =contract= returns for the remaining selection; with a whole-workspace backend the session's artifact is rebuilt over the remaining selection (always permitted) and the session reports the slower path.
+    - [ ] No artifact derived from an excluded repository is reachable in the session view (checkouts, caches, image layers, snapshots), with WA3's enforcement strengths.
+    - [ ] Contracted images and caches are built from the contracted selection or the remaining repositories' artifacts, never by deleting content from a larger image; the local image adapter (=ah-starting-point/src/local_image_adapter.rs=) builds the contracted images.
+    - [ ] The contraction record is stored in the session's admitted contract.
+
+*** Verification
+    - test_name: e2e_nsp4_contracted_session_reads_no_excluded_bytes
+      description: A prepared three-member starting point with the composable backend, each member's build output carrying a unique marker. A hosted-mode session excluding one member: every byte readable from the session view (artifacts, combined artifacts, cache directories, baseline and snapshot paths, direct paths, symlinks, alternates) is scanned and the excluded member's marker is absent; the session's combined artifact identity equals a fresh =produce= over the remaining two, and a build in the session performs no rebuild of the remaining members.
+      status: pending
+      vacuity_guard: The same scan of the full (not contracted) view finds all three markers.
+      negative_control: In =focus= mode the scan finds what the developer's own checkout holds and the session reports =selection_isolation = "focus"=.
+      falsifying_mutation: Serving the pre-contraction combined artifact to the contracted session turns the test red.
+    - test_name: e2e_nsp4_whole_workspace_backend_rebuilds_after_contraction
+      description: With the whole-workspace backend, the contracted session's artifact has a new identity built over the remaining selection, the original is not served, the same marker scan finds no excluded marker, and the session reports the slower path.
+      status: pending
+      vacuity_guard: The marker scan of the artifact before contraction finds the excluded marker.
+      falsifying_mutation: Serving the original whole-workspace artifact turns the test red.
+    - test_name: e2e_nsp4_contracted_image_has_no_excluded_bytes_in_any_layer
+      description: Building the contracted starting point's image with the local image adapter; every layer of the result is scanned for the excluded fixture's marker and for the excluded repository's file contents.
+      status: pending
+      vacuity_guard: The marker is asserted present in the full image's layers.
+      falsifying_mutation: Deleting the excluded repository from the full image's top layer leaves the bytes in a lower layer and turns the test red.
+    - test_name: e2e_nsp4_contraction_record_is_in_the_admitted_contract
+      description: The session's contract carries the removed repositories, the cache artifacts removed or rebuilt, and the reason.
+      status: pending
+      negative_control: A session over the full selection records an empty contraction.
+
+** NSP5: Eligibility-driven contraction at admission
+   :PROPERTIES:
+   :status: planned
+   :depends_on: NSP4
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+   Serves NSP-AREQ6. The governing rules (largest admissible selection, closed closure, refusal naming the dependency) are in the spec.
+
+*** Deliverables
+    - [ ] Admission offers the largest remaining selection that satisfies every remaining repository's policy and keeps the dependency closure closed, instead of refusing; an explicit refusal by the caller remains; a cut dependency refuses the session and names it.
+    - [ ] CLI, REST, TUI and WebUI show the contraction record (what was removed and why).
+
+*** Verification
+    - test_name: e2e_nsp5_open_source_only_agent_gets_contracted_view
+      description: A workspace mixing open-source and proprietary repositories (markers planted in both); an agent restricted by =[repo.llm-policy]= to open-source repositories is admitted on the contracted view, the session reads no proprietary byte (marker scan, artifacts included) and builds one of the remaining repositories, and the contract records the exclusions.
+      status: pending
+      vacuity_guard: The session is asserted to build a remaining repository; the same scan on a full view finds the proprietary marker.
+      negative_control: An unrestricted agent is admitted on the full selection.
+      falsifying_mutation: Admitting the restricted agent on the full view turns the marker scan red.
+    - test_name: test_offered_selection_is_the_largest_admissible
+      description: Property test over generated repository sets, dependency graphs and policy sets: the offered selection satisfies every remaining repository policy, is closed under dependencies, and no strictly larger admissible selection exists.
+      status: pending
+      vacuity_guard: Generated cases are asserted to include ones where the full set is admissible, where a strict subset is, and where none is.
+      falsifying_mutation: Offering any non-maximal admissible selection turns the largest-selection property red.
+    - test_name: e2e_nsp5_cut_dependency_is_refused_naming_the_edge
+      description: The proprietary repository is a dependency of an open-source one; admission refuses (no silent partial view) and names the dependency edge.
+      status: pending
+      falsifying_mutation: Excluding the dependency and admitting turns the test red.
+    - test_name: e2e_nsp5_explicit_refusal_is_available
+      description: The caller declines the offered contraction and the session is refused with the offer recorded.
+      status: pending
+      negative_control: Accepting the offer admits the session.
+    - test_name: e2e_nsp5_history_rule_on_contracted_views
+      description: A fork or seeded continuation of a session that had seen an excluded repository is refused on the contracted view, a fork of a session that never saw it is admitted, and a fresh session is admitted. This exercises the existing history rule (RAR3, =history_exposed_repositories=) over contraction; it does not reimplement it.
+      status: pending
+      vacuity_guard: The first session is asserted to have read a file of the excluded repository.
+      negative_control: The fork of the session that never saw it is admitted.
+      falsifying_mutation: Ignoring history exposure admits the fork and turns the test red.
+    - test_name: e2e_nsp5_contraction_is_visible_in_cli_rest_and_ui
+      description: The contraction record appears in the CLI, the REST session representation and the TUI and WebUI session views, with the same removed repositories and reasons.
+      status: pending
+      vacuity_guard: Each surface is asserted to list at least one removed repository.
+
+** NSP6: Monorepo path subsets (focus in version 1)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: NSP1 NSP4
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+   Serves NSP-AREQ1, NSP-AREQ5, NSP-AREQ6. Enforcement on part of a repository is an open question for the developer (spec Open Questions); version 1 is focus only and refuses enforced.
+
+*** Deliverables
+    - [ ] A selection may name path prefixes of one repository. The session view over a copy-on-write instance is a sparse working tree restricted to the prefixes plus the build inputs the materializer's =plan= (NSP1's extension) reports for them, with Git state coherent (=git status= shows no deletions).
+    - [ ] The session records =selection_isolation = "focus"= for a path subset; a session or admission rule requiring =enforced= on part of a repository is refused with the reason.
+    - [ ] Cache artifacts follow the prefixes through =contract=.
+
+*** Verification
+    - test_name: e2e_nsp6_path_subset_view_is_coherent_and_builds
+      description: A real monorepo fixture with three packages; a view over one package's prefix builds and tests that package, Git reports a clean tree, excluded packages' files are absent from the working tree, and the baseline is checksum-identical afterwards.
+      status: pending
+      vacuity_guard: The build is asserted to compile and run a test of the selected package.
+      negative_control: A view over two packages builds both.
+    - test_name: e2e_nsp6_enforced_on_part_of_a_repository_is_refused
+      description: A hosted session that needs =enforced= isolation for a path subset is refused before preparation with a diagnostic naming the object-store limitation.
+      status: pending
+      negative_control: The same session over whole repositories is admitted and reports =enforced=.
+    - test_name: e2e_nsp6_caches_follow_the_prefixes
+      description: With the composable backend a view over one package's prefix holds only that package's artifacts (marker scan), and the whole-workspace backend rebuilds over the prefix.
+      status: pending
+      vacuity_guard: The scan of the full-repository view finds all packages' markers.
+
+** NSP7: Bundle transport for targets without images
+   :PROPERTIES:
+   :status: planned
+   :depends_on: NSP4
+   :complexity: large
+   :requires: os.linux vm.local
+   :external_prereqs: reprobuild-specs/Cache-Sharing-And-Bundles.milestones.org/RBC3
+   :END:
+
+   Serves NSP-AREQ7, NSP-AREQ6. Runs on a Linux host with a local VM backend, preparing and unpacking in the same OS and architecture, because artifacts are platform-specific. Reprobuild bundles are path-locked (Store-Bundles §3: the same store, action-cache and workspace roots on the importer, refused otherwise), so the target is provisioned at the roots the bundle's manifest records, which the manifest exposes without importing (RBC3); relocation is not assumed.
+
+*** Deliverables
+    - [ ] A target capability declaration (offers reusable images or not) and the delivery choice that follows from it.
+    - [ ] Delivery of a prepared starting point to an image-less target through the backend's =export=/=import=: the contracted closure's repositories, software (the toolchain the build needs) and cache artifacts, verified against the digest and the backend's validity check and unpacked; Reprobuild's =bundle= command is the first backend.
+    - [ ] A bundle for a contracted session contains only the contracted closure's artifacts.
+    - [ ] Target preparation reads the bundle manifest and creates the recorded roots (workspace, store, action cache) on the target before import, and refuses a target on which it cannot.
+    - [ ] The local proving target is a local Linux VM started from a plain base image with no Agent Harbor starting-point layers (no cloud).
+
+*** Verification
+    - test_name: e2e_nsp7_bundle_delivery_to_plain_base_vm
+      description: Real local Linux VM from a plain base image. The prepared starting point is exported, delivered, verified and unpacked; building the selected repository on the target performs no compile actions for the transported artifacts, evidenced by the backend's build log or counters showing zero executed compile actions for them.
+      status: pending
+      vacuity_guard: The artifacts and the toolchain are asserted absent on the target before delivery and present after.
+      negative_control: Without delivery the same build on the target compiles from scratch (nonzero compile actions).
+    - test_name: e2e_nsp7_toolchain_arrives_with_the_bundle
+      description: On the plain base, which lacks the build toolchain (asserted), the delivered bundle provides the software the build needs and the build succeeds.
+      status: pending
+      negative_control: A bundle without the software fails the build on the same target with the missing tool named.
+    - test_name: e2e_nsp7_corrupted_or_foreign_bundle_is_rejected
+      description: A bundle with a flipped byte, one produced for a different tenant, and one whose backend identity does not match are each rejected before unpacking, and nothing is written to the target's cache.
+      status: pending
+      vacuity_guard: The target's cache is asserted empty before and byte-identical after each rejection.
+      falsifying_mutation: Skipping the digest check lets the flipped byte through and turns the test red.
+    - test_name: e2e_nsp7_contracted_bundle_contains_no_excluded_content
+      description: The bundle for a contracted session is listed and scanned for the excluded fixture's marker and file contents: none present.
+      status: pending
+      vacuity_guard: The same scan of the bundle before contraction finds the marker.
+      falsifying_mutation: Exporting the pre-contraction artifact list turns the test red.
+    - test_name: test_delivery_choice_follows_target_capability
+      description: A target declaring images gets the image path and one declaring none gets the bundle path; an undeclared target is refused with a diagnostic.
+      status: pending
+
+** NSP8: The Reprobuild cache backend
+   :PROPERTIES:
+   :status: planned
+   :depends_on: NSP2
+   :complexity: large
+   :requires: os.macos
+   :external_prereqs: 2026-10-06-Workspace-and-Execution-Profiles.milestones.org/WA2b reprobuild-specs/Cache-Sharing-And-Bundles.milestones.org/RBC2 reprobuild-specs/Cache-Sharing-And-Bundles.milestones.org/RBC4 reprobuild-specs/Cache-Sharing-And-Bundles.milestones.org/RBC5
+   :END:
+
+   Serves NSP-AREQ3, NSP-AREQ4, NSP-AREQ5. WA2b (the Reprobuild materializer adapter and its conformance) is driven in the same queue and owned by the workspace campaign file; this milestone adds only the cache backend on top of it.
+
+*** Deliverables
+    - [ ] A cache backend over =repro= implementing the NSP2 contract, declaring composable per project only where Reprobuild's keys are configuration-keyed and path-independent as RBC2, RBC4 and RBC5 measure them (cargo and CMake as RBC5 declares), and whole-workspace otherwise; =compatible= takes its explanation from RBC4's key-difference output.
+    - [ ] Selection of the backend by declaration; no Agent Harbor path assumes Reprobuild (NSP3's test proves the other direction).
+
+*** Verification
+    - test_name: e2e_nsp8_reprobuild_backend_passes_the_cache_algebra_conformance_suite
+      description: The NSP2 suite runs against the Reprobuild backend (a real =repro= built from the pinned =agents= revision) on a real fixture for each project declared composable: laws, contraction soundness and identity properties hold.
+      status: pending
+      vacuity_guard: The suite is asserted to run its full case count against real =repro= actions, not a stub.
+      negative_control: The same suite against the whole-workspace backend passes its own (combine-free) subset.
+    - test_name: e2e_nsp8_path_dependent_project_cannot_declare_composable
+      description: A project whose cache keys are path-dependent (a fixture that embeds its checkout path) declared composable fails the suite on the identity-stability law, and the backend refuses the declaration with the failing law named.
+      status: pending
+      falsifying_mutation: Skipping the path-stability check lets the declaration through and turns the test red.
+    - test_name: e2e_nsp8_repo_set_is_a_subset
+      description: A Reprobuild repo-set resolves to the same repository set as the equivalent Agent Harbor selection and prepares the same starting point.
+      status: pending
+      negative_control: A repo-set that does not exist is refused with the available names.
+
+** NSP9: AWS adapter correctness, proven locally
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: large
+   :END:
+
+   Serves NSP-AREQ9, NSP-AREQ8.
+
+*** Deliverables
+    - [ ] Credentials: the AWS adapter resolves credentials from the =credential_process= form and from =aws configure export-credentials= JSON, from =~/.aws/credentials= profiles with the region read from =[profile name]= in =~/.aws/config=, and from IMDSv2 (replacing the stub); credentials are re-resolved before they expire instead of once at daemon startup.
+    - [ ] SigV4: the session-token header is a signed header; signing is proven against AWS's published SigV4 known-answer vectors.
+    - [ ] =RunInstances= parameters: subnet, security groups, key pair, IAM instance profile, root volume size and encryption, instance type, architecture, IMDSv2 required, public-IP flag, set from configuration and per-launch options; =get_vm= and =list_vms= fill in the public IP from a real describe call.
+    - [ ] Guest callback URLs derive from a configured public address of the server and fleet endpoints (a new setting) instead of requiring hand-set environment variables; the server TLS pin is derived and an empty pin is refused.
+
+*** Verification
+    - test_name: test_sigv4_known_answer_vectors_with_session_token
+      description: AWS's published SigV4 test-suite vectors, with and without =x-amz-security-token=, produce the documented canonical request, string to sign and signature.
+      status: pending
+      vacuity_guard: The vector files are asserted non-empty and every vector is asserted to run.
+      falsifying_mutation: Leaving the token header out of =SignedHeaders= turns the token vectors red.
+    - test_name: e2e_nsp9_each_credential_source_resolves
+      description: Each source in its own process (environment, credentials-file profile with the region from =[profile name]=, a =credential_process= helper script, export-credentials JSON, IMDSv2 against a local IMDS server) yields the expected credentials and region.
+      status: pending
+      allowed_mocks: IMDSv2 is served by a local HTTP server because a real metadata service exists only on EC2; the =credential_process= and export-credentials helpers are stub scripts that print the documented JSON, because the real AWS CLI needs a login.
+      negative_control: A profile written in =~/.aws/config= as =[foo]= (the old form) is not accepted for region.
+    - test_name: e2e_nsp9_expired_credentials_are_re_resolved
+      description: A =credential_process= helper returning credentials that expire in a second is called again before the next API call after expiry, and a call with still-valid credentials does not call it.
+      status: pending
+      vacuity_guard: The helper's invocation count is asserted.
+      falsifying_mutation: Resolving once at startup turns the test red.
+    - test_name: e2e_nsp9_run_instances_request_carries_every_parameter
+      description: =AwsEc2Orchestrator= pointed (through its endpoint override) at an in-process recording EC2 endpoint, or at Moto behind a recording proxy: a launch with every parameter set produces a parsed =RunInstances= request carrying subnet, security groups, key pair, instance profile, volume size, encryption, instance type, IMDSv2 required and the tags.
+      status: pending
+      allowed_mocks: The recording endpoint stands in for EC2, which costs money and cannot run in CI; the request is asserted at the wire, parsed rather than substring-matched, so the mock cannot hide a missing parameter. Moto's =DescribeInstances= is used only for parameters it echoes.
+      vacuity_guard: The recorded request is asserted non-empty and parsed.
+      negative_control: A default launch carries none of the optional parameters.
+      falsifying_mutation: Omitting the key pair from the request turns the test red.
+    - test_name: e2e_nsp9_describe_fills_public_ip
+      description: =get_vm= and =list_vms= return the public IP and architecture reported by a describe response served by the recording endpoint; a response without a public IP yields none.
+      status: pending
+      falsifying_mutation: Returning a cached empty value turns the test red.
+    - test_name: e2e_nsp9_callbacks_derive_from_configured_address
+      description: With a configured public address, a cloud launch's user data carries the derived server and fleet URLs; without one the launch is refused with the setting named.
+      status: pending
+      falsifying_mutation: Passing the loopback URL through for cloud turns the test red.
+    - test_name: test_empty_tls_pin_is_refused_and_derived_pin_is_correct
+      description: The derived pin equals the SHA-256 of the server certificate's public key in a fixture; an empty pin is refused before =RunInstances=.
+      status: pending
+      negative_control: A wrong pin is detected by the guest-side check.
+
+*** Modules to Study & Entry Points
+    - =crates/ah-cloud-vm/src/aws.rs= (=from_default_chain_with_endpoint=) and =creds.rs=; =crates/ah-cli/src/agent/start.rs= (=create_vm_orchestrator=, the =vm-sessions/launch= handoff); =crates/ah-cli/src/daemon/runtime.rs= (cloud launcher install, reconciler, operations worker); =tests/mock-cloud/= (the Moto lane; it drives the TUI and asserts through =DescribeInstances=, with no request recording).
+
+** NSP10: A session base image, or a bundle, for AWS
+   :PROPERTIES:
+   :status: planned
+   :depends_on: NSP7 NSP9
+   :complexity: large
+   :requires: os.linux vm.local
+   :END:
+
+   Serves NSP-AREQ7, NSP-AREQ9, NSP-AREQ8.
+
+*** Deliverables
+    - [ ] A session base AMI build (Packer =amazon-ebs=, in =infra/packer/= beside the existing templates) producing an image with the =ah= CLI, the bootstrap unit, the enrollment agent and the =ah-name=, =ah-channel=, =ah-version= and architecture tags the launcher looks for; the provisioning scripts are the same ones that build the local VM guest.
+    - [ ] The launcher's image lookup filters by architecture, channel and version and orders deterministically.
+    - [ ] The fallback for an account or region without the image: launch a plain base AMI and receive the starting point as a bundle (NSP7), chosen by the target capability declaration.
+    - [ ] The REST =cloud-vm-image= route launches through the AWS launcher instead of failing closed.
+
+*** Verification
+    - test_name: e2e_nsp10_provisioning_script_builds_a_guest_that_enrolls
+      description: The template's provisioning scripts run on a local Linux VM from the plain base; the resulting guest runs the bootstrap unit, enrolls with a locally started server, and runs an agent session to completion.
+      status: pending
+      vacuity_guard: The session is asserted to have run a command in the guest and returned its output.
+    - test_name: test_packer_template_validates_offline
+      description: =packer validate= passes on the template, and the tags it applies include =ah-name=, =ah-channel=, =ah-version= and the architecture.
+      status: pending
+      negative_control: A template with a tag removed fails the tag assertion.
+    - test_name: test_image_lookup_filters_arch_channel_version
+      description: Against the recording endpoint serving images of two architectures, two channels and several versions, the launcher picks the newest matching version and refuses when none matches, with the candidates listed.
+      status: pending
+      negative_control: With a single matching image it is picked.
+    - test_name: e2e_nsp10_plain_ami_plus_bundle_fallback_launch
+      description: With no tagged image in the (recorded) account, the launcher requests a plain base image, and the starting point is delivered as a bundle to the local VM standing in for the instance (NSP7's delivery), which then builds without recompiling.
+      status: pending
+      allowed_mocks: The recording endpoint stands in for EC2 and a local VM stands in for the instance, joined by the test through the launch's user data and address; the point is the launcher's choice and the delivery, not EC2.
+      negative_control: With a tagged image present the launcher takes the image path and delivers no bundle.
+    - test_name: e2e_nsp10_rest_cloud_image_route_reaches_the_aws_launcher
+      description: A task whose selected artifact is a =cloud-vm-image= reaches the AWS launcher: the recorded =RunInstances= request names the artifact's image ID and carries the launch user data, and the route no longer reports the cloud launcher as unavailable.
+      status: pending
+      falsifying_mutation: Restoring the fail-closed default turns the test red.
+
+** NSP11: Real AWS launch (external step)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: NSP9 NSP10
+   :complexity: medium
+   :external_prereqs: operator approval of AWS spend, a refreshed =aws login= session for the Agent Harbor AWS account, and the account's credit and quota status
+   :END:
+
+   Serves NSP-AREQ9. Not started until every other milestone of this file is complete (local work first, NSP-AREQ8). It ends with the session stopped and the operator asked, because its steps spend money; the manager runs it, not a driver.
+
+*** Deliverables
+    - [ ] A =just aws-credits-status= recipe in the infra repository (=live= mainline, through the infra dev shell): account credits, quotas for the vCPUs the smoke needs, and the default VPC or the subnet and security group to use.
+    - [ ] A =live-aws= smoke test (one instance, minutes of runtime, hard deadline and tags, terminated and verified gone) and one real session started from the AH CLI that runs an agent command and is torn down, recorded in the infra status document.
+
+*** Verification
+    - test_name: live_aws_smoke_launches_enrolls_and_terminates
+      description: Behind the =live-aws= feature. Launches one instance from the prepared image (or plain AMI plus bundle), waits for enrollment, runs a command, terminates it, and asserts through the EC2 API that nothing tagged for the run remains.
+      status: pending
+      vacuity_guard: The command output is asserted to come from the instance's own hostname.
+      negative_control: A dry-run of the same launch (no spend) is asserted to create nothing.
+      falsifying_mutation: Removing the terminate step leaves the instance and turns the final assertion red.

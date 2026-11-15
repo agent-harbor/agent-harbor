@@ -301,6 +301,40 @@ async fn test_session_supervision_delegated_handoff_is_nonce_bound_and_one_shot(
     result.with_context(|| log.hint())
 }
 
+/// A daemon a source-built `ah` spawned is a development runtime even though
+/// its environment carries `AH_DAEMON_PAYLOAD_VERSION`.
+///
+/// Every CLI spawn of a daemon stamps that variable with the daemon's PID-file
+/// identity (`specs/Live-Upgrades.md` § "Daemon identity"), installed or not.
+/// When the resolver counted it as an installed-runtime marker, the REST
+/// executor's admission refused every session such a daemon launched, so
+/// `ah review` failed every reviewer on a source build.
+#[test]
+fn test_session_supervision_daemon_payload_identity_is_not_an_installed_marker() -> Result<()> {
+    let log =
+        TestLog::new("test_session_supervision_daemon_payload_identity_is_not_an_installed_marker");
+    let _lock = RUNTIME_ENV_LOCK.get_or_init(|| Mutex::new(())).blocking_lock();
+    let _restore = RuntimeEnvironmentRestore::clear();
+    RuntimeEnvironmentRestore::set(
+        "AH_DAEMON_PAYLOAD_VERSION",
+        "0.0.0|bin:/build/ah:1:2:3:4:5|tools:ssh=<missing>",
+    );
+    let runtime = resolve_current_managed_runtime("cli-spawned-daemon-session", "ah-runtime")
+        .with_context(|| log.hint())?;
+    assert!(runtime.store().is_none(), "{}", log.hint());
+    assert!(runtime.payloads().is_empty(), "{}", log.hint());
+    assert!(
+        matches!(
+            runtime.classification(),
+            RuntimePayloadClassification::DevelopmentSource { .. }
+        ),
+        "{}",
+        log.hint()
+    );
+    log.record("daemon payload identity alone resolves to a development runtime");
+    Ok(())
+}
+
 #[test]
 fn test_session_supervision_installed_runtime_marker_omission_fails_closed() -> Result<()> {
     let log =
@@ -336,6 +370,47 @@ fn test_session_supervision_installed_runtime_requires_current_activation() -> R
         "{error:#}"
     );
     log.record("installed activation omission rejected without development fallback");
+    Ok(())
+}
+
+/// Section 3.1 rule 8: the payload is the loaded runtime, not the current
+/// pointer; the daemon payload fingerprint alone installs nothing.
+#[test]
+fn test_session_supervision_runtime_binds_loaded_version_not_current() -> Result<()> {
+    let log = TestLog::new("test_session_supervision_runtime_binds_loaded_version_not_current");
+    let _lock = RUNTIME_ENV_LOCK.get_or_init(|| Mutex::new(())).blocking_lock();
+    let _restore = RuntimeEnvironmentRestore::clear();
+
+    // The fingerprint of a source-built daemon is not an installed marker.
+    RuntimeEnvironmentRestore::set("AH_DAEMON_PAYLOAD_VERSION", "0.0.0|bin:/x:1:2:3:4:5");
+    let source = resolve_current_managed_runtime("fingerprint-session", "ah-runtime")?;
+    assert!(source.store().is_none() && source.payloads().is_empty());
+
+    let directory = tempfile::tempdir()?;
+    let store = ActivationStore::open(directory.path())?;
+    let mut roots = Vec::new();
+    for name in ["rt-v1", "rt-v2"] {
+        let version = VersionId::new(name)?;
+        roots.push(store.stage_version(version.clone())?.commit()?);
+        store.activate_version(&version)?;
+    }
+    RuntimeEnvironmentRestore::set("AH_ACTIVATION_STORE", directory.path());
+    // No loaded root: the current activation (v2).
+    let current = resolve_current_managed_runtime("current-session", "ah-runtime")?;
+    assert_eq!(current.payloads()[0].version, "rt-v2");
+    // A loaded v1 while v2 is current pins v1.
+    RuntimeEnvironmentRestore::set("AH_RUNTIME_ROOT", &roots[0]);
+    let loaded = resolve_current_managed_runtime("loaded-session", "ah-runtime")?;
+    assert_eq!(loaded.payloads().len(), 1);
+    assert_eq!(loaded.payloads()[0].version, "rt-v1");
+    assert_eq!(
+        std::path::Path::new(&loaded.payloads()[0].root),
+        roots[0].as_path()
+    );
+    // A loaded version the store does not hold is not silently replaced.
+    RuntimeEnvironmentRestore::set("AH_RUNTIME_ROOT", directory.path().join("versions/ghost"));
+    assert!(resolve_current_managed_runtime("ghost-session", "ah-runtime").is_err());
+    log.record("loaded runtime bound; fingerprint alone is development");
     Ok(())
 }
 

@@ -1,0 +1,39 @@
+#+TITLE: The launch options' Account row has no hit zone, so the inline dialog style draws the account picker as a modal
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-12
+  :observed_in: agent-harbor @ 067db468b01
+  :area: crates/ah-tui/src/view/launch_options_modal.rs, crates/ah-tui/src/view/modals.rs
+  :END:
+
+* Observed
+
+  TPK-AREQ1: with =tui.selection-dialog-style = inline= a picker covers the
+  control that opened it. The rows of the advanced launch options' options
+  column register no mouse zones (they are keyboard-only: the cursor moves with
+  the arrows and Space edits), so the account picker has no rectangle to cover
+  and is drawn as a modal whatever the setting says; the renderer's documented
+  fallback for an inline style with no anchor.
+
+* Expected
+
+  TUI-PRD.md § Picker Dialog, TPK-AREQ1: the style is the user's setting.
+  Not specified: how a row of a list that is not a form control is covered.
+  Proposed: the options column registers a zone per row (which also lets a click
+  open the picker, as a click opens the other dialogs), and the inline picker
+  covers the row.
+
+* Evidence
+
+  - =crates/ah-tui/src/view/launch_options_modal.rs=: the options column
+    registers no mouse zone for its rows; the account picker's anchor is
+    therefore absent.
+  - =crates/ah-tui/src/view/modals.rs=: the account picker is drawn with the
+    modal fallback when it has no anchor rectangle.
+
+* Related
+
+  - issues/2026-11-12-the-existing-tasks-filter-controls-have-no-selection-dialog-to-move-onto-the-picker.org
+  - milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org (M13)

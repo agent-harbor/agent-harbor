@@ -1295,6 +1295,9 @@ pub struct SelectionRequest {
     pub named: Option<String>,
     /// The proxy's affinity record for the session's AH session id.
     pub session_affinity: Option<String>,
+    /// The proxy's record of the agent conversation the session continues
+    /// (`continues_native_session`, decision Q119).
+    pub native_session_affinity: Option<String>,
     /// The device's `associated_account` hint.
     pub associated_account: Option<String>,
     /// The session's portable repository LLM policy.
@@ -1316,6 +1319,7 @@ impl SelectionRequest {
             agent,
             named: None,
             session_affinity: None,
+            native_session_affinity: None,
             associated_account: None,
             policy: None,
             live: super::selection::LiveBindings::new(),
@@ -1766,6 +1770,7 @@ impl RegistryCredentialSource {
             policy: policy.as_ref(),
             default_account: config.default_account_for_agent(agent.cli_arg()),
             session_affinity: request.session_affinity.as_deref(),
+            native_session_affinity: request.native_session_affinity.as_deref(),
             associated_account: request.associated_account.as_deref(),
             exclude: &exclude,
             alternates_only: request.alternates_only,
@@ -2643,12 +2648,18 @@ pub(crate) struct RemoteAccounts {
     /// (`super::usage_feed`, LRC-AREQ1): the server, when the proxy verifies
     /// tokens with one. Set once; unset, no record is emitted.
     pub(crate) usage: std::sync::OnceLock<Arc<dyn super::usage_feed::UsageSink>>,
+    /// The holder of the latest request bodies of each capture session, for
+    /// the on-demand context breakdown (`crate::context_breakdown`,
+    /// LRC-AREQ4). Set once, when the proxy answers the hub's asks; unset, no
+    /// body is kept.
+    pub(crate) context: std::sync::OnceLock<Arc<crate::context_breakdown::ContextHolder>>,
 }
 
 impl RemoteAccounts {
     /// Choose the account of a new capture session for `request` (decision
-    /// Q34's order: named, the proxy's affinity record, the device's hint,
-    /// selection).
+    /// Q34's order, amended by Q119: named, the proxy's affinity record for
+    /// the AH session, its record of the agent conversation the launch
+    /// continues, the device's hint, selection).
     pub(crate) async fn select_for(
         &self,
         request: &CaptureSessionRequest,
@@ -2658,6 +2669,10 @@ impl RemoteAccounts {
             agent,
             named: request.account.clone(),
             session_affinity: self.sessions.affinity(agent, &request.ah_session_id),
+            native_session_affinity: request
+                .continues_native_session
+                .as_deref()
+                .and_then(|conversation| self.sessions.native_affinity(agent, conversation)),
             associated_account: request.associated_account.clone(),
             policy: request.llm_policy.clone(),
             live: self.sessions.live_bindings(chrono::Utc::now()),
@@ -2917,6 +2932,35 @@ impl RemoteAccounts {
             earliest = Some(earliest.map_or(until, |earliest| earliest.min(until)));
         }
         earliest
+    }
+}
+
+/// The agent's own conversation id a request of `agent` names in its headers
+/// (decision Q119), uncanonicalized; `None` for an agent that names none or
+/// a request without it:
+///
+/// - Claude Code: `X-Claude-Code-Session-Id`, its session id, the one
+///   `--session-id`, `--resume` and `--fork-session` speak of (a fork's
+///   requests name the fork's new id; its sub-agents share the session's);
+/// - Codex: `thread-id`, the thread id `codex resume|fork <id>` names, else
+///   `session-id` (`build_session_headers` in
+///   `third-party/codex/codex-rs/codex-api/src/requests/headers.rs`, sent on
+///   HTTP requests and on the Responses WebSocket handshake alike).
+pub(crate) fn agent_conversation_id(
+    agent: AgentSoftware,
+    headers: &[(String, String)],
+) -> Option<&str> {
+    let header = |name: &str| {
+        headers
+            .iter()
+            .find(|(header, _)| header.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.trim())
+            .filter(|value| !value.is_empty())
+    };
+    match agent {
+        AgentSoftware::Claude => header("x-claude-code-session-id"),
+        AgentSoftware::Codex => header("thread-id").or_else(|| header("session-id")),
+        _ => None,
     }
 }
 
@@ -3296,6 +3340,20 @@ impl ConnectionInjection {
                 ));
                 None
             }
+        }
+    }
+
+    /// Decision Q119: record the agent conversation this request names
+    /// ([`agent_conversation_id`]) against the account the session is bound
+    /// to, so a later launch that continues the conversation
+    /// (`continues_native_session`) lands on the account that holds its
+    /// prompt cache. A request that names no conversation records nothing.
+    fn observe_conversation(&self, headers: &[(String, String)]) {
+        let Some(conversation) = agent_conversation_id(self.session.agent(), headers) else {
+            return;
+        };
+        if let Some(account) = self.session.binding().account {
+            self.accounts.sessions.note_conversation(&self.session, conversation, &account);
         }
     }
 
@@ -3796,6 +3854,12 @@ impl UpstreamRequestHooks for ConnectionInjection {
     /// its new login.
     fn observe_agent_request(&self, _origin_host: &str, headers: &[(String, String)], body: &[u8]) {
         self.observe_switch_adoption(headers, body);
+        self.observe_conversation(headers);
+        // LRC-AREQ4: the request in flight is kept aside, in memory only,
+        // until its usage completes.
+        if let Some(holder) = self.accounts.context.get() {
+            holder.hold_in_flight(self.session.id(), body);
+        }
     }
 
     /// Decision Q42: a request outside its host's allowlist
@@ -4019,9 +4083,11 @@ impl UpstreamRequestHooks for ConnectionInjection {
         response_body: &[u8],
         detour: Option<&str>,
     ) {
-        let Some(sink) = self.accounts.usage.get() else {
+        let sink = self.accounts.usage.get();
+        let holder = self.accounts.context.get();
+        if sink.is_none() && holder.is_none() {
             return;
-        };
+        }
         let record = self.session.record();
         let account = self.attempt_credential(detour).account_name().to_string();
         let call = crate::mitm::llm_api_call_data_with(capture, request_body, response_body, None);
@@ -4041,10 +4107,33 @@ impl UpstreamRequestHooks for ConnectionInjection {
                 started_at_ns: call.request_started_at_ns,
                 completed_at_ns: call.received_at_ns,
                 first_usage_at_ns: call.usage_facts.first_usage_at_ns,
+                context_window_tokens: crate::mitm::effective_window_of(
+                    capture,
+                    &String::from_utf8_lossy(&call.model),
+                ),
             },
             ah_llm_usage::UsageSource::RemoteProxy,
         );
-        sink.emit(super::usage_feed::usage_item(&record, Some(event)));
+        // LRC-AREQ4: a `main` request that completed with usage is the one a
+        // context breakdown describes; its body stays in this process's memory.
+        if let Some(holder) = holder {
+            let user_agent = capture
+                .usage_headers
+                .request
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+                .map_or("", |(_, value)| value.as_str());
+            holder.hold_completed(&crate::context_breakdown::HoldCompleted {
+                session: &record.capture_session_id,
+                record: &event,
+                body: request_body,
+                path: &capture.path,
+                user_agent,
+            });
+        }
+        if let Some(sink) = sink {
+            sink.emit(super::usage_feed::usage_item(&record, Some(event)));
+        }
     }
 }
 
@@ -4139,6 +4228,42 @@ fn usage_limit_body_with_reset(body: &[u8], reset_secs: u64, delay_secs: u64) ->
 mod tests {
     use super::*;
     use ah_credentials::provider_headers::CredentialInfo;
+
+    /// Decision Q119: each agent's conversation header, matched without
+    /// regard to case; Codex's thread id before its session id; nothing for
+    /// a blank header or an agent that names no conversation.
+    #[test]
+    fn a_request_names_its_agent_conversation() {
+        let headers = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect()
+        };
+        let claude = headers(&[("X-Claude-Code-Session-Id", " conv-a "), ("thread-id", "t")]);
+        assert_eq!(
+            agent_conversation_id(AgentSoftware::Claude, &claude),
+            Some("conv-a")
+        );
+        let codex = headers(&[("session-id", "s"), ("thread-id", "t")]);
+        assert_eq!(
+            agent_conversation_id(AgentSoftware::Codex, &codex),
+            Some("t")
+        );
+        let codex = headers(&[("Session-Id", "s")]);
+        assert_eq!(
+            agent_conversation_id(AgentSoftware::Codex, &codex),
+            Some("s")
+        );
+        let blank = headers(&[("x-claude-code-session-id", "  ")]);
+        assert_eq!(agent_conversation_id(AgentSoftware::Claude, &blank), None);
+        assert_eq!(agent_conversation_id(AgentSoftware::Claude, &codex), None);
+        assert_eq!(
+            agent_conversation_id(AgentSoftware::Opencode, &claude),
+            None,
+            "an agent without a known conversation header names none"
+        );
+    }
 
     /// Decision Q114 against the real decision rule and Claude Code's real
     /// hold limit (328 s) with the default 15-minute threshold: what
@@ -4889,6 +5014,7 @@ mod tests {
             coordinator: SwitchCoordinator::default(),
             traffic: Default::default(),
             usage: std::sync::OnceLock::new(),
+            context: std::sync::OnceLock::new(),
         });
         let credential = |name: &str, account_id: &str| {
             let mut credential = UpstreamCredential::new(
@@ -5298,6 +5424,7 @@ mod tests {
             coordinator: super::super::switch_coordinator::SwitchCoordinator::default(),
             traffic: Default::default(),
             usage: std::sync::OnceLock::new(),
+            context: std::sync::OnceLock::new(),
         };
         (session, accounts)
     }

@@ -22,7 +22,7 @@ use ah_agents::terminal_interceptor::{AccessPointHandler, intercept_terminal_cre
 use ah_config_types::fleetctl::FleetFollowers;
 use ah_connectivity::control_messages::{
     ControlMessage, FeaturesReannounceRequest, FeaturesReannounceResponse, Hello, HelloAck,
-    OpenTunnel,
+    HelloRefusal, OpenTunnel,
 };
 use ah_connectivity::install_default_crypto_provider;
 use ah_core::task_manager::SessionEvent;
@@ -66,6 +66,7 @@ use tokio_stream::StreamExt;
 use tokio_util::codec::{FramedRead, FramedWrite, LinesCodec};
 use tracing::{debug, error, info, warn};
 
+use crate::agent::access_point_session_ids::AdapterSessionIds;
 use crate::agent::workspace::WorkspaceCleanupArgs;
 use crate::sandbox::prepare_workspace_with_fallback;
 use crate::tui::FsSnapshotsType;
@@ -82,6 +83,11 @@ struct AgentProcess {
 
     /// Shared agent process (handles stdin/stdout, session tracking, etc.)
     shared_process: Arc<SharedAgentProcess>,
+
+    /// The client-facing id of each session this adapter serves, mapped to
+    /// the adapter's own id, both ways (`specs/ACP.md` § "Session ids").
+    /// A `std` lock: it is never held across an `.await`.
+    session_ids: std::sync::Mutex<AdapterSessionIds>,
 }
 
 impl AgentProcess {
@@ -90,7 +96,50 @@ impl AgentProcess {
         Self {
             agent,
             shared_process,
+            session_ids: std::sync::Mutex::new(AdapterSessionIds::default()),
         }
+    }
+
+    /// The adapter's session ids, recovered when a holder panicked: the map
+    /// is consistent after each of its own methods returns.
+    fn session_ids(&self) -> std::sync::MutexGuard<'_, AdapterSessionIds> {
+        self.session_ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Expect the adapter's answer to the `session/new` forwarded with
+    /// `request_id`, for the client-facing session `client_id`: the router
+    /// learns the adapter's id from it ([`Self::learn_session_id`]).
+    fn expect_session_new(&self, request_id: &str, client_id: &str) {
+        self.session_ids().expect_session_new(request_id, client_id);
+    }
+
+    /// Record the adapter's own session id from `line`, when it answers a
+    /// `session/new` this adapter expects. Runs in the adapter's message
+    /// router before the next line is read, so a notification sent right
+    /// after the answer is routed to its session.
+    fn learn_session_id(&self, line: &str) {
+        let Ok(response) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        if let Some((client_id, adapter_id)) =
+            self.session_ids().record_session_new_response(&response)
+        {
+            if client_id != adapter_id {
+                info!(
+                    prefix = %self.agent.prefix,
+                    session_id = %client_id,
+                    adapter_session_id = %adapter_id,
+                    "the adapter chose its own session id; translating between the two"
+                );
+            }
+        }
+    }
+
+    /// The client-facing session id of the adapter's id or client-facing id
+    /// `session_id`: the adapter's messages carry its own, and a response
+    /// routed by its request id carries the client-facing one.
+    fn client_session_id(&self, session_id: &str) -> String {
+        self.session_ids().to_client(session_id).unwrap_or(session_id).to_string()
     }
 
     /// Register a pending request that expects a response
@@ -133,6 +182,7 @@ impl AgentProcess {
 
     async fn remove_session(&self, session_id: &str) {
         self.shared_process.remove_session(session_id).await;
+        self.session_ids().forget(session_id);
     }
 
     #[allow(dead_code)]
@@ -319,6 +369,9 @@ impl MessageRoutingContext for AccessPointRoutingContext {
     }
 
     async fn try_complete_pending_request(&self, response_id: &Value, line: String) -> bool {
+        // A `session/new` answer names the adapter's own session id; record it
+        // before the router reads the adapter's next line.
+        self.agent_process.learn_session_id(&line);
         self.agent_process.try_complete_pending_request(response_id, line).await
     }
 
@@ -327,35 +380,29 @@ impl MessageRoutingContext for AccessPointRoutingContext {
     }
 
     async fn route_to_session(&self, session_id: &str, line: String) -> Result<()> {
-        // Look up session in registry
-        // First try with the sessionId as-is
-        let mut session_entry = self.session_registry.get(session_id).await;
-
-        // If not found, the agent might be using its original sessionId
-        // Search ONLY this agent's sessions for one with matching agent_session_id
-        if session_entry.is_none() {
-            let active_sessions = self.agent_process.shared_process.active_sessions.read().await;
-            for our_session_id in active_sessions.iter() {
-                if let Some(potential_session) = self.session_registry.get(our_session_id).await {
-                    if let Some(ref agent_sid) = potential_session.get_agent_session_id().await {
-                        if *agent_sid == session_id {
-                            session_entry = Some(potential_session);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        let session_entry = match session_entry {
-            Some(entry) => entry,
-            None => {
-                anyhow::bail!("Session not found: {}", session_id);
-            }
+        // The adapter's messages carry its own session id, which may differ
+        // from the client-facing one the registry is keyed by
+        // (`specs/ACP.md` § "Session ids"). Only this adapter's map is
+        // consulted to translate it.
+        let session_id = self.agent_process.client_session_id(session_id);
+        let session_id = session_id.as_str();
+        // The registry holds every adapter's sessions. A session another
+        // adapter serves (another agent, or another account) is unknown to
+        // this one: an adapter that names its id, by accident or not, must
+        // not reach that session's client.
+        let Some(session_entry) = self
+            .session_registry
+            .get(session_id)
+            .await
+            .filter(|entry| Arc::ptr_eq(&entry.agent_process, &self.agent_process))
+        else {
+            anyhow::bail!("Session not found: {}", session_id);
         };
 
         // Parse message for access_point-specific processing
-        let val: Value = serde_json::from_str(&line).context("parse message for processing")?;
+        let mut val: Value = serde_json::from_str(&line).context("parse message for processing")?;
+        // Present the session to the client under the id the client knows.
+        let session_id_rewritten = self.agent_process.session_ids().rewrite_to_client(&mut val);
 
         // Track state changes based on message content
         let method = val.get("method").and_then(|m| m.as_str()).map(|s| s.to_string());
@@ -451,7 +498,7 @@ impl MessageRoutingContext for AccessPointRoutingContext {
 
         // Handle bidirectional request ID rewriting and sessionId rewriting using MessageRewriter
         let mut broadcast_line = line.clone();
-        let mut needs_serialization = terminal_create_rewritten;
+        let mut needs_serialization = terminal_create_rewritten || session_id_rewritten;
 
         // Use MessageRewriter to handle agent->client message rewriting
         // This handles both sessionId rewriting and request ID translation
@@ -782,12 +829,6 @@ impl SessionEntry {
 
     async fn get_state(&self) -> SessionState {
         self.entry.state().await
-    }
-
-    /// Check if the agent is using a different sessionId than ours
-    /// Returns the agent's session ID if it differs from our session ID
-    async fn get_agent_session_id(&self) -> Option<String> {
-        self.entry.get_agent_session_id().await
     }
 
     async fn set_state(&self, new_state: SessionState) -> Result<()> {
@@ -4194,36 +4235,60 @@ fn parse_executor_spiffe_id(spiffe_id: &str) -> Result<(String, String)> {
 }
 
 /// How long the access point waits for an executor to acknowledge receipt of a
-/// `HelloAck` that refused its identity.
+/// `HelloAck` that refused its `Hello`.
 ///
-/// Refusing an identity is the one control message whose *delivery* matters: it
-/// is the executor's only signal to re-run the §2.4.2 mint rather than retry
-/// forever with material the server will never accept again. `finish()` only
-/// queues the FIN, so dropping the `quinn::Connection` on the very next line —
-/// which is what returning an error from `handle_executor_connection` does —
-/// can close the connection before the refusal is on the wire, downgrading a
-/// precise "your identity is not active" into a generic transport error. The
-/// bound is short because a peer that is not reading is not going to recover
-/// from this connection anyway.
-const SVID_REFUSAL_ACK_TIMEOUT: Duration = Duration::from_secs(2);
+/// A refusing `HelloAck` is a control message whose *delivery* matters: the
+/// SVID refusal is the executor's only signal to re-run the §2.4.2 mint rather
+/// than retry forever with material the server will never accept again, and
+/// every other refusal's message is what the executor reports. `finish()` only
+/// queues the FIN, and closing the connection (which [`refuse_hello`] does
+/// next) abandons whatever is still unsent, so the refusal could be lost and
+/// the precise answer downgraded to a bare close. The bound is short because a
+/// peer that is not reading is not going to recover from this connection
+/// anyway.
+const HELLO_REFUSAL_ACK_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Send the shared [`HELLO_ACK_SVID_NOT_ACTIVE`] refusal and give it a bounded
-/// chance to reach the executor before the caller drops the connection.
+/// Refuse an executor's `Hello` (`specs/Executor-Enrollment.md` §4.2.1).
 ///
-/// [`HELLO_ACK_SVID_NOT_ACTIVE`]: ah_connectivity::control_messages::HELLO_ACK_SVID_NOT_ACTIVE
-async fn deliver_svid_refusal(send: &mut quinn::SendStream, org_id: &str) {
-    let nack = HelloAck {
+/// When `nack` is given (a stream to answer on and the refusing `HelloAck`),
+/// it is sent first and given a bounded chance ([`HELLO_REFUSAL_ACK_TIMEOUT`])
+/// to be acknowledged by the executor. Then the connection is closed with the
+/// refusal's application close code and fixed reason
+/// ([`HelloRefusal::close_code`], [`HelloRefusal::close_reason`]), so the
+/// executor sees *which* refusal it met even when it never reads the
+/// `HelloAck`. Before this, a refused connection was simply dropped, which
+/// closes it with code 0 and no reason whatever the cause.
+///
+/// Closing explicitly, rather than relying on the drop when the handler
+/// returns, also ends the connection at once: a clone held elsewhere would
+/// otherwise keep it open.
+async fn refuse_hello(
+    connection: &quinn::Connection,
+    refusal: HelloRefusal,
+    nack: Option<(&mut quinn::SendStream, HelloAck)>,
+) {
+    if let Some((send, nack)) = nack {
+        if send_control_message(send, &ControlMessage::HelloAck(nack)).await.is_ok() {
+            // `stopped()` resolves once the peer has acknowledged every byte of
+            // the finished stream (or stopped it); either way the refusal has
+            // been seen.
+            let _ = tokio::time::timeout(HELLO_REFUSAL_ACK_TIMEOUT, send.stopped()).await;
+        }
+    }
+    connection.close(
+        quinn::VarInt::from_u32(refusal.close_code()),
+        refusal.close_reason().as_bytes(),
+    );
+}
+
+/// A refusing `HelloAck` for `org_id`, carrying `message`.
+fn refusing_hello_ack(org_id: &str, message: String) -> HelloAck {
+    HelloAck {
         org_id: org_id.to_string(),
         authorized: false,
-        message: Some(ah_connectivity::control_messages::HELLO_ACK_SVID_NOT_ACTIVE.to_string()),
+        message: Some(message),
         authorized_at: Utc::now(),
-    };
-    if send_control_message(send, &ControlMessage::HelloAck(nack)).await.is_err() {
-        return;
     }
-    // `stopped()` resolves once the peer has acknowledged every byte of the
-    // finished stream (or stopped it); either way the refusal has been seen.
-    let _ = tokio::time::timeout(SVID_REFUSAL_ACK_TIMEOUT, send.stopped()).await;
 }
 
 /// What the issuance store says about the SVID a connection presented.
@@ -4346,9 +4411,12 @@ pub async fn recheck_live_identity(
 /// every stream on it at once: a delivery task still holding the connection
 /// (a long-running `ExecuteAgent`) would otherwise keep it open.
 pub fn close_for_inactive_svid(connection: &quinn::Connection) {
+    // The same code and reason a `Hello` presenting an inactive SVID is
+    // refused with, so both say the same thing about the identity.
+    let refusal = HelloRefusal::SvidNotActive;
     connection.close(
-        quinn::VarInt::from_u32(ah_connectivity::control_messages::SVID_NOT_ACTIVE_CLOSE_CODE),
-        ah_connectivity::control_messages::HELLO_ACK_SVID_NOT_ACTIVE.as_bytes(),
+        quinn::VarInt::from_u32(refusal.close_code()),
+        refusal.close_reason().as_bytes(),
     );
 }
 
@@ -4742,18 +4810,48 @@ pub async fn handle_executor_connection(
     let expected_tenant_id = expected_tenant_id.as_str();
     let remote_addr = connection.remote_address();
 
+    // Every refusal below closes the connection with its own application
+    // close code and fixed reason (`refuse_hello`; Executor-Enrollment
+    // §4.2.1), after delivering the refusing `HelloAck` where there is one.
+
     // Accept the first bidirectional stream (control stream)
-    let (mut send, mut recv) = connection.accept_bi().await.context("accept control stream")?;
+    let (mut send, mut recv) = match connection.accept_bi().await {
+        Ok(streams) => streams,
+        Err(err) => {
+            // In practice the connection is already lost, and closing it is a
+            // no-op; done anyway so that no refusal path leaves it to a drop.
+            refuse_hello(&connection, HelloRefusal::NoControlStream, None).await;
+            return Err(err).context("accept control stream");
+        }
+    };
 
     // Read the Hello message from the executor
-    let hello = read_control_message(&mut recv).await.context("read Hello message")?;
+    let hello = match read_control_message(&mut recv).await {
+        Ok(message) => message,
+        Err(err) => {
+            warn!(
+                remote = %remote_addr,
+                error = %format!("{err:#}"),
+                refusal = HelloRefusal::Unreadable.name(),
+                "rejecting executor connection: its first control message is unreadable"
+            );
+            refuse_hello(&connection, HelloRefusal::Unreadable, None).await;
+            return Err(err).context("read Hello message");
+        }
+    };
 
     // Validate that we received a Hello message
     let hello_data = match hello {
         ControlMessage::Hello(h) => h,
         other => {
             let err_msg = format!("expected Hello, got {:?}", std::mem::discriminant(&other));
-            warn!(remote = %remote_addr, error = %err_msg, "invalid enrollment message");
+            warn!(
+                remote = %remote_addr,
+                error = %err_msg,
+                refusal = HelloRefusal::NotHello.name(),
+                "invalid enrollment message"
+            );
+            refuse_hello(&connection, HelloRefusal::NotHello, None).await;
             bail!("{}", err_msg);
         }
     };
@@ -4777,6 +4875,7 @@ pub async fn handle_executor_connection(
                 error = %format!("{err:#}"),
                 "rejecting executor connection: could not establish identity from verified peer SVID cert"
             );
+            refuse_hello(&connection, HelloRefusal::IdentityUnreadable, None).await;
             bail!("executor SVID identity required: {err:#}");
         }
     };
@@ -4790,16 +4889,21 @@ pub async fn handle_executor_connection(
             "rejecting executor connection: Hello.executor_id does not match verified SVID identity (impersonation attempt)"
         );
         // Mirror the existing rejection shape so the executor sees a NACK.
-        let nack = HelloAck {
-            org_id: hello_data.authz_context.org_id.clone(),
-            authorized: false,
-            message: Some(format!(
+        // Both ids are the executor's own: the one it claimed and the one its
+        // own certificate names.
+        let nack = refusing_hello_ack(
+            &hello_data.authz_context.org_id,
+            format!(
                 "executor_id '{}' does not match verified SVID identity '{}'",
                 hello_data.executor_id, cert_identity.vm_id
-            )),
-            authorized_at: Utc::now(),
-        };
-        let _ = send_control_message(&mut send, &ControlMessage::HelloAck(nack)).await;
+            ),
+        );
+        refuse_hello(
+            &connection,
+            HelloRefusal::Impersonation,
+            Some((&mut send, nack)),
+        )
+        .await;
         bail!(
             "executor impersonation rejected: Hello.executor_id '{}' != SVID vm_id '{}'",
             hello_data.executor_id,
@@ -4822,7 +4926,16 @@ pub async fn handle_executor_connection(
                     error = %err,
                     "rejecting executor connection: SVID is not active in the issuance store"
                 );
-                deliver_svid_refusal(&mut send, &hello_data.authz_context.org_id).await;
+                let nack = refusing_hello_ack(
+                    &hello_data.authz_context.org_id,
+                    ah_connectivity::control_messages::HELLO_ACK_SVID_NOT_ACTIVE.to_string(),
+                );
+                refuse_hello(
+                    &connection,
+                    HelloRefusal::SvidNotActive,
+                    Some((&mut send, nack)),
+                )
+                .await;
                 return Err(err);
             }
         };
@@ -4838,14 +4951,18 @@ pub async fn handle_executor_connection(
             error = %err,
             "tenant validation failed"
         );
-        // Send rejection via HelloAck
-        let nack = HelloAck {
-            org_id: hello_data.authz_context.org_id.clone(),
-            authorized: false,
-            message: Some(format!("tenant validation failed: {}", err)),
-            authorized_at: Utc::now(),
-        };
-        send_control_message(&mut send, &ControlMessage::HelloAck(nack)).await?;
+        // Send rejection via HelloAck. The message names the organization
+        // the executor claimed and the one its own SVID authorizes.
+        let nack = refusing_hello_ack(
+            &hello_data.authz_context.org_id,
+            format!("tenant validation failed: {}", err),
+        );
+        refuse_hello(
+            &connection,
+            HelloRefusal::TenantMismatch,
+            Some((&mut send, nack)),
+        )
+        .await;
         bail!("tenant validation failed: {}", err);
     }
 
@@ -4942,15 +5059,16 @@ pub async fn handle_executor_connection(
                     Some((db.clone(), node_id, claim.epoch))
                 }
                 Ok(claim) => {
-                    let nack = HelloAck {
-                        org_id: authoritative_tenant_id.clone(),
-                        authorized: false,
-                        message: Some(
-                            "executor connection is owned by another gateway".to_string(),
-                        ),
-                        authorized_at: Utc::now(),
-                    };
-                    let _ = send_control_message(&mut send, &ControlMessage::HelloAck(nack)).await;
+                    let nack = refusing_hello_ack(
+                        &authoritative_tenant_id,
+                        "executor connection is owned by another gateway".to_string(),
+                    );
+                    refuse_hello(
+                        &connection,
+                        HelloRefusal::GatewayClaimHeld,
+                        Some((&mut send, nack)),
+                    )
+                    .await;
                     bail!(
                         "executor gateway ownership is held by {:?} at epoch {}",
                         claim.owner_node,
@@ -4958,13 +5076,16 @@ pub async fn handle_executor_connection(
                     );
                 }
                 Err(err) => {
-                    let nack = HelloAck {
-                        org_id: authoritative_tenant_id.clone(),
-                        authorized: false,
-                        message: Some("executor gateway ownership is unavailable".to_string()),
-                        authorized_at: Utc::now(),
-                    };
-                    let _ = send_control_message(&mut send, &ControlMessage::HelloAck(nack)).await;
+                    let nack = refusing_hello_ack(
+                        &authoritative_tenant_id,
+                        "executor gateway ownership is unavailable".to_string(),
+                    );
+                    refuse_hello(
+                        &connection,
+                        HelloRefusal::GatewayClaimUnavailable,
+                        Some((&mut send, nack)),
+                    )
+                    .await;
                     return Err(err).context("claim durable executor-gateway ownership");
                 }
             }
@@ -6297,12 +6418,15 @@ async fn create_new_session(
         }
     }
 
-    // Generate a unique session ID to prevent collisions with pooled agents
-    // Some agents (like mock-agent with fixed scenarios) may return the same sessionId,
-    // so we inject a unique one via meta. The agent should use this sessionId for routing.
+    // The client-facing session id: unique across every pooled adapter, which
+    // the adapter's own ids need not be (`mock-agent` with a fixed scenario
+    // returns the same one every time).
     let generated_session_id = uuid::Uuid::new_v4().to_string();
 
-    // Inject sessionId into session/new _meta field (required by multi-session agents)
+    // Offer the adapter that id in `_meta.sessionId`. An adapter may adopt it
+    // (`mock-agent` does) or choose its own, as ACP lets it
+    // (`claude-agent-acp` does); either way the access point maps the
+    // adapter's id to this one (`specs/ACP.md` § "Session ids").
     // Note: The schema uses "_meta" as the JSON field name (serde rename from "meta")
     if let Some(params_obj) = session_msg.get_mut("params").and_then(|v| v.as_object_mut()) {
         // Add _meta with sessionId if not present
@@ -6349,15 +6473,15 @@ async fn create_new_session(
     // IMPORTANT: Register the session entry BEFORE sending session/new to the agent.
     // The agent may send notifications (historical updates) during new_session processing,
     // so the session must be registered before those notifications arrive.
-    // We set agent_session_id to None initially; it will typically remain None since
-    // we inject our sessionId into the request meta and the agent should use it.
+    // The adapter's own session id is not known until it answers; the
+    // adapter's map (`AgentProcess::session_ids`), not the entry, holds it.
     let session_entry = SessionEntry::new(
         new_session_id.clone(),
         agent_process.clone(),
         chosen_agent.clone(),
         workspace_dir.clone(),
         workspace_cleanup.take(),
-        None, // agent_session_id - will be None since we inject sessionId via meta
+        None, // the adapter's id lives in the adapter's map
     );
 
     registry.insert(new_session_id.clone(), session_entry).await;
@@ -6378,6 +6502,8 @@ async fn create_new_session(
     // This prevents collisions when multiple connections send requests with the same ID
     let internal_request_id =
         agent_process.register_pending_request(session_id.clone(), response_tx).await;
+    // The router learns the adapter's own id from this request's answer.
+    agent_process.expect_session_new(&internal_request_id, &new_session_id);
 
     debug!(
         session_id = %new_session_id,
@@ -6448,7 +6574,8 @@ async fn create_new_session(
 
     // Apply model prefix rewriting and workspace metadata to the response
     if let Some(result) = response_val.get_mut("result") {
-        // Ensure the sessionId in the response matches what we're using
+        // The client knows the session by the access point's id, whatever
+        // id the adapter chose.
         if let Some(obj) = result.as_object_mut() {
             obj.insert("sessionId".to_string(), json!(new_session_id));
         }
@@ -6478,49 +6605,8 @@ async fn create_new_session(
     }
 
     // Bridge client messages to agent
-    let client_to_agent = async {
-        let agent_process = session_entry.agent_process.clone();
-        let session_entry = session_entry.clone();
-        let session_id_for_routing = new_session_id.clone();
-        let mut reader = client_reader;
-        while let Some(line) = reader.next().await {
-            let line = line?;
-            session_entry.update_activity().await;
-
-            // Parse message and handle bidirectional request ID rewriting using MessageRewriter
-            let mut rewritten_line = line.clone();
-            if let Ok(mut val) = serde_json::from_str::<Value>(&line) {
-                let rewriter_arc = session_entry.entry.rewriter();
-                let mut rewriter = rewriter_arc.lock().await;
-
-                // Check if this is a client request that needs ID rewriting
-                if let Some(uuid) = rewriter.rewrite_client_request(&mut val) {
-                    // Also register in agent process for response routing (responses may not have sessionId)
-                    agent_process
-                        .register_request_session(uuid, session_id_for_routing.clone())
-                        .await;
-                    rewritten_line = serde_json::to_string(&val).unwrap_or(line.clone());
-                } else if val.get("id").is_some() && val.get("method").is_none() {
-                    // This is a RESPONSE from client to agent (e.g., permission response)
-                    // Restore original request ID that the agent sent
-                    if let Some(response_id) = val.get("id") {
-                        let original_id = rewriter.try_restore_request_id(response_id);
-                        if original_id != *response_id {
-                            // ID was a UUID that we generated for agent's request, restore it
-                            if let Some(obj) = val.as_object_mut() {
-                                obj.insert("id".to_string(), original_id);
-                                rewritten_line =
-                                    serde_json::to_string(&val).unwrap_or(line.clone());
-                            }
-                        }
-                    }
-                }
-            }
-
-            agent_process.send_message(rewritten_line).await?;
-        }
-        Result::<(), anyhow::Error>::Ok(())
-    };
+    let client_to_agent =
+        forward_client_messages(client_reader, session_entry.clone(), new_session_id.clone());
 
     // Bridge agent messages to client
     let agent_to_client = async {
@@ -6533,6 +6619,61 @@ async fn create_new_session(
 
     let _ = try_join(client_to_agent, agent_to_client).await;
     debug!(session_id = %new_session_id, "client disconnected from session");
+    Ok(())
+}
+
+/// Forward a client's messages on the session `session_id` to its adapter
+/// until the client disconnects.
+///
+/// Each message is rewritten for the shared adapter: a request's id becomes an
+/// internal one (registered so its answer routes back to this session), an
+/// answer to an adapter's request gets back the id the adapter sent, and a
+/// `params.sessionId` names the adapter's own id of the session
+/// (`specs/ACP.md` § "Session ids") — on `session/prompt`, `session/cancel`,
+/// `session/set_mode`, `session/set_model`, `session/set_config_option` and
+/// any other session-scoped method, whichever the client sends.
+async fn forward_client_messages(
+    mut reader: FramedRead<ReadHalf<BoxedIpcStream>, LinesCodec>,
+    session_entry: Arc<SessionEntry>,
+    session_id: String,
+) -> Result<()> {
+    let agent_process = session_entry.agent_process.clone();
+    while let Some(line) = reader.next().await {
+        let line = line?;
+        session_entry.update_activity().await;
+
+        let mut rewritten_line = line.clone();
+        if let Ok(mut val) = serde_json::from_str::<Value>(&line) {
+            let mut changed = agent_process.session_ids().rewrite_to_adapter(&mut val);
+
+            let rewriter_arc = session_entry.entry.rewriter();
+            let mut rewriter = rewriter_arc.lock().await;
+            // Check if this is a client request that needs ID rewriting
+            if let Some(uuid) = rewriter.rewrite_client_request(&mut val) {
+                // Also register in agent process for response routing (responses may not have sessionId)
+                agent_process.register_request_session(uuid, session_id.clone()).await;
+                changed = true;
+            } else if val.get("method").is_none() {
+                // This is a RESPONSE from client to agent (e.g., permission response)
+                // Restore original request ID that the agent sent
+                if let Some(response_id) = val.get("id") {
+                    let original_id = rewriter.try_restore_request_id(response_id);
+                    if original_id != *response_id {
+                        // ID was a UUID that we generated for agent's request, restore it
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.insert("id".to_string(), original_id);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if changed {
+                rewritten_line = serde_json::to_string(&val).unwrap_or(line);
+            }
+        }
+
+        agent_process.send_message(rewritten_line).await?;
+    }
     Ok(())
 }
 
@@ -6630,49 +6771,11 @@ async fn join_existing_session(
     let mut agent_rx = session_entry.agent_broadcast.subscribe();
 
     // Bridge client messages to agent
-    let client_to_agent = async {
-        let agent_process = session_entry.agent_process.clone();
-        let session_entry = session_entry.clone();
-        let session_id_for_routing = target_session_id.to_string();
-        let mut reader = client_reader;
-        while let Some(line) = reader.next().await {
-            let line = line?;
-            session_entry.update_activity().await;
-
-            // Parse message and handle bidirectional request ID rewriting using MessageRewriter
-            let mut rewritten_line = line.clone();
-            if let Ok(mut val) = serde_json::from_str::<Value>(&line) {
-                let rewriter_arc = session_entry.entry.rewriter();
-                let mut rewriter = rewriter_arc.lock().await;
-
-                // Check if this is a client request that needs ID rewriting
-                if let Some(uuid) = rewriter.rewrite_client_request(&mut val) {
-                    // Also register in agent process for response routing (responses may not have sessionId)
-                    agent_process
-                        .register_request_session(uuid, session_id_for_routing.clone())
-                        .await;
-                    rewritten_line = serde_json::to_string(&val).unwrap_or(line.clone());
-                } else if val.get("id").is_some() && val.get("method").is_none() {
-                    // This is a RESPONSE from client to agent (e.g., permission response)
-                    // Restore original request ID that the agent sent
-                    if let Some(response_id) = val.get("id") {
-                        let original_id = rewriter.try_restore_request_id(response_id);
-                        if original_id != *response_id {
-                            // ID was a UUID that we generated for agent's request, restore it
-                            if let Some(obj) = val.as_object_mut() {
-                                obj.insert("id".to_string(), original_id);
-                                rewritten_line =
-                                    serde_json::to_string(&val).unwrap_or(line.clone());
-                            }
-                        }
-                    }
-                }
-            }
-
-            agent_process.send_message(rewritten_line).await?;
-        }
-        Result::<(), anyhow::Error>::Ok(())
-    };
+    let client_to_agent = forward_client_messages(
+        client_reader,
+        session_entry.clone(),
+        target_session_id.to_string(),
+    );
 
     // Bridge agent messages to client (will terminate when session ends)
     let agent_to_client = async {

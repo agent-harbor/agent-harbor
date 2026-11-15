@@ -1,0 +1,65 @@
+#+TITLE: A remote proxy host serves no selection strategies, so a launch choice of highest-limit or round-robin never reaches it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-12
+  :observed_in: agent-harbor @ 067db468b01
+  :area: crates/llm-api-proxy/src/remote, crates/ah-cli/src/agent/start.rs
+  :END:
+
+* Observed
+
+  The account picker offers =balanced=, =highest-limit= and =round-robin= as
+  its Auto entries, and a launch that chose one carries
+  =--accounts-strategy NAME= (=agents[].settings.accountsStrategy= over REST).
+  On a launch through a remote LLM proxy the account is chosen on the proxy
+  host, and nothing carries the strategy there:
+
+  - the capture-session request has no =selection_strategy= field and the
+    proxy's =remote/selection.rs= has only the scored selection (=balanced=);
+  - =ah agent start= applies =--accounts-strategy= to the device-side
+    selection only (=start.rs=, the =accounts.toml= override), which a
+    remote-mode launch does not run;
+  - the proxy host advertises no =selection_strategies= capability and has no
+    =remote_proxy_unknown_strategy= refusal.
+
+  So a remote-mode launch that picks =highest-limit= or =round-robin= cannot be
+  served: =ah agent start= refuses it before it opens a capture session
+  (=remote_proxy_unknown_strategy=, naming =balanced= as the only strategy
+  served), where it would otherwise run on the scored selection's account. The
+  picker still lists the two entries, because the REST server cannot know that a
+  launch goes through a proxy host that serves none.
+
+* Expected
+
+  Remote-LLM-Proxy-Account-Selection.md § Selection strategies, ASTR-AREQ1,
+  "How a strategy name travels": the capture-session request carries the
+  optional =selection_strategy= (absent or =auto= means =balanced=), a host that
+  serves strategies advertises =selection_strategies= with the names, a name it
+  does not serve is =400= =remote_proxy_unknown_strategy= listing the names it
+  serves, and a strategy replaces only the ordering of step 4.
+
+* Evidence
+
+  - =grep -rn selection_strategy crates/llm-api-proxy/src= finds nothing.
+  - =a_strategy_the_proxy_host_does_not_serve_is_refused= (=remote_llm_proxy.rs=)
+    covers the refusal.
+  - M13's e2e (=e2e_remote_proxy_launch_account_choice=) covers the named
+    account and the default strategy through the proxy; there is no test of a
+    named strategy through it because none can pass yet.
+
+* Suggested direction
+
+  Implement the three strategies in =remote/selection.rs= beside the scored
+  one (the ordering of step 4 only), add the field and the capability, and have
+  a remote-mode launch send =--accounts-strategy=. Then the picker's
+  =strategies= list on a hub whose launches go through a proxy host should name
+  only what that host serves, and the device's refusal goes.
+
+* Related
+
+  - milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org (M13, M7:
+    the switch endpoint's =strategy= has the same =400= for a strategy the host
+    does not serve)
+  - specs/Remote-LLM-Proxy-Account-Selection.md ASTR-AREQ1

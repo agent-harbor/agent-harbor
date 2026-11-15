@@ -3299,7 +3299,10 @@ pub struct SessionActivity {
     /// Last three public events, oldest first, for initial activity rendering.
     #[serde(default)]
     pub recent_events: Vec<serde_json::Value>,
-    /// Provider or execution error for a failed session.
+    /// Provider or execution error for a `failed` session, or the first error
+    /// an `interrupted` session's execution recorded, such as
+    /// `agent exited with status N` for an agent that crashed (exited with a
+    /// non-zero code nobody's stop explains). Absent for every other status.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_reason: Option<String>,
     /// The `outcome:` the session's own report states — `done`, `partial`,
@@ -5266,6 +5269,17 @@ pub struct SessionLlmUsageEvent {
     #[serde(default, skip_serializing_if = "is_zero_ms")]
     #[ssz(skip_serializing, skip_deserializing)]
     pub first_usage_at_ms: u64,
+    /// The context window the request ran with, in tokens, as the component
+    /// that held the request decided (`specs/LLM-Request-Capture.md`
+    /// LRC-AREQ1, "The effective context window"); `None` when it did not say.
+    ///
+    /// **JSON only.** This variant's SSZ layout is frozen (`specs/Session-Events.md`
+    /// § Wire compatibility of the SSZ union, rule 2), so the field is left
+    /// out of the SSZ encoding and decodes as `None` there. Its JSON form is an
+    /// optional key, which a reader of an older build ignores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ssz(skip_serializing, skip_deserializing)]
+    pub context_window_tokens: Option<u64>,
 }
 
 /// Whether a millisecond time is unknown (0), for `skip_serializing_if`.
@@ -5300,6 +5314,7 @@ impl From<&ah_domain_types::LlmUsageRecord> for SessionLlmUsageEvent {
             completed_at_ms: record.completed_at_ms,
             timestamp: record.completed_at_ms / 1000,
             first_usage_at_ms: record.first_usage_at_ms,
+            context_window_tokens: record.context_window_tokens,
         }
     }
 }
@@ -5324,6 +5339,7 @@ impl From<&SessionLlmUsageEvent> for ah_domain_types::LlmUsageRecord {
             started_at_ms: event.started_at_ms,
             completed_at_ms: event.completed_at_ms,
             first_usage_at_ms: event.first_usage_at_ms,
+            context_window_tokens: event.context_window_tokens,
         }
     }
 }
@@ -6427,6 +6443,45 @@ pub struct SessionProxyRateLimitAbsorbedEvent {
     pub timestamp: u64,
 }
 
+/// Spend circuit-breaker: a limit of the session's hierarchy reached its soft
+/// threshold for the first time in its window
+/// (`specs/Spend-Circuit-Breakers.md` §"Boundary 1", item 3). Emitted once per
+/// crossing.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionSpendWarningEvent {
+    /// The scope the limit belongs to: `branch`, `campaign`, `role:<id>`,
+    /// `department:<id>` or `org`. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub scope: Vec<u8>,
+    /// The window: `per_branch`, `per_campaign`, `daily`, `weekly` or `monthly`.
+    /// UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub window: Vec<u8>,
+    /// The unit that crossed: `usd` or `tokens`. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub unit: Vec<u8>,
+    /// The cap: microdollars for `usd`, tokens for `tokens`.
+    pub limit: u64,
+    /// The spend in the window, in the same unit.
+    pub spent: u64,
+    /// The soft threshold that was crossed, 0-100.
+    pub soft_warn_percent: u8,
+    /// Unix timestamp.
+    pub timestamp: u64,
+}
+
 /// Objective event: the long-horizon loop driver respawned a fresh dispatcher
 /// session to continue a campaign that would otherwise have ended (the "outer
 /// restart loop", see `specs/Long-Horizon-Task-Execution.md`).
@@ -7110,6 +7165,62 @@ pub struct SessionGitCommitPatchIdEvent {
     pub timestamp: u64,
 }
 
+/// Badge attribution: the private digest of the message of a commit that a
+/// [`SessionGitCommitAttributedEvent`] attributed, carried by
+/// [`SessionEvent::SessionGitCommitMessageDigest`].
+///
+/// Emitted right after the commit event it refines (and after its
+/// [`SessionGitCommitPatchIdEvent`], when the commit has one), for every
+/// commit whose message is not empty. The per-user ledger uses it to count
+/// once a commit it cannot match by patch id — one recorded before patch ids
+/// existed, a merge, an empty commit — when another form of the same commit
+/// carrying the same message was recorded close in time
+/// (`specs/Public-Telemetry-Badges.md` § "Commit & PR Deduplication
+/// Ledger"). The message itself never leaves the executor; the digest is
+/// private like the fingerprints, because a short or common message can be
+/// confirmed by hashing a guess. A reader that does not know this event
+/// still counts the commit, without that deduplication.
+//
+// A variant of its own for the reason `SessionGitCommitPatchIdEvent` is one:
+// the commit event keeps the layout the previous fleet pin decodes
+// (specs/Live-Upgrades.md LU-AREQ7).
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionGitCommitMessageDigestEvent {
+    /// The session of the commit event this refines. UTF-8 encoded.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub session_id: Vec<u8>,
+    /// The commit event's `repo_fingerprint`.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub repo_fingerprint: Vec<u8>,
+    /// The commit event's `commit_sha`.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub commit_sha: Vec<u8>,
+    /// 64 lowercase hex chars:
+    /// `SHA256("ah-badge-msg-v1:" || canonical message)`, where the canonical
+    /// message is the commit's subject and body with line endings, trailing
+    /// whitespace and surrounding blank lines normalized
+    /// (`ah_badge_attribution::identity::canonical_commit_message`).
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub message_digest_sha256: Vec<u8>,
+    /// The commit event's `timestamp`.
+    pub timestamp: u64,
+}
+
 /// Badge attribution: a pull/merge request a session created, updated or
 /// merged through the forge CLI (`gh pr …`, `glab mr …`).
 #[derive(
@@ -7319,6 +7430,9 @@ pub enum SessionEvent {
     /// Objective: the proxy absorbed a 429/529 throttle transparently
     /// (Prevented-Halts source).
     ProxyRateLimitAbsorbed(SessionProxyRateLimitAbsorbedEvent),
+    /// Spend circuit-breaker: a limit reached its soft threshold for the first
+    /// time in its window (`specs/Spend-Circuit-Breakers.md` §"Boundary 1").
+    SpendWarning(SessionSpendWarningEvent),
     /// Objective: the loop driver respawned a fresh dispatcher to continue a
     /// campaign (Prevented-Halts source).
     DispatcherRestarted(SessionDispatcherRestartedEvent),
@@ -7444,6 +7558,12 @@ pub enum SessionEvent {
     /// index is unchanged. See `specs/Interactive-Login-Requests.md`
     /// § Approval requests.
     ApprovalRequired(SessionApprovalRequiredEvent),
+    /// Badge attribution: the private message digest of the commit the
+    /// preceding `SessionGitCommitAttributed` named
+    /// (`specs/Public-Telemetry-Badges.md`). Appended last so every earlier
+    /// SSZ union index is unchanged; a reader that does not know it drops it
+    /// and keeps the commit.
+    SessionGitCommitMessageDigest(SessionGitCommitMessageDigestEvent),
 }
 
 /// See [`SessionEvent::LlmUsageTiming`].
@@ -7631,6 +7751,7 @@ impl SessionEvent {
             SessionEvent::SessionEnded(event) => event.timestamp,
             SessionEvent::ProxyCredentialRotated(event) => event.timestamp,
             SessionEvent::ProxyRateLimitAbsorbed(event) => event.timestamp,
+            SessionEvent::SpendWarning(event) => event.timestamp,
             SessionEvent::DispatcherRestarted(event) => event.timestamp,
             SessionEvent::AntiHaltingResumeConfirmed(event) => event.timestamp,
             SessionEvent::SessionLeadershipMigrated(event) => event.timestamp,
@@ -7659,6 +7780,7 @@ impl SessionEvent {
             SessionEvent::LlmUsage(event) => event.timestamp,
             SessionEvent::AgentSessionReport(event) => event.timestamp / 1000,
             SessionEvent::LlmUsageTiming(event) => event.timestamp,
+            SessionEvent::SessionGitCommitMessageDigest(event) => event.timestamp,
         }
     }
 

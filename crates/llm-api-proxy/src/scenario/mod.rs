@@ -3002,6 +3002,7 @@ fn remote_compaction_response(
         sse_data: None,
         serving_credential_account: None,
         provider_original: None,
+        spend_signals: Vec::new(),
         rate_limit_absorbed: None,
     };
     match (kind, streaming) {
@@ -3051,6 +3052,7 @@ fn remote_compaction_response(
                 sse_data: Some(sse_data),
                 serving_credential_account: None,
                 provider_original: None,
+                spend_signals: Vec::new(),
                 rate_limit_absorbed: None,
             }
         }
@@ -5752,6 +5754,7 @@ impl ScenarioSession {
                     sse_data: None,
                     serving_credential_account: None,
                     provider_original: None,
+                    spend_signals: Vec::new(),
                     rate_limit_absorbed: None,
                 })
             }
@@ -5783,6 +5786,7 @@ impl ScenarioSession {
                     sse_data: None,
                     serving_credential_account: None,
                     provider_original: None,
+                    spend_signals: Vec::new(),
                     rate_limit_absorbed: None,
                 })
             }
@@ -5814,6 +5818,7 @@ impl ScenarioSession {
                     sse_data: None,
                     serving_credential_account: None,
                     provider_original: None,
+                    spend_signals: Vec::new(),
                     rate_limit_absorbed: None,
                 })
             }
@@ -5862,6 +5867,7 @@ impl ScenarioSession {
                     sse_data: None,
                     serving_credential_account: None,
                     provider_original: None,
+                    spend_signals: Vec::new(),
                     rate_limit_absorbed: None,
                 })
             }
@@ -5893,6 +5899,7 @@ impl ScenarioSession {
                     sse_data: None,
                     serving_credential_account: None,
                     provider_original: None,
+                    spend_signals: Vec::new(),
                     rate_limit_absorbed: None,
                 })
             }
@@ -5924,6 +5931,7 @@ impl ScenarioSession {
                     sse_data: None,
                     serving_credential_account: None,
                     provider_original: None,
+                    spend_signals: Vec::new(),
                     rate_limit_absorbed: None,
                 })
             }
@@ -6387,6 +6395,7 @@ impl ScenarioSession {
             sse_data: None,
             serving_credential_account: None,
             provider_original: None,
+            spend_signals: Vec::new(),
             rate_limit_absorbed: None,
         })
     }
@@ -6454,6 +6463,7 @@ impl ScenarioSession {
             sse_data: None,
             serving_credential_account: None,
             provider_original: None,
+            spend_signals: Vec::new(),
             rate_limit_absorbed: None,
         })
     }
@@ -6514,6 +6524,7 @@ impl ScenarioSession {
             sse_data: None,
             serving_credential_account: None,
             provider_original: None,
+            spend_signals: Vec::new(),
             rate_limit_absorbed: None,
         })
     }
@@ -6639,6 +6650,7 @@ impl ScenarioSession {
             sse_data: None,
             serving_credential_account: None,
             provider_original: None,
+            spend_signals: Vec::new(),
             rate_limit_absorbed: None,
         })
     }
@@ -7355,6 +7367,7 @@ impl ScenarioSession {
             sse_data: Some(sse_data),
             serving_credential_account: None,
             provider_original: None,
+            spend_signals: Vec::new(),
             rate_limit_absorbed: None,
         })
     }

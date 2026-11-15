@@ -36,7 +36,9 @@ pub mod experimental_features;
 pub mod extra_capability;
 pub mod fs_snapshots;
 pub mod history_key_storage;
+pub mod launch_account;
 pub mod login_surface;
+pub mod manager_journal;
 pub mod mcp;
 pub mod model_defaults;
 pub mod monitor_bootstrap;
@@ -67,6 +69,7 @@ pub mod telemetry_badge;
 pub mod test_harness;
 pub mod tui_inject;
 pub mod workspace;
+pub mod workspace_starting_point;
 
 // Re-export commonly used types
 pub use agent::{
@@ -94,6 +97,10 @@ pub use executor_features::{
 };
 pub use experimental_features::ExperimentalFeature;
 pub use fs_snapshots::{SnapshotProviderKind, WorkingCopyMode, WorkspacePrepareOutput};
+pub use launch_account::{
+    AccountChoice, AccountChoiceError, AccountStrategy, SETTING_ACCOUNT, SETTING_ACCOUNTS_STRATEGY,
+    UnknownStrategy,
+};
 pub use mcp::{McpServerConfig, McpServerConfigEntry, McpServersConfig, McpTransportType};
 pub use multi_os::*;
 pub use repository::*;

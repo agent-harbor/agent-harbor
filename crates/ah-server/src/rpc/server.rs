@@ -15,12 +15,13 @@ use ah_core::control_plane_wire::{
     DesktopRequestGrantRequest, DesktopRequestGrantResponse, DesktopResponse,
     GetFleetEnrollmentsResponse, GetFleetTargetsResponse, GetInitialTasksResponse,
     GetRemoteSessionsResponse, GetServerConnectionsResponse, LaunchCommandsResponse,
-    LaunchTaskResponse, MintDesktopCapabilityRequest, MintDesktopCapabilityResponse,
-    MintSessionCapabilityRequest, MintSessionCapabilityResponse, MintUiCredentialRequest,
-    MintUiCredentialResponse, OpenSessionSocketTunnelResponse, PrepareSessionResponse,
-    PrepareWorkspaceResponse, QueueWriteWireResponse, ReconcileFleetResponse,
-    RegisterExternalSessionResponse, SaveDraftResponse, SendPromptResponse, SessionRouteResponse,
-    SessionStreamFramePush, SetMcpConfigPathResponse, StopTaskResponse, SubscribeAckResponse,
+    LaunchTaskResponse, MintBrowserSessionRequest, MintBrowserSessionResponse,
+    MintDesktopCapabilityRequest, MintDesktopCapabilityResponse, MintSessionCapabilityRequest,
+    MintSessionCapabilityResponse, MintUiCredentialRequest, MintUiCredentialResponse,
+    OpenSessionSocketTunnelResponse, PrepareSessionResponse, PrepareWorkspaceResponse,
+    QueueWriteWireResponse, ReconcileFleetResponse, RegisterExternalSessionResponse,
+    SaveDraftResponse, SendPromptResponse, SessionRouteResponse, SessionStreamFramePush,
+    SetMcpConfigPathResponse, StopTaskResponse, SubscribeAckResponse,
     SubscribeSessionEventsRequest, SubscribeSessionEventsResponse, TaskEventPush,
     UI_CREDENTIAL_CONNECTION_GUI_TOKEN, UI_CREDENTIAL_GUI_TOKEN, UI_CREDENTIAL_LOGIN_CODE,
     UnsubscribeSessionEventsResponse,
@@ -528,6 +529,140 @@ impl SessionCapabilityMinter {
     }
 }
 
+/// Mints the browser session of a directly launched sandboxed agent (AQ6,
+/// `MintBrowserSession`; `specs/Browser-Automation/Browser-Command.md` §
+/// "From inside a sandbox"): `(requested session id or "", granted
+/// browser-profile sources, allow_network)` to the session's id, the agent's
+/// environment and the session's lease, or the refusal. The session lives
+/// while the lease does: the connection loop holds it in
+/// [`ConnectionBoundCredentials`], so the session ends when the launcher's
+/// control connection closes, however that happens. Called only for a peer
+/// [`authorize_ui_credential_peer`] accepted.
+#[derive(Clone)]
+pub struct BrowserSessionMinter {
+    mint: Arc<BrowserSessionMintFn>,
+}
+
+/// What [`BrowserSessionMinter`]'s mint returns.
+pub struct MintedBrowserSession {
+    pub session_id: String,
+    /// The agent's environment entries; they carry the token. Never logged.
+    pub env: Vec<(String, String)>,
+    /// Ends the session when dropped.
+    pub lease: Box<dyn Send + Sync>,
+}
+
+/// [`BrowserSessionMinter`]'s mint.
+type BrowserSessionMintFn = dyn Fn(
+        String,
+        Vec<String>,
+        bool,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<MintedBrowserSession, String>> + Send>,
+    > + Send
+    + Sync
+    + 'static;
+
+impl BrowserSessionMinter {
+    /// A minter over `mint` (see the type's documentation).
+    pub fn new<F, Fut>(mint: F) -> Self
+    where
+        F: Fn(String, Vec<String>, bool) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<MintedBrowserSession, String>> + Send + 'static,
+    {
+        Self {
+            mint: Arc::new(move |id, sources, network| Box::pin(mint(id, sources, network))),
+        }
+    }
+}
+
+/// The most browser profiles one `MintBrowserSession` may name.
+const MAX_BROWSER_SESSION_PROFILES: usize = 16;
+
+/// Answer a `MintBrowserSession` for `control_peer` (AQ6). The peer must
+/// attest unsandboxed, as for a UI credential: a sandboxed agent reaches the
+/// control socket, and a session of its own choosing would carry a grant its
+/// launcher did not give. The session's lease is recorded in `bound`, which
+/// ends the session when the connection ends.
+async fn mint_browser_session(
+    request: &MintBrowserSessionRequest,
+    control_peer: &ControlPeer,
+    bound: &mut ConnectionBoundCredentials,
+) -> MintBrowserSessionResponse {
+    let refuse = |reason: String| {
+        warn!(
+            target: "ah_audit",
+            event = "browser_session_refused",
+            reason = %reason,
+            "refused a direct launch's browser session on the control socket"
+        );
+        MintBrowserSessionResponse {
+            request_id: request.request_id,
+            ok: false,
+            session_id: Vec::new(),
+            env_json: Vec::new(),
+            error: reason.into_bytes(),
+        }
+    };
+    let Ok(session_id) = std::str::from_utf8(&request.session_id) else {
+        return refuse("the session id is not UTF-8".to_string());
+    };
+    if request.browser_profiles.is_empty()
+        || request.browser_profiles.len() > MAX_BROWSER_SESSION_PROFILES
+    {
+        return refuse(format!(
+            "a browser session names 1 to {MAX_BROWSER_SESSION_PROFILES} browser profiles"
+        ));
+    }
+    let mut sources = Vec::with_capacity(request.browser_profiles.len());
+    for source in &request.browser_profiles {
+        match std::str::from_utf8(source) {
+            Ok(source) if !source.trim().is_empty() => sources.push(source.trim().to_string()),
+            _ => return refuse("a browser profile source is empty or not UTF-8".to_string()),
+        }
+    }
+    if let Err(reason) = authorize_ui_credential_peer(&control_peer.peer) {
+        return refuse(reason);
+    }
+    let Some(minter) = control_peer.browser_session_minter.as_ref() else {
+        return refuse(
+            "this daemon starts no browser sessions (it has no session listener)".to_string(),
+        );
+    };
+    match (minter.mint)(
+        session_id.to_string(),
+        sources.clone(),
+        request.allow_network,
+    )
+    .await
+    {
+        Ok(minted) => {
+            let env_json = match serde_json::to_vec(&minted.env) {
+                Ok(json) => json,
+                Err(error) => return refuse(format!("encode the session's environment: {error}")),
+            };
+            tracing::info!(
+                target: "ah_audit",
+                event = "browser_session_started",
+                session_id = %minted.session_id,
+                sources = ?sources,
+                allow_network = request.allow_network,
+                peer_pid = ?control_peer.peer.pid(),
+                "started a direct launch's browser session on the control socket"
+            );
+            bound.browser_session_leases.push(minted.lease);
+            MintBrowserSessionResponse {
+                request_id: request.request_id,
+                ok: true,
+                session_id: minted.session_id.into_bytes(),
+                env_json,
+                error: Vec::new(),
+            }
+        }
+        Err(reason) => refuse(reason),
+    }
+}
+
 /// The connection-bound credentials minted on one control-socket connection:
 /// GUI tokens and limit-ingest leases. Dropping it revokes them: the
 /// connection loop owns it, so they are revoked however the loop ends (the
@@ -539,6 +674,9 @@ struct ConnectionBoundCredentials {
     ids: Vec<ah_rest_server::data_auth::UiSecretId>,
     session_minter: Option<SessionCapabilityMinter>,
     ingest_leases: Vec<ah_rest_server::sdk_auth::LimitIngestLease>,
+    /// AQ6: the leases of the browser sessions this connection started;
+    /// dropping one ends its session.
+    browser_session_leases: Vec<Box<dyn Send + Sync>>,
 }
 
 impl ConnectionBoundCredentials {
@@ -551,6 +689,7 @@ impl ConnectionBoundCredentials {
             ids: Vec::new(),
             session_minter,
             ingest_leases: Vec::new(),
+            browser_session_leases: Vec::new(),
         }
     }
 }
@@ -605,6 +744,8 @@ pub struct ControlPeer {
     attested: bool,
     ui_minter: Option<UiCredentialMinter>,
     session_minter: Option<SessionCapabilityMinter>,
+    /// AQ6: starts a direct launch's browser session (`MintBrowserSession`).
+    browser_session_minter: Option<BrowserSessionMinter>,
     /// The desktop input service (GA7, DMI-AREQ1). `None` on a daemon with no
     /// desktop backend, which answers desktop requests `backend-unavailable`.
     desktop: Option<Arc<crate::desktop_input::DesktopService>>,
@@ -625,6 +766,7 @@ impl ControlPeer {
             attested: false,
             ui_minter: None,
             session_minter: None,
+            browser_session_minter: None,
             desktop: None,
             fleet_status: None,
             queue_writer: None,
@@ -639,6 +781,7 @@ impl ControlPeer {
             attested: true,
             ui_minter,
             session_minter: None,
+            browser_session_minter: None,
             desktop: None,
             fleet_status: None,
             queue_writer: None,
@@ -677,6 +820,14 @@ impl ControlPeer {
         minter: Option<SessionCapabilityMinter>,
     ) -> Self {
         self.session_minter = minter;
+        self
+    }
+
+    /// Also start a direct launch's browser session (`MintBrowserSession`,
+    /// AQ6) with `minter`, for a peer [`authorize_ui_credential_peer`]
+    /// accepts.
+    pub fn with_browser_session_minter(mut self, minter: Option<BrowserSessionMinter>) -> Self {
+        self.browser_session_minter = minter;
         self
     }
 
@@ -1343,6 +1494,13 @@ async fn serve_control_socket_inner<TM: TaskManager + ?Sized + 'static>(
             send(&writer, ControlResponse::MintSessionCapability(response)).await;
             continue;
         }
+        // AQ6: likewise for a direct launch's browser session, which lives
+        // as long as this connection.
+        if let ControlRequest::MintBrowserSession(r) = &req {
+            let response = mint_browser_session(r, &control_peer, &mut bound_credentials).await;
+            send(&writer, ControlResponse::MintBrowserSession(response)).await;
+            continue;
+        }
         // Federated-Remote-Daemon M2: elevated subscriptions belong to this
         // connection, so they are handled here, next to its state.
         if let ControlRequest::SubscribeSessionEvents(r) = &req {
@@ -1774,7 +1932,9 @@ fn steering_request(req: &ControlRequest) -> Option<(u64, SteeringKind)> {
         // `authorize_ui_credential_peer` on the same peer credentials and
         // refuse anything that does not attest unsandboxed, so passing this
         // gate would gain a sandboxed peer nothing.
-        ControlRequest::MintUiCredential(_) | ControlRequest::MintSessionCapability(_) => None,
+        ControlRequest::MintUiCredential(_)
+        | ControlRequest::MintSessionCapability(_)
+        | ControlRequest::MintBrowserSession(_) => None,
         // GA7: desktop requests are gated by `crate::desktop_input`, not by the
         // session-steering rule; the three are answered before the dispatcher.
         ControlRequest::Desktop(_)
@@ -2609,6 +2769,20 @@ async fn dispatch<TM: TaskManager + ?Sized + 'static>(
                     token: Vec::new(),
                     session_url: Vec::new(),
                     error: b"session capabilities are minted only by the connection loop".to_vec(),
+                }),
+            )
+            .await;
+        }
+        ControlRequest::MintBrowserSession(r) => {
+            // Answered by the connection loop, which knows the peer.
+            send(
+                &writer,
+                ControlResponse::MintBrowserSession(MintBrowserSessionResponse {
+                    request_id: r.request_id,
+                    ok: false,
+                    session_id: Vec::new(),
+                    env_json: Vec::new(),
+                    error: b"browser sessions are started only by the connection loop".to_vec(),
                 }),
             )
             .await;

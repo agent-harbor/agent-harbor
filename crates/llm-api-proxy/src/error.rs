@@ -57,6 +57,9 @@ pub enum Error {
         message: String,
     },
 
+    #[error("Spend ledger error: {message}")]
+    SpendLedger { message: String },
+
     #[error("Serialization error: {source}")]
     Serialization {
         #[from]

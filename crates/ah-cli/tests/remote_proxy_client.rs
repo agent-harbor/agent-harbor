@@ -527,6 +527,7 @@ fn params() -> CaptureSessionParams {
         account: None,
         associated_account: None,
         llm_policy: None,
+        continues_native_session: None,
     }
 }
 
@@ -1059,6 +1060,43 @@ async fn remote_proxy_ca_cache_refetches_after_rotation() {
         .expect("verified");
     assert!(!verified.fetched);
     assert_eq!(relay.ca_fetches(), 2, "phase 4: no well-known request");
+}
+
+/// A capture session the proxy refuses as invalid says which field and why,
+/// not only the code (issue
+/// `2026-11-14-a-launch-with-the-account-label-ah-accounts-list-prints-fails-with-an-opaque-remote-proxy-400`:
+/// an `<agent>:<name>` account reached the launch's operator as a bare
+/// `remote_proxy_invalid_capture_session_request`). The real proxy refuses;
+/// the error the launch prints is what is checked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_proxy_invalid_capture_session_refusal_says_why() {
+    let mut log = TestLog::new("remote_proxy_invalid_capture_session_refusal_says_why");
+    let server = Server::start().await;
+    let proxy = Proxy::start(&server, &mut log).await;
+    let device = device_id();
+    let state = tempfile::tempdir().expect("state");
+    let launch = client(&server, &proxy.url(), None, &device, state.path());
+
+    let labelled = CaptureSessionParams {
+        account: Some(format!("claude:{HOST_CLAUDE_ACCOUNT}")),
+        ..params()
+    };
+    let error = launch.prepare(&labelled).await.expect_err("the proxy refuses the label");
+    let shown = error.to_string();
+    log.line(format!("refusal: {shown}"));
+    assert!(
+        shown.contains("remote_proxy_invalid_capture_session_request")
+            && shown.contains("invalid account")
+            && shown.contains("bare account name"),
+        "the refusal names the code, the field and the accepted form: {shown}"
+    );
+
+    // Negative control: the bare name is served, by the same client.
+    let bare = CaptureSessionParams {
+        account: Some(HOST_CLAUDE_ACCOUNT.to_string()),
+        ..params()
+    };
+    launch.prepare(&bare).await.expect("the bare name is served");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -27,6 +27,7 @@ Layered configuration supports system, user, repo, and repo-user scopes. Values 
 - Workspace file: `.agents/workspace.toml` of the workspace's one selected configuration source — the root checkout by default, or a dedicated repository at a pinned commit and path ([Workspace Repositories](Workspace-Repositories.md#configuration-source-and-precedence)). Members' `.agents/workspace.toml` files are never discovered.
 - Repo: `<repo>/.agents/config.toml`
 - Repo‑user: `<repo>/.agents/config.user.toml` (ignored by VCS; add to `.gitignore`)
+- Managed (per account, written by a deployment tool): `AH_MANAGED_CONFIG`, or `users/<account>.toml` beside the system file — see [The managed layer](#the-managed-layer)
 
 `<repo>` is the repository of [Repository discovery](#repository-discovery):
 `--repo` when given, otherwise the nearest version-control root above the
@@ -79,7 +80,7 @@ warning names the rejected value and its source, and `ah config --explain`
 reports it as the reason.
 
 The key is honored **only at system scope** (and through the environment
-variable). A value in any other layer — user, workspace file, repo, repo-user,
+variable). A value in any other layer — managed, user, workspace file, repo, repo-user,
 `--config`, or a database layer — cannot influence where the user layer was
 read from; it is ignored and `ah config --explain` reports it as
 "`user-config-location` is only honored at system scope". Admin enforcement
@@ -303,6 +304,42 @@ full rule and the pin-conflict resolution.
 
 Use a single key `ui` (not `ui.default`) to control the default UI.
 
+#### The managed layer
+
+A deployment tool — a NixOS module configuring one named account, a Home
+Manager module configuring its own — must not take over the user file, which
+`ah config set`, `ah servers add`, onboarding and the settings screens write.
+It writes the **managed** file instead: a read-only layer of its own, loaded
+just above the system layer and below every other one.
+
+1. The environment variable `AH_MANAGED_CONFIG`, when set and non-empty, names
+   the file. It must be an absolute path; a relative value is rejected with a
+   warning and no managed layer is loaded.
+2. Otherwise the file is `users/<account>.toml` in the system file's
+   directory, keyed by the invoking account's login name:
+   `/etc/agent-harbor/users/<account>.toml` on Linux,
+   `/Library/Application Support/agent-harbor/users/<account>.toml` on macOS,
+   `%ProgramData%/agent-harbor/users/<account>.toml` on Windows. An account
+   name that could leave the directory names no file.
+
+A file that does not exist is no layer, as for the user file. One that does
+not load is reported like any discovered layer ([A layer that does not
+load](#a-layer-that-does-not-load)). `ah` never writes it: `--scope` accepts
+no `managed` value. `ah config --explain` lists it as the `managed` layer
+with its path, and `ah config <key> --explain` names it as the layer a value
+came from.
+
+Its trust tier is the invoking user's (as for the environment and
+`--config`), because an environment variable can choose it; security-critical
+keys belong in the system or user file.
+
+Because the per-account path is derived from the account, every `ah` the
+account runs — the daemon and an interactive shell alike — reads the same
+managed file without any environment, which is what a system-wide
+installation that configures one account needs. `AH_MANAGED_CONFIG` is for a
+tool that cannot write there (Home Manager), which sets it both in the
+session environment and in the daemon's service environment.
+
 ### Configuration Layers and Precedence
 
 Configuration values are resolved from multiple sources. Every source is a
@@ -339,8 +376,11 @@ Precedence order for **ordinary preferences** (highest to lowest):
     subject to any **non-overridable pins** set by the system scope (see
     [Non-overridable pins](#non-overridable-pins-generalized)). Because pins mask
     foundation-upward, an org pin binds the higher DB team scope.
-12. **System scope** — `/etc/agent-harbor/config.toml` (or equivalent platform location)
-13. **Built-in defaults** — defaults Agent Harbor's own built-in assets declare:
+12. **Managed scope** — the account's managed file, `AH_MANAGED_CONFIG` or
+    `/etc/agent-harbor/users/<account>.toml` ([The managed layer](#the-managed-layer)).
+    Written by a deployment tool, never by `ah`.
+13. **System scope** — `/etc/agent-harbor/config.toml` (or equivalent platform location)
+14. **Built-in defaults** — defaults Agent Harbor's own built-in assets declare:
     today the default enablement of each built-in Extension
     (`extensions.<name>.enabled`, [Extensions → Built-in Extensions](Extensions.md#built-in-extensions)).
     Never a file; every configured layer overrides it and may pin over it, and
@@ -604,6 +644,32 @@ Configuration keys are therefore split into two classes:
     into a repository, so a repository or workspace layer may only set
     `notify` (see
     [`[anti_halting.proxy_silence]`](#anti_haltingproxy_silence-section)).
+  - the `[telemetry.otel]` export settings — `preset`, `protocol`,
+    `endpoint`, every credential reference (`public_key_env`,
+    `public_key_file`, `secret_key_env`, `secret_key_file`, `api_key_env`,
+    `api_key_file` and each `headers_env` entry), and the routing keys
+    `tenant_id` and `dataset` — are honoured only from trusted scopes, the
+    rule `breakage-reports.endpoint` follows: a repository's value is
+    ignored, because it would choose where the sessions run in it export
+    and which of the user's environment variables and files the exporter
+    sends there. The content switches `include_prompts`,
+    `include_tool_arguments`, `include_command_args` and
+    `include_command_output` may only be turned off, and
+    `hash_account_names` only on, by a repository. `enabled` stays an
+    ordinary preference: a repository may turn export on or off, and on
+    exports only to an endpoint a trusted layer configured (see
+    [`[telemetry]`](#telemetry-section)). Approved 2026-11-12 by the
+    operator, relayed by fm-mgr (OpenTelemetry-Observability-Export M6).
+  - `servers.<name>.trust` and `servers.<name>.allow-non-tee-managed` — a hub's
+    trust level decides who may vouch for executors that receive the user's
+    credentials, so only the user and org scopes are read, a lower scope may
+    only lower trust or turn the allowance off, and the commercial Agent Harbor
+    hub cannot be raised to `trusted` (see [Hub-Trust.md](Hub-Trust.md)).
+  - `[fleet.remedies.rent]` — automatic renting spends money, so it is read
+    from the user scope and the DB workspace and org scopes. A repository,
+    environment or command-line scope may only lower `policy` or narrow the
+    caps, classes, pools and providers, never enable renting or raise a cap
+    (see [Compute-Remedies.md → Rental policy](Fleet-Balance/Compute-Remedies.md#rental-policy)).
 
 **Monotonic evaluation.** For a security-critical key, the effective value is the
 **most restrictive** value across the scopes that are permitted to set it, and then
@@ -1044,9 +1110,9 @@ Examples:
 - `chatgpt-username`: string — optional default ChatGPT username used for profile discovery.
 - `codex-workspace`: string — default Codex workspace to select before pressing "Code".
 - `remote-server`: string — either a known server `name` (from `[[server]]`) or a raw URL. If set, AH uses REST; otherwise it uses local SQLite state. Also names the **central control plane** this machine connects to: when a platform session exists for it (`ah login`), the per-user daemon automatically enrolls this host as an executor of that server for as long as the daemon runs (see [Executor-Enrollment.md §2.4](Executor-Enrollment.md#24-automatic-enrollment--the-default-path-for-a-users-own-machine)). Onboarding and `ah login` set this key only when it is unset; neither silently overwrites an existing value.
-- `daemon.autostart`: boolean (default `true` after onboarding, `false` on a machine that never ran onboarding) — the **run at startup** setting: whether the per-user daemon starts when the computer starts. The per-user startup service (a LaunchAgent / `systemd --user` unit / `HKCU\…\Run` value, never requiring elevation) is always registered at install; at login it runs `ah server start --at-startup`, which reads this key and, unless it is `true`, exits with status 0 without starting a daemon or enrolling the machine (product-owner decision of 2026-11-04). Only a boolean `true` turns it on: a string `"true"` reads as off, and so does a configuration that cannot be loaded at all. Set by onboarding, the settings screens and `ah server autostart enable|disable`; never by `ah login`. A change takes effect at the next login without reinstalling; `enable` also starts the service at once when no daemon is running. `ah server autostart status` reports the key together with the registration the supervisor holds. See [Auto-Daemonization.md](Auto-Daemonization.md) §_Toggling afterwards_.
-- `daemon.accept-remote-tasks`: boolean (default `true` after onboarding) — the "Let me start tasks on this computer from anywhere" mode. When true and a platform session exists, the daemon keeps an automatic executor enrollment live so work can be placed on this machine. When false, the platform session, credential sync, and remote-fleet access (including attaching to sessions on other machines) all keep working; this machine simply contributes no capacity. It does not affect operator enrollments (the unattended `ah login`). Toggled with `ah server remote-tasks`. See [Auto-Daemonization.md](Auto-Daemonization.md) §_Resident modes_.
-- `daemon.idle-timeout-secs`: integer, seconds (default `86400`, 24 h) — how long the per-user daemon (`ah server start --no-access-point-loop`) may stay idle before it shuts itself down; `0` disables idle shutdown. "Idle" means no open IPC connection, no REST request, open response stream or upgraded WebSocket, no executor tracked by its fleet listener, and no running session launched by the daemon's REST executor, as defined in [Auto-Daemonization.md](Auto-Daemonization.md) §_Activity and idle shutdown_. **A daemon with an active fleet enrollment never idles out, whatever this key says**: while "accept remote tasks" keeps an `auto` enrollment's connection loop running (and not paused), the enrollment is the activity (product owner decision, 2026-11-04). An enrollment whose loop has ended for good (identity refused with no recovery, self-enrollment withheld by policy) does not hold. Read once, when the daemon starts, from the host's own layers (system, user, environment), never a workspace's; a change takes effect at the next daemon start. A string holding a non-negative integer (what `ah config set` writes for a key the schema does not describe) is accepted; any other value is logged and the default applies. The hidden `ah server start --idle-timeout <SECS>` flag overrides it for one process. The per-user daemon started with `--fleet-listen` (the VM-session path) reads it too, and is held up only while an executor on its fleet listener is connected or inside its reattach window. Only the full `ah server start` (without `--no-access-point-loop`) never idles out and does not read this key. Earlier drafts of Auto-Daemonization.md spelled the key `daemon.idleTimeoutSecs`; that spelling was never read and is not accepted, and the daemon logs a warning naming the right key when it finds it.
+- `daemon.autostart`: boolean (default `true` after onboarding, `false` on a machine that never ran onboarding) — the **run at startup** setting: whether the per-user daemon starts when the computer starts. The per-user startup service (a LaunchAgent / `systemd --user` unit / `HKCU\…\Run` value, never requiring elevation) is always registered at install; at login it runs `ah server start --at-startup`, which reads this key and, unless it is `true`, exits with status 0 without starting a daemon or enrolling the machine (product-owner decision of 2026-11-04). Only a boolean `true` turns it on: a string `"true"` reads as off, and so does a configuration that cannot be loaded at all. Set by onboarding, the settings screens and `ah server autostart enable|disable`; never by `ah login`. A change takes effect at the next login without reinstalling; `enable` also starts the service at once when no daemon is running. `ah server autostart status` reports the key together with the registration the supervisor holds. A declared enrollment (`[servers.<name>] enroll = true`, Self-Hosted-Fleet.md §3.2.1) does **not** imply it: a headless host's configuration sets both, and a deployment module that writes the declaration writes `daemon.autostart = true` beside it in the managed file. When the startup service exits because the key is off while the configuration declares an enrollment, it says so on standard error. See [Auto-Daemonization.md](Auto-Daemonization.md) §_Toggling afterwards_.
+- `daemon.accept-remote-tasks`: boolean (default `true` after onboarding) — the "Let me start tasks on this computer from anywhere" mode. When true and a platform session exists, the daemon keeps an automatic executor enrollment live so work can be placed on this machine. When false, the platform session, credential sync, and remote-fleet access (including attaching to sessions on other machines) all keep working; this machine simply contributes no capacity. It does not affect operator enrollments (the unattended `ah login`). It governs declared enrollments (`[servers.<name>] enroll = true`, Self-Hosted-Fleet.md §3.2.1) too: with it false the daemon neither signs in for them nor keeps their rows. A headless host needs nothing else, since the default is true. Toggled with `ah server remote-tasks`. See [Auto-Daemonization.md](Auto-Daemonization.md) §_Resident modes_.
+- `daemon.idle-timeout-secs`: integer, seconds (default `86400`, 24 h) — how long the per-user daemon (`ah server start --no-access-point-loop`) may stay idle before it shuts itself down; `0` disables idle shutdown. "Idle" means no open IPC connection, no REST request, open response stream or upgraded WebSocket, no executor tracked by its fleet listener, and no running session launched by the daemon's REST executor, as defined in [Auto-Daemonization.md](Auto-Daemonization.md) §_Activity and idle shutdown_. **A daemon with an active fleet enrollment never idles out, whatever this key says**: while "accept remote tasks" keeps an `auto` enrollment's connection loop running (and not paused), the enrollment is the activity (product owner decision, 2026-11-04). An enrollment whose loop has ended for good (identity refused with no recovery, self-enrollment withheld by policy) does not hold. A **declared** enrollment (`[servers.<name>] enroll = true`, Self-Hosted-Fleet.md §3.2.1) holds the daemon whether or not it is connected, while `daemon.accept-remote-tasks` is true: the daemon is what retries it, and an idle exit (status 0) is one the service manager does not restart. Read once, when the daemon starts, from the host's own layers (system, user, environment), never a workspace's; a change takes effect at the next daemon start. A string holding a non-negative integer (what `ah config set` writes for a key the schema does not describe) is accepted; any other value is logged and the default applies. The hidden `ah server start --idle-timeout <SECS>` flag overrides it for one process. The per-user daemon started with `--fleet-listen` (the VM-session path) reads it too, and is held up only while an executor on its fleet listener is connected or inside its reattach window. Only the full `ah server start` (without `--no-access-point-loop`) never idles out and does not read this key. Earlier drafts of Auto-Daemonization.md spelled the key `daemon.idleTimeoutSecs`; that spelling was never read and is not accepted, and the daemon logs a warning naming the right key when it finds it.
 - `enrollment.state-dir`: string (absolute path; default `$STATE/agent-harbor/enrollment-daemon`) — the host's enrollment state directory: `enrollments.toml`, the per-enrollment identity subdirectories, and the daemon's `config.toml`. Declared here rather than only as a `--state-dir` flag because two processes share that directory: the per-host enrollment daemon owns the `operator` rows in it and the per-user daemon owns the `auto` rows (see [Executor-Enrollment.md §2.2](Executor-Enrollment.md#22-multi-server-enrollment-per-executor-multiplexed-inside-one-daemon)), and a per-invocation flag leaves no record the other process can read. `ah login --state-dir`, `ah logout --state-dir` and `ah server enrollment-agent --state-dir` still override it for one invocation; an enrollment daemon started with a `--state-dir` that disagrees with this key logs a warning naming both paths, because the result is two registries rather than one. The value must be absolute: a relative path would resolve against each reading process's working directory, which is the divergence this key exists to prevent, so a relative value is logged and ignored.
 - `enrollment.workspace-roots`: array of strings (absolute paths; default: unset) — the directories an enrolled executor serves hosted session workspaces from: a hosted workspace root, and an `ExecuteAgent` `cwd`, is served only inside one of them, and never when it is, is inside, or contains one of the daemon's own directories ([Executor-Enrollment.md §6.9](Executor-Enrollment.md#69-hosted-workspace-operations), "Workspace roots"). Unset, the executor serves the home of the account its agent sessions run as (`/home/agent` for the built-in account; the user's home for a user's own daemon, whose sessions run as that user; nothing for a service daemon whose sessions' identities are resolved per session: a Windows service, or a Unix one with neither `agent-session-user` nor the `agent` account) and its default agent workspace — never the directory holding every user's home, which on a multi-user executor would let one session's operations reach another user's. An empty array serves only the default agent workspace; a relative entry is logged and ignored. Read from the host's own layers (system, user, environment), never a workspace's. `AH_EXECUTOR_WORKSPACE_ROOTS` (an OS path list) overrides it for the daemon process; the NixOS module's `services.agent-harbor.enrollment-daemon.workspaceRoots` sets that variable for the unit.
 - `enrollment.session-runtime`: string, `"host"` or `"guest"` (default: unset, which is `"host"`) — where an enrolled executor runs the sessions placed on it ([Executor-Enrollment.md §3.1.1](Executor-Enrollment.md#311-identity-domains), "The phased plan", K2c). `"host"` (and unset) runs them on the host itself, exactly as before the key existed: personal, BYO and operator hosts and the local sandbox keep their zero setup tax. `"guest"` runs each session in a guest VM of its own while the host keeps the executor's identity, forwards every session-scoped request into the session's guest and serves none of them itself; such a host withdraws `operations.program` and `sessions.resume` from its `Hello` and refuses the branch verbs until Batch K2c-4. It **fails closed**: when its guest runtime is not usable, which in Batch K2c-1 is always (the QEMU/KVM runtime arrives with K2c-2), it refuses every session (`guest_runtime_unavailable`) and reports `session.shape = bare`; it never falls back to running a session on the host. Any other value is a configuration error treated the same way. Read from the host's own layers (system, user, environment), never a workspace's, once per daemon process, when the enrollment daemon first connects: every later connection keeps that answer (a guest-mode host's guests outlive its connections), so changing it takes a daemon restart. A configuration that cannot be loaded reads as unset (`"host"`), as the daemon's other host keys do, and the daemon logs it as an error; a guest-mode host therefore also names its runtime with `AH_EXECUTOR_SESSION_RUNTIME`, which overrides the key for the daemon process and which no configuration file can break. The NixOS module's `services.agent-harbor.enrollment-daemon.sessionRuntime` sets that variable for the unit.
@@ -1622,20 +1688,24 @@ Manager's own waits"):
 
 ```toml
 [manager]
-self-answer = false   # true: the baseline Manager may answer its forks' questions
+self-answer = false   # true: a Manager spawned from the latest journal may answer another Manager session's questions
 ```
 
 - **Flag**: `--manager-self-answer`. **ENV**: `AH_MANAGER_SELF_ANSWER`.
 - **Precedence**: the standard chain; the server and the daemon read it from the host's layers.
 
-The Manager's own questions, from the canonical session and from its forks, go to the
-operator's inbox and are not auto-answered. With `self-answer = true` the canonical session
-(the baseline) may answer a question raised by one of its forks when the count of journal
-entries written since the fork meets the threshold below (☐ Open: as a minimum or a maximum). Every such answer is recorded with the fork's divergence.
+The Manager's own questions, from any spawned Manager session, go to the operator's inbox
+and are not auto-answered. With `self-answer = true` a Manager session spawned from the
+latest journal (the baseline) may answer a question raised by another Manager session
+(☐ Proposed: any Manager session, as rebased on the spawn model of 2026-11-13) when
+the count of journal entries written since the asking session was spawned meets the
+threshold below (☐ Open: as a minimum or a maximum). Every such answer is recorded with
+that count. (Until the operator decision of 2026-11-13 the baseline was the long-lived
+canonical session, and the asking session one of its forks.)
 
 `manager.self-answer-journal-entries` is that threshold (operator decision, 2026-11-12): a
-count of the Manager Journal entries written since the fork was made. `0` answers every fork
-question, even when no entry has been written since the fork, and is the value of the
+count of the Manager Journal entries written since the asking session was spawned. `0`
+answers every such question, even when no entry has been written since, and is the value of the
 operator's own experiment. ☐ Open: whether a value above `0` is a minimum or a maximum
 ([Manager-Agent.md → The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler),
 "The Manager's own waits"); the gate is not built until the operator rules.
@@ -2022,6 +2092,11 @@ wait-out-session-limit-up-to = "15m"
 # sessions move off it. A single 401 never marks an account.
 auth-failure-persists-for = "3m"
 auth-failure-min-count = 2
+# Remote LLM proxy host only (RLP-AREQ7): how often an account its provider refuses
+# because its organization does not allow the subscription login is re-checked
+# with one minimal request (at most one output token), until its access returns.
+# The re-check that finds it served spends that request of the account's quota.
+organization-refusal-recheck-interval = "1h"
 
 [credentials.selection]
 # Hard cap on the live sessions one account serves under SelectionStrategy::Auto.
@@ -2094,6 +2169,14 @@ RoutingRuleMatch, DefaultUnmatchedPolicy}` (`[credentials.routing]`, carried by
   The window takes the `wait-out-session-limit-up-to` syntax, default **3 minutes**,
   clamped to 30 s - 1 h; the count defaults to **2**, and a smaller value counts as 2,
   so one `401` alone never marks an account.
+- **`organization-refusal-recheck-interval`** (`[credentials.switching]`) is read by
+  the remote LLM proxy host only, from the same file, and re-read like the keys above
+  (RLP-AREQ7,
+  [Remote-LLM-Proxy-Account-Selection.md § Tracking a refusal to its resolution](Remote-LLM-Proxy-Account-Selection.md#tracking-a-refusal-to-its-resolution)).
+  It takes the `wait-out-session-limit-up-to` syntax, defaults to **1 hour** and is
+  clamped to 10 minutes - 24 hours: the first re-check of an account its organization
+  refuses comes this long after the refusal, then one per interval. The interval of a
+  check already scheduled applies from the next check on.
 - **Enforcement.** The policy above is enforced at session admission
   (`resolve_contract`), launch credential selection, `ah review`, ask-expert and the
   proxy session a launch prepares (provider check, static alternates, dynamic reload
@@ -2161,7 +2244,7 @@ key named.
 [credentials]
 storage-path = "credentials"     # registry directory
 default-accounts = { codex = "work", claude = "personal" }  # agent type -> account
-selection-strategy = "default"   # default | round-robin | highest-limit | auto
+selection-strategy = "default"   # default | round-robin | highest-limit | balanced (alias: auto)
 proxy-auto-switch = false        # proxy retries another account on 401/403/429
 
 [credentials.auto-verify]
@@ -2193,7 +2276,10 @@ on-demand-accounts = []          # accounts this device's daemon may mint in una
   ([Credentials-Management.md](Credentials-Management.md) § Account Resolution
   Algorithm).
 - **`selection-strategy`** is a closed set; a misspelling fails the layer rather than
-  reading as `default`. `--accounts-strategy` overrides it for one invocation.
+  reading as `default`. `balanced` is the scored selection, and `auto` is accepted as
+  its alias
+  ([Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md) ASTR-AREQ1).
+  `--accounts-strategy` overrides it for one invocation.
 - **`[credentials.minting] on-demand-accounts`** entries are `<agent>:<name>` or a bare
   `<name>` ([Vault-Account-Credentials-Operations.md](Vault-Account-Credentials-Operations.md)).
 - Every `[credentials.auto-verify]`, `[credentials.crypto]` and
@@ -2860,15 +2946,50 @@ layers decide the table depends on the process:
   (its organization's and team's database layers over its workspace's file
   layers, with their pins), and never the daemon's.
 
-The table is an ordinary preference, not a
-[security-critical key](#security-critical-keys-and-the-monotonic-policy-floor):
-a repository's `.agents/config.toml` may set it for its own sessions,
-credential references included. Whether its endpoint, credential references
-and content switches should be, as `breakage-reports.endpoint` is, is an open
-policy question
-(`issues/2026-11-10-a-repository-telemetry-otel-table-chooses-where-its-sessions-export-and-which-secrets-they-send.org`).
-Until it is settled, an organization that must control the export route pins
-the table (`enforced = ["telemetry.otel"]`) in a trusted layer.
+The export settings are
+[security-critical keys](#security-critical-keys-and-the-monotonic-policy-floor)
+(OpenTelemetry-Observability-Export M6; approved 2026-11-12 by the operator,
+relayed by fm-mgr). They are honoured only from **trusted layers** — the
+system and user files, the organization, team, workspace and repository
+database layers, a workspace file at its enrolled revision, and the invoking
+user's own `AH_*` variables, `--config` and flags — never from a
+repository's in-tree `.agents/config.toml` or `.agents/config.user.toml`, or
+an unenrolled workspace file:
+
+| Keys                                                                                                                              | Lattice             | A repository may              |
+| --------------------------------------------------------------------------------------------------------------------------------- | ------------------- | ----------------------------- |
+| `preset`, `protocol`, `endpoint`                                                                                                  | `TrustedScopesOnly` | nothing: its value is ignored |
+| `public_key_env`, `public_key_file`, `secret_key_env`, `secret_key_file`, `api_key_env`, `api_key_file`, each `headers_env` entry | `TrustedScopesOnly` | nothing: its value is ignored |
+| `tenant_id`, `dataset`                                                                                                            | `TrustedScopesOnly` | nothing: its value is ignored |
+| `include_prompts`, `include_tool_arguments`, `include_command_args`, `include_command_output`                                     | `BoolSafe(false)`   | turn a switch off, never on   |
+| `hash_account_names`                                                                                                              | `BoolSafe(true)`    | turn hashing on, never off    |
+| `enabled`, `service_name`, `environment`, queue and timing keys                                                                   | ordinary preference | set it                        |
+
+`preset` and `protocol` are in the first row because the preset chooses the
+default endpoint and the environment variables read as credentials
+(`LANGFUSE_SECRET_KEY`, `DD_API_KEY`, `HONEYCOMB_API_KEY`, …), and `tenant_id`
+and `dataset` route the data within a collector. `service_name` and
+`environment` only label what the trusted endpoint receives, so they stay a
+repository's to set.
+
+Unlike most security-critical keys, the rule is applied by the configuration
+loader itself (`config_core::otel_floor`), at the end of every resolution, so
+every reader of the merged table gets it: `ah` at startup, the daemon's host
+layers, the REST executor's per-session resolution (with its organization's
+and team's database layers), and the trusted pins re-applied over an
+inherited `AH_TELEMETRY_OTEL`. A repository's `enabled = true` with no
+endpoint left (none set by a trusted layer, and no trusted preset with a
+canonical one) is turned off there and exports nothing. An ignored value is
+never an error: the loader writes a warning naming the key and the layer
+(never the value) to standard error once per process, the daemon's executor
+logs the keys per session, and `ah config --explain-security` lists each
+key with its requested and effective value — `headers_env` one entry per
+header (`telemetry.otel.headers_env.<header>`), since each entry is decided
+on its own — and reports a key whose only value came from a repository as
+unset, not as a refused launch. A repository may not pin these keys
+(`PinRefusal::SecurityCritical`). An organization that must also keep a
+repository from switching export on pins `telemetry.otel.enabled` in a
+trusted layer.
 
 ### `[plugin-host]` Section
 
@@ -3117,11 +3238,18 @@ The session viewer's status row (`TuiSection`, `crates/ah-config-types/src/ui.rs
 specified in [Session-Viewer-Status-Bar.md § Configuration](Session-Viewer-Status-Bar.md#configuration):
 `tui.status-bar.cost` (`"real"` | `"api-equivalent"`, default `"real"`; the cost
 popup's **Show real cost** checkbox writes it), `tui.status-bar.cost-rate-window`
-(`"1m"` to `"5m"`, default `"5m"`) and `tui.status-bar.gutter` (`"auto"` |
+(`"1m"` to `"5m"`, default `"5m"`), `tui.status-bar.gutter` (`"auto"` |
 `<n>` | `[<left>, <right>]`, each count 0 to 4, default `"auto"`: the native
 views' gutter measured from the third-party agent's own screen,
-[SVSB-AREQ5](Session-Viewer-Status-Bar.md#svsb-areq5)). The viewer reads them
-from the user file only.
+[SVSB-AREQ5](Session-Viewer-Status-Bar.md#svsb-areq5)), the templates
+`tui.status-bar.template`, `template-native-live`, `template-post-record` and
+`template-activity` (strings of widget names in braces; unset: each view's
+default template) and `tui.status-bar.drop-order` (an array of widget names),
+[SVSB-AREQ8](Session-Viewer-Status-Bar.md#svsb-areq8). A template naming an
+unknown widget, naming `{spacer}` twice or with text outside braces, and a
+`drop-order` entry naming no widget, are faults of their layer, reported with
+the key, the file and the widget ([A layer that does not load](#a-layer-that-does-not-load)).
+The viewer reads them from the user file only.
 
 ### Behavior
 
@@ -3215,6 +3343,22 @@ kind = "devcontainer"   # a named sandbox profile; see Sandboxing/Sandbox-Profil
 ```
 
 Catalog keys are written in `snake_case` (`auth_mode`, `api_key`, `api_key_file`, `user_id`) by `ah servers add`; the kebab-case spellings (`auth-mode`, `api-key`, `api-key-file`, `user-id`) are accepted too. `api_key_file` has the same semantics as `[[llm-provider]] api-key-file`: `~` is expanded, surrounding whitespace is trimmed, a missing or unreadable file is an error, and it takes precedence over an inline `api_key`.
+
+`enroll = true` declares that this host's per-user daemon keeps the host signed in to the server and enrolled in its fleet, with no `ah login` (Self-Hosted-Fleet.md §3.2.1, _Headless enrollment through the per-user daemon_). It is valid only together with `auth_mode = "api_key"` and `api_key_file`: an entry that sets it beside an inline `api_key`, without `api_key_file`, with another `auth_mode`, or with a non-boolean value is reported by name (in the daemon log and as the `last_error` of the server's enrollment row in `ah login status`) and not honoured; the message never quotes a value. `enroll = false`, an absent key, and `enabled = false` declare nothing. A declaration is read from the system, managed and user layers only, never from a repository, workspace or environment layer, because it names a key file and a server to send the key to.
+
+```toml
+# /etc/agent-harbor/users/<account>.toml, written by a NixOS or Home Manager module
+[daemon]
+autostart = true
+
+[servers.hub]
+url = "https://hub.example:443"
+auth_mode = "api_key"
+api_key_file = "/run/secrets/agent-harbor-hub.key"
+enroll = true
+```
+
+`ah login --server <name>` and `ah logout --server <name>` resolve a name against the user file's catalog and the managed and system layers' entries, merged key by key, so a name the managed file declares resolves too.
 
 `ah servers add <name> <url> --api-key-file <path>` records the reference. `ah servers add <name> <url> --api-key <key>` writes the key inline into a plain config file, but when the user config is a symlink (or sits in a symlinked directory) — i.e. it is managed by dotfiles tooling and may be committed — the key is instead stored in `<config dir>/keys/<name>.apikey` (mode `0600`, directory `0700`; the directory of the link, not of its target) and referenced via `api_key_file`. `ah servers list` never prints key material.
 
@@ -3807,6 +3951,8 @@ approval-inputs = [
   "Justfile",
   "scripts/start-ah-fs-snapshots-daemon.sh",
   "scripts/stop-ah-fs-snapshots-daemon.sh",
+  "scripts/kill-worktree-ah-fs-snapshots-daemons.sh",
+  "scripts/lib/recorded-daemon-process.sh",
   "scripts/check-ah-fs-snapshots-daemon.sh",
   "scripts/create-test-filesystems.sh",
   "scripts/cleanup-test-filesystems.sh",

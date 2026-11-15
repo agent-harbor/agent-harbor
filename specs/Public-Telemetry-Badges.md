@@ -1,7 +1,7 @@
 ---
 title: Public Telemetry Badges
 status: Draft
-last_updated: 2026-11-07
+last_updated: 2026-11-14
 ---
 
 # Public Telemetry Badges
@@ -115,7 +115,7 @@ When an Agent Harbor session executes on an enrolled executor, local daemon, or 
    `github.com/org/repo`) and computes a keyed or domain-separated SHA-256 digest:
    `repo_fingerprint = hex(SHA256("ah-badge-repo-v1:" || canonical_remote_or_root_commit))`
    Raw repository names, file paths, and commit messages are **not** included in the badge
-   attribution record.
+   attribution record (a commit's message travels only as its private digest, item 4).
    - **Canonical remote** (`crates/ah-badge-attribution/src/identity.rs`): every URL form Git
      accepts (`scheme://[user[:password]@]host[:port]/path` for `ssh`, `git`, `http(s)`,
      `ftp(s)`, `git+ssh`, and the scp-like `[user@]host:path`) maps to `host/path`: the scheme,
@@ -150,7 +150,11 @@ When an Agent Harbor session executes on an enrolled executor, local daemon, or 
      - `timestamp`: Unix seconds at which the commit was observed (every `SessionEvent` carries one)
    - `SessionGitCommitPatchId`, emitted right after the `SessionGitCommitAttributed` it refines, for a commit that has a patch of its own (not for a merge or an empty commit). It is a separate event, not a field of the commit event, because runners send events to the daemon as SSZ and the commit event keeps the layout earlier builds decode ([Live-Upgrades.md](Live-Upgrades.md) LU-AREQ7); a build that predates it drops it and still counts the commit:
      - `session_id`, `repo_fingerprint`, `commit_sha`: those of the commit event it refines
-     - `patch_id_sha256`: 64-hex-char blinded patch id, `hex(SHA256("ah-badge-patch-v1:" || patch_id))`, where `patch_id` is what `git patch-id --stable` prints for the commit's `git diff-tree -p -M --root` patch. A rebase, cherry-pick or `git am` that replays the same change keeps it while the commit id changes. It is private data like the fingerprints (§ "Privacy & Redaction Rules", item 4)
+     - `patch_id_sha256`: 64-hex-char blinded patch id, `hex(SHA256("ah-badge-patch-v1:" || patch_id))`, where `patch_id` is what `git patch-id --stable` prints for the commit's `git diff-tree -p -M --root` patch. The patch reaches `git patch-id` byte for byte, with no text conversion, so a patch of non-UTF-8 text has the id Git gives it; ids of non-UTF-8 patches recorded before 2026-11-14 were computed from a lossy UTF-8 conversion, so such a change recorded before that date and rebased or cherry-picked after it may count twice, once. A rebase, cherry-pick or `git am` that replays the same change keeps it while the commit id changes. It is private data like the fingerprints (§ "Privacy & Redaction Rules", item 4)
+     - `timestamp`: the commit event's
+   - `SessionGitCommitMessageDigest`, emitted right after the commit event it refines (after its `SessionGitCommitPatchId`, when there is one), for every commit whose canonical message is not empty, merges and empty commits included. A separate event for the same reason as `SessionGitCommitPatchId`; a build that predates it drops it and still counts the commit:
+     - `session_id`, `repo_fingerprint`, `commit_sha`: those of the commit event it refines
+     - `message_digest_sha256`: 64-hex-char private message digest, `hex(SHA256("ah-badge-msg-v1:" || canonical_message))`. The canonical message is the commit's subject and body (`git show -s --format=%B`) normalized as [`git stripspace`](https://git-scm.com/docs/git-stripspace) does without `--strip-comments`, after line endings are unified: CRLF and lone CR become LF; trailing whitespace (spaces and tabs, what Git's `isspace` matches; a vertical tab, form feed or non-ASCII space such as U+00A0 is kept, as Git keeps it) is removed from every line; runs of blank lines collapse into one and leading and trailing blank lines are removed; every line, the last included, ends with one LF. Case, inner whitespace, comment-like lines and trailers (`Signed-off-by:`, `Change-Id:`, …) are kept: a trailer is part of what the author wrote and some (`Change-Id:`) exist to tell changes apart, so stripping them would let commits that differ only there match, while keeping them only means a rebase that adds one (`git rebase --signoff`) is counted twice, the error that never hides a distinct commit. A message that is empty after normalization has no digest (it would match every other empty message). The message itself never leaves the executor. The digest is private data like the fingerprints and the patch id: a short or common message can be confirmed by hashing a guess (§ "Privacy & Redaction Rules", item 4)
      - `timestamp`: the commit event's
    - `SessionPullRequestAttributed`:
      - `session_id`: UUID / session identifier
@@ -288,6 +292,39 @@ or `/finalize`:
      in another repository (a different `repo_fingerprint`) is a different commit, and commits
      without a patch id never match by change. A commit counts in the rolling windows at the
      earliest time any session observed any of its forms (`first_observed_at`).
+   - **Commits without a patch id** (operator decision 2026-11-12): a row with no patch id — one
+     recorded before patch ids existed, a merge, an empty commit, or a commit whose patch id
+     could not be read — cannot be matched by change, so it is matched by message. Each row stores
+     the `message_digest_sha256` it was first observed with (§1, `SessionGitCommitMessageDigest`);
+     a row without one (recorded before digests existed) gains it when a later session observes
+     the same commit id, or the same change, with one, and a merge into the patch holder keeps
+     the holder's digest or takes the merged row's. A stored digest is never replaced. The ledger
+     keeps every row; the rule is applied when the rollup counts the rows that feed the badge
+     (after the organization rule below), so a row that gains a digest or patch id later is
+     matched from then on:
+     - a row with no patch id counts only if no other row of the same user and
+       `repo_fingerprint` with an equal message digest, ranking before it, has a
+       `first_observed_at` at most **14 days** (1 209 600 s, inclusive) from its own. Rows rank by
+       having a patch id (those first: their change is already deduplicated by it), then by
+       `first_observed_at`, then by commit id. The first-ranked such row absorbs it; a row
+       absorbed by a row that is itself absorbed belongs to that row's absorber, so a chain of
+       duplicates counts once. A row with a patch id is never absorbed, and a row without a
+       digest neither absorbs nor is absorbed: it counts once on its own;
+     - the counted commit reads as one row that saw every observation of what it absorbed, as in
+       the patch-id merge above: the earliest `first_observed_at` (the time it counts at in the
+       windows) and latest `last_observed_at` of its members, and the line counts, first session
+       and organization of the member observed first;
+     - the timestamp compared is `first_observed_at`, not the commit's author or committer date:
+       the ledger already counts commits by it, every legacy row has it, and the agent cannot
+       set it (author and committer dates are whatever the commit says, `GIT_COMMITTER_DATE`
+       included). The window is 14 days because a rebase or re-creation of a commit (a feature
+       branch rebased onto its base, a merge re-created by `git rebase --rebase-merges`)
+       normally happens within one review cycle of the original, while independent commits that
+       share a whole message (subject and body) in one repository within two weeks are rare
+       outside generic messages (`wip`, `Merge branch 'dev'`); for those the cost is that two
+       commits count once, an undercount of the public total, never an overcount. The windows
+       the badge shows (up to 90 days) are much longer, so a shorter match window would leave
+       most late rebases double-counted.
    - **Request ledger rules**: `opened` and `merged` observations create or fold into the row;
      `merged` is final, the earliest opening and merge times are kept, and `latest_head_sha`
      is the most recently observed non-empty head. An `updated` observation only refreshes the
@@ -301,13 +338,75 @@ or `/finalize`:
      of them opts out or is hidden, and one only an excluded organization observed does not.
 3. **Optional Forge Webhook Verification**:
    When a repository has the Agent Harbor GitHub App or GitLab webhook configured, an incoming
-   `pull_request` (`action = closed`, `merged = true`) or `push` event computes
-   `repo_fingerprint` and looks up `(repo_fingerprint, pr_number)` or `(repo_fingerprint, commit_sha)`
-   in `badge_attributed_prs` / `badge_attributed_commits`:
+   `pull_request` (`action = closed`, `merged = true`) or `merge_request` (`action = merge`)
+   event computes `repo_fingerprint` and looks up `(repo_fingerprint, forge_kind, pr_number)`
+   in `badge_attributed_prs`, together with the merged head commit:
    - If a matching row **already exists** (meaning an Agent Harbor session created that commit or
      PR), the row is marked `forge_verified = true` and `status = 'merged'`.
    - If no matching row exists in the Agent Harbor session tables, the webhook event is **ignored**.
      General user commits or PRs created outside Agent Harbor are never inserted.
+
+   The rules of the confirmation (badge milestone M3):
+   - **Where deliveries arrive and how they are authenticated.** The forge confirmation rides on
+     the deliveries the Agent Harbor GitHub App and GitLab integration already send to
+     `POST /api/v1/chat/{github|gitlab}/webhook/{secret}`: no separate endpoint or secret is
+     registered. The handler resolves the install by the URL secret and verifies the delivery
+     against the install's signing secret before it reads anything else from it: GitHub's
+     `X-Hub-Signature-256` (`sha256=` HMAC-SHA256 of the raw body under the App's webhook
+     secret), GitLab's `webhook-signature` (`t=<ts>,v1=` HMAC-SHA256 of `t=<ts>.<body>`, at most
+     5 minutes old) or legacy `X-Gitlab-Token` (the hook's secret token), each compared in
+     constant time. A missing or wrong signature is refused with `401` and writes nothing; a body
+     over 2 MiB is refused with `413` before the handler runs.
+   - **Repository.** Every remote the payload names for the request's repository (GitHub
+     `repository.clone_url`, `ssh_url`, `html_url`, `git_url`, the base repository; GitLab
+     `project.git_http_url`, `git_ssh_url`, `web_url`, the target project) is canonicalized as
+     sessions canonicalize theirs (§1), so an SSH and an HTTPS spelling give one
+     `repo_fingerprint`. The remotes must agree, and the repository must be on the install's
+     forge host (the host of its `platform_base_url`, else `github.com` or `gitlab.com`), so a
+     self-managed instance cannot speak for another host's repositories. The canonical remote is
+     hashed at once: the repository name, its URLs and the request title are never stored or
+     logged.
+   - **Matching.** A row matches when its repository, forge and number are the event's (GitHub
+     `number`, GitLab `iid`) and the merged head (`pull_request.head.sha`,
+     `object_attributes.last_commit.id`) is a commit an Agent Harbor session of the row's user
+     produced or last saw on the request: the row's `latest_head_sha`, or a commit of the
+     user's commit ledger in that repository. A merge of a head no session of the user produced
+     or saw is ignored, as is a merge whose payload is malformed. The event confirms every
+     user's matching row (the forge's statement is about the request), and drops the
+     materialized rollups of the users whose rows changed, in the same transaction.
+   - **Merge time.** A confirmed row keeps the earliest of its own merge time and the forge's:
+     GitHub's `pull_request.merged_at`, never later than the delivery's receipt; GitLab's
+     payload carries none, so the receipt time.
+   - **Replays.** Confirming a confirmed row changes nothing, so a repeated or redelivered event
+     is idempotent; the install's delivery id is recorded after the ledger write, so a delivery
+     whose ledger write failed (answered `500`) is processed again when the forge redelivers it.
+   - **Answer.** A verified delivery is answered as the integration answers any other, whether
+     or not a row matched, so a webhook cannot probe the ledger.
+   - **`push` events** are not consumed: a commit row has no merge state to confirm, and nothing
+     on the badge counts a confirmed commit.
+   - **Ledger timing.** The ledger rows a confirmation matches are written at recording ingest,
+     when the session's attribution frames reach the server (`append` or `/finalize`, the
+     opening of this section), not when a badge rollup is next materialized; so a merge
+     delivered after the frames of the session that opened the request matches its row. A merge
+     delivered before any session's frames named the request matches nothing and, by the rule
+     above, is not kept for later. An `append` records the attribution events of its batch,
+     retransmitted frames included, and `/finalize` those of the whole recording before the
+     recording is marked finalized, so a commit and its patch id or message digest event that
+     two batches separated are joined at the latest then. The writes are the ledger's own
+     idempotent ones: re-ingesting frames changes no row, and the rows are those a replay of
+     the same events would write. A failed ledger write answers the `append` or `/finalize`
+     with `500` after the frames are stored, so the client's resend redoes it. A session of an
+     organization its owner hid (§ "Badge Scope Across Organizations") is recorded under that
+     organization: by the organization rule above its rows do not count while it stays hidden,
+     and they count once the owner shows it again, which the uploaded frames could not give back
+     later (they are not among the stored session events a materialization replays). Such an
+     observation takes no row over from another organization: a row moves only to a feeding
+     session's organization. A session of an organization that opted out of badges records
+     nothing. Events that reach the server other than
+     as recording frames (events the server records for a session it runs itself, such as
+     its own Git capture of the session's workspace) are written when
+     the owner's rollup is next materialized, which replays the owner's stored session events
+     through the same writes.
 
 ---
 
@@ -330,7 +429,7 @@ with badge-specific derivations that plug into `MetricProcessor`:
 `GitThroughputDerivation` (commits, lines, requests, inventory) and `DeepResearchDerivation`
 (`crates/ah-analytics/src/badge.rs`) write these at the session tier. A derivation counts an
 event only when its `session_id` is the session being replayed and its fingerprints (64
-lowercase hex), commit id (40 or 64 lowercase hex) and, on a `SessionGitCommitPatchId`, patch id (64 lowercase hex) are well formed; any other attribution
+lowercase hex), commit id (40 or 64 lowercase hex) and, on a `SessionGitCommitPatchId`, patch id (64 lowercase hex), on a `SessionGitCommitMessageDigest`, message digest (64 lowercase hex) are well formed; any other attribution
 frame — one recorded for another session, or carrying a raw name where a fingerprint belongs —
 is ignored. The per-user ledger reads the same events under the same validation. Within a session, commits deduplicate on `(repo_fingerprint, commit_sha)` (the range
 and the command trace may both record one), requests on `(repo_fingerprint, forge_kind,
@@ -367,8 +466,9 @@ rolling time windows (`7d`, `30d`, `90d`) anchored at the rollup evaluation time
     `failed`, `cancelled`, `stopped`, `finished` or `reclaimed` is not a run;
   - **agent families** are the display names of the agents (`Claude Code`, `Codex`, …) of the
     user's sessions with at least one event in the window;
-  - **Git throughput** is the ledger's: commits by `first_observed_at` with their lines,
-    requests opened by their earliest opening and merged by their earliest merge.
+  - **Git throughput** is the ledger's: commits by `first_observed_at` with their lines (after
+    the rows the message rule folds are folded, §2 "Commits without a patch id"), requests
+    opened by their earliest opening and merged by their earliest merge.
 - The **retention window** of the tracked-size totals is the 90-day window. The active
   repository count takes the repositories of the user's attributed commits, of requests opened
   or merged, and of inventory samples in that window; the active project count takes the
@@ -446,6 +546,11 @@ Stored in `user_telemetry_badge_configs` (`ah-local-db`) and configurable via RE
 }
 ```
 
+`require_forge_verified_commits` (default `false`) restricts the badge's request counters to
+requests a forge webhook confirmed merged (§2 item 3): when it is on, a request no webhook
+confirmed counts nowhere on the badge (neither opened nor merged, nor towards the active
+repositories); saving it invalidates the materialized rollup like any other setting.
+
 `hidden_org_ids` lists the organizations the user hid from their badge (§ "Badge Scope
 Across Organizations"); it defaults to empty and is stored sorted and without duplicates.
 
@@ -470,7 +575,7 @@ Across Organizations"); it defaults to empty and is stored sorted and without du
    Neither the SVG endpoint nor `/api/v1/users/:handle/telemetry-badge.json` ever includes:
    - Repository names, URLs, or `repo_fingerprint` hashes
    - Project names, workspace paths, or `project_fingerprint` hashes
-   - Commit SHAs, commit messages, or branch names
+   - Commit SHAs, commit messages, commit message digests, patch ids, or branch names
    - Prompt text, model responses, or session IDs
    - Subscription account names, email addresses, or dollar costs
    - Organization names or ids (the included-organizations list is the owner's alone)
@@ -485,6 +590,10 @@ Across Organizations"); it defaults to empty and is stored sorted and without du
    They serve only as deduplication and counting keys inside the authenticated analytics
    store and the per-user ledger (§2). A plan or implementation that would expose one publicly
    is out of scope until this rule is changed.
+   The same holds for the other unsalted digests the ledger keys on: the blinded patch id and
+   the commit message digest (§1; operator decision 2026-11-12). A common message such as
+   `wip` or `Fix typo` is recovered by hashing it, so a message digest is never in any public
+   output, response header, error body or `ETag` input either.
 
 ---
 

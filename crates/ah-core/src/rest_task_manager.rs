@@ -600,6 +600,20 @@ pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) ->
             tool_execution_id: None,
             ts: datetime_ts,
         },
+        ah_rest_api_contract::SessionEvent::SpendWarning(event) => SessionEvent::Log {
+            level: LogLevel::Warn,
+            message: format!(
+                "spend warning: {} {} at {}% of {} {} limit (spent {})",
+                String::from_utf8_lossy(&event.scope),
+                String::from_utf8_lossy(&event.window),
+                event.soft_warn_percent,
+                String::from_utf8_lossy(&event.unit),
+                event.limit,
+                event.spent
+            ),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
         ah_rest_api_contract::SessionEvent::DispatcherRestarted(event) => SessionEvent::Log {
             level: LogLevel::Info,
             message: format!(
@@ -839,6 +853,7 @@ pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) ->
         | ah_rest_api_contract::SessionEvent::SessionPullRequestAttributed(_)
         | ah_rest_api_contract::SessionEvent::SessionRepoInventorySample(_)
         | ah_rest_api_contract::SessionEvent::SessionGitCommitPatchId(_)
+        | ah_rest_api_contract::SessionEvent::SessionGitCommitMessageDigest(_)
         | ah_rest_api_contract::SessionEvent::SessionDeepResearchCompleted(_) => {
             SessionEvent::Log {
                 level: LogLevel::Debug,

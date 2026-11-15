@@ -128,8 +128,15 @@ pub const DECLARATIONS: &[LiveUpgradeDeclaration] = &[
         prompt_frame: PromptFrame::Ruled,
         draft: DraftSource::Screen,
         turn_end_report: Some("Stop hook"),
+        // NI-M5: the task ledger, measured against real Claude Code 2.1.312
+        // (tests/e2e-tests/acp-client-runs-scenario/tests/ni_m5_real_claude_lab.rs)
+        // and exercised by the version probe's sub-agent check
+        // (`LabScreenDriver::sub_agent_check`). The PreToolUse / SubagentStop
+        // hooks are no longer the report: they are not applied while the
+        // ledger runs (Session-Activity-States.md § Where the state is
+        // computed and how it travels).
         sub_agent_report: Some(
-            "PreToolUse on the Agent tool opens a sub-agent, keyed by its tool_use_id; SubagentStop closes it, keyed through the parent transcript's toolUseResult.agentId",
+            "the task ledger (transcripts): a tool_result whose toolUseResult has status async_launched starts sub-agent agentId, and a <task-notification> with its <task-id> and a <status> ends it (Session-Activity-States.md T1, T4)",
         ),
         background_store: "background shells are relay keepers reparented to the supervisor; tasks, Monitors and wakeups are in the transcripts (the task ledger, Session-Activity-States.md T1-T9)",
         watcher_classes: "a non-relayed child shell of claude is a Monitor",

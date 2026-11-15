@@ -293,8 +293,9 @@
   - =issues/2026-10-20-the-shell-worktree-identifier-does-not-match-the-rust-one.org=:
     =kill-worktree-ah-fs-snapshots-daemons.sh= can fail to match this
     worktree's own daemon when it falls back to the shell identifier.
-  - =issues/2026-10-20-webui-e2e-start-servers-kills-every-checkouts-dev-server.org=:
-    another worktree's test tooling reaching a sibling's resources.
+  - =webui/e2e-tests/start-servers.sh= killed every checkout's dev server
+    (fixed in =08d8c70d2cc=): another worktree's test tooling reaching a
+    sibling's resources.
   - =issues/2026-09-28-a-second-checkout-cannot-reach-a-running-snapshots-daemon.org=:
     the opposite side of the same shared dataset, where a second checkout
     cannot use a daemon already serving it.

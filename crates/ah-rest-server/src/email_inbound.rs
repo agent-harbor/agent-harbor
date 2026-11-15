@@ -783,6 +783,25 @@ impl EmailInboundDispatcher for ProductionEmailDispatcher {
                     );
                 }
             }
+            // An address an agent wrote to (EML-AREQ2) is suppressed for the
+            // organization, bound or not: a later send to it is refused before
+            // any SMTP traffic.
+            if let Some(threads) = self.agent_threads.get() {
+                match threads.learn_from_bounce(&install, &bounce, event.dkim).await {
+                    Ok(outcome) => tracing::info!(
+                        install_id = install.id,
+                        recipient = %bounce.failed_recipient,
+                        outcome = ?outcome,
+                        "email_inbound: bounce applied to the organization's suppressions"
+                    ),
+                    Err(err) => tracing::warn!(
+                        install_id = install.id,
+                        error = %err,
+                        recipient = %bounce.failed_recipient,
+                        "email_inbound: recording the suppression failed"
+                    ),
+                }
+            }
             // Mark seen so the poll loop doesn't redeliver.
             let org = install_to_org(&install);
             let _ = client.mark_as_seen(&org, event.uid).await;
@@ -838,6 +857,13 @@ impl EmailInboundDispatcher for ProductionEmailDispatcher {
                         thread = %thread.thread_id,
                         "email_inbound: reply to an agent thread — routing to its owner"
                     );
+                    // The reply is recorded on the thread (new until its content
+                    // is recorded) before it is dispatched: a failure here is
+                    // the dispatch's failure, so the message is fetched again
+                    // and recorded then (recording is idempotent per message).
+                    if let Some(threads) = self.agent_threads.get() {
+                        threads.receive_reply(&install, &thread.thread_id, &event.parsed).await?;
+                    }
                     return self.inner.dispatch_thread_reply(install, event, client, thread).await;
                 }
                 // Otherwise drop silently (optional hint per install
@@ -1042,7 +1068,7 @@ impl ProductionEmailDispatcher {
 /// `state`'s database attached so replies to threads an agent started reach
 /// their owner (EML-AREQ1).
 pub fn production_email_dispatcher(state: &AppState) -> Arc<ProductionEmailDispatcher> {
-    let threads = AgentThreads::new(Arc::clone(&state.db));
+    let threads = AgentThreads::for_state(state);
     let inner = ConversationEmailDispatcher::new(state.clone(), threads.clone());
     let dispatcher = ProductionEmailDispatcher::new(
         inner,

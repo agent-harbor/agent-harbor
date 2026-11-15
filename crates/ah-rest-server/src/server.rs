@@ -245,7 +245,16 @@ fn spawn_scheduled_tasks_runner(
     let system_task_handler: std::sync::Arc<
         dyn ah_scheduled_tasks_runtime::fire_dispatcher::SystemTaskHandler,
     > = std::sync::Arc::new(
-        crate::scheduled_task_system_handlers::AuditLogReapHandler::new(pool.clone()),
+        crate::scheduled_task_system_handlers::ChainedSystemTaskHandler::new(vec![
+            std::sync::Arc::new(
+                crate::scheduled_task_system_handlers::AuditLogReapHandler::new(pool.clone()),
+            ),
+            // A tracked email thread's follow-up prepares its reminder
+            // in process (EML-AREQ3).
+            std::sync::Arc::new(
+                crate::scheduled_task_system_handlers::EmailFollowUpHandler::new(state.clone()),
+            ),
+        ]),
     );
     // WA5: every target is dispatched in process — a `Task` target
     // through admission (the occurrence as its caller and
@@ -315,6 +324,10 @@ impl Server {
         let mut dependency_tasks = DependencyTaskGuard::new(dependency_abort_handles);
         validate_security_config(&config)?;
         validate_share_origin_at_boot(&config)?;
+        // Department SaaS Connectors M3: the connector proposal directory and
+        // its approver credential exist before this server serves its first
+        // request (idempotent; the dependency builder and the daemon do it too).
+        crate::handlers::proposals::initialize_configured_approver_credential(&config);
         // EX11: register the database so the LIVE per-tenant plugin enable/disable
         // handlers persist enablement to the durable `extensions` config fragment and
         // regenerate the host-file projection FROM configuration (survives restart),
@@ -1439,6 +1452,37 @@ impl Server {
                 "/login-requests/:id/transition",
                 post(handlers::login::transition_login_request),
             )
+            // A session's browser, run by the daemon outside the session's
+            // sandbox, and the measurements of its handoffs (BRW-AREQ2).
+            // Session capability token only (`crate::data_auth`); a session
+            // cannot raise a handoff (`crate::browser_handoffs`).
+            .route("/browser-handoffs", get(crate::browser_handoffs::list))
+            .route(
+                "/browser-runs",
+                post(crate::browser_hosts::run).layer(DefaultBodyLimit::max(
+                    crate::browser_hosts::MAX_RUN_REQUEST_BYTES,
+                )),
+            )
+            .route(
+                "/browser-instances",
+                post(crate::browser_hosts::create_instance)
+                    .get(crate::browser_hosts::list_instances),
+            )
+            .route(
+                "/browser-instances/:profile",
+                delete(crate::browser_hosts::kill_instance),
+            )
+            // The person opens a handoff's live page through the daemon,
+            // behind their UI credential, from wherever they reach it
+            // (`crate::handoff_view_proxy`).
+            .route(
+                "/notifications/:id/remote-view",
+                get(crate::handoff_view_proxy::page),
+            )
+            .route(
+                "/notifications/:id/remote-view/ws",
+                get(crate::handoff_view_proxy::socket),
+            )
             // Approval requests (APR-AREQ1, APR-AREQ2): an irreversible outward
             // step an agent prepared waits on a person holding the grant.
             .route(
@@ -1457,6 +1501,72 @@ impl Server {
             .route(
                 "/approval-requests/:id/withdraw",
                 post(handlers::approvals::withdraw_approval_request),
+            )
+            // The first message an agent sends from an agent mailbox to a new
+            // address (EML-AREQ2): waits on an approval request, sent once it
+            // is approved; and the addresses a bounce or complaint suppressed.
+            .route(
+                "/email/outbound",
+                post(handlers::email_outbound::send_first_email),
+            )
+            .route(
+                "/email/outbound/:id",
+                get(handlers::email_outbound::get_first_email),
+            )
+            .route(
+                "/email/outbound/:id/deliver",
+                post(handlers::email_outbound::deliver_first_email),
+            )
+            // The record of each thread an agent conducts: whose turn, the
+            // replies (new until recorded) and the follow-up (EML-AREQ3).
+            .route(
+                "/email/threads",
+                get(handlers::email_threads::list_email_threads),
+            )
+            .route(
+                "/email/threads/:id",
+                get(handlers::email_threads::get_email_thread)
+                    .patch(handlers::email_threads::update_email_thread),
+            )
+            .route(
+                "/email/threads/:id/follow-up",
+                put(handlers::email_threads::put_email_thread_follow_up)
+                    .delete(handlers::email_threads::delete_email_thread_follow_up),
+            )
+            .route(
+                "/email/threads/:id/replies/:message_id/record",
+                post(handlers::email_threads::record_email_thread_reply),
+            )
+            .route(
+                "/email/threads/:id/close",
+                post(handlers::email_threads::close_email_thread),
+            )
+            .route(
+                "/email/suppressions",
+                get(handlers::email_outbound::list_email_suppressions),
+            )
+            .route(
+                "/email/suppressions/:address",
+                delete(handlers::email_outbound::lift_email_suppression),
+            )
+            // The prepared surface of an approval request (APR-AREQ3,
+            // APR-AREQ5): a person's handle and heartbeat, the agent's guarded
+            // actions, and verified completion.
+            .route(
+                "/approval-requests/:id/surface",
+                get(handlers::approval_surfaces::get_approval_surface),
+            )
+            .route(
+                "/approval-requests/:id/surface/heartbeat",
+                post(handlers::approval_surfaces::post_approval_surface_heartbeat),
+            )
+            .route(
+                "/approval-requests/:id/surface/actions",
+                post(handlers::approval_surfaces::post_surface_action),
+            )
+            .route(
+                "/approval-requests/:id/surface/verify",
+                post(handlers::approval_surfaces::verify_surface_completion),
             )
             // Session capabilities (APR-AREQ4): policy, grants, revocation.
             .route(
@@ -1649,6 +1759,22 @@ impl Server {
             // GET /inbox - the waiting items in the next-item selector's order
             // (specs/Inbox-Prioritization.md § "Next-Item Selector")
             .route("/inbox", get(handlers::inbox::get_inbox))
+            // Department SaaS Connectors M3: write-gated tool proposals — the
+            // Connector Tool Gateway's hold endpoint, the proposal reads, and the
+            // approve/reject decisions that run the held call once.
+            .route(
+                "/proposals",
+                post(handlers::proposals::create_proposal).get(handlers::proposals::list_proposals),
+            )
+            .route("/proposals/:id", get(handlers::proposals::get_proposal))
+            .route(
+                "/proposals/:id/approve",
+                post(handlers::proposals::approve_proposal),
+            )
+            .route(
+                "/proposals/:id/reject",
+                post(handlers::proposals::reject_proposal),
+            )
             // POST/DELETE /inbox/items/:itemId/claim - a Manager's claim on
             // a waiting item (specs/REST-Service/API.md § Claim an inbox item)
             .route(
@@ -1870,6 +1996,12 @@ impl Server {
             .route(
                 "/sessions/:id/events/history",
                 get(handlers::sessions::get_session_events_history),
+            )
+            // LRC-AREQ4: the context breakdown of the session's last main
+            // request, computed on demand where its plaintext is.
+            .route(
+                "/sessions/:id/context-breakdown",
+                get(handlers::context_breakdown::get_context_breakdown),
             )
             // Session-Sharing M6 — capability-grant mint/list/revoke + resolve.
             .route(
@@ -2609,7 +2741,14 @@ impl Server {
                     // `hub.mode=subscribe&hub.challenge=<token>&hub.verify_token=<configured>`
                     // and expects the bare challenge string in the
                     // response body.  All other networks 405 on GET.
-                    .get(handlers::chat_webhook::handle_webhook_verification),
+                    .get(handlers::chat_webhook::handle_webhook_verification)
+                    // The body cap every network's delivery is read under
+                    // (axum's default, stated so it is reviewed here): the
+                    // forge merge confirmation of the telemetry badges reads
+                    // GitHub and GitLab deliveries through this route.
+                    .layer(DefaultBodyLimit::max(
+                        handlers::chat_webhook::CHAT_WEBHOOK_BODY_LIMIT_BYTES,
+                    )),
             )
             // M5: branded-bot admin endpoints — profile / commands /
             // privacy.  Each wraps a Bot API admin call against the
@@ -3142,13 +3281,13 @@ impl Server {
             .merge(permalink_routes)
             .nest("/", openapi_routes);
 
-        // Notification-Routing A.1: prepare the sub-router; it will be
-        // merged into the main router AFTER `with_state(state)` below,
-        // because the sub-router is fully-stated (`Router<()>`) and
-        // axum's `nest` requires identical state types.  See
-        // `crate::notification_routes` for the wiring rationale.
-        let nr_router_opt =
-            crate::notification_routes::build_nested_router(&state, config, hosted_request_pool);
+        // Notification-Routing A.1: prepare the sub-router; it is merged
+        // into the main router after `with_state(state)` below (it is
+        // fully-stated, `Router<()>`, and axum's `nest` requires identical
+        // state types) and before the middleware stack is applied, so its
+        // routes take the same data-auth, tenant, rate-limit and SDK layers
+        // as every other route. See `crate::notification_routes`.
+        let nr_router_opt = crate::notification_routes::build_nested_router(&state);
 
         // Add mock control routes if available (E2E testing)
         if let Some(mock_state) = &state.mock_control_state {
@@ -3337,16 +3476,17 @@ impl Server {
         }
 
         let webui_state = state.clone();
-        let mut app = router.with_state(state).layer(middleware_stack);
+        let mut app = router.with_state(state);
 
-        // Notification-Routing A.1: merge the fully-stated sub-router
-        // (with tenant middleware already applied) onto the collapsed
-        // app.  We do this AFTER `with_state(state)` because the
-        // sub-router is `Router<()>` and `nest` requires identical
-        // state types.
+        // Notification-Routing A.1: merge the fully-stated sub-router onto
+        // the collapsed app, BEFORE the middleware stack: merged after it,
+        // its routes took none of the outer layers (no data-auth refusal of
+        // a session token, no SDK route allowlist on the session listener,
+        // no rate limit), only a tenant layer of their own.
         if let Some(nr_router) = nr_router_opt {
             app = app.merge(nr_router);
         }
+        let mut app = app.layer(middleware_stack);
 
         // Request-scoped, same-origin noVNC reverse proxy. Sits at the bare
         // `/novnc/{request_id}/...` path (NOT under `/api/v1`) so the WebUI login
@@ -3711,6 +3851,33 @@ impl Server {
     /// [`crate::side_effects`].
     pub fn side_effects(&self) -> std::sync::Arc<crate::side_effects::SideEffectCounters> {
         self.pending_state.side_effects.clone()
+    }
+
+    /// The pool the instance's badge stores run on
+    /// ([`crate::state::AppState::badge_store_pool`]): on the real-hosted
+    /// plane, the badge service's own pool.
+    pub fn badge_store_pool(&self) -> sqlx::AnyPool {
+        self.pending_state.badge_store_pool().clone()
+    }
+
+    /// Write the badge ledger for `session_id`'s attribution `events`
+    /// received in `org_id`'s tenant context, as the recording routes do at
+    /// ingest ([`crate::telemetry_badges::record_session_attribution`]): the
+    /// owner is read through the instance's request database and the ledger
+    /// written on [`Self::badge_store_pool`].
+    pub async fn record_session_badge_attribution(
+        &self,
+        org_id: &str,
+        session_id: &str,
+        events: &[ah_rest_api_contract::SessionEvent],
+    ) -> anyhow::Result<crate::telemetry_badges::BadgeIngestOutcome> {
+        crate::telemetry_badges::record_session_attribution(
+            crate::telemetry_badges::BadgeIngest::of(&self.pending_state),
+            org_id,
+            session_id,
+            events,
+        )
+        .await
     }
 }
 
@@ -4423,6 +4590,20 @@ fn llm_proxy_routes() -> Router<AppState> {
         // LRC-AREQ1: the remote proxy's usage records, forwarded on the
         // sessions' event streams.
         .route("/llm-proxy/usage", post(handlers::llm_proxy::post_usage))
+        // LRC-AREQ4: how the hub reaches the proxy that holds a session's
+        // request bodies. The proxy polls for asks and answers them.
+        .route(
+            "/llm-proxy/context-requests",
+            get(handlers::context_breakdown::get_context_requests),
+        )
+        .route(
+            "/llm-proxy/context-requests/:id",
+            post(handlers::context_breakdown::post_context_answer)
+                // An answer is at most 256 KiB (plus its envelope).
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    ah_rest_api_contract::CONTEXT_BREAKDOWN_BYTES_MAX + 4096,
+                )),
+        )
 }
 
 /// The account limits dashboard's routes, relative to `/api/v1`
@@ -4473,6 +4654,13 @@ fn account_limits_routes() -> Router<AppState> {
         .route(
             "/account-limits/:account_id/history",
             get(handlers::account_limits::account_limit_history),
+        )
+        // The account picker's items (ACCP-AREQ1): the same data, as the
+        // picker lists it. It serves the `account-limits` source too, so the
+        // same grants admit it (`crate::data_auth::data_endpoint_sources`).
+        .route(
+            "/account-picker",
+            get(handlers::account_picker::get_account_picker),
         )
 }
 

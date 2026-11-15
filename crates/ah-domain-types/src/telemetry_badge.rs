@@ -28,10 +28,16 @@
 //! any public output.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 /// Seconds in a day, the unit of the badge's rolling windows.
 pub const SECONDS_PER_DAY: u64 = 86_400;
+
+/// How far apart, in first observations, two ledger rows of one repository
+/// with the same commit message may be for a row without a patch id to be
+/// counted as the other's duplicate (§ "Commit & PR Deduplication Ledger",
+/// "Commits without a patch id"): 14 days, inclusive.
+pub const BADGE_MESSAGE_MATCH_WINDOW_SECS: u64 = 14 * SECONDS_PER_DAY;
 
 /// One of the badge's rolling windows (§ "Rolling Windows").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -150,9 +156,11 @@ pub struct TelemetryBadgeConfig {
     pub default_window: BadgeWindow,
     /// The theme the badge uses when the URL names none.
     pub default_theme: BadgeTheme,
-    /// Restrict the request counter to forge-confirmed merged requests
-    /// (badge milestone M3). Stored here; applied once forge confirmation
-    /// exists.
+    /// Count only the requests a forge webhook confirmed merged
+    /// ([`BadgeLedgerPullRequest::forge_verified`], § "Optional Forge Webhook
+    /// Verification"): when set, a request no webhook confirmed counts
+    /// nowhere on the badge ([`Self::counts_pull_request`]). `false` by
+    /// default.
     pub require_forge_verified_commits: bool,
     /// The per-category opt-ins.
     pub visibility: TelemetryBadgeVisibility,
@@ -178,6 +186,16 @@ impl TelemetryBadgeConfig {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect()
+    }
+
+    /// Whether `request` counts on this badge: every request of a feeding
+    /// organization does, except that with
+    /// [`Self::require_forge_verified_commits`] only a request a forge webhook
+    /// confirmed merged does (§ "Optional Forge Webhook Verification"). A
+    /// confirmed request is always `merged`, so the badge's request counters
+    /// then count forge-confirmed merged requests alone.
+    pub fn counts_pull_request(&self, request: &BadgeLedgerPullRequest) -> bool {
+        !self.require_forge_verified_commits || request.forge_verified
     }
 }
 
@@ -233,6 +251,10 @@ pub struct BadgeCommitObservation {
     /// The commit's blinded patch id (64 lowercase hex characters), `None`
     /// for a commit without one (a merge, an empty commit).
     pub patch_id_sha256: Option<String>,
+    /// The private digest of the commit's message (64 lowercase hex
+    /// characters), `None` for an empty message or a producer that predates
+    /// it. Private (module documentation).
+    pub message_digest_sha256: Option<String>,
     /// Added lines.
     pub lines_added: u64,
     /// Removed lines.
@@ -262,6 +284,31 @@ pub struct BadgePullRequestObservation {
     pub observed_at: u64,
 }
 
+/// A forge's signed statement that a pull/merge request was merged (§
+/// "Optional Forge Webhook Verification"), reduced to what the ledger keys on.
+///
+/// Built from a verified GitHub `pull_request` (`closed`, `merged = true`) or
+/// GitLab `merge_request` (`merge`) webhook. It confirms ledger rows that
+/// Agent Harbor sessions already recorded and never creates one: a request no
+/// session recorded is ignored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BadgeForgeMerge {
+    /// The fingerprint of the request's repository, computed from the
+    /// payload's canonical remote exactly as sessions compute it. 64
+    /// lowercase hex characters. Private (module documentation).
+    pub repo_fingerprint: String,
+    /// The forge (`github` or `gitlab`).
+    pub forge_kind: String,
+    /// The request's number (GitHub `number`, GitLab `iid`; never 0).
+    pub pr_number: u64,
+    /// The head commit the forge merged (40 or 64 lowercase hex characters):
+    /// a row matches only when a session of its user produced or last saw
+    /// that commit.
+    pub head_sha: String,
+    /// When the forge merged the request, Unix seconds.
+    pub merged_at: u64,
+}
+
 /// A deduplicated commit of one user's ledger (`badge_attributed_commits`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BadgeLedgerCommit {
@@ -281,6 +328,10 @@ pub struct BadgeLedgerCommit {
     pub commit_sha: String,
     /// The blinded patch id, when the commit has one.
     pub patch_id_sha256: Option<String>,
+    /// The private digest of the commit's message, once any observation
+    /// carried one: what [`fold_message_duplicates`] matches a
+    /// row without a patch id by. Private (module documentation).
+    pub message_digest_sha256: Option<String>,
     /// The session that first attributed the commit.
     pub first_session_id: String,
     /// When any session first observed the commit (any of its forms), Unix
@@ -294,6 +345,110 @@ pub struct BadgeLedgerCommit {
     pub lines_removed: u64,
     /// Net documentation line delta, as first observed.
     pub doc_lines_delta: i64,
+}
+
+/// Fold the rows of one user's ledger that the message rule counts as one
+/// commit (§ "Commit & PR Deduplication Ledger", "Commits without a patch
+/// id"), returning one row per commit counted, in the input's order.
+///
+/// A row with no patch id (one recorded before patch ids existed, a merge,
+/// an empty commit, a commit whose patch id could not be read) cannot be
+/// matched by change, so it is matched by message: it is a duplicate of
+/// another row of the same repository with the same
+/// [`BadgeLedgerCommit::message_digest_sha256`] whose first observation is
+/// at most [`BADGE_MESSAGE_MATCH_WINDOW_SECS`] away from its own, and that
+/// ranks before it. Rows rank by having a patch id (those first: their
+/// change is already deduplicated by it), then by first observation, then by
+/// commit id. Of the candidates, the first in rank absorbs the row; a row
+/// absorbed by a row that is itself absorbed belongs to that row's absorber,
+/// so a chain of duplicates counts once. A row with a patch id is never
+/// absorbed, and a row without a digest neither absorbs nor is absorbed: it
+/// counts once on its own.
+///
+/// The folded row is the absorbing row, read as if it had seen every
+/// observation of what it absorbed, like a patch-id merge: the earliest
+/// first and latest last observation times, and the line counts, first
+/// session and organization of the member observed first (ties go to the
+/// higher-ranked member). The ledger itself keeps every row, so the rule is
+/// applied anew at every evaluation and a row a later observation gives a
+/// digest or patch id is matched from then on.
+pub fn fold_message_duplicates(commits: &[BadgeLedgerCommit]) -> Vec<BadgeLedgerCommit> {
+    fn rank(commit: &BadgeLedgerCommit) -> (bool, u64, &str) {
+        (
+            commit.patch_id_sha256.is_none(),
+            commit.first_observed_at,
+            commit.commit_sha.as_str(),
+        )
+    }
+
+    // Rows that can match by message, by repository and digest, best rank
+    // first.
+    let mut groups: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
+    for (index, commit) in commits.iter().enumerate() {
+        if let Some(digest) = commit.message_digest_sha256.as_deref() {
+            groups
+                .entry((commit.repo_fingerprint.as_str(), digest))
+                .or_default()
+                .push(index);
+        }
+    }
+    // The row that absorbs each row, if any. It always ranks strictly
+    // before the row it absorbs, so following absorbers terminates.
+    let mut absorber: Vec<Option<usize>> = vec![None; commits.len()];
+    for members in groups.values_mut() {
+        members.sort_by(|a, b| rank(&commits[*a]).cmp(&rank(&commits[*b])));
+        for (position, &index) in members.iter().enumerate() {
+            let commit = &commits[index];
+            if commit.patch_id_sha256.is_some() {
+                continue;
+            }
+            absorber[index] = members[..position].iter().copied().find(|&candidate| {
+                commits[candidate].first_observed_at.abs_diff(commit.first_observed_at)
+                    <= BADGE_MESSAGE_MATCH_WINDOW_SECS
+            });
+        }
+    }
+    let root = |mut index: usize| {
+        while let Some(next) = absorber[index] {
+            index = next;
+        }
+        index
+    };
+
+    let mut members_of: HashMap<usize, Vec<usize>> = HashMap::new();
+    for index in 0..commits.len() {
+        members_of.entry(root(index)).or_default().push(index);
+    }
+    commits
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| absorber[*index].is_none())
+        .map(|(index, commit)| {
+            let members = members_of.get(&index).map(Vec::as_slice).unwrap_or_default();
+            let mut folded = commit.clone();
+            let earliest = members
+                .iter()
+                .map(|&member| &commits[member])
+                .min_by(|a, b| {
+                    a.first_observed_at
+                        .cmp(&b.first_observed_at)
+                        .then_with(|| rank(a).cmp(&rank(b)))
+                })
+                .unwrap_or(commit);
+            folded.first_observed_at = earliest.first_observed_at;
+            folded.last_observed_at = members
+                .iter()
+                .map(|&member| commits[member].last_observed_at)
+                .max()
+                .unwrap_or(commit.last_observed_at);
+            folded.lines_added = earliest.lines_added;
+            folded.lines_removed = earliest.lines_removed;
+            folded.doc_lines_delta = earliest.doc_lines_delta;
+            folded.first_session_id = earliest.first_session_id.clone();
+            folded.org_id = earliest.org_id.clone();
+            folded
+        })
+        .collect()
 }
 
 /// The ledger state of a request (`opened` | `merged`).
@@ -343,11 +498,13 @@ pub struct BadgeLedgerPullRequest {
     pub latest_head_sha: Option<String>,
     /// The request's ledger state.
     pub status: BadgePullRequestStatus,
-    /// Whether a forge webhook confirmed the merge (M3); `false` until then.
+    /// Whether a forge webhook confirmed the merge ([`BadgeForgeMerge`]);
+    /// `false` until then. A confirmed row is always `merged`.
     pub forge_verified: bool,
     /// When a session first opened it, Unix seconds.
     pub opened_at: Option<u64>,
-    /// When a session first merged it, Unix seconds.
+    /// The earliest time a session merged it or the forge reported it
+    /// merged, Unix seconds.
     pub merged_at: Option<u64>,
 }
 
@@ -408,6 +565,37 @@ impl BadgeOrgInclusion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forge_verified_requirement_narrows_the_counted_requests() {
+        let request = |status, forge_verified| BadgeLedgerPullRequest {
+            org_id: None,
+            repo_fingerprint: "a".repeat(64),
+            forge_kind: "github".into(),
+            pr_number: 7,
+            first_session_id: "s".into(),
+            latest_head_sha: None,
+            status,
+            forge_verified,
+            opened_at: Some(1),
+            merged_at: None,
+        };
+        let opened = request(BadgePullRequestStatus::Opened, false);
+        let merged = request(BadgePullRequestStatus::Merged, false);
+        let confirmed = request(BadgePullRequestStatus::Merged, true);
+        let default = TelemetryBadgeConfig::default();
+        assert!(!default.require_forge_verified_commits);
+        for counted in [&opened, &merged, &confirmed] {
+            assert!(default.counts_pull_request(counted), "{counted:?}");
+        }
+        let strict = TelemetryBadgeConfig {
+            require_forge_verified_commits: true,
+            ..TelemetryBadgeConfig::default()
+        };
+        assert!(!strict.counts_pull_request(&opened));
+        assert!(!strict.counts_pull_request(&merged));
+        assert!(strict.counts_pull_request(&confirmed));
+    }
 
     #[test]
     fn config_defaults_off_with_every_category_hidden() {

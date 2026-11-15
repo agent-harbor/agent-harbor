@@ -155,6 +155,42 @@ pub enum ExpectedEventRequest {
     /// its connection on a frame it cannot decode. Appended last so the SSZ
     /// union indices of the earlier variants are unchanged.
     LlmUsageTiming(LlmUsageTimingData),
+    /// A spend circuit-breaker signal of the session, raised by the turn that
+    /// crossed a limit (`specs/Spend-Circuit-Breakers.md` §"Boundary 1"): the
+    /// recorder writes `SessionEvent::SpendWarning` for a soft threshold; the
+    /// breaker-armed kind writes no event in M3. Appended last
+    /// so the SSZ union indices of the earlier variants are unchanged.
+    SpendSignal(SpendSignalData),
+}
+
+/// One spend signal ([`ExpectedEventRequest::SpendSignal`]): a limit of one
+/// window, as the turn that settled it left the limit.
+#[derive(Clone, Debug, Default, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct SpendSignalData {
+    /// Agent Harbor session identifier (UTF-8).
+    pub session_id: Vec<u8>,
+    /// `0`: a soft-threshold warning. `1`: the hard threshold was reached and
+    /// the breaker is armed.
+    pub kind: u8,
+    /// The scope the limit belongs to, named as the 429 body names it
+    /// (`branch`, `campaign`, `role:<id>`, `department:<id>`, `org`) (UTF-8).
+    pub scope: Vec<u8>,
+    /// The window (`per_branch`, `per_campaign`, `daily`, `weekly`, `monthly`)
+    /// (UTF-8).
+    pub window: Vec<u8>,
+    /// The unit that crossed: `usd` or `tokens` (UTF-8).
+    pub unit: Vec<u8>,
+    /// The cap, in the unit's integer: microdollars for `usd`, tokens for
+    /// `tokens`.
+    pub limit: u64,
+    /// The spend in the window, in the same unit.
+    pub spent: u64,
+    /// The limit's soft warning threshold, 0-100.
+    pub soft_warn_percent: u8,
+    /// The limit's hard threshold, 0-100.
+    pub hard_limit_percent: u8,
+    /// When the turn settled (ms since the Unix epoch).
+    pub recorded_at_ms: u64,
 }
 
 /// See [`ExpectedEventRequest::LlmUsageTiming`].
@@ -1504,6 +1540,25 @@ pub fn send_rate_limit_absorbed_event(
     }
 }
 
+/// Send one spend signal ([`ExpectedEventRequest::SpendSignal`]) through the
+/// broadcast channel. No subscriber is success, as for every notification.
+pub fn send_spend_signal_event(
+    tx: &broadcast::Sender<ExpectedEventRequest>,
+    event: SpendSignalData,
+) -> Result<(), ExpectedEventSendError> {
+    let request = ExpectedEventRequest::SpendSignal(event);
+    match tx.send(request) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            if tx.receiver_count() == 0 {
+                Ok(())
+            } else {
+                Err(Box::new(e))
+            }
+        }
+    }
+}
+
 /// Send one LLM traffic capture notification (a body chunk or the cap
 /// notice) through the broadcast channel.
 ///
@@ -2137,6 +2192,118 @@ mod tests {
         }
 
         // Cleanup
+        server_handle.abort();
+    }
+
+    /// The spend circuit-breaker signal (Spend Circuit-Breakers M3, Deliverable
+    /// 4) crosses a real Unix socket: the warning sent with
+    /// [`send_spend_signal_event`] reaches the recorder's client as an SSZ
+    /// frame and decodes back to the same fields.
+    #[tokio::test]
+    async fn test_spend_signal_roundtrip_over_socket() {
+        let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
+        let socket_path = temp_dir.path().join("test-spend-signal.sock");
+        let server = NotificationSocketServer::bind(&socket_path)
+            .await
+            .expect("Failed to bind server");
+        let event_tx = server.event_sender();
+        let server_handle = tokio::spawn(async move {
+            let _ = server.run().await;
+        });
+        tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+        let mut client = ah_ipc::connect(&socket_path).await.expect("Failed to connect client");
+        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+
+        let sent = SpendSignalData {
+            session_id: b"ses-socket".to_vec(),
+            kind: 0,
+            scope: b"role:implementer".to_vec(),
+            window: b"per_branch".to_vec(),
+            unit: b"usd".to_vec(),
+            limit: 300_000,
+            spent: 240_000,
+            soft_warn_percent: 80,
+            hard_limit_percent: 100,
+            recorded_at_ms: 1_800_000_000_123,
+        };
+        send_spend_signal_event(&event_tx, sent.clone()).expect("the signal is sent");
+
+        let mut len_buf = [0u8; 4];
+        client.read_exact(&mut len_buf).await.expect("Failed to read length");
+        let mut msg_buf = vec![0u8; u32::from_le_bytes(len_buf) as usize];
+        client.read_exact(&mut msg_buf).await.expect("Failed to read message");
+        match ExpectedEventRequest::from_ssz_bytes(&msg_buf).expect("Failed to decode request") {
+            ExpectedEventRequest::SpendSignal(got) => {
+                assert_eq!(got.session_id, sent.session_id);
+                assert_eq!(got.kind, 0, "a soft-threshold warning");
+                assert_eq!(got.scope, sent.scope);
+                assert_eq!(got.window, sent.window);
+                assert_eq!(got.unit, sent.unit);
+                assert_eq!(got.limit, sent.limit);
+                assert_eq!(got.spent, sent.spent);
+                assert_eq!(got.soft_warn_percent, 80);
+                assert_eq!(got.hard_limit_percent, 100);
+                assert_eq!(got.recorded_at_ms, sent.recorded_at_ms);
+            }
+            other => panic!("Expected SpendSignal variant, got {other:?}"),
+        }
+        server_handle.abort();
+    }
+
+    /// The breaker-armed signal (`kind == 1`, Spend Circuit-Breakers M3,
+    /// Deliverable 4) crosses a real Unix socket with its scope and its
+    /// tripped flag: the recorder's client reads a frame whose kind is 1 and
+    /// whose scope, window, unit, limit and spent are the tripped limit's.
+    #[tokio::test]
+    async fn test_breaker_armed_spend_signal_roundtrip_over_socket() {
+        let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
+        let socket_path = temp_dir.path().join("test-breaker-signal.sock");
+        let server = NotificationSocketServer::bind(&socket_path)
+            .await
+            .expect("Failed to bind server");
+        let event_tx = server.event_sender();
+        let server_handle = tokio::spawn(async move {
+            let _ = server.run().await;
+        });
+        tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+        let mut client = ah_ipc::connect(&socket_path).await.expect("Failed to connect client");
+        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+
+        // The turn that armed the breaker: 400,000 microdollars spent against a
+        // 300,000 cap, so the signal is the trip (kind 1) and not a warning.
+        let sent = SpendSignalData {
+            session_id: b"ses-breaker".to_vec(),
+            kind: 1,
+            scope: b"role:implementer".to_vec(),
+            window: b"per_branch".to_vec(),
+            unit: b"usd".to_vec(),
+            limit: 300_000,
+            spent: 400_000,
+            soft_warn_percent: 80,
+            hard_limit_percent: 100,
+            recorded_at_ms: 1_800_000_000_456,
+        };
+        send_spend_signal_event(&event_tx, sent.clone()).expect("the signal is sent");
+
+        let mut len_buf = [0u8; 4];
+        client.read_exact(&mut len_buf).await.expect("Failed to read length");
+        let mut msg_buf = vec![0u8; u32::from_le_bytes(len_buf) as usize];
+        client.read_exact(&mut msg_buf).await.expect("Failed to read message");
+        match ExpectedEventRequest::from_ssz_bytes(&msg_buf).expect("Failed to decode request") {
+            ExpectedEventRequest::SpendSignal(got) => {
+                assert_eq!(got.session_id, sent.session_id);
+                assert_eq!(got.kind, 1, "the breaker is armed: the tripped flag");
+                assert_eq!(got.scope, b"role:implementer".to_vec());
+                assert_eq!(got.window, b"per_branch".to_vec());
+                assert_eq!(got.unit, b"usd".to_vec());
+                assert_eq!(got.limit, 300_000);
+                assert_eq!(got.spent, 400_000);
+                assert_eq!(got.soft_warn_percent, 80);
+                assert_eq!(got.hard_limit_percent, 100);
+                assert_eq!(got.recorded_at_ms, sent.recorded_at_ms);
+            }
+            other => panic!("Expected SpendSignal variant, got {other:?}"),
+        }
         server_handle.abort();
     }
 

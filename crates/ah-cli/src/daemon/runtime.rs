@@ -335,7 +335,7 @@ pub(crate) fn session_capability_minter_for(
     issuer: Arc<ah_rest_server::sdk_auth::SdkTokenIssuer>,
     session_listener: SocketAddr,
 ) -> ah_server::rpc::server::SessionCapabilityMinter {
-    let session_url = format!("http://{session_listener}/api/v1");
+    let session_url = ah_rest_server::data_auth::session_listener_url(session_listener);
     let releaser = Arc::clone(&issuer);
     ah_server::rpc::server::SessionCapabilityMinter::new(
         move |session_id, accounts, binding| {
@@ -350,6 +350,34 @@ pub(crate) fn session_capability_minter_for(
         },
         move |lease| releaser.release_limit_ingest_lease(lease),
     )
+}
+
+/// AQ6: the control socket's starter of a directly launched sandboxed
+/// agent's browser session (`MintBrowserSession`;
+/// `ah_rest_server::direct_sessions`): the session is recorded in the REST
+/// server's state, its token signed by the issuer the session listener
+/// verifies, and it lives as long as the lease, which the control socket
+/// holds for the launcher's connection. Called only for a peer
+/// `ah_server::rpc::server::authorize_ui_credential_peer` accepted.
+pub(crate) fn browser_session_minter_for(
+    state: ah_rest_server::state::AppState,
+    session_listener: SocketAddr,
+) -> ah_server::rpc::server::BrowserSessionMinter {
+    let session_url = ah_rest_server::data_auth::session_listener_url(session_listener);
+    ah_server::rpc::server::BrowserSessionMinter::new(move |session_id, sources, allow_network| {
+        let state = state.clone();
+        let session_url = session_url.clone();
+        async move {
+            let started = std::sync::Arc::clone(&state.direct_sessions)
+                .start(&state, &session_url, &session_id, &sources, allow_network)
+                .await?;
+            Ok(ah_server::rpc::server::MintedBrowserSession {
+                session_id: started.session_id,
+                env: started.env,
+                lease: Box::new(started.lease),
+            })
+        }
+    })
 }
 
 /// Best-effort removal of a stale on-disk socket file before rebinding it.
@@ -1406,6 +1434,27 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // in the set every sandbox hides
         // (`ah_domain_types::agent_harbor_state`).
         let step_up_factors_path = daemon_db_path.with_file_name("step-up-factors.json");
+        // The connector proposal directory (Department SaaS Connectors M3) is
+        // the same kind of state: it holds the approver credential that lets
+        // the owner's own tools decide a proposal, so it sits beside the
+        // database in the set every sandbox hides. (The proposals themselves
+        // are in the database.)
+        let connector_proposals_dir = daemon_db_path.with_file_name("connector-proposals");
+        // Created here, owner-only and with its approver credential, before
+        // the daemon can launch or serve any session: a sandbox hides only the
+        // state paths that exist when it starts, so a directory a request
+        // created later would be visible to the agent that made the request
+        // (`ah_extensions::proposal::credential`). Building the server repeats
+        // this idempotently; a failure leaves proposals failing closed.
+        if let Err(err) = ah_rest_server::handlers::proposals::initialize_approver_credential(
+            &connector_proposals_dir,
+        ) {
+            warn!(
+                path = %connector_proposals_dir.display(),
+                %err,
+                "failed to initialize the connector proposal directory"
+            );
+        }
         let webui_password_path =
             ah_rest_server::webui_password::password_file_beside(&daemon_db_path);
         let webui_passkey_path =
@@ -1564,6 +1613,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             manager_agent: Some(manager_agent),
             inbox_claims,
             step_up_factors_path: Some(step_up_factors_path),
+            connector_proposals_dir: Some(connector_proposals_dir),
             // Self-Hosted-Fleet §3.9: the WebUI password hash, beside the same
             // database (`ah server set-password` writes the same file).
             webui_password_path: Some(webui_password_path),
@@ -1650,9 +1700,44 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // capability, signed by the issuer the session listener verifies.
         let session_capability_minter =
             session_capability_minter_for(std::sync::Arc::clone(&state.sdk_tokens), session_bound);
+        // AQ6: and a directly launched sandboxed agent's browser session.
+        let browser_session_minter = browser_session_minter_for(state.clone(), session_bound);
         recording_index_pool = Some(state.db.pool().clone());
         prompt_subscriber_controller = state.task_controller.clone();
         state.tray_metrics = Some(tray_metrics.clone());
+        // A session's `ah browser` runs its scripts in browser hosts this
+        // daemon starts outside the session's sandbox
+        // (`crate::browser_session`, `specs/Browser-Automation/Browser-Command.md`
+        // § "From inside a sandbox").
+        match std::env::current_exe() {
+            Ok(ah_binary) => {
+                // Its browsers never reach this daemon's own ports
+                // (`crate::browser_session::DAEMON_PORTS_ENV`).
+                let mut hosts = crate::browser_session::DaemonBrowserHosts::new(
+                    ah_binary,
+                    std::path::PathBuf::from(&lease_db_path),
+                )
+                .with_daemon_ports([bound.port(), session_bound.port()])
+                // The proxy of a handoff's view forwards only for a handoff
+                // one of these helpers raised (`ah_rest_server::handoff_hosts`).
+                .with_handoff_hosts(std::sync::Arc::clone(&state.handoff_hosts))
+                // A session's kept instances are stopped when it ends, also
+                // across a restart of this daemon.
+                .with_ledger(
+                    std::path::Path::new(&lease_db_path)
+                        .with_file_name("browser-session-instances.json"),
+                );
+                if let Some(store) = state.notification_routes.clone() {
+                    hosts = hosts.with_store(store);
+                }
+                state.browser_hosts = Some(std::sync::Arc::new(hosts));
+                let _ = ah_rest_server::browser_hosts::spawn_session_reaper(state.clone());
+            }
+            Err(error) => tracing::warn!(
+                %error,
+                "the daemon cannot find its own executable; sessions' browser runs are unavailable"
+            ),
+        }
 
         // Remote-Mode M4: the resident daemon is the desktop tray's aggregator.
         // Its loopback `GET /api/v1/metrics/tokens?scope=fleet` merges local
@@ -2628,7 +2713,11 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             }),
             Some(join),
             Some(started_at),
-            Some((ui_credential_minter, session_capability_minter)),
+            Some((
+                ui_credential_minter,
+                session_capability_minter,
+                browser_session_minter,
+            )),
         )
     };
 
@@ -2749,7 +2838,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     let fleet_context = match loaded_config
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("configuration unavailable"))
-        .and_then(crate::fleet::FleetContext::for_host)
+        .and_then(crate::fleet::FleetContext::for_daemon)
     {
         Ok(ctx) => Some(ctx),
         Err(err) => {
@@ -2841,11 +2930,12 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                     // field is refreshed: the state directory and the session
                     // path are process-scoped and changing them under a live
                     // connection pool would be a different daemon.
+                    //
+                    // The declarations (`[servers.<name>] enroll = true`,
+                    // Self-Hosted-Fleet.md §3.2.1) are re-read with it, so a
+                    // poke after a configuration change applies the change.
                     match crate::config::load_config(None, None, None) {
-                        Ok(cfg) => {
-                            ctx.accept_remote_tasks =
-                                crate::fleet::accept_remote_tasks_from_config(&cfg);
-                        }
+                        Ok(cfg) => ctx.refresh_from_config(&cfg),
                         Err(err) => warn!(
                             error = %format!("{err:#}"),
                             "could not re-read daemon.accept-remote-tasks; reconciling with \
@@ -2909,11 +2999,15 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 let queue_writer = queue_writer.clone();
                 let upstream = upstream_for_control.clone();
                 let desktop = desktop_service_for_loop.clone();
-                let (ui_credential_minter, session_capability_minter) =
-                    credential_minters.clone().unzip();
+                let (ui_credential_minter, session_capability_minter, browser_session_minter) =
+                    match credential_minters.clone() {
+                        Some((ui, session, browser)) => (Some(ui), Some(session), Some(browser)),
+                        None => (None, None, None),
+                    };
                 let control_peer =
                     ah_server::rpc::server::ControlPeer::new(peer, ui_credential_minter)
                         .with_session_capability_minter(session_capability_minter)
+                        .with_browser_session_minter(browser_session_minter)
                         .with_desktop_service(desktop)
                         .with_fleet_status(Some(fleet_status))
                         .with_queue_writer(Some(queue_writer));
@@ -3411,6 +3505,15 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             drop(reconciling);
         })
     });
+    // Self-Hosted-Fleet.md §3.2.1: a declared enrollment is this daemon's to
+    // keep, with nobody to run `ah login` when the first attempt fails. The
+    // retry loop runs a pass only while one is unsettled, backing off, and is
+    // aborted with the daemon. Only a daemon that started with a declaration
+    // runs it; one added later applies at the next start or `ah` poke.
+    let fleet_declared_retry = fleet_context
+        .clone()
+        .filter(|ctx| !ctx.declared.entries.is_empty())
+        .map(|ctx| tokio::spawn(crate::fleet::declared::maintain(ctx, fleet_pool.clone())));
 
     // Phase 4b: signal the launcher / upgrade coordinator that we are ready.
     // Every readiness invariant now holds (PID file written, all IPC endpoints bound, the
@@ -3477,6 +3580,17 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         idle_holds.push(crate::daemon::idle::idle_hold(move || {
             let pool = pool.clone();
             async move { pool.has_active_enrollment().await.then_some("an active fleet enrollment") }
+        }));
+    }
+    // A declared enrollment (Self-Hosted-Fleet.md §3.2.1) holds the daemon up
+    // even while it is not connected: this daemon is what retries it, and an
+    // idle exit (status 0) is one the service manager does not restart.
+    if fleet_context
+        .as_ref()
+        .is_some_and(|ctx| ctx.accept_remote_tasks && !ctx.declared.entries.is_empty())
+    {
+        idle_holds.push(crate::daemon::idle::idle_hold(|| async {
+            Some("a declared fleet enrollment")
         }));
     }
     let idle_activity = activity.clone();
@@ -3576,6 +3690,10 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // not be in the middle of minting a new enrollment it is about to say
     // goodbye to.
     if let Some(handle) = fleet_startup_pass {
+        handle.abort();
+        let _ = handle.await;
+    }
+    if let Some(handle) = fleet_declared_retry {
         handle.abort();
         let _ = handle.await;
     }

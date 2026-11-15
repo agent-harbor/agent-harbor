@@ -2374,6 +2374,212 @@
           }
         }
       },
+      "AccountPickerAccount": {
+        "type": "object",
+        "description": "One account of the agent, as the picker lists it.",
+        "required": [
+          "account",
+          "current"
+        ],
+        "properties": {
+          "account": {
+            "type": "string",
+            "description": "The registry name."
+          },
+          "authMode": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What kind of credential the account holds (`subscription`, `api_key`,\n`issued_token`); `null` when the facts state none."
+          },
+          "current": {
+            "type": "boolean",
+            "description": "Whether it is the session's account now (`sessionId` only)."
+          },
+          "disabled": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountPickerDisabled",
+                "description": "`null` for an account the operator can choose."
+              }
+            ]
+          },
+          "headroom": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountPickerHeadroom",
+                "description": "The binding window and its remaining share; `null` with no reading."
+              }
+            ]
+          },
+          "plan": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The plan as the account limits data states it; `null` when it states\nnone."
+          },
+          "resetsAtMs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When the binding window resets (Unix milliseconds); `null` when\nunknown."
+          }
+        }
+      },
+      "AccountPickerDisabled": {
+        "type": "object",
+        "description": "The reason an account is listed but cannot be chosen.",
+        "required": [
+          "reason",
+          "message"
+        ],
+        "properties": {
+          "message": {
+            "type": "string",
+            "description": "The reason in words, as a client shows it (`5-hour limit, resets in 12m`)."
+          },
+          "reason": {
+            "$ref": "#/components/schemas/AccountPickerDisabledReason",
+            "description": "The kind of reason."
+          },
+          "untilMs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "For `limited`: when the limit resets (Unix milliseconds)."
+          }
+        }
+      },
+      "AccountPickerDisabledReason": {
+        "type": "string",
+        "description": "Why an account cannot be chosen (`disabled.reason`).",
+        "enum": [
+          "limited",
+          "policy",
+          "current",
+          "unavailable"
+        ]
+      },
+      "AccountPickerHeadroom": {
+        "type": "object",
+        "description": "The binding window of an account: the one with the least remaining share.",
+        "required": [
+          "window",
+          "remainingFraction"
+        ],
+        "properties": {
+          "remainingFraction": {
+            "type": "number",
+            "format": "double",
+            "description": "The remaining share of the window, 0 to 1."
+          },
+          "window": {
+            "type": "string",
+            "description": "The window (`5h`, `weekly`, `daily`, `monthly`)."
+          }
+        }
+      },
+      "AccountPickerItems": {
+        "type": "object",
+        "description": "The answer of `GET /api/v1/account-picker`.",
+        "required": [
+          "agent",
+          "pinned",
+          "strategies",
+          "accounts"
+        ],
+        "properties": {
+          "accounts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AccountPickerAccount"
+            },
+            "description": "Every account of the agent the caller may see, in the order of the\naccount limits page."
+          },
+          "agent": {
+            "type": "string",
+            "description": "The agent the items are for."
+          },
+          "pinned": {
+            "type": "boolean",
+            "description": "Whether the session (`sessionId`) was launched with a named account;\n`false` without a session."
+          },
+          "strategies": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AccountPickerStrategy"
+            },
+            "description": "The strategies the serving component offers, the default first, then\n`highest-limit` and `round-robin`."
+          }
+        }
+      },
+      "AccountPickerQuery": {
+        "type": "object",
+        "description": "Query of `GET /api/v1/account-picker`. Unknown fields are ignored: clients\nappend routing hints (the selected team) to every URL.",
+        "properties": {
+          "agent": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The agent type whose accounts are listed (`claude`, `codex`, …).\nRequired: the server answers `400` without it."
+          },
+          "repo": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For a launch with no session yet: the repository whose LLM policy\napplies. With neither this nor `sessionId`, only the agent's own limits\nand status count."
+          },
+          "sessionId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The session being switched: the repository LLM policy that applies is\nthe session's, `current` marks its account and `pinned` says whether it\nwas launched with a named account."
+          }
+        }
+      },
+      "AccountPickerStrategy": {
+        "type": "object",
+        "description": "One automatic-selection strategy the serving component offers\n(ASTR-AREQ1 of `specs/Remote-LLM-Proxy-Account-Selection.md`).",
+        "required": [
+          "name",
+          "title",
+          "description",
+          "default"
+        ],
+        "properties": {
+          "default": {
+            "type": "boolean",
+            "description": "Whether this is the default strategy (`balanced`)."
+          },
+          "description": {
+            "type": "string",
+            "description": "One line saying what the strategy does."
+          },
+          "name": {
+            "type": "string",
+            "description": "The name requests carry (`balanced`, `highest-limit`, `round-robin`)."
+          },
+          "title": {
+            "type": "string",
+            "description": "The title the picker shows (`Balanced (default)`)."
+          }
+        }
+      },
       "AccountPlan": {
         "type": "object",
         "description": "An account's plan tier after Anthropic's 2026-10-30 rename (milestone\nAL48): Max 5x is Max, Max 20x is Ultra. Served for `anthropic` accounts.",
@@ -4422,6 +4628,46 @@
           "policy_changed"
         ]
       },
+      "ApprovalCompletion": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "The person says it is done: approving the request on the card is the\nconfirmation. The default.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "person_confirms"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Agent Harbor verifies it: the surface's page has reached a page at or\nunder `url` (same origin, path at a segment boundary), a page only the\ncompleted step leads to, such as an order confirmation. Agent Harbor\nreads the page's address itself, and refuses an agent's action that\nwould open such a page.",
+            "required": [
+              "url",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "page_url_starts_with"
+                ]
+              },
+              "url": {
+                "type": "string",
+                "description": "The prefix of the confirmation page."
+              }
+            }
+          }
+        ],
+        "description": "How the person's step on an approval request's surface is known to be done\n(APR-AREQ3: \"the person's confirmation or a confirmation Agent Harbor can\nverify\")."
+      },
       "ApprovalDecisionRecord": {
         "type": "object",
         "description": "The answer to a request. Present once the request is `Completed`.",
@@ -4573,6 +4819,17 @@
           "step": {
             "$ref": "#/components/schemas/ApprovalStep",
             "description": "What will happen."
+          },
+          "surface": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ApprovalSurface",
+                "description": "The live surface prepared up to the person's step, when there is one."
+              }
+            ]
           }
         }
       },
@@ -4752,6 +5009,17 @@
             "$ref": "#/components/schemas/ApprovalStep",
             "description": "What will happen."
           },
+          "surface": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ApprovalSurface",
+                "description": "The live surface prepared up to the person's step, when there is one\n(`GET /api/v1/approval-requests/{id}/surface` hands a viewer its\nhandle). It is never recorded."
+              }
+            ]
+          },
           "taskId": {
             "type": [
               "string",
@@ -4903,6 +5171,30 @@
           "contract",
           "captcha"
         ]
+      },
+      "ApprovalSurface": {
+        "type": "object",
+        "description": "The live page an approval request carries, prepared up to the person's step\n(APR-AREQ3). It is not recorded.",
+        "required": [
+          "url"
+        ],
+        "properties": {
+          "completion": {
+            "$ref": "#/components/schemas/ApprovalCompletion",
+            "description": "How completion is known."
+          },
+          "paymentMethod": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The id of the vault payment method (APR-AREQ5) Agent Harbor fills the\npayment fields from when the session holds the payment capability that\ncovers this request. The id only: the details never leave the vault\nexcept into the page's own fields."
+          },
+          "url": {
+            "type": "string",
+            "description": "The page the surface opens on (http or https)."
+          }
+        }
       },
       "ApprovalVerdict": {
         "type": "string",
@@ -6531,6 +6823,26 @@
           }
         }
       },
+      "CloseThreadRequest": {
+        "description": "Body of `POST /api/v1/email/threads/{id}/close`.",
+        "properties": {
+          "note": {
+            "description": "A note (at most [`MAX_THREAD_NOTE_CHARS`] characters).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/EmailThreadOutcome",
+            "description": "How the thread ended."
+          }
+        },
+        "required": [
+          "outcome"
+        ],
+        "type": "object"
+      },
       "ClosureCredential": {
         "type": "object",
         "description": "A credential reference the materialization needs.",
@@ -6821,6 +7133,638 @@
             "description": "The owning subsystem's fragment name (e.g. `extras`)."
           }
         }
+      },
+      "ContextBodyUnavailableReason": {
+        "type": "string",
+        "description": "Why a holder no longer has the body (`reason` of a `410`).",
+        "enum": [
+          "session_ended",
+          "evicted",
+          "too_large",
+          "not_captured"
+        ]
+      },
+      "ContextBreakdown": {
+        "type": "object",
+        "description": "The context breakdown of one request: `GET\n/api/v1/sessions/{id}/context-breakdown`.",
+        "required": [
+          "sessionId",
+          "requestId",
+          "model",
+          "answeredAtMs",
+          "computedAtMs",
+          "window",
+          "prompt",
+          "output",
+          "counting",
+          "parts",
+          "toolSets",
+          "files",
+          "filesOmitted",
+          "otherToolResults",
+          "largestItems",
+          "cache"
+        ],
+        "properties": {
+          "answeredAtMs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When this answer was made, Unix ms, the holder's clock.",
+            "minimum": 0
+          },
+          "cache": {
+            "$ref": "#/components/schemas/ContextBreakdownCache",
+            "description": "The cache."
+          },
+          "computedAtMs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When the parts were counted (differs from `answeredAtMs` when the\nanswer came from the holder's cache).",
+            "minimum": 0
+          },
+          "costIfColdMicroUsd": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The next request's API-equivalent cost if the cache went cold, in\nmillionths of a dollar; absent, never 0, for an unpriced model.",
+            "minimum": 0
+          },
+          "counting": {
+            "$ref": "#/components/schemas/ContextBreakdownCounting",
+            "description": "How the counts were made."
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ContextBreakdownFile"
+            },
+            "description": "The files still in the context: at most 200, by descending tokens."
+          },
+          "filesOmitted": {
+            "$ref": "#/components/schemas/ContextBreakdownFilesOmitted",
+            "description": "The files not listed."
+          },
+          "largestItems": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ContextBreakdownLargestItem"
+            },
+            "description": "The largest tool results and attachments, at most 10."
+          },
+          "model": {
+            "type": "string",
+            "description": "The model that served it."
+          },
+          "otherToolResults": {
+            "$ref": "#/components/schemas/ContextBreakdownOtherToolResults",
+            "description": "The tool results no extractor attributes to a file."
+          },
+          "output": {
+            "$ref": "#/components/schemas/ContextBreakdownTokens",
+            "description": "The provider-reported output tokens."
+          },
+          "parts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ContextBreakdownPart"
+            },
+            "description": "The four parts, in the order system, tools, memory, messages."
+          },
+          "priceBasis": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ContextBreakdownPriceBasis",
+                "description": "What it was priced against; absent with the cost."
+              }
+            ]
+          },
+          "prompt": {
+            "$ref": "#/components/schemas/ContextBreakdownTokens",
+            "description": "The provider-reported prompt tokens (uncached, cache-read and\ncache-write input)."
+          },
+          "requestId": {
+            "type": "string",
+            "description": "The provider request it describes (the viewer's latest `main` usage\nrecord's `requestId`)."
+          },
+          "sessionId": {
+            "type": "string",
+            "description": "The Agent Harbor session."
+          },
+          "toolSets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ContextBreakdownToolSet"
+            },
+            "description": "The tools part by source."
+          },
+          "window": {
+            "$ref": "#/components/schemas/ContextBreakdownWindow",
+            "description": "The effective context window."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ContextBreakdownCache": {
+        "type": "object",
+        "description": "The request's cache shares and the state of its cache entry at the moment\nof the answer.",
+        "required": [
+          "readTokens",
+          "write5mTokens",
+          "write1hTokens",
+          "writeDefaultTokens",
+          "uncachedTokens",
+          "lifetime",
+          "expired"
+        ],
+        "properties": {
+          "expired": {
+            "type": "boolean",
+            "description": "Whether the entry's lifetime has passed."
+          },
+          "expiresInMs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The time left at `answeredAtMs`, a duration because the holder does\nnot see the viewer's clock; `0` with `expired: true` once it has\npassed; absent when the lifetime is unknown.",
+            "minimum": 0
+          },
+          "lifetime": {
+            "$ref": "#/components/schemas/ContextBreakdownCacheLifetime",
+            "description": "The lifetime in use."
+          },
+          "readTokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Input read from the cache.",
+            "minimum": 0
+          },
+          "uncachedTokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Input billed at the base rate.",
+            "minimum": 0
+          },
+          "write1hTokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Input written to a 1-hour entry.",
+            "minimum": 0
+          },
+          "write5mTokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Input written to a 5-minute entry.",
+            "minimum": 0
+          },
+          "writeDefaultTokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Input written at the provider's single lifetime.",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "ContextBreakdownCacheLifetime": {
+        "type": "string",
+        "description": "The cache lifetime in use.",
+        "enum": [
+          "5m",
+          "1h",
+          "default",
+          "unknown"
+        ]
+      },
+      "ContextBreakdownCounting": {
+        "type": "object",
+        "description": "How the counts were made.",
+        "required": [
+          "method",
+          "estimated",
+          "reason",
+          "scale"
+        ],
+        "properties": {
+          "estimated": {
+            "type": "boolean",
+            "description": "Whether the counts are estimates (true for every method but tiktoken)."
+          },
+          "method": {
+            "$ref": "#/components/schemas/ContextBreakdownCountingMethod",
+            "description": "The tokenizer."
+          },
+          "reason": {
+            "$ref": "#/components/schemas/ContextBreakdownCountingReason",
+            "description": "Why."
+          },
+          "scale": {
+            "type": "number",
+            "format": "double",
+            "description": "The provider's prompt tokens over the sum of the counts, before the\nparts were rescaled."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ContextBreakdownCountingMethod": {
+        "type": "string",
+        "description": "The tokenizer that produced the counts.",
+        "enum": [
+          "tiktoken",
+          "claude-legacy-bpe",
+          "estimated"
+        ]
+      },
+      "ContextBreakdownCountingReason": {
+        "type": "string",
+        "description": "Why counts are estimates.",
+        "enum": [
+          "ok",
+          "proportional",
+          "no_tokenizer",
+          "unsupported_model",
+          "budget"
+        ]
+      },
+      "ContextBreakdownErrorCode": {
+        "type": "string",
+        "description": "The `code` of a context-breakdown error (API.md § Context Breakdown).",
+        "enum": [
+          "invalid_request_id",
+          "unauthorized",
+          "session_not_found",
+          "request_superseded",
+          "body_unavailable",
+          "unparseable_body",
+          "too_many_requests",
+          "holder_error",
+          "holder_unreachable",
+          "holder_timeout"
+        ]
+      },
+      "ContextBreakdownFile": {
+        "type": "object",
+        "description": "A file still in the context.",
+        "required": [
+          "path",
+          "tokens",
+          "access",
+          "calls",
+          "estimated"
+        ],
+        "properties": {
+          "access": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "How it got into the context: a non-empty, sorted set of `read`,\n`edit`, `write`, `search`, `list`, `patch`, `mention`, `memory`."
+          },
+          "calls": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The tool calls (or injections) that put it there.",
+            "minimum": 0
+          },
+          "estimated": {
+            "type": "boolean",
+            "description": "Whether the count is an estimate."
+          },
+          "path": {
+            "type": "string",
+            "description": "The path as the agent gave it (cut at 1024 bytes)."
+          },
+          "ranges": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/ContextBreakdownLineRange"
+            },
+            "description": "The ranges present, sorted and merged (at most 64); `null` when the\nlines are unknown or there is no range to give."
+          },
+          "rangesTruncated": {
+            "type": "boolean",
+            "description": "Whether more ranges existed than are listed."
+          },
+          "tokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Its tokens.",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "ContextBreakdownFilesOmitted": {
+        "type": "object",
+        "description": "The files the 200-entry or size bound left out.",
+        "required": [
+          "count",
+          "tokens"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How many.",
+            "minimum": 0
+          },
+          "tokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Their tokens.",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "ContextBreakdownLargestItem": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "A tool result.",
+            "required": [
+              "tool",
+              "turn",
+              "tokens",
+              "estimated",
+              "kind"
+            ],
+            "properties": {
+              "estimated": {
+                "type": "boolean",
+                "description": "Whether the count is an estimate."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "toolResult"
+                ]
+              },
+              "tokens": {
+                "type": "integer",
+                "format": "int64",
+                "description": "Its tokens.",
+                "minimum": 0
+              },
+              "tool": {
+                "type": "string",
+                "description": "The tool."
+              },
+              "turn": {
+                "type": "integer",
+                "format": "int32",
+                "description": "The one-based conversation turn (user message) it belongs to.",
+                "minimum": 0
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "An image or document.",
+            "required": [
+              "mediaType",
+              "turn",
+              "tokens",
+              "estimated",
+              "kind"
+            ],
+            "properties": {
+              "estimated": {
+                "type": "boolean",
+                "description": "Whether the count is an estimate."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "attachment"
+                ]
+              },
+              "mediaType": {
+                "type": "string",
+                "description": "The media type."
+              },
+              "tokens": {
+                "type": "integer",
+                "format": "int64",
+                "description": "Its tokens.",
+                "minimum": 0
+              },
+              "turn": {
+                "type": "integer",
+                "format": "int32",
+                "description": "The one-based conversation turn it belongs to.",
+                "minimum": 0
+              }
+            }
+          }
+        ],
+        "description": "One of the largest tool results or attachments, named by what it is and\nwhere it is, never by its content."
+      },
+      "ContextBreakdownLineRange": {
+        "type": "object",
+        "description": "A one-based, inclusive range of lines.",
+        "required": [
+          "start",
+          "end"
+        ],
+        "properties": {
+          "end": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The last line.",
+            "minimum": 0
+          },
+          "start": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The first line.",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "ContextBreakdownOtherToolResults": {
+        "type": "object",
+        "description": "The tool results no extractor attributes to a file.",
+        "required": [
+          "tokens",
+          "count"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How many.",
+            "minimum": 0
+          },
+          "tokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Their tokens.",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "ContextBreakdownPart": {
+        "type": "object",
+        "description": "One part of the prompt.",
+        "required": [
+          "kind",
+          "tokens",
+          "estimated"
+        ],
+        "properties": {
+          "estimated": {
+            "type": "boolean",
+            "description": "Whether the count is an estimate."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ContextBreakdownPartKind",
+            "description": "Which part."
+          },
+          "tokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Its tokens; the four parts sum to the provider's prompt tokens.",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "ContextBreakdownPartKind": {
+        "type": "string",
+        "description": "The four kinds of part of a prompt.",
+        "enum": [
+          "system",
+          "tools",
+          "memory",
+          "messages"
+        ]
+      },
+      "ContextBreakdownPriceBasis": {
+        "type": "object",
+        "description": "What the cost was priced against.",
+        "required": [
+          "tableVersion",
+          "model"
+        ],
+        "properties": {
+          "model": {
+            "type": "string",
+            "description": "The model's row."
+          },
+          "tableVersion": {
+            "type": "string",
+            "description": "The price table's version."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ContextBreakdownProblem": {
+        "type": "object",
+        "description": "The body of a Problem+JSON context-breakdown error beyond the standard\nProblem fields: the `code`, and the code's own fields.",
+        "required": [
+          "code"
+        ],
+        "properties": {
+          "code": {
+            "$ref": "#/components/schemas/ContextBreakdownErrorCode",
+            "description": "The error code."
+          },
+          "latestRequestId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The request the holder keeps (`409`): the client asks again without\n`requestId`."
+          },
+          "reason": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ContextBodyUnavailableReason",
+                "description": "Why the body is unavailable (`410`)."
+              }
+            ]
+          }
+        }
+      },
+      "ContextBreakdownTokens": {
+        "type": "object",
+        "description": "A token count.",
+        "required": [
+          "tokens"
+        ],
+        "properties": {
+          "tokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Tokens.",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "ContextBreakdownToolSet": {
+        "type": "object",
+        "description": "The tools part divided by source.",
+        "required": [
+          "label",
+          "tokens",
+          "tools"
+        ],
+        "properties": {
+          "label": {
+            "type": "string",
+            "description": "`built-in`, or `mcp__<server>`."
+          },
+          "tokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Its tokens.",
+            "minimum": 0
+          },
+          "tools": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The number of definitions.",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "ContextBreakdownWindow": {
+        "type": "object",
+        "description": "The effective context window.",
+        "required": [
+          "tokens",
+          "source"
+        ],
+        "properties": {
+          "source": {
+            "type": "string",
+            "description": "`record` (the usage record's `contextWindowTokens`), `catalog` (the\nprice table) or `default` (200,000)."
+          },
+          "tokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Tokens.",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
       },
       "ContextFile": {
         "type": "object",
@@ -7433,6 +8377,17 @@
             "$ref": "#/components/schemas/ApprovalStep",
             "description": "What will happen."
           },
+          "surface": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ApprovalSurface",
+                "description": "A live page prepared up to the person's step (APR-AREQ3)."
+              }
+            ]
+          },
           "taskId": {
             "type": [
               "string",
@@ -7747,6 +8702,72 @@
           "status": {
             "$ref": "#/components/schemas/TaskStatus",
             "description": "Current status of the task (initially \"pending\")"
+          }
+        }
+      },
+      "CreateProposalRequest": {
+        "type": "object",
+        "description": "Hold a write-gated tool call (`POST /api/v1/proposals`).\n\nThe server re-evaluates the connector's `[connector_policy]` itself: the\nrequest only names the connector and the tool, never its tier, so a client\ncannot present a write-gated tool as anything else. Nor does the request\nname the workspace: the server derives it, and with it the organization\ncontext that routes the proposal, from its own record of `session_id`, which\nmust be a session it knows (an unknown or missing session is refused).",
+        "required": [
+          "extension",
+          "tool",
+          "session_id"
+        ],
+        "properties": {
+          "arguments": {
+            "description": "The tool-call arguments: a JSON object."
+          },
+          "extension": {
+            "type": "string",
+            "description": "The connector Extension (`stripe-finance`)."
+          },
+          "session_id": {
+            "type": "string",
+            "description": "The requesting session: a session the server knows. The proposal's\nworkspace is that session's workspace."
+          },
+          "supporting_documents": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Workspace-relative paths of the documents the call cites."
+          },
+          "tool": {
+            "type": "string",
+            "description": "The write-gated tool (`stripe.refunds.create`)."
+          }
+        }
+      },
+      "CreateProposalResponse": {
+        "type": "object",
+        "description": "The gateway's answer: the structured result the agent receives in place of\nthe tool's own.",
+        "required": [
+          "status",
+          "proposal_id",
+          "artifact_path",
+          "approval_category",
+          "proposal"
+        ],
+        "properties": {
+          "approval_category": {
+            "type": "string",
+            "description": "The approval category the proposal waits on."
+          },
+          "artifact_path": {
+            "type": "string",
+            "description": "The artifact's workspace-relative path."
+          },
+          "proposal": {
+            "$ref": "#/components/schemas/Proposal",
+            "description": "The proposal as recorded."
+          },
+          "proposal_id": {
+            "type": "string",
+            "description": "The proposal id (`prop_<ULID>`)."
+          },
+          "status": {
+            "type": "string",
+            "description": "Always `proposal_queued`."
           }
         }
       },
@@ -8386,6 +9407,19 @@
           "name": {
             "type": "string",
             "description": "The name, unique within the caller's team."
+          }
+        }
+      },
+      "DecideProposalRequest": {
+        "type": "object",
+        "description": "An approve or reject decision (`POST /api/v1/proposals/{id}/approve|reject`).",
+        "properties": {
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The approver's note. Required to reject."
           }
         }
       },
@@ -9209,6 +10243,388 @@
             }
           }
         }
+      },
+      "EmailFollowUp": {
+        "description": "The pending follow-up of a thread.",
+        "properties": {
+          "at": {
+            "description": "When it is due (ISO 8601, UTC).",
+            "type": "string"
+          },
+          "reminderText": {
+            "description": "The reminder text prepared for it; absent: the server's default text.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "taskId": {
+            "description": "The one-shot scheduled task that fires it.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "at",
+          "taskId"
+        ],
+        "type": "object"
+      },
+      "EmailReminder": {
+        "description": "The newest reminder the server prepared for a thread.",
+        "properties": {
+          "reason": {
+            "description": "Why nothing was sent, when it was not.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "requestId": {
+            "description": "Its approval request (the id of `GET /email/outbound/{id}`).",
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/FirstEmailState",
+            "description": "Where it is: waiting on the approval, sent, rejected, ..."
+          },
+          "text": {
+            "description": "The text it carries (the approved text once decided).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "requestId",
+          "state"
+        ],
+        "type": "object"
+      },
+      "EmailReplyState": {
+        "description": "Whether a reply is new or recorded.",
+        "enum": [
+          "new",
+          "recorded"
+        ],
+        "type": "string"
+      },
+      "EmailSuppressionList": {
+        "type": "object",
+        "description": "Response of `GET /api/v1/email/suppressions`.",
+        "required": [
+          "items",
+          "total"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EmailSuppressionView"
+            },
+            "description": "The suppressed addresses of the organization, newest first."
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many."
+          }
+        }
+      },
+      "EmailSuppressionView": {
+        "type": "object",
+        "description": "One suppressed address.",
+        "required": [
+          "address",
+          "reason",
+          "code",
+          "channelId",
+          "suppressedAt"
+        ],
+        "properties": {
+          "address": {
+            "type": "string",
+            "description": "The address."
+          },
+          "channelId": {
+            "type": "string",
+            "description": "The mailbox that learned of it."
+          },
+          "code": {
+            "type": "string",
+            "description": "The DSN status code that caused it; empty for a complaint."
+          },
+          "reason": {
+            "type": "string",
+            "description": "`hard_bounce` (RFC 3464 status 5.x.x) or `complaint` (RFC 5965)."
+          },
+          "suppressedAt": {
+            "type": "string",
+            "description": "When (ISO 8601)."
+          }
+        }
+      },
+      "EmailThreadList": {
+        "description": "Response of `GET /api/v1/email/threads`.",
+        "properties": {
+          "items": {
+            "description": "The threads, those needing attention first.",
+            "items": {
+              "$ref": "#/components/schemas/EmailThreadView"
+            },
+            "type": "array"
+          },
+          "total": {
+            "description": "How many.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "total"
+        ],
+        "type": "object"
+      },
+      "EmailThreadOutcome": {
+        "description": "How a closed thread ended.",
+        "enum": [
+          "quote",
+          "order",
+          "refusal",
+          "no_answer",
+          "other"
+        ],
+        "type": "string"
+      },
+      "EmailThreadOwnerView": {
+        "description": "Who owns a thread (receives its replies).",
+        "properties": {
+          "id": {
+            "description": "The agent name, session id or task id.",
+            "type": "string"
+          },
+          "kind": {
+            "description": "`agent`, `session` or `task`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "id"
+        ],
+        "type": "object"
+      },
+      "EmailThreadQuery": {
+        "description": "Query of `GET /api/v1/email/threads`.",
+        "properties": {
+          "limit": {
+            "description": "At most this many (default 100, at most [`MAX_THREAD_LIST`]).",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "needsAttention": {
+            "description": "Only threads that need attention.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "turn": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/EmailThreadTurn",
+                "description": "Only threads on this turn."
+              }
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "EmailThreadReply": {
+        "description": "One reply that reached a thread.",
+        "properties": {
+          "excerpt": {
+            "description": "The start of its text.",
+            "type": "string"
+          },
+          "from": {
+            "description": "Who wrote it.",
+            "type": "string"
+          },
+          "messageId": {
+            "description": "The reply's `Message-ID`, without angle brackets.",
+            "type": "string"
+          },
+          "receivedAt": {
+            "description": "When it arrived (ISO 8601).",
+            "type": "string"
+          },
+          "recordedAt": {
+            "description": "When the summary was recorded.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "recordedBy": {
+            "description": "Who recorded it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/EmailReplyState",
+            "description": "`new` until a summary is recorded."
+          },
+          "summary": {
+            "description": "What the reply says, once recorded.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "messageId",
+          "from",
+          "receivedAt",
+          "excerpt",
+          "state"
+        ],
+        "type": "object"
+      },
+      "EmailThreadTurn": {
+        "description": "Whose move it is on a thread.",
+        "enum": [
+          "them",
+          "us",
+          "closed"
+        ],
+        "type": "string"
+      },
+      "EmailThreadView": {
+        "description": "A thread's record, as the REST API serves it.",
+        "properties": {
+          "asked": {
+            "description": "What was asked.",
+            "type": "string"
+          },
+          "channelId": {
+            "description": "The mailbox it runs through.",
+            "type": "string"
+          },
+          "counterparty": {
+            "description": "Who we write to.",
+            "type": "string"
+          },
+          "createdAt": {
+            "description": "When the record was made (ISO 8601).",
+            "type": "string"
+          },
+          "followUp": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/EmailFollowUp",
+                "description": "The pending follow-up, if any."
+              }
+            ]
+          },
+          "id": {
+            "description": "The thread's id: the `Message-ID` of its first message.",
+            "type": "string"
+          },
+          "lastSentAt": {
+            "description": "When the newest message we sent left (ISO 8601).",
+            "type": "string"
+          },
+          "needsAttention": {
+            "description": "Whether the thread waits on a person or the agent: it is our turn, or\na reminder waits on its approval.",
+            "type": "boolean"
+          },
+          "newReplies": {
+            "description": "How many replies are still `new`.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "outcome": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/EmailThreadOutcome",
+                "description": "How it ended, once closed."
+              }
+            ]
+          },
+          "outcomeNote": {
+            "description": "The closing note.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "owner": {
+            "$ref": "#/components/schemas/EmailThreadOwnerView",
+            "description": "Who owns it."
+          },
+          "reminder": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/EmailReminder",
+                "description": "The newest reminder the server prepared, if any."
+              }
+            ]
+          },
+          "replies": {
+            "description": "The replies, oldest first (only in the single-thread view).",
+            "items": {
+              "$ref": "#/components/schemas/EmailThreadReply"
+            },
+            "type": "array"
+          },
+          "subject": {
+            "description": "The thread's subject.",
+            "type": "string"
+          },
+          "turn": {
+            "$ref": "#/components/schemas/EmailThreadTurn",
+            "description": "Whose move it is."
+          },
+          "updatedAt": {
+            "description": "When it last changed (ISO 8601).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "channelId",
+          "counterparty",
+          "subject",
+          "asked",
+          "owner",
+          "turn",
+          "lastSentAt",
+          "newReplies",
+          "needsAttention",
+          "createdAt",
+          "updatedAt"
+        ],
+        "type": "object"
       },
       "EndpointApproval": {
         "type": "object",
@@ -11593,6 +13009,76 @@
           }
         }
       },
+      "FirstEmailState": {
+        "type": "string",
+        "description": "Where a first message is.",
+        "enum": [
+          "awaiting_approval",
+          "approved",
+          "sending",
+          "sent",
+          "rejected",
+          "expired",
+          "withdrawn",
+          "refused"
+        ]
+      },
+      "FirstEmailStatus": {
+        "type": "object",
+        "description": "A first message and where it is, as the REST API serves it.",
+        "required": [
+          "requestId",
+          "state",
+          "from",
+          "to",
+          "subject",
+          "approval"
+        ],
+        "properties": {
+          "approval": {
+            "$ref": "#/components/schemas/ApprovalRequest",
+            "description": "The approval request, with its audit trail."
+          },
+          "from": {
+            "type": "string",
+            "description": "The mailbox address it leaves from."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why nothing was sent: the rejection's reason, or the refusal's cause."
+          },
+          "requestId": {
+            "type": "string",
+            "description": "The approval request that decides it (the id of this resource)."
+          },
+          "sent": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SentEmailIds",
+                "description": "Set once sent."
+              }
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/FirstEmailState",
+            "description": "Where it is."
+          },
+          "subject": {
+            "type": "string",
+            "description": "The subject."
+          },
+          "to": {
+            "type": "string",
+            "description": "The recipient."
+          }
+        }
+      },
       "FleetAssignment": {
         "type": "object",
         "description": "Complete fleet assignment result.\n\nAfter fleet selection, this describes which hosts were chosen as leader\nand followers, along with their assignment reasons.",
@@ -13021,6 +14507,121 @@
           }
         }
       },
+      "LlmProxyContextAnswer": {
+        "type": "object",
+        "description": "The body of `POST /api/v1/llm-proxy/context-requests/{id}`: a result or an\nerror, at most 256 KiB.",
+        "properties": {
+          "error": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/LlmProxyContextError",
+                "description": "The error."
+              }
+            ]
+          },
+          "result": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ContextBreakdown",
+                "description": "The breakdown."
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "LlmProxyContextError": {
+        "type": "object",
+        "description": "The error half of a proxy's answer to an ask.",
+        "required": [
+          "code"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "One of `request_superseded`, `body_unavailable`, `unparseable_body`,\n`holder_error` (the Context Breakdown table's codes, which the hub\nrelays with that table's status); another value is a `holder_error`."
+          },
+          "latest_request_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The request the holder keeps (`request_superseded`)."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the body is unavailable (`body_unavailable`)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "LlmProxyContextRequest": {
+        "type": "object",
+        "description": "One ask the hub hands a polling proxy.",
+        "required": [
+          "id",
+          "ah_session_id",
+          "capture_session_id",
+          "deadline_ms"
+        ],
+        "properties": {
+          "ah_session_id": {
+            "type": "string",
+            "description": "The Agent Harbor session asked about."
+          },
+          "capture_session_id": {
+            "type": "string",
+            "description": "The capture session the proxy holds the bodies under (the one its\nusage items named for the session)."
+          },
+          "deadline_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When the ask expires (Unix ms, the hub's clock); the proxy does not\nanswer after it.",
+            "minimum": 0
+          },
+          "id": {
+            "type": "string",
+            "description": "The ask's id, which the answer names."
+          },
+          "refresh": {
+            "type": "boolean",
+            "description": "Recompute instead of answering from the per-`(session, requestId)`\ncache."
+          },
+          "request_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The request the caller wants (the viewer's latest `main` usage\nrecord); absent: the last `main` request that completed with usage."
+          }
+        },
+        "additionalProperties": false
+      },
+      "LlmProxyContextRequests": {
+        "type": "object",
+        "description": "The answer to [`LLM_PROXY_CONTEXT_REQUESTS_PATH`].",
+        "required": [
+          "requests"
+        ],
+        "properties": {
+          "requests": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LlmProxyContextRequest"
+            },
+            "description": "At most [`LLM_PROXY_CONTEXT_REQUESTS_MAX`] asks; empty when the wait\nelapsed with none."
+          }
+        }
+      },
       "LlmProxyCustodianHealth": {
         "type": "object",
         "description": "What the proxy host reports about the custodian's unattended sync and the\nlimit view it reads (decisions Q75 and Q86). States and times only.",
@@ -14155,6 +15756,13 @@
           "body": {
             "type": "string",
             "description": "The text, with `{{field}}` placeholders."
+          },
+          "subject": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The subject of an email rendered from this template, with\n`{{field}}` placeholders that must be fields of the body. An email's\nsubject is words the counterparty reads too, so a template-covered\nemail takes its subject from here and never from the agent; a template\nwithout one cannot be used to send an email."
           }
         }
       },
@@ -15549,6 +17157,366 @@
           }
         }
       },
+      "Proposal": {
+        "type": "object",
+        "description": "A held write-gated tool call.",
+        "required": [
+          "id",
+          "extension",
+          "department",
+          "tool",
+          "approval_category",
+          "arguments",
+          "artifact_path",
+          "summary",
+          "created_at",
+          "routing",
+          "status",
+          "execution"
+        ],
+        "properties": {
+          "amount_usd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "The amount extracted from the arguments (USD)."
+          },
+          "approval_category": {
+            "type": "string",
+            "description": "The approval category."
+          },
+          "arguments": {
+            "description": "The exact tool-call arguments that run on approval."
+          },
+          "artifact_path": {
+            "type": "string",
+            "description": "The artifact's workspace-relative path."
+          },
+          "created_at": {
+            "type": "string",
+            "description": "RFC 3339 creation time."
+          },
+          "decision": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ProposalDecisionInfo",
+                "description": "The decision, once made."
+              }
+            ]
+          },
+          "department": {
+            "type": "string",
+            "description": "Its department."
+          },
+          "escalations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProposalEscalation"
+            },
+            "description": "Escalations of over-envelope approval attempts."
+          },
+          "execution": {
+            "$ref": "#/components/schemas/ProposalExecution",
+            "description": "The effect's state."
+          },
+          "extension": {
+            "type": "string",
+            "description": "The connector Extension."
+          },
+          "id": {
+            "type": "string",
+            "description": "`prop_<ULID>`."
+          },
+          "routing": {
+            "$ref": "#/components/schemas/ProposalRouting",
+            "description": "The approval route."
+          },
+          "session_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The requesting session."
+          },
+          "status": {
+            "$ref": "#/components/schemas/ProposalStatus",
+            "description": "The decision state."
+          },
+          "summary": {
+            "type": "string",
+            "description": "A one-line description."
+          },
+          "supporting_documents": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The documents the call cites."
+          },
+          "tool": {
+            "type": "string",
+            "description": "The write-gated tool."
+          }
+        }
+      },
+      "ProposalDecisionInfo": {
+        "type": "object",
+        "description": "The decision, once made.",
+        "required": [
+          "subject",
+          "at"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "description": "RFC 3339 time."
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The approver's note."
+          },
+          "person": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The organization person it mapped to."
+          },
+          "subject": {
+            "type": "string",
+            "description": "The authenticated principal."
+          }
+        }
+      },
+      "ProposalEscalation": {
+        "type": "object",
+        "description": "An over-envelope approval attempt that was escalated.",
+        "required": [
+          "from_subject",
+          "at"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "description": "RFC 3339 time."
+          },
+          "from_person": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Their person id, when bound."
+          },
+          "from_subject": {
+            "type": "string",
+            "description": "Who tried to approve."
+          },
+          "to_role": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The chain role it was escalated to; absent when no level covers the amount."
+          }
+        }
+      },
+      "ProposalExecution": {
+        "type": "object",
+        "description": "Where an approved proposal's effect stands.",
+        "required": [
+          "state"
+        ],
+        "properties": {
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For `ambiguous`: why the outcome is unknown."
+          },
+          "receipt": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ProposalExecutionReceipt",
+                "description": "The receipt, for `executed` and `failed`."
+              }
+            ]
+          },
+          "retryable": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "For `failed`: whether approving again retries it (nothing was sent)."
+          },
+          "state": {
+            "type": "string",
+            "description": "`not_started`, `executing`, `executed`, `failed` or `ambiguous`."
+          }
+        }
+      },
+      "ProposalExecutionReceipt": {
+        "type": "object",
+        "description": "The receipt of an ended execution.",
+        "required": [
+          "outcome",
+          "idempotency_key",
+          "response",
+          "at",
+          "attempts"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "description": "RFC 3339 time."
+          },
+          "attempts": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How many sends it took.",
+            "minimum": 0
+          },
+          "idempotency_key": {
+            "type": "string",
+            "description": "The idempotency key the effect carried (the proposal id)."
+          },
+          "outcome": {
+            "type": "string",
+            "description": "`effect_performed`, `execution_failed` or `dispatch_failed`."
+          },
+          "response": {
+            "description": "The receiver's answer."
+          },
+          "status": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The receiver's HTTP status, when it answered.",
+            "minimum": 0
+          }
+        }
+      },
+      "ProposalListResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/proposals`.",
+        "required": [
+          "proposals"
+        ],
+        "properties": {
+          "proposals": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Proposal"
+            },
+            "description": "The matching proposals, oldest first."
+          }
+        }
+      },
+      "ProposalRoutedLevel": {
+        "type": "object",
+        "description": "One level of the approval route.",
+        "required": [
+          "role",
+          "people",
+          "covering"
+        ],
+        "properties": {
+          "covering": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Those whose spend envelope covers the amount."
+          },
+          "people": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The people holding it."
+          },
+          "role": {
+            "type": "string",
+            "description": "The escalation-chain role asked at this level."
+          },
+          "role_covers": {
+            "type": "boolean",
+            "description": "Whether the role's own spend envelope covers the amount (decides the\nrouting of a role nobody holds yet)."
+          }
+        }
+      },
+      "ProposalRouting": {
+        "type": "object",
+        "description": "Where a proposal was routed.",
+        "required": [
+          "category",
+          "chain",
+          "levels",
+          "outcome"
+        ],
+        "properties": {
+          "amount_usd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "The amount checked against the envelopes (USD), when the tool has one."
+          },
+          "category": {
+            "type": "string",
+            "description": "`spend.approve`, `publication.approve` or `legal.approve`."
+          },
+          "chain": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The escalation chain's roles, in order."
+          },
+          "levels": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProposalRoutedLevel"
+            },
+            "description": "Each level with its people."
+          },
+          "notify_level": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "The index (into `levels`) approvers were notified at.",
+            "minimum": 0
+          },
+          "outcome": {
+            "type": "string",
+            "description": "`unrestricted`, `routed`, `envelope_exhausted` or `no_approver`."
+          }
+        }
+      },
+      "ProposalStatus": {
+        "type": "string",
+        "description": "A proposal's decision state.",
+        "enum": [
+          "pending",
+          "approved",
+          "rejected"
+        ]
+      },
       "PublishExecutionProfileRequest": {
         "type": "object",
         "description": "`POST /api/v1/execution-profiles/{name}/publish`.",
@@ -15714,6 +17682,19 @@
             "description": "Machine-readable reason (`activeSnapshot`, `liveBranchPoint`,\nor `notFound`)."
           }
         }
+      },
+      "RecordReplyRequest": {
+        "description": "Body of `POST /api/v1/email/threads/{id}/replies/{messageId}/record`.",
+        "properties": {
+          "summary": {
+            "description": "What the reply says (at most [`MAX_REPLY_SUMMARY_CHARS`] characters).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "summary"
+        ],
+        "type": "object"
       },
       "RecordingAppendRequest": {
         "type": "object",
@@ -17272,6 +19253,26 @@
           "retargeted"
         ]
       },
+      "ScheduleFollowUpRequest": {
+        "description": "Body of `PUT /api/v1/email/threads/{id}/follow-up`.",
+        "properties": {
+          "at": {
+            "description": "When to follow up: an RFC 3339 instant with an explicit offset\n(`2026-12-01T09:00:00+01:00` or `...Z`), in the future and at most\n[`MAX_FOLLOW_UP_DAYS`] days ahead.",
+            "type": "string"
+          },
+          "reminderText": {
+            "description": "The reminder to send when it passes with no reply. Absent: the server\nwrites a short default from what was asked. Either way it waits on an\napproval request unless a capability grant covers it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "at"
+        ],
+        "type": "object"
+      },
       "SecretShieldMode": {
         "type": "string",
         "description": "Shielding mode controlling how the proxy treats outbound bodies.",
@@ -17344,6 +19345,106 @@
               "type": "string"
             },
             "description": "Explicit literal values or secret-store references. Inline literals are\ndiscouraged in checked-in config."
+          }
+        }
+      },
+      "SendFirstEmailRequest": {
+        "type": "object",
+        "description": "Body of `POST /api/v1/email/outbound`.\n\nThe text is either the agent's own (`text`; a grant limited to templates\nnever covers it, so it waits for a person) or rendered\nby Agent Harbor from an approved template of the workspace policy\n(`template` and `templateFields`; the subject then comes from the\ntemplate too, and `subject` and `text` must be absent).",
+        "required": [
+          "to"
+        ],
+        "properties": {
+          "channelId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The agent mailbox (a `channels` id of the organization) it leaves\nfrom. Absent: the organization's only mailbox."
+          },
+          "evidence": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ApprovalEvidence"
+            },
+            "description": "What the agent gathered to show the approver."
+          },
+          "expiresAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When the approval request expires (ISO 8601). Absent: 24 hours."
+          },
+          "sessionId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The session that owns the thread, receives its replies and whose\ngrants may cover the message (an SDK caller's own session is used)."
+          },
+          "subject": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The subject; absent when `template` is used."
+          },
+          "taskId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The task sending it (an SDK caller's own task is used)."
+          },
+          "template": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The approved template to render the message from."
+          },
+          "templateFields": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "The values for the template's fields.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The agent's own text; absent when `template` is used."
+          },
+          "to": {
+            "type": "string",
+            "description": "The recipient: one plain address (`dealer@example.test`), no display\nname."
+          }
+        }
+      },
+      "SentEmailIds": {
+        "type": "object",
+        "description": "The ids a sent message left with.",
+        "required": [
+          "messageId",
+          "threadId"
+        ],
+        "properties": {
+          "messageId": {
+            "type": "string",
+            "description": "The RFC 5322 `Message-ID`, without angle brackets."
+          },
+          "threadId": {
+            "type": "string",
+            "description": "The thread it roots (its own `Message-ID`); a reply is matched to it."
           }
         }
       },
@@ -17709,7 +19810,7 @@
               "string",
               "null"
             ],
-            "description": "Provider or execution error for a failed session."
+            "description": "Provider or execution error for a `failed` session, or the first error\nan `interrupted` session's execution recorded, such as\n`agent exited with status N` for an agent that crashed (exited with a\nnon-zero code nobody's stop explains). Absent for every other status."
           },
           "recent_events": {
             "type": "array",
@@ -20477,6 +22578,29 @@
               }
             ],
             "description": "Session-lifecycle: the session parked because an **irreversible outward\nstep** it prepared waits on a person's approval, awaiting the decision\nvia `Session::deliver`. Emitted alongside `SessionAwaitingInput`,\nmirroring `LoginRequired`. Appended last so every earlier SSZ union\nindex is unchanged. See `specs/Interactive-Login-Requests.md`\n§ Approval requests."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionGitCommitMessageDigestEvent",
+                "description": "Badge attribution: the private message digest of the commit the\npreceding `SessionGitCommitAttributed` named\n(`specs/Public-Telemetry-Badges.md`). Appended last so every earlier\nSSZ union index is unchanged; a reader that does not know it drops it\nand keeps the commit."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "session_git_commit_message_digest"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "Badge attribution: the private message digest of the commit the\npreceding `SessionGitCommitAttributed` named\n(`specs/Public-Telemetry-Badges.md`). Appended last so every earlier\nSSZ union index is unchanged; a reader that does not know it drops it\nand keeps the commit."
           }
         ]
       },
@@ -21185,6 +23309,61 @@
           }
         }
       },
+      "SessionGitCommitMessageDigestEvent": {
+        "type": "object",
+        "description": "Badge attribution: the private digest of the message of a commit that a\n[`SessionGitCommitAttributedEvent`] attributed, carried by\n[`SessionEvent::SessionGitCommitMessageDigest`].\n\nEmitted right after the commit event it refines (and after its\n[`SessionGitCommitPatchIdEvent`], when the commit has one), for every\ncommit whose message is not empty. The per-user ledger uses it to count\nonce a commit it cannot match by patch id — one recorded before patch ids\nexisted, a merge, an empty commit — when another form of the same commit\ncarrying the same message was recorded close in time\n(`specs/Public-Telemetry-Badges.md` § \"Commit & PR Deduplication\nLedger\"). The message itself never leaves the executor; the digest is\nprivate like the fingerprints, because a short or common message can be\nconfirmed by hashing a guess. A reader that does not know this event\nstill counts the commit, without that deduplication.",
+        "required": [
+          "session_id",
+          "repo_fingerprint",
+          "commit_sha",
+          "message_digest_sha256",
+          "timestamp"
+        ],
+        "properties": {
+          "commit_sha": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The commit event's `commit_sha`."
+          },
+          "message_digest_sha256": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "64 lowercase hex chars:\n`SHA256(\"ah-badge-msg-v1:\" || canonical message)`, where the canonical\nmessage is the commit's subject and body with line endings, trailing\nwhitespace and surrounding blank lines normalized\n(`ah_badge_attribution::identity::canonical_commit_message`)."
+          },
+          "repo_fingerprint": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The commit event's `repo_fingerprint`."
+          },
+          "session_id": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The session of the commit event this refines. UTF-8 encoded."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The commit event's `timestamp`.",
+            "minimum": 0
+          }
+        }
+      },
       "SessionGitCommitPatchIdEvent": {
         "type": "object",
         "description": "Badge attribution: the blinded patch id of a commit that a\n[`SessionGitCommitAttributedEvent`] attributed, carried by\n[`SessionEvent::SessionGitCommitPatchId`].\n\nEmitted right after the commit event it refines, and only for a commit\nthat has a patch of its own. A reader that does not know this event still\ncounts the commit, without the rebase/cherry-pick deduplication the patch\nid adds.",
@@ -21841,6 +24020,15 @@
             "type": "integer",
             "format": "int64",
             "description": "When its response completed (or was cut), Unix milliseconds.",
+            "minimum": 0
+          },
+          "contextWindowTokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The context window the request ran with, in tokens, as the component\nthat held the request decided (`specs/LLM-Request-Capture.md`\nLRC-AREQ1, \"The effective context window\"); `None` when it did not say.\n\n**JSON only.** This variant's SSZ layout is frozen (`specs/Session-Events.md`\n§ Wire compatibility of the SSZ union, rule 2), so the field is left\nout of the SSZ encoding and decodes as `None` there. Its JSON form is an\noptional key, which a reader of an older build ignores.",
             "minimum": 0
           },
           "estimated": {
@@ -25073,6 +27261,183 @@
           "expired"
         ]
       },
+      "SurfaceAction": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Open a page.",
+            "required": [
+              "url",
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "navigate"
+                ]
+              },
+              "url": {
+                "type": "string",
+                "description": "An http or https URL."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Click an element.",
+            "required": [
+              "selector",
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "click"
+                ]
+              },
+              "selector": {
+                "type": "string",
+                "description": "A CSS selector naming exactly one element."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Put text into a field that is not a payment, identity or address field.",
+            "required": [
+              "selector",
+              "text",
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "type"
+                ]
+              },
+              "selector": {
+                "type": "string",
+                "description": "A CSS selector naming exactly one field."
+              },
+              "text": {
+                "type": "string",
+                "description": "The text."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "List the page's form fields and how each is classified. Never values.",
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "fields"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Fill the page's payment fields from the request's vault payment method.\nAllowed only when a payment grant of the session covered the request\n(within its caps and payees) and the page is on the request's site.",
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "fill_payment"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "One action an agent asks Agent Harbor to take on a request's surface\n(`POST /api/v1/approval-requests/{id}/surface/actions`). There is no raw\nkeyboard input and no script: typing is `type`, and it is refused for\npayment, identity and address fields (APR-AREQ3)."
+      },
+      "SurfaceActionResult": {
+        "type": "object",
+        "description": "What a surface action did. Never carries a field's value.",
+        "required": [
+          "url"
+        ],
+        "properties": {
+          "fields": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SurfaceField"
+            },
+            "description": "For `fields`: the page's form fields and their classification."
+          },
+          "filled": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "For `fill_payment`: the payment fields Agent Harbor filled, by role."
+          },
+          "leftForPerson": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "For `fill_payment`: the sensitive fields left for the person, by class."
+          },
+          "url": {
+            "type": "string",
+            "description": "The page's address after the action."
+          }
+        }
+      },
+      "SurfaceField": {
+        "type": "object",
+        "description": "A form field of a surface's page, as an agent may see it: what the page says\nit is and how Agent Harbor classifies it. Never a value.",
+        "required": [
+          "selector",
+          "tag",
+          "inputType",
+          "name",
+          "label",
+          "class",
+          "agentMayType"
+        ],
+        "properties": {
+          "agentMayType": {
+            "type": "boolean",
+            "description": "Whether an agent may type into it (false for every class but `other`)."
+          },
+          "class": {
+            "type": "string",
+            "description": "`payment`, `identity`, `address` or `other`."
+          },
+          "inputType": {
+            "type": "string",
+            "description": "The input type."
+          },
+          "label": {
+            "type": "string",
+            "description": "The label text."
+          },
+          "name": {
+            "type": "string",
+            "description": "The `name` attribute."
+          },
+          "selector": {
+            "type": "string",
+            "description": "A selector that names exactly this field."
+          },
+          "tag": {
+            "type": "string",
+            "description": "`input`, `textarea`, `select` or `contenteditable`."
+          }
+        }
+      },
       "SwitchOsAccountHandoff": {
         "type": "object",
         "description": "The account-affinity part of a `switch-os` handoff: what the target\nexecutor must preserve (`specs/Credentials-Management.md` § Executor\nMigration).",
@@ -26479,6 +28844,19 @@
           }
         },
         "additionalProperties": false
+      },
+      "UpdateThreadRequest": {
+        "description": "Body of `PATCH /api/v1/email/threads/{id}`.",
+        "properties": {
+          "asked": {
+            "description": "What was asked (at most [`MAX_THREAD_ASKED_CHARS`] characters).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
       },
       "UserPreferences": {
         "type": "object",

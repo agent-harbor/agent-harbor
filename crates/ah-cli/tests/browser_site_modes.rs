@@ -199,6 +199,8 @@ impl Drop for World {
 struct SeenRequest {
     method: String,
     target: String,
+    /// The request asked to open a WebSocket (`Upgrade: websocket`).
+    websocket: bool,
 }
 
 /// A loopback HTTP/1.1 fixture site. Every accepted TCP connection is
@@ -249,6 +251,7 @@ fn serve(stream: TcpStream, seen: &Mutex<Vec<SeenRequest>>, pages: &Pages) {
     let method = parts.next().unwrap_or_default().to_string();
     let target = parts.next().unwrap_or_default().to_string();
     let mut content_length = 0usize;
+    let mut websocket_key = None;
     loop {
         let mut header = String::new();
         if reader.read_line(&mut header).unwrap_or(0) == 0 || header == "\r\n" {
@@ -258,6 +261,9 @@ fn serve(stream: TcpStream, seen: &Mutex<Vec<SeenRequest>>, pages: &Pages) {
             if name.eq_ignore_ascii_case("content-length") {
                 content_length = value.trim().parse().unwrap_or(0);
             }
+            if name.eq_ignore_ascii_case("sec-websocket-key") {
+                websocket_key = Some(value.trim().to_string());
+            }
         }
     }
     let mut body = vec![0u8; content_length.min(1 << 20)];
@@ -265,7 +271,12 @@ fn serve(stream: TcpStream, seen: &Mutex<Vec<SeenRequest>>, pages: &Pages) {
     seen.lock().unwrap().push(SeenRequest {
         method: method.clone(),
         target: target.clone(),
+        websocket: websocket_key.is_some(),
     });
+    if let Some(key) = websocket_key {
+        accept_websocket(stream, &key);
+        return;
+    }
     let (status, headers, body) = pages(&method, &target);
     let mut response = format!(
         "HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n\
@@ -285,6 +296,28 @@ fn serve(stream: TcpStream, seen: &Mutex<Vec<SeenRequest>>, pages: &Pages) {
     let mut stream = stream;
     let _ = stream.write_all(response.as_bytes());
     let _ = stream.flush();
+}
+
+/// Complete a WebSocket opening handshake (RFC 6455 §4.2.2:
+/// <https://www.rfc-editor.org/rfc/rfc6455#section-4.2.2>) and hold the
+/// connection until the client closes it. No frames are sent.
+fn accept_websocket(mut stream: TcpStream, key: &str) {
+    use base64::Engine as _;
+    use sha1::{Digest, Sha1};
+    let mut hasher = Sha1::new();
+    hasher.update(key.as_bytes());
+    hasher.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    let accept = base64::engine::general_purpose::STANDARD.encode(hasher.finalize());
+    let _ = stream.write_all(
+        format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+             Sec-WebSocket-Accept: {accept}\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    let _ = stream.flush();
+    let mut sink = [0u8; 512];
+    while matches!(stream.read(&mut sink), Ok(n) if n > 0) {}
 }
 
 fn html(body: &str) -> (u16, Vec<(String, String)>, String) {
@@ -656,6 +689,120 @@ fn operator_only_site_refused() {
     }
 }
 
+/// `browser.fetch` is checked against the init the page sends. A script's
+/// init crosses into the host as parsed JSON, so it can carry an own
+/// `"__proto__"` key; embedded in the page as object-literal source, that key
+/// set the literal's prototype, so the page sent a POST (the prototype's
+/// `method`) that the host had checked as a GET. Only the network layer then
+/// refused it. Now the host builds the page's init from a validated,
+/// null-prototype copy and hands it over as JSON data: such an init is
+/// refused (`INVALID_ARGUMENT`) before anything is sent, and a
+/// method-override header is checked as the method it names. The read-only
+/// site sees none of these requests, and the network layer never had to
+/// refuse one (no `site_mode_refused` event names them).
+#[test]
+fn browser_fetch_checks_the_init_the_page_sends() {
+    let world = World::new("browser_fetch_checks_the_init_the_page_sends");
+    require_automation_host(&world);
+    let sites = Sites::start();
+    world.write_profile(PROFILE, restricted_site_modes());
+    let (agent, read_only) = (sites.agent_url(), sites.read_only_url());
+    let script = format!(
+        r#"
+const AGENT = {agent:?}, RO = {read_only:?};
+const out = {{}};
+async function attempt(name, fn) {{
+  try {{
+    out[name] = {{ ok: true, value: (await fn()) ?? null }};
+  }} catch (e) {{
+    out[name] = {{ ok: false, code: e.code ?? null, message: String(e.message), refusal: e.refusal ?? null }};
+  }}
+}}
+const protoPost = () => JSON.parse('{{"__proto__":{{"method":"POST","body":"x"}}}}');
+await browser.goto(RO + '/');
+await attempt('proto_post_read_only', () => browser.fetch(RO + '/via-proto-post', protoPost()));
+await attempt('override_post_read_only', () => browser.fetch(RO + '/via-override-post', {{
+  headers: {{ 'X-HTTP-Method-Override': 'POST' }},
+}}));
+await attempt('array_method_read_only', () => browser.fetch(RO + '/via-array-method', {{ method: ['POST'] }}));
+await attempt('get_read_only', () => browser.fetch(RO + '/via-checked-get', {{ method: 'GET' }}));
+await browser.goto(AGENT + '/');
+await attempt('proto_post_agent', () => browser.fetch(AGENT + '/via-proto-post', protoPost()));
+return out;
+"#
+    );
+    let output = world.run(
+        "run-script",
+        None,
+        &[
+            "browser",
+            "run-script",
+            "--profile",
+            PROFILE,
+            "--json",
+            "--timeout",
+            "120",
+        ],
+        &script,
+    );
+    if !output.status.success() {
+        world.fail(format!("run-script failed: {}", output.status));
+    }
+    let envelope = world.json_stdout(&output);
+    let report = &envelope["result"]["payload"];
+    world.log(format!(
+        "report={}",
+        serde_json::to_string_pretty(report).unwrap()
+    ));
+    for name in [
+        "proto_post_read_only",
+        "array_method_read_only",
+        "proto_post_agent",
+    ] {
+        let outcome = &report[name];
+        if outcome["ok"] != false || outcome["code"] != "INVALID_ARGUMENT" {
+            world.fail(format!(
+                "{name} must be refused as an invalid init before it is sent: {outcome}"
+            ));
+        }
+    }
+    expect_refused(
+        &world,
+        report,
+        "override_post_read_only",
+        "read-only",
+        "POST",
+    );
+    expect_ok(&world, report, "get_read_only");
+
+    let seen = sites.read_only.requests();
+    world.log(format!("read-only requests={seen:?}"));
+    for target in ["/via-proto-post", "/via-override-post", "/via-array-method"] {
+        if seen.iter().any(|r| r.target == target) {
+            world.fail(format!("{target} reached the read-only site: {seen:?}"));
+        }
+    }
+    if !seen.iter().any(|r| r.target == "/via-checked-get" && r.method == "GET") {
+        world.fail(format!(
+            "the checked GET never reached the read-only site: {seen:?}"
+        ));
+    }
+    if sites.agent.requests().iter().any(|r| r.target == "/via-proto-post") {
+        world.fail("the __proto__ init reached the agent site");
+    }
+    let network_refusals: Vec<&Value> = envelope["events"]
+        .as_array()
+        .map(|events| events.iter().filter(|e| e["type"] == "site_mode_refused").collect())
+        .unwrap_or_default();
+    world.log(format!("network-layer refusals={network_refusals:?}"));
+    if !network_refusals.is_empty() {
+        world.fail(format!(
+            "the host sent a request its own check should have refused (the network layer \
+             refused it): {network_refusals:?}"
+        ));
+    }
+}
+
 #[test]
 fn malformed_site_modes_refuse_the_profile() {
     let world = World::new("malformed_site_modes_refuse_the_profile");
@@ -818,6 +965,61 @@ return out;
     }
 }
 
+/// A service worker that answers every navigation itself, so a navigation
+/// it controls never reaches the network layer.
+const NAVIGATION_SW_JS: &str = "self.addEventListener('install', () => self.skipWaiting());\n\
+    self.addEventListener('activate', e => e.waitUntil(self.clients.claim()));\n\
+    self.addEventListener('fetch', e => {\n\
+      if (e.request.mode === 'navigate') {\n\
+        e.respondWith(new Response('<!doctype html><h1>SERVED BY WORKER</h1>',\n\
+          { headers: { 'content-type': 'text/html' } }));\n\
+      }\n\
+    });\n";
+
+/// The operator-only fixture, serving [`NAVIGATION_SW_JS`] at `/sw.js`.
+fn operator_site_with_worker() -> FixtureSite {
+    FixtureSite::start(Arc::new(|_, target| {
+        if target == "/sw.js" {
+            return (
+                200,
+                vec![("Content-Type".into(), "text/javascript".into())],
+                NAVIGATION_SW_JS.to_string(),
+            );
+        }
+        html("<h1>OPERATOR PAGE</h1>")
+    }))
+}
+
+/// The operator, before restricting the site, browsed it with this profile:
+/// its worker registers in the persistent profile and answers navigations.
+/// Fails the test unless the worker demonstrably took over.
+fn register_operator_worker(world: &World, operator_url: &str) {
+    world.write_profile(PROFILE, json!({}));
+    let setup = run_electron_script(
+        world,
+        "register-operator-worker",
+        &format!(
+            r#"{ATTEMPT_JS}
+await attempt('register', async () => {{
+  await browser.goto({operator_url:?} + '/');
+  return await browser.evaluate(
+    "navigator.serviceWorker.register('/sw.js').then(() => navigator.serviceWorker.ready).then(() => 'ready')");
+}});
+await attempt('served_by_worker', async () => {{
+  await browser.goto({operator_url:?} + '/check');
+  return await browser.evaluate('document.querySelector("h1").textContent');
+}});
+return out;
+"#
+        ),
+    );
+    if setup["served_by_worker"]["value"] != "SERVED BY WORKER" {
+        world.fail(format!(
+            "the fixture worker never took over the operator site: {setup}"
+        ));
+    }
+}
+
 /// A navigation an operator-only site's service worker would answer (the
 /// operator browsed the site with this profile, so its worker is still
 /// registered on disk) is refused like any other: the worker answers before
@@ -828,24 +1030,7 @@ return out;
 fn operator_only_site_service_worker_does_not_answer() {
     let world = World::new("operator_only_site_service_worker_does_not_answer");
     require_automation_host(&world);
-    const SW_JS: &str = "self.addEventListener('install', () => self.skipWaiting());\n\
-        self.addEventListener('activate', e => e.waitUntil(self.clients.claim()));\n\
-        self.addEventListener('fetch', e => {\n\
-          if (e.request.mode === 'navigate') {\n\
-            e.respondWith(new Response('<!doctype html><h1>SERVED BY WORKER</h1>',\n\
-              { headers: { 'content-type': 'text/html' } }));\n\
-          }\n\
-        });\n";
-    let operator = FixtureSite::start(Arc::new(|_, target| {
-        if target == "/sw.js" {
-            return (
-                200,
-                vec![("Content-Type".into(), "text/javascript".into())],
-                SW_JS.to_string(),
-            );
-        }
-        html("<h1>OPERATOR PAGE</h1>")
-    }));
+    let operator = operator_site_with_worker();
     let operator_url = format!("http://operator.localhost:{}", operator.port);
     const FORWARDING_SW_JS: &str = "self.addEventListener('install', () => self.skipWaiting());\n\
         self.addEventListener('activate', e => e.waitUntil(self.clients.claim()));\n\
@@ -980,6 +1165,499 @@ return out;
         world.fail(format!(
             "the operator-only site was contacted {} time(s): {:?}",
             after - before,
+            operator.requests()
+        ));
+    }
+}
+
+/// A popup the page opens on `about:blank` and then points at an
+/// operator-only site, in one synchronous step of page script, is refused
+/// like any other navigation, even when that site's service worker would
+/// answer it without a request reaching the network layer. The popup's
+/// navigation gate must therefore be in place before the popup's first
+/// navigation can start. Against a host that never gates the popup's own
+/// webContents this test fails (the worker's page is read through
+/// `browser.evaluatePopup`); on Electron 33 the host's earlier
+/// `did-create-window` placement was found to be in time for these three
+/// spellings, so the test guards the gate rather than reproducing a lost
+/// race.
+#[test]
+fn popup_navigated_before_gate_is_refused() {
+    let world = World::new("popup_navigated_before_gate_is_refused");
+    require_automation_host(&world);
+    let operator = operator_site_with_worker();
+    let operator_url = format!("http://operator.localhost:{}", operator.port);
+    let agent = FixtureSite::start(Arc::new(|_, _| html("<h1>AGENT PAGE</h1>")));
+    let agent_url = format!("http://agent.localhost:{}", agent.port);
+    register_operator_worker(&world, &operator_url);
+
+    world.write_profile(
+        PROFILE,
+        json!({ "sites": [{ "site": "operator.localhost", "mode": "operator-only" }] }),
+    );
+    let before = operator.connections.load(Ordering::SeqCst);
+    // Each variant opens the popup and navigates it before the opener's
+    // script yields, so nothing the host does after the popup exists can run
+    // in between.
+    let script = format!(
+        r#"{ATTEMPT_JS}
+const OP = {operator_url:?};
+const variants = {{
+  location_href: "const w = window.open('about:blank', 'race-a'); w.location.href = OP + '/race-href';",
+  location_replace: "const w = window.open('', 'race-b'); w.location.replace(OP + '/race-replace');",
+  document_location: "const w = window.open('about:blank'); w.document.location = OP + '/race-document';",
+}};
+for (const [name, body] of Object.entries(variants)) {{
+  await attempt(name, async () => {{
+    await browser.goto({agent_url:?} + '/');
+    await browser.evaluate('(() => {{ const OP = ' + JSON.stringify(OP) + '; ' + body + ' return true; }})()');
+    await new Promise(resolve => setTimeout(resolve, 2500));
+    return 'not refused';
+  }});
+}}
+await attempt('popups', async () => {{
+  const popups = await browser.popups();
+  const texts = [];
+  for (let i = 0; i < popups.length; i++) {{
+    try {{
+      texts.push(await browser.evaluatePopup(i, 'location.href + " " + document.body.innerText'));
+    }} catch (e) {{
+      texts.push('unreadable: ' + e.message);
+    }}
+  }}
+  return {{ popups, texts }};
+}});
+return out;
+"#
+    );
+    let report = run_electron_script(&world, "popup-race", &script);
+    for name in ["location_href", "location_replace", "document_location"] {
+        expect_refused(&world, &report, name, "operator-only", "GET");
+    }
+    let popups = serde_json::to_string(&report["popups"]).unwrap();
+    if popups.contains("SERVED BY WORKER") || popups.contains("operator.localhost") {
+        world.fail(format!(
+            "a popup reached the operator-only site (its worker answered): {popups}"
+        ));
+    }
+    let after = operator.connections.load(Ordering::SeqCst);
+    if after != before {
+        world.fail(format!(
+            "the operator-only site was contacted {} time(s): {:?}",
+            after - before,
+            operator.requests()
+        ));
+    }
+}
+
+/// A WebSocket is refused on a `read-only` site, whose messages could write
+/// over a GET handshake, and allowed on an `agent` site. The read-only
+/// fixture must never see the upgrade request.
+#[test]
+fn read_only_site_websocket_refused() {
+    let world = World::new("read_only_site_websocket_refused");
+    require_automation_host(&world);
+    let read_only = FixtureSite::start(Arc::new(|_, _| html("<h1>READ-ONLY PAGE</h1>")));
+    let agent = FixtureSite::start(Arc::new(|_, _| html("<h1>AGENT PAGE</h1>")));
+    world.write_profile(
+        PROFILE,
+        json!({ "sites": [{ "site": "readonly.localhost", "mode": "read-only" }] }),
+    );
+    let (ro, ag) = (read_only.port, agent.port);
+    let open_socket = |url: String| {
+        format!(
+            "new Promise(resolve => {{ const ws = new WebSocket({url:?}); \
+             ws.onopen = () => {{ ws.close(); resolve('open'); }}; \
+             ws.onerror = () => resolve('error'); \
+             setTimeout(() => resolve('timeout'), 8000); }})"
+        )
+    };
+    let script = format!(
+        r#"{ATTEMPT_JS}
+await attempt('agent_socket', async () => {{
+  await browser.goto('http://agent.localhost:{ag}/');
+  return await browser.evaluate({agent_js:?});
+}});
+await attempt('read_only_socket', () => browser.evaluate({read_only_js:?}));
+await attempt('read_only_socket_same_origin', async () => {{
+  await browser.goto('http://readonly.localhost:{ro}/');
+  return await browser.evaluate({read_only_js:?});
+}});
+return out;
+"#,
+        agent_js = open_socket(format!("ws://agent.localhost:{ag}/live")),
+        read_only_js = open_socket(format!("ws://readonly.localhost:{ro}/live")),
+    );
+    let report = run_electron_script(&world, "websockets", &script);
+    if report["agent_socket"]["value"] != "open" {
+        world.fail(format!(
+            "an agent site's WebSocket must open: {}",
+            report["agent_socket"]
+        ));
+    }
+    for name in ["read_only_socket", "read_only_socket_same_origin"] {
+        if report[name]["value"] != "error" {
+            world.fail(format!(
+                "{name}: a read-only site's WebSocket must fail: {}",
+                report[name]
+            ));
+        }
+    }
+    if !agent.requests().iter().any(|r| r.websocket) {
+        world.fail(format!(
+            "the agent fixture never saw the upgrade: {:?}",
+            agent.requests()
+        ));
+    }
+    let upgrades: Vec<SeenRequest> =
+        read_only.requests().into_iter().filter(|r| r.websocket).collect();
+    if !upgrades.is_empty() {
+        world.fail(format!(
+            "the read-only site received a WebSocket upgrade: {upgrades:?}"
+        ));
+    }
+    // The page itself was readable: the refusal is the socket's alone.
+    if !read_only.requests().iter().any(|r| r.method == "GET" && !r.websocket) {
+        world.fail("the read-only page was never loaded");
+    }
+}
+
+/// The real Electron automation host, spoken to over its stdio JSON-RPC as
+/// the CLI's `ElectronRpcClient` does (`crates/ah-cli/src/cloud_coding.rs`).
+/// The agent-driven paths other than `ah browser` (`ah ask`, the
+/// chat-history backfill, the login checks, the forwarding-setup window)
+/// are host methods; driving them here exercises the host's own choke point
+/// without the provider sign-in their CLI commands need first.
+struct AutomationHost {
+    child: std::process::Child,
+    lines: std::sync::mpsc::Receiver<String>,
+    next_id: u64,
+    world_log: PathBuf,
+}
+
+impl AutomationHost {
+    fn spawn(world: &World, profile_dir: &Path, env: &[(&str, String)]) -> Self {
+        use std::os::unix::process::CommandExt;
+        let previous = std::env::current_dir().ok();
+        let _ = std::env::set_current_dir(repo_root());
+        let config = ah_core::nodejs_interpreter::find_electron_for_automation();
+        if let Some(previous) = previous {
+            let _ = std::env::set_current_dir(previous);
+        }
+        let config = config.unwrap_or_else(|err| world.fail(format!("no automation host: {err}")));
+        let mut cmd = Command::new(&config.binary_path);
+        cmd.args(&config.pre_args)
+            .env("ELECTRON_EXECUTABLE", &config.binary_path)
+            .env("AGENT_BROWSER_PROFILES_DIR", &world.profiles_dir)
+            .env("TMPDIR", world.tmp.path());
+        if let Some(app_dir) = config.pre_args.first() {
+            cmd.env("ELECTRON_APP_ROOT", app_dir).env(
+                "ELECTRON_APP_ENTRY",
+                Path::new(app_dir).join("dist-electron/index.js"),
+            );
+        }
+        for (name, value) in env {
+            cmd.env(name, value);
+        }
+        let stderr_log = OpenOptions::new().append(true).open(&world.log_path).expect("log");
+        // SAFETY: setpgid is async-signal-safe; the group lets Drop end every
+        // Chromium helper the host started.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setpgid(0, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd
+            .arg("--remote-debugging-port=0")
+            .arg("--remote-debugging-address=127.0.0.1")
+            .arg("--automation-mode")
+            .arg(format!("--profile-path={}", profile_dir.display()))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(stderr_log))
+            .spawn()
+            .unwrap_or_else(|err| world.fail(format!("spawn the automation host: {err}")));
+        let stdout = child.stdout.take().expect("stdout");
+        let (tx, lines) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut host = Self {
+            child,
+            lines,
+            next_id: 1,
+            world_log: world.log_path.clone(),
+        };
+        host.wait_for(world, Duration::from_secs(120), |message| {
+            message["method"] == "ready"
+        });
+        host
+    }
+
+    fn wait_for(
+        &mut self,
+        world: &World,
+        timeout: Duration,
+        matches: impl Fn(&Value) -> bool,
+    ) -> Value {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let line = self
+                .lines
+                .recv_timeout(left)
+                .unwrap_or_else(|err| world.fail(format!("the automation host went quiet: {err}")));
+            let Ok(message) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if matches(&message) {
+                return message;
+            }
+        }
+    }
+
+    /// Send one request and return its whole response (`result` or `error`).
+    fn call(&mut self, world: &World, method: &str, params: Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        let request = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        let stdin = self.child.stdin.as_mut().expect("stdin");
+        writeln!(stdin, "{request}").expect("write request");
+        stdin.flush().expect("flush request");
+        let response = self.wait_for(world, Duration::from_secs(120), |message| {
+            message["id"] == id
+        });
+        let mut log = OpenOptions::new().append(true).open(&self.world_log).expect("log");
+        writeln!(log, "== {method} ==\n{request}\n-> {response}").unwrap();
+        response
+    }
+}
+
+impl Drop for AutomationHost {
+    fn drop(&mut self) {
+        if let Some(stdin) = self.child.stdin.as_mut() {
+            let _ = writeln!(
+                stdin,
+                r#"{{"jsonrpc":"2.0","id":0,"method":"shutdown","params":{{}}}}"#
+            );
+        }
+        thread::sleep(Duration::from_millis(500));
+        // The host leads its own process group (spawn), so this ends only
+        // processes this test started.
+        let pgid = self.child.id() as libc::pid_t;
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
+        let _ = self.child.wait();
+    }
+}
+
+/// Every agent-driven host path that opens an Agent Browser Profile's pages
+/// is bound by the profile's site modes (BRW-AREQ3), not only `ah browser`:
+/// `startSession` (provider automations), `submitResearchBrief` (`ah ask`)
+/// on the Electron browser and on the real-Chromium engine,
+/// `verifyLoginStatus` (`ah ask`'s and the login commands' sign-in check),
+/// `listThreads` / `getThread` (`ah threads`), and the chat-history backfill
+/// (`listConversationEnvelopes`, `fetchConversations`), and the
+/// forwarding-setup window opened in a profile (`setupBrowserOpen`). Every
+/// provider page points at an operator-only loopback fixture; each request
+/// must answer `SITE_MODE_REFUSED` and the fixture must see no connection.
+/// A malformed block refuses the profile on the same paths, and an agent
+/// site still opens (the refusals are the modes', not a broken host).
+#[test]
+fn agent_driven_host_paths_refuse_operator_only_site() {
+    let world = World::new("agent_driven_host_paths_refuse_operator_only_site");
+    require_automation_host(&world);
+    let operator = FixtureSite::start(Arc::new(|_, _| html("<h1>OPERATOR PAGE</h1>")));
+    let agent = FixtureSite::start(Arc::new(|_, _| html("<h1>AGENT PAGE</h1>")));
+    let operator_url = format!("http://127.0.0.1:{}/", operator.port);
+    // Loopback is the only override the host accepts for a provider's page
+    // (validateProviderUrlOverride), so the operator-only site is 127.0.0.1
+    // and the agent control site is agent.localhost.
+    let overrides: serde_json::Map<String, Value> = ["chatgpt", "claude", "gemini", "grok"]
+        .iter()
+        .map(|provider| ((*provider).to_string(), json!(operator_url)))
+        .collect();
+    // Every other host is operator-only too, so a path whose page is not
+    // overridable (getThread opens the provider's own conversation URL) is
+    // refused before it could reach a real site.
+    let restricted = json!({
+        "default": "operator-only",
+        "sites": [
+            { "site": "127.0.0.1", "mode": "operator-only" },
+            { "site": "agent.localhost", "mode": "agent" }
+        ]
+    });
+    world.write_profile(PROFILE, restricted);
+    let profile_dir = world.profiles_dir.join(PROFILE);
+    let chromium_dir = profile_dir.join("browsers/chromium");
+    let profile = profile_dir.to_string_lossy().into_owned();
+    let mut host = AutomationHost::spawn(
+        &world,
+        &profile_dir,
+        &[(
+            "AH_AUTOMATION_PROVIDER_URL_OVERRIDES",
+            Value::Object(overrides).to_string(),
+        )],
+    );
+    // Any existing file passes the executable checks; the refusal must come
+    // before anything is launched.
+    let executable = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+    let engine = json!({
+        "engine": "chromium",
+        "executablePath": executable,
+        "userDataDir": chromium_dir.to_string_lossy(),
+    });
+    let calls: Vec<(&str, &str, Value)> = vec![
+        (
+            "startSession",
+            "provider automation",
+            json!({ "provider": "chatgpt", "profilePath": profile,
+                    "options": { "headless": true, "startUrl": operator_url, "timeout": 30000 } }),
+        ),
+        (
+            "submitResearchBrief",
+            "ah ask",
+            json!({ "provider": "chatgpt", "profilePath": profile, "researchBrief": "q",
+                    "options": { "timeout": 30, "stream": false } }),
+        ),
+        (
+            "submitResearchBrief",
+            "ah ask --browser chromium",
+            json!({ "provider": "chatgpt", "profilePath": profile, "researchBrief": "q",
+                    "options": { "timeout": 30, "stream": false, "engine": engine } }),
+        ),
+        (
+            "verifyLoginStatus",
+            "sign-in check",
+            json!({ "provider": "chatgpt", "profilePath": profile, "options": { "timeout": 10 } }),
+        ),
+        (
+            "verifyLoginStatus",
+            "sign-in check, chromium engine",
+            json!({ "provider": "chatgpt", "profilePath": profile,
+                    "options": { "timeout": 10, "engine": engine } }),
+        ),
+        (
+            "listThreads",
+            "ah threads list",
+            json!({ "provider": "chatgpt", "profilePath": profile, "timeout": 15 }),
+        ),
+        (
+            "getThread",
+            "ah threads get",
+            json!({ "provider": "chatgpt", "profilePath": profile, "sessionId": "conv-0001",
+                    "timeout": 15 }),
+        ),
+        (
+            "listConversationEnvelopes",
+            "chat-history backfill (listing)",
+            json!({ "provider": "gemini", "profilePath": profile, "timeout": 15 }),
+        ),
+        (
+            "fetchConversations",
+            "chat-history backfill (reads)",
+            json!({ "provider": "chatgpt", "profilePath": profile, "timeout": 15,
+                    "items": [{ "id": "conv-0001" }] }),
+        ),
+        (
+            "setupBrowserOpen",
+            "forwarding setup --browser-profile",
+            json!({ "executablePath": executable, "userDataDir": chromium_dir.to_string_lossy(),
+                    "settingsOrigins": [operator_url.trim_end_matches('/')],
+                    "startUrl": format!("{operator_url}settings"), "timeoutMs": 10000 }),
+        ),
+    ];
+    for (method, path, params) in &calls {
+        let response = host.call(&world, method, params.clone());
+        let error = &response["error"];
+        if error["code"] != -32008 || error["data"]["code"] != "SITE_MODE_REFUSED" {
+            world.fail(format!(
+                "{method} ({path}) must be refused with SITE_MODE_REFUSED (-32008): {response}"
+            ));
+        }
+        let engine_path = params["options"]["engine"].is_object();
+        let named = if engine_path {
+            error["data"]["reason"] == "engine-cannot-enforce"
+        } else if *method == "setupBrowserOpen" {
+            error["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("127.0.0.1 is operator-only")
+        } else if *method == "getThread" {
+            // The provider's own conversation URL, refused by the default.
+            error["data"]["refusal"]["mode"] == "operator-only"
+                && error["data"]["refusal"]["site"].is_null()
+        } else {
+            error["data"]["refusal"]["site"] == "127.0.0.1"
+                && error["data"]["refusal"]["mode"] == "operator-only"
+        };
+        if !named {
+            world.fail(format!(
+                "{method} ({path}): the refusal must say why: {response}"
+            ));
+        }
+    }
+
+    // The control: the same host opens an agent site for the same profile.
+    let opened = host.call(
+        &world,
+        "startSession",
+        json!({ "provider": "chatgpt", "profilePath": profile,
+                "options": { "headless": true, "timeout": 30000,
+                             "startUrl": format!("http://agent.localhost:{}/", agent.port) } }),
+    );
+    if opened["result"]["sessionId"].as_str().is_none() {
+        world.fail(format!("an agent site must still open: {opened}"));
+    }
+    if agent.connections.load(Ordering::SeqCst) == 0 {
+        world.fail("the agent control site was never contacted");
+    }
+
+    // A malformed block refuses the profile on these paths too.
+    world.write_profile(
+        PROFILE,
+        json!({ "default": "operator-only",
+                "sites": [{ "site": "127.0.0.1", "mode": "operator_only" }] }),
+    );
+    for (method, _, params) in calls.iter().filter(|(method, _, _)| *method != "setupBrowserOpen") {
+        let response = host.call(&world, method, params.clone());
+        let message = response["error"]["message"].as_str().unwrap_or_default();
+        if response["error"].is_null() || !message.contains("siteModes.sites[0].mode") {
+            world.fail(format!(
+                "{method}: a malformed siteModes block must refuse the profile: {response}"
+            ));
+        }
+    }
+    let setup = host.call(&world, "setupBrowserOpen", calls.last().unwrap().2.clone());
+    if setup["error"]["code"] != -32602
+        || !setup["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("invalid siteModes")
+    {
+        world.fail(format!(
+            "setupBrowserOpen must refuse a profile with a malformed siteModes block: {setup}"
+        ));
+    }
+    drop(host);
+
+    let connections = operator.connections.load(Ordering::SeqCst);
+    world.log(format!(
+        "operator connections={connections} requests={:?}",
+        operator.requests()
+    ));
+    if connections != 0 {
+        world.fail(format!(
+            "the operator-only site was contacted {connections} time(s): {:?}",
             operator.requests()
         ));
     }

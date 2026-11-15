@@ -95,6 +95,13 @@ and a redacted `LaunchCapsule`. A crash after that commit leaves recoverable
 intent. AH must never create an untracked execution and attempt to record it
 afterward.
 
+A workspace the launch allocates for itself (an isolated working copy, a
+branch) is such an allocation. Before the workspace exists the launch cannot
+know its path, and so cannot know its complete capsule. It therefore commits the
+obligation first, naming the branch the workspace will be created as, with a
+provisional capsule, and replaces that capsule once the workspace exists and
+before anything else is allocated (section 3.1, rule 7).
+
 The obligation covers sessions started by AH task, ask, direct agent, TUI,
 REST, ACP, GUI-automation, and cloud-job surfaces. Every surface must use the
 same library-owned admission and start transaction. A process launched directly
@@ -154,6 +161,39 @@ approved `branch.ensure-privileged-session-prerequisites` contract from
 [Privileged Session Prerequisites](Privileged-Session-Prerequisites.md). A
 missing approval, unavailable privileged bootstrap, failed privilege drop, or
 unready prerequisite blocks recovery without closing the session obligation.
+
+### SS-6: A lost or stopped execution does not close the obligation
+
+An execution ends dormant in one of two ways, and neither is a fact SS-2
+accepts as closing an obligation
+([§2.1](#21-the-persisted-status-taxonomy-and-why-the-terminal-end-has-two-axes)):
+
+- A **lost** execution is recorded `interrupted`. The causes are a crash of
+  the agent by a signal, a non-zero exit code that no stop explains, a
+  recorder that vanished or that no one restarted within the adoption grace
+  period, a daemon restart or host reboot that left the row `running`, a
+  launch that lost its terminal, and a `SIGTERM` that a recorder or launch
+  receives at a reboot or logout.
+- A **deliberate** stop is recorded `stopped`. The evidence that tells the two
+  apart is the stop record written before or without any signal, such as the
+  `stopping` row or the task-manager stop of
+  [Session-Activity-States.md § How an execution ends](Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12).
+  A non-zero exit that has such a stop record stays `stopped`; one that has
+  none is `interrupted`.
+
+Neither status, and no exit code, signal, or classification of a status string
+(including the conservative classification of a pre-ledger session row),
+commits terminal desired state, completes the obligation, or releases the
+session's activation payload pins or other resources. A pre-ledger row whose
+status is `stopped` or `interrupted` is labelled `legacy_unmanaged` and stays
+open, and every in-use guard that decides whether a starting point or an
+image artifact may be tombstoned counts a `stopped` or `interrupted` session as
+holding it. A lost execution leaves the obligation selectable and claimable by a
+supervisor. When a completion proof races a lost execution or a recovery
+claim, the obligation closes only through the §8 compare-and-swap, with a
+proof for the current execution epoch; an `interrupted` status is never that
+proof. How a `stopped` session is resumed is NI-OD5's and §5's to specify; this
+requirement forbids only closing it.
 
 ## 2. State model
 
@@ -322,7 +362,8 @@ events, API projections, and recovery messages never expose secret values.
 
 The runtime or installed-version payload named by an open obligation is a live
 resource reference. Activation cleanup cannot remove it until the obligation is
-terminal or a compatible migration has atomically replaced the reference.
+terminal or a compatible migration has atomically replaced the reference. The
+payload is the runtime the launching process loaded (section 3.1, rule 8).
 The recorded agent executable is a live reference in the same way wherever
 Agent Harbor can hold it (a Nix GC root for a store path; self-updating and
 `npm -g` installs cannot be held, and Live-Upgrades.md says what a restart
@@ -350,8 +391,9 @@ so no adapter invents its own:
    as `--max-token 4096` and a boolean flag such as `--show-token` are not
    credentials and are kept. An `--env NAME=value` keeps `NAME` and drops
    `value`. Secrets stay out of the capsule by being absent: a masked
-   placeholder would fail the validator that guards the ledger. A projection
-   the validator still refuses refuses the launch before anything starts.
+   placeholder would fail the validator that guards the ledger. A launch
+   whose projection the validator still refuses is itself refused before
+   anything starts.
 2. **Prompt.** The task prompt is user content of unbounded size that may
    itself contain secrets. The capsule records its SHA-256
    (`prompt:sha256:<hex>`) in the prompt's place; recovery reads the recorded
@@ -364,8 +406,10 @@ so no adapter invents its own:
    decided here: it is an open requirement of M1. Until it is decided nothing
    is retained, and a recovery that needs the credential finds none, which is
    the missing-credential case of SS-3.
-4. **Order.** The adapter commits the obligation and capsule and pins the
-   runtime payload; commits the allocation fence and the `allocated` phase;
+4. **Order.** The adapter commits the obligation and capsule (for a launch that
+   allocates its own workspace, the obligation first and the final capsule once
+   the workspace exists: rule 7) and pins the runtime payload; commits the
+   allocation fence and the `allocated` phase;
    re-prepares the command independently and requires it to equal the
    committed capsule; then consumes the one-shot launch fence and spawns in the
    same step. A failure before the fence is consumed starts nothing. A failure
@@ -382,6 +426,61 @@ so no adapter invents its own:
 6. **Scope.** The start sequence covers a session's first launch. A relaunch
    after a stop, interruption or resume is a recovery attempt under a recovery
    claim (section 4), not a second start.
+7. **Workspace.** A launch that allocates its own workspace names the workspace
+   before it exists and keeps naming it while the obligation is open:
+   - The branch id is derived from the session id, so a retry names the same
+     branch. The obligation records it as both `branch_id` and owner identity
+     (the branch is the ownership root), and the allocator is handed the same
+     id.
+   - Before the allocator runs, the adapter commits the obligation with a
+     _provisional_ capsule: everything known without the workspace, with
+     `workspaceBinding` = `provisional`, no arguments, and as working directory
+     the directory the workspace is derived from. Nothing is launched from a
+     provisional capsule.
+   - After the allocator returns, the adapter replaces the provisional capsule
+     exactly once, by compare-and-swap on its revision, with the final capsule:
+     `workspaceBinding` = `bound`, `workspaceBranchId` = the branch, the realized
+     working directory and the complete command. The swap is permitted only while
+     the obligation is `progressing`, `planned`, without an allocation or launch
+     fence and without a payload pin, and only to a capsule that is not itself
+     provisional; the database enforces this, so no writer can replace a capsule
+     a second time, and it changes nothing else: the obligation, its
+     start-effect root and its runtime payload are those the provisional
+     capsule named. The one other change is the capability the launch records
+     (revision, version constraint and selection, section 6): it comes from
+     probing the agent binary in the environment the launcher is handed, which
+     does not exist before the workspace does, so the provisional capsule
+     records that nothing was probed and recovery never relaunches from it. An
+     exact replay returns the stored obligation.
+   - An obligation that names a branch protects it for as long as the
+     obligation is open, against two reapers. The death of the process that
+     created or owned the workspace, a launcher or the daemon that ran the
+     allocator, does not make it an abandoned resource: the owner-death teardown
+     of a session-owned workspace and the leak collector leave a branch that an
+     open obligation names. Only the obligation becoming terminal returns the
+     branch to the ordinary rules. Reclaiming the branch of an obligation that
+     stays open (a provisional capsule never bound, a failed allocation) is
+     reconciliation (section 4), not owner-death teardown, and it is delivered
+     by milestone M5. Until then it does not happen: such an obligation stays
+     open and `planned`, and its branch stays, until an authorized action
+     closes the obligation. The salvage reaper of the resource-intent
+     reconciler does not yet consult the obligation, so the protection above
+     does not extend to it.
+   - A failed allocator leaves the obligation open and `planned`, with no
+     fence: it starts nothing, and nothing can start the session from it.
+8. **Runtime payload.** The payload a launch pins is the runtime the launching
+   process loaded: the version of the activation store (or the immutable package
+   root) its `AH_RUNTIME_ROOT` names, not whichever runtime the store's current
+   pointer names when the launch happens. A daemon that still runs version 1
+   after an activation made version 2 current starts sessions that run version
+   1, and it is version 1 that their obligations keep alive. Only a process that
+   names no loaded runtime falls back to the current activation.
+   `AH_DAEMON_PAYLOAD_VERSION` is a fingerprint of the daemon executable.
+   Whatever starts a daemon computes it, for source-built daemons as well, so it
+   is not an installed-runtime marker, and a process with no other marker is an explicit
+   development/source runtime. A process with an installed marker and an
+   incomplete installation (a loaded runtime root and no activation store, or an
+   activation store with no usable runtime) launches nothing.
 
 ## 4. Reconciliation and exclusive recovery
 
@@ -523,6 +622,88 @@ that revision unless a compatible migration is explicitly proven. If no
 capability matches, AH either refuses the supervised launch or presents an
 explicit best-effort mode whose weaker behavior is visible before consent.
 
+### SS-7: Select the capability from a probe of the actual binary
+
+Before AH promises supervision of a launch, and again before a recovery
+relaunches anything, it probes the binary or backend that launch will run and
+selects the registry entry from that probe. Rationale: a capability is a
+property of an exact integration and version (this section), so only the
+binary actually run can prove one. Satisfaction is observed in the
+obligation and by the registry's typed refusals.
+
+- The probe resolves the executable exactly as the launch does, from the
+  environment the launch hands the agent, and returns the exact version
+  output and the `sha256:<hex>` digest of the resolved file. An ACP adapter
+  is probed by the ACP `initialize` handshake; it must negotiate every
+  capability the entry requires, and its version output is the `agentInfo`
+  it declares.
+- Selection refuses, with a typed refusal and without falling back to any
+  other entry, when the probe failed, the digest is not `sha256:<64 hex>`,
+  no version can be read, the version is outside the tested range (SemVer
+  precedence: a pre-release of the minimum is outside), the entry declares
+  no tested range, or the entry declares no probe. An entry that declares no
+  probe or no tested range is refused before anything is run.
+- A selected launch records the entry's revision id as
+  `capability_revision`, `=<version>` as `agent_version_constraint`, and in
+  the capsule's policy settings `capabilitySelection = selected` and
+  `agentExecutableDigest = <digest>`. The capsule's `executable_identity`
+  remains the Agent Harbor runtime that starts the agent.
+- Supervision is promised only by an entry that is `Supported` and names its
+  evidence test. A generated capability report or matrix cell renders every
+  other entry (`Unproven`, `Blocked`, or `Supported` without a test) as not
+  supported, so it can never count as passing.
+
+### SS-8: Recovery re-resolves the recorded revision
+
+Recovery re-resolves the obligation's recorded `capability_revision` against
+the current registry before it relaunches. Rationale: any change to an entry
+changes its revision id, and a session recorded under one recipe must not be
+resumed by another unless someone stated that the two recover alike.
+Satisfaction is observed by recovery's refusal of an unlisted change.
+
+- Recovery proceeds only when the recorded revision is the current entry's
+  revision id, or an explicit compatible-migration table lists exactly the
+  pair (recorded, current) with a justification. Pairs are not chained.
+- The fresh recovery probe must then select the current entry, by the same
+  rules as SS-7.
+- A record that lacks the software, the integration kind or the revision,
+  or names an integration kind that is no backend, is refused.
+- A record whose capsule records `capabilitySelection = refused:<refusal>`
+  is refused, whatever a later probe selects: that launch was never
+  promised supervision.
+
+> **Decision Needed:** When SS-7 refuses the capability selection of a
+> first launch, what happens to the launch?
+>
+> - Option A: The launch is refused (fail closed). Today this refuses every
+>   launch of an agent whose installed version is outside its tested range,
+>   and every ACP-client launch, because no ACP entry declares a tested
+>   range.
+> - Option B: The launch proceeds with no supervision promised, records the
+>   refusal, and recovery refuses to relaunch it (current behavior).
+> - Option C: The launch proceeds only after an explicit best-effort
+>   consent that shows the weaker behavior first (this section's
+>   best-effort mode); no consent input exists yet.
+>
+> Current behavior is Option B: the launch records
+> `capabilitySelection = refused:<refusal>`, the classified entry's
+> revision id as `capability_revision` and the requested version as
+> `agent_version_constraint`. The paragraph above SS-7 names only Options A
+> and C; Option B keeps what the REST first launch did before SS-7, which
+> launched every entry without an admission check.
+
+**Implementation.** The registry, its selection and refusals are
+`crates/ah-recovery-capability` (`Registry::select_software`,
+`Registry::probe_plan`, `Registry::select_for_recovery`); the migration table
+is `COMPATIBLE_MIGRATIONS` in its `migration.rs`. The probe is
+`crates/ah-agents/src/recovery_probe.rs`. What a launch records and how
+recovery re-resolves an obligation are `admission_capability` and
+`recovery_capability` in
+`crates/ah-session-supervision/src/capability_selection.rs`. The REST first
+launch (`crates/ah-rest-server/src/executor/managed_launch.rs`) probes and
+records; no recovery relaunch exists yet (milestone M5), so
+`recovery_capability` has no production caller.
+
 ### Baseline agent families
 
 The registry must classify every `AgentSoftware` launchable by AH, including
@@ -648,14 +829,43 @@ approve any `structured_context` or `replay` result that omits, summarizes, or
 changes the semantics of recorded context. Unsupported targets fail preflight
 before the source execution is quiesced or a fork obligation is allocated.
 
-**Implementation (FSA7 of the Fleet Session Archive plan).** The import-mode
-enum is `AhrImportMode` in `crates/ah-domain-types/src/session_supervision.rs`.
-The capability is `AhrImportCapability`, returned per agent by
-`ahr_import_capability` in `crates/ah-agents/src/ahr_import.rs`. It names the
-mode, whether the result is installed in the agent's own store, and that tool
-names are kept. It converts nothing itself: the conversion is the production
-`AgentSessionWriter` the session forker registers
-(`session_writer_registry.rs`), fed by the AHR reader of `ah session export`.
+**Implementation.** The import-mode enum is `AhrImportMode` in
+`crates/ah-domain-types/src/session_supervision.rs`. The capability is
+`AhrImportCapability`, returned per agent by `ahr_import_capability` in
+`crates/ah-agents/src/ahr_import.rs`. It converts nothing itself: the
+conversion is the production `AgentSessionWriter` the session forker
+registers (`session_writer_registry.rs`), fed by the AHR reader of
+`ah session export`. Its data comes from the agent's native-CLI entry in the
+§6 recovery capability registry (`crates/ah-recovery-capability`), whose
+`ahr_import` declaration carries the mode, the target's context limit and its
+compaction behaviour, so the entry's revision digest covers them. An agent is
+an advertised target (`advertised_continuation_targets`) only when that entry
+declares an import and a production writer is registered for it; a writer
+alone does not make one (`agy` has a writer and no import). The capability
+reports:
+
+- the mode, and whether the result is installed in the agent's own store;
+- the registry revision it was read from (`<key>#r<n>+sha256:<hex>`) and the
+  entry's tested version range;
+- the tool-name mapping of the production writer: `identity` for Claude Code,
+  Codex and Grok Build; `target_tools` for Gemini CLI and Qwen Code
+  (`map_tool_name_to_gemini`), goose (`map_tool_name_to_goose`) and opencode
+  (`map_tool_name_to_opencode`), which rename known tools to the target's
+  own (`Bash` becomes `run_shell_command`, `developer__shell`, `bash`);
+- the target's context limit: undeclared for every agent, because the window
+  belongs to the model a profile selects and no source states it;
+- the target's own compaction, with its source: Claude Code, Codex, Gemini CLI
+  and Grok Build compact automatically; goose, opencode and Qwen Code are
+  undeclared. No writer compacts;
+- what the production writer loses of the history the target model receives
+  (`WriterLoss`, declared beside each writer): every writer drops observed
+  file modifications, sub-agent markers and captured LLM requests, and all
+  but Codex drop observed terminal commands (Codex writes them as `Bash`
+  calls). Claude Code, Codex, Gemini CLI, Qwen Code, goose and opencode drop
+  thinking (Codex keeps it only as a display event); Grok Build keeps it.
+  Gemini CLI and Qwen Code also merge a turn's assistant text into one model
+  message ahead of its tool calls, so text that followed a tool result is
+  seen before it.
 
 | Agent                                              | Mode                 | Result                                                                                                  |
 | -------------------------------------------------- | -------------------- | ------------------------------------------------------------------------------------------------------- |
@@ -678,17 +888,35 @@ AntiGravity is refused because `agy` resumes only from its own
 `conversations/<id>.db`. `replay` is offered by no agent.
 
 Each import reports its coverage (`AhrReadCoverage`, in
-`crates/ah-cli/src/session_file_cmd.rs`):
+`crates/ah-cli/src/session_file_cmd.rs`) and the digest of what it wrote:
 
 - the covered AHR sequence (the highest `event_idx` read);
 - the `SessionEvent` types that map to no timeline event, with their counts;
 - the raw native records an imported AHR carries;
 - the tool results paired with their call by `tool_execution_id`, and those
   whose call is not in the recording;
-- whether the import is lossless: only when nothing was left out.
+- the events of the history the target's writer loses, by loss, and the
+  tool names it renames;
+- whether the import is lossless: only when nothing was left out, by the
+  read or by the writer;
+- the artifact digest, `sha256:<hex>` of the session file as written.
 
-The context limit and compaction behavior are not modelled. No writer
-compacts, and no limit is checked.
+The preflight of a continuation import is
+`preflight_continuation_import` (`crates/ah-cli/src/session_resume_archived.rs`).
+It refuses an agent that is no target before the AHR is read, then reads the
+AHR and applies the default context policy. It writes nothing, so a refusal
+leaves no trace. The policy asks for an approval only where the paragraph
+above does, for `structured_context` and `replay` results:
+
+- a `native` import (Claude Code, Codex) is admitted. What it loses is
+  reported in its coverage, not refused, so the archived resume of those
+  sessions works with the preflight in front of it;
+- a `replay` result, and a lossy `structured_context` result, are refused,
+  because no request can carry an approval yet;
+- a lossless `structured_context` import is refused while the target's
+  context limit is undeclared, because the target may then compact the
+  history it is given. No limit is declared yet, so no `structured_context`
+  import is admitted today.
 
 The consumer is `ah session resume <id> --agent claude-code|codex` and its
 local form `ah session resume-ahr`
@@ -700,10 +928,10 @@ launch names the installed transcript to `ah agent record`, which follows it
 from its length at launch, so the resumed turns are recorded as conversation
 events and the imported history is not recorded again. They are not yet steps
 of the durable `SessionContinuationOperation`: there is no checkpoint, fencing
-or approval gate, and a resumed session is a new session linked by
-`continues_from`. A native session imported into the server is an ordinary
-recorded session with an AHR, so it resumes through this capability like any
-recorded one.
+or approval gate, they do not run the preflight above, and a resumed session
+is a new session linked by `continues_from`. A native session imported into
+the server is an ordinary recorded session with an AHR, so it resumes through
+this capability like any recorded one.
 
 ### 7.4 AHR continuation checkpoint
 

@@ -282,6 +282,34 @@ and the episode's start, end and how it ended stay visible for a month.
   the metrics and the Grafana table, and the alert fires while it is
   refused.
 
+### RLP-AREQ8: Luna fallback is a user setting the proxy applies only at exhaustion
+
+✗ Not met. Not designed yet; the decision came out of
+[Credentials-Management.md § Operator decisions](Credentials-Management.md#mas-operator-decisions) (OD-30).
+`[status:proposed]` until the operator confirms the wording.
+
+Operator, 2026-11-14: "this feature sounds like something that the user of agent harbor should control with a
+separate knob (whether they want to be switched to luna when all OpenAI accounts are exhausted). In the proxy, we
+should remove it until all accounts are really exhausted and add it back then if the user configuration asks for
+it. The user configuration should obviously be consulted as well when launching codex in the first place. This
+makes the enabled case a bit tricky to handle as codex will think the feature is enabled while our proxy will
+actively drop it from the requests until it's really necessary."
+
+Whether a Codex session falls back to OpenAI's Luna Reserve once its ordinary usage is blocked is a setting of the
+user of Agent Harbor. When the setting is off, no Codex request reaches the provider with the Luna Reserve opt-in
+(`x-openai-codex-luna-reserve: 1`). When it is on, Codex is launched with the feature enabled, and the proxy
+withholds the opt-in from every Codex request while any OpenAI account of the fleet can still serve, and passes it
+only once every OpenAI account is really exhausted.
+
+- _Rationale:_ the opt-in makes the provider record an experiment exposure for the account and moves a session onto
+  a different model, which the user should choose; an account's own limit is not "every account exhausted", so
+  sending the opt-in while another account could serve spends the fallback early and records the exposure for
+  nothing. The selection and reset-credit mechanisms of Credentials-Management.md never send it from a passive read.
+- _Observed:_ against a fixture provider, with the setting on, a Codex session on a fleet with one serving account
+  carries no opt-in header on any request, the same session carries it on the first request after the last
+  account is exhausted, and with the setting off it never carries it; Codex's own state shows the feature enabled in
+  the first two cases; the decision to pass or strip is an audit event and a metric.
+
 ## Documents
 
 | Document                                                                           | Holds                                                                                                                                                      |
@@ -545,27 +573,27 @@ names, window kinds and scopes, request outcomes, health states, switch
 reasons, shim outcomes, pass-on causes and backend names; no token, token
 digest, credential, device id or capture session id is exported.
 
-| Metric                                                                                                                                                                                                                                                | Type           | Served by    |
-| ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------- | ------------ |
-| `requests_total{outcome}`                                                                                                                                                                                                                             | counter        | both         |
-| `active_requests`                                                                                                                                                                                                                                     | gauge          | both         |
-| `request_duration_seconds` (`_sum`, `_count`)                                                                                                                                                                                                         | summary        | both         |
-| `credential_wait_seconds_total`, `rate_limit_wait_seconds_total`                                                                                                                                                                                      | counter        | both         |
-| `account_healthy{agent,account}`, `account_health_state{agent,account,state}`                                                                                                                                                                         | gauge          | serve-remote |
-| `account_health_cause{agent,account,cause}`, `account_refused_since_timestamp_seconds{agent,account}`, `account_refusal_last_recheck_timestamp_seconds{agent,account}`, `account_refusal_resolved_timestamp_seconds{agent,account,cause}` (RLP-AREQ7) | gauge          | serve-remote |
-| `account_refusal_rechecks_total{agent,account,outcome}` (RLP-AREQ7)                                                                                                                                                                                   | counter        | serve-remote |
-| `account_limited{agent,account}`                                                                                                                                                                                                                      | gauge          | serve-remote |
-| `account_window_utilization_ratio{agent,account,window,scope}`                                                                                                                                                                                        | gauge          | serve-remote |
-| `account_window_reset_timestamp_seconds{agent,account,window,scope}`                                                                                                                                                                                  | gauge          | serve-remote |
-| `capture_sessions_active`, `account_live_sessions{agent,account}`                                                                                                                                                                                     | gauge          | serve-remote |
-| `live_tokens_active`, `live_connections`, `attached_shims`, `switch_not_adopted_versions`                                                                                                                                                             | gauge          | serve-remote |
-| `account_switches_total{agent,reason}`, `switch_shim_outcomes_total{agent,outcome,reason}`                                                                                                                                                            | counter        | serve-remote |
-| `limits_passed_on_total{agent,cause}`                                                                                                                                                                                                                 | counter        | serve-remote |
-| `ingest_buffer_entries`; `ingest_dropped_total`, `ingest_rejected_total`                                                                                                                                                                              | gauge; counter | serve-remote |
-| `token_verifier_last_good_tokens`; `token_verifier_stale_acceptances_total` (decision Q117)                                                                                                                                                           | gauge; counter | serve-remote |
-| `ca_not_after_timestamp_seconds`                                                                                                                                                                                                                      | gauge          | serve-remote |
-| `prepared_sessions`, `prompt_tokens_total`, `completion_tokens_total`                                                                                                                                                                                 | gauge; counter | proxy        |
-| `backend_healthy{backend}`, `backend_circuit_open{backend}`, `backend_active_requests{backend}`                                                                                                                                                       | gauge          | proxy        |
+| Metric                                                                                                                                                                                                                                                        | Type           | Served by    |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------- | ------------ |
+| `requests_total{outcome}`                                                                                                                                                                                                                                     | counter        | both         |
+| `active_requests`                                                                                                                                                                                                                                             | gauge          | both         |
+| `request_duration_seconds` (`_sum`, `_count`)                                                                                                                                                                                                                 | summary        | both         |
+| `credential_wait_seconds_total`, `rate_limit_wait_seconds_total`                                                                                                                                                                                              | counter        | both         |
+| `account_healthy{agent,account}`, `account_health_state{agent,account,state}`                                                                                                                                                                                 | gauge          | serve-remote |
+| `account_health_cause{agent,account,cause}`, `account_refused_since_timestamp_seconds{agent,account}`, `account_refusal_last_recheck_timestamp_seconds{agent,account,outcome}`, `account_refusal_resolved_timestamp_seconds{agent,account,cause}` (RLP-AREQ7) | gauge          | serve-remote |
+| `account_refusal_rechecks_total{agent,account,outcome}` (RLP-AREQ7)                                                                                                                                                                                           | counter        | serve-remote |
+| `account_limited{agent,account}`                                                                                                                                                                                                                              | gauge          | serve-remote |
+| `account_window_utilization_ratio{agent,account,window,scope}`                                                                                                                                                                                                | gauge          | serve-remote |
+| `account_window_reset_timestamp_seconds{agent,account,window,scope}`                                                                                                                                                                                          | gauge          | serve-remote |
+| `capture_sessions_active`, `account_live_sessions{agent,account}`                                                                                                                                                                                             | gauge          | serve-remote |
+| `live_tokens_active`, `live_connections`, `attached_shims`, `switch_not_adopted_versions`                                                                                                                                                                     | gauge          | serve-remote |
+| `account_switches_total{agent,reason}`, `switch_shim_outcomes_total{agent,outcome,reason}`                                                                                                                                                                    | counter        | serve-remote |
+| `limits_passed_on_total{agent,cause}`                                                                                                                                                                                                                         | counter        | serve-remote |
+| `ingest_buffer_entries`; `ingest_dropped_total`, `ingest_rejected_total`                                                                                                                                                                                      | gauge; counter | serve-remote |
+| `token_verifier_last_good_tokens`; `token_verifier_stale_acceptances_total` (decision Q117)                                                                                                                                                                   | gauge; counter | serve-remote |
+| `ca_not_after_timestamp_seconds`                                                                                                                                                                                                                              | gauge          | serve-remote |
+| `prepared_sessions`, `prompt_tokens_total`, `completion_tokens_total`                                                                                                                                                                                         | gauge; counter | proxy        |
+| `backend_healthy{backend}`, `backend_circuit_open{backend}`, `backend_active_requests{backend}`                                                                                                                                                               | gauge          | proxy        |
 
 The names follow the Prometheus naming practice
 (<https://prometheus.io/docs/practices/naming/>): base units (seconds, not
@@ -586,6 +614,27 @@ than kept beside the new ones:
 is `0`; `account_health_state` tells suspect from unhealthy). A family with no
 sample (no server link, no window observed yet) is still described by its
 `# HELP` and `# TYPE` lines.
+
+The RLP-AREQ7 series exist only while they say something. `account_health_cause`
+has one sample, `1`, for the cause of an account's current unhealthy mark
+(`persisted`, `second_channel_confirmed`, `organization_refused`), and none once
+the mark ends, so an alert on `{cause="organization_refused"} == 1` resolves when
+the refusal does. `account_refused_since_timestamp_seconds` and
+`account_refusal_last_recheck_timestamp_seconds` exist while the organization's
+refusal stands (the second once a re-check has run). The second carries the
+outcome of the latest re-check as its `outcome` label (`refused` or
+`inconclusive`; a `restored` re-check ends the refusal and with it the series),
+so a refused account has exactly one such series (an outcome this build does not know, written by a later one, has none; the status document still carries it), its value is the re-check's
+time, and its label changes with the next re-check whose outcome differs (the
+old series goes stale); a table of refused accounts reads the last re-check
+and its outcome from it without comparing counters, which tie after a scrape
+gap. `account_refusal_resolved_timestamp_seconds` (`cause` is what ended it,
+`recheck` or `verified`) exists for the 30 days the ended record is kept.
+`account_refusal_rechecks_total` counts since the proxy started, per outcome
+(`refused`, `restored`, `inconclusive`), and starts again at zero with a
+restart, as any counter does; the record's own `rechecks` is the episode's count.
+No label holds free text: an operator's note, the provider's message and the
+HTTP status of a re-check are in the status document and the record only.
 
 ## Decisions
 

@@ -350,6 +350,11 @@ async fn visible_candidates(
 /// on, for its remote proxy's usage records (LRC-AREQ1).
 const PROXY_USAGE_EVENTS_ROUTE: &str = "/sessions/:id/events";
 
+/// The route of the context breakdown, which the middleware likewise lets
+/// through for a session with no hub row that a remote proxy bound to the
+/// caller (LRC-AREQ4): the handler authorizes it itself.
+const CONTEXT_BREAKDOWN_ROUTE: &str = "/sessions/:id/context-breakdown";
+
 /// Marks a `GET /api/v1/sessions/{id}/events` request that
 /// [`session_team_scope_middleware`] admitted only for the remote proxy's
 /// usage records of a session the hub holds no row for (LRC-AREQ1).
@@ -388,10 +393,11 @@ async fn session_row_exists_in_org(
 }
 
 /// The launcher on record of the session `session_id` the hub holds a row
-/// for in organization `org_id` (the user who created its task; `None` when
-/// none is recorded), or `None` when it holds no row for it there
-/// (LRC-AREQ1: the remote proxy's usage records of a session with a row are
-/// its launcher's alone).
+/// for in organization `org_id` (the user who created its task, or, for a
+/// direct session, which has no task, the user its first registration was
+/// authenticated as; `None` when none is recorded), or `None` when it holds
+/// no row for it there (LRC-AREQ1: the remote proxy's usage records of a
+/// session with a row are its launcher's alone).
 pub(crate) async fn session_launcher_in_org(
     state: &AppState,
     org_id: &str,
@@ -407,9 +413,24 @@ pub(crate) async fn session_launcher_in_org(
             tracing::error!(session_id, error = %error, "failed to read the session's launcher");
             ServerError::Internal("Session launcher lookup is unavailable".to_string())
         })?;
+    let launcher = launcher.flatten();
+    // A direct session has no task (`PUT /api/v1/sessions/{id}/direct`): its
+    // registration recorded its launcher. It is read separately, through the
+    // single-user-only route's own store, never joined into the query above:
+    // a hosted deployment's serving role has no authority on that table.
+    if launcher.is_none() {
+        if let Some(direct) =
+            crate::handlers::direct_sessions::direct_session_in_org(state, org_id, session_id)
+                .await?
+        {
+            return Ok(Some(
+                direct.launcher_user_id.filter(|user| !user.trim().is_empty()),
+            ));
+        }
+    }
     // A row the session store sees but the database records no launcher for
     // is nobody's to post for (unless the deployment's users carry no id).
-    Ok(Some(launcher.flatten()))
+    Ok(Some(launcher))
 }
 
 /// Whether the caller (`extensions`' authenticated principal) is the user a
@@ -571,7 +592,10 @@ pub(crate) async fn session_team_scope_middleware(
     // appearing later is not served on it. A session with a row is never
     // admitted here: its ordinary team and ownership check above decides.
     let mut req = req;
-    if !authorized && matched_path.as_str().ends_with(PROXY_USAGE_EVENTS_ROUTE) {
+    if !authorized
+        && (matched_path.as_str().ends_with(PROXY_USAGE_EVENTS_ROUTE)
+            || matched_path.as_str().ends_with(CONTEXT_BREAKDOWN_ROUTE))
+    {
         let bound_to_caller = state
             .proxy_usage
             .owner_of(tenant_ctx.org_id().as_str(), &session_id)
@@ -610,6 +634,12 @@ pub(crate) async fn session_team_scope_middleware(
             selected_team = team_ctx.team().map(|team| team.as_str()).unwrap_or("<org-level>"),
             "selected team does not own requested session"
         );
+        // The context breakdown's `404` carries its code (API.md § Context
+        // Breakdown): `session_not_found`, never told apart from a session the
+        // caller may not read.
+        if matched_path.as_str().ends_with(CONTEXT_BREAKDOWN_ROUTE) {
+            return crate::handlers::context_breakdown::session_not_found().into_response();
+        }
         // Fail as not-found so a caller cannot use team selection to enumerate
         // session ids belonging to another team in the same organization. A
         // handle or prefix the path resolver replaced by this id is named as
@@ -1409,6 +1439,7 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionEnded(_) => "session_ended",
         SessionEvent::ProxyCredentialRotated(_) => "proxy_credential_rotated",
         SessionEvent::ProxyRateLimitAbsorbed(_) => "proxy_rate_limit_absorbed",
+        SessionEvent::SpendWarning(_) => "spend_warning",
         SessionEvent::DispatcherRestarted(_) => "dispatcher_restarted",
         SessionEvent::AntiHaltingResumeConfirmed(_) => "anti_halting_resume_confirmed",
         SessionEvent::SessionLeadershipMigrated(_) => "session_leadership_migrated",
@@ -1433,6 +1464,7 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionRepoInventorySample(_) => "session_repo_inventory_sample",
         SessionEvent::SessionDeepResearchCompleted(_) => "session_deep_research_completed",
         SessionEvent::SessionGitCommitPatchId(_) => "session_git_commit_patch_id",
+        SessionEvent::SessionGitCommitMessageDigest(_) => "session_git_commit_message_digest",
         SessionEvent::AgentCacheReport(_) => "agent_cache_report",
         SessionEvent::LlmUsage(_) => "llm_usage",
         SessionEvent::AgentSessionReport(_) => "agent_session_report",
@@ -1537,6 +1569,13 @@ fn event_label(event: &SessionEvent) -> String {
         SessionEvent::ProxyRateLimitAbsorbed(event) => {
             format!("Proxy absorbed rate limit ({} attempts)", event.attempts)
         }
+        SessionEvent::SpendWarning(event) => format!(
+            "Spend warning: {} {} at {}% of limit {}",
+            String::from_utf8_lossy(&event.scope),
+            String::from_utf8_lossy(&event.window),
+            event.soft_warn_percent,
+            event.limit
+        ),
         SessionEvent::DispatcherRestarted(event) => {
             format!("Dispatcher restarted (seq {})", event.restart_seq)
         }
@@ -1632,6 +1671,10 @@ fn event_label(event: &SessionEvent) -> String {
         ),
         SessionEvent::SessionGitCommitPatchId(event) => format!(
             "Commit patch id: {}",
+            String::from_utf8_lossy(&event.commit_sha)
+        ),
+        SessionEvent::SessionGitCommitMessageDigest(event) => format!(
+            "Commit message digest: {}",
             String::from_utf8_lossy(&event.commit_sha)
         ),
         SessionEvent::AgentCacheReport(event) => match (event.warm, event.expires_at) {
@@ -1842,9 +1885,84 @@ pub(crate) struct LegacySessionEventSummary {
     /// `awaiting_input` and `state` are projected, so the session view and
     /// the inbox read one rule (`crate::inbox::WaitFold`).
     pub(crate) wait: crate::inbox::WaitFold,
+    /// Whether the agent's exit is recorded since the session's latest start
+    /// ([`starts_an_execution`]): the daemon's `[exit] status=N` /
+    /// `[pty:exit] code=N` log of the exit its recorder reported (never a
+    /// tool's output, [`is_command_output`]), or a published `ended` state
+    /// (the recorder's `AgentExited`). See
+    /// [`Self::recorder_ended_its_execution`].
+    pub(crate) agent_exit_recorded: bool,
+    /// Whether the latest status is a `failed` reported since the session's
+    /// latest start ([`starts_an_execution`]): a failure of the current
+    /// execution, which that execution's recorder's later `interrupted` does
+    /// not relabel (`specs/Session-Activity-States.md` § How an execution
+    /// ends, decision 2).
+    pub(crate) failed_in_latest_execution: bool,
+}
+
+/// The log lines the daemon's aggregator records for an agent's exit its
+/// recorder reported (`TaskManagerMessage::ExitStatus`, `PtyExit`). The same
+/// prefixes `ah_server::session_adoption` reads for the same fact. Only a log
+/// that is not a tool's output ([`is_command_output`]) is one: a tool that
+/// prints `[exit] status=` at the start of a chunk records no exit.
+const LEGACY_EXIT_LOG_PREFIXES: &[&[u8]] = &[b"[exit] status=", b"[pty:exit] code="];
+
+/// Whether `log` is a chunk of a tool's output, which the daemon logs at
+/// error level for stderr and info level for stdout, always naming the tool
+/// execution it belongs to (`ah_server::recorder`'s and the executor's
+/// `CommandChunk` / `CommandOutput` logs). The session's own logs (an exit,
+/// an error it reported) name none.
+fn is_command_output(log: &ah_rest_api_contract::types::SessionLogEvent) -> bool {
+    log.tool_execution_id.is_some()
+}
+
+/// Whether `event` starts an execution of the session, or shows that it
+/// runs again: a `queued`, `provisioning`, `resuming`, `running` or `paused`
+/// status (a turn that recovered, or a new execution), a `session_resumed`
+/// event, or local resume's attempt markers — the starts every resume path
+/// records before the session runs again (as the daemon's start-up
+/// reconciliation reads them, `crate::startup_reconciliation`).
+///
+/// The one definition of "the latest execution" the session view uses: what
+/// belongs to an execution (its `failure_reason`, its recorded exit, its
+/// observed `failed`, the stored report it finished) is read only since the
+/// latest such event ([`LegacySessionEventSummary::observe`],
+/// [`latest_execution_start`]). `stopping` and `pausing` are not starts: they
+/// precede the end of the execution they belong to.
+fn starts_an_execution(event: &SessionEvent) -> bool {
+    match event {
+        SessionEvent::Status(status) => matches!(
+            status.status,
+            SessionStatus::Queued
+                | SessionStatus::Provisioning
+                | SessionStatus::Resuming
+                | SessionStatus::Running
+                | SessionStatus::Paused
+        ),
+        SessionEvent::SessionResumed(_) => true,
+        SessionEvent::Orchestration(marker) => matches!(
+            std::str::from_utf8(&marker.kind),
+            Ok(crate::session_delivery::RESUME_ATTEMPT_STARTED
+                | crate::session_delivery::RESUME_ATTEMPT_LAUNCHED)
+        ),
+        _ => false,
+    }
 }
 
 impl LegacySessionEventSummary {
+    /// Whether the recording's latest status is an `interrupted` that ended
+    /// an execution whose agent's exit is recorded
+    /// ([`Self::agent_exit_recorded`]): the recorder reported its own agent's
+    /// end (a crash's non-zero exit, a signal death, a `SIGTERM` or `SIGHUP`
+    /// it received), so no agent of that execution runs any more, whether or
+    /// not the recorder's process is still tearing down. A daemon's markers
+    /// (the startup mark, the recorder-disconnect marker) are written for a
+    /// recording whose recorder went away before it reported an end, so they
+    /// do not follow a recorded exit unless that exit was recorded first.
+    pub(crate) fn recorder_ended_its_execution(&self) -> bool {
+        self.status == Some(SessionStatus::Interrupted) && self.agent_exit_recorded
+    }
+
     pub(crate) fn observe(&mut self, event: &SessionEvent) {
         self.observe_event(event);
         // After the event's status is taken: the status decides whether a
@@ -1921,19 +2039,52 @@ impl LegacySessionEventSummary {
                     .failure_reason
                     .get_or_insert_with(|| String::from_utf8_lossy(&error.message).into_owned());
             }
-            SessionEvent::Log(log) if log.level == SessionLogLevel::Error => {
+            // An error-level log is a failure the session reported (a model
+            // that rejected a turn, the bridge's `session_error`); a tool's
+            // stderr, which the daemon also logs at error level, is not
+            // (`specs/REST-Service/API.md`, `failure_reason`).
+            SessionEvent::Log(log)
+                if log.level == SessionLogLevel::Error && !is_command_output(log) =>
+            {
                 self.activity
                     .failure_reason
                     .get_or_insert_with(|| String::from_utf8_lossy(&log.message).into_owned());
             }
-            SessionEvent::Status(status)
-                if matches!(
-                    status.status,
-                    SessionStatus::Running | SessionStatus::Paused
-                ) =>
+            _ => {}
+        }
+        // Everything that belongs to one execution is reset where the next
+        // one starts, by the one rule [`starts_an_execution`], so a previous
+        // execution's reason, recorded exit or `failed` never leaks into it:
+        // a recovered turn or a resumed session must not supply the cause of
+        // a later failure, nor an exit, nor a failure that keeps its loss
+        // from showing.
+        if starts_an_execution(event) {
+            self.activity.failure_reason = None;
+            self.agent_exit_recorded = false;
+            self.failed_in_latest_execution = false;
+        }
+        // The agent's exit since the latest start: what tells a recorder's
+        // own `interrupted` from a stale one a live recorder still overrides
+        // (`reconcile_session_with_live_recorder_flag`).
+        match event {
+            SessionEvent::Log(log)
+                if !is_command_output(log)
+                    && LEGACY_EXIT_LOG_PREFIXES
+                        .iter()
+                        .any(|prefix| log.message.starts_with(prefix)) =>
             {
-                // A recovered turn must not supply the cause of a later failure.
-                self.activity.failure_reason = None;
+                self.agent_exit_recorded = true;
+            }
+            SessionEvent::SessionActivityObservation(observation)
+                if crate::inbox::PublishedState::of_observation(
+                    &observation.name,
+                    &observation.payload,
+                )
+                .is_some_and(|published| {
+                    published.state == ah_agent_activity::SessionState::Ended
+                }) =>
+            {
+                self.agent_exit_recorded = true;
             }
             _ => {}
         }
@@ -1950,9 +2101,24 @@ impl LegacySessionEventSummary {
                 let candidate_key = (timestamp, legacy_status_tie_rank(&status.status));
                 let current_key =
                     self.status_at.zip(self.status.as_ref().map(legacy_status_tie_rank));
-                if current_key.is_none_or(|current| candidate_key > current) {
+                // A `failed` the same execution reported (an ACP agent's model
+                // error, forwarded by its bridge) is not relabelled by the
+                // `interrupted` its recorder then reads from the non-zero exit
+                // that failure produced: an observed failure stays `failed`
+                // (`specs/Session-Activity-States.md` § How an execution
+                // ends, decision 2). A start in between (`running`, a
+                // `session_resumed`, a resume attempt: [`starts_an_execution`])
+                // ends that execution, so a later execution's loss still
+                // decides.
+                let observed_failure_kept = self.status == Some(SessionStatus::Failed)
+                    && self.failed_in_latest_execution
+                    && status.status == SessionStatus::Interrupted;
+                if current_key.is_none_or(|current| candidate_key > current)
+                    && !observed_failure_kept
+                {
                     self.status = Some(status.status.clone());
                     self.status_at = Some(timestamp);
+                    self.failed_in_latest_execution = status.status == SessionStatus::Failed;
                 }
             }
             SessionEvent::Orchestration(orchestration)
@@ -2394,13 +2560,16 @@ fn reconcile_internal_session_with_events(
     agent_config_authority: AgentConfigAuthority,
 ) -> InternalSession {
     if events.is_empty() {
-        reconcile_session_with_live_recorder_process(&mut internal.session);
+        reconcile_session_with_live_recorder_process(&mut internal.session, false);
         return internal;
     }
 
     let summary = legacy_session_summary_from_events(&events);
     reconcile_session_with_event_summary(&mut internal.session, &summary, agent_config_authority);
-    reconcile_session_with_live_recorder_process(&mut internal.session);
+    reconcile_session_with_live_recorder_process(
+        &mut internal.session,
+        summary.recorder_ended_its_execution(),
+    );
     if let Some(started_at) = internal.session.started_at {
         internal.session.created_at = internal.session.created_at.min(started_at);
     }
@@ -2443,6 +2612,8 @@ pub(crate) fn placeholder_session_prompt(prompt: &str) -> bool {
 /// terminal session is `ended`, unless it stopped on an open question, which
 /// keeps it waiting until it is answered or dismissed
 /// (`specs/Session-Activity-States.md` § A question outlives its agent).
+/// Its `failure_reason` is kept only for a status that carries one
+/// ([`status_carries_failure_reason`]).
 fn session_activity_for_status(
     activity: &ah_rest_api_contract::types::SessionActivity,
     wait: &crate::inbox::WaitFold,
@@ -2450,15 +2621,26 @@ fn session_activity_for_status(
 ) -> ah_rest_api_contract::types::SessionActivity {
     let mut activity = activity.clone();
     wait.project(&mut activity, Some(status));
-    if *status != SessionStatus::Failed {
+    if !status_carries_failure_reason(status) {
         activity.failure_reason = None;
     }
     activity
 }
 
+/// Whether a session in `status` shows a `failure_reason`: a `failed` one,
+/// and an `interrupted` one, because an agent that exits with a non-zero code
+/// no signal or stop explains crashed and ends its execution `interrupted`,
+/// and its session still says why (`agent exited with status N`;
+/// `specs/Session-Activity-States.md` § How an execution ends, decision 2,
+/// and `specs/REST-Service/API.md`, `failure_reason`).
+fn status_carries_failure_reason(status: &SessionStatus) -> bool {
+    matches!(status, SessionStatus::Failed | SessionStatus::Interrupted)
+}
+
 /// Whether the recording's latest status, `summary`, is the `interrupted` a
-/// recorder reports after an operator's stop the row holds (`persisted`
-/// `stopped` or `cancelled`), which must not relabel that stop.
+/// recorder reports after an end the row already holds, which it must not
+/// relabel: an operator's stop (`persisted` `stopped` or `cancelled`), or a
+/// failure the launch observed itself (`persisted` `failed`).
 ///
 /// A daemon that stops or cancels a session whose launch it signals writes
 /// the row before the recorder exits: `stopping`, then `stopped` or
@@ -2466,14 +2648,30 @@ fn session_activity_for_status(
 /// because it cannot tell it from a reboot's, so its `interrupted` lands in
 /// the recording after the row's end. The row's stop is the operator's
 /// (`specs/Session-Activity-States.md` § How an execution ends, decision 1).
-/// Both statuses are dormant: a resumed session's row reads `running` again,
-/// so a later loss of a resumed execution is not hidden by this.
-fn summary_interrupted_echoes_an_operators_stop(
+///
+/// A launch that fails before or instead of its agent's run (an unknown
+/// `--branch`, an agent that could not be executed) settles its row `failed`
+/// and exits non-zero; a recorder wrapping that launch reads the non-zero
+/// exit as a crash and reports `interrupted` after the row's end. The
+/// failure was observed, so it stays `failed` (§ How an execution ends,
+/// decision 2).
+///
+/// A resumed session's row reads `running` again, so a later loss of a
+/// resumed execution is not hidden by this. A row left stale across a resume
+/// (still `stopped` or `failed` while the resumed execution runs) would hide
+/// that execution's later loss, because the row alone does not say which
+/// execution wrote it; the recording's own rule
+/// ([`LegacySessionEventSummary::failed_in_latest_execution`]) does not cover
+/// this case, since a launch's observed failure is written to the row, not
+/// to the recording.
+fn summary_interrupted_relabels_a_settled_end(
     persisted: &SessionStatus,
     summary: Option<&SessionStatus>,
 ) -> bool {
-    matches!(persisted, SessionStatus::Stopped | SessionStatus::Cancelled)
-        && summary == Some(&SessionStatus::Interrupted)
+    matches!(
+        persisted,
+        SessionStatus::Stopped | SessionStatus::Cancelled | SessionStatus::Failed
+    ) && summary == Some(&SessionStatus::Interrupted)
 }
 
 fn reconcile_session_with_event_summary(
@@ -2522,7 +2720,7 @@ fn reconcile_session_with_event_summary_and_recorders(
         && summary
             .status_at
             .is_some_and(|status_at| session.ended_at.is_none_or(|ended_at| status_at > ended_at))
-        && !summary_interrupted_echoes_an_operators_stop(&session.status, summary.status.as_ref());
+        && !summary_interrupted_relabels_a_settled_end(&session.status, summary.status.as_ref());
     let mut adopted_summary_status = false;
     if !persisted_status_was_terminal || summary_status_is_newer_than_persisted_terminal {
         if let Some(status) = summary.status.clone() {
@@ -2541,7 +2739,11 @@ fn reconcile_session_with_event_summary_and_recorders(
     }
 
     let live = session_status_is_terminal(&session.status) && live_recorder(&session.id);
-    reconcile_session_with_live_recorder_flag(session, live);
+    reconcile_session_with_live_recorder_flag(
+        session,
+        live,
+        summary.recorder_ended_its_execution(),
+    );
     session.activity =
         session_activity_for_status(&summary.activity, &summary.wait, &session.status);
 
@@ -2673,18 +2875,39 @@ fn session_status_is_terminal(status: &SessionStatus) -> bool {
     status.is_terminal()
 }
 
-fn reconcile_session_with_live_recorder_process(session: &mut Session) {
+fn reconcile_session_with_live_recorder_process(session: &mut Session, execution_ended: bool) {
     let live_recorder = session_status_is_terminal(&session.status)
         && session_has_live_agent_record_process(&session.id);
-    reconcile_session_with_live_recorder_flag(session, live_recorder);
+    reconcile_session_with_live_recorder_flag(session, live_recorder, execution_ended);
 }
 
-fn reconcile_session_with_live_recorder_flag(session: &mut Session, live_recorder: bool) {
-    // A surviving recorder is not evidence that a rejected provider turn
-    // recovered. Only an explicit running/resumed event can supersede failure.
+/// A session whose `ah agent record --session-id <id>` process still runs
+/// (`live_recorder`) reads `running` even when its row or recording says it
+/// ended: a row can be stale while its recorder records on (a loop's
+/// iteration settled the row, a daemon marked it before its recorder
+/// reconnected), and the recorder is the evidence that the session's work
+/// goes on.
+///
+/// Two ends are not overridden, because the recorder is no evidence against
+/// them. A `failed` session: a surviving recorder is not evidence that a
+/// rejected provider turn recovered, and only an explicit running or resumed
+/// event supersedes it. An `interrupted` one whose recorder reported its own
+/// agent's end (`execution_ended`,
+/// [`LegacySessionEventSummary::recorder_ended_its_execution`]): the agent
+/// crashed or was lost, and the recorder still alive is only tearing down,
+/// so reading `running` would hide the crash and its resumable turn end
+/// (`specs/Session-Activity-States.md` § How an execution ends, decision 2).
+/// An `interrupted` without that evidence (a daemon's mark) is still
+/// overridden, as before.
+fn reconcile_session_with_live_recorder_flag(
+    session: &mut Session,
+    live_recorder: bool,
+    execution_ended: bool,
+) {
     if !live_recorder
         || !session_status_is_terminal(&session.status)
         || session.status == SessionStatus::Failed
+        || (session.status == SessionStatus::Interrupted && execution_ended)
     {
         return;
     }
@@ -3171,6 +3394,7 @@ fn legacy_internal_session_from_summary_and_recorders(
     let now = Utc::now();
     let started_at = summary.started_at.or(Some(now));
     let wait = summary.wait.clone();
+    let execution_ended = summary.recorder_ended_its_execution();
     let status = summary.status.unwrap_or(SessionStatus::Completed);
     let ended_at = if status.is_terminal() {
         summary.latest_event_at.or(started_at)
@@ -3252,7 +3476,7 @@ fn legacy_internal_session_from_summary_and_recorders(
     };
     let live =
         session_status_is_terminal(&internal.session.status) && live_recorder(&internal.session.id);
-    reconcile_session_with_live_recorder_flag(&mut internal.session, live);
+    reconcile_session_with_live_recorder_flag(&mut internal.session, live, execution_ended);
     internal.session.activity =
         session_activity_for_status(&internal.session.activity, &wait, &internal.session.status);
     internal
@@ -4636,9 +4860,11 @@ pub async fn list_sessions(
         .await;
     } else {
         reconcile_listed_sessions_with_live_recorder_processes(
+            &state,
             &mut filtered_sessions,
             &live_recorder_session_ids,
-        );
+        )
+        .await;
     }
     apply_recording_reconciled_filters(&mut filtered_sessions, &filters);
     let reconciled_store_candidate_count = filtered_sessions.len();
@@ -4867,14 +5093,42 @@ fn session_list_page_window(
     ))
 }
 
-fn reconcile_listed_sessions_with_live_recorder_processes(
+/// Reconcile a page of listed sessions with the recorders running now, from
+/// their rows alone (a list that does not reconcile with recordings).
+///
+/// Only an `interrupted` row with a live recorder needs its recording: whether
+/// that recorder reported its agent's end
+/// ([`reconcile_session_with_live_recorder_flag`]). So only those sessions'
+/// stored recording summaries are read (none, usually), never the page's.
+async fn reconcile_listed_sessions_with_live_recorder_processes(
+    state: &AppState,
     sessions: &mut [Session],
     live_recorder_session_ids: &HashSet<String>,
 ) {
+    let interrupted: Vec<String> = sessions
+        .iter()
+        .filter(|session| {
+            session.status == SessionStatus::Interrupted
+                && live_recorder_session_ids.contains(&session.id)
+        })
+        .map(|session| session.id.clone())
+        .collect();
+    let summaries = if interrupted.is_empty()
+        || !allow_unscoped_sessions(state)
+        || state.config.recordings_dir.is_none()
+    {
+        HashMap::new()
+    } else {
+        crate::recording_summaries::listed_summaries(state, &interrupted).await
+    };
     for session in sessions {
+        let execution_ended = summaries
+            .get(&session.id)
+            .is_some_and(LegacySessionEventSummary::recorder_ended_its_execution);
         reconcile_session_with_live_recorder_flag(
             session,
             live_recorder_session_ids.contains(&session.id),
+            execution_ended,
         );
     }
 }
@@ -4907,9 +5161,13 @@ async fn reconcile_listed_sessions_with_legacy_recordings(
                 |id| live_recorder_session_ids.contains(id),
             );
         }
+        let execution_ended = summaries
+            .get(&session.id)
+            .is_some_and(LegacySessionEventSummary::recorder_ended_its_execution);
         reconcile_session_with_live_recorder_flag(
             session,
             live_recorder_session_ids.contains(&session.id),
+            execution_ended,
         );
     }
 }
@@ -5185,13 +5443,45 @@ fn legacy_recording_summary(
 
 /// Detached-run failures predate structured error events. Keep those reports
 /// inspectable through the session API without leaking a hosted tenant's file.
-async fn local_report_failure(database: &FsPath, session_id: &str) -> Option<String> {
-    local_report(database, session_id)
-        .await?
+///
+/// The stored report is the one the session's launch wrote, and a resume
+/// does not rewrite it. So when the session's events name its latest start
+/// (`execution_started`, [`latest_execution_start`]), the report's failure is
+/// read only when the report was finished (`assembledAt`) at or after that
+/// start, i.e. by the current execution: a resumed session that a reboot or
+/// a daemon's startup mark later interrupts, with no error of its own, does
+/// not show the earlier execution's failure. Without a known start (no
+/// events), the report is read as before.
+async fn local_report_failure(
+    database: &FsPath,
+    session_id: &str,
+    execution_started: Option<DateTime<Utc>>,
+) -> Option<String> {
+    let report = local_report(database, session_id).await?;
+    if let Some(started) = execution_started {
+        let finished = report
+            .get("assembledAt")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|at| DateTime::parse_from_rfc3339(at).ok())?;
+        if finished.with_timezone(&Utc) < started {
+            return None;
+        }
+    }
+    report
         .get("failure")?
         .as_str()
         .filter(|reason| !reason.trim().is_empty())
         .map(str::to_owned)
+}
+
+/// When the session's latest execution started, from its events: the latest
+/// event that [`starts_an_execution`]. `None` when the events name none.
+fn latest_execution_start(events: &[SessionEvent]) -> Option<DateTime<Utc>> {
+    events
+        .iter()
+        .filter(|event| starts_an_execution(event))
+        .filter_map(session_event_datetime)
+        .max()
 }
 
 /// The `outcome:` word a settled session's stored report carries, validated
@@ -5325,11 +5615,15 @@ pub async fn get_session(
         Err(error) => return Err(error),
     };
     if allow_unscoped_sessions(&state)
-        && internal_session.session.status == SessionStatus::Failed
+        && status_carries_failure_reason(&internal_session.session.status)
         && internal_session.session.activity.failure_reason.is_none()
     {
-        internal_session.session.activity.failure_reason =
-            local_report_failure(FsPath::new(&state.config.database_path), &session_id).await;
+        internal_session.session.activity.failure_reason = local_report_failure(
+            FsPath::new(&state.config.database_path),
+            &session_id,
+            latest_execution_start(&internal_session.events),
+        )
+        .await;
     }
     if allow_unscoped_sessions(&state) {
         attach_local_report_outcomes(
@@ -9919,13 +10213,69 @@ pub async fn delete_session(
     // Read before anything changes, so a body the server cannot read deletes
     // nothing.
     let reason = crate::session_deletion::parse_delete_body(&body)?;
+    delete_held_session(
+        &state,
+        &tenant_ctx,
+        &session_id,
+        internal_session,
+        reason.as_deref(),
+        ParentNotice::Tell(&team_ctx),
+    )
+    .await
+}
+
+/// Whether a deletion tells a sub-session's parent.
+enum ParentNotice<'a> {
+    /// Tell it, when this caller can see it ([`crate::session_deletion::tell_the_parent`]).
+    Tell(&'a ah_local_db::TeamContext),
+    /// Tell it nothing: it was told already, by the server whose deletion
+    /// this one follows.
+    Skip,
+}
+
+/// Delete this machine's copy of `session_id` because a server it uploads
+/// the session to deleted it there (operator decision, 2026-11-12,
+/// `specs/Session-Activity-States.md` § How an execution ends, decision 6):
+/// the deletion `DELETE /api/v1/sessions/{id}` makes, without telling a
+/// parent a second time. `Ok` once this machine holds no copy, also when it
+/// held none.
+pub async fn delete_session_deleted_upstream(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+) -> ServerResult<()> {
+    let internal_session = match require_tenant_session(state, tenant_ctx, session_id).await {
+        Ok(internal_session) => internal_session,
+        Err(ServerError::SessionNotFound(_)) => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    delete_held_session(
+        state,
+        tenant_ctx,
+        session_id,
+        internal_session,
+        None,
+        ParentNotice::Skip,
+    )
+    .await
+}
+
+/// The deletion itself, of a session this server holds.
+async fn delete_held_session(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+    internal_session: InternalSession,
+    reason: Option<&str>,
+    parent: ParentNotice<'_>,
+) -> ServerResult<()> {
     let was_terminal = internal_session.session.status.is_terminal();
 
     // The executor is the only authoritative source for remote workspace
     // inspection. Capture it before task-controller cancellation, status
     // events, database deletion, or durable-alias reclamation can destroy the
     // route, executor, or metadata needed by the capture.
-    teardown_active_vm_session_for_lifecycle(&state, &session_id, "delete session").await?;
+    teardown_active_vm_session_for_lifecycle(state, session_id, "delete session").await?;
 
     // Force-cancel the task if it's running. A cancel failure that is_db_unavailable
     // classifies as a Postgres outage falls back to the emergency safety path
@@ -9937,9 +10287,9 @@ pub async fn delete_session(
     // release from. The caller sees the failure and the session stays
     // addressable, so `DELETE` can be retried.
     if let Some(controller) = state.task_controller.as_ref() {
-        if let Err(e) = controller.cancel_task(&session_id).await {
+        if let Err(e) = controller.cancel_task(session_id).await {
             if is_db_unavailable(&e) {
-                maybe_safety_fallback_stop(&state, &session_id, &e, "cancel session").await?;
+                maybe_safety_fallback_stop(state, session_id, &e, "cancel session").await?;
             } else {
                 warn!(
                     session_id = %session_id,
@@ -9958,14 +10308,14 @@ pub async fn delete_session(
             SessionStatus::Cancelled,
             chrono::Utc::now().timestamp_millis() as u64,
         );
-        if let Err(e) = state.session_store.add_session_event(&session_id, event).await {
-            maybe_safety_fallback_stop(&state, &session_id, &e, "cancel session").await?;
+        if let Err(e) = state.session_store.add_session_event(session_id, event).await {
+            maybe_safety_fallback_stop(state, session_id, &e, "cancel session").await?;
         }
     }
 
     if let Some(recordings_dir) = state.config.recordings_dir.as_ref() {
         DurableSessionInspectionStore::new(recordings_dir)
-            .remove_session_async(tenant_ctx.org_id().as_str(), &session_id)
+            .remove_session_async(tenant_ctx.org_id().as_str(), session_id)
             .await
             .map_err(|error| {
                 ServerError::Internal(format!(
@@ -9975,42 +10325,92 @@ pub async fn delete_session(
         // The recording stays on disk; the marker keeps it from listing the
         // session again, now and after a restart. Written before the row is
         // removed, so a failure leaves the session in place for a retry.
-        crate::session_deletion::mark_recording_deleted(
-            recordings_dir,
-            &session_id,
-            reason.as_deref(),
-        )
+        crate::session_deletion::mark_recording_deleted(recordings_dir, session_id, reason)
+            .await
+            .map_err(|error| {
+                ServerError::Internal(format!(
+                    "failed to mark the recording of session '{session_id}' deleted; it was not \
+                 deleted: {error}"
+                ))
+            })?;
+        // Nor does its recording summary list it.
+        crate::recording_summaries::forget(state, session_id).await;
+    }
+
+    // A direct session's origin deletes its own copy too (decision 6). Its
+    // origin goes with the row, so the deletion is kept for it first; a
+    // failure leaves the session in place for a retry.
+    let origin = crate::session_deletion::record_for_origin(state, tenant_ctx, session_id)
         .await
         .map_err(|error| {
             ServerError::Internal(format!(
-                "failed to mark the recording of session '{session_id}' deleted; it was not \
-                 deleted: {error}"
+                "failed to record the deletion of session '{session_id}' for its origin \
+                 machine; it was not deleted: {error}"
             ))
         })?;
-        // Nor does its recording summary list it.
-        crate::recording_summaries::forget(&state, &session_id).await;
-    }
 
     // Delete from database. The session-store write IS the OLTP control write;
     // an outage here is exactly the §4 case the safety path covers. Deleting
     // the row is what ends a hosted session on its executor: the store
     // enqueues its `EndSession` in the delete's own transaction
     // (Executor-Enrollment §3.1.1, D8; `ah_local_db::SessionStore::delete`).
-    if let Err(e) = state.session_store.delete_session(&session_id).await {
-        maybe_safety_fallback_stop(&state, &session_id, &e, "cancel session").await?;
+    let deleted = state.session_store.delete_session(session_id).await;
+    if let Err(e) = &deleted {
+        let fallback = maybe_safety_fallback_stop(state, session_id, e, "cancel session").await;
+        if let Err(error) = fallback {
+            // The row stays, so the origin must not delete its copy: the
+            // deletion recorded for it above is forgotten, and a retried
+            // DELETE records it again.
+            if let Some(origin) = &origin {
+                crate::session_deletion::forget_for_origin(
+                    state,
+                    tenant_ctx.org_id().as_str(),
+                    origin,
+                    session_id,
+                )
+                .await;
+            }
+            return Err(error);
+        }
     }
+    // The safety path can stop a session without deleting its row; its
+    // origin is told only of a session this server no longer holds.
+    let origin = match origin {
+        Some(origin) if deleted.is_err() => {
+            crate::session_deletion::forget_for_origin(
+                state,
+                tenant_ctx.org_id().as_str(),
+                &origin,
+                session_id,
+            )
+            .await;
+            None
+        }
+        origin => origin,
+    };
 
     // The session index (session search, the chat history) holds an entry
     // for the session; it goes too, so neither finds the session again.
-    crate::session_deletion::forget_index_entry(&state, tenant_ctx.org_id().as_str(), &session_id)
+    crate::session_deletion::forget_index_entry(state, tenant_ctx.org_id().as_str(), session_id)
         .await;
-    crate::session_deletion::tell_the_parent(
-        &state,
-        &team_ctx,
-        &internal_session.session,
-        reason.as_deref(),
-    )
-    .await;
+    if let Some(origin) = origin {
+        crate::session_deletion::tell_the_origin(
+            state,
+            tenant_ctx.org_id().as_str(),
+            &origin,
+            vec![session_id.to_string()],
+            None,
+        );
+    }
+    if let ParentNotice::Tell(team_ctx) = parent {
+        crate::session_deletion::tell_the_parent(
+            state,
+            team_ctx,
+            &internal_session.session,
+            reason,
+        )
+        .await;
+    }
     Ok(())
 }
 
@@ -12575,7 +12975,7 @@ mod session_logs_tests {
             log_failure_hint(&log_path)
         );
 
-        reconcile_session_with_live_recorder_flag(&mut session, true);
+        reconcile_session_with_live_recorder_flag(&mut session, true, false);
 
         assert_eq!(
             session.status,
@@ -17213,7 +17613,7 @@ mod tests {
             serde_json::to_value(&session).unwrap()["failure_reason"],
             "404 not_found_error: model unavailable"
         );
-        reconcile_session_with_live_recorder_flag(&mut session, true);
+        reconcile_session_with_live_recorder_flag(&mut session, true, false);
         assert_eq!(
             session.status,
             SessionStatus::Failed,
@@ -19239,6 +19639,7 @@ mod tests {
         );
         let registered = crate::handlers::direct_sessions::register_direct_session(
             Extension(tenant.clone()),
+            None,
             State(state.clone()),
             Path(SESSION.to_string()),
             headers,
@@ -19513,6 +19914,7 @@ mod tests {
                 .then(|| DateTime::from_timestamp_millis(Self::T as i64 + 30_000).unwrap());
             crate::handlers::direct_sessions::register_direct_session(
                 Extension(self.tenant.clone()),
+                None,
                 State(self.state.clone()),
                 Path(id.to_string()),
                 headers,
@@ -19934,6 +20336,598 @@ mod tests {
             "resuming",
             "a delivery to an interrupted session reserves its resume: {report}"
         );
+    }
+
+    /// NI-M7 (2) (operator decision, 2026-11-12;
+    /// `specs/Session-Activity-States.md` § How an execution ends): an agent
+    /// that exits with a non-zero code no signal or stop explains crashed,
+    /// and its recorder ends the execution `interrupted`, not `failed`. On a
+    /// hub ([`ChannelHub`]), with the events such a recorder's session
+    /// uploads (the daemon's `[exit] status=1` log and its
+    /// `agent exited with status 1` error, then the recorder's
+    /// `interrupted`):
+    ///
+    /// 1. A turn end the crash follows stays `waiting_on_operator` and an
+    ///    inbox item, its status `interrupted`, `Dormant`.
+    /// 2. The session's `failure_reason` still says `agent exited with
+    ///    status 1`, in the list and the detail
+    ///    (`specs/REST-Service/API.md`, `failure_reason`), whether or not a
+    ///    wait is open; for a recorder that reports no exit status (the
+    ///    passthrough backend), the detail reads it from the stored report.
+    /// 3. A `failed` session still carries its reason and ends its turn
+    ///    end's wait (the control), and a `completed` one carries none.
+    /// 4. The stored report is the launch's, and a resume does not rewrite
+    ///    it: a resumed session interrupted again with no error of its own
+    ///    (a daemon's startup mark) does not show the earlier execution's
+    ///    failure from it (finding F).
+    ///
+    /// No mocks: the server runs on its SQLite store with a real recordings
+    /// directory.
+    ///
+    /// @tag inbox-prioritization
+    /// @tag session-lifecycle
+    /// @spec specs/Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_ni_m7_2_a_crash_keeps_its_wait_and_its_failure_reason_in_every_channel() {
+        const T: u64 = ChannelHub::T;
+        const REASON: &str = "agent exited with status 1";
+        const REPORTED: &str = "Process exited with non-zero status: Some(1)";
+        let log = create_test_log("ni_m7_2_crash_keeps_wait_and_reason");
+        let _failure_log = FailureLog(log.clone());
+        let hub = ChannelHub::new().await;
+        let published = |state: &str, at: u64| ChannelHub::published(state, "turn-end-hook", at);
+        let turn_ended = || {
+            vec![
+                SessionEvent::status(SessionStatus::Running, T + 1_000),
+                published("working", T + 2_000),
+                published("waiting_on_operator", T + 5_000),
+                SessionEvent::session_awaiting_input("claude-stop-hook", T + 10_000),
+            ]
+        };
+        let working = || {
+            vec![
+                SessionEvent::status(SessionStatus::Running, T + 1_000),
+                published("working", T + 2_000),
+            ]
+        };
+        // The agent's exit as the daemon records it from the recorder's
+        // `ExitStatus(code)`, then the terminal status the recorder emits.
+        let exited = |code: u32, status: SessionStatus| {
+            let mut events = vec![
+                published("ended", T + 20_000),
+                SessionEvent::log(
+                    SessionLogLevel::Info,
+                    format!("[exit] status={code}"),
+                    None,
+                    T + 20_001,
+                ),
+            ];
+            if code != 0 {
+                events.push(SessionEvent::error(
+                    format!("agent exited with status {code}"),
+                    T + 20_001,
+                ));
+            }
+            events.push(SessionEvent::status(status, T + 20_002));
+            events
+        };
+        // (session, events, status, state, failure reason in the list and
+        // in the detail)
+        type Case = (
+            &'static str,
+            Vec<SessionEvent>,
+            SessionStatus,
+            &'static str,
+            (Option<&'static str>, Option<&'static str>),
+        );
+        let cases: Vec<Case> = vec![
+            (
+                "turn-ended-then-crashed",
+                [turn_ended(), exited(1, SessionStatus::Interrupted)].concat(),
+                SessionStatus::Interrupted,
+                "waiting_on_operator",
+                (Some(REASON), Some(REASON)),
+            ),
+            (
+                "working-then-crashed",
+                [working(), exited(1, SessionStatus::Interrupted)].concat(),
+                SessionStatus::Interrupted,
+                "interrupted",
+                (Some(REASON), Some(REASON)),
+            ),
+            // A tool's stderr before the crash, which the daemon logs at
+            // error level: tool output, not the reason (finding 6).
+            (
+                "stderr-then-crashed",
+                [
+                    working(),
+                    vec![SessionEvent::log(
+                        SessionLogLevel::Error,
+                        "   Compiling foo v0.1.0".into(),
+                        Some("tool-exec-1".into()),
+                        T + 3_000,
+                    )],
+                    exited(1, SessionStatus::Interrupted),
+                ]
+                .concat(),
+                SessionStatus::Interrupted,
+                "interrupted",
+                (Some(REASON), Some(REASON)),
+            ),
+            // A passthrough recorder reports no exit status, so its session
+            // records no error: the detail reads the reason from the
+            // launch's stored report, as it does for a `failed` session.
+            (
+                "passthrough-crashed",
+                [
+                    working(),
+                    vec![
+                        published("ended", T + 20_000),
+                        SessionEvent::status(SessionStatus::Interrupted, T + 20_002),
+                    ],
+                ]
+                .concat(),
+                SessionStatus::Interrupted,
+                "interrupted",
+                (None, Some(REPORTED)),
+            ),
+            // Resumed after a crash, then interrupted with no error of its
+            // own (a startup mark): the report's failure is the earlier
+            // execution's, so neither the list nor the detail shows one.
+            (
+                "resumed-then-marked",
+                [
+                    working(),
+                    exited(1, SessionStatus::Interrupted),
+                    vec![
+                        SessionEvent::status(SessionStatus::Running, T + 40_000),
+                        SessionEvent::status(SessionStatus::Interrupted, T + 50_000),
+                    ],
+                ]
+                .concat(),
+                SessionStatus::Interrupted,
+                "interrupted",
+                (None, None),
+            ),
+            // The controls: an outcome ends the turn end's wait, and only a
+            // failure or a crash carries a reason.
+            (
+                "turn-ended-then-failed",
+                [turn_ended(), exited(1, SessionStatus::Failed)].concat(),
+                SessionStatus::Failed,
+                "ended",
+                (Some(REASON), Some(REASON)),
+            ),
+            (
+                "turn-ended-then-completed",
+                [turn_ended(), exited(0, SessionStatus::Completed)].concat(),
+                SessionStatus::Completed,
+                "ended",
+                (None, None),
+            ),
+        ];
+        let reports = hub._dir.path().join("session-reports");
+        std::fs::create_dir_all(&reports).expect("report store");
+        // Each report finished after its execution ended (T + 30 s): the
+        // passthrough crash's own, and the resumed session's from before
+        // its resume (T + 40 s).
+        let finished = DateTime::<Utc>::from_timestamp_millis((T + 30_000) as i64)
+            .expect("report time")
+            .to_rfc3339();
+        for id in ["passthrough-crashed", "resumed-then-marked"] {
+            std::fs::write(
+                reports.join(format!("{id}.json")),
+                serde_json::json!({"subjectId": id, "failure": REPORTED, "assembledAt": finished})
+                    .to_string(),
+            )
+            .expect("stored report");
+        }
+        for (id, events, status, ..) in &cases {
+            hub.register(id, SessionStatus::Running).await;
+            hub.upload(id, events.clone()).await;
+            hub.register(id, status.clone()).await;
+        }
+
+        let ids: Vec<&str> = cases.iter().map(|(id, ..)| *id).collect();
+        let seen = hub.channels(&ids).await;
+        let mut report = String::new();
+        for ((id, _, status, state, (listed, detailed)), (_, seen)) in cases.iter().zip(&seen) {
+            report.push_str(&seen.report(id));
+            report.push_str(&format!(
+                "  failure_reason: list={:?} detail={}\n",
+                seen.list.failure_reason, seen.detail["failure_reason"]
+            ));
+            std::fs::write(&log, &report).expect("test log");
+            let waits = *state == "waiting_on_operator";
+            assert_eq!(seen.detail["status"], status.to_string(), "{report}");
+            assert_eq!(seen.list.state.as_deref(), Some(*state), "list: {report}");
+            assert_eq!(seen.detail["state"], *state, "detail: {report}");
+            assert_eq!(seen.list.awaiting_input, waits, "list: {report}");
+            assert_eq!(seen.item.is_some(), waits, "inbox: {report}");
+            if let Some(item) = &seen.item {
+                assert_eq!(
+                    item.kind,
+                    ah_rest_api_contract::InboxItemKind::EndedTurn,
+                    "{report}"
+                );
+                assert_eq!(&item.session.status, status, "{report}");
+            }
+            if *status == SessionStatus::Interrupted {
+                assert_eq!(
+                    seen.detail["liveness"],
+                    serde_json::to_value(SessionLiveness::Dormant).unwrap(),
+                    "{report}"
+                );
+            }
+            assert_eq!(
+                seen.list.failure_reason.as_deref(),
+                *listed,
+                "list failure_reason: {report}"
+            );
+            assert_eq!(
+                seen.detail["failure_reason"].as_str(),
+                *detailed,
+                "detail failure_reason: {report}"
+            );
+        }
+    }
+
+    /// NI-M7 (2), finding B: a session whose `ah agent record` process still
+    /// runs reads `running` even when its row or recording says it ended
+    /// (`reconcile_session_with_live_recorder_flag`: a stale row of a session
+    /// whose recorder records on). Before decision 2 a crash read `failed`,
+    /// which that rule exempts; a crash now reads `interrupted`, and the
+    /// recorder that reported it is still alive while it tears down, so the
+    /// rule must not read the crash as `running`.
+    ///
+    /// With a live recorder: an `interrupted` that follows the agent's
+    /// recorded exit (the daemon's `[exit] status=1` log, or a published
+    /// `ended` state) stays `interrupted`, in the detail's reconciliation and
+    /// in a recording-only session's. The rule's purpose is kept: an
+    /// `interrupted` with no recorded exit (a daemon's mark), one whose exit
+    /// belongs to an execution before a resume, and a `completed` still read
+    /// `running`.
+    ///
+    /// @tag session-lifecycle
+    /// @tag unit
+    /// @spec specs/Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_ni_m7_2_a_live_recorder_does_not_hide_its_own_crash() {
+        let log = create_test_log("ni_m7_2_live_recorder_crash");
+        let _failure_log = FailureLog(log.clone());
+        const T: u64 = 1_800_000_000_000;
+        let start = DateTime::<Utc>::from_timestamp_millis(T as i64).expect("start");
+        let exit = |code: u32, at: u64| {
+            SessionEvent::log(
+                SessionLogLevel::Info,
+                format!("[exit] status={code}"),
+                None,
+                at,
+            )
+        };
+        let ended = |at: u64| {
+            SessionEvent::session_activity_observation(
+                ah_agent_activity::STATE_EVENT,
+                serde_json::json!({"state": "ended", "source": "recorder", "since": at,
+                                   "counts": {}, "unobservable": []})
+                .to_string(),
+                at,
+            )
+        };
+        let status = SessionEvent::status;
+        let cases: Vec<(&str, Vec<SessionEvent>, SessionStatus)> = vec![
+            (
+                "crash",
+                vec![
+                    status(SessionStatus::Running, T + 1_000),
+                    exit(1, T + 2_000),
+                    SessionEvent::error("agent exited with status 1".into(), T + 2_000),
+                    status(SessionStatus::Interrupted, T + 2_001),
+                ],
+                SessionStatus::Interrupted,
+            ),
+            (
+                "passthrough-crash",
+                vec![
+                    status(SessionStatus::Running, T + 1_000),
+                    ended(T + 2_000),
+                    status(SessionStatus::Interrupted, T + 2_001),
+                ],
+                SessionStatus::Interrupted,
+            ),
+            (
+                "daemon-mark",
+                vec![
+                    status(SessionStatus::Running, T + 1_000),
+                    status(SessionStatus::Interrupted, T + 2_001),
+                ],
+                SessionStatus::Running,
+            ),
+            (
+                "resumed-then-marked",
+                vec![
+                    status(SessionStatus::Running, T + 1_000),
+                    exit(1, T + 2_000),
+                    status(SessionStatus::Interrupted, T + 2_001),
+                    status(SessionStatus::Running, T + 3_000),
+                    status(SessionStatus::Interrupted, T + 4_000),
+                ],
+                SessionStatus::Running,
+            ),
+            (
+                "completed",
+                vec![
+                    status(SessionStatus::Running, T + 1_000),
+                    exit(0, T + 2_000),
+                    status(SessionStatus::Completed, T + 2_001),
+                ],
+                SessionStatus::Running,
+            ),
+        ];
+        let mut report = String::new();
+        for (id, events, expected) in cases {
+            let summary = legacy_session_summary_from_events(&events);
+            let mut session = test_session(id, SessionStatus::Running, start);
+            reconcile_session_with_event_summary_and_recorders(
+                &mut session,
+                &summary,
+                AgentConfigAuthority::Persisted,
+                |_| true,
+            );
+            let recording_only = legacy_internal_session_from_summary_and_recorders(
+                &TenantContext::default(),
+                id,
+                summary.clone(),
+                |_| true,
+            )
+            .session
+            .status;
+            report.push_str(&format!(
+                "{id}: recorded {:?}, exit recorded {}, detail {:?}, recording-only {:?}\n",
+                summary.status, summary.agent_exit_recorded, session.status, recording_only
+            ));
+            std::fs::write(&log, &report).expect("test log");
+            assert_eq!(session.status, expected, "{id}: {report}");
+            assert_eq!(recording_only, expected, "{id} recording-only: {report}");
+        }
+    }
+
+    /// NI-M7 (2), review findings 6, 7 and 10: what a session's fold reads
+    /// of its latest execution comes from that execution and from the
+    /// session itself, never from a tool's output or an earlier execution.
+    ///
+    /// 1. A tool's stderr, which the daemon logs at error level with the
+    ///    tool's execution id, is not the session's `failure_reason`, before
+    ///    the crash's own `agent exited with status N` or with none; nor is
+    ///    a tool's chunk that begins `[exit] status=` the agent's recorded
+    ///    exit (`agent_exit_recorded`).
+    /// 2. One rule tells where an execution starts
+    ///    ([`starts_an_execution`]): a session that failed (an observed
+    ///    failure, with its reason and its agent's exit) and was resumed —
+    ///    by a `session_resumed` or a local resume attempt, with no
+    ///    `running` status — and then interrupted shows the interruption,
+    ///    not the earlier `failed`, and neither the earlier reason nor the
+    ///    earlier exit; its latest start is the resume
+    ///    ([`latest_execution_start`]). The control: the same failure with
+    ///    no resume keeps `failed`, its reason and its exit.
+    ///
+    /// @tag session-lifecycle
+    /// @tag unit
+    /// @spec specs/Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_ni_m7_2_the_fold_reads_only_the_latest_execution_and_not_tool_output() {
+        let log = create_test_log("ni_m7_2_latest_execution_fold");
+        let _failure_log = FailureLog(log.clone());
+        const T: u64 = 1_800_000_000_000;
+        let status = SessionEvent::status;
+        let chunk = |text: &str, at: u64| {
+            SessionEvent::log(
+                SessionLogLevel::Error,
+                text.to_string(),
+                Some("tool-exec-1".into()),
+                at,
+            )
+        };
+        let exit = |code: u32, at: u64| {
+            SessionEvent::log(
+                SessionLogLevel::Info,
+                format!("[exit] status={code}"),
+                None,
+                at,
+            )
+        };
+        let mut report = String::new();
+        let fold = |report: &mut String, name: &str, events: &[SessionEvent]| {
+            let summary = legacy_session_summary_from_events(events);
+            report.push_str(&format!(
+                "{name}: status {:?}, reason {:?}, exit recorded {}, failed in latest {}\n",
+                summary.status,
+                summary.activity.failure_reason,
+                summary.agent_exit_recorded,
+                summary.failed_in_latest_execution
+            ));
+            std::fs::write(&log, &*report).expect("test log");
+            summary
+        };
+
+        // 1. Tool output.
+        let crashed = fold(
+            &mut report,
+            "stderr-then-crash",
+            &[
+                status(SessionStatus::Running, T + 1_000),
+                chunk("   Compiling foo v0.1.0", T + 1_500),
+                exit(1, T + 2_000),
+                SessionEvent::error("agent exited with status 1".into(), T + 2_000),
+                status(SessionStatus::Interrupted, T + 2_001),
+            ],
+        );
+        assert_eq!(
+            crashed.activity.failure_reason.as_deref(),
+            Some("agent exited with status 1"),
+            "{report}"
+        );
+        let marked = fold(
+            &mut report,
+            "stderr-then-mark",
+            &[
+                status(SessionStatus::Running, T + 1_000),
+                chunk("warning: unused variable", T + 1_500),
+                chunk("[exit] status=0", T + 1_600),
+                status(SessionStatus::Interrupted, T + 2_001),
+            ],
+        );
+        assert_eq!(marked.activity.failure_reason, None, "{report}");
+        assert!(
+            !marked.agent_exit_recorded,
+            "a tool's chunk is not the agent's exit: {report}"
+        );
+
+        // 2. The latest execution.
+        let failed = vec![
+            status(SessionStatus::Running, T + 1_000),
+            SessionEvent::error("404 not_found_error: model unavailable".into(), T + 1_500),
+            status(SessionStatus::Failed, T + 1_600),
+            exit(1, T + 2_000),
+        ];
+        let kept = fold(
+            &mut report,
+            "failed-then-its-interrupted",
+            &[
+                failed.clone(),
+                vec![status(SessionStatus::Interrupted, T + 2_001)],
+            ]
+            .concat(),
+        );
+        assert_eq!(kept.status, Some(SessionStatus::Failed), "{report}");
+        assert_eq!(
+            kept.activity.failure_reason.as_deref(),
+            Some("404 not_found_error: model unavailable"),
+            "{report}"
+        );
+        assert!(kept.agent_exit_recorded, "{report}");
+        let resume_start = [
+            SessionEvent::session_resumed(ah_rest_api_contract::SessionDeliverer::Human, T + 3_000),
+            SessionEvent::orchestration(
+                crate::session_delivery::RESUME_ATTEMPT_STARTED.to_string(),
+                None,
+                None,
+                None,
+                T + 3_000,
+            ),
+        ];
+        for (name, start) in ["session-resumed", "resume-attempt"].into_iter().zip(resume_start) {
+            let events = [
+                failed.clone(),
+                vec![start, status(SessionStatus::Interrupted, T + 4_000)],
+            ]
+            .concat();
+            let resumed = fold(&mut report, name, &events);
+            assert_eq!(
+                resumed.status,
+                Some(SessionStatus::Interrupted),
+                "{name}: the resumed execution's loss shows; {report}"
+            );
+            assert_eq!(
+                resumed.activity.failure_reason, None,
+                "{name}: no earlier reason; {report}"
+            );
+            assert!(
+                !resumed.agent_exit_recorded,
+                "{name}: no earlier exit; {report}"
+            );
+            assert_eq!(
+                latest_execution_start(&events),
+                DateTime::<Utc>::from_timestamp_millis((T + 3_000) as i64),
+                "{name}: {report}"
+            );
+        }
+    }
+
+    /// NI-M7 (2): a failure that was observed stays `failed` (an ACP agent's
+    /// model error its bridge reported, a launch refused before its agent
+    /// started), even though the recorder around it then reads the non-zero
+    /// exit that failure produced as a crash and reports `interrupted` after
+    /// it.
+    ///
+    /// 1. In the recording: a `failed` followed by its recorder's
+    ///    `interrupted`, with no start between them, folds to `failed`; a
+    ///    start between them lets the later `interrupted` decide.
+    /// 2. Against the row: a row that reads `failed` keeps it over a later
+    ///    recorded `interrupted`, as a row's operator stop does; a
+    ///    `completed` row still yields to a later status, as before.
+    ///
+    /// @tag session-lifecycle
+    /// @tag unit
+    /// @spec specs/Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_ni_m7_2_an_observed_failure_is_not_relabelled_by_its_recorders_interrupted() {
+        let log = create_test_log("ni_m7_2_observed_failure_kept");
+        let _failure_log = FailureLog(log.clone());
+        const T: u64 = 1_800_000_000_000;
+        let start = DateTime::<Utc>::from_timestamp_millis(T as i64).expect("start");
+        let status = SessionEvent::status;
+        let model_error = vec![
+            status(SessionStatus::Running, T + 1_000),
+            SessionEvent::error("404 not_found_error: model unavailable".into(), T + 1_500),
+            status(SessionStatus::Failed, T + 1_600),
+            SessionEvent::log(
+                SessionLogLevel::Info,
+                "[exit] status=1".into(),
+                None,
+                T + 2_000,
+            ),
+            status(SessionStatus::Interrupted, T + 2_001),
+        ];
+        let summary = legacy_session_summary_from_events(&model_error);
+        std::fs::write(&log, format!("model error: {:?}\n", summary.status)).expect("log");
+        assert_eq!(summary.status, Some(SessionStatus::Failed), "{log:?}");
+
+        let restarted = [
+            model_error.clone(),
+            vec![
+                status(SessionStatus::Running, T + 3_000),
+                status(SessionStatus::Interrupted, T + 4_000),
+            ],
+        ]
+        .concat();
+        assert_eq!(
+            legacy_session_summary_from_events(&restarted).status,
+            Some(SessionStatus::Interrupted),
+            "a later execution's loss decides; {log:?}"
+        );
+
+        // The row a refused launch settled `failed`, and the `interrupted`
+        // its recorder reported afterwards for the launch's exit.
+        let wrapper = vec![
+            status(SessionStatus::Running, T + 1_000),
+            SessionEvent::log(
+                SessionLogLevel::Info,
+                "[exit] status=1".into(),
+                None,
+                T + 2_000,
+            ),
+            status(SessionStatus::Interrupted, T + 2_001),
+        ];
+        let summary = legacy_session_summary_from_events(&wrapper);
+        for (persisted, expected) in [
+            (SessionStatus::Failed, SessionStatus::Failed),
+            (SessionStatus::Completed, SessionStatus::Interrupted),
+        ] {
+            let mut session = test_session("refused", persisted.clone(), start);
+            session.ended_at = DateTime::<Utc>::from_timestamp_millis((T + 1_800) as i64);
+            reconcile_session_with_event_summary_and_recorders(
+                &mut session,
+                &summary,
+                AgentConfigAuthority::Persisted,
+                |_| false,
+            );
+            assert_eq!(session.status, expected, "row {persisted:?}; {log:?}");
+        }
     }
 
     /// NI-OD6 (operator decision, 2026-11-10;
@@ -20569,6 +21563,7 @@ mod tests {
         );
         let answer = crate::handlers::direct_sessions::register_direct_session(
             Extension(hub.tenant.clone()),
+            None,
             State(hub.state.clone()),
             Path("direct-1".to_string()),
             headers,

@@ -3187,7 +3187,11 @@ async fn hosted_server_refuses_drifted_vault_relations() {
 ///   relation or the role, each drift that would open the relations to
 ///   ordinary request statements or widen the service: a request SELECT, a
 ///   PUBLIC SELECT, the badge membership made inheritable, the service
-///   policy widened to every role, RLS no longer forced, a worker grant.
+///   policy widened to every role, RLS no longer forced, a worker grant;
+///   and each privilege of the badge role outside the five relations, which
+///   every badge statement would carry across organizations: a SELECT on
+///   `sessions`, a column SELECT on `tasks`, an INSERT on a table of another
+///   schema, and a default privilege on tables created later.
 ///   The reverted catalog boots again.
 #[tokio::test]
 async fn hosted_badge_relations_are_reachable_only_through_the_badge_service_role() {
@@ -3251,6 +3255,7 @@ async fn hosted_badge_relations_are_reachable_only_through_the_badge_service_rol
         project_fingerprint: "f".repeat(64),
         commit_sha: std::iter::repeat_n(id, 40).collect(),
         patch_id_sha256: Some(std::iter::repeat_n(id, 64).collect()),
+        message_digest_sha256: Some(std::iter::repeat_n(id, 64).collect()),
         lines_added: 3,
         lines_removed: 1,
         doc_lines_delta: 0,
@@ -3352,6 +3357,36 @@ async fn hosted_badge_relations_are_reachable_only_through_the_badge_service_rol
             format!("GRANT SELECT ON TABLE public.badge_attributed_prs TO {worker}"),
             format!("REVOKE SELECT ON TABLE public.badge_attributed_prs FROM {worker}"),
         ),
+        // The badge role holds nothing outside the five relations.
+        (
+            format!("badge service role `{badge_role}`"),
+            format!("GRANT SELECT ON TABLE public.sessions TO {badge_role}"),
+            format!("REVOKE SELECT ON TABLE public.sessions FROM {badge_role}"),
+        ),
+        (
+            format!("badge service role `{badge_role}`"),
+            format!("GRANT SELECT (id) ON TABLE public.tasks TO {badge_role}"),
+            format!("REVOKE SELECT (id) ON TABLE public.tasks FROM {badge_role}"),
+        ),
+        (
+            format!("badge service role `{badge_role}`"),
+            format!(
+                "CREATE SCHEMA badge_elsewhere; \
+                 CREATE TABLE badge_elsewhere.badge_attributed_commits (id bigint); \
+                 GRANT USAGE ON SCHEMA badge_elsewhere TO {badge_role}; \
+                 GRANT INSERT ON TABLE badge_elsewhere.badge_attributed_commits TO {badge_role}"
+            ),
+            "DROP SCHEMA badge_elsewhere CASCADE".to_string(),
+        ),
+        (
+            format!("badge service role `{badge_role}`"),
+            format!(
+                "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO {badge_role}"
+            ),
+            format!(
+                "ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE SELECT ON TABLES FROM {badge_role}"
+            ),
+        ),
     ];
     let mut refusals = Vec::new();
     for (named, drift, revert) in &drifts {
@@ -3419,6 +3454,415 @@ async fn hosted_badge_relations_are_reachable_only_through_the_badge_service_rol
         );
     }
     assert_eq!(restored_error, None, "the reverted catalog must boot");
+}
+
+/// Public-Telemetry-Badges M3 on the real hosted catalog: the forge merge
+/// confirmation (`BadgeLedgerStore::confirm_forge_merge`, what the verified
+/// GitHub and GitLab webhooks run) works only through the badge service role.
+///
+/// * the request login is refused ("permission denied");
+/// * the badge service pool confirms the matching request rows of two users
+///   whose rows are counted under two organizations (the forge statement is
+///   about the request, across tenants: class B), drops their materialized
+///   rollups, ignores a request of another number or head without inserting
+///   anything, and changes nothing on a repeat;
+/// * the real hosted boot opens that pool for the server's badge stores
+///   (`Server::badge_store_pool` runs as the badge role), and the
+///   confirmation runs on it.
+#[tokio::test]
+async fn hosted_forge_merge_confirmation_runs_through_the_badge_service_role() {
+    use ah_domain_types::telemetry_badge::{
+        BadgeForgeMerge, BadgeOrgExclusions, BadgePullRequestAction, BadgePullRequestObservation,
+    };
+    use ah_local_db::{
+        BadgeLedgerStore, BadgeObserver, BadgeUserRollupStore, MaterializedBadgeRollup,
+    };
+
+    let mut log = FailureLog::new("badge-forge-merge-confirmation");
+    let admin_url = admin_postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("rlsboot_badge_forge_{}", uniq());
+    let db_url = create_test_database(&admin_url, &dbname).await;
+    let names = PgNames::with_suffix(&uniq());
+    let mut fixture = guard_hosted_fixture(&admin_url, &dbname, &names);
+    let (serving_url, worker_url, maintenance_url) = prepare_hosted_database(&db_url, &names).await;
+    let badge_role =
+        ah_local_db::hosted_badge_service_role(&names.request).expect("derive badge role");
+    let repo = "a".repeat(64);
+    let head = "1".repeat(40);
+    let merge = |number: u64, head: &str| BadgeForgeMerge {
+        repo_fingerprint: repo.clone(),
+        forge_kind: "github".into(),
+        pr_number: number,
+        head_sha: head.to_string(),
+        merged_at: 2_000,
+    };
+
+    // ── the request login: refused ──
+    ensure_drivers();
+    let request_pool = AnyPoolOptions::new()
+        .max_connections(1)
+        .connect(&serving_url)
+        .await
+        .expect("request login");
+    let request_refusal = BadgeLedgerStore::new(&request_pool)
+        .confirm_forge_merge(&merge(7, &head))
+        .await
+        .err()
+        .map(|error| error.to_string());
+    log.record(format!("request confirmation: {request_refusal:?}"));
+    request_pool.close().await;
+
+    // ── the badge service pool: two users, two organizations ──
+    let badge_pool = ah_local_db::connect_badge_service_pool(&serving_url, &badge_role, 2)
+        .await
+        .expect("badge service pool");
+    let ledger = BadgeLedgerStore::new(&badge_pool);
+    let none = BadgeOrgExclusions::default();
+    let (org_a, org_b) = (
+        uuid::Uuid::new_v4().to_string(),
+        uuid::Uuid::new_v4().to_string(),
+    );
+    for (user, org) in [("alice", &org_a), ("bob", &org_b)] {
+        ledger
+            .record_pull_request(
+                &BadgeObserver {
+                    user_id: user,
+                    org_id: org,
+                    exclusions: &none,
+                },
+                &BadgePullRequestObservation {
+                    session_id: format!("s-{user}"),
+                    repo_fingerprint: repo.clone(),
+                    forge_kind: "github".into(),
+                    pr_number: 7,
+                    head_sha: Some(head.clone()),
+                    action: BadgePullRequestAction::Opened,
+                    observed_at: 1_000,
+                },
+            )
+            .await
+            .expect("record request");
+    }
+    let rollups = BadgeUserRollupStore::new(&badge_pool);
+    rollups
+        .put(
+            "alice",
+            &MaterializedBadgeRollup {
+                bucket_start: 900,
+                config_revision: 0,
+                rollup: "{}".into(),
+            },
+        )
+        .await
+        .expect("materialize");
+    let unmatched = [
+        ledger.confirm_forge_merge(&merge(8, &head)).await.expect("other number"),
+        ledger
+            .confirm_forge_merge(&merge(7, &"2".repeat(40)))
+            .await
+            .expect("other head"),
+    ];
+    let rollup_kept = rollups.get("alice").await.expect("rollup").is_some();
+    let confirmed = ledger.confirm_forge_merge(&merge(7, &head)).await.expect("confirm");
+    let repeat = ledger.confirm_forge_merge(&merge(7, &head)).await.expect("repeat");
+    let rollup_after = rollups.get("alice").await.expect("rollup");
+    let alices = ledger.pull_requests("alice").await.expect("alice's requests");
+    let bobs = ledger.pull_requests("bob").await.expect("bob's requests");
+    let row_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM public.badge_attributed_prs")
+        .fetch_one(&badge_pool)
+        .await
+        .expect("count requests");
+    log.record(format!(
+        "unmatched={unmatched:?} confirmed={confirmed:?} repeat={repeat:?} alice={alices:?} \
+         bob={bobs:?} rows={row_count}"
+    ));
+    badge_pool.close().await;
+
+    // ── the real hosted boot opens the badge service pool ──
+    let config = hosted_config(&serving_url, &worker_url, &maintenance_url, &names);
+    let server = Server::new(config).await.expect("hosted boot");
+    let server_pool = server.badge_store_pool();
+    let server_role: String = sqlx::query_scalar("SELECT current_user::text")
+        .fetch_one(&server_pool)
+        .await
+        .expect("server badge pool role");
+    let server_repeat = BadgeLedgerStore::new(&server_pool)
+        .confirm_forge_merge(&merge(7, &head))
+        .await
+        .expect("confirm on the server's pool");
+    log.record(format!(
+        "server pool role={server_role} repeat={server_repeat:?}"
+    ));
+    drop(server_pool);
+    drop(server);
+    fixture.release().await;
+
+    let refused = request_refusal.expect("the request login must not confirm a merge");
+    assert!(refused.contains("permission denied"), "{refused}");
+    assert_eq!(
+        unmatched,
+        [Vec::<String>::new(), Vec::new()],
+        "no match, no write"
+    );
+    assert!(rollup_kept, "an unmatched merge invalidates nothing");
+    assert_eq!(confirmed, vec!["alice".to_string(), "bob".to_string()]);
+    assert!(repeat.is_empty(), "a repeat changes nothing");
+    assert_eq!(rollup_after, None, "the confirmation drops alice's rollup");
+    for rows in [&alices, &bobs] {
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].forge_verified);
+        assert_eq!(
+            rows[0].status,
+            ah_domain_types::telemetry_badge::BadgePullRequestStatus::Merged
+        );
+        assert_eq!(rows[0].merged_at, Some(2_000));
+    }
+    assert_eq!(row_count, 2, "nothing inserted");
+    assert_eq!(
+        server_role, badge_role,
+        "the server's badge stores run as the badge role"
+    );
+    assert!(server_repeat.is_empty());
+}
+
+/// The ledger write at recording ingest on the real-hosted plane
+/// (`specs/Public-Telemetry-Badges.md` §2 "Ledger timing"): the session's
+/// owner is read in its organization's signed request transaction, the
+/// ledger is written on the badge service pool, and the merge that follows
+/// the frames is confirmed with no rollup computed. Re-ingesting writes no
+/// second row; a session of a task without a creator (a multi-tenant
+/// deployment has no local owner) and a session read from another
+/// organization's context (RLS hides it) record nothing.
+#[tokio::test]
+async fn hosted_recording_ingest_writes_the_badge_ledger_on_the_badge_service_pool() {
+    use ah_badge_attribution::{
+        CommitStats, PullRequestAttribution, RepoFingerprints, commit_events, pull_request_event,
+    };
+    use ah_domain_types::telemetry_badge::BadgeForgeMerge;
+    use ah_local_db::{BadgeLedgerStore, BadgeUserRollupStore, MaterializedBadgeRollup};
+    use ah_rest_api_contract::{BadgeForgeKind, BadgePullRequestState};
+    use ah_rest_server::telemetry_badges::BadgeIngestOutcome;
+
+    let mut log = FailureLog::new("badge-ingest-ledger");
+    let admin_url = admin_postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("rlsboot_badge_ingest_{}", uniq());
+    let db_url = create_test_database(&admin_url, &dbname).await;
+    let names = PgNames::with_suffix(&uniq());
+    let mut fixture = guard_hosted_fixture(&admin_url, &dbname, &names);
+    let (serving_url, worker_url, maintenance_url) = prepare_hosted_database(&db_url, &names).await;
+
+    // Two organizations: alice's task and session in A, a task without a
+    // creator and its session in B.
+    let admin = admin_pool(&db_url).await;
+    let (org_a, org_b) = (
+        uuid::Uuid::new_v4().to_string(),
+        uuid::Uuid::new_v4().to_string(),
+    );
+    let (session_a, session_b) = (format!("badge-a-{}", uniq()), format!("badge-b-{}", uniq()));
+    for (org, session, creator) in [
+        (&org_a, &session_a, Some("alice")),
+        (&org_b, &session_b, None),
+    ] {
+        let task = format!("task-{session}");
+        sqlx::query(
+            "INSERT INTO public.orgs (id, name, slug, status) \
+             VALUES (CAST($1 AS UUID), $2, $2, 'active')",
+        )
+        .bind(org)
+        .bind(format!("badge-ingest-{session}"))
+        .execute(&admin)
+        .await
+        .expect("seed org");
+        sqlx::query(
+            "INSERT INTO public.tasks (id, org_id, prompt, status, created_by_user_id) \
+             VALUES ($1, CAST($2 AS UUID), 'badge ingest', 'running', $3)",
+        )
+        .bind(&task)
+        .bind(org)
+        .bind(creator)
+        .execute(&admin)
+        .await
+        .expect("seed task");
+        sqlx::query(
+            "INSERT INTO public.sessions (id, org_id, task_id, status, started_at) \
+             VALUES ($1, CAST($2 AS UUID), $3, 'completed', NOW())",
+        )
+        .bind(session)
+        .bind(org)
+        .bind(&task)
+        .execute(&admin)
+        .await
+        .expect("seed session");
+    }
+    // Production keeps the product and platform catalogs in one schema
+    // (`public`), where the platform migration grants the request login the
+    // product relations and puts `sessions` and `tasks` under the tenant
+    // floor (`ah-platform-api` `schema/rls.sql`: the schema-wide grant and
+    // `ah_tenant_isolation`). This fixture keeps the platform catalog in its
+    // own schema (`prepare_hosted_database`), so that posture is not applied
+    // to `public.sessions` / `public.tasks`; reproduce exactly the part the
+    // ingest's owner lookup relies on, with the platform's own policy text.
+    for table in ["sessions", "tasks"] {
+        sqlx::raw_sql(&format!(
+            "GRANT SELECT ON TABLE public.{table} TO {request}; \
+             ALTER TABLE public.{table} ENABLE ROW LEVEL SECURITY; \
+             ALTER TABLE public.{table} FORCE ROW LEVEL SECURITY; \
+             DROP POLICY IF EXISTS ah_tenant_isolation ON public.{table}; \
+             CREATE POLICY ah_tenant_isolation ON public.{table} \
+               USING (org_id::text = {sec}.current_org_id()) \
+               WITH CHECK (org_id::text = {sec}.current_org_id());",
+            request = names.request,
+            sec = names.sec_schema,
+        ))
+        .execute(&admin)
+        .await
+        .unwrap_or_else(|error| panic!("production request posture on {table}: {error}"));
+    }
+    admin.close().await;
+
+    let fingerprints = RepoFingerprints {
+        repo: "a".repeat(64),
+        project: "b".repeat(64),
+    };
+    let head = "1".repeat(40);
+    let events_of = |session: &str| {
+        let mut events = commit_events(
+            session,
+            &fingerprints,
+            &CommitStats {
+                sha: head.clone(),
+                parents: vec!["0".repeat(40)],
+                authored_at: "2026-11-01T08:00:00Z".to_string(),
+                committed_at: 0,
+                lines_added: 3,
+                lines_removed: 1,
+                doc_lines_delta: 0,
+                patch_id_sha256: Some("d".repeat(64)),
+                message_digest_sha256: None,
+            },
+            1_000,
+        );
+        events.push(pull_request_event(
+            session,
+            &PullRequestAttribution {
+                repo_fingerprint: fingerprints.repo.clone(),
+                forge_kind: BadgeForgeKind::Github,
+                number: 7,
+                head_sha: head.clone(),
+                state: BadgePullRequestState::Opened,
+            },
+            1_000,
+        ));
+        events
+    };
+
+    let server = Server::new(hosted_config(
+        &serving_url,
+        &worker_url,
+        &maintenance_url,
+        &names,
+    ))
+    .await
+    .expect("hosted boot");
+    let badge_pool = server.badge_store_pool();
+    let rollups = BadgeUserRollupStore::new(&badge_pool);
+    rollups
+        .put(
+            "alice",
+            &MaterializedBadgeRollup {
+                bucket_start: 900,
+                config_revision: 0,
+                rollup: "{}".into(),
+            },
+        )
+        .await
+        .expect("materialize");
+
+    let first = server
+        .record_session_badge_attribution(&org_a, &session_a, &events_of(&session_a))
+        .await;
+    log.record(format!("first ingest: {first:?}"));
+    let first = first.expect("ingest on the hosted plane");
+    let rollup_after = rollups.get("alice").await.expect("rollup");
+    let ledger = BadgeLedgerStore::new(&badge_pool);
+    let commits = ledger.commits("alice").await.expect("commits");
+    let requests = ledger.pull_requests("alice").await.expect("requests");
+    let again = server
+        .record_session_badge_attribution(&org_a, &session_a, &events_of(&session_a))
+        .await
+        .expect("re-ingest");
+    let commits_again = ledger.commits("alice").await.expect("commits");
+    let requests_again = ledger.pull_requests("alice").await.expect("requests");
+    // Session A's frames presented in organization B's context: RLS hides
+    // the session, so it has no owner there.
+    let cross_tenant = server
+        .record_session_badge_attribution(&org_b, &session_a, &events_of(&session_a))
+        .await
+        .expect("cross-tenant ingest");
+    let unattributed = server
+        .record_session_badge_attribution(&org_b, &session_b, &events_of(&session_b))
+        .await
+        .expect("unattributed ingest");
+    let nothing = server
+        .record_session_badge_attribution(&org_a, &session_a, &[])
+        .await
+        .expect("no events");
+    let confirmed = ledger
+        .confirm_forge_merge(&BadgeForgeMerge {
+            repo_fingerprint: fingerprints.repo.clone(),
+            forge_kind: "github".into(),
+            pr_number: 7,
+            head_sha: head.clone(),
+            merged_at: 2_000,
+        })
+        .await
+        .expect("confirm");
+    let rows: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM public.badge_attributed_commits), \
+                (SELECT COUNT(*) FROM public.badge_attributed_prs)",
+    )
+    .fetch_one(&badge_pool)
+    .await
+    .expect("count rows");
+    log.record(format!(
+        "again={again:?} cross={cross_tenant:?} unattributed={unattributed:?} \
+         nothing={nothing:?} confirmed={confirmed:?} rows={rows:?} commits={commits:?} \
+         requests={requests:?}"
+    ));
+    drop(badge_pool);
+    drop(server);
+    fixture.release().await;
+
+    let recorded = BadgeIngestOutcome::Recorded {
+        commits: 1,
+        pull_requests: 1,
+    };
+    assert_eq!(first, recorded);
+    assert_eq!(rollup_after, None, "the ingest drops alice's rollup");
+    assert_eq!(commits.len(), 1);
+    assert_eq!(commits[0].org_id.as_deref(), Some(org_a.as_str()));
+    assert_eq!(requests.len(), 1);
+    assert_eq!(again, recorded);
+    assert_eq!(
+        (commits_again, requests_again),
+        (commits, requests),
+        "a re-ingest changes no row"
+    );
+    assert_eq!(cross_tenant, BadgeIngestOutcome::NoOwner);
+    assert_eq!(unattributed, BadgeIngestOutcome::NoOwner);
+    assert_eq!(nothing, BadgeIngestOutcome::NothingToRecord);
+    assert_eq!(
+        confirmed,
+        vec!["alice".to_string()],
+        "the merge after the frames confirms the ingested row"
+    );
+    assert_eq!(rows, (1, 1), "one row each, alice's");
 }
 
 /// `executor_features` (the executor capability inventory) is forced-RLS by
@@ -4423,6 +4867,312 @@ async fn hosted_server_refuses_drifted_share_grant_resolver() {
         restored_error, None,
         "the undrifted (reverted) share_grants/resolver catalog must boot"
     );
+}
+
+/// Department SaaS connector proposals (operator decision A of 2026-11-08;
+/// `specs/Hosted-Tenant-Isolation.md`, class U): `connector_proposals` and its
+/// effect log `connector_proposal_effects` are single-operator tables that no
+/// hosted path serves, converged by ah-migrate to the forced tenant floor on
+/// `org_id` with no serving authority.
+///
+/// Proved here, with two organizations' proposals and claims seeded:
+///
+/// * the request login, signed for organization B or not signed at all,
+///   reaches neither table ("permission denied");
+/// * the tenant policy is a real floor, not only the missing grant: with a
+///   transient request grant inside a rolled-back transaction, a request
+///   signed for B sees and changes only B's proposal and claim, cannot write a
+///   row for A, and an unsigned request sees nothing;
+/// * the real hosted boot accepts the converged posture and refuses, naming
+///   the relation, a request SELECT on either table and RLS no longer forced
+///   on the effect log; the reverted catalog boots again.
+#[tokio::test]
+async fn hosted_connector_proposals_are_unserved_and_tenant_floored() {
+    use ah_local_db::{ConnectorProposalRow, ConnectorProposalStore, NewEffectClaim};
+
+    let mut log = FailureLog::new("connector-proposals-tenant-floor");
+    let admin_url = admin_postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("rlsboot_proposals_{}", uniq());
+    let db_url = create_test_database(&admin_url, &dbname).await;
+    let names = PgNames::with_suffix(&uniq());
+    let mut fixture = guard_hosted_fixture(&admin_url, &dbname, &names);
+    let (serving_url, worker_url, maintenance_url) = prepare_hosted_database(&db_url, &names).await;
+
+    // One proposal per organization, each claimed (so each has an effect-log
+    // row), written as the database owner would.
+    let admin = admin_pool(&db_url).await;
+    let org_a = uuid::Uuid::new_v4().to_string();
+    let org_b = uuid::Uuid::new_v4().to_string();
+    let id_of = |org: &str| format!("prop-{org}");
+    for org in [&org_a, &org_b] {
+        let row = ConnectorProposalRow {
+            id: id_of(org),
+            org_id: org.clone(),
+            session_id: None,
+            extension: "stripe-finance".to_string(),
+            department: "finance".to_string(),
+            tool: "stripe.refunds.create".to_string(),
+            status: "pending".to_string(),
+            execution_state: "not_started".to_string(),
+            claim_token: None,
+            revision: 1,
+            document: "{}".to_string(),
+            created_at: "2026-11-12T10:00:00Z".to_string(),
+            updated_at: "2026-11-12T10:00:00Z".to_string(),
+        };
+        let store = ConnectorProposalStore::new(&admin, org);
+        assert!(store.insert(&row).await.expect("seed proposal"));
+        let claimed = ConnectorProposalRow {
+            status: "approved".to_string(),
+            execution_state: "executing".to_string(),
+            claim_token: Some(format!("claim-{org}")),
+            revision: 2,
+            ..row
+        };
+        let claim = NewEffectClaim {
+            claim_token: format!("claim-{org}"),
+            claimed_at: "2026-11-12T10:01:00Z".to_string(),
+            lease_seconds: 120,
+        };
+        assert!(store.compare_and_swap(&claimed, 1, Some(&claim)).await.expect("seed claim"));
+    }
+    let org_of = |labels: Vec<String>| -> Vec<&'static str> {
+        labels
+            .iter()
+            .map(|label| {
+                if label.ends_with(&org_a) {
+                    "org-a"
+                } else if label.ends_with(&org_b) {
+                    "org-b"
+                } else {
+                    "other"
+                }
+            })
+            .collect()
+    };
+    // (table, label column, insert of a row for organization A)
+    let tables = [
+        (
+            "connector_proposals",
+            "id",
+            format!(
+                "INSERT INTO public.connector_proposals (id, org_id, extension, department, \
+                   tool, status, execution_state, revision, document, created_at, updated_at) \
+                 VALUES ('prop-forged-{org_a}', '{org_a}', 'x', 'finance', 'x', 'pending', \
+                   'not_started', 1, '{{}}', '0', '0')"
+            ),
+        ),
+        (
+            "connector_proposal_effects",
+            "proposal_id",
+            format!(
+                "INSERT INTO public.connector_proposal_effects (proposal_id, claim_token, \
+                   org_id, claimed_at, lease_seconds) \
+                 VALUES ('{}', 'forged', '{org_a}', '0', 120)",
+                id_of(&org_a)
+            ),
+        ),
+    ];
+    let signer = test_support::org_context_signer_for_names(&names);
+    let probe = |error: &sqlx::Error| -> String {
+        let message = error.to_string();
+        if message.contains("permission denied") {
+            "permission-denied".to_string()
+        } else if message.contains("row-level security") {
+            "rls-denied".to_string()
+        } else {
+            format!("error:{message}")
+        }
+    };
+
+    // The request login itself: no authority, signed or not.
+    ensure_drivers();
+    let request = AnyPoolOptions::new()
+        .max_connections(1)
+        .connect(&serving_url)
+        .await
+        .expect("request login");
+    let mut observed = Vec::new();
+    for (table, label, _) in &tables {
+        for signed in [true, false] {
+            let mut transaction = request.begin().await.expect("begin request probe");
+            if signed {
+                ah_platform_api::security::set_org_context(&mut transaction, &signer, &org_b)
+                    .await
+                    .expect("sign the request transaction for organization B");
+            }
+            let read = sqlx::query_scalar::<_, String>(&format!(
+                "SELECT {label} FROM public.{table} ORDER BY 1"
+            ))
+            .fetch_all(&mut *transaction)
+            .await;
+            transaction.rollback().await.expect("rollback");
+            observed.push(format!(
+                "{table} request {} select={}",
+                if signed { "signed-b" } else { "unsigned" },
+                match read {
+                    Ok(labels) => format!("ok:{:?}", org_of(labels)),
+                    Err(error) => probe(&error),
+                }
+            ));
+        }
+    }
+    request.close().await;
+
+    // The floor beneath the missing grant.
+    for (table, label, insert_for_a) in &tables {
+        let select = format!("SELECT {label} FROM public.{table} ORDER BY 1");
+        let update = format!("UPDATE public.{table} SET org_id = org_id");
+        let delete = format!("DELETE FROM public.{table}");
+        let mut outcomes = Vec::new();
+        for (name, signed, statement) in [
+            ("signed-b select", true, &select),
+            ("signed-b insert for org-a", true, insert_for_a),
+            ("signed-b update", true, &update),
+            ("signed-b delete", true, &delete),
+            ("unsigned select", false, &select),
+            ("unsigned insert for org-a", false, insert_for_a),
+        ] {
+            let mut transaction = admin.begin().await.expect("begin floor probe");
+            sqlx::raw_sql(&format!(
+                "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.{table} TO {request}; \
+                 SET LOCAL ROLE {request}",
+                request = names.request
+            ))
+            .execute(&mut *transaction)
+            .await
+            .expect("transient request grant");
+            if signed {
+                ah_platform_api::security::set_org_context(&mut transaction, &signer, &org_b)
+                    .await
+                    .expect("sign the probe for organization B");
+            }
+            let outcome = if name.ends_with("select") {
+                match sqlx::query_scalar::<_, String>(statement).fetch_all(&mut *transaction).await
+                {
+                    Ok(labels) => format!("ok:{:?}", org_of(labels)),
+                    Err(error) => probe(&error),
+                }
+            } else {
+                match sqlx::query(statement).execute(&mut *transaction).await {
+                    Ok(done) => format!("ok:{}", done.rows_affected()),
+                    Err(error) => probe(&error),
+                }
+            };
+            transaction.rollback().await.expect("rollback floor probe");
+            outcomes.push(format!("{name}={outcome}"));
+        }
+        observed.push(format!("{table} floor {}", outcomes.join(" ")));
+    }
+    let mut seeded = Vec::new();
+    for (table, _, _) in &tables {
+        let rows: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM public.{table}"))
+            .fetch_one(&admin)
+            .await
+            .expect("count");
+        seeded.push(format!("{table}={rows}"));
+    }
+    admin.close().await;
+    log.record(format!("observed={observed:#?} seeded_after={seeded:?}"));
+
+    // The real hosted boot: accepts the posture, refuses each drift.
+    let config = || hosted_config(&serving_url, &worker_url, &maintenance_url, &names);
+    let clean = Server::new(config()).await;
+    let clean_error = clean.as_ref().err().map(ToString::to_string);
+    drop(clean);
+    let drifts = [
+        (
+            "connector_proposals",
+            format!(
+                "GRANT SELECT ON TABLE public.connector_proposals TO {}",
+                names.request
+            ),
+            format!(
+                "REVOKE SELECT ON TABLE public.connector_proposals FROM {}",
+                names.request
+            ),
+        ),
+        (
+            "connector_proposal_effects",
+            format!(
+                "GRANT SELECT ON TABLE public.connector_proposal_effects TO {}",
+                names.request
+            ),
+            format!(
+                "REVOKE SELECT ON TABLE public.connector_proposal_effects FROM {}",
+                names.request
+            ),
+        ),
+        (
+            "connector_proposal_effects",
+            "ALTER TABLE public.connector_proposal_effects NO FORCE ROW LEVEL SECURITY".to_string(),
+            "ALTER TABLE public.connector_proposal_effects FORCE ROW LEVEL SECURITY".to_string(),
+        ),
+    ];
+    let mut refusals = Vec::new();
+    for (table, drift, revert) in &drifts {
+        let admin = admin_pool(&db_url).await;
+        sqlx::raw_sql(drift)
+            .execute(&admin)
+            .await
+            .unwrap_or_else(|error| panic!("seed drift on {table}: {error}"));
+        let result = Server::new(config()).await;
+        let error = result.as_ref().err().map(ToString::to_string);
+        drop(result);
+        log.record(format!("drift={drift} boot_result={error:?}"));
+        sqlx::raw_sql(revert)
+            .execute(&admin)
+            .await
+            .unwrap_or_else(|error| panic!("revert drift on {table}: {error}"));
+        admin.close().await;
+        refusals.push((*table, drift.clone(), error));
+    }
+    let restored = Server::new(config()).await;
+    let restored_error = restored.as_ref().err().map(ToString::to_string);
+    drop(restored);
+    log.record(format!(
+        "clean_boot={clean_error:?} restored_boot={restored_error:?}"
+    ));
+    fixture.release().await;
+
+    let denied = "select=permission-denied";
+    assert_eq!(
+        observed,
+        vec![
+            format!("connector_proposals request signed-b {denied}"),
+            format!("connector_proposals request unsigned {denied}"),
+            format!("connector_proposal_effects request signed-b {denied}"),
+            format!("connector_proposal_effects request unsigned {denied}"),
+            "connector_proposals floor signed-b select=ok:[\"org-b\"] \
+             signed-b insert for org-a=rls-denied signed-b update=ok:1 signed-b delete=ok:1 \
+             unsigned select=ok:[] unsigned insert for org-a=rls-denied"
+                .to_string(),
+            "connector_proposal_effects floor signed-b select=ok:[\"org-b\"] \
+             signed-b insert for org-a=rls-denied signed-b update=ok:1 signed-b delete=ok:1 \
+             unsigned select=ok:[] unsigned insert for org-a=rls-denied"
+                .to_string(),
+        ],
+        "neither organization's proposals reach the request login, and the tenant floor \
+         keeps them apart beneath the missing grant"
+    );
+    assert_eq!(
+        seeded,
+        ["connector_proposals=2", "connector_proposal_effects=2"],
+        "every probe was rolled back"
+    );
+    assert_eq!(clean_error, None, "the converged posture must boot");
+    for (table, drift, error) in refusals {
+        let error = error
+            .unwrap_or_else(|| panic!("drift `{drift}` on `{table}` must refuse hosted startup"));
+        assert!(
+            error.contains(&format!("`{table}`")) && error.contains("refusing production startup"),
+            "refusal for `{drift}` must name the drifted relation `{table}`: {error}"
+        );
+    }
+    assert_eq!(restored_error, None, "the reverted catalog must boot");
 }
 
 // ============================================================================

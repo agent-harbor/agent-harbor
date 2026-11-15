@@ -256,6 +256,49 @@ fn readlink_in_branch_reads_a_lower_only_symlink() {
     ));
 }
 
+// Regression (dogfood 2026-11-13): `copy_file_range` resolved the source and
+// destination handles' nodes in `branch_for_process(pid)` instead of the branch
+// each handle was opened in. A copy can arrive on a process whose own branch is
+// not the operated one — the shell running `cat README > tmp` opens the `tmp`
+// write handle, then forks+execs `cat`, which inherits the fd and issues the
+// copy with its own (child) pid. Looking the nodes up in the caller's branch
+// answered NotFound → the FUSE host returned ENOENT, which `cat` reports as
+// "README.md: No such file or directory" and does not fall back from, so a
+// `cmd > tmp && mv tmp file` atomic save silently truncated the file. Here the
+// process's branch is the default while the handles live in `branch`.
+#[test]
+fn copy_file_range_resolves_in_the_handles_branch_not_the_process_branch() {
+    let (_temp, core, pid, branch) = overlay();
+    let p = Path::new;
+    assert_ne!(
+        branch,
+        BranchId::DEFAULT,
+        "handles must live on a non-default branch"
+    );
+
+    // src and dst both created IN `branch` (so Handle::branch == branch), while
+    // the process itself is bound to the default branch.
+    let src = core
+        .create_in_branch(branch, &pid, p("/cfr_src.txt"), &rw_create())
+        .expect("create src in branch");
+    assert_eq!(core.write(&pid, src, 0, b"COPYDATA").expect("write src"), 8);
+    let dst = core
+        .create_in_branch(branch, &pid, p("/cfr_dst.txt"), &rw_create())
+        .expect("create dst in branch");
+
+    // The copy must resolve both nodes via the handles' branch, not the pid's.
+    let copied = core
+        .copy_file_range(&pid, src, dst, 0, 0, 8)
+        .expect("copy_file_range must resolve nodes in the handles' branch");
+    assert_eq!(copied, 8, "all 8 bytes copied");
+
+    core.close(&pid, src).ok();
+    core.close(&pid, dst).ok();
+    // The destination grew to hold the copied bytes.
+    let dst_attrs = core.getattr_in_branch(branch, &pid, p("/cfr_dst.txt")).expect("stat dst");
+    assert_eq!(dst_attrs.len, 8, "destination holds the copied bytes");
+}
+
 // Regression (dogfood 2026-11-13): `listxattr(2)` on a file present only on the
 // lower layer answered ENOENT. The file plainly exists, so POSIX requires an
 // empty list, never ENOENT. Through the FUSE host the wrong errno made GNU `ls`
@@ -282,5 +325,178 @@ fn xattr_queries_on_a_lower_only_file_do_not_answer_enoent() {
             Err(FsError::NotFound)
         ),
         "getxattr of a missing attr on a lower-only file is ENODATA (NotFound), not an error"
+    );
+}
+
+// Root-cause regression: a branch-explicit metadata change (chmod / chown) on
+// a file that exists only in the overlay's lower layer must copy the file up
+// into the operated branch first, exactly as the non-branch `set_mode` /
+// `set_owner` do via `ensure_overlay_copy_up`. They resolved the path (which
+// succeeds for a lower-only file) and then looked the node up in the branch's
+// node table, where a not-yet-copied-up file has no entry, and returned
+// NotFound -> ENOENT. `chmod +x` / a Windows read-only-attribute change on a
+// pristine workspace file failed with "No such file or directory". The WinFSP
+// adapter serves EVERY op through these branch-explicit entry points, so this
+// is the live chmod/chown path on Windows; on Linux FUSE it is reached through
+// `/branches/<id>/` paths.
+#[test]
+fn set_mode_in_branch_copies_up_a_lower_only_file() {
+    let (temp, core, pid, branch) = overlay();
+    let p = Path::new;
+    assert_ne!(
+        branch,
+        BranchId::DEFAULT,
+        "the file must be changed in a branch the process is not bound to"
+    );
+
+    // `/src/lib.rs` is lower-only (written by `overlay()`, never copied up).
+    core.set_mode_in_branch(branch, &pid, p("/src/lib.rs"), 0o600)
+        .expect("chmod a lower-only file through /branches/<id>/ must copy it up, not ENOENT");
+
+    let attrs = core
+        .getattr_in_branch(branch, &pid, p("/src/lib.rs"))
+        .expect("stat the chmod'd file");
+    assert_eq!(attrs.mode_bits & 0o777, 0o600, "the new mode was applied");
+    // Copy-up, not in-place: the lower layer is untouched.
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join("lower/src/lib.rs")).unwrap(),
+        "LOWER",
+        "the lower file content is preserved"
+    );
+}
+
+#[test]
+fn set_owner_in_branch_copies_up_a_lower_only_file() {
+    // Same defect as chmod, in the chown entry point. Root may chown; the
+    // overlay() core does not enforce POSIX permissions.
+    let (_temp, core, pid, branch) = overlay();
+    let p = Path::new;
+    assert_ne!(branch, BranchId::DEFAULT);
+
+    core.set_owner_in_branch(branch, &pid, p("/src/lib.rs"), 1234, 5678)
+        .expect("chown a lower-only file through /branches/<id>/ must copy it up, not ENOENT");
+
+    let attrs = core
+        .getattr_in_branch(branch, &pid, p("/src/lib.rs"))
+        .expect("stat the chown'd file");
+    assert_eq!(
+        (attrs.uid, attrs.gid),
+        (1234, 5678),
+        "the new owner was applied"
+    );
+}
+
+// Root-cause regression: a hard link whose SOURCE exists only in the overlay's
+// lower layer (never copied up) must copy the source up and link the new name
+// to it, as `ln <pristine-workspace-file> <new>` does. `link` / `link_in_branch`
+// copied up the new link's PARENT but never the source, then looked the source
+// node up in the branch table (where a not-yet-copied-up file has none) and
+// returned NotFound -> ENOENT. Unlike the chmod/chown defect this also bites
+// the mount-root (process-branch) path, so `ln` of a pristine file failed for a
+// normal Linux FUSE session too.
+#[test]
+fn link_in_branch_hardlinks_a_lower_only_file() {
+    let (temp, core, pid, branch) = overlay();
+    let p = Path::new;
+    assert_ne!(branch, BranchId::DEFAULT);
+
+    // `/src/lib.rs` is lower-only. Hard link it to a new name in the branch.
+    core.link_in_branch(branch, &pid, p("/src/lib.rs"), p("/src/lib_link.rs"))
+        .expect(
+            "hard link a lower-only source through /branches/<id>/ must copy it up, not ENOENT",
+        );
+
+    // Both names resolve and the content is the lower file's.
+    assert!(core.getattr_in_branch(branch, &pid, p("/src/lib.rs")).is_ok());
+    let link_attr = core
+        .getattr_in_branch(branch, &pid, p("/src/lib_link.rs"))
+        .expect("the new link resolves");
+    assert_eq!(link_attr.nlink, 2, "both names share one inode (nlink==2)");
+    // The lower layer is untouched.
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join("lower/src/lib.rs")).unwrap(),
+        "LOWER",
+    );
+}
+
+#[test]
+fn link_hardlinks_a_lower_only_file_on_the_process_branch() {
+    // The non-branch `link` path (the mount root a real agent uses). The
+    // process is bound to DEFAULT; the lower layer is visible there.
+    let (_temp, core, pid, _branch) = overlay();
+    let p = Path::new;
+    core.link(&pid, p("/src/lib.rs"), p("/src/lib_link_root.rs"))
+        .expect("hard link a lower-only source at the mount root must copy it up, not ENOENT");
+    let link_attr = core.getattr(&pid, p("/src/lib_link_root.rs")).expect("the new link resolves");
+    assert_eq!(link_attr.nlink, 2, "both names share one inode (nlink==2)");
+}
+
+// Root-cause regression: setting an extended attribute on a file that exists
+// only in the overlay's lower layer must copy the file up first, exactly as
+// chmod/chown/link do. xattr_set / xattr_remove resolved the node and then
+// required it in the branch node table, which a not-yet-copied-up lower file
+// has no entry in, so `setfattr <pristine-workspace-file>` failed ENOENT. The
+// `ensure_overlay_copy_up` doc comment already lists setxattr/removexattr as
+// callers, but the functions never called it.
+#[test]
+fn xattr_set_copies_up_a_lower_only_file() {
+    let (temp, core, pid, _branch) = overlay();
+    let p = Path::new;
+    core.xattr_set(&pid, p("/src/lib.rs"), "user.test", b"hi")
+        .expect("setxattr on a lower-only file must copy it up, not ENOENT");
+    assert_eq!(
+        core.xattr_get(&pid, p("/src/lib.rs"), "user.test").expect("getxattr"),
+        b"hi",
+    );
+    // Copy-up, not in-place: the lower file content is untouched.
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join("lower/src/lib.rs")).unwrap(),
+        "LOWER",
+    );
+}
+
+// Root-cause regression: the remaining branch-explicit mutating ops
+// (truncate_in_branch, xattr_set_in_branch, xattr_remove_in_branch — the
+// FSKit/WinFSP paths) must also copy a lower-only file up before mutating it.
+// Each resolved the node and required it in the branch table (NotFound for a
+// not-yet-copied-up lower file), so they failed ENOENT on a pristine file,
+// exactly as set_mode_in_branch / link_in_branch did before their fixes.
+#[test]
+fn truncate_in_branch_copies_up_a_lower_only_file() {
+    let (temp, core, pid, branch) = overlay();
+    let p = Path::new;
+    assert_ne!(branch, BranchId::DEFAULT);
+    core.truncate_in_branch(branch, &pid, p("/src/lib.rs"), 2)
+        .expect("truncate a lower-only file through /branches/<id>/ must copy it up, not ENOENT");
+    let attrs = core
+        .getattr_in_branch(branch, &pid, p("/src/lib.rs"))
+        .expect("stat the truncated file");
+    assert_eq!(attrs.len, 2, "the file was truncated to 2 bytes");
+    // Copy-up, not in-place: the lower file is untouched.
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join("lower/src/lib.rs")).unwrap(),
+        "LOWER",
+    );
+}
+
+#[test]
+fn xattr_in_branch_set_then_remove_on_a_lower_only_file() {
+    let (_temp, core, pid, branch) = overlay();
+    let p = Path::new;
+    assert_ne!(branch, BranchId::DEFAULT);
+    // set must copy up the lower-only file, not ENOENT.
+    core.xattr_set_in_branch(branch, &pid, p("/src/lib.rs"), "user.b", b"v")
+        .expect("setxattr_in_branch on a lower-only file must copy it up, not ENOENT");
+    assert_eq!(
+        core.xattr_list_in_branch(branch, &pid, p("/src/lib.rs")).expect("listxattr"),
+        vec!["user.b".to_string()],
+    );
+    // remove the attribute we just set (the file is now upper).
+    core.xattr_remove_in_branch(branch, &pid, p("/src/lib.rs"), "user.b")
+        .expect("removexattr_in_branch of an existing attr succeeds");
+    assert!(
+        core.xattr_list_in_branch(branch, &pid, p("/src/lib.rs"))
+            .expect("listxattr")
+            .is_empty()
     );
 }

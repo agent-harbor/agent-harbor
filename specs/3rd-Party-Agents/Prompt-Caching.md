@@ -279,6 +279,17 @@ What the rows show:
 
 ### Manager fork rows (2026-11-13)
 
+The live counterpart is [Manager Agent → Results (2026-11-13)](../Manager-Agent.md#results-2026-11-13).
+It measured real cache reads and writes per option for Claude Code 2.1.322 and
+Codex 0.167.1, and two findings there apply beyond the Manager:
+
+- A fleet launch that resumes a native session gets a fresh account, so it reads
+  only the system prompt.
+- Claude Code 2.1.322's first request of a session ends in a `system`-role
+  message whose content is a list of text blocks; resumed requests carry the
+  same text as a plain string. Its first resume therefore writes the first
+  turn again.
+
 Measured for the Manager's per-event sessions
 ([Manager Agent → How a Manager Session Is Made](../Manager-Agent.md#how-a-manager-session-is-made-candidates-under-evaluation),
 milestone M12) by `e2e_manager_baseline_fork_after_proxy_feeding` and
@@ -287,15 +298,15 @@ milestone M12) by `e2e_manager_baseline_fork_after_proxy_feeding` and
 binaries against the scenario mock, compared as above. The mock checks the
 prefix the requests carry; it gives no cache figure.
 
-| Agent           | Version | Mechanism                                                              | Prefix   | First divergence                             | `prompt_cache_key` |
-| --------------- | ------- | ---------------------------------------------------------------------- | -------- | -------------------------------------------- | ------------------ |
-| goose           | 1.50.1  | ACP `session/fork` after proxy feeding (option E)                      | match    | —                                            | none sent          |
-| claude-code-acp | 0.52.0  | ACP `session/fork` after proxy feeding (option E)                      | match    | —                                            | none sent          |
-| opencode        | 1.14.31 | ACP `session/fork` after proxy feeding (option E)                      | match    | —                                            | none sent          |
-| Codex           | 0.154.0 | app-server `thread/fork` after proxy feeding (option E)                | match    | —                                            | fork's own         |
-| agy             | 1.5.5   | language-server `ForkConversation`, opened with ACP `session/load` (D) | diverges | system prompt (`Conversation ID: <fork id>`) | none sent          |
+| Agent           | Version | Mechanism                                                                                | Prefix   | First divergence                             | `prompt_cache_key` |
+| --------------- | ------- | ---------------------------------------------------------------------------------------- | -------- | -------------------------------------------- | ------------------ |
+| goose           | 1.50.1  | ACP `session/fork` after proxy feeding (proxy-fed baseline)                              | match    | —                                            | none sent          |
+| claude-code-acp | 0.52.0  | ACP `session/fork` after proxy feeding (proxy-fed baseline)                              | match    | —                                            | none sent          |
+| opencode        | 1.14.31 | ACP `session/fork` after proxy feeding (proxy-fed baseline)                              | match    | —                                            | none sent          |
+| Codex           | 0.154.0 | app-server `thread/fork` after proxy feeding (proxy-fed baseline)                        | match    | —                                            | fork's own         |
+| agy             | 1.5.5   | language-server `ForkConversation`, opened with ACP `session/load` (agy in-process fork) | diverges | system prompt (`Conversation ID: <fork id>`) | none sent          |
 
-- **Fed turns survive a fork.** The option E baselines were fed five Manager
+- **Fed turns survive a fork.** The proxy-fed baselines were fed five Manager
   Journal entries, each answered by the proxy with one fixed reply, then forked,
   fed three more and forked again. Every fork's first request reproduces the fed
   baseline, its fixed replies and then the question. The second fork also starts
@@ -303,7 +314,7 @@ prefix the requests carry; it gives no cache figure.
   on, which is within Anthropic's 20-block lookback, so the cache entry the
   first fork's request writes is reachable. The entries were fed as prompts; the
   monitor-notification feed of
-  [Active Proxy → Journal-feed turns](../Active-Proxy.md#journal-feed-turns-manager-option-e)
+  [Active Proxy → Journal-feed turns](../Active-Proxy.md#journal-feed-turns-manager-proxy-fed-baseline)
   is not measured yet.
 - **An agy fork reads no cache.** agy 1.5.5's ACP server serves no
   `session/fork`; its in-process language server forks with
@@ -313,10 +324,37 @@ prefix the requests carry; it gives no cache figure.
   are carried unchanged. Rewinding the parent itself
   (`RevertToCascadeStep`) keeps its ID, which is why an earlier prototype that
   rewound measured about 98% cache reads.
+- **Proxy prefix normalization (2026-11-14).** The proxy's
+  TEST-ONLY normalizer ran on the requests these agents really sent
+  ([Manager Agent → Prefix normalization](../Manager-Agent.md#prefix-normalization-g)).
+  The mock serves agy's requests translated to chat completions, so the system
+  prompt is `messages[0]`.
+
+  | Agent       | Version | Mechanism                                | Prefix without normalization        | Prefix with normalization | What normalization rewrote                             |
+  | ----------- | ------- | ---------------------------------------- | ----------------------------------- | ------------------------- | ------------------------------------------------------ |
+  | agy         | 1.5.5   | `ForkConversation`                       | diverges at the system prompt       | match                     | the fork's `Conversation ID` to the parent's           |
+  | Claude Code | 2.1.322 | process fork (`--resume --fork-session`) | diverges at the environment message | match                     | the environment message, string to text blocks         |
+  | Claude Code | 2.1.300 | process fork                             | match                               | match                     | nothing (the environment is in the first user message) |
+
+  The tests are `e2e_agy_fork_conversation_prefix` and
+  `e2e_g_restores_the_first_requests_environment_in_a_claude_fork`, run with
+  the test crate's `manager-feed-poc` feature. `AH_TEST_CLAUDE` names the
+  Claude Code binary, here 2.1.322, the version measured live.
+
 - **Versions.** The dev shell pins agy 1.2.3, which has no `acp` subcommand,
   so the agy row runs an agy named by `AH_TEST_AGY`. The Claude Code and
   opencode in the dev shell (2.1.300 and 1.14.31) are newer or older than the
   rows of the table above, which therefore need re-measuring.
+
+### The Manager's cache-parity rule (2026-11-14)
+
+The operator requires every Manager mechanism to read the cache as well as a
+session that continues forward, the baseline answering each event as its own
+next turn ([Manager-Agent.md, FM-AREQ35](../Manager-Agent.md#fm-areq35-every-manager-mechanism-reads-the-cache-as-well-as-continuing-forward)).
+The mechanisms send the same journal in the same order on one account, so a
+mechanism that reads less is a defect: one of the details below, or one not yet
+listed, differs in its requests. Each one found is added here with the
+measurement that found it.
 
 ## What Breaks Prefix Identity
 

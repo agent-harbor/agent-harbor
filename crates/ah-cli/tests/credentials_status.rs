@@ -993,6 +993,351 @@ async fn e2e_credentials_status_shows_account_health_and_its_evidence() {
     }
 }
 
+/// The store directory of the fixture's registry (where the proxy keeps
+/// `account-health.json`).
+fn fixture_store(fixture: &Fixture) -> PathBuf {
+    CredentialsConfig {
+        ah_home_override: Some(fixture.home().to_path_buf()),
+        ..CredentialsConfig::default()
+    }
+    .storage_dir()
+    .expect("the store directory")
+}
+
+/// `at_ms` as the view prints it: `2026-11-08 09:12 UTC`.
+fn utc_clock(at_ms: i64) -> String {
+    use chrono::TimeZone as _;
+    chrono::Utc
+        .timestamp_millis_opt(at_ms)
+        .single()
+        .expect("a valid time")
+        .format("%Y-%m-%d %H:%M UTC")
+        .to_string()
+}
+
+/// `ah credentials status` run without a daemon (`AH_DAEMON_INPROC`), which
+/// also proves the note and the health come from this host's store.
+async fn offline_status(fixture: &Fixture, args: &[&str], log: &mut TestLog) -> Run {
+    let mut command = fixture.command(args);
+    command.env("AH_DAEMON_INPROC", "1");
+    let run = fixture.run_command(command, args, log).await;
+    assert!(
+        run.success,
+        "`status {args:?}` failed; see {}",
+        log.path.display()
+    );
+    run
+}
+
+/// `ah credentials note <args>`.
+async fn note_command(fixture: &Fixture, args: &[&str], log: &mut TestLog) -> Run {
+    let command = fixture.ah_command(&["credentials", "note"], args, None);
+    fixture.run_command(command, args, log).await
+}
+
+/// RLP-AREQ7, the operator's note (`specs/CLI/credentials.md` § `ah
+/// credentials note`): `ah credentials note` sets a note on an account of
+/// this host's registry with its time, a new note replaces the old one,
+/// `--clear` removes it, text over 500 characters is refused and leaves the
+/// note as it was; `ah credentials status` shows it in the single-account
+/// view and `--json` as `note` and `note_at_ms`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn credentials_note_set_clear_and_shown() {
+    let mut log = TestLog::new("credentials_note");
+    let fixture = Fixture::new("ah-ort1-n-").await;
+    fixture.seed_windows(now_ms()).await;
+
+    // No note yet: nothing is shown.
+    let before = offline_status(&fixture, &["claude:work-a"], &mut log).await;
+    assert!(
+        !before.stdout.contains("Note"),
+        "no note yet:\n{}",
+        before.stdout
+    );
+
+    // Set.
+    let started = now_ms();
+    let first = "unpaid invoice; owner pays by Nov 10";
+    let set = note_command(&fixture, &["claude:work-a", first], &mut log).await;
+    assert!(set.success, "setting the note failed: {}", set.stderr);
+    let finished = now_ms();
+    let detail = offline_status(&fixture, &["claude:work-a"], &mut log).await;
+    let note_line = detail
+        .stdout
+        .lines()
+        .find(|line| line.trim_start().starts_with("Note"))
+        .unwrap_or_else(|| panic!("no Note line in\n{}", detail.stdout));
+    assert!(note_line.contains(first), "{note_line}");
+    assert!(
+        note_line.contains(&utc_clock(started)) || note_line.contains(&utc_clock(finished)),
+        "{note_line}"
+    );
+    let json = offline_status(&fixture, &["--json"], &mut log).await;
+    let list: serde_json::Value = serde_json::from_str(&json.stdout).expect("JSON");
+    let account = account_json(&list, "claude:work-a");
+    assert_eq!(account["note"], first, "{account}");
+    let note_at = account["note_at_ms"].as_i64().expect("note_at_ms");
+    assert!(
+        (started..=finished).contains(&note_at),
+        "{note_at} not in {started}..{finished}"
+    );
+    assert!(
+        account_json(&list, "codex:work-b")
+            .get("note")
+            .is_none_or(serde_json::Value::is_null),
+        "the other account has no note"
+    );
+    let note_of = |stdout: &str| -> serde_json::Value {
+        let list: serde_json::Value = serde_json::from_str(stdout).expect("JSON");
+        account_json(&list, "claude:work-a").clone()
+    };
+
+    // Replace.
+    let second = "paid; waiting for the provider";
+    let replaced = note_command(&fixture, &["claude:work-a", second], &mut log).await;
+    assert!(replaced.success, "replacing failed: {}", replaced.stderr);
+    let json = offline_status(&fixture, &["--json"], &mut log).await;
+    let account = note_of(&json.stdout);
+    assert_eq!(account["note"], second, "{account}");
+    assert!(account["note_at_ms"].as_i64().expect("note_at_ms") >= note_at);
+    let detail = offline_status(&fixture, &["claude:work-a"], &mut log).await;
+    assert!(
+        detail.stdout.contains(second) && !detail.stdout.contains(first),
+        "{}",
+        detail.stdout
+    );
+
+    // Over-long text is refused and the note stays.
+    let too_long = "x".repeat(501);
+    let refused = note_command(&fixture, &["claude:work-a", &too_long], &mut log).await;
+    assert!(!refused.success, "501 characters must be refused");
+    assert!(
+        refused.stderr.contains("500"),
+        "the error names the limit: {}",
+        refused.stderr
+    );
+    let exactly = "y".repeat(500);
+    let accepted = note_command(&fixture, &["claude:work-a", &exactly], &mut log).await;
+    assert!(
+        accepted.success,
+        "500 characters are allowed: {}",
+        accepted.stderr
+    );
+    let restore = note_command(&fixture, &["claude:work-a", second], &mut log).await;
+    assert!(restore.success);
+    let refused = note_command(&fixture, &["claude:work-a", &too_long], &mut log).await;
+    assert!(!refused.success);
+    let json = offline_status(&fixture, &["--json"], &mut log).await;
+    assert_eq!(
+        note_of(&json.stdout)["note"],
+        second,
+        "a refused note changes nothing"
+    );
+
+    // Misuse: an unknown account, no text, text with --clear.
+    let unknown = note_command(&fixture, &["claude:nobody", "text"], &mut log).await;
+    assert!(!unknown.success, "an unknown account is an error");
+    let no_text = note_command(&fixture, &["claude:work-a"], &mut log).await;
+    assert!(!no_text.success, "neither text nor --clear is an error");
+    let both = note_command(&fixture, &["claude:work-a", "text", "--clear"], &mut log).await;
+    assert!(!both.success, "text with --clear is an error");
+
+    // Clear.
+    let cleared = note_command(&fixture, &["claude:work-a", "--clear"], &mut log).await;
+    assert!(cleared.success, "clearing failed: {}", cleared.stderr);
+    let json = offline_status(&fixture, &["--json"], &mut log).await;
+    let account = note_of(&json.stdout);
+    assert!(
+        account.get("note").is_none_or(serde_json::Value::is_null)
+            && account.get("note_at_ms").is_none_or(serde_json::Value::is_null),
+        "{account}"
+    );
+    let detail = offline_status(&fixture, &["claude:work-a"], &mut log).await;
+    assert!(
+        !detail.stdout.contains("Note") && !detail.stdout.contains(second),
+        "{}",
+        detail.stdout
+    );
+    // The views hide a note that has no time, so the saved registry is read
+    // too: neither the text nor its time may remain there.
+    let saved = ah_credentials::storage::load_registry(&CredentialsConfig {
+        ah_home_override: Some(fixture.home().to_path_buf()),
+        ..CredentialsConfig::default()
+    })
+    .await
+    .expect("read the fixture registry");
+    let saved = saved
+        .accounts
+        .iter()
+        .find(|account| account.name == "work-a" && account.agent == AgentSoftware::Claude)
+        .expect("the account is still registered");
+    assert_eq!(
+        (&saved.note, saved.note_at_ms),
+        (&None, None),
+        "clearing removes the note from the registry"
+    );
+    // Clearing a note that is not there is harmless.
+    let again = note_command(&fixture, &["claude:work-a", "--clear"], &mut log).await;
+    assert!(
+        again.success,
+        "clearing no note is not an error: {}",
+        again.stderr
+    );
+}
+
+/// RLP-AREQ7 (`specs/CLI/credentials.md` § `ah credentials status`): an
+/// account its organization refuses reads "refused by its organization since
+/// <time>" in AVAILABLE; the single-account view adds the re-checks (count,
+/// the last one's time and outcome, the next one's time) and the note; an
+/// episode resolved within the retention reads "refusal resolved <time> by
+/// <recheck|verification> after <duration>"; `--json` carries the record's
+/// new fields. The health file is written as the proxy writes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_credentials_status_shows_organization_refusal_and_its_resolution() {
+    let mut log = TestLog::new("organization_refusal_views");
+    let fixture = Fixture::new("ah-ort1-v-").await;
+    let now = now_ms();
+    fixture.seed_windows(now).await;
+    let refused_since = now - 3 * HOUR_MS;
+    let last_recheck = now - 30 * MINUTE_MS;
+    let next_recheck = now + 30 * MINUTE_MS;
+    let resolved_at = now - 2 * HOUR_MS;
+    let record = |account: &str, extra: serde_json::Value| {
+        let mut record = serde_json::json!({
+            "account_id": account,
+            "state": "unhealthy",
+            "first_failure_at_ms": refused_since,
+            "last_failure_at_ms": refused_since,
+            "failures": 1,
+            "failure_class": "oauth_org_not_allowed",
+            "window_ms": 180_000,
+            "min_failures": 2,
+            "unhealthy_at_ms": refused_since,
+            "cause": "organization_refused",
+            "refused_since_ms": refused_since,
+        });
+        record
+            .as_object_mut()
+            .expect("object")
+            .extend(extra.as_object().expect("object").clone());
+        record
+    };
+    let file = serde_json::json!({
+        "format": ah_credentials::account_health::ACCOUNT_HEALTH_FORMAT,
+        "written_at_ms": now,
+        "accounts": [
+            record("claude:work-a", serde_json::json!({
+                "rechecks": 2,
+                "last_recheck_at_ms": last_recheck,
+                "last_recheck_outcome": "refused",
+                "last_recheck_detail": "permission_error",
+                "next_recheck_at_ms": next_recheck,
+            })),
+            record("codex:work-b", serde_json::json!({
+                "state": "healthy",
+                "rechecks": 3,
+                "last_recheck_at_ms": resolved_at,
+                "last_recheck_outcome": "restored",
+                "last_recheck_detail": "200",
+                "recovered": { "cause": "recheck", "at_ms": resolved_at },
+            })),
+        ],
+    });
+    let store = fixture_store(&fixture);
+    std::fs::create_dir_all(&store).expect("the store directory");
+    std::fs::write(
+        store.join(ah_credentials::account_health::ACCOUNT_HEALTH_FILE),
+        serde_json::to_vec_pretty(&file).expect("serialize"),
+    )
+    .expect("write the health file");
+    let noted = note_command(
+        &fixture,
+        &["claude:work-a", "unpaid invoice; owner pays by Nov 10"],
+        &mut log,
+    )
+    .await;
+    assert!(noted.success, "{}", noted.stderr);
+
+    let table = offline_status(&fixture, &[], &mut log).await;
+    let work_a = row(&table.stdout, "claude:work-a");
+    assert!(
+        work_a.contains(&format!(
+            "refused by its organization since {}",
+            utc_clock(refused_since)
+        )),
+        "{work_a}"
+    );
+    assert!(!work_a.contains("unhealthy (401)"), "{work_a}");
+
+    let detail = offline_status(&fixture, &["claude:work-a"], &mut log).await;
+    for expected in [
+        format!(
+            "  Available          refused by its organization since {}\n",
+            utc_clock(refused_since)
+        ),
+        format!(
+            "  Health             unhealthy since {}\n",
+            utc_clock(refused_since)
+        ),
+        format!(
+            "    re-checks        2, last {} refused (permission_error), next {}\n",
+            utc_clock(last_recheck),
+            utc_clock(next_recheck)
+        ),
+        "  Note               unpaid invoice; owner pays by Nov 10".to_string(),
+    ] {
+        assert!(
+            detail.stdout.contains(&expected),
+            "missing {expected:?} in\n{}",
+            detail.stdout
+        );
+    }
+
+    let resolved = offline_status(&fixture, &["codex:work-b"], &mut log).await;
+    let expected = format!(
+        "refusal resolved {} by recheck after 1h",
+        utc_clock(resolved_at)
+    );
+    assert!(
+        resolved.stdout.contains(&expected),
+        "missing {expected:?} in\n{}",
+        resolved.stdout
+    );
+    assert!(
+        !resolved.stdout.contains("refused by its organization since"),
+        "{}",
+        resolved.stdout
+    );
+
+    let json = offline_status(&fixture, &["--json"], &mut log).await;
+    let list: serde_json::Value = serde_json::from_str(&json.stdout).expect("JSON");
+    let health = &account_json(&list, "claude:work-a")["health"];
+    assert_eq!(health["state"], "unhealthy", "{health}");
+    assert_eq!(health["cause"], "organization_refused", "{health}");
+    assert_eq!(health["rechecks"], 2, "{health}");
+    assert_eq!(health["last_recheck_at_ms"], last_recheck, "{health}");
+    assert_eq!(health["last_recheck_outcome"], "refused", "{health}");
+    assert_eq!(
+        health["last_recheck_detail"], "permission_error",
+        "{health}"
+    );
+    assert_eq!(health["next_recheck_at_ms"], next_recheck, "{health}");
+    assert_eq!(
+        account_json(&list, "claude:work-a")["note"],
+        "unpaid invoice; owner pays by Nov 10"
+    );
+    let health = &account_json(&list, "codex:work-b")["health"];
+    assert_eq!(health["state"], "healthy", "{health}");
+    assert_eq!(health["recovered"]["cause"], "recheck", "{health}");
+    for (label, text) in [
+        ("table", &table.stdout),
+        ("detail", &detail.stdout),
+        ("json", &json.stdout),
+    ] {
+        assert_no_secret(label, text);
+    }
+}
+
 /// With registry credential files holding marker secrets, the table, the JSON
 /// and the watch's NDJSON contain no marker and nothing shaped like the GUI
 /// token the command minted.

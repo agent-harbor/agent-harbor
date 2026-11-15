@@ -6,18 +6,22 @@
 //! RLP-AREQ1, RLP-AREQ6, `RAR-AREQ4`, `RAR-AREQ6`).
 //!
 //! The selection policy is the one local launches use
-//! (`ah_credentials::selection`, `SelectionStrategy::Auto`); this module
+//! (`ah_credentials::selection`, `SelectionStrategy::Balanced`); this module
 //! feeds it what the proxy host knows and orders the accounts a capture
 //! session tries:
 //!
 //! 1. a named account (resolved by the caller, never here);
-//! 2. the proxy's affinity record for the AH session id, then the device's
-//!    `associated_account` hint — when still a permitted, active account;
+//! 2. the proxy's affinity record for the AH session id, then its record of
+//!    the agent conversation the launch continues (decision Q119), then the
+//!    device's `associated_account` hint — when still a permitted, active
+//!    account;
 //! 3. the scored selection over the permitted, active accounts that the
 //!    [`LimitBook`] does not hold as limited, with the fleet-wide live load,
 //!    the per-account cap and preference tiers (policy-preferred, then the
 //!    host's configured default);
-//! 4. the load fallback: the least-loaded permitted account.
+//! 4. the load fallback: the least-loaded permitted account; ties among the
+//!    least-loaded go by preference tier, then earliest weekly reset, then
+//!    name ([`ah_credentials::rank_load_fallback`], `MAS-AREQ7`).
 //!
 //! [`candidate_order`] is pure (no I/O, no clock but `now`), so the order is
 //! unit-tested here; `RegistryCredentialSource::select` (`super::injection`)
@@ -40,8 +44,9 @@ use ah_credentials::account_health::HealthSettings;
 use ah_credentials::config::EffectiveRepoLlmPolicy;
 use ah_credentials::routing::ConfiguredAccount;
 use ah_credentials::{
-    Account, AccountCandidate, AccountStatus, LiveSessionCounts, NoPermittedAccountError,
-    PolicyWeights, RotationState, StoreLimitSnapshots, filter_candidates_by_repo_policy,
+    Account, AccountCandidate, AccountStatus, LiveSessionCounts, LoadFallbackDecider,
+    NoPermittedAccountError, PolicyWeights, RotationState, StoreLimitSnapshots,
+    filter_candidates_by_repo_policy, rank_load_fallback, reset_ordering_decided_with_tiers,
     select_assignments_with_tiers,
 };
 use ah_domain_types::AgentSoftware;
@@ -97,6 +102,9 @@ pub enum SelectionReason {
     Named,
     /// The proxy's affinity record for the AH session id.
     SessionAffinity,
+    /// The proxy's record of the agent conversation the launch continues
+    /// (`continues_native_session`, decision Q119).
+    NativeSessionAffinity,
     /// The device's persisted `associated_account` hint.
     AssociatedAccount,
     /// The scored selection had one candidate.
@@ -116,6 +124,7 @@ impl SelectionReason {
         match self {
             Self::Named => "named",
             Self::SessionAffinity => "session_affinity",
+            Self::NativeSessionAffinity => "native_session_affinity",
             Self::AssociatedAccount => "associated_account",
             Self::OnlyAccount => "only_account",
             Self::Policy => "policy",
@@ -129,6 +138,7 @@ impl SelectionReason {
         [
             Self::Named,
             Self::SessionAffinity,
+            Self::NativeSessionAffinity,
             Self::AssociatedAccount,
             Self::OnlyAccount,
             Self::Policy,
@@ -235,6 +245,11 @@ impl SelectionSettings {
                     settings.health = HealthSettings::from_config(
                         switching.auth_failure_persists_for.map(|window| window.duration()),
                         switching.auth_failure_min_count,
+                    )
+                    .with_recheck_interval(
+                        switching
+                            .organization_refusal_recheck_interval
+                            .map(|every| every.duration()),
                     );
                 }
                 Err(_) => tracing::warn!(
@@ -523,6 +538,8 @@ pub struct OrderInputs<'a> {
     pub default_account: Option<&'a str>,
     /// The proxy's affinity record for the session's AH session id.
     pub session_affinity: Option<&'a str>,
+    /// The proxy's record of the agent conversation the session continues.
+    pub native_session_affinity: Option<&'a str>,
     /// The device's `associated_account` hint.
     pub associated_account: Option<&'a str>,
     /// Accounts never to return (a runtime switch's current account).
@@ -544,6 +561,28 @@ pub struct OrderInputs<'a> {
     pub now: DateTime<Utc>,
 }
 
+/// One account of the order [`candidate_order_explained`] returns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RankedAccount {
+    /// The account name.
+    pub name: String,
+    /// Why it is tried (the wire `selection_reason` when it is bound).
+    pub reason: SelectionReason,
+    /// For a [`SelectionReason::LoadFallback`] account, the key of the
+    /// fallback order that put it ahead of the next account: the decision
+    /// reason that says when the weekly reset ordering decided
+    /// ([`LoadFallbackDecider::WeeklyReset`]). `None` for every other reason.
+    pub decided_by: Option<LoadFallbackDecider>,
+    /// The decision reason of `MAS-AREQ7`: the reset ordering decided this
+    /// account's place. For a scored pick that is
+    /// [`ah_credentials::reset_ordering_decided_with_tiers`] (the overdue boost
+    /// changed the choice, the same question the local launcher asks); for a
+    /// load-fallback account it is `decided_by == Some(WeeklyReset)`. It is
+    /// not on the wire: the capture-session answer's `selection_reason` is
+    /// unchanged.
+    pub reset_ordering_decided: bool,
+}
+
 /// The accounts to try for a capture session, in order, each with why.
 ///
 /// Empty when the agent has no active account outside `exclude`. A
@@ -551,6 +590,54 @@ pub struct OrderInputs<'a> {
 /// (the fail-closed `disjoint-repository-llm-policy`, decision Q36).
 pub fn candidate_order(
     inputs: &OrderInputs<'_>,
+) -> Result<Vec<(String, SelectionReason)>, NoPermittedAccountError> {
+    Ok(candidate_order_explained(inputs)?
+        .into_iter()
+        .map(|ranked| (ranked.name, ranked.reason))
+        .collect())
+}
+
+/// [`candidate_order`] with the decision reason of each load-fallback
+/// account ([`RankedAccount::decided_by`]). The first account's reason is
+/// also logged, so an operator can see when the reset ordering decided a
+/// binding.
+pub fn candidate_order_explained(
+    inputs: &OrderInputs<'_>,
+) -> Result<Vec<RankedAccount>, NoPermittedAccountError> {
+    let mut decided: HashMap<String, LoadFallbackDecider> = HashMap::new();
+    let mut scored_by_reset: HashSet<String> = HashSet::new();
+    let order = rank_candidates(inputs, &mut decided, &mut scored_by_reset)?;
+    let ranked: Vec<RankedAccount> = order
+        .into_iter()
+        .map(|(name, reason)| {
+            let decided_by =
+                decided.get(&name).copied().filter(|_| reason == SelectionReason::LoadFallback);
+            let reset_ordering_decided = decided_by == Some(LoadFallbackDecider::WeeklyReset)
+                || scored_by_reset.contains(&name);
+            RankedAccount {
+                name,
+                reason,
+                decided_by,
+                reset_ordering_decided,
+            }
+        })
+        .collect();
+    if let Some(first) = ranked.first().filter(|first| first.reset_ordering_decided) {
+        tracing::info!(
+            agent = inputs.agent.cli_arg(),
+            account = %first.name,
+            selection_reason = first.reason.as_str(),
+            decided_by = first.decided_by.map_or("overdue_boost", LoadFallbackDecider::as_str),
+            "remote proxy: the weekly reset ordering decided the session's account"
+        );
+    }
+    Ok(ranked)
+}
+
+fn rank_candidates(
+    inputs: &OrderInputs<'_>,
+    decided: &mut HashMap<String, LoadFallbackDecider>,
+    scored_by_reset: &mut HashSet<String>,
 ) -> Result<Vec<(String, SelectionReason)>, NoPermittedAccountError> {
     let eligible: Vec<&Account> = inputs
         .accounts
@@ -602,6 +689,10 @@ pub fn candidate_order(
         for (hint, reason) in [
             (inputs.session_affinity, SelectionReason::SessionAffinity),
             (
+                inputs.native_session_affinity,
+                SelectionReason::NativeSessionAffinity,
+            ),
+            (
                 inputs.associated_account,
                 SelectionReason::AssociatedAccount,
             ),
@@ -637,24 +728,36 @@ pub fn candidate_order(
         let Some(first) = picked.into_iter().next() else {
             break;
         };
+        if reset_ordering_decided_with_tiers(
+            &pool,
+            inputs.weights,
+            inputs.rotation,
+            &inputs.agent,
+            inputs.now,
+            &tiers,
+            &first.account_name,
+        ) {
+            scored_by_reset.insert(first.account_name.clone());
+        }
         push(&mut order, &first.account_name, scored_reason);
         pool.retain(|candidate| candidate.account.name != first.account_name);
     }
 
     // What the scored selection excluded (at the cap, backed off, limited).
-    let mut rest: Vec<&AccountCandidate> = permitted
+    let rest: Vec<AccountCandidate> = permitted
         .iter()
         .filter(|candidate| !order.iter().any(|(name, _)| *name == candidate.account.name))
+        .cloned()
         .collect();
-    rest.sort_by(|a, b| {
-        let limited = |c: &AccountCandidate| usize::from(inputs.limited.contains(&c.account.name));
-        limited(a)
-            .cmp(&limited(b))
-            .then(a.concurrent_sessions.cmp(&b.concurrent_sessions))
-            .then(tier(&a.account).cmp(&tier(&b.account)))
-            .then(a.account.name.cmp(&b.account.name))
-    });
-    for candidate in rest {
+    let limited: Vec<bool> = rest
+        .iter()
+        .map(|candidate| inputs.limited.contains(&candidate.account.name))
+        .collect();
+    let tiers: Vec<usize> = rest.iter().map(|candidate| tier(&candidate.account)).collect();
+    // The one ranking library decides: limited last, least loaded, tier,
+    // earliest weekly reset, name.
+    for (index, decider) in rank_load_fallback(&rest, &limited, &tiers, inputs.weights) {
+        let candidate = &rest[index];
         // A switch never moves to a limited account; at the cap it may.
         if inputs.alternates_only && inputs.limited.contains(&candidate.account.name) {
             continue;
@@ -664,6 +767,7 @@ pub fn candidate_order(
         } else {
             SelectionReason::LoadFallback
         };
+        decided.insert(candidate.account.name.clone(), decider);
         push(&mut order, &candidate.account.name, reason);
     }
     Ok(order)
@@ -740,6 +844,7 @@ mod tests {
                 policy,
                 default_account,
                 session_affinity: None,
+                native_session_affinity: None,
                 associated_account: None,
                 exclude: &[],
                 alternates_only: false,
@@ -812,6 +917,43 @@ mod tests {
         assert_eq!(&names(&order)[..2], &["c", "b"]);
         assert_eq!(order[0].1, SelectionReason::SessionAffinity);
         assert_eq!(order[1].1, SelectionReason::AssociatedAccount);
+    }
+
+    /// Decision Q119: the conversation record ranks after the AH session's
+    /// affinity record and before the device's hint, even at the cap; it
+    /// yields to a free account when the limit book holds its account as
+    /// limited, like every affinity step; and its reason round-trips.
+    #[test]
+    fn the_conversation_record_ranks_between_affinity_and_the_hint() {
+        let mut fixture = Fixture::new(&["a", "b", "c"], 2);
+        fixture.live.insert("a".into(), 2);
+        let mut inputs = fixture.inputs(None, None);
+        inputs.session_affinity = Some("c");
+        inputs.native_session_affinity = Some("a");
+        inputs.associated_account = Some("b");
+        let order = candidate_order(&inputs).expect("order");
+        assert_eq!(&names(&order)[..3], &["c", "a", "b"]);
+        assert_eq!(order[1].1, SelectionReason::NativeSessionAffinity);
+
+        let mut inputs = fixture.inputs(None, None);
+        inputs.native_session_affinity = Some("a");
+        inputs.associated_account = Some("b");
+        let order = candidate_order(&inputs).expect("order");
+        assert_eq!(
+            order[0],
+            ("a".to_string(), SelectionReason::NativeSessionAffinity)
+        );
+
+        fixture.limited.insert("a".into());
+        let mut inputs = fixture.inputs(None, None);
+        inputs.native_session_affinity = Some("a");
+        let order = candidate_order(&inputs).expect("order");
+        assert_ne!(order[0].0, "a", "{order:?}");
+
+        assert_eq!(
+            SelectionReason::parse("native_session_affinity"),
+            Some(SelectionReason::NativeSessionAffinity)
+        );
     }
 
     /// FC10, requirement 3: neither the session's affinity record nor the

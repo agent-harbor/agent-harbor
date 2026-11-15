@@ -4846,6 +4846,7 @@ fn rest_session_event_kind_tag(event: &RestSessionEvent) -> u8 {
         | RestSessionEvent::SessionEnded(_)
         | RestSessionEvent::ProxyCredentialRotated(_)
         | RestSessionEvent::ProxyRateLimitAbsorbed(_)
+        | RestSessionEvent::SpendWarning(_)
         | RestSessionEvent::DispatcherRestarted(_)
         | RestSessionEvent::AntiHaltingResumeConfirmed(_)
         | RestSessionEvent::SessionLeadershipMigrated(_)
@@ -4867,6 +4868,7 @@ fn rest_session_event_kind_tag(event: &RestSessionEvent) -> u8 {
         | RestSessionEvent::SessionPullRequestAttributed(_)
         | RestSessionEvent::SessionRepoInventorySample(_)
         | RestSessionEvent::SessionGitCommitPatchId(_)
+        | RestSessionEvent::SessionGitCommitMessageDigest(_)
         | RestSessionEvent::SessionDeepResearchCompleted(_)
         | RestSessionEvent::AgentSessionReport(_)
         | RestSessionEvent::LlmUsageTiming(_)
@@ -7320,6 +7322,7 @@ pub(crate) async fn spawn_session_mitm_proxy(
     .map_err(|refusal| anyhow::anyhow!("SC21 A1: {refusal}"))?;
 
     let config = TlsMitmConfig {
+        spend_gate: None,
         listen_addr,
         ca_cert_path: ca_cert_path.clone(),
         ca_key_path: ca_key_path.clone(),

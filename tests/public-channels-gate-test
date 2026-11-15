@@ -1,0 +1,211 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+# cspell:words nixpkgs
+
+# Test of scripts/wait-for-public-channels.sh, the engine of the release gate
+# (PKG-AREQ3, specs/Packaging.md, "Release gate and daily check"): it runs the
+# channel probe until every channel serves the release, within a bound, and
+# otherwise fails naming the channels that do not.
+#
+# Justification for the doubles. (1) The probe's fetcher is replaced by the
+# REAL responses recorded on 2026-11-13, through the probe's own
+# CHANNEL_FIXTURES_DIR hook (see tests/check-public-channels-test for why);
+# the probe, the retry loop and the report parsing are production code. (2) The
+# wait between attempts is an injected command (GATE_SLEEP): the production
+# default is `sleep`, which would make a retry test take minutes. The injected
+# command records how long it was asked to wait and, in the convergence test,
+# repairs a fixture, which is exactly what a CDN finishing its propagation looks
+# like to the probe. Nothing else is faked. The live behaviour is covered by the
+# gate workflow's own dispatch run (release_gate_fails_on_lagging_channel).
+#
+# The log of every run goes to a unique file; on success the test prints one
+# line, on failure the path and size of the log.
+
+# The expectations are single-quoted strings that `expect` evals, so their
+# expansions are deliberate (SC2016) and the variables they read look unused
+# (SC2034).
+# shellcheck disable=SC2016,SC2034
+set -uo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+gate="${root}/scripts/wait-for-public-channels.sh"
+recorded="${root}/tests/fixtures/public-channels/v0.6.17-recorded-2026-11-13"
+log_dir="${AH_TEST_LOG_DIR:-${root}/.result/test-logs}"
+mkdir -p "$log_dir"
+log="$(mktemp "${log_dir}/public-channels-gate.XXXXXX.log")"
+work="$(mktemp -d)"
+trap 'rm -rf "${work:?}"' EXIT
+
+# shellcheck source=../scripts/lib/public-channels.sh
+source "${root}/scripts/lib/public-channels.sh"
+# shellcheck source=../scripts/lib/public-channels-report.sh
+source "${root}/scripts/lib/public-channels-report.sh"
+# shellcheck source=lib/public-channels-fixtures.sh
+source "${root}/tests/lib/public-channels-fixtures.sh"
+
+failures=0
+checks=0
+fail() {
+  printf 'FAIL %s\n' "$1" >>"$log"
+  failures=$((failures + 1))
+}
+pass() { checks=$((checks + 1)); }
+# ok DESCRIPTION CONDITION-COMMAND...
+ok() {
+  local what="$1"
+  shift
+  if "$@" >>"$log" 2>&1; then pass; else fail "$what"; fi
+}
+for tool in tar gzip zstd curl; do
+  command -v "$tool" >/dev/null 2>&1 || {
+    printf 'public_channels_gate: %s is required\n' "$tool" >&2
+    exit 2
+  }
+done
+
+# A fake wait: records its argument; if $FAKE_SLEEP_REPAIR_AT is N, the Nth
+# call runs $FAKE_SLEEP_REPAIR (a sed on the nixpkgs fixture) first.
+cat >"${work}/fake-sleep" <<'FAKE'
+#!/usr/bin/env bash
+n=$(($(wc -l <"${SLEEP_LOG}") + 1))
+echo "$1" >>"${SLEEP_LOG}"
+if [ "${FAKE_SLEEP_REPAIR_AT:-0}" = "$n" ]; then
+  sed -i.bak -e "$FAKE_SLEEP_REPAIR" "${FAKE_SLEEP_REPAIR_FILE}" && rm -f "${FAKE_SLEEP_REPAIR_FILE}.bak"
+fi
+FAKE
+chmod +x "${work}/fake-sleep"
+
+# run_gate ARGS...: run the gate against $W; sets out, err, rc, sleeps.
+out="" err="" rc=0 sleeps=0
+run_gate() {
+  : >"${work}/sleep.log"
+  out="$(CHANNEL_FIXTURES_DIR="$W" SLEEP_LOG="${work}/sleep.log" GATE_SLEEP="${work}/fake-sleep" \
+    GATE_REPORT_FILE="${work}/report.txt" "$gate" "$@" 2>"${work}/stderr")"
+  rc=$?
+  err="$(cat "${work}/stderr")"
+  sleeps="$(wc -l <"${work}/sleep.log" | tr -d ' ')"
+  {
+    printf '$ wait-for-public-channels.sh %s -> exit %s, %s sleep(s)\n' "$*" "$rc" "$sleeps"
+    printf '%s\n%s\n' "$out" "$err"
+  } >>"$log"
+}
+attempts_made() { printf '%s\n' "$err" | grep -c '^# gate attempt '; }
+expect() { # expect DESCRIPTION CONDITION
+  if eval "$2"; then pass; else fail "[$CASE] $1"; fi
+}
+
+# --- 1. current: passes at once, never waits ---------------------------------
+CASE=current
+scenario current
+run_gate 0.6.17
+expect "exit 0" '[ "$rc" -eq 0 ]'
+expect "one attempt, no wait" '[ "$(attempts_made)" -eq 1 ] && [ "$sleeps" -eq 0 ]'
+expect "says every channel is current" '[[ "$out" == *"gate: every public channel serves v0.6.17"* ]]'
+expect "INFO rows do not fail the gate" '[[ "$out" == *"| INFO"* ]] || [[ "$out" == *"github-release-repo | 0.6.17"* ]]'
+expect "the report file is written" 'grep -q "^website | " "${work}/report.txt"'
+run_gate v0.6.17
+expect "a leading v is accepted" '[ "$rc" -eq 0 ]'
+
+# --- 2. a lagging channel fails and is named, after the full bound -----------
+CASE=lagging
+scenario lagging
+sub "$NIX_BODY" 's/^\([[:space:]]*version = "\)0\.6\.17";/\10.6.16";/'
+GATE_ATTEMPTS=4 GATE_INTERVAL=7 run_gate 0.6.17
+expect "exit 1" '[ "$rc" -eq 1 ]'
+expect "names the lagging channel" '[[ "$err" == *"nixpkgs-fork(LAGS)"* ]]'
+expect "annotates the lagging channel" '[[ "$out" == *"::error title=Public channel not current::v0.6.17: nixpkgs-fork | 0.6.16 | "* ]]'
+expect "names only the lagging channel" '[[ "$err" == *"gate: FAILED after 4 attempt(s): channels not current for v0.6.17: nixpkgs-fork(LAGS)" ]]'
+expect "retry bound: exactly 4 attempts" '[ "$(attempts_made)" -eq 4 ]'
+expect "retry bound: 3 waits, each of the interval" '[ "$sleeps" -eq 3 ] && [ "$(sort -u "${work}/sleep.log")" = 7 ]'
+
+# --- 2b. the wall-clock budget stops the retries before the job timeout -------
+CASE=budget
+scenario budget
+sub "$NIX_BODY" 's/^\([[:space:]]*version = "\)0\.6\.17";/\10.6.16";/'
+GATE_ATTEMPTS=25 GATE_INTERVAL=60 GATE_MAX_SECONDS=50 run_gate 0.6.17
+expect "a wait that would end beyond the budget is not started: one attempt, no wait" '[ "$rc" -eq 1 ] && [ "$(attempts_made)" -eq 1 ] && [ "$sleeps" -eq 0 ]'
+expect "names the lagging channel and says the budget is spent" '[[ "$err" == *"nixpkgs-fork(LAGS)"* ]] && [[ "$err" == *"budget is spent"* ]] && [[ "$err" == *"FAILED after 1 attempt(s)"* ]]'
+# With a real clock (a one second wait) the budget ends the loop long before
+# the attempts do; the bound is loose because a loaded host adds probe time.
+printf '#!/usr/bin/env bash\nsleep "$1"\n' >"${work}/real-sleep"
+chmod +x "${work}/real-sleep"
+GATE_SLEEP="${work}/real-sleep" GATE_ATTEMPTS=100 GATE_INTERVAL=1 GATE_MAX_SECONDS=3 run_gate 0.6.17
+expect "a real clock: fails within the budget, far fewer than 100 attempts" '[ "$rc" -eq 1 ] && [ "$(attempts_made)" -ge 1 ] && [ "$(attempts_made)" -le 4 ] && [[ "$err" == *"budget is spent"* ]]'
+GATE_MAX_SECONDS=0 run_gate 0.6.17
+expect "zero budget: exit 2" '[ "$rc" -eq 2 ] && [[ "$err" == *"GATE_MAX_SECONDS must be a positive integer"* ]]'
+
+# --- 3. converges on retry N: passes ----------------------------------------
+CASE=converges
+scenario converges
+sub "$NIX_BODY" 's/^\([[:space:]]*version = "\)0\.6\.17";/\10.6.16";/'
+FAKE_SLEEP_REPAIR_AT=2 FAKE_SLEEP_REPAIR='s/^\([[:space:]]*version = "\)0\.6\.16";/\10.6.17";/' \
+  FAKE_SLEEP_REPAIR_FILE="${W}/${NIX_BODY}" GATE_ATTEMPTS=5 GATE_INTERVAL=3 run_gate 0.6.17
+expect "exit 0" '[ "$rc" -eq 0 ]'
+expect "passed on attempt 3, after 2 waits" '[ "$(attempts_made)" -eq 3 ] && [ "$sleeps" -eq 2 ]'
+expect "says on which attempt" '[[ "$out" == *"(attempt 3 of 5)"* ]]'
+expect "no failure annotation" '[[ "$out" != *"::error"* ]]'
+
+# --- 4. an unreadable channel fails and is named -----------------------------
+CASE=unreadable
+scenario unreadable
+rm -f "${W:?}/${APK_BODY}"
+GATE_ATTEMPTS=2 GATE_INTERVAL=1 run_gate 0.6.17
+expect "exit 1" '[ "$rc" -eq 1 ]'
+expect "names the unreadable channel" '[[ "$err" == *"apk(UNREADABLE)"* ]]'
+expect "annotation names it" '[[ "$out" == *"::error title=Public channel not current::v0.6.17: apk | "* ]]'
+
+# --- 5. every failing status is a failure: MACOS too; several are all named ---
+CASE=macos-and-several
+scenario macos
+sub "$INSTALL_BODY" 's/unsupported-macos-arch/x86_64-darwin/g'
+sub "$NIX_BODY" 's/^\([[:space:]]*version = "\)0\.6\.17";/\10.6.16";/'
+GATE_ATTEMPTS=1 run_gate 0.6.17
+expect "exit 1" '[ "$rc" -eq 1 ]'
+expect "names both channels" '[[ "$err" == *"install-script(MACOS)"* ]] && [[ "$err" == *"nixpkgs-fork(LAGS)"* ]]'
+expect "a single attempt waits never" '[ "$(attempts_made)" -eq 1 ] && [ "$sleeps" -eq 0 ]'
+
+# --- 6. the recorded real state fails (seven channels) -----------------------
+CASE=recorded
+W="$recorded"
+GATE_ATTEMPTS=2 GATE_INTERVAL=1 run_gate 0.6.17
+expect "exit 1" '[ "$rc" -eq 1 ]'
+expect "names the install-script and nixpkgs-fork rows" '[[ "$err" == *"install-script("* ]] && [[ "$err" == *"nixpkgs-fork(LAGS)"* ]]'
+
+# --- 7. usage errors and a probe that cannot run are not retried -------------
+CASE=usage
+scenario usage
+run_gate
+expect "no version: exit 2" '[ "$rc" -eq 2 ]'
+run_gate not-a-version
+expect "bad version: exit 2, never waits" '[ "$rc" -eq 2 ] && [ "$sleeps" -eq 0 ] && [ "$(attempts_made)" -eq 1 ]'
+expect "bad version: says the probe could not run" '[[ "$err" == *"the probe could not run (exit 2)"* ]]'
+GATE_ATTEMPTS=0 run_gate 0.6.17
+expect "zero attempts: exit 2" '[ "$rc" -eq 2 ] && [[ "$err" == *"GATE_ATTEMPTS must be a positive integer"* ]]'
+GATE_INTERVAL=soon run_gate 0.6.17
+expect "bad interval: exit 2" '[ "$rc" -eq 2 ]'
+run_gate 0.6.17 extra
+expect "extra argument: exit 2" '[ "$rc" -eq 2 ]'
+
+# --- 8. the status rules are one piece of code for the gate and the issue ----
+CASE=report-lib
+rows="$(printf '%s\n' \
+  '# probing' \
+  'a | 0.6.17 | https://x/a | OK' \
+  'b | 0.6.16 | https://x/b | LAGS: serves 0.6.16' \
+  'c | not found | https://x/c | UNREADABLE: HTTP 404 | x' \
+  'd | 0.6.17 | https://x/d | MACOS: Intel' \
+  'e | not found | https://x/e | INFO: internal' \
+  'f | 0.6.17 | https://x/f | SURPRISE')"
+expect "OK and INFO never fail; every other status, even an unknown one, does" \
+  '[ "$(printf "%s\n" "$rows" | pcr_failing_rows | cut -d" " -f1 | tr "\n" " ")" = "b c d f " ]'
+expect "channel list carries each status" '[ "$(printf "%s\n" "$rows" | pcr_channel_list)" = "b(LAGS) c(UNREADABLE) d(MACOS) f(SURPRISE)" ]'
+expect "url of a row" '[ "$(pcr_url "b | 0.6.16 | https://x/b | LAGS: serves 0.6.16")" = "https://x/b" ]'
+
+if [ "$failures" -ne 0 ]; then
+  grep '^FAIL' "$log" | head -n 40 >&2
+  printf 'public_channels_gate: %s of %s checks failed; log: %s (%s bytes)\n' \
+    "$failures" "$((checks + failures))" "$log" "$(wc -c <"$log")" >&2
+  exit 1
+fi
+printf 'public_channels_gate: %s checks passed (log: %s)\n' "$checks" "$log"

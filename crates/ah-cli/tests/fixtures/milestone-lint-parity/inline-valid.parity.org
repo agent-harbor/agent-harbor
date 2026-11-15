@@ -1,0 +1,76 @@
+#+TITLE: Parity Inline Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Implement M1
+  :last_updated: 2026-11-13
+  :current_milestone: IP-M1 (in progress)
+  :manager: @fm-mgr
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Exercise every structural rule without a violation
+  :related_specs: ah-lib/specs/Milestones-Files.md
+  :END:
+
+  Prose under the introduction is free-form.
+
+* Milestones
+
+** IP-M1: First milestone
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on:
+   :END:
+
+*** Spec Changes
+    - spec: ah-lib/specs/Milestones-Files.md
+      summary: Declares the milestone grammar as schema data.
+      commits: pending
+      approval: pending
+
+*** Deliverables
+    - [X] Do the first thing
+    - [ ] Do the second thing
+
+*** Verification
+    - test_name: test_first_thing
+      file: crates/example/src/lib.rs
+      description: Proves the first thing
+      status: passed 2026-11-13; 3 passed, 0 failed
+
+    - test_name: just test-rust-package example
+      description: Package suite
+      status: pending
+
+*** Implementation Details (first cut)
+    Free text.
+
+*** Key Source Files
+    - =crates/example/src/lib.rs= — Example
+
+*** Outstanding Tasks
+    - [ ] Follow up
+
+** F.13: Second milestone
+   :PROPERTIES:
+   :status: superseded
+   :END:
+
+*** Deliverables
+    - [ ] Nothing
+
+*** Verification
+    - test_name: test_second_thing
+      description: Proves the second thing
+      status: pending
+
+*** Modules to Study & Entry Points
+    - =crates/example/src/lib.rs=
+
+*** Goal
+    Something.
+
+* References
+  - [[file:../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]]

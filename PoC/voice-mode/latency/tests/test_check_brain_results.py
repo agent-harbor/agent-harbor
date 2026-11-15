@@ -49,8 +49,9 @@ def breakdown(wall=8.0, model=7.0, tools=0.5, hooks=0.2):
             "other_secs": round(wall - model - tools - hooks, 3), "before_first_model_call": 0.07}
 
 
-def run_data(stamp, variant, utt, k, load=3.0, first_note=8.0, sent=None, facts=None, early=None):
-    """One run report as brain_bench.run_one writes it."""
+def run_data(stamp, variant, utt, k, load=3.0, first_note=8.0, sent=None, facts=None, early=None, argv=None):
+    """One run report as brain_bench.run_one writes it (`argv`: its
+    brain_agent_argv; None leaves it out, as a run recorded before it was)."""
     v_early, v_facts = brain_bench.VARIANTS[variant]
     early = v_early if early is None else early
     facts = v_facts if facts is None else facts
@@ -77,6 +78,8 @@ def run_data(stamp, variant, utt, k, load=3.0, first_note=8.0, sent=None, facts=
     trace = [{"id": rid, "state": "completed", "prefetched_facts": facts, "breakdown": breakdown()}]
     data = {"meta": {"talker_clients_max": 1, "feed_lag_max": 0.02}, "utterances": [utterance],
             "brain_requests": [req], "brain_trace": trace}
+    if argv is not None:
+        record["brain_agent_argv"] = argv
     record["threshold"] = guard.IdleThreshold().as_dict()
     record["rejected"] = guard.IdleThreshold(load_fraction=0.5).run_reasons(record, data["meta"]) + \
         brain_bench.measurement_reasons(data, trace, early, EXPECTED[utt])
@@ -94,9 +97,9 @@ def write_runs(out, stamp, repeat=3, **over):
             (runs / f"{data['bench']['name']}.json").write_text(json.dumps(data))
 
 
-def args_of(out, stamp, control=None, load_fraction=None):
+def args_of(out, stamp, control=None, load_fraction=None, **route):
     return argparse.Namespace(out=out, stamp=stamp, control=control, workspace=Path("/w"), repeat=3,
-                              load_fraction=load_fraction)
+                              load_fraction=load_fraction, **route)
 
 
 @pytest.fixture
@@ -270,3 +273,103 @@ def test_mann_whitney_exact_p():
     assert checker.mann_whitney_p([1, 2, 3], [4, 5, 6]) == pytest.approx(0.1)  # 2 of 20 splits
     assert checker.mann_whitney_p([1, 2, 3], [1, 2, 3]) == pytest.approx(1.0)
     assert checker.mann_whitney_p([1, 2, 3, 4], [5, 6, 7, 8]) == pytest.approx(2 / 70)
+
+
+# --------------------------------------------------------------------------
+# The brain's route (VMP-M5, Q11): an export of a bench that ran through
+# Agent Harbor's ACP server records the brain agent argv and the ah build, so
+# its results can state that they ran through ah's account selection.
+#
+# Double, and why it is justified: `ah` is a stand-in script on AH_BIN that
+# prints a version, because what is under test is that the export records
+# what the binary says; the real ah is a Rust build of its own.
+
+AH_VERSION = "ah 0.6.17 (stand-in)"
+
+
+def ah_route_export(tmp_path, monkeypatch, commit="f4fd7c137", version=AH_VERSION):
+    """A complete export of an ah-acp-server bench; returns (json path, readme)."""
+    ah = tmp_path / "bin" / "ah"
+    ah.parent.mkdir()
+    ah.write_text(f"#!/bin/sh\n[ \"$1\" = --version ] && echo {version!r} || exit 2\n" if version
+                  else "#!/bin/sh\nexit 3\n")
+    ah.chmod(0o755)
+    monkeypatch.setenv("AH_BIN", str(ah))
+    monkeypatch.delenv("AH_ACP_ADAPTER", raising=False)
+    if commit:
+        monkeypatch.setenv("AH_COMMIT", commit)
+    else:
+        monkeypatch.delenv("AH_COMMIT", raising=False)
+    out = tmp_path / "cache"
+    write_runs(out, "s", argv=["--ah-acp-server"])
+    js, md = brain_bench.export(args_of(out, "s", brain_ah_acp_server=True), tmp_path / "results" / "ah")
+    readme = tmp_path / "README.md"
+    readme.write_text(f"see [results/{md.name}](results/{md.name})\n")
+    return js, readme
+
+
+def test_an_ah_acp_server_export_records_its_route_and_passes(tmp_path, monkeypatch, capsys):
+    js, readme = ah_route_export(tmp_path, monkeypatch)
+    doc = json.loads(js.read_text())
+    assert doc["brain_route"] == brain_bench.AH_ACP_ROUTE == "ah-acp-server"
+    assert doc["brain_agent_argv"] == ["--ah-acp-server"]
+    assert doc["ah_build"] == {"bin": str(tmp_path / "bin" / "ah"), "version": AH_VERSION,
+                               "commit": "f4fd7c137", "adapter": "claude-code-acp"}
+    assert all(r["brain_agent_argv"] == ["--ah-acp-server"] for r in doc["runs"])
+    md = js.with_suffix(".md").read_text()
+    assert f"ah build `{AH_VERSION}`, commit f4fd7c137" in md
+    assert problems(js, readme) == []
+    assert checker.main([str(js), "--readme", str(readme)]) == 0
+    assert f"brain route: ah-acp-server (ah's account selection), ah {AH_VERSION!r}, commit f4fd7c137" \
+        in capsys.readouterr().out
+
+
+def test_an_ah_acp_server_export_without_a_commit_passes(tmp_path, monkeypatch):
+    js, readme = ah_route_export(tmp_path, monkeypatch, commit=None)
+    assert json.loads(js.read_text())["ah_build"]["commit"] is None
+    assert problems(js, readme) == []
+
+
+def test_an_ah_acp_server_export_whose_ah_cannot_say_its_version_fails(tmp_path, monkeypatch):
+    js, readme = ah_route_export(tmp_path, monkeypatch, version=None)
+    assert json.loads(js.read_text())["ah_build"]["version"] is None
+    assert any("no `ah --version` recorded" in p for p in problems(js, readme))
+
+
+@pytest.mark.parametrize("fn,want", [
+    (lambda d: d.pop("ah_build"), "no ah_build recorded"),
+    (lambda d: d["ah_build"].update(version=""), "no `ah --version` recorded"),
+    (lambda d: d["ah_build"].pop("commit"), "commit must be recorded"),
+    (lambda d: d.pop("brain_agent_argv"), "but not its brain_agent_argv"),
+    (lambda d: d.update(brain_agent_argv=[]), "has no --ah-acp-server"),
+    (lambda d: d["runs"][2].update(brain_agent_argv=[]), "brain agent argv [], the export says"),
+    (lambda d: d["runs"][4].pop("brain_agent_argv"), "brain agent argv None, the export says"),
+])
+def test_an_ah_acp_server_export_must_record_its_route(tmp_path, monkeypatch, fn, want):
+    js, readme = ah_route_export(tmp_path, monkeypatch)
+    edit(js, fn)
+    assert any(want in p for p in problems(js, readme)), problems(js, readme)
+
+
+def test_an_ah_acp_server_export_must_name_its_route_in_the_markdown(tmp_path, monkeypatch):
+    js, readme = ah_route_export(tmp_path, monkeypatch)
+    md = js.with_suffix(".md")
+    md.write_text("\n".join(line for line in md.read_text().splitlines()
+                            if not line.startswith("- Brain route:")))
+    assert any("does not name the brain route" in p for p in problems(js, readme))
+
+
+def test_the_default_route_is_recorded_and_needs_no_ah_build(export):
+    js, readme = export
+    doc = json.loads(js.read_text())
+    assert (doc["brain_route"], doc["brain_agent_argv"], doc["ah_build"]) == ("adapter", [], None)
+    assert problems(js, readme) == []
+    # A run that went through ah while the export says otherwise is caught.
+    edit(js, lambda d: d["runs"][0].update(brain_agent_argv=["--ah-acp-server"]))
+    assert any("brain agent argv ['--ah-acp-server'], the export says []" in p for p in problems(js, readme))
+
+
+def test_an_export_that_predates_the_route_is_not_checked_for_it(export):
+    js, readme = export
+    edit(js, lambda d: [d.pop(k) for k in ("brain_route", "brain_agent_argv", "ah_build")])
+    assert problems(js, readme) == []

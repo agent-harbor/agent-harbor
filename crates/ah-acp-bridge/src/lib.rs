@@ -172,6 +172,15 @@ pub fn session_event_to_notification(
             "[proxy rate-limit absorbed] {} attempts, {} ms",
             evt.attempts, evt.cumulative_wait_ms
         )),
+        ApiSessionEvent::SpendWarning(evt) => agent_chunk(&format!(
+            "[spend warning] {} {} at {}% of {} {} (spent {})",
+            bytes_to_string(&evt.scope),
+            bytes_to_string(&evt.window),
+            evt.soft_warn_percent,
+            bytes_to_string(&evt.unit),
+            evt.limit,
+            evt.spent
+        )),
         ApiSessionEvent::DispatcherRestarted(evt) => agent_chunk(&format!(
             "[dispatcher restarted] campaign {} seq {}",
             bytes_to_string(&evt.campaign_id),
@@ -273,6 +282,10 @@ pub fn session_event_to_notification(
         )),
         ApiSessionEvent::SessionGitCommitPatchId(evt) => agent_chunk(&format!(
             "[commit patch id] {}",
+            bytes_to_string(&evt.commit_sha)
+        )),
+        ApiSessionEvent::SessionGitCommitMessageDigest(evt) => agent_chunk(&format!(
+            "[commit message digest] {}",
             bytes_to_string(&evt.commit_sha)
         )),
         ApiSessionEvent::AgentCacheReport(evt) => agent_chunk(&format!(
@@ -1374,6 +1387,16 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
             "cumulativeWaitMs": evt.cumulative_wait_ms,
             "timestamp": evt.timestamp,
         }),
+        ApiSessionEvent::SpendWarning(evt) => json!({
+            "type": "spend_warning",
+            "scope": bytes_to_string(&evt.scope),
+            "window": bytes_to_string(&evt.window),
+            "unit": bytes_to_string(&evt.unit),
+            "limit": evt.limit,
+            "spent": evt.spent,
+            "softWarnPercent": evt.soft_warn_percent,
+            "timestamp": evt.timestamp,
+        }),
         ApiSessionEvent::DispatcherRestarted(evt) => json!({
             "type": "dispatcher_restarted",
             "campaignId": bytes_to_string(&evt.campaign_id),
@@ -1446,6 +1469,13 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
             "repo_fingerprint": bytes_to_string(&evt.repo_fingerprint),
             "commit_sha": bytes_to_string(&evt.commit_sha),
             "patch_id_sha256": bytes_to_string(&evt.patch_id_sha256),
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::SessionGitCommitMessageDigest(evt) => json!({
+            "type": "session_git_commit_message_digest",
+            "repo_fingerprint": bytes_to_string(&evt.repo_fingerprint),
+            "commit_sha": bytes_to_string(&evt.commit_sha),
+            "message_digest_sha256": bytes_to_string(&evt.message_digest_sha256),
             "timestamp": evt.timestamp,
         }),
         ApiSessionEvent::AgentCacheReport(evt) => json!({

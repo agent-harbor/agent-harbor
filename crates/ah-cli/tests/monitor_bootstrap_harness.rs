@@ -307,6 +307,7 @@ impl Proxy {
         let (ca_cert_path, ca_key_path) = write_ca_to_dir(&ca, dir.path()).expect("write CA");
         let bootstrap = MonitorBootstrap::new(spec.clone()).expect("bootstrap");
         let mitm = TlsMitmProxy::bind(TlsMitmConfig {
+            spend_gate: None,
             listen_addr: "127.0.0.1:0".parse().expect("address"),
             ca_cert_path: ca_cert_path.clone(),
             ca_key_path,
@@ -862,10 +863,11 @@ async fn run_real_claude_code(
     let agent = ah_agents::claude::ClaudeAgent::with_binary_path(claude.to_string_lossy());
     let mut command = agent.prepare_launch(config).await.expect("prepare the Claude launch");
 
-    // `Monitor` is gated server-side (`tengu_amber_sentinel`, default off).
-    // Offline, Claude Code reads the gate from the cached feature values in
-    // `.claude.json`; this is the test environment's stand-in for the
-    // provider enabling it. Everything else is the launch as built.
+    // Through 2.1.309 `Monitor` is gated server-side (`tengu_amber_sentinel`,
+    // default off); 2.1.310 dropped the gate, so for a newer pin the seed is
+    // inert. Offline, Claude Code reads the gate from the cached feature
+    // values in `.claude.json`; this is the test environment's stand-in for
+    // the provider enabling it. Everything else is the launch as built.
     let claude_json = home.join(".claude.json");
     let mut seeded: Value = serde_json::from_str(
         &std::fs::read_to_string(&claude_json).expect("the adapter seeded .claude.json"),
@@ -1106,9 +1108,10 @@ async fn run_real_claude_code(
 /// every request carries the pinned conversation id; ending the session ends
 /// the monitor and Claude Code.
 ///
-/// The server-side `tengu_amber_sentinel` gate cannot be satisfied by a
-/// provider offline, so the test seeds Claude Code's cached feature values with
-/// it, which is where Claude Code reads it when it makes no network fetches.
+/// The server-side `tengu_amber_sentinel` gate (claude-code up to 2.1.309)
+/// cannot be satisfied by a provider offline, so the test seeds Claude Code's
+/// cached feature values with it, which is where Claude Code reads it when it
+/// makes no network fetches.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_real_claude_code_runs_the_bootstrapped_monitor() {
     let mut log = TestLog::new("real_claude_code_monitor_bootstrap");
@@ -1128,7 +1131,7 @@ async fn test_real_claude_code_runs_the_bootstrapped_monitor() {
 const LAUNCHED_SESSION: &str = "ses-m9-agent-start";
 
 /// A claude-code version just below the record's verified range
-/// (2.1.140..=2.1.300), whose `Monitor` tool is not verified.
+/// (2.1.140..=2.1.312), whose `Monitor` tool is not verified.
 const UNVERIFIED_CLAUDE_VERSION: &str = "2.1.139";
 
 /// The key the stand-in agent is given as `ANTHROPIC_API_KEY`: what makes
@@ -1967,9 +1970,37 @@ fn assert_bootstrap_wired(run: &AgentStartRun) {
 
     // ---- Claude is allowed exactly the command the proxy will have it run ----
     assert_eq!(
-        settings,
-        json!({"permissions": {"allow": [permission_allow_rule("Bash", &spec.command)]}}),
+        settings["permissions"],
+        json!({"allow": [permission_allow_rule("Bash", &spec.command)]}),
         "{variant}: Claude's process settings allow exactly the bound command, and nothing else"
+    );
+    // The process settings carry one more entry, which is not the
+    // bootstrap's: an interactive Claude Code in the verified range is
+    // launched with Agent Harbor's status-line command, which reports its
+    // prompt cache (`specs/Inbox-Prioritization.md` § "Sources, in order of
+    // precedence", item 1). Pinned here so the settings stay those two
+    // entries and nothing broader (`specs/Agent-Notification-Channel.md`
+    // § "Launching the agent for it").
+    let status_line = &settings["statusLine"];
+    assert!(
+        status_line["type"] == "command"
+            && status_line["command"]
+                .as_str()
+                .is_some_and(|command| command.ends_with(" agent status-line")),
+        "{variant}: the status line is Agent Harbor's own command: {settings}"
+    );
+    let mut keys: Vec<&str> = settings
+        .as_object()
+        .expect("--settings is a JSON object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        ["permissions", "statusLine"],
+        "{variant}: Claude's process settings hold the allow rule and the status line, and \
+         nothing else"
     );
     let (written, scanned) = run.settings_files_mentioning("agent monitor");
     assert!(

@@ -641,6 +641,8 @@ fn samples() -> Vec<(&'static str, SessionEvent)> {
                 // SSZ round trip reads 0 (see
                 // `the_first_usage_time_is_json_only_and_keeps_the_pinned_layout`).
                 first_usage_at_ms: 0,
+                // JSON only, like the time above: an SSZ round trip reads None.
+                context_window_tokens: None,
             }),
         ),
         (
@@ -669,6 +671,16 @@ fn samples() -> Vec<(&'static str, SessionEvent)> {
                 category: b"publication.approve".to_vec(),
                 summary: b"summary".to_vec(),
                 timestamp: 1005,
+            }),
+        ),
+        (
+            "SessionGitCommitMessageDigest",
+            SessionEvent::SessionGitCommitMessageDigest(SessionGitCommitMessageDigestEvent {
+                session_id: b"session_id".to_vec(),
+                repo_fingerprint: b"repo_fingerprint".to_vec(),
+                commit_sha: b"commit_sha".to_vec(),
+                message_digest_sha256: b"message_digest_sha256".to_vec(),
+                timestamp: 1006,
             }),
         ),
     ]
