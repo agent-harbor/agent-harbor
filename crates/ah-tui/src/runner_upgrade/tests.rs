@@ -576,7 +576,6 @@ async fn a_runner_that_cannot_be_replaced_aborts_before_it_fences() {
         ABORT_RESUME_UNSUPPORTED,
         ABORT_EMBEDDED_VIEWER,
         ABORT_PRIVATE_SOCKET,
-        ABORT_UNIT_HOSTED,
     ] {
         let mut identity = identity(&world);
         identity.stop_refusal = Some(StopRefusal {

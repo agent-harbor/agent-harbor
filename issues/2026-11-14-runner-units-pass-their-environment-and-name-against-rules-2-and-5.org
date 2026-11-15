@@ -1,0 +1,56 @@
+#+TITLE: Runner units pass their environment, and are named, against rules 2 and 5 of § Who starts the runner
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor lu-m6-unit-runners (after c9fa0cae2b)
+  :area: crates/ah-server/src/spawn.rs (write_systemd_environment_file, spawn_in_user_unit), crates/ah-cli/src/detach.rs (launch_detached_run_in_user_unit, runner_unit_name), crates/ah-tui/src/record/upgrade_stop.rs (spawn_successor)
+  :related: specs/Live-Upgrades.md § Who starts the runner (rules 1, 2 and 5), § Stop and resume step 4; issues/2026-11-10-a-runner-in-its-own-user-service-cannot-hand-its-session-to-a-successor.org
+  :END:
+
+* Expected
+
+  =specs/Live-Upgrades.md= § Who starts the runner:
+
+  - Rule 2: "The launcher writes the runner's environment to a file in the
+    session's run directory, created =0600= and exclusively (=O_EXCL=). The
+    runner reads it and deletes it before it starts the agent. [...] The file
+    holds NUL-separated =NAME=value= entries, the format of
+    =/proc/<pid>/environ=, so any value fits, a line break included. A name
+    that cannot be an environment variable name is left out and logged by
+    name, never with its value."
+  - Rule 5: "The runner's unit name (or, for the fallback, its pid and start
+    time) is written into the session's runner manifest, so the daemon,
+    =ah session stop= and =ai-restore-sessions= can find and stop it without
+    walking a pane's process tree."
+  - Rule 1: the unit is =ah-runner-<session-id>-<runner_generation>=.
+
+* Observed
+
+  Both the first launch (=launch_detached_run_in_user_unit=) and, since
+  c9fa0cae2b, a unit-hosted runner's successor (=spawn_in_user_unit=):
+
+  - write the environment as the unit's systemd =EnvironmentFile=
+    (=NAME="value"= lines), =0600= and exclusively, but in the run directory
+    (first launch) or the runner manifests directory (successor), not as
+    NUL-separated entries;
+  - leave out every value with a line break and every non-UTF-8 name or
+    value (systemd's format cannot carry them), logged at debug level by name;
+  - have the launcher delete the file (after the liveness grace, or once
+    =systemd-run= returns for the =Type=exec= successor), not the runner.
+
+  No runner manifest records the unit's name: the daemon, =ah session stop=
+  and =ai-restore-sessions= cannot find a runner's unit from it.
+
+  The first runner's unit is =ah-runner-<session-id>=
+  (=detach::runner_unit_name=), without the generation rule 1 asks for; the
+  successor's is =ah-runner-<session-id>-<generation>=.
+
+* What is needed
+
+  Rule 2 means the runner itself reads the environment (a hidden flag naming
+  the file, parsed before anything else runs) instead of systemd, so it
+  changes the runner's start and the =systemd-run= invocation of both
+  callers; rule 5 needs a manifest field and its readers. Neither is part of
+  the LU-M6 unit-hosted fix, which only removed the =unit-hosted-runner=
+  refusal; the step-4 amendment states the divergence.

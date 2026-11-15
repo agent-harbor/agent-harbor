@@ -3628,6 +3628,243 @@ async fn hosted_forge_merge_confirmation_runs_through_the_badge_service_role() {
     assert!(server_repeat.is_empty());
 }
 
+/// The ledger write at recording ingest on the real-hosted plane
+/// (`specs/Public-Telemetry-Badges.md` §2 "Ledger timing"): the session's
+/// owner is read in its organization's signed request transaction, the
+/// ledger is written on the badge service pool, and the merge that follows
+/// the frames is confirmed with no rollup computed. Re-ingesting writes no
+/// second row; a session of a task without a creator (a multi-tenant
+/// deployment has no local owner) and a session read from another
+/// organization's context (RLS hides it) record nothing.
+#[tokio::test]
+async fn hosted_recording_ingest_writes_the_badge_ledger_on_the_badge_service_pool() {
+    use ah_badge_attribution::{
+        CommitStats, PullRequestAttribution, RepoFingerprints, commit_events, pull_request_event,
+    };
+    use ah_domain_types::telemetry_badge::BadgeForgeMerge;
+    use ah_local_db::{BadgeLedgerStore, BadgeUserRollupStore, MaterializedBadgeRollup};
+    use ah_rest_api_contract::{BadgeForgeKind, BadgePullRequestState};
+    use ah_rest_server::telemetry_badges::BadgeIngestOutcome;
+
+    let mut log = FailureLog::new("badge-ingest-ledger");
+    let admin_url = admin_postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("rlsboot_badge_ingest_{}", uniq());
+    let db_url = create_test_database(&admin_url, &dbname).await;
+    let names = PgNames::with_suffix(&uniq());
+    let mut fixture = guard_hosted_fixture(&admin_url, &dbname, &names);
+    let (serving_url, worker_url, maintenance_url) = prepare_hosted_database(&db_url, &names).await;
+
+    // Two organizations: alice's task and session in A, a task without a
+    // creator and its session in B.
+    let admin = admin_pool(&db_url).await;
+    let (org_a, org_b) = (
+        uuid::Uuid::new_v4().to_string(),
+        uuid::Uuid::new_v4().to_string(),
+    );
+    let (session_a, session_b) = (format!("badge-a-{}", uniq()), format!("badge-b-{}", uniq()));
+    for (org, session, creator) in [
+        (&org_a, &session_a, Some("alice")),
+        (&org_b, &session_b, None),
+    ] {
+        let task = format!("task-{session}");
+        sqlx::query(
+            "INSERT INTO public.orgs (id, name, slug, status) \
+             VALUES (CAST($1 AS UUID), $2, $2, 'active')",
+        )
+        .bind(org)
+        .bind(format!("badge-ingest-{session}"))
+        .execute(&admin)
+        .await
+        .expect("seed org");
+        sqlx::query(
+            "INSERT INTO public.tasks (id, org_id, prompt, status, created_by_user_id) \
+             VALUES ($1, CAST($2 AS UUID), 'badge ingest', 'running', $3)",
+        )
+        .bind(&task)
+        .bind(org)
+        .bind(creator)
+        .execute(&admin)
+        .await
+        .expect("seed task");
+        sqlx::query(
+            "INSERT INTO public.sessions (id, org_id, task_id, status, started_at) \
+             VALUES ($1, CAST($2 AS UUID), $3, 'completed', NOW())",
+        )
+        .bind(session)
+        .bind(org)
+        .bind(&task)
+        .execute(&admin)
+        .await
+        .expect("seed session");
+    }
+    // Production keeps the product and platform catalogs in one schema
+    // (`public`), where the platform migration grants the request login the
+    // product relations and puts `sessions` and `tasks` under the tenant
+    // floor (`ah-platform-api` `schema/rls.sql`: the schema-wide grant and
+    // `ah_tenant_isolation`). This fixture keeps the platform catalog in its
+    // own schema (`prepare_hosted_database`), so that posture is not applied
+    // to `public.sessions` / `public.tasks`; reproduce exactly the part the
+    // ingest's owner lookup relies on, with the platform's own policy text.
+    for table in ["sessions", "tasks"] {
+        sqlx::raw_sql(&format!(
+            "GRANT SELECT ON TABLE public.{table} TO {request}; \
+             ALTER TABLE public.{table} ENABLE ROW LEVEL SECURITY; \
+             ALTER TABLE public.{table} FORCE ROW LEVEL SECURITY; \
+             DROP POLICY IF EXISTS ah_tenant_isolation ON public.{table}; \
+             CREATE POLICY ah_tenant_isolation ON public.{table} \
+               USING (org_id::text = {sec}.current_org_id()) \
+               WITH CHECK (org_id::text = {sec}.current_org_id());",
+            request = names.request,
+            sec = names.sec_schema,
+        ))
+        .execute(&admin)
+        .await
+        .unwrap_or_else(|error| panic!("production request posture on {table}: {error}"));
+    }
+    admin.close().await;
+
+    let fingerprints = RepoFingerprints {
+        repo: "a".repeat(64),
+        project: "b".repeat(64),
+    };
+    let head = "1".repeat(40);
+    let events_of = |session: &str| {
+        let mut events = commit_events(
+            session,
+            &fingerprints,
+            &CommitStats {
+                sha: head.clone(),
+                parents: vec!["0".repeat(40)],
+                authored_at: "2026-11-01T08:00:00Z".to_string(),
+                committed_at: 0,
+                lines_added: 3,
+                lines_removed: 1,
+                doc_lines_delta: 0,
+                patch_id_sha256: Some("d".repeat(64)),
+                message_digest_sha256: None,
+            },
+            1_000,
+        );
+        events.push(pull_request_event(
+            session,
+            &PullRequestAttribution {
+                repo_fingerprint: fingerprints.repo.clone(),
+                forge_kind: BadgeForgeKind::Github,
+                number: 7,
+                head_sha: head.clone(),
+                state: BadgePullRequestState::Opened,
+            },
+            1_000,
+        ));
+        events
+    };
+
+    let server = Server::new(hosted_config(
+        &serving_url,
+        &worker_url,
+        &maintenance_url,
+        &names,
+    ))
+    .await
+    .expect("hosted boot");
+    let badge_pool = server.badge_store_pool();
+    let rollups = BadgeUserRollupStore::new(&badge_pool);
+    rollups
+        .put(
+            "alice",
+            &MaterializedBadgeRollup {
+                bucket_start: 900,
+                config_revision: 0,
+                rollup: "{}".into(),
+            },
+        )
+        .await
+        .expect("materialize");
+
+    let first = server
+        .record_session_badge_attribution(&org_a, &session_a, &events_of(&session_a))
+        .await;
+    log.record(format!("first ingest: {first:?}"));
+    let first = first.expect("ingest on the hosted plane");
+    let rollup_after = rollups.get("alice").await.expect("rollup");
+    let ledger = BadgeLedgerStore::new(&badge_pool);
+    let commits = ledger.commits("alice").await.expect("commits");
+    let requests = ledger.pull_requests("alice").await.expect("requests");
+    let again = server
+        .record_session_badge_attribution(&org_a, &session_a, &events_of(&session_a))
+        .await
+        .expect("re-ingest");
+    let commits_again = ledger.commits("alice").await.expect("commits");
+    let requests_again = ledger.pull_requests("alice").await.expect("requests");
+    // Session A's frames presented in organization B's context: RLS hides
+    // the session, so it has no owner there.
+    let cross_tenant = server
+        .record_session_badge_attribution(&org_b, &session_a, &events_of(&session_a))
+        .await
+        .expect("cross-tenant ingest");
+    let unattributed = server
+        .record_session_badge_attribution(&org_b, &session_b, &events_of(&session_b))
+        .await
+        .expect("unattributed ingest");
+    let nothing = server
+        .record_session_badge_attribution(&org_a, &session_a, &[])
+        .await
+        .expect("no events");
+    let confirmed = ledger
+        .confirm_forge_merge(&BadgeForgeMerge {
+            repo_fingerprint: fingerprints.repo.clone(),
+            forge_kind: "github".into(),
+            pr_number: 7,
+            head_sha: head.clone(),
+            merged_at: 2_000,
+        })
+        .await
+        .expect("confirm");
+    let rows: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM public.badge_attributed_commits), \
+                (SELECT COUNT(*) FROM public.badge_attributed_prs)",
+    )
+    .fetch_one(&badge_pool)
+    .await
+    .expect("count rows");
+    log.record(format!(
+        "again={again:?} cross={cross_tenant:?} unattributed={unattributed:?} \
+         nothing={nothing:?} confirmed={confirmed:?} rows={rows:?} commits={commits:?} \
+         requests={requests:?}"
+    ));
+    drop(badge_pool);
+    drop(server);
+    fixture.release().await;
+
+    let recorded = BadgeIngestOutcome::Recorded {
+        commits: 1,
+        pull_requests: 1,
+    };
+    assert_eq!(first, recorded);
+    assert_eq!(rollup_after, None, "the ingest drops alice's rollup");
+    assert_eq!(commits.len(), 1);
+    assert_eq!(commits[0].org_id.as_deref(), Some(org_a.as_str()));
+    assert_eq!(requests.len(), 1);
+    assert_eq!(again, recorded);
+    assert_eq!(
+        (commits_again, requests_again),
+        (commits, requests),
+        "a re-ingest changes no row"
+    );
+    assert_eq!(cross_tenant, BadgeIngestOutcome::NoOwner);
+    assert_eq!(unattributed, BadgeIngestOutcome::NoOwner);
+    assert_eq!(nothing, BadgeIngestOutcome::NothingToRecord);
+    assert_eq!(
+        confirmed,
+        vec!["alice".to_string()],
+        "the merge after the frames confirms the ingested row"
+    );
+    assert_eq!(rows, (1, 1), "one row each, alice's");
+}
+
 /// `executor_features` (the executor capability inventory) is forced-RLS by
 /// ah-migrate convergence only, keyed by `org_id` (the org of each executor's
 /// issued SVID), with request SELECT alone, and a cross-org write policy plus

@@ -679,13 +679,20 @@ notifications](#requesthumanattention-js-api-automation-sources)).
 ### Notifications
 
 ```
-GET    /api/v1/notifications                     ?since=&until=&state=&kind=
+GET    /api/v1/notifications                     ?since=&until=&state=&kind=&open=&limit=&recipient_role=
 GET    /api/v1/notifications/{id}
 POST   /api/v1/notifications/{id}/acknowledge    body: {}
 POST   /api/v1/notifications/{id}/respond        body: ResponsePayload
 POST   /api/v1/notifications/{id}/reassign       body: { recipient: NotificationRecipient }
 GET    /api/v1/notifications/{id}/deliveries
 ```
+
+The listing is newest first. `kind` takes one kind or several, comma-separated
+(`kind=AutomationCaptcha,AutomationTwoFactor`); `open=true` keeps only the
+notifications not yet completed, failed, expired or retracted; `recipient_role`
+lists a role's inbox (the `operator` role holds the browser handoffs). Every
+filter is applied before `limit`, so a page of other kinds or of answered rows
+never hides a matching one (`NotificationStore::list_notifications`).
 
 **A response to a notification an agent raised is a message addressed to that agent.**
 When `/respond` records a response to a notification whose source names the raising

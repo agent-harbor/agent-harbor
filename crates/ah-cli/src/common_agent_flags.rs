@@ -1100,7 +1100,11 @@ impl CommonAgentFlags {
             ah_lib: ah_lib_loader::AhLib::default(),
             extra_mcp_servers: mcp_servers,
             monitor_bootstrap: None,
-            launch_affinity: Default::default(),
+            // The launcher names the agent: it is the agent that runs.
+            launch_affinity: crate::agent::start::LaunchAffinityState {
+                agent_pinned: true,
+                ..Default::default()
+            },
             proxy_note: None,
             adopted_session_row: None,
             launch_stop_signals: None,
