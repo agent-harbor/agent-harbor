@@ -1143,6 +1143,14 @@
     =issues/2026-11-09-no-component-samples-a-sessions-cpu-and-io-so-its-otel-resource-metrics-have-no-producer.org=
     with its first option, as the operator decided on 2026-11-12.
 
+    On 2026-11-15 the operator accepted the session tmpfs write-bytes
+    definition as specified (the growth of the tmpfs files the session holds
+    open for writing, whoever writes them, allocation by =fallocate= or a
+    mapped read included, each file counted once), and decided that the
+    per-process CPU/I-O ratio stays with Session Analytics as the open issue
+    =issues/2026-11-14-the-per-process-cpu-io-ratio-has-no-production-caller.org=,
+    outside this plan.
+
     - Sampler: =ah_recorder::resource_sampler::ResourceSampler=, a thread of
       its own (=ah-resource-sampler=) per recording, started by
       =ResourceSampler::for_session(&RecorderTelemetry, root_pid)= only when
