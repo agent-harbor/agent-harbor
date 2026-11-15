@@ -104,3 +104,23 @@
   - The unfiltered list order (=updated_at DESC, session_id=) has no index.
     It is a 21 ms scan and sort of 3,704 rows today, linear in the number of
     sessions.
+
+* Follow-ups (not fixed here)
+
+  - *Every list restarts the background catch-up, which rebuilds the same
+    live entries again.* =catch_up_unlisted= spawns the per-tenant task on
+    every call, and a task forgets what it tried when it ends. While a live
+    session's appends keep failing, a polling WebUI keeps the server
+    rebuilding its stale entries back to back. Each rebuild holds the
+    session's events lock and SQLite's one writer, the same contention that
+    makes the appends fail. This is no more work than before the fix (the
+    list did it inline) and the write-first appends should drain the stale
+    set, but it is unbounded while appends fail. Keep the tried
+    =(session_id, acknowledged_seq)= across tasks, or leave running sessions
+    to their appends.
+  - *A list that must index a session with no entry can still wait behind
+    background rebuilds.* Each of up to 32 inline rebuilds takes the one
+    rebuild turn after the background task's current rebuild. Let foreground
+    rebuilds take the turn first, or index unlisted sessions only when the
+    page is short.
+

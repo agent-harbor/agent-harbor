@@ -1031,7 +1031,13 @@ stores, searches and excerpts entries).
   `/api/v1/history/*`) index before answering only the sessions with **no**
   entry, up to 32, which a listing could not show otherwise; an entry that is
   only older than its recording is listed as it is, and the background task
-  they start refreshes it (`session_index::catch_up_unlisted`). That covers
+  they start refreshes it (`session_index::catch_up_unlisted`). That holds
+  for every route behind `index_recorded_sessions`: the list and its `?q=`
+  filter, the facets, a session's detail and transcript, and the
+  `/api/v1/history/*` reads and export serve a live session as of its last
+  successful index. Only the session search routes (`handlers/session_search.rs`:
+  `catch_up` before a search, `refresh_session` before an excerpt) refresh a
+  stale entry first. That covers
   the recordings the server writes itself (`push_event`, the delivery
   worker), which no upload route sees, and any upload whose indexing failed.
   On a single-user server it also covers the recordings it holds without a
