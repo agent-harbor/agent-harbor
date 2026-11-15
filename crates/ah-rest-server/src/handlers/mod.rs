@@ -8,6 +8,7 @@ pub mod account_picker;
 pub mod agentharborfs;
 pub mod analytics;
 pub mod api_key_session;
+pub mod badges;
 pub mod bindings;
 pub mod bootstrap_token;
 pub mod branches;

@@ -793,7 +793,7 @@
 ** MRP14: Observability, the status surfaces and the capacity-balance advisor stage 1 (MAS-AREQ5)
    :PROPERTIES:
    :status: planned
-   :depends_on: MRP5 MRP8 MRP11 MRP13
+   :depends_on: MRP5 MRP8 MRP11 MRP13 MRP16
    :complexity: medium
    :requires: os.linux
    :END:
@@ -825,6 +825,65 @@
       status: pending
       allowed_mocks: none
       falsifying_mutation: a decision path with no reason variant turns it red.
+
+** MRP16: Account standing and its reason (MAS-AREQ8, MAS-INV30)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: MRP2
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+*** Deliverables
+    - [ ] The durable standing record per account (=active=, =suspended=,
+      =payment_expired=, =disabled=, =credential_revoked=, =unknown=; reason code, secret-free
+      detail, since, source), stored beside the registry entry and in the hub's database
+      (MAS-INV29), set from the provider's usage body, a 403 fault whose body says suspended,
+      billing or subscription (today =classify_upstream_fault= folds it into the 401 episode and
+      drops the words), the second-channel check, and =ah credentials standing set|clear= for the
+      operator; cleared only by an active answer after =since= or by the operator.
+    - [ ] A read of what each provider answers for a suspended or payment-expired account, taken
+      from the proxy's recorded faults (no live call): the status and body shape for
+      =zahary-karadjov-agent-harbor-dev=, recorded in the Notes as the fixture for the
+      automatic source. The Anthropic usage body's =disabled_reason= is under =extra_usage= and is
+      not this field.
+    - [ ] Stage 1 of the selection (the library, the proxy site and the local launcher) excludes
+      a non-active standing with the reason in =selection_reason=; no =limited_until=, no reset
+      time, no expiry boost; the load fallback never binds it.
+    - [ ] =ah credentials status|list= and the REST picker (=disabled.reason= gains =standing=)
+      show state, reason and since; the exporter gains
+      =ah_llm_proxy_account_standing{agent,account,state}=; one alert-free status line per
+      non-active account.
+    - [ ] The Loss-Metrics unspent-limits-loss computation and the expiry boost skip a non-active
+      account (SEL-T-921); the two campaigns share the one standing read.
+
+*** Verification
+    - test_name: test_standing_recorded_from_each_source_and_cleared_only_by_active
+      file: crates/ah-credentials/tests/account_standing.rs
+      description: SEL-T-917 and SEL-T-920: a suspended or billing 403, a usage body naming a disabled account, a confirmed second-channel check and the operator command each record state, reason, detail, since and source; a lone 401, a successful call to another endpoint and a restart do not clear it; an active answer after since does.
+      status: pending
+      allowed_mocks: none (recorded faults and bodies as fixtures)
+      falsifying_mutation: MUT-100 (the billing 403 read as a 401) and MUT-103 (cleared by another endpoint or a restart) turn it red.
+    - test_name: test_standing_is_a_hard_exclusion_and_never_a_limit
+      file: crates/llm-api-proxy/tests/remote_account_standing.rs
+      description: SEL-T-918 and SEL-T-919: a non-active account is never bound by scored selection, the load fallback or the local launcher, has no reset time or boost, and the fleet view, picker and exporter show its standing and never "available".
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: MUT-101 (it stays a candidate) and MUT-102 (it shows a reset time or available) turn it red.
+    - test_name: test_standing_account_adds_no_unspent_loss
+      file: crates/ah-credentials/tests/account_standing.rs
+      description: SEL-T-921: a non-active account contributes no unspent limits loss and no at-risk quota.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: MUT-104 turns it red.
+
+*** Notes
+    - Executor suggestion: one fresh session on a bare Linux host not running a heavy Rust
+      build (=nixos-ci-bare-003= or =-001= once the loss-metrics drivers are done), builds capped at
+      4 jobs, no more than one heavy build per host.
+    - Evidence for the requirement is in
+      =issues/2026-11-15-account-standing-has-no-recorded-reason.org=; the evidence account is
+      =zahary-karadjov-agent-harbor-dev= (the operator corrected the name 2026-11-15).
 
 ** MRP15: Land, pin, apply and compare on the fleet (the manager's)
    :PROPERTIES:

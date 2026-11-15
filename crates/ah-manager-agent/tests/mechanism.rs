@@ -10,17 +10,12 @@
 use ah_domain_types::AgentSoftware;
 use ah_manager_agent::mechanism::{ManagerAgent, Mechanism};
 
-use Mechanism::{
-    AgyInProcessFork, AgyRewind, FreshSpawn, NativeFork, ProxyFedBaseline, SessionFileSeeding,
-};
+use Mechanism::{AgyInProcessFork, AgyRewind, FreshSpawn, NativeFork, ProxyFedBaseline};
 
 #[test]
 fn each_agent_declares_the_tables_order_then_fresh_spawn() {
     let table: [(ManagerAgent, &[Mechanism]); 7] = [
-        (
-            ManagerAgent::ClaudeCode,
-            &[SessionFileSeeding, ProxyFedBaseline, NativeFork, FreshSpawn],
-        ),
+        (ManagerAgent::ClaudeCode, &[ProxyFedBaseline, FreshSpawn]),
         (
             ManagerAgent::ClaudeCodeAcp,
             &[ProxyFedBaseline, NativeFork, FreshSpawn],

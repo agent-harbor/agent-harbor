@@ -134,3 +134,21 @@
   =just test-rust-package-focused ah-rest-server= on =origin/agents= at
   =2e3bf39f0= (a scratchpad worktree, without the status-row work merged on
   top of it).
+
+* Additional evidence, 2026-11-15 (27580faea07)
+
+  On =origin/agents= at =27580faea07=, which does not contain the M12a feature
+  commit =7238462249f=, the two tests of the 2026-11-14 entry abort with "has
+  overflowed its stack" (SIGABRT) in
+  =just test-rust-package-focused ah-rest-server= (bare =cargo nextest= is refused
+  by the resource-guard setup script):
+
+  #+begin_example
+  telemetry_otel_api otel_health_routes_refuse_callers_who_do_not_administer_the_host   2 of 2 runs, after 6.5 s
+  gw_script_action_wait e2e_gw_operation_progress_without_polling                       2 of 2 runs, after about 72 s
+  #+end_example
+
+  So the overflow does not come from the M12a change: the growth is in the 406
+  =origin/agents= commits that followed =92b767f0abb=. The commit that
+  introduced it among them was not found, and neither test was run on a tree that
+  contains =7238462249f=.
