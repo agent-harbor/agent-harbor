@@ -2790,19 +2790,39 @@ pub async fn list_tasks(
     validate_task_list_pagination(filters.limit, filters.offset)?;
 
     // Status and loop type are projected fields: durable session history and
-    // loop state can supersede the task row. Project the complete
-    // workspace-scoped candidate set before filtering and pagination so total,
-    // page membership, and next_page all describe the same lifecycle view.
+    // loop state can supersede the task row. A request filtering on either
+    // projects the complete workspace-scoped candidate set before filtering and
+    // pagination so total, page membership, and next_page all describe the same
+    // lifecycle view; one that does not projects only its page (below).
     let filter = TaskFilter {
         status: None,
         workspace_path_prefix: filters.workspace_path.clone(),
         limit: None,
         offset: None,
     };
-    let records = task_store
+    let mut records = task_store
         .list(&filter)
         .await
         .map_err(|e| ServerError::Internal(format!("Failed to list tasks: {e}")))?;
+    let offset = usize::try_from(filters.offset.unwrap_or(0))
+        .map_err(|_| ServerError::BadRequest("offset must be non-negative".to_string()))?;
+    let limit =
+        filters.limit.map(usize::try_from).transpose().map_err(|_| {
+            ServerError::BadRequest("limit must be between 0 and 10000".to_string())
+        })?;
+
+    // Without a filter on a projected field (status, loop type), page
+    // membership does not depend on the projection, so only the page's rows
+    // are projected: the projection reads every candidate session's history
+    // (durable events and AHR recordings), and doing that for the whole
+    // tenant made `?limit=50` cost the history (5 to 9 s on m1,
+    // issues/2026-11-14-get-api-v1-tasks-projects-every-task-before-it-takes-the-page.org).
+    // The projection keeps the records' order, so the page is the same one.
+    let paged_before_projection = filters.status.is_none() && filters.loop_type.is_none();
+    let unfiltered_total = records.len();
+    if paged_before_projection {
+        records = records.into_iter().skip(offset).take(limit.unwrap_or(usize::MAX)).collect();
+    }
 
     // Build the per-task responses without an N+1 query and without blocking the
     // async runtime. Session ids come from one grouped query instead of a
@@ -2833,15 +2853,17 @@ pub async fn list_tasks(
         let requested_loop_type = parse_loop_type(loop_type);
         tasks.retain(|task| requested_loop_type == Some(task.loop_type));
     }
-    let total = i64::try_from(tasks.len())
-        .map_err(|_| ServerError::Internal("task count exceeds API range".to_string()))?;
-    let offset = usize::try_from(filters.offset.unwrap_or(0))
-        .map_err(|_| ServerError::BadRequest("offset must be non-negative".to_string()))?;
-    let limit =
-        filters.limit.map(usize::try_from).transpose().map_err(|_| {
-            ServerError::BadRequest("limit must be between 0 and 10000".to_string())
-        })?;
-    let tasks = tasks.into_iter().skip(offset).take(limit.unwrap_or(usize::MAX)).collect();
+    let total = i64::try_from(if paged_before_projection {
+        unfiltered_total
+    } else {
+        tasks.len()
+    })
+    .map_err(|_| ServerError::Internal("task count exceeds API range".to_string()))?;
+    let tasks = if paged_before_projection {
+        tasks
+    } else {
+        tasks.into_iter().skip(offset).take(limit.unwrap_or(usize::MAX)).collect()
+    };
 
     Ok(Json(LongHorizonTaskListResponse {
         total,

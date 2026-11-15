@@ -1,9 +1,32 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+//! Connects to `<socket-addr>` (through `connect(2)` or, with `--connectx`,
+//! macOS `connectx(2)`) and writes `<payload>`, so the connect-redirect tests
+//! can observe what the command-trace shim does to the call.
+//!
+//! Before anything else can fail, the probe reports how long the connect call
+//! itself took on stderr, as one line starting with [`CONNECT_REPORT_PREFIX`]:
+//!
+//! ```text
+//! connect_probe: connect_elapsed_us=<microseconds> outcome=<ok|ErrorKind>
+//! ```
+//!
+//! A test that has to tell a refusal decided inside the hook from a network
+//! timeout reads that duration instead of timing the whole process, whose
+//! start-up under `DYLD_INSERT_LIBRARIES`/`LD_PRELOAD` can take seconds on a
+//! loaded host and says nothing about the connect.
+
 use std::io::Write;
 use std::net::{SocketAddr, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// Prefix of the stderr line that reports the connect's duration.
+const CONNECT_REPORT_PREFIX: &str = "connect_probe: connect_elapsed_us=";
+
+/// The probe's own connect timeout. A connect that reaches the network and
+/// gets no answer fails with `TimedOut` after this long.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
 fn main() -> std::io::Result<()> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
@@ -19,7 +42,18 @@ fn main() -> std::io::Result<()> {
         .expect("socket address must be host:port");
     let payload = args.next().expect("usage: connect_probe [--connectx] <socket-addr> <payload>");
 
-    let mut stream = connect_stream(addr, use_connectx)?;
+    let started = Instant::now();
+    let connected = connect_stream(addr, use_connectx);
+    let elapsed = started.elapsed();
+    let outcome = match &connected {
+        Ok(_) => "ok".to_string(),
+        Err(error) => format!("{:?}", error.kind()),
+    };
+    eprintln!(
+        "{CONNECT_REPORT_PREFIX}{} outcome={outcome}",
+        elapsed.as_micros()
+    );
+    let mut stream = connected?;
     stream.set_nodelay(true)?;
     stream.write_all(payload.as_bytes())?;
     stream.flush()?;
@@ -30,7 +64,7 @@ fn connect_stream(addr: SocketAddr, use_connectx: bool) -> std::io::Result<TcpSt
     if use_connectx {
         return connect_stream_with_connectx(addr);
     }
-    TcpStream::connect_timeout(&addr, Duration::from_secs(3))
+    TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -85,8 +119,8 @@ fn connect_stream_with_connectx(addr: SocketAddr) -> std::io::Result<TcpStream> 
     }
 
     let stream = unsafe { TcpStream::from_raw_fd(fd) };
-    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+    stream.set_read_timeout(Some(CONNECT_TIMEOUT))?;
+    stream.set_write_timeout(Some(CONNECT_TIMEOUT))?;
     Ok(stream)
 }
 

@@ -3,17 +3,40 @@
 --
 -- Headless checks for the Neovim task-prompt mode.
 --
--- Run with:
+-- Run it only through the isolating runner:
 --
 --   AH_TASK_PROMPT_TEST_AH=/path/to/ah \
---     nvim --headless --noplugin \
---       --cmd 'set rtp^=ide-plugins/nvim' \
---       -l ide-plugins/nvim/tests/task_prompt_spec.lua
+--     ide-plugins/nvim/tests/run-isolated.sh ide-plugins/nvim/tests/task_prompt_spec.lua
 --
 -- The completion checks drive the real `ah` binary from
 -- AH_TASK_PROMPT_TEST_AH. Without it they skip rather than assert against a
 -- stub, because a stub would not catch the thing most likely to break: the
 -- wire shape between the two sides.
+
+-- Refuse to run outside ide-plugins/nvim/tests/run-isolated.sh, before any
+-- plugin code of this repository loads: every stdpath must be under the
+-- runner's isolated root, AH_IDE_TEST_ISOLATED. Only the runner (`--clean` in
+-- an isolated HOME and XDG directories) keeps the user's configuration out.
+-- This guard cannot: `nvim -l` itself loads neither init.lua nor plugin/
+-- directories (checked with Neovim 0.12.2), but a start such as
+-- `nvim -c 'luafile ...'` loads the user's config, and whatever plugin
+-- manager it runs, before this file is read. The guard only stops the
+-- checks from running, and writing their state, outside the runner.
+do
+  local isolated = vim.env.AH_IDE_TEST_ISOLATED
+  local function inside(path)
+    return isolated ~= nil and isolated ~= "" and vim.startswith(path, isolated .. "/")
+  end
+  for _, kind in ipairs({ "config", "data", "state", "cache" }) do
+    if not inside(vim.fn.stdpath(kind)) then
+      io.stderr:write(
+        ("refusing to run: stdpath('%s') = %s is not inside an isolated test root; "
+          .. "run this through ide-plugins/nvim/tests/run-isolated.sh\n"):format(kind, vim.fn.stdpath(kind))
+      )
+      os.exit(2)
+    end
+  end
+end
 
 local failures = {}
 local passed, skipped = 0, 0

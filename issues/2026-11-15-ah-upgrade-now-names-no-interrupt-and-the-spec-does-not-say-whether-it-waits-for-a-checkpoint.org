@@ -1,0 +1,112 @@
+#+TITLE: =ah upgrade <agent> --now= names no interrupt to send, and the spec does not say whether it then waits for a checkpoint
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-15
+  :observed_in: agent-harbor @ 3cec18b445 (origin/agents)
+  :area: crates/ah-agent-activity/src/declaration.rs, crates/ah-tui/src/runner_upgrade.rs, crates/ah-core/src/task_manager_wire.rs, crates/ah-cli/src/upgrade_eager.rs, crates/ah-cli/src/upgrade_cmd.rs
+  :END:
+
+* Observed
+
+  Nothing of the =--now= variant exists:
+
+  - =PrepareUpgradePayload= (=crates/ah-core/src/task_manager_wire.rs=)
+    carries only =target_agent= and =target_runner=; a runner cannot be told
+    that a request is =--now=.
+  - The runner's preparation (=crates/ah-tui/src/runner_upgrade.rs=, module
+    header: "=ah upgrade <agent> --now=, which interrupts the tool call in
+    flight before it waits, is also later") only waits for a safe checkpoint
+    held for the quiet period, then marks the input gate, fences and types
+    the declaration's =quit= at the idle prompt.
+  - =LiveUpgradeDeclaration= (=crates/ah-agent-activity/src/declaration.rs=)
+    has no interrupt field; only Claude Code declares a =quit=.
+  - The only sender of =PrepareUpgrade= is the =eager= policy's timer
+    (=crates/ah-cli/src/upgrade_eager.rs=). =ah upgrade= has only =status=
+    and =apply= (=crates/ah-cli/src/upgrade_cmd.rs=); the agent forms, with
+    =--asap= or =--now=, are not built (LU-M7, the open deliverable
+    "=ah upgrade apply= and =ah upgrade <agent>… [--asap | --now]=").
+
+* Expected
+
+  =specs/Live-Upgrades.md=:
+
+  - § CLI, lines 2454–2457: "=--now= does not wait for a checkpoint: the
+    agent's current tool call is interrupted, what was running is captured
+    and summarized (§ The restart capture), and the conversation is resumed.
+    It still waits for the probe of an untested version".
+  - § Stop and resume, step 1, lines 1373–1376: "The runner waits for a safe
+    checkpoint (§ Safe checkpoints; with =ah upgrade <agent> --now=, the
+    current tool call is interrupted first)".
+  - § Safe checkpoint, lines 731–734: a session whose checkpoint is
+    unobservable "moves only with =ah upgrade <agent> --now= or at a
+    recovery"; line 718: the =wait-for-background= bound "applies to =eager=
+    and =--asap= upgrades, not to =--now=".
+  - § The resume summary, lines 1025–1026: "For an upgrade with =--now=,
+    which stops the agent mid-turn, it is delivered as a recovery's is."
+  - OD-13 (line 3122, decided): "=--now= upgrades at once, interrupting a
+    tool call in flight."
+
+* Why it cannot be built from the spec as it stands
+
+  1. *No interrupt is declared.* § Per-agent declarations (lines 1039–1040)
+     gives the declaration "these fields and nothing else", and none of them
+     says how to interrupt a turn or a tool call; the agent specs'
+     =## Live-upgrade declaration= blocks name none either.
+     =specs/3rd-Party-Agents/Credential-Switching.md= P3 (lines 530–535,
+     itself proposed and awaiting the operator) relies on "the declaration's
+     interrupt", a field that does not exist. Which keys (Esc, Ctrl+C once or
+     twice), what each agent does with a running sub-agent or background
+     shell on them, and how the runner sees that the interrupt took, are
+     unmeasured.
+  2. *Wait or not.* Step 1 reads as "interrupt, then wait for the
+     checkpoint"; § CLI and § Safe checkpoint read as "do not wait" (an
+     unobservable session never reaches a checkpoint, yet =--now= must move
+     it). The two need one rule: after the interrupt, either wait for a
+     checkpoint (with what bound, and what when it does not come), or stop
+     the agent at once.
+  3. *Stopping a session that is not at its idle prompt.* The =quit= is "the
+     line the runner types at the agent's idle prompt" (amendment under
+     § Per-agent declarations). If =--now= does not wait for the idle prompt,
+     the spec must say how the agent is stopped instead (the command-tree
+     supervisor's retire of step 3 alone, or a quit typed after the
+     interrupt returns the prompt), and what the draft capture reads then.
+  4. *The fence's input rule has no checkpoint to count from.* Step 2 aborts
+     on "input that reaches the runner after the checkpoint and before the
+     fence", with the mark taken when the quiet period completes (amendment
+     2b part 1). =--now= has no quiet period; whether input before its fence
+     aborts it (and so whether a person typing can block a =--now=) is
+     unsaid.
+  5. *No request carries the mode.* Step 1 names =PrepareUpgrade {
+     target_agent, target_runner }= only; the daemon needs an on-demand path
+     from =ah upgrade <agent>= (LU-M7) and a field telling the runner the
+     request is =--now= (the frame's fields are a wire contract), and a
+     =--now= for a session already asked under =eager= ("at most once for
+     each pending change") must be allowed to escalate it.
+  6. *The probe =--now= waits for is not built* (§ Versions no declaration
+     covers), so =--now= cannot yet honour "it still waits for the probe".
+
+  Items 1–3 are product-level (they decide what =--now= costs a person's work
+  in flight) and wait on the operator; 4 and 5 follow from them.
+
+* Suggested direction
+
+  Add an =interrupt= field to § Per-agent declarations (the keys, and the
+  screen or event that shows the turn ended), measure it per agent in the
+  lab as =quit= and =resume_behavior= were, and state step 1 for =--now= as
+  one sequence: interrupt; wait for the turn to end for a bound (no quiet
+  period, no =wait-for-background=); then fence and quit at the idle prompt,
+  or retire the tree when the bound passes. Add the mode to
+  =PrepareUpgrade= as an appended field, and build it with the agent forms
+  of =ah upgrade= (LU-M7) so that a =--now= has a sender.
+
+* Related
+
+  - =milestones/Live-Upgrades.milestones.org= LU-M6 hand-off ("Slice 3,
+    remaining: the =--now= interrupt variant", line 1259) and LU-M7's open
+    deliverable (line 1332); the fleet test
+    =upgrade_asap_waits_and_now_interrupts= is LU-M7 (§ Fleet Test Plan,
+    line 2934).
+  - =specs/3rd-Party-Agents/Credential-Switching.md= P3, which reuses the
+    =--now= path.

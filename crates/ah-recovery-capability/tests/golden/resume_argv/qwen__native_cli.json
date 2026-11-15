@@ -155,12 +155,13 @@
   },
   "key": "qwen/native_cli@undeclared",
   "program": "qwen",
-  "revision_id": "qwen/native_cli@undeclared#r2+sha256:1cd258aecfd421a7e34bc261a684dbbbf04eceb4551715af6d7f3a9d8ac58760",
+  "revision_id": "qwen/native_cli@undeclared#r3+sha256:14647c492187025abf87f2750c94081bea341c2a406646628829d8f119006d74",
   "version_boundaries": {
     "any": {
       "refused": {
-        "key": "qwen/native_cli@undeclared",
-        "refusal": "no_tested_version_range"
+        "key": "qwen/native_cli@0.23.4..=0.23.4",
+        "refusal": "version_outside_range",
+        "version": "1.0.0"
       },
       "version": "1.0.0"
     }

@@ -141,6 +141,12 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 19] = [
     ("session_prompt_snapshots", "INSERT,SELECT", ""),
 ];
 
+/// Connections of the real-hosted badge service pool
+/// (`AppState::badge_service_pool`). The badge service writes only on a
+/// rollup materialization or a forge merge confirmation, each a handful of
+/// statements, so a small pool serves it.
+const BADGE_SERVICE_POOL_CONNECTIONS: u32 = 4;
+
 /// Genesis tenant relations that no hosted serving path touches: the
 /// base-local `agents` and `runtimes` (SQLite local-mode stores only) and the
 /// durable-HA control plane `operations`, `shards`, `org_cell_routes`,
@@ -158,7 +164,10 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 19] = [
 /// samples (`20261024000600_cache_gap_samples`), which the cache-warmth
 /// tracker persists only off the real-hosted plane, and the direct sessions'
 /// origins (`20261029000100_direct_sessions`), whose registration route
-/// single-user servers alone serve. So is the spend ledger
+/// single-user servers alone serve, and so are the deletions of them their
+/// origins have not acknowledged (`20261114000200_direct_session_deletions`),
+/// which only the server serving the reverse stream keeps. So is the spend
+/// ledger
 /// (`20261107000500_spend_ledger`), which no hosted path reads or writes
 /// yet, and the session handles
 /// (`20261107000300_session_handles`), which only SQLite stores claim until
@@ -180,7 +189,7 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 19] = [
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 34] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 35] = [
     "agents",
     "runtimes",
     "operations",
@@ -202,6 +211,7 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 34] = [
     "account_limit_device_status",
     "cache_gap_samples",
     "direct_sessions",
+    "direct_session_deletions",
     "spend_ledger_entries",
     "spend_window_rollups",
     "spend_budget_overrides",
@@ -4541,6 +4551,30 @@ impl DefaultServerDependencies {
         } else {
             Arc::clone(&db)
         };
+        // The badge relations are class B (`specs/Hosted-Tenant-Isolation.md`):
+        // on the real-hosted plane the request login holds nothing on them,
+        // and the badge stores run on the badge service's own pool, whose
+        // connections assume the badge role as they open. The role's posture
+        // was verified above (`validate_real_hosted_badge_service_role`).
+        let badge_service_pool = if real_hosted {
+            let names = config
+                .hosted_pg_names
+                .clone()
+                .unwrap_or_else(ah_platform_api::schema::PgNames::production);
+            let badge_role = ah_local_db::hosted_badge_service_role(&names.request)
+                .context("derive hosted badge service role")?;
+            Some(
+                ah_local_db::connect_badge_service_pool(
+                    &config.database_path,
+                    &badge_role,
+                    BADGE_SERVICE_POOL_CONNECTIONS,
+                )
+                .await
+                .context("open the hosted badge service pool")?,
+            )
+        } else {
+            None
+        };
         let mut background_abort_handles = Vec::new();
         if let Some(recordings_dir) = config.recordings_dir.clone() {
             if start_executor {
@@ -5304,6 +5338,7 @@ impl DefaultServerDependencies {
         let state = AppState {
             db,
             background_db,
+            badge_service_pool,
             config,
             chat_history_keys,
             session_index: Default::default(),
@@ -5340,6 +5375,8 @@ impl DefaultServerDependencies {
             task_context_files: Arc::new(crate::state::TaskContextFileRegistry::new()),
             pdf_renderer: None,
             browser_hosts: None,
+            direct_sessions: Arc::default(),
+            handoff_hosts: Arc::default(),
             onboarding: None,
             daemon_channels: Default::default(),
             session_presence: Default::default(),
@@ -5351,6 +5388,7 @@ impl DefaultServerDependencies {
             side_effects,
             cache_warmth,
             proxy_usage: Default::default(),
+            context_asks: Default::default(),
             inbox,
             reconnect_window: Default::default(),
             upgrade_marks: Default::default(),

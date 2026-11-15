@@ -25,6 +25,7 @@ import {
   initialListState,
   pinFocused,
   SingleFlight,
+  staleMessage,
   startRefresh,
 } from '../session-list-state-vm';
 
@@ -149,5 +150,46 @@ describe('SingleFlight (TDP-AREQ12: rapid Next never stacks list reads)', () => 
     await flight.request().catch(() => undefined);
     await flight.request();
     expect(calls).toBe(2);
+  });
+});
+
+describe("the stale-list sentence names the server's own reason", () => {
+  const problem = (detail: unknown) =>
+    new ApiClientError('unavailable', 503, {
+      type: 'https://docs.example.com/errors/history-unavailable',
+      title: 'History Unavailable',
+      status: 503,
+      detail,
+    } as never);
+
+  it('a 5xx with a problem detail shows the detail, then the stale note', () => {
+    const message = staleMessage(
+      'server',
+      problem('the Keychain could not ask; run `ah chat-history status`'),
+    );
+    expect(message).toBe(
+      'The server says: the Keychain could not ask; run `ah chat-history status` Showing the last list.',
+    );
+  });
+
+  it('a 5xx without a usable detail keeps the generic sentence', () => {
+    const generic = 'The server did not answer. Showing the last list.';
+    expect(staleMessage('server', new ApiClientError('boom', 502))).toBe(generic);
+    expect(staleMessage('server', problem('   '))).toBe(generic);
+    expect(staleMessage('server', problem(42))).toBe(generic);
+    expect(staleMessage('server')).toBe(generic);
+  });
+
+  it('control characters are dropped and a long detail is cut', () => {
+    const message = staleMessage('server', problem('a\u001b[31mb\nc' + 'x'.repeat(2000)));
+    expect(message.startsWith('The server says: a [31mb c' + 'x'.repeat(10))).toBe(true);
+    // eslint-disable-next-line no-control-regex
+    expect(message).not.toMatch(/[\u0000-\u001f]/);
+    expect(message.length).toBeLessThan(700);
+    expect(message.endsWith('Showing the last list.')).toBe(true);
+  });
+
+  it('other reasons ignore the error', () => {
+    expect(staleMessage('network', problem('x'))).toBe('Offline. Showing the last list.');
   });
 });

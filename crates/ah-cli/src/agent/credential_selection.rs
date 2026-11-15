@@ -49,9 +49,15 @@ pub enum SelectionReason {
     /// Surfaces the score relative to the runner-up so the operator can
     /// see how confident the pick was; `runner_up_score` is `None` when
     /// the policy was unanimous (single eligible candidate).
+    ///
+    /// `reset_ordering_decided` is the decision reason of `MAS-AREQ7`: the
+    /// weekly reset ordering (the overdue boost) changed the choice, as the
+    /// proxy host's decision record says for the same fixture
+    /// ([`ah_credentials::reset_ordering_decided`]).
     Policy {
         score: f64,
         runner_up_score: Option<f64>,
+        reset_ordering_decided: bool,
     },
     /// The scored-policy strategy excluded every candidate (back-off,
     /// concurrency cap, etc.) and we fell back to most-recently-used to
@@ -82,12 +88,19 @@ impl std::fmt::Display for SelectionReason {
             SelectionReason::Policy {
                 score,
                 runner_up_score,
-            } => match runner_up_score {
-                Some(runner) => {
-                    write!(f, "scored-policy (score {score:.2}, runner-up {runner:.2})")
+                reset_ordering_decided,
+            } => {
+                match runner_up_score {
+                    Some(runner) => {
+                        write!(f, "scored-policy (score {score:.2}, runner-up {runner:.2}")?
+                    }
+                    None => write!(f, "scored-policy (score {score:.2}, sole candidate")?,
                 }
-                None => write!(f, "scored-policy (score {score:.2}, sole candidate)"),
-            },
+                if *reset_ordering_decided {
+                    write!(f, ", decided by the weekly reset ordering")?;
+                }
+                write!(f, ")")
+            }
             SelectionReason::PolicyFallbackMostRecentlyUsed => {
                 write!(
                     f,
@@ -372,11 +385,21 @@ async fn select_via_policy(
             .map(|(_, s)| *s)
             .unwrap_or(0.0);
         let runner_up_score = scores.iter().find(|(name, _)| name != &chosen.name).map(|(_, s)| *s);
+        let reset_ordering_decided = ah_credentials::reset_ordering_decided(
+            &candidates,
+            &weights,
+            &rotation,
+            agent,
+            now,
+            repo_policy,
+            &chosen.name,
+        );
         info!(
             account = %chosen.name,
             agent = %agent.cli_arg(),
             score = chosen_score,
             runner_up = ?runner_up_score,
+            reset_ordering_decided,
             "Selected account via scored policy"
         );
         return Ok(SelectedCredential {
@@ -384,6 +407,7 @@ async fn select_via_policy(
             reason: SelectionReason::Policy {
                 score: chosen_score,
                 runner_up_score,
+                reset_ordering_decided,
             },
         });
     }
@@ -1003,6 +1027,7 @@ mod tests {
             SelectionReason::Policy {
                 score,
                 runner_up_score,
+                ..
             } => {
                 assert!(score.is_finite(), "score must be finite, got {score}");
                 if let Some(runner) = runner_up_score {

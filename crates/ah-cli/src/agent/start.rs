@@ -2498,6 +2498,54 @@ pub fn sandbox_daemon_session_access(
     access
 }
 
+/// How long a launch waits for the daemon to start its agent's browser
+/// session ([`AgentStartArgs::start_direct_browser_session`]), the daemon's
+/// start included.
+const BROWSER_SESSION_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The control connection a direct launch's browser session lives on
+/// (`ah_rest_server::direct_sessions`): the daemon ends the session when it
+/// closes, so the launch holds it until its agent is gone; if the launcher
+/// dies, the kernel closes it. Nothing is sent on it again.
+pub(crate) struct DirectBrowserSession {
+    #[allow(
+        dead_code,
+        reason = "held open, never used: its closing ends the session"
+    )]
+    stream: ah_ipc::BoxedIpcStream,
+}
+
+impl std::fmt::Debug for DirectBrowserSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DirectBrowserSession")
+    }
+}
+
+/// Whether a direct launch's browser session gets the network
+/// (`ah_rest_server::direct_sessions`): its browser's network is the public
+/// one or none, so a sandbox with the network restricted to an egress
+/// allowlist (Linux EX8b, `egress_allowlist_hosts`) gets none, never more
+/// than the sandbox reaches.
+pub(crate) fn direct_browser_session_network(
+    sandbox_allows_network: bool,
+    egress_allowlist_hosts: &[String],
+) -> bool {
+    sandbox_allows_network && egress_allowlist_hosts.is_empty()
+}
+
+/// The `browser-profile:<name>` sources of a launch's grant (`--data-source`
+/// and the daemon's `AH_DATA_SOURCE_GRANT`).
+pub(crate) fn granted_browser_profiles(grant: &[String]) -> Vec<String> {
+    grant
+        .iter()
+        .filter(|source| {
+            ah_config_types::data_sources::DataSourceName::parse(source)
+                .is_ok_and(|name| name.is_browser_profile())
+        })
+        .cloned()
+        .collect()
+}
+
 /// How long a launch waits for the daemon to mint its capture wrapper's
 /// limit-ingest capability (milestone AL2c), the daemon's start included. A
 /// launch that waits longer records no limits; it never fails over them.
@@ -2944,6 +2992,18 @@ impl HomeIsolationMode {
 /// (`RAR4`; see [`crate::agent::session_affinity`]).
 #[derive(Clone, Debug, Default)]
 pub struct LaunchAffinityState {
+    /// The agent of an `--account <agent>:<name>` label, which `run` reduced
+    /// to the bare name in `account`: it narrows the local lookup to that
+    /// agent's account, and a remote proxy launch refuses it unless its
+    /// account can serve the launched agent. `None` for a bare name.
+    pub explicit_account_agent: Option<AgentSoftware>,
+    /// Whether the launch's agent was named by the command line (every
+    /// `ah <agent>` launcher, `ah agent start --agent <agent>`) rather than
+    /// defaulted. A named agent is the agent that runs: an `--account` of
+    /// another agent is refused, never followed. Only an `ah agent start`
+    /// with no `--agent` lets its account decide the agent
+    /// ([`effective_agent_for_account`]).
+    pub agent_pinned: bool,
     /// Live AH-managed sessions per account, for scored selection.
     pub live_session_counts: ah_credentials::LiveSessionCounts,
     /// The accounts' usage windows from the daemon database's account limits
@@ -3039,9 +3099,13 @@ pub struct AgentStartArgs {
 
     /// Credential account to use for authentication
     ///
-    /// Specifies which stored credential account to use when starting the agent.
-    /// The account name implies the agent type (e.g., an account stored for Claude
-    /// will automatically select the Claude agent unless --agent is explicitly specified).
+    /// Specifies which stored credential account to use when starting the agent:
+    /// its name or alias, or the `<agent>:<name>` label `ah accounts list` prints,
+    /// which names only that agent's account. The account implies the agent type
+    /// (e.g., an account stored for Claude will automatically select the Claude
+    /// agent unless --agent is explicitly specified). Through a remote LLM proxy
+    /// or on a server, whose side resolves the bare name for the launched agent,
+    /// a label must be the launched agent's (pass --agent).
     ///
     /// Account resolution follows this priority chain:
     /// 1. Explicit --account flag (this option)
@@ -4660,6 +4724,88 @@ fn agent_starting_point_repository(cwd: Option<&Path>) -> String {
 }
 
 impl AgentStartArgs {
+    /// AQ6 (`specs/Browser-Automation/Browser-Command.md` § "From inside a
+    /// sandbox"): start the browser session of a sandboxed launch granted a
+    /// browser profile, unless the launch already has a session token (the
+    /// daemon's executor launched it). The local daemon (started as for the
+    /// session's recorder) records the session for as long as the returned
+    /// connection is open and answers the agent's environment, which this
+    /// process takes on (`AH_SESSION_TOKEN`, `AH_DAEMON_SESSION_URL`,
+    /// `AH_DATA_SOURCE_GRANT`, `AH_SESSION_ID`), so both sandbox arms pass it
+    /// to the agent as they pass an executor's. `allow_network` is the
+    /// sandbox's: without it the session's browser has no network either.
+    /// A daemon that cannot be reached or refuses is not a failed launch: the
+    /// agent's `ah browser` then has no session, and the reason is printed.
+    /// The browser profiles a launch asks the daemon a browser session for
+    /// ([`Self::start_direct_browser_session`]): those its grant names, when
+    /// it is sandboxed and has no session token of its own; `None` otherwise.
+    fn direct_browser_profiles(&self) -> Option<Vec<String>> {
+        use ah_rest_server::data_auth::SESSION_TOKEN_ENV;
+        if !self.sandbox
+            || std::env::var(SESSION_TOKEN_ENV).is_ok_and(|token| !token.trim().is_empty())
+        {
+            return None;
+        }
+        let grant = crate::agent::data_source_grant::launch_grant(&self.data_sources, None).ok()?;
+        Some(granted_browser_profiles(&grant)).filter(|profiles| !profiles.is_empty())
+    }
+
+    /// `options` locate the local daemon, resolved before the launch's
+    /// environment scrub ([`Self::direct_browser_profiles`]).
+    #[allow(clippy::disallowed_methods)] // a one-line notice for the person
+    async fn start_direct_browser_session(
+        &mut self,
+        options: anyhow::Result<ah_server::client::EnsureDaemonOptions>,
+        allow_network: bool,
+    ) -> Option<DirectBrowserSession> {
+        let profiles = self.direct_browser_profiles()?;
+        let requested = self.session_id.clone().unwrap_or_default();
+        let start = async {
+            let options = options.map_err(|error| format!("{error:#}"))?;
+            let mut stream = ah_server::ensure_daemon_running(options)
+                .await
+                .map_err(|error| format!("{error:#}"))?;
+            let grant = ah_server::rpc::client::request_browser_session_on_stream(
+                &mut stream,
+                &requested,
+                &profiles,
+                allow_network,
+            )
+            .await?;
+            Ok::<_, String>((grant, stream))
+        };
+        let outcome = match tokio::time::timeout(BROWSER_SESSION_START_TIMEOUT, start).await {
+            Ok(outcome) => outcome,
+            Err(_) => Err("the local daemon did not answer in time".to_string()),
+        };
+        match outcome {
+            Ok((grant, stream)) => {
+                for (key, value) in &grant.env {
+                    std::env::set_var(key, value);
+                }
+                if self.session_id.is_none() {
+                    self.session_id = Some(grant.session_id.clone());
+                }
+                tracing::info!(
+                    session_id = %grant.session_id,
+                    profiles = ?profiles,
+                    allow_network,
+                    "the local daemon started this launch's browser session"
+                );
+                Some(DirectBrowserSession { stream })
+            }
+            Err(reason) => {
+                tracing::warn!(%reason, profiles = ?profiles, "no browser session for this launch");
+                eprintln!(
+                    "ah: the agent's `ah browser` has no session of the local daemon \
+                     ({}): {reason}",
+                    profiles.join(", ")
+                );
+                None
+            }
+        }
+    }
+
     /// The provider this launch snapshots continuously with (one snapshot after
     /// every file-changing tool call), or `None` — the default — when it does
     /// not ([`crate::continuous_snapshots::launch_continuous_provider`]).
@@ -7920,9 +8066,19 @@ impl AgentStartArgs {
         // Self-Hosted-Fleet M7: an `--account` on a placed session is delivered to
         // the executor by launcher projection, sealed for that machine, so the
         // server relays ciphertext only.
-        if let Some(account) = self.account.as_deref() {
-            self.attach_credential_projection(&mut request, account, target.rest_client())
-                .await?;
+        if let Some(name) = self.account.clone() {
+            // The projection reads exactly the account the label names (its
+            // agent was checked against `self.agent` at the top of `run`).
+            let account = super::account_resolution::LaunchAccount {
+                agent: self.launch_affinity.explicit_account_agent,
+                name,
+            };
+            self.attach_credential_projection(
+                &mut request,
+                &account.lookup_key(),
+                target.rest_client(),
+            )
+            .await?;
         }
         target
             .rest_client()
@@ -8259,6 +8415,45 @@ impl AgentStartArgs {
 
     /// Run the agent start command.
     pub async fn run(mut self) -> anyhow::Result<()> {
+        // `--account` as `ah accounts list` prints it (`<agent>:<name>`) or
+        // bare: reduced to the bare name every reader below takes, or refused
+        // with the reason, before any side effect (a remote proxy would
+        // otherwise refuse the label after a round trip). The label's agent
+        // is kept beside it: it narrows the local lookup to that agent's
+        // account (`select_launch_account`), and a remote proxy launch, whose
+        // host resolves the name for the launched agent, refuses a label of
+        // an account that cannot serve it. It never rewrites `--agent`: the
+        // launch's agent follows the resolved account exactly as it does for
+        // a bare name (`effective_agent_for_account` below). The ACP client's
+        // bridged agent, when known, must be served by the label's account.
+        if let Some(given) = self.account.take() {
+            let account = super::account_resolution::LaunchAccount::parse(&given)?;
+            // The ACP client's bridged agent, and a placed session's agent
+            // (a server's executor runs `self.agent`, and the projection reads
+            // the label's account), must be the label's: checked here, before
+            // the Direct API dispatch builds its REST client.
+            // A launch whose agent is named (`pinned_account_agent`) takes
+            // only that agent's accounts: a label of another agent is
+            // refused here, and a bare name is narrowed to that agent's
+            // accounts as a label is, so an account of another agent is never
+            // found for it (the account's agent would otherwise replace the
+            // launched one, `effective_agent_for_account`). The ACP client's
+            // bridged agent and a placed session's agent (a server's executor
+            // runs `self.agent`, and the projection reads the label's account)
+            // must be the label's too, checked before the Direct API dispatch
+            // builds its REST client.
+            let pinned = self.pinned_account_agent();
+            let account = if self.agent == AgentSoftware::Acp
+                || self.direct_remote_base_url().is_some()
+                || pinned.is_some()
+            {
+                account.for_agent(&given, self.credential_agent())?
+            } else {
+                account
+            };
+            self.launch_affinity.explicit_account_agent = account.agent.or(pinned);
+            self.account = Some(account.name);
+        }
         // FC10: what a re-made launch needs if the agent meets a usage limit at
         // start (`crate::agent::limit_rollover`): the moves made so far, and
         // the environment before the scrub below and anything the launch sets
@@ -9386,6 +9581,15 @@ impl AgentStartArgs {
             }
         }
 
+        // AQ6: where the local daemon a browser session is asked of lives,
+        // resolved from this process's `AH_HOME` (and the rest of its
+        // environment, which a daemon it has to start inherits) before the
+        // scrub below removes it; resolved after, it would name the default
+        // daemon of this user instead of this launch's.
+        let browser_daemon_options = self
+            .direct_browser_profiles()
+            .map(|_| crate::rest_cli::observer_local_daemon_ensure_options());
+
         // §5.2 (specs/Sandboxing/Local-Sandboxing-on-macOS.md): Agent
         // Harbor's own state, which the macOS sandbox arm below hides from the
         // workload. Resolved from this process's `AH_HOME`,
@@ -9556,6 +9760,30 @@ impl AgentStartArgs {
         // Execute the agent (replace current process)
         if self.sandbox {
             tracing::info!("Sandbox mode enabled, preparing sandboxed execution");
+
+            // AQ6: a sandboxed launch granted a browser profile gets a
+            // session of the local daemon for its agent's `ah browser`, as a
+            // launch of the daemon's executor does. Held until this process
+            // exits: the session ends when the connection closes.
+            //
+            // The browser's network is `public` or `none`: a Linux sandbox
+            // whose egress Extras restrict to a host allowlist reaches less
+            // than the public network, so its browser gets none rather than
+            // more than the sandbox.
+            #[cfg(target_os = "linux")]
+            let browser_allow_network = direct_browser_session_network(
+                extras_effective_allow_network,
+                &extras_egress_allowlist_hosts,
+            );
+            #[cfg(not(target_os = "linux"))]
+            let browser_allow_network =
+                direct_browser_session_network(extras_effective_allow_network, &[]);
+            let _browser_session = match browser_daemon_options {
+                Some(options) => {
+                    self.start_direct_browser_session(options, browser_allow_network).await
+                }
+                None => None,
+            };
 
             #[cfg(target_os = "macos")]
             {
@@ -13569,6 +13797,18 @@ impl AgentStartArgs {
                     self.accounts_strategy,
                     self.account.as_deref(),
                 )?;
+                // The proxy host resolves the bare name for the launched
+                // agent, so a label of an account that cannot serve it is
+                // refused here, naming both agents, instead of binding a
+                // same-named account of the launched agent on the host.
+                if let Some(name) = &self.account {
+                    let account = super::account_resolution::LaunchAccount {
+                        agent: self.launch_affinity.explicit_account_agent,
+                        name: name.clone(),
+                    };
+                    let given = account.lookup_key();
+                    account.for_agent(&given, self.credential_agent())?;
+                }
                 // RAR-AREQ6, decision Q119: a passthrough `--resume <id>` (or
                 // `--fork-session`, `codex exec resume|fork <id>`) is a new AH
                 // session, which neither the proxy's AH-session record nor the
@@ -14226,6 +14466,27 @@ impl AgentStartArgs {
                 || !host_home_projection::has_host_home_carrier(self.credential_agent()))
     }
 
+    /// The agent whose accounts `--account` is limited to, when the command
+    /// line named the agent (`LaunchAffinityState::agent_pinned`): the
+    /// launched agent, or the ACP client's bridged one. `None` when the
+    /// account may decide the agent (an `ah agent start` without `--agent`),
+    /// when an ACP client's bridged agent is unknown, and for a cloud
+    /// variant, which runs no local agent and takes its base agent's
+    /// accounts (the launcher checked a label against that agent).
+    pub(super) fn pinned_account_agent(&self) -> Option<AgentSoftware> {
+        Some(self.credential_agent()).filter(|agent| {
+            self.launch_affinity.agent_pinned
+                && !matches!(
+                    agent,
+                    AgentSoftware::Acp
+                        | AgentSoftware::CloudCodex
+                        | AgentSoftware::CloudCopilot
+                        | AgentSoftware::CloudCursor
+                        | AgentSoftware::CloudJules
+                )
+        })
+    }
+
     /// The agent whose stored accounts this launch selects among: the
     /// launched agent itself, or, for the ACP client (`--agent acp`), the
     /// agent its bridged command (`--acp-agent-cmd`, `AH_ACP_AGENT_CMD`)
@@ -14386,6 +14647,13 @@ impl AgentStartArgs {
             explicit_account: self
                 .account
                 .clone()
+                .map(|name| {
+                    super::account_resolution::LaunchAccount {
+                        agent: self.launch_affinity.explicit_account_agent,
+                        name,
+                    }
+                    .lookup_key()
+                })
                 .or_else(|| self.launch_affinity.rebound_account.clone()),
             agent: self.credential_agent(),
             // Allow interactive prompts in interactive (non-batch) mode, never

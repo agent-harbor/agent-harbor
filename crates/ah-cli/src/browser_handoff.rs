@@ -455,6 +455,30 @@ impl HandoffContext {
     }
 }
 
+/// The daemon's attestation key of this helper (`ah browser internal-run`):
+/// its id and 32-byte key, from `AH_BROWSER_HANDOFF_HOST_ID` /
+/// `AH_BROWSER_HANDOFF_HOST_KEY` (`ah_rest_server::handoff_hosts`). Read
+/// once, and taken out of this process's environment at the first call, so
+/// no process this helper starts (its Electron host, the script's renderer)
+/// inherits the key. `None` outside a daemon-hosted run, or when the
+/// variables are malformed.
+pub(crate) fn daemon_host_attestation_key() -> Option<&'static (String, zeroize::Zeroizing<Vec<u8>>)>
+{
+    use ah_rest_server::handoff_hosts::{HELPER_ID_ENV, HELPER_KEY_ENV};
+    static KEY: std::sync::OnceLock<Option<(String, zeroize::Zeroizing<Vec<u8>>)>> =
+        std::sync::OnceLock::new();
+    KEY.get_or_init(|| {
+        let id = std::env::var(HELPER_ID_ENV).ok();
+        let key = std::env::var(HELPER_KEY_ENV).ok().map(zeroize::Zeroizing::new);
+        std::env::remove_var(HELPER_ID_ENV);
+        std::env::remove_var(HELPER_KEY_ENV);
+        let id = id.filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit()))?;
+        let key = hex::decode(key?.as_str()).ok().filter(|key| key.len() == 32)?;
+        Some((id, zeroize::Zeroizing::new(key)))
+    })
+    .as_ref()
+}
+
 /// The notification store's database: the local daemon's.
 pub(crate) fn handoff_database_path() -> Result<PathBuf> {
     ah_local_db::Database::default_daemon_path()
@@ -1045,6 +1069,27 @@ impl BrokerParts {
                 ah_notification_routing::session_handoff::RAISED_BY_SESSION_EXTRAS_KEY.to_string(),
                 Value::String(session.to_string()),
             );
+            // Binds the request to this helper, which the daemon started:
+            // its proxy of the view forwards only for a request whose
+            // attestation verifies against a helper it is running
+            // (`ah_rest_server::handoff_hosts`).
+            if let (Some((id, key)), Some(view)) = (
+                daemon_host_attestation_key(),
+                params.visual_handoff_url.as_deref(),
+            ) {
+                extras.insert(
+                    ah_notification_routing::session_handoff::RAISED_BY_HOST_EXTRAS_KEY.to_string(),
+                    serde_json::json!({
+                        "id": id,
+                        "mac": ah_notification_routing::session_handoff::host_attestation(
+                            key,
+                            &self.context.org_id,
+                            session,
+                            view,
+                        ),
+                    }),
+                );
+            }
         }
         ah_notification_routing::request_human_attention_via_store_with_extras(
             &router,
