@@ -482,6 +482,21 @@ pub struct BadgeOwnedSession {
     pub org_id: String,
 }
 
+/// One session of a badge owner as [`BadgeLedgerStore::owned_session_rows_on`]
+/// reads it: what the badge materialization needs of the session row itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BadgeOwnedSessionRow {
+    /// The session.
+    pub session_id: String,
+    /// The organization the session ran in (`sessions.org_id`).
+    pub org_id: String,
+    /// The stored session status (`sessions.status`), as the session store
+    /// writes it.
+    pub status: String,
+    /// The stored agent choice JSON (`sessions.agent_config`), if any.
+    pub agent_config: Option<String>,
+}
+
 /// Whose task one session belongs to: what the ledger write at recording
 /// ingest reads to find the session's badge owner (§ "Who the user is").
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1169,6 +1184,85 @@ impl<'a> BadgeLedgerStore<'a> {
         .transpose()
     }
 
+    /// The sessions `user_id` owns that `conn` can see, with their
+    /// organization, status and agent choice, in id order: the same
+    /// ownership rule as [`Self::owned_sessions`], read on a connection the
+    /// caller chose.
+    ///
+    /// On the hosted plane the badge service role holds nothing on `sessions`
+    /// or `tasks`, and the request login sees one organization's rows at a
+    /// time: the caller passes that organization's signed request
+    /// transaction, so the rows returned are the owner's sessions in that
+    /// organization alone (badge milestone M4, hosted serving).
+    pub async fn owned_session_rows_on(
+        conn: &mut sqlx::AnyConnection,
+        user_id: &str,
+        owns_unattributed: bool,
+    ) -> Result<Vec<BadgeOwnedSessionRow>> {
+        let sql = portable_conn(
+            conn,
+            "SELECT s.id AS id, CAST(s.org_id AS TEXT) AS org_id, s.status AS status, \
+                    s.agent_config AS agent_config \
+             FROM sessions s JOIN tasks t ON t.id = s.task_id \
+             WHERE t.created_by_user_id = ? \
+                OR (? = 1 AND (t.created_by_user_id IS NULL OR TRIM(t.created_by_user_id) = '')) \
+             ORDER BY s.id",
+        );
+        let rows = sqlx::query(&sql)
+            .bind(user_id)
+            .bind(i64::from(owns_unattributed))
+            .fetch_all(&mut *conn)
+            .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(BadgeOwnedSessionRow {
+                    session_id: row.try_get("id")?,
+                    org_id: row.try_get("org_id")?,
+                    status: row.try_get("status")?,
+                    agent_config: row.try_get("agent_config")?,
+                })
+            })
+            .collect()
+    }
+
+    /// The JSON payloads of `session_id`'s durable events (`session_events`),
+    /// in sequence order, read on `conn` (on the hosted plane, the session
+    /// organization's signed request transaction, as
+    /// [`Self::owned_session_rows_on`] reads the session). Rows without a
+    /// payload are skipped; decoding is the caller's.
+    pub async fn session_event_payloads_on(
+        conn: &mut sqlx::AnyConnection,
+        session_id: &str,
+    ) -> Result<Vec<String>> {
+        let sql = portable_conn(
+            conn,
+            "SELECT payload FROM session_events WHERE session_id = ? AND payload IS NOT NULL \
+             ORDER BY seq ASC",
+        );
+        let rows = sqlx::query(&sql).bind(session_id).fetch_all(&mut *conn).await?;
+        rows.iter().map(|row| Ok(row.try_get("payload")?)).collect()
+    }
+
+    /// The organizations `user_id`'s ledger rows are counted under, sorted.
+    /// Unlike [`Self::owner_org_ids`] it reads the badge relations alone, so
+    /// it runs on the hosted badge service pool.
+    pub async fn ledger_org_ids(&self, user_id: &str) -> Result<Vec<String>> {
+        let sql = portable(
+            self.pool,
+            "SELECT org_id FROM badge_attributed_commits WHERE user_id = ? AND org_id IS NOT NULL \
+             UNION SELECT org_id FROM badge_attributed_prs WHERE user_id = ? AND org_id IS NOT NULL",
+        )
+        .await?;
+        let rows = sqlx::query(&sql).bind(user_id).bind(user_id).fetch_all(self.pool).await?;
+        let mut orgs = rows
+            .iter()
+            .map(|row| Ok(row.try_get("org_id")?))
+            .collect::<Result<Vec<String>>>()?;
+        orgs.sort();
+        orgs.dedup();
+        Ok(orgs)
+    }
+
     /// The organizations `user_id`'s badge could include: those of the
     /// sessions they own ([`Self::owned_sessions`]) and those their ledger
     /// rows are counted under, sorted. The badge settings list each with
@@ -1184,16 +1278,7 @@ impl<'a> BadgeLedgerStore<'a> {
             .into_iter()
             .map(|session| session.org_id)
             .collect();
-        let sql = portable(
-            self.pool,
-            "SELECT org_id FROM badge_attributed_commits WHERE user_id = ? AND org_id IS NOT NULL \
-             UNION SELECT org_id FROM badge_attributed_prs WHERE user_id = ? AND org_id IS NOT NULL",
-        )
-        .await?;
-        let rows = sqlx::query(&sql).bind(user_id).bind(user_id).fetch_all(self.pool).await?;
-        for row in &rows {
-            orgs.insert(row.try_get("org_id")?);
-        }
+        orgs.extend(self.ledger_org_ids(user_id).await?);
         Ok(orgs.into_iter().collect())
     }
 }

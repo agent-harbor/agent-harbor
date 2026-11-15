@@ -987,6 +987,26 @@ pub(crate) fn sort_sessions_newest_first(sessions: &mut [Session]) {
     });
 }
 
+/// The agent choice a `sessions.agent_config` column holds: its JSON, or,
+/// when the row has none or one this build cannot read, the default Claude
+/// choice every reader of a persisted session falls back to.
+pub(crate) fn agent_choice_from_config(config: Option<&str>) -> ah_domain_types::AgentChoice {
+    config.and_then(|config| serde_json::from_str(config).ok()).unwrap_or_else(|| {
+        ah_domain_types::AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Claude,
+                version: "latest".to_string(),
+            },
+            model: ah_domain_types::model_defaults::provider_model("claude"),
+            count: 1,
+            settings: HashMap::new(),
+            display_name: None,
+            acp_stdio_launch_command: None,
+            tier: None,
+        }
+    })
+}
+
 #[async_trait::async_trait]
 pub trait SessionStore: Send + Sync + ah_local_db::session_git_state::Store {
     /// Direct pool for explicitly broad local/background-worker code and test
@@ -3075,22 +3095,7 @@ impl DatabaseSessionStore {
                 org_id: persisted.org_id,
                 project_id: record.project_id.clone().or(persisted.project_id),
                 task: task_info,
-                agent: record
-                    .agent_config
-                    .as_ref()
-                    .and_then(|config| serde_json::from_str(config).ok())
-                    .unwrap_or_else(|| ah_domain_types::AgentChoice {
-                        agent: AgentSoftwareBuild {
-                            software: AgentSoftware::Claude,
-                            version: "latest".to_string(),
-                        },
-                        model: ah_domain_types::model_defaults::provider_model("claude"),
-                        count: 1,
-                        settings: HashMap::new(),
-                        display_name: None,
-                        acp_stdio_launch_command: None,
-                        tier: None,
-                    }),
+                agent: agent_choice_from_config(record.agent_config.as_deref()),
                 runtime,
                 workspace,
                 vcs: task

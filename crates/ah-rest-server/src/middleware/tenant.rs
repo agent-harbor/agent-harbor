@@ -636,6 +636,10 @@ fn is_tenant_exempt_path(path: &str) -> bool {
         // Microsoft, GitLab) are pre-session like the github + SSO routes.
         || is_public_social_path(path)
         || is_public_sso_path(path)
+        // Public Telemetry Badges M4: the SVG and JSON badges are public by
+        // design (an image in a README); the handler serves only what the
+        // badge's owner opted into and answers every unavailable handle alike.
+        || crate::handlers::badges::is_public_badge_path(path)
         // Mock control for E2E tests
         || path.starts_with("/__mock__")
 }
