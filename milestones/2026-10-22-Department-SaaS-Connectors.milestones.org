@@ -1902,13 +1902,27 @@
     - [ ] (Unspecified; Outstanding Tasks.) Downloading counterparty PDFs into `departments/legal/msas/`.
     - [ ] (Blocked on decision O, then decision I, M7e.) Write functions for the legal writes and executing an approved one.
     - [ ] (Blocked on decisions L and N.) The `X-DocuSign-Signature-1` / PandaDoc webhooks and the Drive and Notion cursor polls.
-    - [ ] (Blocked on decisions Q and R; a later round.) Add the **Department Connectors** view and **Proposal Diff & Approval** cards to the WebUI (`webui/app/src/routes/(app)/marketplace.tsx` and `webui/app/src/components/portal/CredentialsManager.tsx`).
+    - [x] The Department Connector catalog API: `GET /api/v1/extensions?category=saas-connector` and `?category=department-preset` (contract types in `ah-rest-api-contract`, `list_saas_connectors` / `list_department_presets` in `ah-rest-client`, `listSaasConnectors` / `listDepartmentPresets` in the TypeScript client, `public-repo/api/openapi.json` regenerated), the read-only projection of each manifest's department, tool tiers, egress hosts and access mode.
+    - [x] The read-only **Department Connectors** tab of the WebUI Marketplace (`webui/app/src/routes/(app)/marketplace.tsx`), grouped by department, and read-only proposal cards over `GET /api/v1/proposals` (arguments, authority badge, session, route levels, decision, receipt).
+    - [ ] (Blocked on decision R.) The cards' vault credential health badges (`Connected` / `Token Expired` / `Needs Setup`) and the proposal cards' remaining role spend envelope.
+    - [ ] (Blocked on decisions H and F.) The **Configure Credentials** wizard (`webui/app/src/components/portal/CredentialsManager.tsx`).
+    - [ ] (Blocked on decision Q.) **Approve & Execute** / **Reject with Feedback** on the proposal cards, or any other WebUI path to a decision (including a printed CLI fallback).
 
 *** Spec Changes
     - spec: specs/Department-SaaS-Connectors.md
       sections: Legal and knowledge connector handlers (new); The connector server (status); Department Preset Bundles (legal-suite status); `--with` Selection (packaging sentence); Implementation; Key Integration Tests
       summary: New section specifying the three legal and knowledge handlers. Modes, arguments, provider errors and the server writing no file as for finance; none of the three connectors has a write tier, so each has a fixed read-only mode (and none is refused at launch by decision C), without the `"*"` catch-all (which would classify the decision-O tools as forbidden). Credentials and hosts (one Google token for Drive, Docs and Sheets; Notion with a pinned `Notion-Version`; PandaDoc as an OAuth bearer token); DocuSign has no API base until the tenant host template, so its tools check arguments and send nothing. It specifies the Google Docs to Markdown rendering (heading levels, lists, CriticMarkup suggestions, comment threads, page caps), the Notion mirror (block depth and size caps, property flattening, the edited-after cursor), PandaDoc contract records, the clause diff (heading segmentation, title rule, significant heading words, greedy pairing at score 0.5, CriticMarkup line redlines, 1500-line cap), and that the eight decision-O tools (including the PandaDoc and DocuSign drafts from a template) are in no tier, listed by no handler and sent by no function. The `google-workspace` OAuth profile's defaults gain the Sheets read scope and host.
       commits: 8276648f32
+      approval: pending
+    - spec: specs/REST-Service/API.md
+      sections: Extensions (`GET /api/v1/extensions?category=saas-connector` and `?category=department-preset`, new; the template listing's 400 sentence)
+      summary: The listing that the WebUI Surface's Department Connectors tab filters by `categories = ["saas-connector", "department-preset"]` had no REST contract: the endpoint served only `workspace-template` and answered 400 for any other category. It now serves both categories as `ConnectorCatalogResponse`: name, title, version, description, categories, source, `dependsOn`, the `[connector_policy]` as written (`connectorPolicy`, connectors only) and `accessMode`, the `--mode` argument of the manifest's first `ah-mcp-connector` server (fixed when literal; selectable with its option key, default and enum values when it is exactly `${options.<key>}`; absent otherwise, and never the effective value at a scope). It reports nothing about credentials (decision R).
+      commits: 95d8c0ac96
+      approval: pending
+    - spec: specs/Department-SaaS-Connectors.md
+      sections: WebUI Surface (status paragraph, new); Implementation; Key Integration Tests
+      summary: Records what the read-only part of the WebUI Surface is and fixes three things the section left open. Grouping: `finance`, `marketing`, and `legal` with `ops` (the catalog's "Legal, Ops & Knowledge"; Notion is `ops`) form the three named groups, and a connector of any other department goes to a fourth group, Other Departments, so no installed connector is hidden; a preset goes to the group its listed members share, else Other Departments. The card's "active access policy" is the catalog's `accessMode` default (the effective value at a scope is configuration state no endpoint serves). The proposal cards show the recorded arguments, session, category badge, amount, route levels, escalations, decision and receipt, and a 404 is reported as a server that serves no proposals. It states that the badges and the remaining envelope (R), the wizard (H, F) and every WebUI decision path (Q) are not built.
+      commits: 95d8c0ac96
       approval: pending
 
 *** Verification
@@ -1988,8 +2002,38 @@
 
     - test_name: renders department connectors catalog and write-gated proposal approval cards
       file: webui/app/src/routes/(app)/__tests__/marketplace-connectors.test.tsx
-      description: Verifies that the WebUI Marketplace filters Finance, Marketing, and Legal connectors with vault health badges and renders Approve/Reject diff cards for held write-gated tool proposals (the badges' data source is decision R, how the cards' decisions authenticate decision Q)
-      status: pending
+      description: The Marketplace route's Department Connectors tab (reached by its tab, with arrow-key tab navigation) groups the catalog into Finance & Billing, Marketing & CRM, Legal & Knowledge (with ops) and Other Departments, each card with its access mode, egress hosts and read-only, write-gated and forbidden tools, and the legal-suite preset with its members; held proposals render read-only with their parameters, authority badge, amount, session, route, decision and receipt, filtered by status; no Approve/Reject control, CLI fallback or credential badge is rendered; a 404 is shown as no proposals served and a catalog failure as an alert. The vault health badges (decision R) and Approve/Reject (decision Q) remain unbuilt.
+      status: passing 2026-11-15 (the read-only part; the badges and decisions are blocked on R and Q)
+      allowed_mocks: `~/lib/api` is replaced by vi.fn stand-ins answering fixtures, as in marketplace.install.test.tsx; the endpoints are tested over a real server in connector_catalog.rs and connector_proposals.rs
+    - test_name: department-connectors-vm and connector-proposal-card-vm
+      file: webui/app/src/viewmodel/__tests__/department-connectors-vm.test.ts, webui/app/src/viewmodel/__tests__/connector-proposal-card-vm.test.ts
+      description: The department grouping (ops with legal, unknown departments in Other, presets by shared member group), access-mode summaries (selectable, fixed, undeclared), the forbid-all entry, argument flattening (paths, JSON values, amount row, scalar and empty roots, the 200-row cap), execution tones, and the queue's status query and 404/error states
+      status: passing 2026-11-15
+    - test_name: connector_catalog_client
+      file: js-libs/rest-client/tests/connector_catalog.test.ts
+      description: The TypeScript client's catalog and proposal reads send GETs to the documented paths, with the query filters and an escaped proposal id
+      status: passing 2026-11-15
+      allowed_mocks: fetch is a recording fake (client request construction only), as in workspace_template_apply.test.ts
+    - test_name: test_list_extensions_by_saas_connector_category_serves_the_builtin_connectors
+      file: crates/ah-rest-server/tests/connector_catalog.rs
+      description: Over a real server and the real ah-rest-client, every built-in connector is listed, sorted, with its built-in manifest's department, egress hosts, tiers, shield patterns and write-gated categories; stripe-finance's mode is selectable (access_mode, default write-gated) and docusign-pandadoc-legal's fixed read-only; no template or preset is listed
+      status: passing 2026-11-15
+    - test_name: test_list_extensions_by_department_preset_category_serves_the_legal_suite
+      file: crates/ah-rest-server/tests/connector_catalog.rs
+      description: legal-suite is listed with its three members in order, and no preset carries a policy or access mode
+      status: passing 2026-11-15
+    - test_name: test_list_extensions_keeps_the_template_shape_and_refuses_other_categories
+      file: crates/ah-rest-server/tests/connector_catalog.rs
+      description: category=workspace-template still answers the template document; practice and a mis-cased category are 400
+      status: passing 2026-11-15
+    - test_name: the_mode_argument_is_read_only_from_the_connector_server, access_mode_is_fixed_or_selectable
+      file: crates/ah-rest-server/src/handlers/connector_catalog.rs
+      description: Both --mode spellings are read, only from an ah-mcp-connector server; a literal is fixed, an option reference selectable with the option's default and enum, a dangling reference has neither
+      status: passing 2026-11-15
+    - test_name: connector_catalog_wire_shape_round_trips, connector_catalog_types_are_in_the_generated_openapi_schema
+      file: crates/ah-rest-api-contract/src/connector_catalog.rs
+      description: The catalog's camelCase wire shape round-trips, the category response serializes untagged, and the types are in the OpenAPI schema
+      status: passing 2026-11-15
 
 *** Implementation Details
     Connect `docusign-pandadoc-legal` clause analysis to
@@ -2043,6 +2087,42 @@
       `stdio_server` usage test names `netsuite` as the unserved connector.
     - Verified 2026-11-15 (uncommitted tree): `just test-rust-package-focused` ah-mcp-connector 84/84, ah-extensions 253/253, and the ah-cli selection (`connector_gateway_cli`, `extras::gateway`, `workspace_cmd::tests`, `with_expansion`, and the Google device-code test that checks the profile hosts) 44/44; clippy, fmt and the pre-commit hooks as reported with the change.
 
+    Built (2026-11-15, the decision-independent WebUI and catalog part):
+    - The catalog contract had to be specified first: REST-Service/API.md
+      defined `GET /api/v1/extensions` only for `workspace-template` (any
+      other category `400`), while § WebUI Surface pins the tab's content
+      (the two categories, the department groups, the access policy, the
+      egress hosts). The amendment (Spec Changes above, pending) specifies
+      `ConnectorCatalogResponse`. The handler `list_extensions`
+      (`workspace_templates.rs`) now dispatches on the category and answers
+      `ExtensionCategoryCatalogResponse`, an untagged enum, so each
+      category's document is unchanged; the projection is
+      `handlers/connector_catalog.rs` (`connector_catalog`,
+      `connector_extension`, `access_mode`). `accessMode` reads `--mode`
+      only from an `ah-mcp-connector` server, whose grammar it is.
+    - Clients: `RestClient::list_saas_connectors` and
+      `list_department_presets` (Rust); `listSaasConnectors`,
+      `listDepartmentPresets`, `listConnectorProposals` and
+      `getConnectorProposal` with the `Connector*` types (TypeScript; the
+      TypeScript client had no connector proposal types before).
+    - WebUI: the Marketplace route has an `Extras` / `Department Connectors`
+      tablist (WAI-ARIA tabs, arrow keys); `DepartmentConnectors.tsx` (with
+      a `services` prop for stories), `ConnectorProposalCard.tsx`, the pure
+      view-models `department-connectors-vm.ts` and
+      `connector-proposal-card-vm.ts`, Storybook stories
+      (`DepartmentConnectors.stories.tsx`) and fixtures
+      (`src/test/fixtures/department-connectors.ts`). No Playwright test:
+      the WebUI feature guide reserves E2E tests for browser layout and
+      navigation, and the tab adds no route (the a11y suite is not required
+      for new views; the tab's roles and keyboard behaviour are asserted in
+      the component test).
+    - Deliberately not built: anything decisions Q, R, H or F govern (the
+      deliverables above). The proposal cards print no `ah proposals
+      approve` command, as decision Q's option (b) would.
+    - The amount row of a proposal card is marked only for a root
+      `amount_usd` argument: the proposal does not carry the policy's
+      `amount_field`, so another amount path is shown but not highlighted.
+
 *** Key Source Files
     - ah-lib/extensions/google-workspace-docs/extension.toml - Google Docs/Drive/Sheets connector
     - ah-lib/extensions/notion-knowledge/extension.toml - Notion knowledge & database sync connector
@@ -2058,8 +2138,17 @@
     - crates/ah-mcp-connector/tests/legal_gateway_policy.rs - The packaged docusign-pandadoc-legal policy through the production gateway
     - crates/ah-mcp-connector/tests/fixtures/legal/ - Hand-authored provider fixtures
     - crates/ah-extensions/src/builtin.rs - `legal_connector_tests`
-    - webui/app/src/routes/(app)/marketplace.tsx - WebUI Department Connectors catalog tab (later round)
-    - webui/app/src/components/portal/CredentialsManager.tsx - Service connector credential wizard (later round)
+    - crates/ah-rest-api-contract/src/connector_catalog.rs - `ConnectorCatalogResponse` and the untagged `ExtensionCategoryCatalogResponse`
+    - crates/ah-rest-server/src/handlers/connector_catalog.rs - The catalog projection and `access_mode`
+    - crates/ah-rest-server/src/handlers/workspace_templates.rs - `list_extensions`, dispatching on the category
+    - crates/ah-rest-server/tests/connector_catalog.rs - The catalog over a real server and ah-rest-client
+    - js-libs/rest-client/src/types.ts, js-libs/rest-client/src/client.ts - `Connector*` types and the catalog and proposal reads
+    - webui/app/src/routes/(app)/marketplace.tsx - The Extras / Department Connectors tabs
+    - webui/app/src/components/marketplace/DepartmentConnectors.tsx - The tab: department groups, connector and preset cards, the proposal queue
+    - webui/app/src/components/marketplace/ConnectorProposalCard.tsx - The read-only proposal card
+    - webui/app/src/viewmodel/department-connectors-vm.ts, webui/app/src/viewmodel/connector-proposal-card-vm.ts - The view-models
+    - webui/app/src/routes/(app)/__tests__/marketplace-connectors.test.tsx - The route test
+    - webui/app/src/components/portal/CredentialsManager.tsx - Service connector credential wizard (blocked on decisions H and F)
 
 *** Outstanding Tasks
     Open operator decisions, relayed to the operator by fm-mgr on 2026-11-14
@@ -2079,3 +2168,7 @@
     - [ ] The Notion API version is pinned at `2022-06-28` (databases queried by id). Notion's `2025-09-03` version splits databases into data sources, and a database with several data sources may not be queryable under the older version; a live check needs a Notion workspace (the human step M7 records for OAuth providers).
     - [ ] The clause diff pairs clauses by heading words (score at least 0.5) and diffs bodies line by line, which is a pending spec rule of § Legal and knowledge connector handlers, not a reviewed legal method: synonyms ("Fees" against "Pricing") are not paired, and the shipped template is guidance prose, so a contract clause paired with it shows as all removed and added lines. A playbook of standard clause text (`playbook_markdown`) gives meaningful redlines; whether Agent Harbor should ship such a playbook is open.
     - [ ] The forbidden tiers (Drive delete, trash and sharing; Notion archival and block deletion; PandaDoc and DocuSign deletion) were chosen here; the catalog names no forbidden tool for this group. Any other tool stays refused as unclassified.
+    Found while building the WebUI part (2026-11-15):
+    - [ ] Decisions H and F block the **Configure Credentials** wizard of § WebUI Surface (`CredentialsManager.tsx`): the tab has no credential action at all until they are decided, and with decision R none of its cards says whether a connector's credentials are set up.
+    - [ ] Unspecified: § WebUI Surface calls the proposal cards "domain-specific diff cards", but a proposal records only the call to run, not the provider state it would change, so there is nothing to diff against; the cards show the exact arguments, one row per leaf. A real diff (a refund against its charge, a journal entry against the ledger, a redline against the current document) needs a per-tool read of the current state that no spec names. Either the spec says "parameter cards" or it specifies those reads.
+    - [ ] Unspecified: the card's "active access policy" is shown as the manifest's mode default. The effective mode at a scope (an `access_mode` option value set in an `extensions` fragment) would come from the enablement listing of `GET /api/v1/extensions`, which is not implemented (REST-Service/API.md, "Implementation status").

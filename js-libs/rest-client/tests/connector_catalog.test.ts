@@ -1,0 +1,99 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Department SaaS Connectors M6 - the REST client's Department Connector
+ * catalog (`GET /api/v1/extensions?category=saas-connector|department-preset`)
+ * and connector proposal reads (`GET /api/v1/proposals[/{id}]`).
+ *
+ * Mock justification: the transport (`fetch`) is replaced by a recording fake,
+ * because this file tests the client's request construction (method, URL,
+ * query and path escaping) in isolation; the catalog is tested over a real
+ * server in `crates/ah-rest-server/tests/connector_catalog.rs`, the proposal
+ * endpoints in `crates/ah-rest-server/tests/connector_proposals.rs`, and the
+ * wire shapes are pinned by the Rust contract tests, so nothing here stands in
+ * for server behaviour that is not tested elsewhere.
+ */
+
+import { describe, expect, it, vi } from 'vitest';
+import { ApiClient } from '../src/client.js';
+import type { ConnectorCatalogResponse, ConnectorProposalListResponse } from '../src/types.js';
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+function makeClient(fetchMock: ReturnType<typeof vi.fn>): ApiClient {
+  return new ApiClient({
+    baseUrl: 'http://localhost:8080/api/v1',
+    fetch: fetchMock as unknown as typeof fetch,
+  });
+}
+
+function requestedUrl(fetchMock: ReturnType<typeof vi.fn>, call = 0): string {
+  return String(fetchMock.mock.calls[call]![0]);
+}
+
+const CATALOG: ConnectorCatalogResponse = {
+  extensions: [
+    {
+      name: 'docusign-pandadoc-legal',
+      version: '1.0.0',
+      description: 'd',
+      categories: ['saas-connector'],
+      source: 'built-in',
+      dependsOn: [],
+      connectorPolicy: {
+        department: 'legal',
+        allowedEgressHosts: ['api.pandadoc.com'],
+        shieldPatterns: [],
+        readOnlyTools: ['pandadoc.documents.list'],
+        writeGatedTools: [],
+        forbiddenTools: [],
+      },
+      accessMode: { default: 'read-only', values: ['read-only'] },
+    },
+  ],
+  problems: [],
+};
+
+describe('connector_catalog_client', () => {
+  it('lists connectors and presets by their category', async () => {
+    const fetchMock = vi.fn(async () => jsonResponse(CATALOG));
+    const client = makeClient(fetchMock);
+
+    const connectors = await client.listSaasConnectors();
+    await client.listDepartmentPresets();
+
+    expect(requestedUrl(fetchMock, 0)).toBe(
+      'http://localhost:8080/api/v1/extensions?category=saas-connector',
+    );
+    expect(requestedUrl(fetchMock, 1)).toBe(
+      'http://localhost:8080/api/v1/extensions?category=department-preset',
+    );
+    expect(connectors.extensions[0]!.connectorPolicy!.department).toBe('legal');
+  });
+
+  it('lists proposals with optional filters and reads one by escaped id', async () => {
+    const empty: ConnectorProposalListResponse = { proposals: [] };
+    const fetchMock = vi.fn(async () => jsonResponse(empty));
+    const client = makeClient(fetchMock);
+
+    await client.listConnectorProposals();
+    await client.listConnectorProposals({ department: 'legal ops', status: 'pending' });
+    await client.getConnectorProposal('prop_01/..');
+
+    expect(requestedUrl(fetchMock, 0)).toBe('http://localhost:8080/api/v1/proposals');
+    expect(requestedUrl(fetchMock, 1)).toBe(
+      'http://localhost:8080/api/v1/proposals?department=legal+ops&status=pending',
+    );
+    expect(requestedUrl(fetchMock, 2)).toBe('http://localhost:8080/api/v1/proposals/prop_01%2F..');
+    for (const call of fetchMock.mock.calls) {
+      const init = call[1] as RequestInit | undefined;
+      expect(init?.method ?? 'GET').toBe('GET');
+    }
+  });
+});
