@@ -120,6 +120,22 @@ impl L0Classifier {
     }
 
     /// Gathers evidence from various sources within the budget.
+    ///
+    /// The process-state read is taken before the budget is consulted at all.
+    /// Every read here is one short `/proc` file read, but the budget is a
+    /// *wall clock* started before this call, and a host loaded enough to
+    /// spend L0's 200 ms between the two is exactly the host whose hangs most
+    /// need classifying. Gating the first read on that clock made the whole of
+    /// `L0Evidence` `None` there, and all-`None` evidence synthesizes to an
+    /// `Unknown` at confidence 0.0 with nothing recorded -- a reading
+    /// indistinguishable from a broken sampler, and one no later level can
+    /// repair, because `Unknown` never supersedes and L1 refines this same
+    /// classification. The state read cannot block and is the one the fallback
+    /// in `synthesize_classification` keys on, so it always happens; the
+    /// budget still curtails everything after it, which is what keeps L0 from
+    /// starting another read once its time is gone. The engine takes the same
+    /// care one level up, classifying the tree's first process before it
+    /// consults the clock (`index > 0 && budget.is_expired()`).
     fn gather_evidence(
         &self,
         pid: u32,
@@ -127,25 +143,30 @@ impl L0Classifier {
     ) -> Result<L0Evidence, DiagError> {
         let mut evidence = L0Evidence::default();
 
-        // 1. Read process state. This is cheap and provides a useful fallback
-        // when syscall/wchan sampling races a short sleep or poll interval.
-        if !budget.is_expired() {
-            evidence.process_state = self.read_process_state_safe(pid);
-        }
+        // 1. Read process state. This is cheap, cannot block, and provides a
+        // useful fallback when syscall/wchan sampling races a short sleep or
+        // poll interval -- so it is never skipped.
+        evidence.process_state = self.read_process_state_safe(pid);
 
         // 2. Read syscall info (most important for classification)
         if !budget.is_expired() {
             evidence.syscall = self.read_syscall_safe(pid);
+        } else {
+            evidence.budget_curtailed = true;
         }
 
         // 3. Read wchan info (supports syscall findings)
         if !budget.is_expired() {
             evidence.wchan = self.read_wchan_safe(pid);
+        } else {
+            evidence.budget_curtailed = true;
         }
 
         // 4. Quick stdin FD type check (important for interactive detection)
         if !budget.is_expired() {
             evidence.stdin_type = self.check_stdin_type(pid);
+        } else {
+            evidence.budget_curtailed = true;
         }
 
         Ok(evidence)
@@ -292,6 +313,17 @@ impl L0Classifier {
             evidence_strings.push("No syscall or wchan information available".to_string());
         }
 
+        // Say when the clock, rather than the process, is why the reading is
+        // thin: an `Unknown` with nothing behind it means a broken sampler,
+        // and this is what tells the two apart.
+        if evidence.budget_curtailed {
+            evidence_strings.push(format!(
+                "L0's {}ms budget expired before every source was read; this reading is \
+                 what could be sampled in the time left",
+                crate::budget::L0_BUDGET_MS
+            ));
+        }
+
         // Build the main thread info
         let thread_info = BlockedInfo::new(pid, category)
             .with_syscall(
@@ -319,6 +351,11 @@ struct L0Evidence {
 
     /// Type of stdin (fd 0), if readable.
     stdin_type: Option<FdType>,
+
+    /// Whether L0's wall-clock budget expired before some read was attempted.
+    /// Recorded so that a thin reading says it was cut short rather than
+    /// presenting itself as all the evidence there was.
+    budget_curtailed: bool,
 }
 
 /// Syscall evidence from /proc/[pid]/syscall.
@@ -422,6 +459,7 @@ mod tests {
             }),
             wchan: None,
             stdin_type: None,
+            budget_curtailed: false,
         };
 
         let result = classifier.synthesize_classification(1234, evidence);
@@ -441,6 +479,7 @@ mod tests {
             }),
             wchan: Some("wait_woken".to_string()),
             stdin_type: Some(FdType::Tty),
+            budget_curtailed: false,
         };
 
         let result = classifier.synthesize_classification(1234, evidence);
@@ -457,6 +496,7 @@ mod tests {
             syscall: None,
             wchan: None,
             stdin_type: None,
+            budget_curtailed: false,
         };
 
         let result = classifier.synthesize_classification(1234, evidence);
@@ -480,6 +520,7 @@ mod tests {
             syscall: None,
             wchan: None,
             stdin_type: None,
+            budget_curtailed: false,
         };
 
         let result = classifier.synthesize_classification(1234, evidence);
@@ -499,19 +540,35 @@ mod tests {
         );
     }
 
+    /// An expired budget costs L0 its optional reads, not its reading.
+    ///
+    /// The old form of this test asserted only `is_ok()`, which an
+    /// evidence-free `Unknown` satisfies -- and that is what L0 returned on a
+    /// host loaded enough to spend the 200 ms before the first `/proc` read,
+    /// taking `test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process`
+    /// down with it. The budget is a wall clock; what L0 reports is a
+    /// structural fact about the process. This asserts the floor that keeps
+    /// the two apart: a live process still gets a named category, and the
+    /// reading says the clock cut it short.
     #[test]
-    fn test_l0_budget_respected() {
+    fn test_l0_budget_costs_the_optional_reads_not_the_reading() {
         // Create an already-expired budget
         let budget = DiagnosticBudget::new(Duration::ZERO);
         let classifier = L0Classifier::new();
 
-        // Should still return a result (partial) rather than error
         // Note: This test uses the current process which exists
         let pid = std::process::id();
-        let result = classifier.classify(pid, &budget);
+        let classification = classifier.classify(pid, &budget).expect("classify");
 
-        // Should succeed (possibly with limited evidence due to expired budget)
-        assert!(result.is_ok());
+        assert_ne!(
+            classification.category,
+            BlockedCategory::Unknown,
+            "an expired budget must not erase the state read: {classification:?}"
+        );
+        assert!(
+            classification.evidence.iter().any(|line| line.contains("budget expired")),
+            "the reading has to say the clock cut it short: {classification:?}"
+        );
     }
 
     #[test]
