@@ -3372,6 +3372,138 @@ other agents' rows stand until they are measured against their own reference.
   uncached tokens per event.
 - **claude-code-acp, goose and opencode** against their own reference.
 
+All three are taken up in § Results (2026-11-15), below.
+
+### Results (2026-11-15): cache parity for claude-code-acp, agy on Claude and agy's in-process fork; Codex and OpenCode blocked on the hub
+
+The `FM-AREQ35` measurements of part 4, for the agents part 4 left open: each
+mechanism against the agent's own continue-forward reference, on the same
+journal and events, at 12 and 200 journal entries, three runs each.
+
+**claude-code-acp 0.52.0** (Claude Code 2.1.300 inside), `claude-sonnet-5-5`,
+over ACP with `scripts/measure_manager_fork_acp.py` on the local path (the
+host's own Claude login, one account). The session is opened with the Agent
+SDK option `strictMcpConfig` (`_meta.claudeCode.options`): without it the
+operator's user-level MCP servers connect a few turns in, their tools join
+the head of the prompt, and one request rewrites the whole cache (measured: a
+continue-forward feed read 0 and wrote 43,897 tokens). That rewrite is no fork
+defect, but it lands at a different turn in every session. A Manager session
+must start with its MCP servers fixed. The runs of a cell agree to the token,
+so one value stands for three (continue-forward's first run also wrote its
+seed, which the later runs found cached on the same account; its run total
+leaves that write out).
+
+| Mechanism                        | 12: read share | 12: first event (read / written) | 12: events, equiv. | 12: run total | 200: read share | 200: first event | 200: events, equiv. | 200: run total |
+| -------------------------------- | -------------- | -------------------------------- | ------------------ | ------------- | --------------- | ---------------- | ------------------- | -------------- |
+| continue forward (the reference) | 95.6%          | 33,114 / 7,126                   | 22,360             | 64,650        | 97.8%           | 72,587 / 7,126   | 30,410              | 166,300        |
+| native fork (`session/fork`)     | 95.6%          | 33,113 / 7,125                   | 22,321             | 63,953        | 97.7%           | 72,586 / 7,125   | 30,217              | 162,681        |
+| proxy-fed baseline               | 91.3%          | 27,450 / 12,800                  | 35,852             | 35,852        | 83.3%           | 27,450 / 52,273  | 120,764             | 120,764        |
+
+("Events, equiv." counts the four events in input-token equivalents; the run
+total adds the seed and the feed turns.)
+
+- **The native fork is at parity with continuing forward**, as for Claude
+  Code: the same first event to the token and the same writes on later events.
+- **The proxy-fed baseline is at parity and the cheapest per run** (1.8 times
+  at 12 entries, 1.4 times at 200): its first fork writes the journal once,
+  since no baseline request reached the provider, and every later fork writes
+  only the entries fed since the previous one. The reference pays the same
+  writes in its feed turns, and reads the whole prefix again in each.
+- **The first event writes about 7,100 tokens once** in the reference and the
+  fork alike: Claude Code's trailing `# Environment` system message (part 4).
+
+**agy 1.5.5 on Claude Sonnet 5.5** (`claude-sonnet-5-5-medium`), on one fleet
+agy account pinned with `--account`, with `scripts/measure_manager_fork_agy.py`.
+agy reports no cache writes, so the uncached input is the parity measure.
+
+| Mechanism                                          | 12: read share | 12: events uncached | 200: read share | 200: events uncached |
+| -------------------------------------------------- | -------------- | ------------------- | --------------- | -------------------- |
+| continue forward (the reference)                   | 93.7%          | 4,272               | 80.8%           | 43,783               |
+| agy rewind                                         | 93.6%          | 4,272               | 80.5%           | 43,778               |
+| agy in-process fork, prefix normalization (rule 4) | 93.6%          | 4,272               | 80.5%           | 43,778               |
+
+- **agy rewind is at parity on Claude too,** to within 6 tokens.
+- **At 200 entries every mechanism's first event leaves the journal
+  uncached** (event0 of the reference: 12,781 read, 42,522 uncached); from
+  the first feed on, each request reads the whole prefix. agy sends
+  Gemini-shaped requests with no cache hints; Cloud Code places Claude's
+  breakpoints itself, and its first request of a conversation does not cache
+  the journal it carries. That is the server's policy, the same for the
+  reference, and paid once per baseline.
+
+**agy's in-process fork: the ~400 uncached tokens per event found and fixed.**
+A `ForkConversation` fork's request carries one more user turn than its
+parent's, right before the event's question: a `<SYSTEM_MESSAGE>` holding a
+`<fork_notice>` that the conversation was branched and its artifact directory
+moved (1,163 characters, about 300 tokens). Continuing forward and rewinding
+never send it (the request bodies of part 4's runs, compared block by block;
+every other block of the fork's request equals the baseline's). Prefix
+normalization (`crates/llm-api-proxy/src/manager_prefix_norm_poc.rs`, rule 4)
+now drops that turn: a Manager fork answers one question and makes no
+artifacts.
+
+With the rule, agy's Gemini model (its default), on the agy account and
+journal of part 4, three runs each:
+
+| Mechanism                                        | 12 entries: uncached per run | 12: read share | 200 entries: uncached per run | 200: read share |
+| ------------------------------------------------ | ---------------------------- | -------------- | ----------------------------- | --------------- |
+| continue forward (part 4)                        | 8,600                        | 82%            | 8,915                         | 94.6%           |
+| agy rewind (part 4)                              | 9,070                        | 80%            | 8,928                         | 94.0%           |
+| agy in-process fork + normalization, part 4      | 10,390                       | 78%            | 10,488                        | 93.0%           |
+| agy in-process fork + normalization, with rule 4 | 8,863                        | 81%            | 8,818                         | 94.1%           |
+
+The fork no longer sends the notice (no captured request carries it), and it
+is at parity at both sizes: 380 fewer uncached tokens per event, within the
+spread of the reference and rewind. On Claude (table above) it equals rewind
+to the token.
+
+**Codex: blocked on the hub's account handling.** `AH_CODEX_DISABLE_WEBSOCKETS=1`
+on a held login now runs Codex on the HTTP-only provider bound to the
+placeholder login (26e8ee36d3). The test proxy now keeps an HTTP/1.1 exchange
+that the agent closes after the SSE terminal event (1dd0b78c68). The request
+log is still not complete for Codex. On `ah`'s HTTP-only provider Codex speaks
+HTTP/2 to the local proxy, and in a check run (2026-11-15, 11 calls) not one
+`/backend-api/codex/responses` exchange was recorded, while all of Codex's
+other requests were. The proxy's log shows the HTTP/2 stream failing at its
+final END_STREAM frame ("send final h2 response data"). That failure is
+tolerated only once the SSE terminal event has been seen, so the terminal was
+not detected. The likely cause, not yet confirmed, is a compressed response
+body, which the terminal detector scans as raw bytes. A run with
+`--plaintext-artifacts` would show it. Pinning is still impossible. The hub's fleet
+view lists no Codex account, yet it serves Codex from three ChatGPT logins,
+so `--account` has no name to take. Q119 (a continuation lands on the account
+that served its conversation) does not hold on the hub either. In a
+continue-forward smoke run every launch, resumes included, went to the next
+of the three logins in turn (the held placeholders' account ids, compared by
+hash). Those logins seem to share a prompt cache (event0 on another login
+than the baseline still read 13,312 of 13,708 tokens), but not reliably
+(event3 read nothing new). A measurement on rotating accounts is not one on a
+pinned account, so the Codex rows wait for the hub. Its Codex accounts must
+appear in the fleet view under names `--account` takes, and its proxy must
+carry Q119 for Codex (e57f19619e).
+
+**OpenCode: blocked on the hub.** Each of the fleet's three OpenCode accounts
+is refused at launch with `remote_proxy_unsupported_credential` ("has no
+credential the proxy can present"), the symptom of
+issues/2026-11-14-the-hub-refuses-every-opencode-vault-account-as-an-unsupported-credential.org,
+which is resolved on `agents`. The hub runs a build without that fix. The host
+has no OpenCode login of its own.
+
+**goose: not measured.** issues/2026-11-14-ah-goose-acp-opens-an-interactive-claude-code.org
+is still open, and the host has no provider login goose can use.
+
+**Per-agent summary (`FM-AREQ35`), for the operator.**
+
+| Agent           | Mechanism at parity with continuing forward                      | Gap and cause                                                                         |
+| --------------- | ---------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| Claude Code     | native fork; proxy-fed baseline (official); session-file seeding | fresh spawn (structural, part 4)                                                      |
+| claude-code-acp | native fork (`session/fork`); proxy-fed baseline                 | none; user-level MCP servers must be off (`strictMcpConfig`)                          |
+| agy (Gemini)    | rewind; in-process fork with prefix normalization (rule 4)       | none since rule 4 (the fork notice, ~300 tokens per event)                            |
+| agy (Claude)    | rewind; in-process fork with prefix normalization                | first event uncached at 200 entries, in every mechanism: Cloud Code's cache placement |
+| Codex           | not measurable                                                   | hub: Codex accounts cannot be named, and Q119 does not hold                           |
+| OpenCode        | not measurable                                                   | hub refuses every OpenCode account (fix on `agents`, not on the hub)                  |
+| goose           | not measured                                                     | goose ACP issue open; no provider login                                               |
+
 ## Comparison with OpenClaw
 
 The OpenClaw project pioneered the idea of AI agents maintaining persistent knowledge through markdown files (`CLAUDE.md`, memory banks). The Manager Agent takes this further:

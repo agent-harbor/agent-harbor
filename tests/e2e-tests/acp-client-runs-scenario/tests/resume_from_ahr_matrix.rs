@@ -1907,12 +1907,30 @@ fn native_resume_gap(
     kind: &str,
     detail: &str,
 ) -> Result<()> {
-    let _ = writeln!(report, "gap={kind}\ngap_detail={detail}");
-    tracing::warn!(?software, kind, detail, "native resume history matrix gap");
-    anyhow::bail!("GAP {software:?} {kind}: {detail}")
+    Err(native_resume_gap_error(report, software, kind, detail))
 }
 
-async fn native_resume_history_cell(software: AgentSoftware, report: &mut String) -> Result<()> {
+/// The error of a reported gap, recorded in the cell's report.
+fn native_resume_gap_error(
+    report: &mut String,
+    software: AgentSoftware,
+    kind: &str,
+    detail: &str,
+) -> anyhow::Error {
+    let _ = writeln!(report, "gap={kind}\ngap_detail={detail}");
+    tracing::warn!(?software, kind, detail, "native resume history matrix gap");
+    anyhow::anyhow!("GAP {software:?} {kind}: {detail}")
+}
+
+/// The dev shell's binary of `software`, probed with its NativeCli entry's
+/// declared probe, and the entry the registry selects from that probe exactly
+/// as admission does: the step every cell of the native resume history
+/// matrix starts with. A pair without a probe plan, a failed probe and a
+/// version no tested range holds are reported gaps (`Err`).
+async fn select_dev_shell_entry(
+    software: AgentSoftware,
+    report: &mut String,
+) -> Result<(ah_recovery_capability::Selection<'static>, PathBuf)> {
     use ah_recovery_capability::Backend;
 
     let registry = ah_recovery_capability::registry();
@@ -1926,21 +1944,15 @@ async fn native_resume_history_cell(software: AgentSoftware, report: &mut String
             entry.dangling_tool_calls.behavior,
         );
     }
-    let refusal_kind = |refusal: &ah_recovery_capability::Refusal| {
-        serde_json::to_value(refusal)
-            .ok()
-            .and_then(|value| value.get("refusal").and_then(|tag| tag.as_str().map(str::to_string)))
-            .unwrap_or_else(|| "refusal".to_string())
-    };
     let spec = match registry.probe_plan(software, Backend::NativeCli) {
         Ok(spec) => spec.clone(),
         Err(refusal) => {
-            return native_resume_gap(
+            return Err(native_resume_gap_error(
                 report,
                 software,
                 &refusal_kind(&refusal),
                 &refusal.to_string(),
-            );
+            ));
         }
     };
     // The dev shell's binary: no user-preferred directory under HOME and no
@@ -1958,12 +1970,12 @@ async fn native_resume_history_cell(software: AgentSoftware, report: &mut String
     let selection = match registry.select_software(software, Backend::NativeCli, &probe) {
         Ok(selection) => selection,
         Err(refusal) => {
-            return native_resume_gap(
+            return Err(native_resume_gap_error(
                 report,
                 software,
                 &refusal_kind(&refusal),
                 &refusal.to_string(),
-            );
+            ));
         }
     };
     let executable = ah_agents::binary_resolver::resolve_launch_executable(
@@ -1981,6 +1993,48 @@ async fn native_resume_history_cell(software: AgentSoftware, report: &mut String
         executable.display(),
         selection.executable_digest
     );
+    Ok((selection, executable))
+}
+
+/// The wire tag of a registry refusal (`version_outside_range`).
+fn refusal_kind(refusal: &ah_recovery_capability::Refusal) -> String {
+    serde_json::to_value(refusal)
+        .ok()
+        .and_then(|value| value.get("refusal").and_then(|tag| tag.as_str().map(str::to_string)))
+        .unwrap_or_else(|| "refusal".to_string())
+}
+
+/// SS-7: only an entry that is `Supported` and names this matrix as its
+/// evidence test promises supervision; every other entry's cell is reported
+/// as not supported and cannot pass, whatever its resume showed. The entry
+/// is the one the probe selected, and the evidence it is promoted on is the
+/// cell's resume, recorded in its log.
+fn require_supported_by_matrix(
+    report: &mut String,
+    software: AgentSoftware,
+    selection: &ah_recovery_capability::Selection<'_>,
+    shown: &str,
+) -> Result<()> {
+    match &selection.capability.disposition {
+        ah_recovery_capability::TestDisposition::Supported { evidence_test }
+            if evidence_test == NATIVE_RESUME_HISTORY_MATRIX =>
+        {
+            Ok(())
+        }
+        disposition => native_resume_gap(
+            report,
+            software,
+            "not_supported",
+            &format!(
+                "{shown}, but the entry's disposition is {disposition:?}, not Supported by \
+                 {NATIVE_RESUME_HISTORY_MATRIX}"
+            ),
+        ),
+    }
+}
+
+async fn native_resume_history_cell(software: AgentSoftware, report: &mut String) -> Result<()> {
+    let (selection, executable) = select_dev_shell_entry(software, report).await?;
     let launch = acp_client_runs_scenario::version_matrix::ResolvedAgentLaunch::native(executable);
     let version = Some(selection.version.to_string());
     let resumed = match software {
@@ -2029,27 +2083,345 @@ async fn native_resume_history_cell(software: AgentSoftware, report: &mut String
         &resumed.import.native_session_id,
     )?;
     let _ = writeln!(report, "resume=delivered the recorded history");
-    // SS-7: only an entry that is `Supported` and names its evidence test
-    // promises supervision; every other entry's cell is reported as not
-    // supported and cannot pass, whatever its resume showed. The entry is the
-    // one the probe selected, and the evidence it is promoted on is this
-    // cell's resume, recorded above.
-    match &selection.capability.disposition {
-        ah_recovery_capability::TestDisposition::Supported { evidence_test }
-            if evidence_test == NATIVE_RESUME_HISTORY_MATRIX =>
-        {
-            Ok(())
+    require_supported_by_matrix(
+        report,
+        software,
+        &selection,
+        "the real resume delivered the recorded history",
+    )
+}
+
+// ---------------------------------------------------------------------------
+// The native-id cells: an agent's own session, resumed by its recorded id
+// ---------------------------------------------------------------------------
+
+/// One native-id cell of `test_session_supervision_native_resume_history_matrix`
+/// (`acp_client_runs_scenario::resume_cells::CellKind::NativeId`): an agent
+/// Agent Harbor writes no session for (no AHR import), whose CLI resumes its
+/// own session by the native id it recorded
+/// (`ah_recovery_capability::Registry::native_id_resume_software`; Copilot
+/// and Cursor are native-id resume only, `specs/Agent-Session-Supervision.md`
+/// SS-9).
+///
+/// The cell probes the dev shell's binary and selects its entry as
+/// admission does, has the real agent create two sessions against the mocked
+/// LLM (the recorded one, then a newer decoy), discovers the recorded one's
+/// id in the agent's own store, resumes exactly that id with the registry's
+/// recipe, and requires the first resumed request to carry the recorded
+/// session's marker and not the decoy's. It proves native-id resume of a
+/// session the agent created, not AHR history. An agent this matrix has no
+/// native-id arm for, and an entry not `Supported` by this test, fail the
+/// cell as reported gaps.
+async fn run_native_id_resume_cell(software: AgentSoftware) -> Result<()> {
+    init();
+    let log_path = resume_test_log_path(&format!("native-id-resume-{}", software.cli_arg()));
+    let mut report = String::from("cell_kind=native_id\n");
+    let outcome = Box::pin(native_id_resume_cell(software, &mut report)).await;
+    let verdict = match &outcome {
+        Ok(()) => "PASS".to_string(),
+        Err(error) => format!("FAIL {error:#}"),
+    };
+    let _ = writeln!(report, "result={verdict}");
+    std::fs::write(&log_path, &report).with_context(|| format!("write {}", log_path.display()))?;
+    outcome.with_context(|| {
+        format!(
+            "native-id resume cell {software:?}; {}",
+            resume_test_log_hint(&log_path)
+        )
+    })
+}
+
+async fn native_id_resume_cell(software: AgentSoftware, report: &mut String) -> Result<()> {
+    let (selection, executable) = select_dev_shell_entry(software, report).await?;
+    let resumed = match software {
+        AgentSoftware::Copilot => Box::pin(copilot_native_id_resume(&executable, report)).await?,
+        // Measured on cursor-agent 2026.09.28 (2026-11-15): the mocked
+        // endpoint (`llm-api-proxy`'s `cursor_proto`, reached through
+        // cursor-agent's `--endpoint`/`--agent-endpoint` flags) answers a turn
+        // but serves no conversation state, so Cursor records the chat as
+        // `"hasConversation": false` in `chats/<md5>/<id>/meta.json`, and the
+        // resumed run's request carries only its new prompt. `--resume <id>`
+        // keeps the id, but no prior turn can be shown to reach the resumed
+        // request.
+        AgentSoftware::CursorCli => {
+            return native_resume_gap(
+                report,
+                AgentSoftware::CursorCli,
+                "mock_serves_no_conversation_state",
+                "the mocked Cursor endpoint (cursor_proto) answers a turn but serves no \
+                 conversation checkpoint, so cursor-agent stores no conversation to resume \
+                 (meta.json hasConversation=false) and the resumed request carries only the new \
+                 prompt; the prior turn cannot reach it",
+            );
         }
-        disposition => native_resume_gap(
-            report,
-            software,
-            "not_supported",
-            &format!(
-                "the real resume delivered the recorded history, but the entry's disposition is \
-                 {disposition:?}, not Supported by {NATIVE_RESUME_HISTORY_MATRIX}"
-            ),
-        ),
+        other => {
+            return native_resume_gap(
+                report,
+                other,
+                "no_native_id_arm",
+                "this matrix has no arm that creates a session with this agent against the \
+                 mocked LLM and resumes it by its recorded id",
+            );
+        }
+    };
+    let _ = writeln!(
+        report,
+        "native_id={}\nargv={:?}",
+        resumed.native_id, resumed.argv
+    );
+    assert_resumes_exact_id(
+        software,
+        &resumed.argv.iter().map(std::ffi::OsString::from).collect::<Vec<_>>(),
+        &resumed.native_id,
+    )?;
+    let _ = writeln!(
+        report,
+        "resume=the first resumed request carried the recorded session's turn, not the decoy's"
+    );
+    require_supported_by_matrix(
+        report,
+        software,
+        &selection,
+        "the real resume of the recorded id carried the prior turn",
+    )
+}
+
+/// What a native-id arm resumed.
+struct NativeIdResume {
+    /// The id the agent recorded for the session it created.
+    native_id: String,
+    /// The resume argv (after the program).
+    argv: Vec<String>,
+}
+
+/// Every request payload the mocked LLM logged at `log_path`, serialized.
+fn logged_request_payloads(log_path: &Path) -> Vec<String> {
+    let Ok(content) = std::fs::read_to_string(log_path) else {
+        return Vec::new();
+    };
+    serde_json::Deserializer::from_str(&content)
+        .into_iter::<serde_json::Value>()
+        .flatten()
+        .filter(|value| value.get("type").and_then(serde_json::Value::as_str) == Some("request"))
+        .filter_map(|value| {
+            value
+                .get("request")
+                .or_else(|| value.get("payload"))
+                .or_else(|| value.get("body"))
+                .and_then(|payload| serde_json::to_string(payload).ok())
+        })
+        .collect()
+}
+
+/// The entries of `dir` (names), empty when it does not exist.
+fn dir_entries(dir: &Path) -> std::collections::BTreeSet<String> {
+    std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The marker the recorded Copilot session's first turn carries.
+const COPILOT_RECORDED_MARKER: &str = "NATIVE-ID-RECORDED-7f3c2a";
+/// The marker of the decoy session created after it.
+const COPILOT_DECOY_MARKER: &str = "NATIVE-ID-DECOY-91be04";
+/// The model the mocked endpoint serves Copilot (its BYOK provider).
+const COPILOT_MOCK_MODEL: &str = "gpt-4o";
+
+/// Copilot CLI's environment against the mocked LLM: its isolated home
+/// (Copilot keeps sessions under `$HOME/.copilot/session-state/<id>/`, the
+/// registry's native store), BYOK on the OpenAI chat wire at `base_url`, no
+/// GitHub token, no update check.
+fn copilot_mock_env(cmd: &mut tokio::process::Command, home: &Path, base_url: &str) {
+    cmd.env("HOME", home)
+        .env("USERPROFILE", home)
+        .env_remove("COPILOT_HOME")
+        .env_remove("GITHUB_TOKEN")
+        .env("COPILOT_PROVIDER_BASE_URL", base_url)
+        .env("COPILOT_PROVIDER_TYPE", "openai")
+        .env("COPILOT_PROVIDER_API_KEY", MOCK_LLM_KEY)
+        .kill_on_drop(true)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+}
+
+/// Run one Copilot launch to its exit within `budget`, failing on a non-zero
+/// exit with its output.
+async fn run_copilot_to_exit(
+    mut cmd: tokio::process::Command,
+    what: &str,
+    budget: Duration,
+    report: &mut String,
+) -> Result<()> {
+    let output = tokio::time::timeout(budget, cmd.output())
+        .await
+        .with_context(|| format!("copilot ({what}) did not exit within {budget:?}"))?
+        .with_context(|| format!("spawn copilot ({what})"))?;
+    let _ = writeln!(
+        report,
+        "copilot_{what}_status={}\ncopilot_{what}_stdout={}\ncopilot_{what}_stderr={}",
+        output.status,
+        bounded_output_excerpt(&String::from_utf8_lossy(&output.stdout)),
+        bounded_output_excerpt(&String::from_utf8_lossy(&output.stderr)),
+    );
+    anyhow::ensure!(
+        output.status.success(),
+        "copilot ({what}) exited {}",
+        output.status
+    );
+    Ok(())
+}
+
+/// The Copilot native-id arm. Copilot creates the recorded session, then a
+/// newer decoy, each a one-turn `-p` run against the mocked LLM; the id of
+/// the recorded one is read from Copilot's own store
+/// (`$HOME/.copilot/session-state/`, the registry's identity discovery), and
+/// it is resumed with the registry's recipe plus Copilot's one-turn `-p` and
+/// the mocked endpoint. Copilot's chat-completions requests are stateless,
+/// so the first resumed request carries the resumed session's prior turn.
+async fn copilot_native_id_resume(
+    executable: &Path,
+    report: &mut String,
+) -> Result<NativeIdResume> {
+    let started = Instant::now();
+    let dir = tempfile::tempdir()?;
+    let home = dir.path().join("home");
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(&home)?;
+    std::fs::create_dir_all(&project)?;
+    init_git_repo(&project)?;
+    let project = dunce::canonicalize(&project).unwrap_or(project);
+    let scenario = resume_scenarios_dir().join("copilot_native_id_resume.yaml");
+    anyhow::ensure!(
+        scenario.exists(),
+        "scenario {} is missing",
+        scenario.display()
+    );
+    let store = home.join(".copilot").join("session-state");
+
+    let mut orchestrator = TestOrchestrator::new()
+        .with_working_dir(dir.path())
+        .with_spawn_timeout(Duration::from_secs(30))
+        .with_health_check_timeout(Duration::from_secs(10));
+    let outcome = async {
+        // One mocked endpoint per launch, each with its own request log, so
+        // the resumed launch's first request is unambiguous.
+        let mut ids = Vec::new();
+        for (marker, phase) in [
+            (COPILOT_RECORDED_MARKER, "recorded"),
+            (COPILOT_DECOY_MARKER, "decoy"),
+        ] {
+            let log = dir.path().join(format!("requests-{phase}.jsonl"));
+            let proxy = orchestrator
+                .spawn_proxy_for_agent_with_options(
+                    &scenario,
+                    0,
+                    AgentType::Copilot,
+                    None,
+                    Some(&log),
+                )
+                .await?;
+            let base_url = format!("http://127.0.0.1:{}/v1", proxy.port());
+            let before = dir_entries(&store);
+            let mut cmd = tokio::process::Command::new(executable);
+            cmd.arg("--no-auto-update")
+                .arg("--model")
+                .arg(COPILOT_MOCK_MODEL)
+                .arg("--allow-all-tools")
+                .arg("-p")
+                .arg(format!("{marker}: reply with one short sentence."));
+            copilot_mock_env(&mut cmd, &home, &base_url);
+            ah_core::child_working_dir::set_tokio_child_working_dir(&mut cmd, &project);
+            let budget =
+                remaining_resume_phase_budget(started, "Copilot")?.min(Duration::from_secs(120));
+            let ran = run_copilot_to_exit(cmd, phase, budget, report).await;
+            let _ = proxy.kill().await;
+            ran?;
+            anyhow::ensure!(
+                logged_request_payloads(&log).iter().any(|request| request.contains(marker)),
+                "the {phase} session's turn never reached the mocked LLM"
+            );
+            let created: Vec<String> = dir_entries(&store).difference(&before).cloned().collect();
+            anyhow::ensure!(
+                created.len() == 1,
+                "the {phase} launch created {created:?} in {}, not exactly one session",
+                store.display()
+            );
+            ids.push(created[0].clone());
+        }
+        let recorded_id = ids[0].clone();
+        let _ = writeln!(report, "recorded_id={recorded_id}\ndecoy_id={}", ids[1]);
+
+        let log = dir.path().join("requests-resume.jsonl");
+        let proxy = orchestrator
+            .spawn_proxy_for_agent_with_options(&scenario, 0, AgentType::Copilot, None, Some(&log))
+            .await?;
+        let base_url = format!("http://127.0.0.1:{}/v1", proxy.port());
+        // The registry's recipe (model, approval bypass, the recorded id, the
+        // credential reference), then Copilot's one-turn `-p` and the mocked
+        // endpoint.
+        let rendered = registry_resume_launch(
+            AgentSoftware::Copilot,
+            &recorded_id,
+            &project,
+            &acp_client_runs_scenario::resume_cells::ResumeSettings {
+                model: Some(COPILOT_MOCK_MODEL.to_string()),
+                approval: Some(ah_recovery_capability::PolicySetting::Bypass),
+                ..Default::default()
+            },
+        )?;
+        let mut cmd = tokio::process::Command::new(executable);
+        cmd.arg("--no-auto-update");
+        apply_rendered_launch(&mut cmd, &rendered);
+        cmd.arg("-p").arg(RESUME_PROMPT);
+        copilot_mock_env(&mut cmd, &home, &base_url);
+        ah_core::child_working_dir::set_tokio_child_working_dir(&mut cmd, &project);
+        let argv =
+            assert_resumes_exact_id(AgentSoftware::Copilot, &command_argv(&cmd), &recorded_id)?;
+        let budget =
+            remaining_resume_phase_budget(started, "Copilot")?.min(Duration::from_secs(120));
+        let ran = run_copilot_to_exit(cmd, "resumed", budget, report).await;
+        let _ = proxy.kill().await;
+        ran?;
+        let requests = logged_request_payloads(&log);
+        // The first request of the resumed turn: the first that carries its
+        // prompt.
+        let first =
+            requests
+                .iter()
+                .find(|request| request.contains(RESUME_PROMPT))
+                .with_context(|| {
+                    format!(
+                        "no resumed request reached the mocked LLM ({} logged)",
+                        requests.len()
+                    )
+                })?;
+        let _ = writeln!(report, "resumed_requests={}", requests.len());
+        anyhow::ensure!(
+            first.contains(COPILOT_RECORDED_MARKER),
+            "the first resumed request does not carry the recorded session's turn"
+        );
+        anyhow::ensure!(
+            !first.contains(COPILOT_DECOY_MARKER),
+            "the first resumed request carries the decoy session's turn"
+        );
+        anyhow::ensure!(
+            first.contains("\"role\":\"assistant\"") && first.contains("\"role\":\"user\""),
+            "the first resumed request has no prior conversation"
+        );
+        Ok(NativeIdResume {
+            native_id: recorded_id,
+            argv,
+        })
     }
+    .await;
+    orchestrator.cleanup().await?;
+    outcome
 }
 
 /// The verification entry this matrix is, and the evidence test a

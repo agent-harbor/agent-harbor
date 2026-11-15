@@ -7430,9 +7430,6 @@ pub enum SessionEvent {
     /// Objective: the proxy absorbed a 429/529 throttle transparently
     /// (Prevented-Halts source).
     ProxyRateLimitAbsorbed(SessionProxyRateLimitAbsorbedEvent),
-    /// Spend circuit-breaker: a limit reached its soft threshold for the first
-    /// time in its window (`specs/Spend-Circuit-Breakers.md` §"Boundary 1").
-    SpendWarning(SessionSpendWarningEvent),
     /// Objective: the loop driver respawned a fresh dispatcher to continue a
     /// campaign (Prevented-Halts source).
     DispatcherRestarted(SessionDispatcherRestartedEvent),
@@ -7564,6 +7561,13 @@ pub enum SessionEvent {
     /// SSZ union index is unchanged; a reader that does not know it drops it
     /// and keeps the commit.
     SessionGitCommitMessageDigest(SessionGitCommitMessageDigestEvent),
+    /// Spend circuit-breaker: a limit reached its soft threshold for the first
+    /// time in its window (`specs/Spend-Circuit-Breakers.md` §"Boundary 1").
+    /// Appended last so every earlier SSZ union index is unchanged: it was
+    /// first declared between `ProxyRateLimitAbsorbed` and
+    /// `DispatcherRestarted`, which moved the selector of every variant from
+    /// `DispatcherRestarted` on by one against the fleet's pin.
+    SpendWarning(SessionSpendWarningEvent),
 }
 
 /// See [`SessionEvent::LlmUsageTiming`].

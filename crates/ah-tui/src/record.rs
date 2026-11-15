@@ -4588,14 +4588,18 @@ fn build_live_switchable_session(
         theme.clone(),
     );
     activity.set_show_task_entry(false);
-    Box::new(SwitchableSession::for_live_recording(
+    let mut session = Box::new(SwitchableSession::for_live_recording(
         native,
         activity,
         live_config,
         settings.clone(),
         theme.clone(),
         agent_display_name,
-    ))
+    ));
+    // Name the leader the way this terminal lets the operator type it
+    // (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ2).
+    session.set_leader_form(crate::live_keys::LeaderForm::detect());
+    session
 }
 
 /// Render the live viewer's active view: the agent's terminal (its row metadata
@@ -17388,11 +17392,11 @@ mod esc_action_tests {
             inbox: false,
             recorded_changes: true,
         };
-        let close = palette_entries(&keymap, available)
+        let close = palette_entries(&keymap, available, crate::live_keys::LeaderForm::Plain)
             .into_iter()
             .find(|e| e.operation == KeyboardOperation::CloseSessionToDashboard)
             .expect("the palette lists close session");
-        assert_eq!(close.keys, "Ctrl+^ F10");
+        assert_eq!(close.keys, "Ctrl+6 F10");
     }
 }
 

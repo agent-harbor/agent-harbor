@@ -1,0 +1,50 @@
+#+TITLE: The passthrough recorder sometimes spans a fork of the recorded launcher as a command
+
+* Issue
+  :PROPERTIES:
+  :status: filed
+  :recorded: 2026-11-15
+  :observed_in: agent-harbor @ f5bbdf2f1 (status-bar, with the M10 leader-key working tree; the recorder's command-trace path is the same as on f5bbdf2f1)
+  :area: crates/ah-tui/src/record/passthrough_otel_tests.rs (passthrough_recorder_spans_the_commands_of_the_agent_its_command_launches), the passthrough recorder's command spans (execute_with_passthrough_api)
+  :END:
+
+* Observed
+
+  =record::passthrough_otel_tests::passthrough_recorder_spans_the_commands_of_the_agent_its_command_launches=
+  failed twice on nixos-ci-bare-003 on 2026-11-15 (load average about 60):
+  once in a full =just test-rust-package ah-tui= run and once run alone right
+  after it. It then passed three times alone on the same tree and four times
+  on f5bbdf2f1. Each failure had one extra =ah.command_exec= span:
+
+  #+begin_example
+  assertion `left == right` failed: only the agent's shell is a command
+    left: [(Some(2557808), Some(2557798)), (Some(3999999), Some(3999997))]
+   right: [(Some(3999999), Some(3999997))]
+  #+end_example
+
+  The extra span's parent, 2557798, is the recorded launcher the test
+  starts (its =launcher= log record). The span's executable is the launcher's
+  own =bash= (=/nix/store/...-bash-interactive-5.3p9/bin/bash=) with the
+  launcher's =-c= script. So it is a child the launcher forked while it ran
+  =printf ... && mv ...; read _ < fifo=, reported by the real command-trace
+  shim. The test only sends synthetic frames for pids 3999997 and 3999999.
+
+* Expected
+
+  Not yet investigated. The test, and 06e0339e75 ("snapshot and span the
+  agent's commands, not its launcher"), say that only the commands of the
+  agent the launcher executes are spans, never the launcher's own children.
+  The open question is whether the recorder should drop this fork, as
+  launcher activity before the agent mark arrives, or whether the test's
+  launcher script should not fork.
+
+* Evidence
+
+  - The failing run's test log, under
+    =.result/otel-tests/passthrough-recorder-launched-agent-commands-2557604-*.log=:
+    the =launcher= record and the =spans= record.
+
+* Related
+
+  - milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org (M10
+    review, where it was seen; M10 does not touch this path)

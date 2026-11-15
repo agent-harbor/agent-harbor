@@ -125,6 +125,60 @@ fn spec_router_dispatches_every_documented_action() {
     }
 }
 
+/// `/spec bootstrap-index` routes to the loop that runs the native generator,
+/// forwards only `--workspace` and `--output` (no campaign flags, no domain),
+/// and that loop, run with `AH_BIN` naming the compiled `ah`, writes the
+/// Workspace Index and standing state the native command writes
+/// (`specs/Spec-Index-Agent.md` § "ah spec bootstrap-index").
+#[test]
+fn spec_router_runs_the_native_bootstrap_index() {
+    if !workflows_available("spec_router_runs_the_native_bootstrap_index") {
+        return;
+    }
+    let (stdout, stderr, ok) = run_workflow(
+        "spec",
+        &[
+            "bootstrap-index",
+            "--workspace=some ws",
+            "--output=out/index.md",
+        ],
+    );
+    assert!(ok, "`spec bootstrap-index` failed: {stderr}");
+    let line = directive(&stdout);
+    assert_eq!(
+        line,
+        "ah-lib/dist/loops/subcommands/spec-bootstrap-index.js \"--workspace=some ws\" --output=out/index.md",
+        "{stdout}"
+    );
+
+    let workspace = tempfile::tempdir().expect("workspace");
+    let home = tempfile::tempdir().expect("home");
+    std::fs::create_dir(workspace.path().join(".git")).expect("mark the repository");
+    std::fs::create_dir(workspace.path().join("specs")).expect("specs dir");
+    std::fs::write(workspace.path().join("specs/One.md"), "# One\n\nFirst.\n").expect("spec");
+    let workspace_flag = format!("--workspace={}", workspace.path().display());
+    let (stdout, stderr, ok) = run_node(
+        &loop_script("subcommands/spec-bootstrap-index.js"),
+        &[&workspace_flag],
+        &[
+            ("AH_BIN", &ah_bin()),
+            ("AH_HOME", home.path()),
+            ("HOME", home.path()),
+            ("XDG_CONFIG_HOME", &home.path().join("xdg")),
+            ("AH_LOG_FILE", &home.path().join("ah.log")),
+        ],
+    );
+    assert!(ok, "the bootstrap-index loop failed: {stdout}{stderr}");
+    assert!(stdout.contains("Workspace Index created: "), "{stdout}");
+    let index = std::fs::read_to_string(workspace.path().join(".ah/workspace-index.md"))
+        .expect("the loop wrote the index");
+    assert!(
+        index.contains("- [`specs/One.md`](../specs/One.md) — **One** — First.\n"),
+        "{index}"
+    );
+    assert!(workspace.path().join(".ah/manager-journal/standing-state.org").is_file());
+}
+
 /// M26: all three refinement domains reach ONE engine.
 ///
 /// The assertion is deliberately that the scripts are the SAME strings the spec

@@ -15,7 +15,7 @@
 //! mid-word. Native live recorder of a Claude Code session:
 //!
 //! ```text
-//!   ⛨ 0 halts prevented • ◳ 5 changes recorded · 412 MB      34% ctx  Ctrl+^ to execute AH commands
+//!   ⛨ 0 halts prevented • ◳ 5 changes recorded · 412 MB      34% ctx  Ctrl+6 to execute AH commands
 //! ```
 //!
 //! View-specific overlays that replace the row (the native exit-confirmation
@@ -1148,9 +1148,9 @@ mod tests {
     use ratatui::backend::TestBackend;
 
     const MIB: u64 = 1024 * 1024;
-    const CAPTION: &str = "Ctrl+^ to execute AH commands";
-    const CAPTION_SHORT: &str = "Ctrl+^ AH commands";
-    const CAPTION_KEY: &str = "Ctrl+^";
+    const CAPTION: &str = "Ctrl+6 to execute AH commands";
+    const CAPTION_SHORT: &str = "Ctrl+6 AH commands";
+    const CAPTION_KEY: &str = "Ctrl+6";
     const SWITCH: &str = "F4 Switch to AH TUI";
     const SWITCH_SHORT: &str = "AH TUI";
 

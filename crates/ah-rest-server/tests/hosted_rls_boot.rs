@@ -5384,8 +5384,10 @@ async fn aborted_hosted_rls_fixture_does_not_poison_the_shared_crypto_executor()
 
 /// The public badge on the real-hosted plane (`specs/Public-Telemetry-Badges.md`
 /// badge milestone M4, hosted serving; `specs/Hosted-Tenant-Isolation.md`
-/// class B): `GET /api/v1/users/{handle}/telemetry-badge.json` through the
-/// real hosted boot, its front door and routes, with no credential. The
+/// class B): `GET /api/v1/users/{handle}/telemetry-badge.json`, and
+/// `GET /badges/users/{handle}/telemetry.svg` fetched as an image (the GitHub
+/// image proxy's request), through the real hosted boot, its front door and
+/// routes, with no credential. The
 /// handle, settings, ledger and materialized rollup are read and written on
 /// the badge service pool; alice's sessions are listed per organization —
 /// those `user_memberships` (the platform's resolver) names and those her
@@ -5393,8 +5395,9 @@ async fn aborted_hosted_rls_fixture_does_not_poison_the_shared_crypto_executor()
 /// where their durable events are read too. Alice's session in organization
 /// A counts (tokens and its commit, which the materialization writes into
 /// her ledger under A); her session in organization B, which she hides,
-/// does not; bob's session in A is not hers. The public body names no
-/// organization, fingerprint or commit.
+/// does not; bob's session in A is not hers. Neither public body names an
+/// organization, fingerprint or commit, and an unknown handle is `404` on
+/// both routes.
 #[tokio::test]
 async fn hosted_public_badge_reads_sessions_per_org_through_the_badge_service_pool() {
     use ah_badge_attribution::{CommitStats, RepoFingerprints, commit_events};
@@ -5629,10 +5632,34 @@ async fn hosted_public_badge_reads_sessions_per_org_through_the_badge_service_po
         .expect("unknown badge")
         .status()
         .as_u16();
+    // The SVG badge, fetched the way the GitHub image proxy or a browser
+    // `<img>` fetches it: no credential and an image `Accept`, so the front
+    // door sees no session and no navigation.
+    let svg_get = |handle: &'static str| {
+        reqwest::Client::new()
+            .get(format!("{base_url}/badges/users/{handle}/telemetry.svg"))
+            .header(
+                reqwest::header::ACCEPT,
+                "image/avif,image/webp,image/svg+xml,image/*;q=0.8",
+            )
+            .send()
+    };
+    let svg_response = svg_get("alice").await.expect("public svg badge");
+    let svg_status = svg_response.status().as_u16();
+    let svg_type = svg_response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    let svg = svg_response.text().await.expect("svg body");
+    let svg_unknown = svg_get("nobody").await.expect("unknown svg badge").status().as_u16();
     let commits = BadgeLedgerStore::new(&badge_pool).commits("alice").await.expect("ledger");
     log.record(format!(
-        "status={status} body={body} unknown={unknown} commits={commits:?}"
+        "status={status} body={body} unknown={unknown} svg_status={svg_status} \
+         svg_type={svg_type} svg_unknown={svg_unknown} commits={commits:?}"
     ));
+    log.record(format!("svg={svg}"));
     // The serving task owns the server; wait for its abort so its pools are
     // closed before the fixture is released.
     serve.abort();
@@ -5660,6 +5687,14 @@ async fn hosted_public_badge_reads_sessions_per_org_through_the_badge_service_po
             !body.contains(private.as_str()),
             "{private} in the public badge"
         );
+        assert!(
+            !svg.contains(private.as_str()),
+            "{private} in the public SVG badge"
+        );
     }
     assert_eq!(unknown, 404);
+    assert_eq!(svg_status, 200, "{svg}");
+    assert!(svg_type.starts_with("image/svg+xml"), "{svg_type}");
+    assert!(svg.starts_with("<svg"), "{svg}");
+    assert_eq!(svg_unknown, 404);
 }

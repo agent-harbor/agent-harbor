@@ -61,6 +61,21 @@ repos:
         fail_fast: true
         stages: [pre-push]
 
+      # A branch registered with the landing queue lands through the queue,
+      # which is the only writer of `agents` once the repository's landing
+      # mode is `queue`: this refuses a push to `agents` from such a branch,
+      # and a push that rewrites it (rule R1). It reads the workspace record
+      # store (.repro/records) and lets the push through when there is none.
+      # metacraft-dev-guidelines policies/agents-landing-queue.md §1, §2.
+      - id: landing-queue-check
+        name: a registered branch lands through the landing queue
+        entry: python3 scripts/land_queue.py pre-push-check
+        language: system
+        always_run: true
+        pass_filenames: false
+        fail_fast: true
+        stages: [pre-push]
+
       # ========================================================================
       # Cargo dependency ordering
       # ========================================================================
@@ -813,6 +828,18 @@ repos:
         entry: python3 -m unittest scripts/test_clippy_push_gate.py
         language: system
         files: ^(?:\.pre-commit-config\.yaml|scripts/(?:hooks/clippy-push-gate|hooks/clippy-scope|hooks/cargo_disk_guard|test_clippy_push_gate|hook_test_env)\.py)$
+        pass_filenames: false
+
+      - id: verify-land-queue
+        name: verify the landing queue
+        # The queue is the only writer of `agents` in `queue` mode; a defect
+        # lands an ungated tree or drops work. The tests run real git
+        # repositories: two concurrent queue instances, races, R1-R3,
+        # conflicts, red attribution, timeouts and restarts. The real-gate
+        # class runs clippy and is left to `just test-land-queue`.
+        entry: python3 -m unittest scripts.test_land_queue.QueueTests scripts.test_land_queue.DiagnosticsTests scripts.test_land_queue.GitHubAppTests
+        language: system
+        files: ^scripts/(?:land_queue|test_land_queue|hook_test_env)\.py$
         pass_filenames: false
 
       - id: verify-clippy-hook-preload

@@ -158,8 +158,9 @@
   "version_boundaries": {
     "any": {
       "refused": {
-        "key": "cursor-cli/native_cli@undeclared",
-        "refusal": "no_tested_version_range"
+        "key": "cursor-cli/native_cli@2026.9.28..=2026.9.28",
+        "refusal": "version_outside_range",
+        "version": "1.0.0"
       },
       "version": "1.0.0"
     }

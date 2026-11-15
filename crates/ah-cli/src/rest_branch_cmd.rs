@@ -1009,8 +1009,10 @@ impl RestBranchCreateArgs {
             // reserved: the flag is for the allocator a supervised launch hands
             // the id its obligation already names, never a way to pick (or
             // collide with) another session's branch.
-            let db = crate::agent::branch::open_branch_intent_db().await?;
-            ensure_open_obligation_names_branch(db.pool(), &branch_id).await?;
+            let (pool, ledger) = open_reservation_ledger().await?;
+            ensure_open_obligation_names_branch(&pool, &branch_id)
+                .await
+                .map_err(|error| anyhow::anyhow!("{error} (ledger consulted: {ledger})"))?;
         }
 
         // Check the name BEFORE the pre-create hook, so a name that cannot work
@@ -1926,6 +1928,52 @@ fn branch_id_for_create(requested: Option<&str>) -> Result<String> {
         Some(id) if looks_like_branch_id(id) => Ok(id.to_string()),
         Some(id) => bail!("--branch-id '{id}' is not a branch id (expected `branch-<uuid>`)"),
         None => Ok(crate::agent::branch::new_branch_owner_id()),
+    }
+}
+
+/// Open the ledger the `--branch-id` guard consults, and describe it for the
+/// refusal message.
+///
+/// The launch that reserved the branch committed its obligation to its own
+/// ledger. When that ledger is a SQLite file the launcher names it in
+/// [`ah_local_db::WORKSPACE_RESERVATION_LEDGER_ENV`], and the guard
+/// opens that file **read-only** (it never creates, migrates or writes it, and
+/// a file that does not exist refuses the id). Without the variable the launch
+/// was made by the daemon's own server, whose ledger is the daemon's default
+/// database. The variable only chooses where to look; the id must still be
+/// named by an open obligation there, so it cannot be used to pick a branch
+/// nothing reserved. Specification: `specs/Agent-Session-Supervision.md`
+/// section 3.1, rule 7.
+async fn open_reservation_ledger() -> Result<(sqlx::AnyPool, String)> {
+    match reservation_ledger_path(std::env::var_os(
+        ah_local_db::WORKSPACE_RESERVATION_LEDGER_ENV,
+    ))? {
+        Some(path) => {
+            let pool = ah_local_db::connection::open_sqlite_read_only(&path)
+                .await
+                .with_context(|| format!("open the reservation ledger {}", path.display()))?;
+            Ok((pool, path.display().to_string()))
+        }
+        None => {
+            let db = crate::agent::branch::open_branch_intent_db().await?;
+            Ok((
+                db.pool().clone(),
+                "the daemon's default database".to_string(),
+            ))
+        }
+    }
+}
+
+/// The ledger file a launcher named, if any. An empty value is a mistake, not
+/// "unset": silently falling back to the daemon's database would hide it.
+fn reservation_ledger_path(value: Option<std::ffi::OsString>) -> Result<Option<PathBuf>> {
+    match value {
+        None => Ok(None),
+        Some(path) if path.is_empty() => bail!(
+            "{} is set but empty; name the SQLite file that holds the reservation or unset it",
+            ah_local_db::WORKSPACE_RESERVATION_LEDGER_ENV
+        ),
+        Some(path) => Ok(Some(PathBuf::from(path))),
     }
 }
 
@@ -3912,6 +3960,18 @@ mod tests {
         .await
         .expect_err("no obligation names the branch");
         assert!(error.to_string().contains("not named by an open session obligation"));
+    }
+
+    /// The launcher's ledger variable names a file; an empty value is refused
+    /// instead of silently meaning the daemon's database.
+    #[test]
+    fn test_session_supervision_reservation_ledger_path_is_the_named_file_or_nothing() {
+        assert_eq!(reservation_ledger_path(None).unwrap(), None);
+        assert_eq!(
+            reservation_ledger_path(Some("/srv/ah/rest.sqlite".into())).unwrap(),
+            Some(PathBuf::from("/srv/ah/rest.sqlite"))
+        );
+        assert!(reservation_ledger_path(Some("".into())).is_err());
     }
 
     /// A catalog row keeps the launch cwd, but inherited sandbox identity must

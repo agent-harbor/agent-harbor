@@ -2506,8 +2506,23 @@ fn wrap_in_relay(
     // linked `hooks.json` / `config.toml` are new paths to Codex's hook
     // trust: the user's trust is carried there (decision Q101). An ACP
     // client's arguments are the client's own, never Codex's.
+    // Codex on a held login with its WebSocket transport off: the HTTP-only
+    // provider `prepare_launch` bound to the prepared directory's login (none,
+    // or the device's own) is bound to the placeholder login instead, which
+    // only now exists.
+    let mut codex_provider_env = Vec::new();
     let agent_args = match placeholder_home {
         Some(home) if agent == AgentSoftware::Codex && !bridged => {
+            let agent_args =
+                match ah_agents::codex::bind_http_provider_to_login(&agent_args, &home.dir)
+                    .context("bind Codex's HTTP-only provider to the held login")?
+                {
+                    Some(bound) => {
+                        codex_provider_env = bound.env;
+                        bound.args
+                    }
+                    None => agent_args,
+                };
             held_placeholder::codex_args_with_carried_hook_trust(std_prepared, home, agent_args)
         }
         _ => agent_args,
@@ -2565,6 +2580,9 @@ fn wrap_in_relay(
         }
     }
     for (var, value) in placeholder_env {
+        relay_command.env(var, value);
+    }
+    for (var, value) in codex_provider_env {
         relay_command.env(var, value);
     }
     for (var, value) in agent_env {

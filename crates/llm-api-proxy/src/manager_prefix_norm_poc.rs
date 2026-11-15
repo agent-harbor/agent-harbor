@@ -46,6 +46,15 @@
 //!    keyed by the request's `prompt_cache_key` (a fork keeps its parent's),
 //!    role and content, and gives a later message with the same key that id
 //!    back.
+//! 4. **agy's fork notice** ([`AGY_FORK_NOTICE`]). agy (1.4.7) gives a
+//!    `ForkConversation` fork one more user turn than its parent, right before
+//!    the fork's own question: a `<SYSTEM_MESSAGE>` holding a `<fork_notice>`
+//!    that the conversation was branched and its artifact directory moved
+//!    (about 300 tokens; measured 2026-11-15, specs/Manager-Agent.md § Results
+//!    (2026-11-15)). Continuing forward and rewinding never send it, so it
+//!    is what a fork reads uncached on every event beyond them. A Manager fork
+//!    answers one question and makes no artifacts, so the stage drops the
+//!    turn, which needs no memory of a baseline.
 //!
 //! A request is matched to its baseline by content, never by session identity:
 //! an in-process fork shares its parent's credentials, and a process fork has a
@@ -80,6 +89,9 @@ pub const CLAUDE_FIRST_REQUEST_SYSTEM: &str = "claude_first_request_system";
 
 /// The rule name of Codex's input item id rewrite.
 pub const CODEX_ITEM_ID: &str = "codex_item_id";
+
+/// The rule name of agy's fork-notice removal.
+pub const AGY_FORK_NOTICE: &str = "agy_fork_notice";
 
 /// What the stage did to one request.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -220,6 +232,7 @@ impl Normalizer {
         self.agy_conversation_id(payload, &mut outcome);
         self.claude_first_request_system(payload, &mut outcome);
         self.codex_item_id(payload, &mut outcome);
+        agy_fork_notice(payload, &mut outcome);
         outcome
     }
 
@@ -399,6 +412,50 @@ fn system_instruction_texts(payload: &mut Value) -> Option<Vec<&mut Value>> {
     Some(parts.iter_mut().filter_map(|part| part.get_mut("text")).collect())
 }
 
+/// Rule 4: drop agy's `<fork_notice>` user turn (module docs). A turn is the
+/// notice when it is a `user` turn whose every part is text and whose text
+/// holds a whole `<fork_notice>` element inside a `<SYSTEM_MESSAGE>`; a turn
+/// with anything else in it (the operator quoting a notice, a tool result)
+/// is kept.
+fn agy_fork_notice(payload: &mut Value, outcome: &mut Outcome) {
+    let contents = if payload.pointer("/request/contents").is_some() {
+        payload.pointer_mut("/request/contents")
+    } else {
+        payload.get_mut("contents")
+    };
+    let Some(contents) = contents.and_then(Value::as_array_mut) else {
+        return;
+    };
+    let is_notice = |turn: &Value| {
+        if turn.get("role").and_then(Value::as_str) != Some("user") {
+            return false;
+        }
+        let Some(parts) = turn.get("parts").and_then(Value::as_array).filter(|p| !p.is_empty())
+        else {
+            return false;
+        };
+        let mut text = String::new();
+        for part in parts {
+            let only_text = part.as_object().is_some_and(|part| {
+                part.keys().all(|key| key == "text" || key == "thoughtSignature")
+            });
+            match part.get("text").and_then(Value::as_str) {
+                Some(value) if only_text => text.push_str(value),
+                _ => return false,
+            }
+        }
+        let notice = text
+            .find("<fork_notice>")
+            .is_some_and(|start| text[start..].contains("</fork_notice>"));
+        notice && text.contains("<SYSTEM_MESSAGE>")
+    };
+    let before = contents.len();
+    contents.retain(|turn| !is_notice(turn));
+    if contents.len() != before {
+        outcome.rewrote.push(AGY_FORK_NOTICE);
+    }
+}
+
 /// A message's text, whether its content is a string or a list of text blocks.
 fn message_text(message: &Value) -> String {
     match message.get("content") {
@@ -482,6 +539,73 @@ mod tests {
             fork["request"]["contents"][0]["parts"][0]["text"],
             "question"
         );
+    }
+
+    /// agy's fork notice as agy 1.4.7 sends it (the directories shortened).
+    fn agy_fork_notice_turn() -> Value {
+        json!({"role": "user", "parts": [{"text": format!(
+            "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided \
+             by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n\
+             <fork_notice>\nThis conversation was branched from a previous conversation \
+             (ID: {PARENT}).\n\nYour active artifact directory has changed:\n- Old artifact \
+             directory (referenced in past steps): /h/brain/{PARENT}\n- New artifact directory \
+             (use for all new work): /h/brain/{FORK}\n</fork_notice>\n</SYSTEM_MESSAGE>"
+        )}]})
+    }
+
+    #[test]
+    fn an_agy_forks_notice_turn_is_dropped() {
+        let mut normalizer = Normalizer::default();
+        normalizer.normalize(&mut agy_request(PARENT, "journal"));
+        let mut fork = agy_request(FORK, "journal");
+        let contents = fork["request"]["contents"].as_array_mut().expect("contents");
+        contents.push(json!({"role": "model", "parts": [{"text": "Noted."}]}));
+        contents.push(agy_fork_notice_turn());
+        contents
+            .push(json!({"role": "user", "parts": [{"text": "Event: which tasks are blocked?"}]}));
+        let outcome = normalizer.normalize(&mut fork);
+        assert_eq!(outcome.rewrote, [AGY_CONVERSATION_ID, AGY_FORK_NOTICE]);
+        let roles: Vec<&str> = fork["request"]["contents"]
+            .as_array()
+            .expect("contents")
+            .iter()
+            .filter_map(|turn| turn["role"].as_str())
+            .collect();
+        assert_eq!(
+            roles,
+            ["user", "model", "user"],
+            "only the notice turn is gone"
+        );
+        assert_eq!(
+            fork["request"]["contents"][2]["parts"][0]["text"],
+            "Event: which tasks are blocked?"
+        );
+    }
+
+    #[test]
+    fn a_turn_that_only_quotes_a_fork_notice_is_kept() {
+        let mut normalizer = Normalizer::default();
+        let mut quoting = agy_request(PARENT, "q");
+        let contents = quoting["request"]["contents"].as_array_mut().expect("contents");
+        // Not a system message: the operator pasting a notice.
+        contents.push(json!({"role": "user", "parts": [
+            {"text": "Why did agy say <fork_notice>moved</fork_notice>?"}
+        ]}));
+        // A notice turn with a non-text part.
+        let mut with_file = agy_fork_notice_turn();
+        with_file["parts"]
+            .as_array_mut()
+            .expect("parts")
+            .push(json!({"inlineData": {"mimeType": "text/plain", "data": ""}}));
+        contents.push(with_file);
+        // The model quoting one.
+        let mut model = agy_fork_notice_turn();
+        model["role"] = json!("model");
+        contents.push(model);
+        let before = quoting.clone();
+        let outcome = normalizer.normalize(&mut quoting);
+        assert!(!outcome.rewrote.contains(&AGY_FORK_NOTICE));
+        assert_eq!(quoting, before);
     }
 
     #[test]

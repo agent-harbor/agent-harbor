@@ -627,6 +627,14 @@ pub(crate) fn parse_csi_special_key_code(buffer: &[u8]) -> io::Result<Option<Int
     // This CSI sequence can be a list of semicolon-separated numbers.
     let first = next_parsed::<u8>(&mut split)?;
 
+    // Agent Harbor patch: `CSI 27 ; modifiers ; code ~` is xterm's
+    // modifyOtherKeys form of a modified key (and tmux's default
+    // `extended-keys-format`), which crossterm 0.28 and 0.29 reject as an
+    // unknown special key. See `parse_csi_modify_other_keys`.
+    if first == 27 {
+        return parse_csi_modify_other_keys(&mut split);
+    }
+
     let (modifiers, kind, state) =
         if let Ok((modifier_mask, kind_code)) = modifier_and_kind_parsed(&mut split) {
             (
@@ -658,6 +666,44 @@ pub(crate) fn parse_csi_special_key_code(buffer: &[u8]) -> io::Result<Option<Int
     ));
 
     Ok(Some(InternalEvent::Event(input_event)))
+}
+
+/// Agent Harbor patch: decode xterm's modifyOtherKeys key report,
+/// `CSI 27 ; modifiers ; code ~`, given the parameters after the leading `27`.
+///
+/// `modifiers` is the usual 1-based mask (`5` is Ctrl, `6` Ctrl+Shift) and
+/// `code` is the key's Unicode code point, so Ctrl+6 arrives as
+/// `CSI 27 ; 5 ; 54 ~` and Ctrl+^ as `CSI 27 ; 5 ; 94 ~`
+/// (<https://invisible-island.net/xterm/modified-keys.html>,
+/// <https://github.com/tmux/tmux/wiki/Modifier-Keys#extended-keys>). The form
+/// carries no event type, so every report is a press. The code point maps to a
+/// key code the way `parse_csi_u_encoded_key_code` maps a `CSI u` one.
+fn parse_csi_modify_other_keys(
+    split: &mut dyn Iterator<Item = &str>,
+) -> io::Result<Option<InternalEvent>> {
+    let mask = next_parsed::<u8>(split)?;
+    let codepoint = next_parsed::<u32>(split)?;
+    if split.next().is_some() {
+        return Err(could_not_parse_event_error());
+    }
+    let modifiers = parse_modifiers(mask);
+    let c = char::from_u32(codepoint).ok_or_else(could_not_parse_event_error)?;
+    let keycode = match c {
+        '\x1B' => KeyCode::Esc,
+        '\r' => KeyCode::Enter,
+        '\t' if modifiers.contains(KeyModifiers::SHIFT) => KeyCode::BackTab,
+        '\t' => KeyCode::Tab,
+        '\x7F' => KeyCode::Backspace,
+        _ => KeyCode::Char(c),
+    };
+    Ok(Some(InternalEvent::Event(Event::Key(
+        KeyEvent::new_with_kind_and_state(
+            keycode,
+            modifiers,
+            KeyEventKind::Press,
+            parse_modifiers_to_state(mask),
+        ),
+    ))))
 }
 
 pub(crate) fn parse_csi_rxvt_mouse(buffer: &[u8]) -> io::Result<Option<InternalEvent>> {

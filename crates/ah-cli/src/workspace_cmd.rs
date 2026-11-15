@@ -2991,9 +2991,10 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let args = init_args("solo-full-company", |a| {
-            // The template recommends `cms-social-publisher`, which no store
-            // holds until M5 packages it (the M4 finance connectors are built in).
-            a.with = vec!["stripe-finance".into(), "cms-social-publisher".into()];
+            // The template recommends `docusign-pandadoc-legal`, which no store
+            // holds until M6 packages it (the M4 finance and M5 marketing
+            // connectors are built in).
+            a.with = vec!["stripe-finance".into(), "docusign-pandadoc-legal".into()];
         });
         let output =
             run_init_with(&args, dir.path(), &store, &Provenance::default()).expect("init");
@@ -3003,7 +3004,7 @@ mod tests {
             Some(true)
         );
         assert!(
-            config["extensions"].get("cms-social-publisher").is_none(),
+            config["extensions"].get("docusign-pandadoc-legal").is_none(),
             "an uninstalled connector is not enabled"
         );
         let recorded: Vec<&str> = at(&config, &["workspace_template", "connectors"])
@@ -3012,13 +3013,13 @@ mod tests {
             .iter()
             .filter_map(toml::Value::as_str)
             .collect();
-        assert_eq!(recorded, ["cms-social-publisher", "stripe-finance"]);
+        assert_eq!(recorded, ["docusign-pandadoc-legal", "stripe-finance"]);
         assert!(
             output.contains("ah credentials add --service stripe-finance --credential stripe-restricted-key --kind api_key"),
             "{output}"
         );
         assert!(
-            output.contains("connector 'cms-social-publisher' is not installed"),
+            output.contains("connector 'docusign-pandadoc-legal' is not installed"),
             "{output}"
         );
 
