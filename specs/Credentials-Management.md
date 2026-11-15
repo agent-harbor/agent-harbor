@@ -1380,6 +1380,47 @@ It complements
 [CRED-AREQ6](Credential-Automation.md#cred-areq6-multi-executor-lineage-and-device-binding-safety)
 (one holder per rotating lineage).
 
+#### VAR-AREQ3: An account keeps a pool of credentials, and each request is dispatched to a usable one across holders
+
+_Stated 2026-11-15 by the operator. Status: ☐ proposed, pending review; not implemented._
+
+An account can hold several non-reusable credentials at once, each a rotation
+family of its own, and each on its own holder. When a device or the remote LLM
+proxy needs a credential of the account for a request, the vault dispatches it
+one usable credential from that pool, chosen by a configurable policy, without
+the operator choosing a holder. A pool member that is exhausted, reused,
+retired, held offline or inside a handover is skipped, and the account keeps
+serving while at least one member is usable.
+
+- _Non-negotiable constraint:_ interchangeable tokens, but rotation families are
+  not shared. A member's refresh token never leaves its holder to become a
+  member's copy, and no two members share a family. Dispatch to another holder
+  routes the request to the holder that serves the chosen member; it does not
+  move a token. A token moves only by a handover (VAR-AREQ1, Q92), and a new
+  member is added only by a sign-in (Q85), as
+  [Credential-Minting-and-Sync.md](Credential-Minting-and-Sync.md) states for
+  OpenCode and Codex.
+- _Non-negotiable constraint:_ a credential keeps exactly one holder at a time
+  (CRED-AREQ6, Q84). Pooling spans several credentials of one account; it never
+  gives one family two holders.
+- _Non-negotiable constraint:_ limits stay per account (Q86). A dispatch never
+  exceeds the account's shared limit, and the policy's weights are configured
+  by the operator, not fixed in code.
+- _Rationale:_ today the registry records several credentials of one account
+  (VAR-AREQ2) but a device uses one at a time, and the remote LLM proxy serves
+  one held login. An account with a pool of rotated families can keep serving
+  when one member runs out or its holder is offline, and the operator does not
+  have to pick a holder by hand.
+- _Observed:_ an account with three credentials on two holders. When the member
+  in use reaches its limit, the next request is served by the other holder's
+  member with no operator action, and the request log names the chosen member.
+  A retired member is skipped and listed `retired`. No refresh token is sent to
+  a second holder, and the simulated provider detects no reuse.
+
+It refines VAR-AREQ2, which named one credential in use at a time, and keeps
+CRED-AREQ6. The design, decisions Q120-Q124, and the open questions are in
+[Vault-Account-Credentials.md § Pooled credentials and dispatch (VAR-AREQ3)](Vault-Account-Credentials.md#pooled-credentials-and-dispatch-var-areq3).
+
 ## Multi-Account Selection Policy
 
 ### Problem Statement (stand-alone)

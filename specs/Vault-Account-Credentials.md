@@ -662,6 +662,68 @@ Q91 in [Vault-Account-Credentials-Migration.md](Vault-Account-Credentials-Migrat
 - **Q92. Claim, handover, adoption and holder tombstones act on
   credentials.** _Rationale:_ custody is a property of a token family, not
   of an account.
+- **Q120. A pool is an account's non-reusable credentials, each with one
+  holder; dispatch picks one usable member per request (VAR-AREQ3).**
+  _Proposed 2026-11-15, not yet approved._ _Rationale:_ the operator's
+  requirement to accumulate interchangeable rotated families per account and
+  dispatch across holders. "Usable" means active, held where the member is
+  served, not `reuse_detected`, not in a handover journal, and under the
+  account's limit (Q86).
+- **Q121. Dispatch routes, it never moves a token.** The request goes to the
+  holder that serves the chosen member, and a member's refresh token stays on
+  its holder. _Rationale:_ rotation families are not shared (Q81, Q82); a
+  token that moves is a copy in waiting.
+- **Q122. The selection policy is configuration, not code.** The order and
+  weights come from the account's policy in the user configuration, with
+  defaults that prefer the member whose weekly limit resets sooner (the
+  ordering of MAS-AREQ7), then the least recently dispatched, then the member
+  id. _Rationale:_ the operator asked that login and credential permissions be
+  flexible, configurable policy.
+- **Q123. A pool grows only by sign-in, and a member is refused when its
+  refresh token is a hash the account already records (Q85, Q81).** The pool
+  never derives a member by copying (the rule of Q85 and of
+  `refresh_token_shared`).
+- **Q124. A member served by a holder that is offline is skipped, not
+  waited for.** A request that finds no usable member fails with the reason of
+  each skipped member, and the dispatch record keeps the chosen member's id
+  (never a token).
+
+## Pooled credentials and dispatch (VAR-AREQ3)
+
+_Proposed 2026-11-15, pending the operator's review. Nothing here is
+implemented. It serves [VAR-AREQ3](Credentials-Management.md#var-areq3-an-account-keeps-a-pool-of-credentials-and-each-request-is-dispatched-to-a-usable-one-across-holders)._
+
+Today a credential is held by one holder, and an account may list several
+credentials, but a device uses one at a time (§ Several credentials, one
+holder each, Q84). The proposal lets the account's pool serve requests.
+
+- **Membership.** The pool is the set of an account's non-reusable
+  credentials. A reusable credential (a setup token or an API key) is not a
+  pool member: it is shared as today, and it can be a fallback when the pool
+  is empty.
+- **Choice.** For each request the dispatcher takes the usable members, orders
+  them by the policy of Q122, and takes the first. A member that fails with
+  `reuse_detected`, a limit, or an unreachable holder is skipped for that
+  request, and the next one is tried once each (the rollover rule of
+  Remote-LLM-Proxy-Account-Selection.md, Q94).
+- **Routing.** The proxy serves a pooled account from the holders that serve
+  its members, so a member on another device is reached through its holder
+  (Q121). A device that holds a member and runs its own agent dispatches that
+  member locally, with no proxy involved.
+- **Visibility.** `status` lists each member with its holder and state, and the
+  request record names the chosen member id. Neither shows a token.
+- **Limits.** The account's limit is shared by its members (Q86), so a member
+  that exhausts the account's shared limit makes the account, not only that
+  member, unusable until the reset.
+
+**Open questions for review (not decided):**
+
+1. Does the dispatcher run on the proxy only, or also on a device for its own
+   agents, which would need the pool's status to be current on that device?
+2. The default weights of Q122: is the reset order the right default, or
+   should the least recently used member come first?
+3. When the pool is empty and only a reusable credential exists, is the
+   fallback automatic, or does it need the account's policy to allow it?
 
 ## Open Questions
 
