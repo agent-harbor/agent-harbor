@@ -4,7 +4,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Land the per-entry approval gate, the FM1-b1 oq/journal integration and the reviewed FM1-b2 TypeScript oq consumers (oq pin 7f25522); refresh platform/Cargo.lock to the same oq-core revision; obtain approval for the pending spec entries; obtain the eight operator decisions FM1-c (ah spec bootstrap-index, reviewed) lists and approval of its ai-workflow.md entry; then the Verification/Spec Changes list-entry schemas before FM2
+  :next_steps: FM1 is blocked on operator input: approval of the pending Spec Changes entries (specs/CLI/milestone.md, specs/CLI/review.md, specs/Configuration.md, specs/CLI/ai-workflow.md and two ah-lib/specs/Milestones-Files.md entries), the eight bootstrap-index decisions, how completed FM0/FM1P and FM1 records written before the approval grammar are migrated, and the external oq steps (a published Windows release; shipping oq with packaged ah). The per-entry gate, the oq/journal integration (oq 7f25522), the TypeScript oq consumers and ah spec bootstrap-index are on origin/agents. After the answers: the Verification/Spec Changes list-entry schemas, then FM2.
   :last_updated: 2026-11-15
   :current_milestone: FM1
   :executive_summary: FM1 configuration is published. The per-entry approval gate and the Rust oq-core integration (declarative milestone and Manager Journal schemas, manager-journal-entry lint) are implemented and reviewed with passing tests, awaiting landing. The TypeScript oq consumers (milestone parser and Manager Journal helpers) run the oq CLI, which the dev shell builds from the Cargo.lock pin, now oq 7f25522 with the `::` description-tag fix; they are independently reviewed with passing tests. ah spec bootstrap-index is implemented and independently reviewed with passing tests, awaiting eight operator decisions; list-entry schemas remain; FM1 stays in_progress.
@@ -178,47 +178,47 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - spec: ah-lib/specs/Milestones-Files.md
       sections: Review Record; per-entry specification approval gate
       summary: Completion requires every Spec Changes entry of the target milestone to be approved or editorial under the default required policy (advisory reports pending entries); approval dates are strict ASCII YYYY-MM-DD calendar dates, and the obsolete M0/FM0 checkbox gate is retired.
-      commits: pending
+      commits: 0d90ad801ef
       approval: approved 2026-11-04 by operator (relayed by fm-mgr)
     - spec: specs/CLI/milestone.md
       sections: ah milestone check; ah milestone complete
       summary: check and complete add a fourth gate, per-entry specification approval, driven by the layered [milestones] spec-approval policy; complete re-checks an already completed target; --diff-base is marked not implemented.
-      commits: pending
+      commits: 0d90ad801ef
       approval: pending
     - spec: specs/CLI/review.md
       sections: ah review milestone
       summary: ah review milestone applies the same per-entry specification approval gate and layered policy as ah milestone complete, including for an already completed target.
-      commits: pending
+      commits: 0d90ad801ef
       approval: pending
     - spec: specs/Configuration.md
       sections: [milestones] Section
       summary: Documents the [milestones] spec-approval key ("required" by default, or "advisory") that selects whether pending Spec Changes entries refuse milestone completion.
-      commits: pending
+      commits: 0d90ad801ef
       approval: pending
     - spec: specs/Spec-Index-Agent.md
       sections: Workspace Index; ah spec bootstrap-index
       summary: Writes the approved .result/fm1-bootstrap-index-proposal.md as written. § Workspace Index — the committed workspace-root index at manager_agent.context.workspace-index-path, distinct from the optional oracle's server-held spec-index (§ The Index is now labelled the optional oracle's materialized index); repositories are directories with a .git directory or .git file plus the selected root; discovery walks real directories only, skipping symlinks, VCS/tool state, dependency and cache/build-output directories and object stores; each repository owns its root README* files and the Markdown under specs/ and ah-lib/specs/, nested repositories owning their own; deterministic UTF-8 Markdown grouped by repository and ordered by path, with no timestamp, absolute host path, model call or server; Part 1 (README title and first paragraph, README links) and Part 2 (every spec linked once, heading and first paragraph); escaped destinations relative to the actual output directory; a repository without README or specs stays visible. § ah spec bootstrap-index — the synopsis with --workspace (default the effective --repo, else the current directory) and --output (relative to the workspace root, may lie outside it; default workspace-index-path); layered configuration; positional ah spec <target> and ah spec status unchanged; missing parents created; same-directory temporary file and atomic rename; failures naming the path never replace an existing index; output symlink rejected; <manager-journal-dir>/standing-state.org created exclusively when absent (* Standing State, :SCOPE: fleet, :REFS: index coordinate, short body) after validation by the runtime-resolved journal schema; existing standing state, entries and manual journal state never rewritten; both outputs prepared before either is published, with no transaction guarantee across the two writes. The Status note records that the generator is implemented and the optional oracle remains proposed.
-      commits: pending
+      commits: 2a3c49ec756
       approval: approved 2026-11-04 by operator (relayed by fm-mgr)
     - spec: specs/CLI/ai-workflow.md
       sections: ah spec (synopsis; DESCRIPTION; OPTIONS (bootstrap-index); examples)
       summary: Lists ah spec bootstrap-index [--workspace <path>] [--output <path>] in the ah spec command reference, with the two options as specs/Spec-Index-Agent.md § ah spec bootstrap-index defines them, and names that section as the authoritative definition.
-      commits: pending
+      commits: 2a3c49ec756
       approval: pending
     - spec: ah-lib/specs/Milestones-Files.md
       sections: Declarative Org-Document Schema & oq (oq consumption)
       summary: Agent Harbor's Rust links the oq-core crate pinned to a published revision and its TypeScript runs the oq CLI as a subprocess with JSON output; no oq WASM or TypeScript bindings are consumed, so no WebAssembly toolchain is required.
-      commits: pending
+      commits: b80c88d27c2, 1529d9e108c
       approval: approved 2026-11-08 by operator (relayed by fm-mgr)
     - spec: ah-lib/specs/Milestones-Files.md
       sections: Declarative Org-Document Schema & oq (how TypeScript locates oq and the schema; parser admission; journal helpers)
       summary: TypeScript runs the oq named by an oqPath option, else AH_OQ_BIN, else oq on PATH, and fails naming all three when none starts; in-memory text goes through a private temporary file removed afterwards; schemas resolve through AH_LIB_OVERLAY_DIR, AH_LIB_DIR, then the checkout; the dev shell builds oq from the Cargo.lock oq-core pin; js-libs/milestones-file admits a document by the schema's title.missing, sections.execution and (unless relaxed) sections.required diagnostics and throws the first with its rule ID; the journal helpers mirror the Rust wrapper.
-      commits: pending
+      commits: 1529d9e108c
       approval: pending
     - spec: ah-lib/specs/Milestones-Files.md
       sections: Declarative Org-Document Schema & oq (modes, rule IDs, policy outside the schema)
       summary: Names the schema's document modes and rule IDs and the grammar it declares; keeps the #+PROPERTY prohibition with its literal-example exemption as ah lint policy over oq keyword data, where a keyword after a closed Markdown fence is reported; declares the optional :manager: @<alias> (rule document.manager) and marks the Verification/Spec Changes list-entry schemas as not yet declared; a malformed overlay schema fails ah lint.
-      commits: pending
+      commits: b80c88d27c2
       approval: pending
     - =specs/Repository-Layout.md= (`ah-lib/specs/{milestones-file,manager-journal}.schema.toml`)
 
@@ -452,11 +452,11 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 
 *** Outstanding Tasks
     - [X] Configuration published on =origin/agents= as =a52db5fb6bab5e1761c0f59aabb86d70834a69ad= with record-store lock =274ecb183c=.
-    - [ ] Land the per-entry approval gate through independent review and a source commit; then replace =commits: pending= in the Milestones-Files.md Spec Changes entry with the real commit.
+    - [X] Land the per-entry approval gate through independent review and a source commit (=0d90ad801ef=, on =origin/agents=); the =commits:= field of every FM1 Spec Changes record now names the commit that wrote it.
     - [ ] Obtain operator approval for the pending =specs/CLI/milestone.md=, =specs/CLI/review.md= and =specs/Configuration.md= Spec Changes entries (async feedback request); FM1 cannot complete while they are pending.
     - [ ] Convert FM1's three unstructured Spec Changes entries (=specs/Manager-Agent.md=, =specs/Spec-Index-Agent.md=, =specs/Repository-Layout.md=) into structured records once their amendments land; the gate rejects unstructured entries. Completed FM0 and FM1P also carry unstructured entries, so =ah milestone check= on this file fails gate 4 until they are converted.
     - [X] Consume verified FM1P revision =fb039741fdb769aa62fb90ef61d9a7bf5ca4a0cc= in the final AH Rust pin and the TypeScript oq CLI consumers and validate parser/schema/CLI integration (oq integration). Rust pin and lint integration done (FM1-b1); TypeScript parser and Manager Journal helpers done (FM1-b2) and independently reviewed 2026-11-15; the pin has since moved to =7f255222e6d39d8c2fc1aa130dac297829dae97d= (fb039741 plus the two fixes below).
-    - [ ] Refresh =platform/Cargo.lock= to =oq-core= =7f255222e6d39d8c2fc1aa130dac297829dae97d= in the platform repository (it still names =fb039741=).
+    - [X] Refresh =platform/Cargo.lock= to =oq-core= =7f255222e6d39d8c2fc1aa130dac297829dae97d= in the platform repository: platform =9083d77= on its =agents=, with the agent-harbor gitlink and the five other platform pin records moved in =a485b607e91=.
     - [X] Put =oq= on =PATH= in the Agent Harbor dev shell, built from the same pin as =oq-core= (=nix/packages.nix= =oq=, =nix/devshell.nix=).
     - [X] oq: a list item whose first line contains =::= without surrounding whitespace (=TargetEndpoint::DirectRemote=) is read as a description-list tag, so =text=, =text_plain= and =fields= lose everything before it (orgize 0.10.0-alpha.10 =ListItem::tag=, taken as-is in =oq-core/src/document.rs=). Org's tag separator is =" :: "=. Record the defect against oq, fix it there (or upstream in orgize), publish, move the pin (Cargo.lock, =gitDeps= hash, the =oq= =cargoHash=), re-run the parser parity, then tick the =parser.ts= deliverable. Done: oq =dc73dc3=, pin =7f25522=, parity re-run with no text loss (Implementation Details).
     - [ ] Provide =oq= to the Windows dev environment (=repro.nim=): needs a published oq release with a Windows binary and an =oq= package interface and realization in =reprobuild-packages=. Until then Windows users set =AH_OQ_BIN=.
