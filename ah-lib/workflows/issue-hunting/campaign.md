@@ -110,9 +110,9 @@ says was read.
       frees.
 3. **Findings that wait on a decision.** A finding in the text alone, or one whose test cannot
    be written until the owner chooses which statement governs, is filed once per decision and
-   marked as awaiting a decision. Its record states the question, the possible answers with
-   the statements behind each, why the project's order of authority does not settle it, and
-   what each answer would change.
+   marked as awaiting a decision. Its record states, under a heading of its own, the question,
+   the possible answers with the statements behind each, why the project's order of authority
+   does not settle it, and what each answer would change.
 
 To dispatch a template is to start a fresh session or sub-agent whose whole prompt is that
 template with its placeholders filled in. In Agent Harbor,

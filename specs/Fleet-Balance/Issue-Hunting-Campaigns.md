@@ -315,7 +315,12 @@ its claim, and the campaign releases a claim whose session has ended.
 > confirmation, 92% of them cited specification text alone, and 41% could not
 > proceed until someone decided which of two statements governed. The owner of
 > that project recorded decisions in rounds of three to five, which is where
-> the default for `max-awaiting-decision` comes from.
+> the default for `max-awaiting-decision` comes from. When five of those issues
+> were later taken up for confirmation, no record was enough to work from. Of
+> 349 records, 339 carried a confirmation sentence shared with every finding
+> of their kind, and 84% gave the confirmer no statement to judge a test
+> against. Each confirmation by the strongest model took 25 to 50 minutes and
+> about half a million tokens.
 
 ### Projects the workspace does not own
 

@@ -512,7 +512,8 @@ A `provisional` record differs from an `open` one in three places:
     made, so that a claim nobody is working on can be seen and released.
     `in_progress` stays reserved for the fix.
   - `provisional (awaiting decision)` when no test can be written until the
-    owner chooses between the answers the record lists.
+    owner chooses between the answers the record lists. Such a record states
+    its question under `* Decision needed`, placed after `* Confirmation`.
 - **`* Confirmation`** is required, after `* Related`, and non-empty. Before a
   test exists it says what would demonstrate the finding. Once a test fails for
   the stated reason it records the test's location, the commit it ran at, the
