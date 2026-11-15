@@ -102,8 +102,10 @@ says was read.
    3. Dispatch the check, `workflows/issue-hunting/check.md`, to the checker named above.
       Give it the claim, the citations and where to read. Never give it your reasoning, the
       candidate's `reasoning`, or your opinion of the claim. Give it a working copy of its
-      own at the commits the citations name, and keep the ledger, your notes and other
-      checkers' answers where it cannot read them.
+      own at the commits the citations name, and tell it that this working copy is all it
+      may read. Where the checker shares a machine with you, do not hide your files from it:
+      read its record of what it opened when it answers, and discard an answer that read
+      the ledger, your notes or another checker's answer.
    4. Apply the verdict. `UPHELD`: file the claim as written. `CORRECTED`: apply every
       correction, then file. `NOT_UPHELD`, or `clears_bar` false: do not file. What is real and
       below the bar goes on that document's corrections list, and so does stale text that the
