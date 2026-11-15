@@ -406,32 +406,32 @@
     - spec: specs/Spend-Circuit-Breakers.md
       sections: Boundary 2 item 1 (check_dispatch_admission, "The check, exactly")
       summary: The spec named only check_dispatch_admission(scope, role_reservation). It now gives the signature (&self, &DispatchScope, &RoleReservation) -> DispatchAdmission, with DispatchScope carrying the committed and reserved ScopeSpend rows, and gives the exact integer rule committed + reserved + required <= cap x hard_limit_percent / 100. The signature must be confirmed before templates-saas depends on it.
-      commits: uncommitted
+      commits: 01cf7e2a095
       approval: pending
     - spec: specs/Spend-Circuit-Breakers.md
       sections: Boundary 2 item 1 ("The scopes a dispatch is weighed against", "Which reservations count")
       summary: The spec did not say which windows a dispatch is checked against or whose reservations count. It now says: the org's calendar windows, the campaign's per_campaign window, and the calendar and per_campaign windows of the campaign's department (its task's owning team, keyed by the team's slug) and of the work's role. The per_branch caps of the role, the department and the org default apply to the new branch. Reservations are held by every unfinished sub-session that a dispatch admitted, anywhere in the organization, as estimate - spent floored at zero, against the org, role and department calendar windows. A reservation counts against per_campaign caps only within its own campaign. An ask and a Manager turn are weighed with their estimate at admission but hold no reservation while they run. Admission is serialized per organization by an in-process lock.
-      commits: uncommitted
+      commits: 01cf7e2a095
       approval: pending
     - spec: specs/Spend-Circuit-Breakers.md
       sections: Boundary 2 item 1 ("A Manager turn")
       summary: The spec did not say how a Manager turn is gated. It now says: the server's evaluation scheduler admits every Manager turn as a manager-role dispatch into the evaluated session's campaign. The turn needs the manager role's token estimate and no USD. A refusal defers the evaluation with budget_exhausted, the Manager is not asked and nothing is delivered. The DispatchAdmitter trait is the gate, and a ManagerAgentToolRegistry given one admits every tool call before the tool runs.
-      commits: uncommitted
+      commits: 01cf7e2a095
       approval: pending
     - spec: specs/Spend-Circuit-Breakers.md, specs/Task-Orchestration-SDK.md
       sections: Spend-Circuit-Breakers.md Boundary 2 item 2; Task-Orchestration-SDK.md "Spend budget"
       summary: The spec listed only the warning's fields. It now says: the warning is the most used scope-window at or above its soft_warn_percent and below its hard threshold, and the notice is the last section of the Manager's decision prompt, under "# Spend notice", so the cache prefix is unchanged. sdk.budget() adds scopes (one { scope, window, sessionId?, unit, limit, spent, reserved, usedPercent, status } row per configured cap and per in-flight branch), warning (or null) and cache ({ cacheReadTokens, cacheWriteTokens, uncachedInputTokens, hitRatio }) beside the task-level snapshot. Task-Orchestration-SDK.md now points to these fields.
-      commits: uncommitted
+      commits: 01cf7e2a095
       approval: pending
     - spec: specs/Spend-Circuit-Breakers.md
       sections: Boundary 2 item 3 (campaign-wide coordination, "What pauses the graph")
       summary: PausedByBudget is M5. M4 implements only the coordination. A campaign, role, department or org cap that refuses a graph node defers that node and every pending node, each with the typed budget_exhausted error. Running nodes are not stopped and finish their current turn. A refusal by the task ceiling, by a per_branch cap or for an unpriced model defers only its own node. The PausedByBudget transition of running siblings and the consolidated approval item stay with M5.
-      commits: uncommitted
+      commits: 01cf7e2a095
       approval: pending
     - spec: specs/Spend-Circuit-Breakers.md
       sections: Layered Precedence (role and department caps)
       summary: The spec did not say how layers combine for role and department caps. It now says: each such cap, and its soft_warn_percent and hard_limit_percent, is the minimum over every layer that declares it. When no layer sets the thresholds, the org's effective thresholds apply. No layer can raise these caps, and pins do not change them.
-      commits: uncommitted
+      commits: 01cf7e2a095
       approval: pending
 
 *** Outstanding Tasks
