@@ -14,6 +14,7 @@ ah-lib/
 │   ├── spec-refinement/        # Step templates for `ah spec refine`
 │   ├── milestone-execution/    # Step templates for `ah implement`
 │   ├── design/                 # Step templates for `ah design`
+│   ├── issue-hunting/          # Hunt, check, confirm and campaign templates for issue hunting
 │   └── fragments/              # Reusable template components
 ├── review-agents/               # [Category 1] 12 Reviewer prompts + Shared-Review-Harness
 ├── agents/                      # [Category 1] Agent role specs & Manager decision prompts
