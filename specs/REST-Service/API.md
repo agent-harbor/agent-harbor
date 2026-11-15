@@ -1707,6 +1707,25 @@ with `ah <agent>` (`ah acp client` for `acp`, `ah agent start` for the
 internal types), which runs the selection, remote or local, before the agent
 process starts and binds the choice to the task's session.
 
+#### Create Task / Session: the Manager's baseline conversation
+
+☐ Proposed (2026-11-15), for the operator; it implements the operator's decision of
+2026-11-14 ([Manager-Agent.md FM-AREQ36](../Manager-Agent.md#fm-areq36-claude-codes-manager-sessions-are-made-by-the-proxy-fed-baseline)).
+An entry of `agents[]` may carry `managerFeed` in its `settings` map:
+`{ "conversation": <uuid>, "launch": "start" | "resume" | "fork", "stateDir": <absolute path> }`.
+It names one process of the Manager's proxy-fed baseline conversation
+([Manager-Agent.md § the proxy-fed baseline host](../Manager-Agent.md#the-seed-fixed-order-append-only-fm-areq22)). The
+executor hands Claude Code `--session-id <uuid>`, `--resume <uuid>` or `--resume <uuid>
+--fork-session` as arguments after the launcher's `--`. Only the Manager's own launches
+(launch caller `manager`) may carry it, and only for Claude Code launched natively by
+this server. Any other caller, agent, an executor placement or an orchestrated engine
+is a `400` that says why, and so is a value that does not parse. The setting would
+otherwise let a client start, resume or fork a conversation by its id. The launch
+checks the same thing again. A session whose execution contract was not admitted for
+the caller `manager` is refused when it starts. This also covers
+`POST /api/v1/sessions`, which has no contract, and an SDK sub-session, which never
+inherits the setting.
+
 #### Context Breakdown
 
 Approved by the operator on 2026-11-11
@@ -4271,13 +4290,20 @@ Per-user preferences stored server-side. Per-user storage is the requirement
 preferences are persisted to `~/.config/agent-harbor/preferences.json`; in
 multi-tenant mode each user of an organization holds a preferences document of
 their own, keyed by the organization and the authenticated user (the JWT `sub`,
-or the `user_id` of a per-user API key; a caller with no user identity, such as
-the shared API key, is the deployment owner), and one user's `PUT` is never
-seen by another user of the organization. Current behaviour of the store: in
-multi-tenant mode the document is keyed by the organization alone, so the users
-of one organization share it; per-user storage is milestone M12e of
-[the status-row plan](../../milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org)
-([issue](../../issues/2026-11-14-multi-tenant-user-preferences-are-stored-per-organization-not-per-user.org)).
+or the user id of a hosted browser session). One user's `PUT` is never seen by
+another user of the organization, and organizations stay isolated. A caller
+with no user identity is the deployment owner and holds a document of its own;
+no credential accepted on this route lacks an identity today, because the
+ApiKey scheme is not accepted in multi-tenant mode (so no API key has a
+document) and an SDK token is refused. The user id is encoded into a single
+file name that cannot leave the preferences root and cannot collide with
+another user's (lowercase hex of its UTF-8 bytes, or the SHA-256 of an id
+longer than 100 bytes); an empty user id is refused. The store neither copies
+nor deletes the organization-level files of the earlier layout
+(`<root>/<org>/preferences.json`): they are left untouched and unread, and a
+user without a document starts from an empty one
+([issue](../../issues/2026-11-14-multi-tenant-user-preferences-are-stored-per-organization-not-per-user.org)
+for the open question of migrating them).
 PUT requests use merge semantics: only the fields present in the request body
 are updated.
 

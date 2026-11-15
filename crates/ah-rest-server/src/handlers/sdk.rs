@@ -1127,6 +1127,9 @@ async fn admit_sub_session(
                 .map(|session| session.agent.clone())
                 .unwrap_or_else(|| configured_default_agent(&state.config.execution));
             agent.display_name = Some(format!("{role} execution (runs no agent)"));
+            agent
+                .settings
+                .remove(ah_domain_types::manager_feed_launch::SETTING_MANAGER_FEED);
             AgentResolution { agent, tier: None }
         }
         None => resolve_envelope_agent(
@@ -4711,6 +4714,15 @@ pub(crate) fn resolve_envelope_agent(
             },
         },
     };
+    // An agent taken from the task's own (inherited or a tier's entry) never
+    // carries the Manager's baseline conversation: a sub-session is not a
+    // process of it (`specs/Manager-Agent.md` § "the proxy-fed baseline
+    // host"), and the launch would refuse it anyway
+    // (`executor::manager_feed_cli_args`).
+    let mut agent = agent;
+    agent
+        .settings
+        .remove(ah_domain_types::manager_feed_launch::SETTING_MANAGER_FEED);
     Ok(AgentResolution { agent, tier })
 }
 

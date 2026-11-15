@@ -5865,6 +5865,75 @@ async fn task_executor_launch_args_carry_the_tool_allow_list_and_sandbox_posture
     Ok(())
 }
 
+/// A Manager baseline launch (`settings.managerFeed`) reaches the `ah claude`
+/// launcher as Claude Code's own arguments after `--`, which the real
+/// launcher hands the agent verbatim: `--session-id S` to start the
+/// conversation, `--resume S` to feed it and `--resume S --fork-session` to
+/// fork it. Any other launch adds nothing, and a setting on a launch the
+/// Manager did not make (no `manager` contract: `POST /api/v1/sessions`, an
+/// SDK sub-session), on another agent or beside a branch resume refuses the
+/// launch.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn task_executor_launch_args_carry_the_manager_feed_launch() -> anyhow::Result<()> {
+    const ID: &str = "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f";
+    let db = Arc::new(Database::open_in_memory().await?);
+    let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let session_with = |settings: serde_json::Value, software: AgentSoftware| {
+        let session_store = Arc::clone(&session_store);
+        async move {
+            let mut request = make_request();
+            request.agents[0].agent.software = software;
+            request.agents[0].settings = serde_json::from_value(settings)?;
+            let session_id = session_store.create_session(&request).await?.pop().unwrap();
+            anyhow::Ok(session_store.get_session(&session_id).await?.expect("session").session)
+        }
+    };
+
+    let plain = session_with(serde_json::json!({}), AgentSoftware::Claude).await?;
+    assert!(manager_feed_cli_args(&plain, false, false)?.is_empty());
+
+    for (launch, native) in [
+        ("start", vec!["--session-id", ID]),
+        ("resume", vec!["--resume", ID]),
+        ("fork", vec!["--resume", ID, "--fork-session"]),
+    ] {
+        let settings = serde_json::json!({ "managerFeed": {
+            "conversation": ID, "launch": launch, "stateDir": "/var/lib/ah/manager-feed",
+        }});
+        let session = session_with(settings.clone(), AgentSoftware::Claude).await?;
+        let args = manager_feed_cli_args(&session, true, false)?;
+        assert!(
+            manager_feed_cli_args(&session, false, false).is_err(),
+            "{launch} on a launch the Manager did not make"
+        );
+
+        let mut cli_args = vec![
+            "ah".to_string(),
+            "claude".to_string(),
+            "--no-record".to_string(),
+        ];
+        cli_args.push("the prompt".to_string());
+        cli_args.extend(args);
+        let parsed = parse_ah_cli(cli_args)?;
+        let Some(ah_cli::Commands::Claude(claude)) = parsed.command else {
+            panic!("expected the claude launcher");
+        };
+        assert_eq!(claude.extra_args, native, "{launch}");
+        assert!(
+            manager_feed_cli_args(&session, true, true).is_err(),
+            "{launch} with a branch resume"
+        );
+
+        let codex = session_with(settings, AgentSoftware::Codex).await?;
+        assert!(
+            manager_feed_cli_args(&codex, true, false).is_err(),
+            "{launch} on Codex"
+        );
+    }
+    Ok(())
+}
+
 /// The account a task's agent entry chose (`settings.account`,
 /// `settings.accountsStrategy`; ACCP-AREQ2) survives the session store and
 /// reaches the `ah claude` launcher as `--account NAME` or `--accounts-strategy
@@ -15758,6 +15827,125 @@ async fn test_ni_m7_1_a_recorders_interrupted_keeps_a_stop_in_progress() -> anyh
         );
     }
     result_log.complete();
+    Ok(())
+}
+
+/// NI-M7 (1): an operator's stop or cancel of a CLI-launched session whose
+/// recorder control connection has not attached yet still reaches that
+/// recorder, as the first frame after its verdict when it attaches.
+///
+/// A recorder that starts the daemon itself connects its control link with
+/// backoff, so its agent can be running (and its row `running`) before the
+/// link attaches. The stop used to look for a connected recorder once, find
+/// none, settle the row `stopped` and leave the agent running: on macOS the
+/// daemon has no other way to stop a launch it did not start (measured by
+/// `launcher_session_priority`'s `…_sigterm_keeps_an_operators_stop`, two
+/// runs of three). The stop is delivered once, and not to a connection that
+/// attaches after the session was resumed. The stop and the attach race in
+/// production; here each order is driven deterministically.
+///
+/// The recorder's sender is the channel the daemon's recording aggregator
+/// hands the executor (`attach_recorder_control`), as in the
+/// recorder-control tests above; no process is involved because the
+/// executor owns none for a CLI-launched session.
+///
+/// @tag session-lifecycle
+/// @tag unit
+/// @spec specs/Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn test_ni_m7_1_a_stop_before_the_recorder_attaches_reaches_it_on_attach()
+-> anyhow::Result<()> {
+    let accepted = TaskManagerMessage::RecorderControlVerdict(
+        ah_core::task_manager_wire::RECORDER_CONTROL_ACCEPTED,
+    );
+    let stop = TaskManagerMessage::Signal(libc::SIGTERM as u32);
+    // (cancel instead of stop, resumed before the recorder attaches, stopped
+    // at all)
+    for (cancel, resumed, stopped) in [
+        (false, false, true),
+        (true, false, true),
+        (false, true, true),
+        (false, false, false),
+    ] {
+        let case = format!("cancel: {cancel}, resumed: {resumed}, stopped: {stopped}");
+        let (executor, store, session_id) =
+            create_executor_session_with_status(SessionStatus::Running).await?;
+        if stopped {
+            if cancel {
+                executor.cancel_task(&session_id).await?;
+            } else {
+                executor.stop_task(&session_id).await?;
+            }
+        }
+        if resumed {
+            let mut session = store.get_session(&session_id).await?.expect("session");
+            session.session.status = SessionStatus::Running;
+            store.update_session(&session_id, &session).await?;
+        }
+
+        let owner = ah_core::recorder_control::RecorderControlCapability::mint();
+        let (sender, mut recorder) = mpsc::unbounded_channel::<TaskManagerMessage>();
+        executor
+            .attach_recorder_control(&test_claim(&session_id, &owner), sender, None)
+            .await?;
+        assert_eq!(recorder.recv().await, Some(accepted.clone()), "{case}");
+        let expect_stop = stopped && !resumed;
+        assert_eq!(
+            recorder.try_recv().ok(),
+            expect_stop.then(|| stop.clone()),
+            "the recorder is asked to stop exactly when a stop it missed still holds ({case})"
+        );
+
+        // The same recorder reconnecting is not asked again.
+        let (again, mut reconnected) = mpsc::unbounded_channel::<TaskManagerMessage>();
+        executor
+            .attach_recorder_control(&test_claim(&session_id, &owner), again, None)
+            .await?;
+        assert_eq!(reconnected.recv().await, Some(accepted.clone()), "{case}");
+        assert!(
+            reconnected.try_recv().is_err(),
+            "the kept stop is delivered once ({case})"
+        );
+    }
+
+    // A kept stop is bounded: one older than `UNDELIVERED_RECORDER_STOP_TTL`
+    // (its recorder never attached in time) is not delivered, and is dropped
+    // from the map when the next stop is kept.
+    let (executor, _store, session_id) =
+        create_executor_session_with_status(SessionStatus::Running).await?;
+    executor.stop_task(&session_id).await?;
+    let expired = tokio::time::Instant::now()
+        .checked_sub(UNDELIVERED_RECORDER_STOP_TTL + Duration::from_secs(1))
+        .expect("the host has been up longer than the bound");
+    executor
+        .undelivered_recorder_stops
+        .lock()
+        .await
+        .insert(session_id.clone(), expired);
+    let owner = ah_core::recorder_control::RecorderControlCapability::mint();
+    let (sender, mut recorder) = mpsc::unbounded_channel::<TaskManagerMessage>();
+    executor
+        .attach_recorder_control(&test_claim(&session_id, &owner), sender, None)
+        .await?;
+    assert_eq!(recorder.recv().await, Some(accepted.clone()));
+    assert!(
+        recorder.try_recv().is_err(),
+        "a stop kept longer than its bound is not delivered"
+    );
+    executor
+        .undelivered_recorder_stops
+        .lock()
+        .await
+        .insert("an-expired-session".to_string(), expired);
+    executor.keep_undelivered_stop(&session_id).await;
+    let kept = executor.undelivered_recorder_stops.lock().await;
+    assert!(
+        !kept.contains_key("an-expired-session") && kept.contains_key(&session_id),
+        "keeping a stop prunes the expired ones: {:?}",
+        kept.keys().collect::<Vec<_>>()
+    );
     Ok(())
 }
 

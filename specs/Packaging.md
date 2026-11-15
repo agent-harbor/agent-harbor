@@ -379,6 +379,19 @@ Build contract:
   no git-tracked bundle the flake builds the CSR bundle itself and embeds that
   (`webuiClientDir` in `nix/packages.nix`), as in the dedicated Electron x64
   job, which has no embed step.
+- The amd64 Docker image is built in the Linux packages job, after that job's
+  embed and after its Nix-bundler `agent-harbor` packages, and reaches the
+  Docker amd64 job as the `docker-image-amd64` artifact. That job loads, tags,
+  pushes and verifies the image, and builds nothing with Nix. The image's
+  `ah` (`ah-binary` in `nix/packages.nix`) is then the same derivation as the
+  bundler packages' `ah`, so assembling the image compiles no second CLI. An
+  embed run in another job builds a bundle that is not byte-identical, and so
+  a different `ah` derivation: in v0.6.17 the Docker job's own embed led to an
+  `ah` that its ephemeral runner never finished compiling within the job's
+  time limit. The release workflow holds only the pull credential of the
+  binary cache, so the cache cannot carry the CLI from one job to the other.
+  The arm64 image is still built in its own job, after an embed there,
+  because no aarch64 job builds its `ah`.
 - `crates/ah-rest-server/build.rs` declares `rerun-if-changed` on
   `webui/app/dist/client/`, so incremental builds re-embed a rebuilt bundle.
 - The embed is `#[allow_missing = true]` (a missing bundle does not fail

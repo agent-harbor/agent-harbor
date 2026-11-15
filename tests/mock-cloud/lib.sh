@@ -62,8 +62,10 @@ _MOCK_AWS_AUTH='Authorization: AWS4-HMAC-SHA256 Credential=test/20260101/us-east
 scenario_assert_moto_instance_created() {
   local port="${1:-4566}"
   local resp
+  # Only instances an AH launch tagged (`ah-vm-id`), so the seed instance the
+  # harness made its AMI from never counts.
   resp="$(curl -s -X POST "http://$MOCK_HOST:$port/" -H "$_MOCK_AWS_AUTH" \
-    --data 'Action=DescribeInstances&Version=2016-11-15')"
+    --data 'Action=DescribeInstances&Version=2016-11-15&Filter.1.Name=tag-key&Filter.1.Value.1=ah-vm-id')"
   if ! echo "$resp" | grep -qE '<instanceId>i-'; then
     scenario_log "FAIL — Moto has no instances; RunInstances wire-shape not received"
     local logfile="${MOCK_WORKDIR:-/tmp}/ah-aws-ec2.log"
@@ -83,7 +85,7 @@ scenario_assert_moto_carrier_roundtrip() {
   local port="${1:-4566}"
   local iid ud decoded
   iid="$(curl -s -X POST "http://$MOCK_HOST:$port/" -H "$_MOCK_AWS_AUTH" \
-    --data 'Action=DescribeInstances&Version=2016-11-15' |
+    --data 'Action=DescribeInstances&Version=2016-11-15&Filter.1.Name=tag-key&Filter.1.Value.1=ah-vm-id' |
     grep -oE '<instanceId>i-[0-9a-f]+' | head -n1 | sed 's/<instanceId>//')"
   if [ -z "$iid" ]; then
     scenario_log "FAIL — no instance id to inspect for carrier"
