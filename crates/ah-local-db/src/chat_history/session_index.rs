@@ -1280,6 +1280,10 @@ impl EncryptedChatHistoryStore {
                 tx.commit().await?;
                 return Ok(outcome);
             }
+            // A lost compare-and-set has already taken SQLite's writer: give
+            // it back before the next read rather than when the dropped
+            // transaction's rollback happens to run.
+            tx.rollback().await?;
         }
         Ok(SessionIndexAppendOutcome::Conflict)
     }
@@ -1366,6 +1370,7 @@ impl EncryptedChatHistoryStore {
             payload,
             sealed,
             expected_hash: content_hash,
+            expected_source_seq: stored_seq,
             tokens,
             added,
         })
@@ -1389,7 +1394,7 @@ impl EncryptedChatHistoryStore {
                 &prepared.payload,
                 &prepared.sealed,
                 prepared.source_seq,
-                Some(&prepared.expected_hash),
+                Some((&prepared.expected_hash, prepared.expected_source_seq)),
             )
             .await;
         match written {
@@ -1700,10 +1705,17 @@ impl EncryptedChatHistoryStore {
         })
     }
 
-    /// Insert or replace an entry's row. With `expected_hash`, only the row
-    /// holding that content hash is replaced (an append's compare-and-set),
-    /// and a lost race is [`ChatHistoryError::InvalidArgument`]; without it,
-    /// a row of another tenant under the same id is refused the same way.
+    /// Insert or replace an entry's row. With `expected`, only the row
+    /// holding that content hash and recording sequence is replaced (an
+    /// append's compare-and-set), and a lost race is
+    /// [`ChatHistoryError::InvalidArgument`]; without it, a row of another
+    /// tenant under the same id is refused the same way.
+    ///
+    /// The sequence is part of the guard because a rebuild can write content
+    /// identical to what the append read while marking the entry
+    /// [`PENDING_SOURCE_SEQ`]; a guard on the hash alone would let the
+    /// append mark that entry covered mid-rebuild. `NULL` compares as `0`,
+    /// as [`read_entry_row`] reads it.
     #[allow(clippy::too_many_arguments)]
     async fn write_entry_row(
         &self,
@@ -1713,7 +1725,7 @@ impl EncryptedChatHistoryStore {
         payload: &ChatConversationPayload,
         sealed: &SealedEntry,
         source_seq: i64,
-        expected_hash: Option<&[u8]>,
+        expected: Option<(&[u8], i64)>,
     ) -> ChatHistoryResult<()> {
         let task_id = payload.extra_metadata.get(keys::TASK_ID).cloned();
         let ahr_path = payload.extra_metadata.get(keys::AHR_PATH).cloned();
@@ -1723,14 +1735,15 @@ impl EncryptedChatHistoryStore {
         let turn_count = i64::try_from(payload.turns.len()).unwrap_or(i64::MAX);
         let uncompressed = i64::try_from(sealed.uncompressed_bytes).unwrap_or(i64::MAX);
         let compressed = i64::try_from(sealed.compressed_bytes).unwrap_or(i64::MAX);
-        let affected = if let Some(expected) = expected_hash {
+        let affected = if let Some((expected_hash, expected_seq)) = expected {
             let sql = portable_conn(
                 conn,
                 "UPDATE chat_sessions SET provider = ?, task_id = ?, ahr_path = ?, \
                      turn_count = ?, uncompressed_bytes = ?, compressed_bytes = ?, \
                      created_at = ?, updated_at = ?, last_synced_at = ?, content_hash = ?, \
                      encrypted_summary_blob = ?, encrypted_payload_blob = ?, index_source_seq = ? \
-                 WHERE session_id = ? AND org_id = ? AND content_hash = ?",
+                 WHERE session_id = ? AND org_id = ? AND content_hash = ? \
+                   AND COALESCE(index_source_seq, 0) = ?",
             );
             sqlx::query(&sql)
                 .bind(&sealed.provider)
@@ -1748,7 +1761,8 @@ impl EncryptedChatHistoryStore {
                 .bind(source_seq)
                 .bind(session_id)
                 .bind(org_id)
-                .bind(expected)
+                .bind(expected_hash)
+                .bind(expected_seq)
                 .execute(&mut *conn)
                 .await?
                 .rows_affected()
@@ -1867,6 +1881,9 @@ struct PreparedSessionIndexAppend {
     source_seq: i64,
     /// The content hash the entry was read with: the compare-and-set's guard.
     expected_hash: Vec<u8>,
+    /// The `index_source_seq` the entry was read with (`NULL` as `0`): the
+    /// guard's other half.
+    expected_source_seq: i64,
     tokens: Vec<([u8; BLIND_TOKEN_HMAC_LEN], BlindTokenKind)>,
     /// The text turns the append adds.
     added: usize,
@@ -2966,6 +2983,89 @@ mod tests {
             "a rebuild changing {difference} of {} tokens wrote {written} blind-index rows",
             reference.len()
         );
+        db.close().await;
+    }
+
+    /// An append's compare-and-set guards the entry's recording sequence as
+    /// well as its content hash (Fleet-Session-Archive.md §4 "How a rebuild
+    /// writes"). The append reads the entry, then a rebuild writes content
+    /// identical to what it read but marks the entry pending
+    /// ([`PENDING_SOURCE_SEQ`]), as a rebuild's first step does before its
+    /// blind index is complete. The append must lose the race and read
+    /// again; a guard on the hash alone let it mark the entry covered
+    /// mid-rebuild, hiding it from catch-up.
+    #[tokio::test]
+    async fn an_append_loses_its_compare_and_set_to_a_rebuild_that_marked_the_entry_pending() {
+        let dir = tempfile::tempdir().expect("dir");
+        let url =
+            crate::connection::sqlite_url_from_path(&dir.path().join("index.sqlite")).expect("url");
+        let db = crate::Database::open(&url, &crate::PoolConfig::default()).await.expect("db");
+        let store = EncryptedChatHistoryStore::open_with_master_key(
+            db.pool().clone(),
+            SymmetricKey::from_bytes([5; KEY_LEN]),
+        )
+        .await
+        .expect("store");
+        let mut conn = db.pool().acquire().await.expect("connection");
+        store
+            .replace_session_index(&mut conn, &doc("org-a", "live", "the walrus plan"))
+            .await
+            .expect("seed entry");
+        let append = SessionIndexAppend {
+            org_id: "org-a".to_string(),
+            session_id: "live".to_string(),
+            entries: vec![SessionIndexEntry {
+                event_idx: Some(2),
+                kind: IndexedTurnKind::AssistantMessage,
+                text: "and the otters".to_string(),
+                created_at: None,
+            }],
+            source_seq: 2,
+            ..SessionIndexAppend::default()
+        };
+        let stored =
+            read_entry_row(&mut conn, "org-a", "live").await.expect("read").expect("entry");
+        assert_ne!(
+            stored.source_seq, PENDING_SOURCE_SEQ,
+            "the seeded entry is covered"
+        );
+        let prepared = store.build_session_index_append(&append, &stored).expect("prepared");
+
+        let hash_before: Vec<u8> =
+            sqlx::query_scalar("SELECT content_hash FROM chat_sessions WHERE session_id = 'live'")
+                .fetch_one(&mut *conn)
+                .await
+                .expect("hash");
+        sqlx::query("UPDATE chat_sessions SET index_source_seq = ? WHERE session_id = 'live'")
+            .bind(PENDING_SOURCE_SEQ)
+            .execute(&mut *conn)
+            .await
+            .expect("the rebuild marks the entry pending");
+
+        let outcome = store
+            .write_session_index_append(&mut conn, &append, &prepared)
+            .await
+            .expect("write");
+        assert!(
+            matches!(outcome, SessionIndexAppendOutcome::Conflict),
+            "the append overwrote an entry a rebuild had marked pending: {outcome:?}"
+        );
+        let (hash_after, seq_after): (Vec<u8>, Option<i64>) = sqlx::query_as(
+            "SELECT content_hash, index_source_seq FROM chat_sessions WHERE session_id = 'live'",
+        )
+        .fetch_one(&mut *conn)
+        .await
+        .expect("row");
+        assert_eq!(
+            hash_after, hash_before,
+            "the entry is as the rebuild left it"
+        );
+        assert_eq!(
+            seq_after,
+            Some(PENDING_SOURCE_SEQ),
+            "the entry stays pending"
+        );
+        drop(conn);
         db.close().await;
     }
 
