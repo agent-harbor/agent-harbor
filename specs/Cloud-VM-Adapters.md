@@ -366,7 +366,7 @@ outbox is not yet specified.
 | `key-name`                                     | `KeyName`                                                                                                                                                                                            |
 | `iam-instance-profile`                         | `IamInstanceProfile.Arn` for an ARN, else `IamInstanceProfile.Name`                                                                                                                                  |
 | `root-volume-size-gb`, `root-volume-encrypted` | `BlockDeviceMapping.1` on the AMI's root device (`DescribeImages` `rootDeviceName`): `Ebs.VolumeSize`, `Ebs.Encrypted`                                                                               |
-| `architecture`                                 | no `RunInstances` parameter; the base image is resolved with `DescribeImages` filter `architecture`                                                                                                  |
+| `architecture`                                 | no `RunInstances` parameter; it is the architecture of the base image the launcher looks up ([Base image lookup](#base-image-lookup))                                                                |
 | `require-imdsv2`                               | `MetadataOptions.HttpTokens` = `required` or `optional`, `MetadataOptions.HttpEndpoint=enabled`                                                                                                      |
 | `associate-public-ip`                          | `NetworkInterface.1.AssociatePublicIpAddress`; the subnet and security groups then move onto that interface (`NetworkInterface.1.SubnetId`, `NetworkInterface.1.SecurityGroupId.N`), as EC2 requires |
 
@@ -379,6 +379,36 @@ public IP (`ipAddress`), private IP and architecture are the instance's
 own, as EC2 reports them now, never remembered from the launch. EC2's
 `arm64` is reported as `aarch64`. `list_vms` lists the instances that
 carry the `ah-vm-id` tag, without terminated or terminating ones.
+
+### Base image lookup
+
+A launch whose image is an `ami-…` id boots that AMI. Any other image
+names the Agent Harbor base image
+([Cloud-VM-Base-Images.md](Cloud-VM-Base-Images.md) §1, §2.2): `default`
+(the sentinel a launch without an image passes), `agent-harbor-base-<arch>`
+(the newest image of a channel) or `agent-harbor-base-<arch>-<version>`
+(one version, deprecated or not), each optionally suffixed `@<channel>`
+(`edge`, `stable` or `lts`; `stable` when absent). The architecture is the
+one the reference names, else `[cloud.aws] architecture` (EC2's `arm64` is
+AH's `aarch64`), else `x86_64`; a reference that names an architecture
+other than the configured one is refused, as is any other image string.
+
+The launcher calls `DescribeImages` for the account's own images
+(`Owner=self`) carrying the `ah-name` tag key and of the requested EC2
+`architecture`, and selects among them on its side. An image matches when
+its tags say `ah-name=agent-harbor-base-<arch>`, `ah-arch=<arch>`, the
+requested `ah-channel`, and a well-formed `ah-version` (the requested one,
+when the reference pins one), and EC2's own `architecture` attribute is the
+requested architecture: the tag is what the image was published as, the
+attribute what it boots as, and a mislabelled image is never launched.
+Among the matches the newest `ah-version` wins, compared field by field as
+numbers; equal versions are ordered by `creationDate` (newest first) and
+then by image id, so the choice does not depend on the order EC2 lists
+images in. When nothing matches the launch is refused before
+`RunInstances`, and the error lists every image `DescribeImages` returned
+with its tags and the reason it was passed over. The session base image
+template (`infra/packer/aws-session-base.pkr.hcl`) applies exactly these
+tags.
 
 ### Guest callbacks and the server TLS pin
 
@@ -405,6 +435,47 @@ wrong pin fails the enrollment closed.
 The daemon must be reachable at the public address on its REST and fleet
 ports; binding and exposing them is deployment work outside this
 contract.
+
+The pin covers the fleet listener's certificate only. An AWS launch
+always carries its bootstrap payload in band (`UserData`): the adapter
+renders it with no second-stage pickup ticket, so a payload too large
+for `UserData` fails the launch instead of switching to the second-stage
+fetch of [Cloud-VM-Bootstrap-Wire.md §5](Cloud-VM-Bootstrap-Wire.md#5-payload-too-large-fallback-second-stage-fetch),
+and no AWS guest dials the REST pickup endpoint, whose certificate this
+pin does not cover. Wiring the second stage for AWS needs the REST
+listener's own pin in the descriptor (recorded in
+`issues/2026-11-15-aws-launches-never-take-the-second-stage-pickup.org`).
+
+### Cloud VM image starting points
+
+A REST task may name a starting point whose selected artifact is a
+`cloud-vm-image` exactly (`from_snapshot` set to the starting point's
+id). Automatic selection does not reach a cloud image today: its
+runtime selectors map only the `local` and `devcontainer` runtimes, to
+OCI images. Whether automatic selection may ever pick a cloud image (a
+launch costs money) is **pending a manager decision**; no spec settles
+it, and until it is decided only an exact selection reaches the route.
+The task executor routes it to the cloud VM image
+launcher, which launches it through the daemon's cloud launcher for
+provider `aws-ec2`, the provider whose guest callbacks are derived from
+`cloud.public-address`. The launch takes the same path as
+`POST /api/v1/vm-sessions/launch`, called in process by the daemon: the
+server mints the instance's bootstrap token, reserves its lease, and the
+operations worker calls `RunInstances` with the artifact's AMI as
+`ImageId` and the BI1 payload as `UserData`; the server waits for the
+guest to enroll and runs the session's agent and prompt there as a child
+VM session whose parent is the task's session, then tears the instance
+down. The task's session completes when the child's agent exits with 0
+and fails otherwise, with a delegation event naming the child; a launch
+that is refused, or whose guest does not enroll before its bootstrap
+token expires, fails the session with the reason. A cloud image cannot
+take a dirty source-only delta first.
+
+Not carried to the child yet: agent credentials and Extras (which
+`ah agent start` gathers on the client), and per-session launch options
+(the instance is shaped by `[cloud.aws]`). Other cloud providers, and a
+REST server that is not the daemon (`ah-rest-server`), still fail the
+route closed with a configuration error.
 
 ## Image management
 
