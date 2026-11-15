@@ -13,6 +13,9 @@
 pub mod account_health;
 pub mod account_limits;
 pub mod account_policy;
+// The five-hour (binding-window) admission gate, stage 2 of MAS-INV1
+// (milestone EWS8): pure functions the selection library calls.
+pub mod admission;
 pub mod amp_login;
 pub mod cdp_enrollment;
 pub mod cdp_login;
