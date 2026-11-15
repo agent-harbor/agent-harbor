@@ -683,6 +683,18 @@ fn samples() -> Vec<(&'static str, SessionEvent)> {
                 timestamp: 1006,
             }),
         ),
+        (
+            "SpendWarning",
+            SessionEvent::SpendWarning(SessionSpendWarningEvent {
+                scope: b"scope".to_vec(),
+                window: b"window".to_vec(),
+                unit: b"unit".to_vec(),
+                limit: 1007,
+                spent: 1008,
+                soft_warn_percent: 80,
+                timestamp: 1009,
+            }),
+        ),
     ]
 }
 
@@ -762,6 +774,57 @@ fn this_build_writes_the_pinned_builds_bytes() {
              compatibility of the SSZ union)",
             to_hex(&written),
             to_hex(&bytes)
+        );
+    }
+}
+
+/// The variant names of `SessionEvent` in declaration order, read from the
+/// source: the union selector of a variant is its position here. Reading the
+/// source (rather than a sample) means a variant inserted in the middle is
+/// caught even before anyone has written a sample for it.
+fn declared_variants() -> Vec<String> {
+    let source = include_str!("../src/types.rs");
+    let body = source
+        .split("pub enum SessionEvent {")
+        .nth(1)
+        .expect("the SessionEvent declaration")
+        .split("\n}\n")
+        .next()
+        .expect("the end of the enum");
+    body.lines()
+        .filter(|line| line.starts_with("    ") && !line.starts_with("     "))
+        .filter_map(|line| {
+            let name = line.trim().split('(').next()?;
+            let tuple = line.trim().ends_with("),");
+            (tuple && name.chars().next()?.is_ascii_uppercase()).then(|| name.to_string())
+        })
+        .collect()
+}
+
+/// A variant inserted anywhere but the end of the union moves the selector of
+/// every variant after it, so a peer of the previous fleet pin decodes those
+/// events as the wrong variant (`specs/Session-Events.md` § Wire compatibility
+/// of the SSZ union, rule 1). This compares the declaration order with the
+/// selectors in the pinned build's fixture, by name, so the failure names the
+/// variant that was displaced and where it now sits. Fleet pin 22's first
+/// candidate failed the infra bump this way (`SpendWarning` declared before
+/// `DispatcherRestarted`).
+#[test]
+fn no_variant_is_declared_before_a_variant_the_pinned_build_shipped() {
+    let declared = declared_variants();
+    for (name, bytes) in golden() {
+        let pinned = usize::from(bytes[0]);
+        let now = declared
+            .iter()
+            .position(|d| *d == name)
+            .unwrap_or_else(|| panic!("{name}: shipped in the pinned build but not declared"));
+        assert_eq!(
+            now,
+            pinned,
+            "{name} has union selector {now}, the pinned build wrote {pinned}: {} now sits at \
+             {pinned}, so a variant was inserted before {name} instead of being appended after {}",
+            declared.get(pinned).map_or("nothing", String::as_str),
+            declared.last().expect("variants")
         );
     }
 }

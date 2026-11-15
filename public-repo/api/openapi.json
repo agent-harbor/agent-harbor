@@ -21939,29 +21939,6 @@
           {
             "allOf": [
               {
-                "$ref": "#/components/schemas/SessionSpendWarningEvent",
-                "description": "Spend circuit-breaker: a limit reached its soft threshold for the first\ntime in its window (`specs/Spend-Circuit-Breakers.md` §\"Boundary 1\")."
-              },
-              {
-                "type": "object",
-                "required": [
-                  "type"
-                ],
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "enum": [
-                      "spend_warning"
-                    ]
-                  }
-                }
-              }
-            ],
-            "description": "Spend circuit-breaker: a limit reached its soft threshold for the first\ntime in its window (`specs/Spend-Circuit-Breakers.md` §\"Boundary 1\")."
-          },
-          {
-            "allOf": [
-              {
                 "$ref": "#/components/schemas/SessionDispatcherRestartedEvent",
                 "description": "Objective: the loop driver respawned a fresh dispatcher to continue a\ncampaign (Prevented-Halts source)."
               },
@@ -22625,6 +22602,29 @@
               }
             ],
             "description": "Badge attribution: the private message digest of the commit the\npreceding `SessionGitCommitAttributed` named\n(`specs/Public-Telemetry-Badges.md`). Appended last so every earlier\nSSZ union index is unchanged; a reader that does not know it drops it\nand keeps the commit."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionSpendWarningEvent",
+                "description": "Spend circuit-breaker: a limit reached its soft threshold for the first\ntime in its window (`specs/Spend-Circuit-Breakers.md` §\"Boundary 1\").\nAppended last so every earlier SSZ union index is unchanged: it was\nfirst declared between `ProxyRateLimitAbsorbed` and\n`DispatcherRestarted`, which moved the selector of every variant from\n`DispatcherRestarted` on by one against the fleet's pin."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "spend_warning"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "Spend circuit-breaker: a limit reached its soft threshold for the first\ntime in its window (`specs/Spend-Circuit-Breakers.md` §\"Boundary 1\").\nAppended last so every earlier SSZ union index is unchanged: it was\nfirst declared between `ProxyRateLimitAbsorbed` and\n`DispatcherRestarted`, which moved the selector of every variant from\n`DispatcherRestarted` on by one against the fleet's pin."
           }
         ]
       },
