@@ -68,7 +68,7 @@ const MIGRATION_CHECKSUM_MANIFEST: &str = include_str!("fixtures/migration_check
 /// SHA-384 of `MIGRATION_CHECKSUM_MANIFEST` itself. Appending a migration
 /// changes the manifest, so this constant moves with it in the same commit,
 /// which makes every manifest change a visible, reviewable act.
-const MIGRATION_CHECKSUM_MANIFEST_SHA384: &str = "c1a2c27a8f609bf2060a35adb843191f613c022f5f46d3a0c1d0aec569e90b7c955cf229c5b651e7f370e8446857de07";
+const MIGRATION_CHECKSUM_MANIFEST_SHA384: &str = "0c7167936172bf62cfac4ff638c34ec9c9c7a58e71d8a7fd851e140631aef845c245b1928fcc5abcbaacb79d847a699b";
 
 /// Repository-relative directories whose `.sql` files the manifest must pin
 /// completely, with the versioning convention their runner expects.

@@ -14066,7 +14066,8 @@
           "delegated-agent",
           "sub-session",
           "operation",
-          "conversation"
+          "conversation",
+          "manager"
         ]
       },
       "LaunchExecutionProfile": {

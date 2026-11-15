@@ -750,6 +750,14 @@ pub struct ServerConfig {
     /// scheduler. A shared handle, empty when the server starts.
     pub inbox_claims: crate::inbox_claims::InboxClaims,
 
+    /// Where the Manager's sessions are made from: the workspace whose
+    /// journal seeds them and the directory they run in
+    /// (`specs/Manager-Agent.md` § The seed). With a resolved
+    /// [`Self::manager_agent`], the server starts its Manager over the
+    /// fresh-spawn mechanism ([`crate::manager_fresh_spawn::install`]).
+    /// `None` by default: no Manager session is made.
+    pub manager_spawn: Option<crate::manager_fresh_spawn::ManagerSpawnConfig>,
+
     /// The device daemon's breakage-report outbox (milestone BI5b,
     /// `specs/Breakage-Ingestion-API.md` § Architecture): the routes
     /// `POST /api/v1/breakage-reports/outbox` and
@@ -1394,6 +1402,7 @@ impl Default for ServerConfig {
             manager_evaluation: Default::default(),
             manager_agent: None,
             inbox_claims: Default::default(),
+            manager_spawn: None,
             breakage_reports: None,
             rendezvous_url: None,
             workspace_root: None,

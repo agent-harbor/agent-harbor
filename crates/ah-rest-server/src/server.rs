@@ -460,6 +460,11 @@ impl Server {
         // Inbox Prioritization M6: the Manager's evaluation scheduler
         // (`specs/Manager-Agent.md` § The evaluation scheduler). Started only
         // when the server was given a Manager LLM.
+        // Its Manager makes a fresh session per evaluation when the server is
+        // told where they are made from (`crate::manager_fresh_spawn`).
+        if let Err(error) = crate::manager_fresh_spawn::install(&state).await {
+            state.config.manager_evaluation.refuse(format!("{error:#}"));
+        }
         if let Some(scheduler) = crate::evaluation_scheduler::start_evaluation_scheduler(&state) {
             dependency_tasks.push(
                 task_names::MANAGER_EVALUATION_SCHEDULER,
