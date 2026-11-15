@@ -248,6 +248,13 @@ pub const CLAUDE_FORK_SESSION: OptionSpelling = OptionSpelling {
     short: None,
 };
 
+/// Claude Code's `--session-id <uuid>`: the id a new conversation starts
+/// under (a fork's, with `--fork-session`).
+pub const CLAUDE_SESSION_ID: OptionSpelling = OptionSpelling {
+    long: "session-id",
+    short: None,
+};
+
 /// Whether the operator's passthrough resumes or continues a Claude Code
 /// session (`--resume`/`-r` or `--continue`/`-c`).
 ///
@@ -279,6 +286,27 @@ pub fn claude_in_place_resume_id(args: &[String]) -> Option<String> {
     }
     let last = option_values(args, &CLAUDE_RESUME).into_iter().next_back()?;
     uuid::Uuid::parse_str(last).ok().map(|id| id.hyphenated().to_string())
+}
+
+/// The conversation a Claude Code launch runs under by its own arguments: the
+/// one it resumes in place ([`claude_in_place_resume_id`]), or else the one it
+/// starts with `--session-id <uuid>` (the Manager's proxy-fed baseline,
+/// `specs/Manager-Agent.md` § "the proxy-fed baseline host"). The launcher
+/// pins this id rather than a new one, so Claude Code is never handed a
+/// second `--session-id`. `None` for a fork, which runs under an id it does
+/// not name, and for any other launch.
+pub fn claude_own_conversation_id(args: &[String]) -> Option<String> {
+    claude_in_place_resume_id(args).or_else(|| {
+        if contains_option(args, &CLAUDE_FORK_SESSION) {
+            return None;
+        }
+        // Only the hyphenated spelling, which Claude Code's requests carry as
+        // given: a braced or URN form the `uuid` crate also reads would be
+        // taken for the pinned id while Claude Code reports another.
+        let last = option_values(args, &CLAUDE_SESSION_ID).into_iter().next_back()?;
+        let id = uuid::Uuid::parse_str(last).ok()?.hyphenated().to_string();
+        last.eq_ignore_ascii_case(&id).then_some(id)
+    })
 }
 
 /// The Claude Code conversation a launch continues, in place or as a fork:
@@ -845,6 +873,38 @@ mod tests {
             AgentSoftware::Claude,
             &args(&["--", "--dangerously-skip-permissions"])
         ));
+    }
+
+    /// The conversation a launch runs under by its own arguments: the one it
+    /// resumes in place, or the one it starts with `--session-id <uuid>`
+    /// (the Manager's proxy-fed baseline, `specs/Manager-Agent.md` § "the
+    /// proxy-fed baseline host"). A fork runs under a new id it does not
+    /// name, and a value that is not an id names none.
+    #[test]
+    fn a_claude_launch_names_the_conversation_it_runs_under() {
+        let id = "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f";
+        let other = "5b1f3c1e-0000-4000-8000-000000000001";
+        let args = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        for (launch, expected) in [
+            (args(&["--session-id", id]), Some(id)),
+            (args(&[&format!("--session-id={id}"), "-p", "q"]), Some(id)),
+            (args(&["--session-id", &id.to_uppercase()]), Some(id)),
+            (args(&["--session-id", other, "--session-id", id]), Some(id)),
+            (args(&["--resume", id]), Some(id)),
+            (args(&["--resume", other, "--fork-session"]), None),
+            (args(&["--session-id", "not-an-id"]), None),
+            (args(&["--session-id", &format!("{{{id}}}")]), None),
+            (args(&["--session-id", id, "--fork-session"]), None),
+            (args(&["--session-id"]), None),
+            (args(&["--", "--session-id", id]), None),
+            (args(&["-p", "q"]), None),
+        ] {
+            assert_eq!(
+                claude_own_conversation_id(&launch).as_deref(),
+                expected,
+                "{launch:?}"
+            );
+        }
     }
 
     #[test]

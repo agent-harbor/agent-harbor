@@ -5865,6 +5865,75 @@ async fn task_executor_launch_args_carry_the_tool_allow_list_and_sandbox_posture
     Ok(())
 }
 
+/// A Manager baseline launch (`settings.managerFeed`) reaches the `ah claude`
+/// launcher as Claude Code's own arguments after `--`, which the real
+/// launcher hands the agent verbatim: `--session-id S` to start the
+/// conversation, `--resume S` to feed it and `--resume S --fork-session` to
+/// fork it. Any other launch adds nothing, and a setting on a launch the
+/// Manager did not make (no `manager` contract: `POST /api/v1/sessions`, an
+/// SDK sub-session), on another agent or beside a branch resume refuses the
+/// launch.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn task_executor_launch_args_carry_the_manager_feed_launch() -> anyhow::Result<()> {
+    const ID: &str = "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f";
+    let db = Arc::new(Database::open_in_memory().await?);
+    let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let session_with = |settings: serde_json::Value, software: AgentSoftware| {
+        let session_store = Arc::clone(&session_store);
+        async move {
+            let mut request = make_request();
+            request.agents[0].agent.software = software;
+            request.agents[0].settings = serde_json::from_value(settings)?;
+            let session_id = session_store.create_session(&request).await?.pop().unwrap();
+            anyhow::Ok(session_store.get_session(&session_id).await?.expect("session").session)
+        }
+    };
+
+    let plain = session_with(serde_json::json!({}), AgentSoftware::Claude).await?;
+    assert!(manager_feed_cli_args(&plain, false, false)?.is_empty());
+
+    for (launch, native) in [
+        ("start", vec!["--session-id", ID]),
+        ("resume", vec!["--resume", ID]),
+        ("fork", vec!["--resume", ID, "--fork-session"]),
+    ] {
+        let settings = serde_json::json!({ "managerFeed": {
+            "conversation": ID, "launch": launch, "stateDir": "/var/lib/ah/manager-feed",
+        }});
+        let session = session_with(settings.clone(), AgentSoftware::Claude).await?;
+        let args = manager_feed_cli_args(&session, true, false)?;
+        assert!(
+            manager_feed_cli_args(&session, false, false).is_err(),
+            "{launch} on a launch the Manager did not make"
+        );
+
+        let mut cli_args = vec![
+            "ah".to_string(),
+            "claude".to_string(),
+            "--no-record".to_string(),
+        ];
+        cli_args.push("the prompt".to_string());
+        cli_args.extend(args);
+        let parsed = parse_ah_cli(cli_args)?;
+        let Some(ah_cli::Commands::Claude(claude)) = parsed.command else {
+            panic!("expected the claude launcher");
+        };
+        assert_eq!(claude.extra_args, native, "{launch}");
+        assert!(
+            manager_feed_cli_args(&session, true, true).is_err(),
+            "{launch} with a branch resume"
+        );
+
+        let codex = session_with(settings, AgentSoftware::Codex).await?;
+        assert!(
+            manager_feed_cli_args(&codex, true, false).is_err(),
+            "{launch} on Codex"
+        );
+    }
+    Ok(())
+}
+
 /// The account a task's agent entry chose (`settings.account`,
 /// `settings.accountsStrategy`; ACCP-AREQ2) survives the session store and
 /// reaches the `ah claude` launcher as `--account NAME` or `--accounts-strategy

@@ -1134,6 +1134,49 @@ fn account_choice_cli_args(session: &Session) -> anyhow::Result<Vec<String>> {
     Ok(args)
 }
 
+/// Claude Code's own arguments for a process of the Manager's proxy-fed
+/// baseline conversation, from the agent entry's `managerFeed` setting
+/// (`specs/Manager-Agent.md` § "the proxy-fed baseline host"): `--session-id
+/// S` to start it, `--resume S` to feed it, `--resume S --fork-session` to
+/// fork it, after the launcher's `--`. Empty for every other launch. They go
+/// last on the launcher's command line, since everything after `--` is the
+/// agent's.
+///
+/// `launched_by_manager` is whether the execution contract the session
+/// launches under was admitted for the launch caller `manager`. This is the
+/// check that holds whatever route stored the setting: task creation refuses
+/// it from other callers (`handlers::tasks::validate_manager_feed`), but a
+/// session created without a contract (`POST /api/v1/sessions`) or one whose
+/// agent was copied from another session's (an SDK sub-session) would
+/// otherwise start, resume or fork the Manager's conversation by its id.
+///
+/// So the setting on any other launch, on an agent other than Claude Code, a
+/// stored setting that does not parse, or one on a session that also resumes
+/// a branch (which ends the launcher's options itself) is an error: the agent
+/// is not started as some other conversation than the one named.
+fn manager_feed_cli_args(
+    session: &Session,
+    launched_by_manager: bool,
+    resumes_branch: bool,
+) -> anyhow::Result<Vec<String>> {
+    let Some(launch) = ah_domain_types::manager_feed_launch::ManagerFeedLaunch::from_settings(
+        &session.agent.settings,
+    )?
+    else {
+        return Ok(Vec::new());
+    };
+    if !launched_by_manager {
+        anyhow::bail!("settings.managerFeed is honoured only on the Manager's own launches");
+    }
+    if session.agent.agent.software != AgentSoftware::Claude {
+        anyhow::bail!("settings.managerFeed names a Claude Code conversation");
+    }
+    if resumes_branch {
+        anyhow::bail!("settings.managerFeed cannot be combined with a branch resume");
+    }
+    Ok(launch.cli_args())
+}
+
 /// The largest prompt the executor passes as an argv element. Linux refuses a
 /// single argument over `MAX_ARG_STRLEN` (32 pages, 128 KiB); half of that
 /// leaves room for the multi-byte expansion of a prompt's encoding on any
@@ -6288,6 +6331,21 @@ impl TaskExecutor {
                 "Launching session branch child in resume mode over its seeded native session"
             );
         }
+
+        // The Manager's baseline conversation (`manager_feed_cli_args`):
+        // after every other launcher argument, since it ends them with `--`.
+        let launched_by_manager = launch_context.contract.as_ref().is_some_and(|contract| {
+            contract.stored.caller_kind
+                == ah_rest_api_contract::execution_profiles::LaunchCallerKind::Manager.as_str()
+        });
+        extra_cli_args.extend(
+            manager_feed_cli_args(
+                &internal_session.session,
+                launched_by_manager,
+                branch_resume.is_some(),
+            )
+            .with_context(|| format!("refusing to launch session {session_id}"))?,
+        );
 
         // A session launched under its task's launch envelope gets its OWN
         // agent's credentials and no others (`envelope_launch`); no session
