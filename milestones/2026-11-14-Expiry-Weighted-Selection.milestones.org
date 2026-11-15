@@ -892,6 +892,7 @@
     credit exists); the policy is in the banked-reset section of the spec.
   - Not selection: OD-30 became RLP-AREQ8 in Remote-LLM-Proxy.md (Luna fallback as a user setting) and has its own issue.
 
-  That second file needs the executor table, the dependency order (admission before entitlement and the reserve planner, banked
-  resets last) and the tests for the interactive gate, the automatic claim policy and the uniform reading rule, none of which
-  are in the test strategy yet.
+  That second file is =2026-11-15-Model-Access-And-Reserve-Planning.milestones.org=. It has the executor table and the
+  dependency order (admission before entitlement and the reserve planner, banked resets last). The tests it needs are in the
+  test strategy: the automatic claim policy and banked resets are SEL-T-440 to SEL-T-458, the uniform reading rule is
+  SEL-T-712, and the interactive gate is SEL-T-110 (amended for OD-25) with SEL-T-456 for the reset offer.
