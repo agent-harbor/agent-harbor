@@ -635,6 +635,13 @@ pub struct ServerConfig {
     /// daemon's credential registry (`credential_registry`), when it has one;
     /// without either, no payment is ever filled.
     pub payment_methods: Option<crate::payment_methods::SharedPaymentMethods>,
+    /// The organization's compute acquisition document
+    /// (`fleet.compute-acquisition.guide-path`): the Markdown file whose
+    /// `Delivery details` and `Hosting details` sections a prepared compute
+    /// order takes where a machine goes from ([`crate::compute_orders`],
+    /// FBAL-AREQ9). `None`: no order is prepared; the review reports its
+    /// measurements and asks for the document.
+    pub compute_acquisition_guide: Option<std::path::PathBuf>,
 
     /// SDS9: the helper process that reads the Apple Messages store for its
     /// history adapter (`ah history read-apple-messages`; the daemon never
@@ -1404,6 +1411,7 @@ impl Default for ServerConfig {
             endpoint_credentials: None,
             session_credentials: None,
             payment_methods: None,
+            compute_acquisition_guide: None,
             history_store_reader: None,
             endpoint_approval_timeout: crate::endpoint_brokers::DEFAULT_APPROVAL_TIMEOUT,
             step_up_factors_path: None,

@@ -2076,6 +2076,7 @@ dependencies = [
  "ah-domain-types",
  "ah-local-db",
  "ah-process-output",
+ "ah-rest-api-contract",
  "ah-subscriptions",
  "ah-vault-crypto",
  "anyhow",
@@ -14756,7 +14757,7 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 [[package]]
 name = "oq-core"
 version = "0.1.0"
-source = "git+https://github.com/agent-harbor/oq.git?rev=7f255222e6d39d8c2fc1aa130dac297829dae97d#7f255222e6d39d8c2fc1aa130dac297829dae97d"
+source = "git+https://github.com/agent-harbor/oq.git?rev=4a2b979480ea1bf1c2ef28133762b5e0006dabd8#4a2b979480ea1bf1c2ef28133762b5e0006dabd8"
 dependencies = [
  "jaq-core",
  "jaq-json",

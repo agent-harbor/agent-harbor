@@ -12,6 +12,7 @@ pub mod account_picker;
 pub mod approvals;
 pub mod bindings;
 pub mod channels;
+pub mod compute_orders;
 pub mod connector_catalog;
 pub mod context_breakdown;
 pub mod cross_agent_messaging;
@@ -59,6 +60,7 @@ pub use ah_domain_types::{
 pub use approvals::*;
 pub use bindings::*;
 pub use channels::*;
+pub use compute_orders::*;
 pub use connector_catalog::*;
 pub use context_breakdown::*;
 pub use cross_agent_messaging::*;

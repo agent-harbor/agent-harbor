@@ -4290,13 +4290,20 @@ Per-user preferences stored server-side. Per-user storage is the requirement
 preferences are persisted to `~/.config/agent-harbor/preferences.json`; in
 multi-tenant mode each user of an organization holds a preferences document of
 their own, keyed by the organization and the authenticated user (the JWT `sub`,
-or the `user_id` of a per-user API key; a caller with no user identity, such as
-the shared API key, is the deployment owner), and one user's `PUT` is never
-seen by another user of the organization. Current behaviour of the store: in
-multi-tenant mode the document is keyed by the organization alone, so the users
-of one organization share it; per-user storage is milestone M12e of
-[the status-row plan](../../milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org)
-([issue](../../issues/2026-11-14-multi-tenant-user-preferences-are-stored-per-organization-not-per-user.org)).
+or the user id of a hosted browser session). One user's `PUT` is never seen by
+another user of the organization, and organizations stay isolated. A caller
+with no user identity is the deployment owner and holds a document of its own;
+no credential accepted on this route lacks an identity today, because the
+ApiKey scheme is not accepted in multi-tenant mode (so no API key has a
+document) and an SDK token is refused. The user id is encoded into a single
+file name that cannot leave the preferences root and cannot collide with
+another user's (lowercase hex of its UTF-8 bytes, or the SHA-256 of an id
+longer than 100 bytes); an empty user id is refused. The store neither copies
+nor deletes the organization-level files of the earlier layout
+(`<root>/<org>/preferences.json`): they are left untouched and unread, and a
+user without a document starts from an empty one
+([issue](../../issues/2026-11-14-multi-tenant-user-preferences-are-stored-per-organization-not-per-user.org)
+for the open question of migrating them).
 PUT requests use merge semantics: only the fields present in the request body
 are updated.
 

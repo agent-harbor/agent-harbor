@@ -511,6 +511,19 @@ impl Executor {
         hello_org: &str,
         features: Vec<FeatureDescriptor>,
     ) -> (std::result::Result<Self, String>, quinn::Connection) {
+        let hello = Hello::new(executor_id, AuthzContext::new(hello_org)).with_features(features);
+        Self::connect_with_hello(ca, gateway, svid, hello).await
+    }
+
+    /// [`Self::connect`] sending `hello` as it is (its labels and resources
+    /// included).
+    async fn connect_with_hello(
+        ca: &TestCa,
+        gateway: SocketAddr,
+        svid: &Svid,
+        hello: Hello,
+    ) -> (std::result::Result<Self, String>, quinn::Connection) {
+        let hello_org = hello.authz_context.org_id.clone();
         let mut endpoint =
             Endpoint::client("127.0.0.1:0".parse().unwrap()).expect("client endpoint");
         endpoint.set_default_client_config(executor_client_config(ca, svid));
@@ -520,7 +533,6 @@ impl Executor {
             .await
             .expect("complete the mTLS handshake");
         let (mut send, mut recv) = connection.open_bi().await.expect("open the control stream");
-        let hello = Hello::new(executor_id, AuthzContext::new(hello_org)).with_features(features);
         write_message(&mut send, &ControlMessage::Hello(hello))
             .await
             .expect("send Hello");
@@ -549,7 +561,7 @@ impl Executor {
         });
         (
             Ok(Self {
-                org_id: hello_org.to_string(),
+                org_id: hello_org,
                 connection: connection.clone(),
                 exec_calls,
                 _endpoint: endpoint,
@@ -2491,4 +2503,240 @@ impl LocalDaemon {
             x509_parser::certificate::X509Certificate::from_der(der.as_ref()).expect("parse");
         cert.validity().not_after.timestamp()
     }
+}
+
+// ---------------------------------------------------------------------------
+// Compute orders verified by enrollment (AQ8, FBAL-AREQ9)
+// ---------------------------------------------------------------------------
+
+/// Record in the issuance store, as the enrollment service does, that
+/// `LOCAL_TENANT` issued `svid` to `vm_id` at `issued_at` (Unix seconds).
+async fn record_svid(database: &Database, svid: &Svid, vm_id: &str, issued_at: i64) {
+    ah_local_db::IssuedSvidStore::new(database.pool())
+        .record_issued(&ah_local_db::IssuedSvidRow {
+            serial_hex: svid.serial_hex.clone(),
+            tenant: LOCAL_TENANT.to_string(),
+            team_id: None,
+            owner_user_id: None,
+            project: None,
+            vm_id: vm_id.to_string(),
+            spiffe_id: executor_spiffe_id(vm_id),
+            issued_at,
+            expires_at: chrono::Utc::now().timestamp() + 3_600,
+            revoked_at: None,
+            session: None,
+            managed: None,
+        })
+        .await
+        .expect("record the executor's SVID");
+}
+
+/// A compute order for `machines` Linux x86_64 machines from an `example.test`
+/// vendor, approved at `approved_at`, as the approval route leaves it: a
+/// completed approval request carrying the order and an approving decision.
+async fn approved_compute_order(
+    database: &Database,
+    tenant: &ah_local_db::TenantContext,
+    machines: u32,
+    approved_at: chrono::DateTime<chrono::Utc>,
+) -> ah_local_db::LoginRequestId {
+    use ah_rest_api_contract::{
+        AcquisitionKind, AcquisitionRecommendation, ApprovalDecisionRecord, ApprovalDocument,
+        ApprovalOutcome, ExecutorExpectation, RecommendedLine, Vendor,
+    };
+    use ah_rest_server::compute_orders::{AcquisitionDocument, build_order, order_step};
+
+    let document = AcquisitionDocument::parse(
+        "compute-acquisition.md",
+        "## Delivery details\n- Recipient: Example Receiving Desk\n",
+    )
+    .expect("parse the fixture document");
+    let recommendation = AcquisitionRecommendation {
+        review_id: "review-fixture".into(),
+        kind: AcquisitionKind::Buy,
+        vendor: Vendor {
+            name: "Vendor One".into(),
+            site: "shop.vendor-one.example.test".into(),
+        },
+        currency: "EUR".into(),
+        lines: vec![RecommendedLine {
+            description: "Server X".into(),
+            quantity: machines,
+            unit_price_minor: 100_000,
+            price_source: "listing".into(),
+            price_as_of: (approved_at - chrono::Duration::days(1)).format("%Y-%m-%d").to_string(),
+            expect: Some(ExecutorExpectation {
+                os: Some("linux".into()),
+                arch: Some("x86_64".into()),
+                ..Default::default()
+            }),
+        }],
+        contract: false,
+        checkout_url: None,
+        payment_method: None,
+        confirmation_url: None,
+    };
+    let expires = (approved_at + chrono::Duration::days(2))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let order = build_order(
+        &recommendation,
+        &document,
+        &expires,
+        approved_at.date_naive(),
+    )
+    .expect("build the order");
+    let approval = ApprovalDocument {
+        category: "spend.approve".into(),
+        step: order_step(&order),
+        evidence: Vec::new(),
+        requested_by: Some("acq-agent".into()),
+        surface: None,
+        decision: None,
+        covered_by: None,
+        pending_grant: None,
+        also_requires: Vec::new(),
+        order: Some(Box::new(order)),
+        audit: Vec::new(),
+    };
+    let store = ah_local_db::LoginRequestStore::new(database, tenant);
+    let raised = store
+        .create_approval(&ah_local_db::CreateApprovalRequestParams {
+            kind: ah_local_db::RequestKind::Approval,
+            task_id: None,
+            session_id: None,
+            owner: Some("acq-agent".into()),
+            approval: serde_json::to_value(&approval).expect("encode the approval document"),
+            expires_at: Some(expires),
+        })
+        .await
+        .expect("raise the order's approval request");
+    let decision = ApprovalDecisionRecord {
+        outcome: ApprovalOutcome::Approved,
+        decided_by: "person-1".into(),
+        decided_at: approved_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        approved_text: None,
+        edited: false,
+        reason: None,
+    };
+    store
+        .update_approval(raised.id, |_current, stored| {
+            stored["decision"] = serde_json::to_value(&decision).expect("encode the decision");
+            Ok(Some(ah_local_db::LoginStatus::Completed))
+        })
+        .await
+        .expect("approve the order");
+    raised.id
+}
+
+/// The executors matched to the order so far, and whether it is verified.
+async fn order_matches(
+    database: &Database,
+    tenant: &ah_local_db::TenantContext,
+    id: ah_local_db::LoginRequestId,
+) -> (Vec<String>, bool) {
+    let record = ah_local_db::LoginRequestStore::new(database, tenant)
+        .get(id)
+        .await
+        .expect("read the order")
+        .expect("the order exists");
+    let document: ah_rest_api_contract::ApprovalDocument =
+        serde_json::from_value(record.approval.expect("an approval document"))
+            .expect("decode the approval document");
+    let order = document.order.expect("the request carries the order");
+    (
+        order.verification.matches.iter().map(|m| m.executor_id.clone()).collect(),
+        order.verification.is_verified(),
+    )
+}
+
+/// Connect as `vm_id` presenting `svid`, reporting a Linux x86_64 machine,
+/// disconnect, and wait until the gateway has handled `connections` in all.
+async fn connect_and_leave(
+    ca: &TestCa,
+    gateway: &Gateway,
+    svid: &Svid,
+    vm_id: &str,
+    connections: u32,
+) {
+    let mut hello =
+        Hello::new(vm_id, AuthzContext::new(LOCAL_TENANT)).with_features(base_features());
+    hello.labels.insert("os".into(), "linux".into());
+    hello.labels.insert("arch".into(), "x86_64".into());
+    let (executor, _) = Executor::connect_with_hello(ca, gateway.addr, svid, hello).await;
+    executor.expect("the executor is admitted").close();
+    gateway.wait_finished(connections).await;
+}
+
+/// AQ8 (FBAL-AREQ9) `compute_order_verified_through_the_gateway`: the real
+/// gateway reports each executor it admits to the compute orders, with the
+/// instant its organization first issued it an SVID from the issuance store.
+/// A machine enrolled before the order was approved and one the store does not
+/// know verify nothing, a matching machine that disconnects and reconnects
+/// with a renewed SVID takes one place only (the gateway clears an executor's
+/// feature inventory on disconnect, so that inventory cannot tell a
+/// reconnection from an enrollment; the issuance store can), and the machines
+/// enrolled after the approval verify the order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::parallel(env)]
+async fn compute_order_verified_through_the_gateway() {
+    let mut log = TestLog::new("compute-order-enrollment");
+    let ca = generate_test_ca();
+    let (database, _dir) = local_database().await;
+    let tenant = ah_local_db::TenantContext::new(
+        ah_local_db::TenantId::new(LOCAL_TENANT).expect("the local tenant id"),
+    );
+    let now = chrono::Utc::now();
+    let order =
+        approved_compute_order(&database, &tenant, 2, now - chrono::Duration::minutes(1)).await;
+    let gateway = Gateway::start(&ca, database.clone(), LOCAL_TENANT).await;
+
+    // Enrolled a day before the approval: not bought by the order.
+    let old = issue_leaf(&ca, &executor_spiffe_id("exec-old"), &[], true);
+    record_svid(&database, &old, "exec-old", now.timestamp() - 86_400).await;
+    connect_and_leave(&ca, &gateway, &old, "exec-old", 1).await;
+    // Admitted under the local tenant without an issuance row: unknown.
+    let unknown = issue_leaf(&ca, &executor_spiffe_id("exec-unknown"), &[], true);
+    connect_and_leave(&ca, &gateway, &unknown, "exec-unknown", 2).await;
+    let after_old = order_matches(&database, &tenant, order).await;
+
+    // Enrolled after the approval: the first machine.
+    let first = issue_leaf(&ca, &executor_spiffe_id("exec-new-1"), &[], true);
+    record_svid(&database, &first, "exec-new-1", now.timestamp()).await;
+    connect_and_leave(&ca, &gateway, &first, "exec-new-1", 3).await;
+    let after_first = order_matches(&database, &tenant, order).await;
+
+    // The same machine reconnects with a renewed SVID: still one place.
+    let renewed = issue_leaf(&ca, &executor_spiffe_id("exec-new-1"), &[], true);
+    record_svid(&database, &renewed, "exec-new-1", now.timestamp() + 5).await;
+    connect_and_leave(&ca, &gateway, &renewed, "exec-new-1", 4).await;
+    let after_reconnect = order_matches(&database, &tenant, order).await;
+
+    // A second new machine verifies the order.
+    let second = issue_leaf(&ca, &executor_spiffe_id("exec-new-2"), &[], true);
+    record_svid(&database, &second, "exec-new-2", now.timestamp()).await;
+    connect_and_leave(&ca, &gateway, &second, "exec-new-2", 5).await;
+    let after_second = order_matches(&database, &tenant, order).await;
+
+    let outcomes = gateway.outcomes.lock().await.clone();
+    log.record(format!(
+        "outcomes={outcomes:?}\nafter_old={after_old:?}\nafter_first={after_first:?}\nafter_reconnect={after_reconnect:?}\nafter_second={after_second:?}"
+    ));
+    assert_eq!(
+        after_old,
+        (vec![], false),
+        "an old or unknown machine verifies nothing"
+    );
+    assert_eq!(after_first, (vec!["exec-new-1".to_string()], false));
+    assert_eq!(
+        after_reconnect,
+        (vec!["exec-new-1".to_string()], false),
+        "a reconnecting machine counts once"
+    );
+    assert_eq!(
+        after_second,
+        (
+            vec!["exec-new-1".to_string(), "exec-new-2".to_string()],
+            true
+        )
+    );
 }

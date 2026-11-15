@@ -35,6 +35,7 @@ pub mod screen_activity;
 // never plaintext; Refresh-now via M2+M5).
 pub mod approval_surfaces;
 pub mod approvals;
+pub mod compute_orders;
 pub mod credentials;
 pub mod delegated_agent_drafts;
 pub mod delegated_agent_inbound;

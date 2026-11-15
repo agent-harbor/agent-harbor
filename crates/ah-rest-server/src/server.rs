@@ -1510,6 +1510,16 @@ impl Server {
                 "/approval-requests/:id/withdraw",
                 post(handlers::approvals::withdraw_approval_request),
             )
+            // A prepared compute order (FBAL-AREQ9): an acquisition review's
+            // recommendation as an approval request needing spend.approve.
+            .route(
+                "/compute-orders",
+                post(handlers::compute_orders::create_compute_order),
+            )
+            .route(
+                "/compute-orders/:id",
+                get(handlers::compute_orders::get_compute_order),
+            )
             // The first message an agent sends from an agent mailbox to a new
             // address (EML-AREQ2): waits on an approval request, sent once it
             // is approved; and the addresses a bounce or complaint suppressed.
