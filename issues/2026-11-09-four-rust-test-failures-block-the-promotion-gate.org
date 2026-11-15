@@ -846,3 +846,136 @@
 
    Until one of those is chosen, the Linux shard stays red on this one cell,
    and =Rust tests= with it.
+
+* The draw on b630279220: the hang-diag cell came back, and what I had claimed about it
+
+  I recorded the L0 fix above as having fixed
+  =test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process=. It had
+  not. The cell passed on 77b2e3b8d1 and failed on b630279220, whose only
+  code difference is a semantically identical clippy refactor -- so it is
+  load-flaky, and *one green draw was not evidence for the claim*. What was
+  verified (the original symptom reproduced, the mechanism, 669/669) was
+  real; the conclusion drawn from it was wider than the evidence.
+
+  The failure is also a *different* assertion from the one diagnosed above:
+
+  : hang_deadlock: left: Unknown  right: DeadlockOrContention
+
+  Not an evidence-free =Unknown= from skipped reads, but a fixture whose
+  category was not named at all. The three draws so far have no overlapping
+  failure, which is a worse picture than "two fixes and one spec question":
+
+  | cell                                      | 77b2e3b8d1 | b630279220 |
+  |-------------------------------------------+------------+------------|
+  | =test_monitor_runs_real_hang_diagnostic=  | pass       | *FAIL*     |
+  | =tmux_areq2_view_first_content_under_1s=  | *FAIL*     | pass       |
+  | =the_sha1_ceiling_is_asserted_at_the_bou= | pass       | *TIMEOUT*  |
+
+** What =/proc= actually offers, measured
+
+   On a deadlocked fixture (two threads, two mutexes), 200 samples each:
+
+   | source       | value              | readable |
+   |--------------+--------------------+----------|
+   | =stat.state= | =S=                | 200/200  |
+   | =wchan=      | =futex_wait_queue= | 200/200  |
+   | =syscall=    | *EPERM*            | *0/200*  |
+
+   =/proc/<pid>/syscall= needs ptrace-attach rights, so an ordinary observer
+   never gets it. =wchan_map= names =DeadlockOrContention= from
+   =wchan.contains("futex")= at >= 0.8, so *for a lock-contended process the
+   whole verdict rests on that one read* -- and that read was still behind
+   L0's 200 ms wall clock. The test's own comment ("the category has to come
+   from L0/L1's =/proc/<pid>/syscall= and =wchan=") overstates the sources
+   available: on this host class there is one.
+
+   So L0's four reads are now taken unconditionally. Each is a single bounded
+   =procfs= read that cannot block, so the set's cost is fixed and no host
+   load turns it into a wait; the budget is a wall clock started before the
+   engine walked the tree, and it is still enforced at the granularity where
+   it means something (the engine stops walking to the *next* process). In L0
+   it is now recorded, not enforced, so a reading says when its sampler had
+   already overrun. The section above made exactly this argument for the
+   state read and then left the decisive read gated -- the argument was only
+   half applied.
+
+** What this does *not* explain, and the change that will
+
+   Unconditional reads make the category indifferent to load, which is a real
+   failure mode. They do *not* explain the =Unknown= that CI produced. Three
+   candidate mechanisms are excluded by reading the code:
+
+   - the budget: with the state read in place, a starved L0 falls back to
+     =WaitingForEvent=, not =Unknown=;
+   - a vanished process: =classify= returns =DiagError::ProcessNotFound=
+     before synthesizing anything;
+   - an abandoned diagnosis: =abandon_after= is the total budget plus a 3 s
+     grace, and the whole test finished in 2.94 s.
+
+   I do not know the fourth, and the reason is a CI blindness worth fixing on
+   its own terms: the assertion printed =left=/=right= and a log path, the log
+   lives under the process's temp dir, the Rust shard's artifact collects
+   =target/test-logs/=, and every runner has a private =/tmp=. *The path named
+   a file no one could ever read.* =diagnostic_level= and =degraded= were in
+   hand at the assertion and discarded; they are now in the message, so the
+   next occurrence identifies its own cause.
+
+** A repo-wide follow-on, sized rather than silently dropped
+
+   This is not one suite's slip: *about 70 sites* across =crates/= write their
+   per-test log to =std::env::temp_dir()= rather than =target/test-logs/=,
+   including =ah-cli= (=agent_monitor=, =session_report=, =session_children=,
+   =quiet_session_cpu_budget=, ...), all eleven =ah-voice= backends,
+   =ah-local-db=, =ah-notification-routing=, =ah-agents= and =ah-core=. The
+   artifact step only collects =target/test-logs/=, =target/ah-w6f/=,
+   =target/ah-report/= and =target/sandbox-core-tests/=, so for every one of
+   those suites a CI failure names an unreadable path -- the exact condition
+   the comment above that upload step was written to end. Mechanical to fix
+   and large; it does not belong in a promotion PR, and it is the single
+   highest-value CI-diagnosability item outstanding.
+
+** The two code fixes of this round are written and verified but cannot be committed here
+
+   m3 is out of disk: *37 GiB free on a 1.9 TiB volume, 99% full*, against the
+   commit hook's 42 GiB cargo floor (=AH_HOOK_MIN_FREE_DISK_GB=). The hook
+   refuses to start a cargo build below it, and the floor is not arbitrary --
+   a build that starts there either dies on a truncated object file or
+   finishes and leaves the host under Nix's =min-free= of 32 GiB, which stalls
+   every Nix operation for every campaign on the machine.
+
+   What this worktree can reclaim on its own is an order of magnitude short:
+
+   | tool                                   | scope           | reclaimable |
+   |----------------------------------------+-----------------+-------------|
+   | =sweep-cargo-target --free-floor-gb=42=  | this target dir | 573 MiB     |
+   | =sweep-cargo-deps=                       | this target dir | 184 MiB     |
+   | =reap-orphan-test-binaries=              | the whole root  | 0           |
+   | *total available here*                 |                 | *~0.74 GiB* |
+
+   The space is in two other target dirs, and both were written within two
+   hours of this note, so both belong to *live* campaigns:
+
+   | target dir         | size  | owning checkout                           |
+   |--------------------+-------+-------------------------------------------|
+   | =35074382290185b5= | 37 GiB | (no =.ah-checkout= marker)                |
+   | =52ed573aa3e65add= | 30 GiB | =/Users/zahary/ah/session-migration/agent-harbor= |
+   | =f29b3676d3d00311= | 7.7 GiB | this worktree                            |
+
+   Deleting from either costs that campaign a rebuild, which is not this
+   session's call to make. =just free-disk-space= (=cargo clean=) would drop
+   this checkout's own 7.7 GiB and clear the floor, but it does not actually
+   help: the cold rebuild that follows re-consumes the same space, so the
+   host's *peak* free space is no better, and the whole-workspace clippy the
+   pre-push hook runs would then build from nothing.
+
+   So the two fixes below are held, not abandoned, with the working tree
+   preserved:
+
+   - =crates/ah-hang-diag/src/linux/l0_quick.rs= -- L0's four reads taken
+     unconditionally (verified on x86_64-linux: clippy =-D warnings= clean,
+     21 L0 cells, 669/669, and 10/10 on the CI cell).
+   - =crates/ah-command-trace-server/src/anti_halting/tests.rs= -- the
+     stuck-process assertion reports =diagnostic_level= and =degraded=.
+
+   This commit is docs-only, which the hook never refuses, so the record lands
+   even though the code cannot.
