@@ -1220,12 +1220,36 @@
       approval" and needs approval from a named person. The Codex sentence
       (§ Detecting a pending upgrade) now says the recheck may miss an upgrade
       (a safe false negative); the =eager= trigger acts on Codex like any agent.
-    - *Check before the fleet enables =eager=*: Codex (and OpenCode) reach a
-      checkpoint only with the takeover transport (=interactive_background=
-      enabled, not =mode = "monitor"=); Grok has no verified takeover harness.
-      Claude's input-clearing keys (Ctrl-E Ctrl-U) are unmeasured against the
-      lab's Claude: a wrong binding aborts the upgrade (=composer-not-cleared=),
-      it never submits text.
+    - *Check before the fleet enables =eager=* (each open item is a lab
+      measurement or a missing signal, recorded in
+      =issues/2026-11-14-live-upgrades-of-agents-other-than-claude-need-lab-measurements-and-a-sub-agent-signal.org=):
+      - Claude's input-clearing keys (Ctrl-E Ctrl-U) are unmeasured against the
+        lab's Claude: a wrong binding aborts the upgrade (=composer-not-cleared=),
+        it never submits text.
+      - Codex, Grok, OpenCode, agy and amp reach no =eager= checkpoint at all:
+        the takeover transport (=interactive_background= enabled, not =mode =
+        "monitor"=) makes their tool executions observable, but no declaration
+        but Claude Code's has a =sub_agent_report=, so =sub_agents= stays
+        unobservable (=sub_agents_block_the_checkpoint_of_every_agent_but_claude=,
+        =crates/ah-tui/src/activity_tree.rs=). Needed: a sub-agent signal per
+        agent (Codex has sub-agents: =/subagents=, =codex-rs/tui/src/slash_command.rs=).
+      - Only Claude declares =quit=. Codex: =/exit= is lab-measured as typed keys,
+        but its composer reads a one-write =/exit\r= as a paste burst (the Enter
+        inserts a newline): measure a delivery that submits, and the keys that
+        empty its composer. OpenCode: =/exit= is lab-measured as typed keys;
+        measure it as one write and its clearing keys (the =third-party/opencode=
+        clone is the archived Go project, not this OpenCode). Grok: the lab quit
+        with =Ctrl+q=, a key, which a =QuitCommand= line cannot carry; Grok has
+        no verified takeover harness either. agy: the lab quit with =Ctrl+C=
+        twice (keys), and its resume argv is still open (step 3). amp: no
+        turn-end signal.
+      - Codex's native id format is opaque, but =codex resume= reads a word
+        that is not a UUID as a session name; narrowing it refuses the
+        recovery of every recorded Codex session (migration rule), so it
+        awaits a decision.
+      - Gemini CLI, Copilot, Cursor CLI, qwen and goose have no live-upgrade
+        declaration (Live-Upgrades.md § Per-agent declarations names none), so
+        their sessions observe nothing and are never replaced.
     - Slice 3a (2026-11-11, session lu-m6c): =version_transition= events and
       epochs and the daemon reading =UpgradePrepared= / =RunnerReplacing= are
       built (see the deliverable above; amendments "LU-M6 slice 3a" are

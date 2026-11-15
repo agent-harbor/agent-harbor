@@ -1,0 +1,91 @@
+#+TITLE: Live upgrades of agents other than Claude Code need lab measurements and a sub-agent signal before any can be replaced
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor @ 27580faea0 (origin/agents)
+  :area: crates/ah-agent-activity/src/declaration.rs, crates/ah-tui/src/activity_tree.rs, crates/ah-tui/src/runner_handover.rs, crates/ah-recovery-capability/src/registry.rs
+  :END:
+
+* Expected
+
+  =specs/Live-Upgrades.md= § Per-agent declarations: each agent the spec names
+  declares =resume=, =quit=, =idle_prompt=, =draft= and the rest, and an agent
+  whose declaration has no =quit= aborts its preparation with =quit-unknown=.
+  Milestone LU-M6 verifies =eager_upgrade_resumes_conversation_<agent>= for
+  claude, codex, grok, opencode and agy. § Safe checkpoint: a field no signal
+  observes for the agent's version (=sub_agents= without a =sub_agent_report=)
+  counts as not empty, so the session reaches no =eager= checkpoint.
+
+* Observed
+
+  Only Claude Code can be replaced. For every other agent two things stand in
+  the way, and each needs either a measurement against the real agent or a
+  signal that does not exist yet.
+
+  1. *No checkpoint.* =activity_observability= (=crates/ah-tui/src/activity_tree.rs=)
+     keeps =sub_agents= unobservable for every agent without Claude Code's
+     transcript ledger, and no other declaration has a =sub_agent_report=. So a
+     Codex, Grok, OpenCode, agy or amp session never reaches an =eager=
+     checkpoint, with or without the takeover transport
+     (=sub_agents_block_the_checkpoint_of_every_agent_but_claude=). The
+     takeover transport is necessary (it makes the tool executions observable,
+     =declared_tool_executions_need_relays=), not sufficient. The checkpoint
+     comes before the =quit-unknown= refusal (=HandoverContext::refusal=,
+     =runner_handover.rs=), so no =eager= upgrade fires for these agents on any
+     path, which is what the spec requires. Codex does run sub-agents
+     (=/subagents=, =codex-rs/tui/src/slash_command.rs= at =rust-v0.165.0=), so
+     its declared "assumption: none" cannot be made a reported empty set.
+
+  2. *No quit.* What is known per agent:
+
+     | Agent    | quit known                        | why the runner cannot type it yet                                                                 |
+     |----------+-----------------------------------+---------------------------------------------------------------------------------------------------|
+     | Codex    | =/exit= (lab, 0.165.0, typed keys) | its composer reads a one-write =/exit\r= as a paste burst and the Enter inserts a newline (=paste_burst.rs= =PasteBurst::on_plain_char=, =PASTE_ENTER_SUPPRESS_WINDOW=; =chat_composer.rs= =handle_key_event_without_popup=); clearing keys are a configurable keymap |
+     | OpenCode | =/exit= (lab, 1.19.4, typed keys)  | one-write delivery and clearing keys unmeasured; the workspace's =third-party/opencode= is the archived Go =opencode-ai/opencode= (v0.0.55), not this OpenCode |
+     | Grok     | =Ctrl+q= (lab, 1.0.70)             | a key, not a line; =QuitCommand= is a line submitted with Enter; no verified takeover harness |
+     | agy      | =Ctrl+C= twice (lab, 1.3.5)        | keys, not a line; resume argv still open (LU-M6 step 3) |
+     | amp      | none                               | no turn-end signal; the lab mock does not serve its thread wire |
+
+     The lab runs are =specs/evidence/live-upgrades-lu-m5/resume-behavior.md=;
+     they sent keys by hand through tmux, so none of them measures the runner's
+     one write of the line and its Enter.
+
+  3. *Agents with no declaration.* Gemini CLI, Copilot, Cursor CLI, qwen,
+     goose and muse have resume recipes in =ah_recovery_capability= but no
+     live-upgrade declaration (the spec names none), so their recordings observe
+     nothing and are never replaced. Gemini's quit (=/quit=, alias =/exit=,
+     =packages/cli/src/ui/commands/quitCommand.ts=) and resume (=--resume <id>=,
+     an exact id before a 1-based index, =packages/cli/src/utils/sessionUtils.ts=
+     =findSession=) are in its source at =62bab5b23=; a declaration for it would
+     widen the spec's agent list and is not LU-M6's.
+
+  4. *Codex's id format.* The Codex entries of =ah_recovery_capability= take
+     any opaque id, and =codex resume= reads a word that does not parse as a
+     UUID as a session *name* (=codex-rs/cli/src/main.rs= =ResumeCommand=,
+     =codex-rs/tui/src/lib.rs= =lookup_session_target_with_app_server=, both
+     at =rust-v0.165.0= and =rust-v0.154.0=), while every Codex thread id is a
+     UUIDv7 (=codex-rs/protocol/src/thread_id.rs=). The id comes from the
+     rollout's =session_meta=, so a non-UUID is not expected in practice, but
+     nothing refuses one. Narrowing the format to =IdFormat::Uuid= changes the
+     identity format, which under the migration rule
+     (=test_session_supervision_recorded_revisions_migrate_to_current=,
+     operator rule of 2026-11-14) admits no compatible pair: every recorded
+     Codex session would be refused recovery. Not done; it needs that decision.
+
+* What is needed
+
+  - A sub-agent signal per agent, declared and measured (Codex first).
+  - Lab measurements against the real agents, with the scenario mock: for
+    Codex and OpenCode, the quit line typed as the runner types it (one write
+    with its Enter), and if Codex's paste burst defeats it, which delivery
+    submits (a later Enter, a bracketed paste, or =tui.disable_paste_burst=,
+    =codex-rs/config/src/types.rs=), which is a spec change to § Per-agent
+    declarations; the keys that empty each composer; for Grok and agy, a quit
+    line that works, or a spec change admitting keys.
+  - Grok: a verified takeover harness.
+  - A decision on narrowing Codex's id format (item 4), and with it the
+    revision bump of both Codex entries.
+  - Then =eager_upgrade_resumes_conversation_<agent>= per agent, as for Claude
+    Code.
