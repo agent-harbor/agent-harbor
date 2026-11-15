@@ -1686,6 +1686,7 @@ name = "ah-cloud-vm"
 version = "0.6.17"
 dependencies = [
  "ah-cloud-bootstrap",
+ "ah-process-output",
  "ah-vm",
  "anyhow",
  "async-trait",
@@ -1694,6 +1695,7 @@ dependencies = [
  "hex",
  "mockall 0.13.1",
  "reqwest 0.12.28",
+ "roxmltree",
  "serde",
  "serde_json",
  "serde_urlencoded",
@@ -3610,10 +3612,12 @@ dependencies = [
  "ah-core",
  "ah-credentials",
  "ah-domain-types",
+ "ah-hang-diag",
  "ah-ipc",
  "ah-otel",
  "ah-passthrough-protocol",
  "ah-proc-contain",
+ "ah-proc-inspect",
  "ah-process-output",
  "ah-rest-api-contract",
  "ah-safety-harness",

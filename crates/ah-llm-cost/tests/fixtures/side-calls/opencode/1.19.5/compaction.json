@@ -1,0 +1,41 @@
+{
+ "capture": {
+  "agent": "opencode",
+  "version": "1.19.5",
+  "kind": "compaction",
+  "source": "opencode 1.19.5 TUI session, /compact",
+  "method": "interactive/TUI session against a recording endpoint (no provider call)",
+  "captured": "2026-11-14"
+ },
+ "path": "/v1/chat/completions",
+ "headers": {
+  "content-type": "application/json",
+  "user-agent": "opencode/1.19.5 ai-sdk/provider-utils/4.0.23 runtime/bun/1.4.4",
+  "x-opencode-session-id": "ses_e249957d6ffeyJyZzfzdBGEQUH",
+  "x-session-affinity": "ses_e249957d6ffeyJyZzfzdBGEQUH",
+  "x-session-id": "ses_e249957d6ffeyJyZzfzdBGEQUH",
+  "connection": "keep-alive",
+  "accept": "*/*",
+  "host": "127.0.0.1:18803",
+  "accept-encoding": "gzip, deflate, br, zstd",
+  "content-length": "2237"
+ },
+ "body": {
+  "model": "local-default",
+  "max_tokens": 32000,
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a context summarization agent. You are given a conversation between a user and an agent. Your goal is to produce a structured summary matching the format specified so another coding agent can continue the work.\n\nAlways follow the exact output structure requested by the user prompt. Keep every section, preserve exact file paths and identifiers when known, and prefer terse bullets over paragraphs.\n\nDo not continue the conversation. Do not respond to any questions in the conversation. Only output the structured summary in the exact format requested by the user prompt. Respond in the same language as the conversation.\n"
+   },
+   {
+    "role": "user",
+    "content": "Here is the conversation so far:\n\n<conversation>\n[User]: fix the bug in the parser\n\n[Assistant]: Recorded reply\n</conversation>\n\nCreate a new anchored summary from the conversation history in the <conversation> tags above so another coding agent can continue the work.\n\nOutput exactly the Markdown structure shown inside <template> and keep the section order unchanged. Do not include the <template> tags in your response.\n<template>\n## Objective\n- [one or two brief sentences describing what the user is trying to accomplish]\n\n## Important Details\n- [constraints/preferences, decisions and why, important facts/assumptions, exact context needed to continue, or \"(none)\"]\n\n## Work State\n### Completed\n- [finished work, verified facts, or changes made; otherwise \"(none)\"]\n\n### Active\n- [current work, partial changes, or investigation state; otherwise \"(none)\"]\n\n### Blocked\n- [blockers, failing commands, or unknowns; otherwise \"(none)\"]\n\n## Next Move\n1. [immediate concrete action, or \"(none)\"]\n2. [next action if known, or \"(none)\"]\n\n## Relevant Files\n- [file or directory path: why it matters, or \"(none)\"]\n</template>\n\nRules:\n- Keep every section, even when empty.\n- Use terse bullets, not prose paragraphs.\n- Preserve exact file paths, symbols, commands, error strings, URLs, and identifiers when known.\n- Do not mention the summary process or that context was compacted."
+   }
+  ],
+  "stream": true,
+  "stream_options": {
+   "include_usage": true
+  }
+ }
+}
