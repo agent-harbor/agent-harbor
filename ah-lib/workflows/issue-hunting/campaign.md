@@ -64,8 +64,8 @@ Answer these once, and write the answers at the top of the ledger.
    deferred for that repository whatever the parameter says. Find out also whether you may
    push a branch there. If you may not, ask the owner once. Without an answer, tests are kept
    as patches in their issues.
-6. **Which repositories can the public read?** Check each one yourself. A clone made with no
-   credentials that succeeds is the test.
+6. **Which repositories can the public read?** Check each one yourself, by what the hosting
+   service says of the repository or by a clone made with no credentials.
 7. **What is already waiting?** Count the tracker's provisional issues that wait for a test,
    and those that await a decision. They count against your bounds.
 
@@ -99,8 +99,12 @@ says was read.
       it is wrong enough to clear the bar, such as a plan that calls shipped work planned while
       its deliverables are missing, it is one finding about the plan, not one for each of its
       deliverables.
-   2. A candidate that was measured, with its command and output, needs no check. File it as
-      an ordinary open issue, and skip to the next candidate.
+   2. A candidate that was measured, with its command and output, needs no check of what
+      happens. File it as an ordinary open issue. A run does not settle whether what happens
+      is wrong, by which sentence, or how severe it is. So send a measured candidate above low
+      severity to the checker as well, with the measurement inside the claim, for its judgement
+      of the expectation alone, and correct the record by its answer. Then go to the next
+      candidate.
    3. Dispatch the check, `workflows/issue-hunting/check.md`, to the checker named above.
       Give it the claim, the citations and where to read. Never give it your reasoning, the
       candidate's `reasoning`, or your opinion of the claim. Give it a working copy of its

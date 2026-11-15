@@ -31,7 +31,8 @@ one from the sources.
    lines.
 3. **Run it, when that is cheap.** If a short run of the software would settle the claim and
    you can run it here, do so, and quote the command and its output. Do not start a long build
-   for this.
+   for this. If the claim comes with a measurement, do not repeat it: what happens is settled,
+   and your question is whether the cited text makes it wrong.
 4. **Apply the bar.** The claim is worth an issue when a competent implementer following the
    text would build something that does not work, when two implementers would build
    incompatibly, or when a user or operator would be harmed. A real error below that bar is a

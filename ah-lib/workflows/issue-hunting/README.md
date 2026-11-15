@@ -118,7 +118,9 @@ filling the placeholders of `campaign.md`, or of `confirmation-pass.md`, and giv
 to an agent session as its task. Put everything the session may do into that prompt, and give
 it the repositories it needs when it is created. A later message can narrow what a session
 does. A session has no reason to accept one that widens it, unless the prompt names who may
-amend the procedure while it runs. That is how the process was first exercised, on projects of
+amend the procedure while it runs. A campaign that runs as one long turn sees no message
+until the turn ends, so tell it to read its incoming messages after each scope unit. Name the
+identity its commits carry. That is how the process was first exercised, on projects of
 different kinds with sessions that had not seen it before. Their reports are where the
 preflight, the checker's brief, the confirmer's outcomes and the two decisions above come from.
 

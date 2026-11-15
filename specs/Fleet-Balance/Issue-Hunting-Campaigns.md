@@ -64,11 +64,18 @@ answers once. A finding that the code already contradicts is handed to a
 
 Each iteration takes one spec section, lists its normative statements and each
 authoritative requirement's "Observed" clause, and checks each one against the
-code and the tests. The highest-yield source is a spec that changed after the
-code that implements it. Sections are therefore picked in order of the time
-between the spec's last change and the code's last audit. A workspace that has
-never been audited has no audit dates, and the date the implementing code last
-changed stands in for them.
+code and the tests. The highest-yield sources are a spec that changed after the
+code that implements it, and code that changed after its spec. Sections are
+therefore picked in order of the gap between the spec's last change and the
+code's last audit, largest first, whichever of the two is the later. A
+workspace that has never been audited has no audit dates, and the date the
+implementing code last changed stands in for them. Units that the same code
+implements are read together.
+
+> [!NOTE]
+> In one campaign of the first test drive, the two units whose spec was 66 days
+> older than their code gave 14 of its 20 issues, and the unit whose spec had
+> changed last gave none.
 
 A scope unit is small enough for one session to read all of it together with
 the code it governs. A statement that a short probe of the built software can
