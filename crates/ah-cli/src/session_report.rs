@@ -616,15 +616,33 @@ impl SessionReport {
             ),
             ReportState::Finished => {
                 // The run's own error, when it ended with one, is the answer to
-                // the only question a failed run raises; checked first because a
-                // run with no workers has nothing else that could answer it.
-                // Only for a run that FAILED: a run an operator stopped ends with
-                // an error too (its process tree was signalled), and calling
-                // that "it failed" contradicts the `cancelled` above it.
+                // the only question a failed or interrupted run raises; checked
+                // first because a run with no workers has nothing else that
+                // could answer it.
+                //
+                // Only for a run that FAILED or was INTERRUPTED: a run an
+                // operator stopped or cancelled ends with an error too (its
+                // process tree was signalled), and stating that error as the
+                // reason contradicts the `stopped` or `cancelled` above it.
+                // An interrupted run keeps the reason its execution ended
+                // (`specs/Session-Activity-States.md` § "How an execution ends
+                // (operator decisions, 2026-11-12)", decision 2: a crash
+                // carries a `failure_reason` as a failure does), so the concise
+                // text states it too, worded as a lost execution rather than
+                // "it failed", because the session can be resumed.
                 if let Some(failure) = self.failure.as_deref().map(inert_text) {
-                    if self.outcome.as_deref() == Some(TerminalOutcome::Failed.as_str()) {
+                    let ended = match self.outcome.as_deref() {
+                        Some(outcome) if outcome == TerminalOutcome::Failed.as_str() => {
+                            Some("it failed")
+                        }
+                        Some(outcome) if outcome == TerminalOutcome::Interrupted.as_str() => {
+                            Some("it was interrupted and can be resumed")
+                        }
+                        _ => None,
+                    };
+                    if let Some(ended) = ended {
                         return format!(
-                            "next: it failed; {}: {failure:?} — ah session report {} --artifacts has \
+                            "next: {ended}; {}: {failure:?} — ah session report {} --artifacts has \
                              the run's full log",
                             if self.agent_never_started() {
                                 "Agent Harbor failure"
@@ -1467,20 +1485,35 @@ mod tests {
     /// tree ended with, and must not be told it "failed" under a `cancelled`
     /// verdict. Measured in the end-to-end loop: `cancelled after 16s` followed
     /// by `next: it failed: Process exited with non-zero status: 1`.
+    ///
+    /// An interrupted run states its recorded reason too, as a lost execution
+    /// that can be resumed rather than as "it failed"
+    /// (`specs/Session-Activity-States.md` § "How an execution ends (operator
+    /// decisions, 2026-11-12)", decision 2). Every case carries the run's log
+    /// as an artifact, because that is where the interrupted run used to send
+    /// its reader, saying "nothing beyond the exit status was recorded" of a
+    /// run that had recorded why it ended.
     #[test]
     #[serial_test::parallel(env)]
-    fn only_a_failed_run_is_told_it_failed() {
+    fn a_failed_or_interrupted_run_states_its_recorded_reason() {
         let dir = tempfile::tempdir().expect("tempdir");
-        for (outcome, says_failed) in [
-            (TerminalOutcome::Failed, true),
-            (TerminalOutcome::Cancelled, false),
+        let log = dir.path().join("detached.log");
+        for (outcome, stated_as) in [
+            (TerminalOutcome::Failed, Some("next: it failed; ")),
+            (
+                TerminalOutcome::Interrupted,
+                Some("next: it was interrupted and can be resumed; "),
+            ),
+            (TerminalOutcome::Cancelled, None),
+            (TerminalOutcome::Stopped, None),
+            (TerminalOutcome::Succeeded, None),
         ] {
             let run = FinishedRun::session("ses_1", "claude", outcome, std::time::Duration::ZERO);
             let report = finish_report_with_progress(
                 dir.path(),
                 &run,
                 &BTreeMap::new(),
-                &[],
+                &[("detached log", log.clone())],
                 None,
                 None,
                 &ReportProgress {
@@ -1489,12 +1522,17 @@ mod tests {
                 },
             )
             .expect("store the report");
-            assert_eq!(
-                report.next_action().starts_with("next: it failed; observed failure text (agent-supplied, unverified): \"Failed to start TUI session"),
-                says_failed,
-                "{outcome:?}: {}",
-                report.next_action()
-            );
+            let next = report.next_action();
+            let reason = "observed failure text (agent-supplied, unverified): \"Failed to start \
+                          TUI session: no such file\" — ah session report ses_1 --artifacts has \
+                          the run's full log";
+            match stated_as {
+                Some(prefix) => assert_eq!(next, format!("{prefix}{reason}"), "{outcome:?}"),
+                None => assert!(
+                    !next.contains("Failed to start TUI session") && !next.contains("it failed"),
+                    "{outcome:?} does not state the error its signalled tree ended with: {next}"
+                ),
+            }
         }
     }
 
