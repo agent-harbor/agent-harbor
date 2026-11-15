@@ -41,10 +41,12 @@ and model:
 | Confirm | Building a repository, writing one test from a record, running it                      | A cheaper agent                                 |
 
 In the first applications of this process, no confirmation overturned a finding that had passed
-its check, while confirmation took over a third of the tokens. That is the reason to give the
-confirmer's work to a cheaper agent. A confirmation that fails on the cheaper agent is not
-retried on a stronger one: what it could not work out from the record is the measure of the
-record.
+its check, while confirmation took over a third of the tokens. Given the same record, a cheaper
+agent confirmed the same finding with under half the tokens of the stronger one. Its test was
+thinner: no control, and one run. `confirm.md` therefore asks for the control by name. That is
+the reason to give the confirmer's work to a cheaper agent. A confirmation that fails on the
+cheaper agent is not retried on a stronger one: what it could not work out from the record is
+the measure of the record.
 
 ## Placeholders
 

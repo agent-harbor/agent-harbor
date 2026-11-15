@@ -46,7 +46,11 @@ it. Where the record is not enough to work from, what it lacks is part of your a
      `not_covered`.
    - It fails on the current code, and its failure message shows the stated reason. A failure
      in setup or in an unrelated assertion demonstrates nothing.
+   - It carries a control: the same setup driven in a way that works today, which passes. The
+     control is what shows that the failure is the defect and not the fixture.
    - It runs the real code path. Justify every mock.
+   - It follows the owning repository's own rules for tests: where they go, how they are named
+     and registered, what they log.
    - It is named for the property it protects, not for the issue, and it sits where the owning
      repository keeps tests of that kind.
    - Run that one test. Do not run the whole suite.

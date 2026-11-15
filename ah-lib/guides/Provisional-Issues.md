@@ -69,8 +69,10 @@ whose evidence was inferred stays `open`, and whoever picks it up writes the tes
   differently, or has no provisional state, settle that before the first finding
   (§ "Trackers and filing guides with their own shape").
 - **Check what confirming will need.** Reading needs a checkout. Confirming needs the owning
-  repository to build, and one of its existing tests to run, where the confirmer works. Find
-  that out before findings queue up behind it.
+  repository to build, and one of its existing tests to run, where the confirmer works. It also
+  needs somewhere to keep the test: find out whether you may push a branch to the owning
+  repository, and ask its owner once if you may not. Settle both before findings queue up
+  behind them.
 - **Keep a ledger from the first document.** Write down as you go, somewhere that outlives the
   session, what was read and at which commit, and the step each finding has reached. An
   interrupted review is then resumed, not repeated.
@@ -206,6 +208,8 @@ rule 6.
    - It has an assertion for each claim the record makes.
    - It fails on the current code, and its failure message shows the stated reason. A failure in
      setup or in an unrelated assertion demonstrates nothing.
+   - It carries a control: the same setup driven in a way that works today, which passes. The
+     control shows that the failure is the defect and not the fixture.
    - It runs the real code path. Every mock is justified, as
      [Testing-Architecture.md](Testing-Architecture.md) requires.
    - It lives in the repository that owns the behaviour, and is named for the property it

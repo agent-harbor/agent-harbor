@@ -50,9 +50,11 @@ Answer these once, and write the answers at the top of the ledger.
    (`guides/Provisional-Issues.md`, "Trackers and filing guides with their own shape"). If
    its status vocabulary is closed and has no provisional state, you file nothing: say so
    and report your findings in full.
-4. **Can a test be run here?** For each repository that owns behaviour in scope, build it and
-   run one existing test. Where that fails, confirmation is deferred for that repository
-   whatever the parameter says.
+4. **Can a test be run here, and where would it be kept?** For each repository that owns
+   behaviour in scope, build it and run one existing test. Where that fails, confirmation is
+   deferred for that repository whatever the parameter says. Find out also whether you may
+   push a branch there. If you may not, ask the owner once. Without an answer, tests are kept
+   as patches in their issues.
 5. **Which repositories can the public read?** Check each one yourself.
 6. **What is already waiting?** Count the tracker's provisional issues that wait for a test,
    and those that await a decision. They count against your bounds.
