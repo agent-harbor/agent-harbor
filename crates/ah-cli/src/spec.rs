@@ -10,6 +10,8 @@
 //! Lifecycle commands:
 //! - `ah spec new` (or bare `ah spec <description>`) generates a spec suite.
 //! - `ah spec refine` starts or resumes the refinement ledger/campaign.
+//! - `ah spec bootstrap-index` generates the deterministic Workspace Index
+//!   ([`bootstrap_index`]).
 
 // This is a user-facing CLI command module: it prints progress/results to
 // stdout/stderr (allowed per Logging-Guidelines) and its generation entrypoints
@@ -41,6 +43,8 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use tracing::{info, warn};
 
+pub mod bootstrap_index;
+
 /// Arguments for the `ah spec` lifecycle command.
 #[derive(Args, Clone)]
 #[command(
@@ -56,6 +60,9 @@ use tracing::{info, warn};
 
     # Refine an existing suite
     ah spec refine --project-name my-project
+
+    # Generate or refresh the Manager's Workspace Index
+    ah spec bootstrap-index
 
 BARE FORM:
     `ah spec <description>` remains a shortcut for `ah spec new <description>`.
@@ -85,14 +92,21 @@ pub enum SpecCommand {
     RecordRound(SpecRecordRoundArgs),
     /// Commit one round's applied edits per the delivery mode (loop sub-tool).
     Checkpoint(SpecCheckpointArgs),
+    /// Generate or refresh the deterministic Workspace Index and initialize
+    /// the Manager Journal standing state.
+    BootstrapIndex(SpecBootstrapIndexArgs),
 }
 
 impl SpecArgs {
     /// Carry the top-level `ah --repo` into the refinement subcommand, which
     /// repeats it on the review sub-tool command it hands its supervisor.
     pub fn with_repo_flag(mut self, repo: Option<String>) -> Self {
-        if let Some(SpecCommand::Refine(args)) = &mut self.command {
-            args.repo_flag = repo;
+        match &mut self.command {
+            Some(SpecCommand::Refine(args)) => args.repo_flag = repo,
+            // `bootstrap-index` defaults its workspace to the effective
+            // `--repo` (`specs/Spec-Index-Agent.md` § "ah spec bootstrap-index").
+            Some(SpecCommand::BootstrapIndex(args)) => args.repo_flag = repo,
+            _ => {}
         }
         self
     }
@@ -110,6 +124,7 @@ impl SpecArgs {
             Some(SpecCommand::Bundle(args)) => args.run(config),
             Some(SpecCommand::RecordRound(args)) => args.run(),
             Some(SpecCommand::Checkpoint(args)) => args.run(),
+            Some(SpecCommand::BootstrapIndex(args)) => args.run(config, ah_lib),
             None => self.bare_new.run(config, ah_lib, json).await,
         }
     }
@@ -851,6 +866,90 @@ pub struct SpecStatusArgs {
     /// `.feature-discovery` coverage ledger.
     #[arg(skip)]
     pub(crate) domain: RefinementDomain,
+}
+
+/// Arguments for `ah spec bootstrap-index`.
+///
+/// A thin wrapper over [`bootstrap_index::bootstrap_index`]: it resolves the
+/// workspace (`--workspace`, else the effective `--repo`, else the current
+/// directory), the effective `[manager_agent.context]` paths and the runtime
+/// manager-journal schema (through the ah-lib chain, so `--ah-lib-overlay`
+/// applies), and reports the outcome. The contract is
+/// `specs/Spec-Index-Agent.md` § "ah spec bootstrap-index".
+#[derive(Args, Clone)]
+#[command(
+    about = "Generate or refresh the deterministic Workspace Index and initialize the Manager Journal standing state",
+    after_help = r#"EXAMPLES:
+    # Index the current workspace into manager_agent.context.workspace-index-path
+    ah spec bootstrap-index
+
+    # Index another workspace into an explicit file
+    ah spec bootstrap-index --workspace ../my-workspace --output /tmp/index.md
+"#
+)]
+pub struct SpecBootstrapIndexArgs {
+    /// Workspace root to scan (default: the effective --repo directory,
+    /// otherwise the current working directory).
+    #[arg(long, value_name = "PATH")]
+    pub workspace: Option<PathBuf>,
+
+    /// Index output file; a relative path resolves from the workspace root
+    /// (default: manager_agent.context.workspace-index-path).
+    #[arg(long, value_name = "PATH")]
+    pub output: Option<PathBuf>,
+
+    /// The top-level `ah --repo`, carried in by [`SpecArgs::with_repo_flag`].
+    #[arg(skip)]
+    pub repo_flag: Option<String>,
+}
+
+impl SpecBootstrapIndexArgs {
+    /// Run the generator and print a one-line summary per output.
+    pub fn run(self, config: &Config, ah_lib: &AhLib) -> Result<()> {
+        use ah_domain_types::manager_journal::{SCHEMA_ASSET, load_schema};
+        use bootstrap_index::{IndexWrite, StandingStateWrite};
+
+        let workspace = match (self.workspace, self.repo_flag) {
+            (Some(workspace), _) => workspace,
+            (None, Some(repo)) => PathBuf::from(repo),
+            (None, None) => {
+                std::env::current_dir().context("cannot determine the current directory")?
+            }
+        };
+        let context = config.manager_agent().map(|agent| agent.context.clone()).unwrap_or_default();
+        let journal_schema = || -> std::result::Result<oq_core::Schema, String> {
+            let text = ah_lib
+                .load_path(SCHEMA_ASSET)
+                .map_err(|error| format!("resolving ah-lib {SCHEMA_ASSET}: {error}"))?;
+            load_schema(&text).map_err(|error| format!("invalid ah-lib {SCHEMA_ASSET}: {error}"))
+        };
+        let outcome = bootstrap_index::bootstrap_index(&bootstrap_index::BootstrapIndexRequest {
+            workspace,
+            output: self.output,
+            context: &context,
+            journal_schema: &journal_schema,
+        })?;
+
+        let index = match outcome.index {
+            IndexWrite::Created => "created",
+            IndexWrite::Replaced => "refreshed",
+        };
+        println!(
+            "Workspace Index {index}: {} ({} repositories, {} specifications)",
+            outcome.index_path.display(),
+            outcome.repositories,
+            outcome.specifications
+        );
+        let standing = match outcome.standing_state {
+            StandingStateWrite::Created => "created",
+            StandingStateWrite::Retained => "retained",
+        };
+        println!(
+            "Standing state {standing}: {}",
+            outcome.standing_state_path.display()
+        );
+        Ok(())
+    }
 }
 
 /// Arguments for `ah spec bundle` — the refinement loop's bundle-resolution
