@@ -1874,6 +1874,31 @@ impl Database {
         self.backend
     }
 
+    /// The file the SQLite `main` database of this handle lives in, or `None`
+    /// when the handle is not a file another process could open (PostgreSQL,
+    /// or an in-memory SQLite database).
+    ///
+    /// The answer comes from SQLite itself (`PRAGMA database_list`,
+    /// <https://www.sqlite.org/pragma.html#pragma_database_list>), not from the
+    /// configuration the handle was built from, so it is the file this handle
+    /// really reads and writes. A launch uses it to hand a child process the
+    /// ledger its obligation was committed to
+    /// (`specs/Agent-Session-Supervision.md` section 3.1, rule 7).
+    pub async fn sqlite_file_path(&self) -> crate::Result<Option<PathBuf>> {
+        if self.backend != DatabaseBackend::Sqlite {
+            return Ok(None);
+        }
+        let rows = sqlx::query_as::<_, (i64, String, String)>("PRAGMA database_list")
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows
+            .into_iter()
+            .find(|(_, name, _)| name == "main")
+            .map(|(_, _, file)| file)
+            .filter(|file| !file.is_empty())
+            .map(PathBuf::from))
+    }
+
     /// Close the database connection pool.
     pub async fn close(self) {
         if let Some(read_pool) = &self.sqlite_read_pool {
@@ -2590,6 +2615,21 @@ mod tests {
         .await;
         log.record(format!("result={result:#?}"));
         result.expect("native SQLite persistence failed; inspect unique log");
+    }
+
+    /// `sqlite_file_path` names the file a handle really reads and writes, and
+    /// nothing for a handle no other process can open (in-memory SQLite).
+    #[tokio::test]
+    async fn test_sqlite_file_path_names_the_open_file_and_nothing_for_memory() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let root = directory.path().canonicalize().expect("canonical tempdir");
+        let path = root.join("ledger.sqlite");
+        let db = Database::open_sqlite_path(&path, &PoolConfig::default())
+            .await
+            .expect("open a file database");
+        assert_eq!(db.sqlite_file_path().await.expect("file path"), Some(path));
+        let memory = Database::open_in_memory().await.expect("open in memory");
+        assert_eq!(memory.sqlite_file_path().await.expect("memory path"), None);
     }
 
     /// `open_sqlite_read_only` (Account Limits AL4's offline reader) opens the
