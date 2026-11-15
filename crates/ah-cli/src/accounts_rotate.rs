@@ -769,6 +769,7 @@ mod tests {
                 ..ah_credentials::AccountLimits::default()
             },
             concurrent_sessions: 0,
+            overdue_target_seconds: None,
         }
     }
 
