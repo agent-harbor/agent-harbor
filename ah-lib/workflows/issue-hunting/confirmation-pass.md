@@ -39,9 +39,11 @@ Answer these once, and write the answers at the top of the ledger.
 
 1. **Can you write to the tracker?** Try it. A pass that cannot record its results stops here
    and says so.
-2. **Can a test be run here?** For each repository that owns behaviour named by the selected
-   issues, build it and run one existing test. Issues of a repository where that fails are
-   left alone, and the report says why.
+2. **Can a test be run here, and where would it be kept?** For each repository that owns
+   behaviour named by the selected issues, build it and run one existing test. Issues of a
+   repository where that fails are left alone, and the report says why. Find out also whether
+   you may push a branch there. If you may not, ask the owner once. Without an answer, tests
+   are kept as patches in their issues.
 3. **Which repositories can the public read?** Check each one yourself.
 
 ## 2. The order

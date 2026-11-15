@@ -250,11 +250,14 @@ A project overrides them as it overrides any other workflow template.
 > The split is sized from a measurement. In the first test drive of this
 > lifecycle, on projects of different kinds, every confirmation that finished
 > upheld its finding: none of the first thirteen overturned one that had
-> passed its check. In the session that reported its token use by step, hunting took
-> 20% of the sub-agent tokens, the independent checks 42% and the
+> passed its check. In the session that reported its token use by step,
+> hunting took 20% of the sub-agent tokens, the independent checks 42% and the
 > confirmations 38%. The check is where findings were dropped and corrected,
 > so it keeps the stronger agent. Confirmation changed no verdict, so it goes
-> to the cheaper one.
+> to the cheaper one. Where one finding was confirmed twice from the same
+> record, the cheaper agent's confirmation took 79 thousand tokens and the
+> stronger agent's 207 thousand. The cheaper agent's test asserted the same
+> failure, with no control and from a single run.
 
 What the adversarial test is depends on the campaign kind:
 
