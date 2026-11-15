@@ -28,7 +28,10 @@ it. Where the record is not enough to work from, what it lacks is part of your a
    behaviour, to the branch each one lands work on. Work in a working copy of your own.
 2. **Check that you can run a test at all.** Build the owning repository the way its own
    instructions say, and run one existing test near the code in question. If that does not
-   work here, stop: the outcome is `COULD_NOT_RUN`, and `blocked_by` says what stopped you.
+   work here and a substitute does, such as the same compiler version obtained another way,
+   use the substitute and say so in the record: what was substituted, and that whoever lands
+   the fix reruns the test the repository's own way. If nothing works, stop: the outcome is
+   `COULD_NOT_RUN`, and `blocked_by` says what stopped you.
 3. **Re-read the cited text at the head.** If the defect is no longer there, the outcome is
    `DEFECT_GONE`: name the commit that removed it. If only the wording moved, note the new
    quotes in `record_corrections`.
