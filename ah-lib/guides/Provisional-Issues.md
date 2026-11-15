@@ -127,14 +127,18 @@ A reviewer produces confident findings that the sources do not support. Before a
 issue is filed:
 
 1. **Run it instead, where that is cheap.** If a short probe of the software would settle the
-   claim, run the probe. A finding you measured is filed `open`, with its output.
+   claim, run the probe. A finding you measured needs no independent reader. After the search
+   of step 3 it is filed `open`, with its output.
 2. **Re-read every quote at the current head of its document.** A quote that is no longer there
    is not evidence.
 3. **Search** for an existing record, open or resolved, and for a plan that already covers the
    work ([Recording-Issues.md](Recording-Issues.md) § "Before filing — in this order"). Look
    also on branches where finished work waits to land, such as a release or stabilisation
    branch: the fix may already be there. For a contradiction, search also for text that
-   reconciles the two statements: a plan, a recorded decision, a later section.
+   reconciles the two statements: a plan, a recorded decision, a later section. A finding that
+   a plan lists as work still to do is not an issue, measured or not: its evidence goes to the
+   plan. A plan that is itself out of date, such as one that calls shipped work planned, is one
+   finding about the plan, not one for each of its deliverables.
 4. **Have a reader who has not seen your reasoning check it.** In an Agent Harbor session that
    reader is a fresh session or sub-agent. Give the reader the claim in a sentence or two, each
    citation with its document and section (or file and symbol) and the commit it was read at,
