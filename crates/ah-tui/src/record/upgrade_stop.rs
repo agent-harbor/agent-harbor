@@ -154,7 +154,7 @@ pub(super) fn captured_agent_version(state_dir: &Path) -> Option<String> {
 /// The screen as a generic signal of the record: its `ui`, and the input line.
 pub(super) fn apply_screen_signals(
     tracker: &mut ah_agent_activity::ActivityTracker,
-    screen: &str,
+    screen: &ah_recorder::screen_snapshot::ScreenText,
     declaration: Option<&ah_agent_activity::LiveUpgradeDeclaration>,
     question_on_screen: bool,
 ) {
@@ -162,14 +162,15 @@ pub(super) fn apply_screen_signals(
         .map_or(("", ah_agent_activity::PromptFrame::Bare), |d| {
             (d.idle_prompt, d.prompt_frame)
         });
-    let ui = ah_agent_activity::classify_screen(screen, idle_prompt, frame, question_on_screen);
+    let ui =
+        ah_agent_activity::classify_screen(&screen.plain, idle_prompt, frame, question_on_screen);
     let idle = ui == ah_agent_activity::Ui::IdlePrompt;
     tracker.apply(ah_agent_activity::Signal::Screen(ui));
-    if let (true, Some(declaration)) = (idle, declaration) {
-        let rows: Vec<&str> = screen.lines().collect();
-        tracker.apply(ah_agent_activity::Signal::Draft(
-            ah_agent_activity::read_draft(declaration, &rows),
-        ));
+    if let (true, Some(_)) = (idle, declaration) {
+        tracker.apply(ah_agent_activity::Signal::Draft(composer_reading(
+            declaration,
+            Some(screen),
+        )));
     }
 }
 
@@ -186,7 +187,7 @@ pub(super) fn passthrough_upgrade_look(
     if !driver.runner.is_active() && !confirming {
         return crate::runner_upgrade::Effects::default();
     }
-    let screen = driver.followers.as_ref().map(|feed| feed.screen_text());
+    let screen = driver.followers.as_ref().map(|feed| feed.screen_texts());
     let now_ms = chrono::Utc::now().timestamp_millis() as u64;
     let mut tracker = driver.activity.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(screen) = screen {
@@ -283,15 +284,20 @@ pub(super) fn spawn_stand_down_listener(
 }
 
 /// The input line of the agent as the declaration reads it from `screen`; a
-/// recorder with no declaration or no screen reads it as unreadable.
+/// recorder with no declaration or no screen reads it as unreadable. The
+/// screen's dim-blanked text goes with the plain one, so a dim suggestion in an
+/// empty composer (Claude Code) is not read as a draft at the checkpoint, nor
+/// as text left on the line after it is cleared for the quit
+/// (`ah_agent_activity::read_draft_undimmed`).
 pub(super) fn composer_reading(
-    declaration: Option<&'static ah_agent_activity::LiveUpgradeDeclaration>,
-    screen: Option<&str>,
+    declaration: Option<&ah_agent_activity::LiveUpgradeDeclaration>,
+    screen: Option<&ah_recorder::screen_snapshot::ScreenText>,
 ) -> ah_agent_activity::Draft {
     match (declaration, screen) {
         (Some(declaration), Some(screen)) => {
-            let rows: Vec<&str> = screen.lines().collect();
-            ah_agent_activity::read_draft(declaration, &rows)
+            let rows: Vec<&str> = screen.plain.lines().collect();
+            let undimmed: Vec<&str> = screen.undimmed.lines().collect();
+            ah_agent_activity::read_draft_undimmed(declaration, &rows, &undimmed)
         }
         _ => ah_agent_activity::Draft::Unreadable,
     }
@@ -433,7 +439,7 @@ pub(super) fn native_stop_step(
         }
     }
     let waiting = pending.as_mut()?;
-    let reading = composer_reading(declaration, Some(&session.visible_text()));
+    let reading = composer_reading(declaration, Some(&session.visible_texts()));
     match waiting.clear.step(std::time::Instant::now(), &reading) {
         crate::runner_handover::ClearStep::Wait => None,
         crate::runner_handover::ClearStep::Write(keys) => {
@@ -516,8 +522,8 @@ pub(super) async fn begin_stop(
     // The quit is typed on an emptied input line, or not at all.
     let mut clear = crate::runner_handover::ComposerClear::new(&plan.clear_input);
     let not_cleared = loop {
-        let screen = driver.followers.as_ref().map(|feed| feed.screen_text());
-        let reading = composer_reading(driver.declaration, screen.as_deref());
+        let screen = driver.followers.as_ref().map(|feed| feed.screen_texts());
+        let reading = composer_reading(driver.declaration, screen.as_ref());
         if driver.stop.load(std::sync::atomic::Ordering::SeqCst) {
             break Some(("the session is ending".to_string(), reading));
         }
@@ -1213,4 +1219,85 @@ pub(super) async fn stand_down(
         "stood down: the resume was not confirmed, so the previous runner takes the session back"
     );
     Ok(())
+}
+
+/// The draft as the recorders read it from the terminal model fed real terminal
+/// bytes (`specs/Live-Upgrades.md` § Safe checkpoint, "Capture", and § Stop and
+/// resume, the composer-clearing step; issue
+/// `2026-11-10-a-dim-suggestion-in-claudes-empty-composer-reads-as-a-draft`).
+/// The bytes are modelled on a dim (SGR 2) suggestion, not captured from a real
+/// Claude Code, whose suggestion's appearance is not measured. No mock: the
+/// screen is the `vt100` model the recorders keep, and the reading is the one
+/// the checkpoint and the clearing step make.
+#[cfg(test)]
+mod composer_draft_tests {
+    use super::composer_reading;
+    use ah_agent_activity::{Draft, declaration_for};
+    use ah_recorder::screen_snapshot::ScreenText;
+
+    const RULE: &str = "────────────────────────────────────────";
+
+    /// The screen after `bytes`, as the recorders' terminal model reads it.
+    fn modelled(bytes: &str) -> ScreenText {
+        let mut parser = vt100::Parser::new(8, 60, 0);
+        parser.process(bytes.as_bytes());
+        ScreenText::of(parser.screen())
+    }
+
+    /// Claude Code's composer between its two rules, with `input` drawn after
+    /// the prompt glyph. The rules are drawn dim too, so the frame is shown to
+    /// be read from the plain text, not the dim-blanked one.
+    fn claude_composer(input: &str) -> ScreenText {
+        modelled(&format!(
+            "\x1b[2J\x1b[Hearlier output\r\n\x1b[2m{RULE}\x1b[0m\r\n❯ {input}\x1b[0m\r\n\
+             \x1b[2m{RULE}\x1b[0m\r\n  ? for shortcuts"
+        ))
+    }
+
+    fn claude_reading(screen: &ScreenText) -> Draft {
+        composer_reading(declaration_for("claude-code"), Some(screen))
+    }
+
+    #[test]
+    fn a_dim_suggestion_in_claudes_empty_composer_is_an_empty_draft() {
+        let screen = claude_composer("\x1b[2mTry \"fix the flaky test\"\x1b[0m");
+        // The model shows the suggestion as text, which the plain reading took
+        // for a draft.
+        assert!(
+            screen.plain.contains("❯ Try \"fix the flaky test\""),
+            "{}",
+            screen.plain
+        );
+        assert_eq!(claude_reading(&screen), Draft::Empty);
+    }
+
+    #[test]
+    fn typed_text_in_claudes_composer_is_a_text_draft() {
+        let screen = claude_composer("fix the flaky test");
+        assert_eq!(
+            claude_reading(&screen),
+            Draft::Text("fix the flaky test".into())
+        );
+    }
+
+    #[test]
+    fn typed_text_before_a_dim_suggestion_tail_is_the_draft_alone() {
+        let screen = claude_composer("fix the\x1b[2m flaky test in the parser\x1b[22m");
+        assert_eq!(claude_reading(&screen), Draft::Text("fix the".into()));
+    }
+
+    /// codex's declaration says nothing of dim text: its placeholder, drawn dim
+    /// here, is still matched by `EmptyOnly`, and its typed text still reads
+    /// as unreadable.
+    #[test]
+    fn codex_keeps_its_empty_only_draft_rule() {
+        let codex = declaration_for("codex");
+        let idle = modelled(
+            "\x1b[2J\x1b[H› \x1b[2mAsk Codex to do anything\x1b[0m\r\n\r\n  mock-model default · /work",
+        );
+        assert_eq!(composer_reading(codex, Some(&idle)), Draft::Empty);
+        let typed =
+            modelled("\x1b[2J\x1b[H› fix the flaky test\r\n\r\n  mock-model default · /work");
+        assert_eq!(composer_reading(codex, Some(&typed)), Draft::Unreadable);
+    }
 }

@@ -1548,6 +1548,16 @@ impl RecordingSession {
             .unwrap_or_default()
     }
 
+    /// [`Self::visible_text`] with the same text, dim cells blank, beside it;
+    /// both empty when the recording keeps no terminal model. The draft is read
+    /// from it (Live-Upgrades.md § Safe checkpoint, "Capture").
+    pub fn visible_texts(&self) -> crate::screen_snapshot::ScreenText {
+        self.recording_terminal_state
+            .as_ref()
+            .map(|state| state.borrow().visible_texts())
+            .unwrap_or_default()
+    }
+
     /// Get current terminal features for input encoding
     pub fn term_features(&self) -> crate::TermFeatures {
         self.recording_terminal_state.as_ref().unwrap().borrow().term_features()

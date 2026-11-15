@@ -937,10 +937,17 @@ pub enum InjectionError {
         account: String,
     },
     /// The stored payload has no credential the proxy can present.
-    #[error("the proxy host's account {account:?} has no credential the proxy can present")]
+    #[error(
+        "the proxy host's account {account:?} has no credential the proxy can present{}",
+        unsupported_detail(.held.as_deref())
+    )]
     UnsupportedCredential {
         /// The account name.
         account: String,
+        /// What the account holds that is not served, when it is known: the
+        /// credential's kind, never a value (OpenCode's member ids,
+        /// [`ah_credentials::provider_headers::describe_unserved_opencode_credential`]).
+        held: Option<String>,
     },
     /// The remote proxy routes none of the provider's hosts for the agent.
     #[error("the remote proxy routes no {provider} host for account {account:?}")]
@@ -1882,6 +1889,7 @@ impl RegistryCredentialSource {
                 );
                 return Err(InjectionError::UnsupportedCredential {
                     account: account.name,
+                    held: None,
                 });
             }
             None => {}
@@ -1958,6 +1966,7 @@ impl RegistryCredentialSource {
         let CursorCredential::ApiKey(api_key) = cursor else {
             return Err(InjectionError::UnsupportedCredential {
                 account: account.name,
+                held: None,
             });
         };
         let Some(exchanges) = &self.cursor else {
@@ -2186,6 +2195,7 @@ fn endpoint_key_credential(
     use ah_credentials::provider_headers::CredentialInfo;
     let unsupported = || InjectionError::UnsupportedCredential {
         account: account.name.clone(),
+        held: None,
     };
     let (provider, key, host, placeholder) = match account.agent {
         AgentSoftware::Goose => {
@@ -2266,13 +2276,22 @@ fn credential_from_payload(
     {
         return Err(InjectionError::UnsupportedCredential {
             account: account.name.clone(),
+            held: None,
         });
     }
-    let (provider, credential) = credential_info_from_stored(account.agent, payload).ok_or(
-        InjectionError::UnsupportedCredential {
+    let Some((provider, credential)) = credential_info_from_stored(account.agent, payload) else {
+        // Say what the account holds (a kind, never a value), so the refusal
+        // is not only the code: an OpenCode coding-plan key is the common one.
+        let held = (account.agent == AgentSoftware::Opencode)
+            .then(|| {
+                ah_credentials::provider_headers::describe_unserved_opencode_credential(payload)
+            })
+            .flatten();
+        return Err(InjectionError::UnsupportedCredential {
             account: account.name.clone(),
-        },
-    )?;
+            held,
+        });
+    };
     let audience = CredentialAudience::of_stored(account.agent, provider, payload);
     let mut upstream = UpstreamCredential::for_audience(
         account.name.clone(),
@@ -4224,6 +4243,22 @@ fn usage_limit_body_with_reset(body: &[u8], reset_secs: u64, delay_secs: u64) ->
     serde_json::to_vec(&document).ok()
 }
 
+/// What the refusal of an account the proxy cannot present adds to its
+/// message: the kind of credential it holds, what the proxy serves for the
+/// agent, and what the operator can do instead.
+fn unsupported_detail(held: Option<&str>) -> String {
+    match held {
+        Some(held) => format!(
+            ": it holds {held}, which the proxy does not present. For OpenCode the proxy serves \
+             OpenCode Zen and Go keys, OpenAI, Anthropic and Google API keys, a GitHub Copilot \
+             login, and held ChatGPT and SuperGrok logins. Launch this account on this device \
+             instead (list opencode in llm-proxy.direct-agents), or add a served key as an \
+             OpenCode account"
+        ),
+        None => String::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5133,7 +5168,10 @@ mod tests {
                 403,
             ),
             (
-                InjectionError::UnsupportedCredential { account: account() },
+                InjectionError::UnsupportedCredential {
+                    account: account(),
+                    held: None,
+                },
                 403,
             ),
             (

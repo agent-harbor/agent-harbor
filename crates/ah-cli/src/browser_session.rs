@@ -465,6 +465,20 @@ impl SessionBrowserClient {
         .await
     }
 
+    /// Tell the daemon this session's launch narrowed its sandbox's network
+    /// below the stored request, so the session's browser gets none
+    /// (`ah_rest_server::browser_network`). Only narrows: the daemon refuses
+    /// anything but `none`.
+    pub(crate) async fn narrow_network(&self) -> std::result::Result<Value, CallFailure> {
+        self.json_call(
+            reqwest::Method::POST,
+            "api/v1/browser-network",
+            Some(&json!({ "network": "none" })),
+            INSTANCE_CALL_TIMEOUT,
+        )
+        .await
+    }
+
     /// The measurements of this session's handoffs, newest first.
     pub(crate) async fn list_handoffs(
         &self,

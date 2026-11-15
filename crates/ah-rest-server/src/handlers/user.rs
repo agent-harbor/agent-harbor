@@ -144,6 +144,9 @@ fn merge_preferences(existing: &mut UserPreferences, incoming: UserPreferences) 
     if incoming.open_ide_preference.is_some() {
         existing.open_ide_preference = incoming.open_ide_preference;
     }
+    if incoming.show_real_cost.is_some() {
+        existing.show_real_cost = incoming.show_real_cost;
+    }
     if let Some(voice_preferences) = incoming.voice_preferences {
         merge_voice_preferences(&mut existing.voice_preferences, voice_preferences);
     }
@@ -209,6 +212,7 @@ mod tests {
             agent_selection: Some(json!({"agent": "codex"})),
             theme: Some("dark".to_string()),
             open_ide_preference: Some(OpenIdePreference::Cursor),
+            show_real_cost: Some(false),
             voice_preferences: Some(UserVoicePreferences {
                 audio_mode: Some(VoiceAudioModePreference::AlwaysOn),
                 tts_engine_id: Some("fixture-tts".to_string()),
@@ -233,6 +237,7 @@ mod tests {
         );
 
         assert_eq!(existing.auto_show_inbox, Some(true));
+        assert_eq!(existing.show_real_cost, Some(false));
         assert_eq!(existing.theme.as_deref(), Some("dark"));
         assert_eq!(
             existing.open_ide_preference,
