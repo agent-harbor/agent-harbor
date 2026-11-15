@@ -181,6 +181,10 @@ pub struct UnifiedServerConfig {
     /// command already loaded ([`crate::llm_proxy_client::server_llm_proxy_section`]).
     /// `None` loads the configuration when the server starts.
     pub llm_proxy: Option<ah_rest_server::config::TomlLlmProxyConfig>,
+    /// The leaf certificate the fleet listener in this process serves (empty
+    /// when there is none). Cloud launches derive their guests' server TLS
+    /// pin from it (`crate::agent::cloud_callbacks`).
+    pub fleet_server_leaf: crate::agent::cloud_callbacks::ServerLeafCertificate,
 }
 
 pub(crate) fn nonempty_env(name: &str) -> Option<String> {
@@ -999,6 +1003,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         recording_upload_tokens,
         account_limits_scheduler,
         llm_proxy,
+        fleet_server_leaf,
     } = config;
 
     // Account limits (AL11): the REST refresh routes run on the refresh
@@ -2066,11 +2071,13 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                             crate::agent::session_isolation::SessionIsolationConfig::from_env()
                                 .resolved_tenant_trust(),
                     };
-                    let l =
-                        crate::agent::cloud_vm_session_launcher::DaemonCloudVmSessionLauncher::new(
-                            db.pool().clone(),
-                            identity,
-                        );
+                    // NSP9: cloud guests call back on the configured public
+                    // address and pin the fleet listener's certificate.
+                    let l = crate::agent::cloud_vm_session_launcher::DaemonCloudVmSessionLauncher::with_server_leaf(
+                        db.pool().clone(),
+                        identity,
+                        fleet_server_leaf.clone(),
+                    );
                     tracing::info!(
                         "M2: CloudVmSessionLauncher installed; vm-sessions/launch routes \
                          cloud orchestrator ids through the durable lease layer"
@@ -4533,6 +4540,7 @@ mod tests {
             recording_upload_tokens: None,
             account_limits_scheduler: false,
             llm_proxy: None,
+            fleet_server_leaf: Default::default(),
         };
 
         assert_send(run_unified_server(config));

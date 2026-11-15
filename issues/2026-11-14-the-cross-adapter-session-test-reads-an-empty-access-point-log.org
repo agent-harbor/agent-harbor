@@ -1,0 +1,47 @@
+#+TITLE: The cross-adapter session test reads an empty access-point log and fails
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor @ 40b20b07df (origin/agents plus three NSP9 commits that touch no ah-cli code), nixos-ci-bare-003, inside the dev shell through =just test-rust-package-focused=
+  :area: crates/ah-cli/tests/access_point_adapter_session_ids.rs (an_adapter_cannot_reach_a_session_of_another_adapter)
+  :END:
+
+* Observed
+
+  =ah-cli::access_point_adapter_session_ids an_adapter_cannot_reach_a_session_of_another_adapter=
+  fails every time, on a clean checkout of 40b20b07df and with the NSP9 diff
+  alike (three runs: one in a 213-test selection, two alone with =-j 1=):
+
+  #+begin_example
+  panicked at crates/ah-cli/tests/access_point_adapter_session_ids.rs:593:5:
+  the access point must drop the intruding update as unknown; log:
+  #+end_example
+
+  The log the assertion reads (=World::log_text=, the file passed to the
+  access point as =--log-file=) is empty. The routing half of the test
+  passes: neither client saw the intruding update. Only the check that the
+  access point logged =message for unknown session= fails, because nothing
+  was read from that file.
+
+  It also fails on a clean worktree of =origin/agents= at 94318257e32
+  (2026-11-15, the NSP9 review; same assertion, same empty log), so it is
+  not specific to the NSP9 base.
+
+  The other test in the binary
+  (=an_adapter_that_chooses_its_own_session_ids_is_served=) passes. The test
+  was added by 153a70c86ae (=fix(ah-cli): map adapter session ids in the ACP
+  access point=), after the NSP9 ah-cli baseline
+  (=milestones/2026-11-13-NSP9-ah-cli-baseline-failures.txt=, recorded at
+  616b769482), so it is not in that baseline.
+
+* Expected
+
+  The test passes under the suite runner, or asserts the drop through
+  something the runner does not redirect. Daemons started under
+  =scripts/run-test-suite.sh= in the same session logged to the runner's
+  =~/.aht-*/run-*/ah-logs/agent-harbor.log= rather than to a per-test file
+  (seen in the leaked-daemon report of a =daemon_hot_upgrade_m3= run), so the
+  runner's log redirection overriding =--log-file= is the first thing to
+  check. That is a lead, not a diagnosis.

@@ -208,6 +208,7 @@ mod test_env;
 pub mod test_harness;
 pub mod tray_metrics;
 pub mod upgrade_marks;
+pub mod usage_summary;
 /// LR3 — pluggable hook for the `POST /api/v1/vm-sessions/launch`
 /// handler. The handler co-locates the bootstrap-JWT mint + presence
 /// poll inside the server process; the launcher trait owns the

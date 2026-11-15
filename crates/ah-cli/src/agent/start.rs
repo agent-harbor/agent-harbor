@@ -18478,20 +18478,19 @@ impl AgentStartArgs {
                 // server (Moto in the SC15 mock-cloud lane); unset in
                 // production, where the regional endpoint is computed
                 // from the resolved credentials' region.
-                let orch = match std::env::var("AWS_EC2_ENDPOINT") {
-                    Ok(ep) if !ep.is_empty() => {
-                        AwsEc2Orchestrator::from_default_chain_with_endpoint(ep)
-                    }
-                    _ => AwsEc2Orchestrator::from_default_chain(),
-                }
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "AWS EC2 orchestrator failed to initialize: {}. \
-                         Set AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY + AWS_REGION \
-                         (or use the IMDSv2 IAM role path).",
-                        e
-                    )
-                })?;
+                // `[cloud.aws]` supplies the launch parameters.
+                let config = crate::agent::cloud_vm_session_launcher::aws_ec2_config_from_host()?;
+                let orch =
+                    AwsEc2Orchestrator::from_default_chain_with_config(config).map_err(|e| {
+                        anyhow::anyhow!(
+                            "AWS EC2 orchestrator failed to initialize: {}. \
+                         Provide credentials through AWS_ACCESS_KEY_ID + \
+                         AWS_SECRET_ACCESS_KEY, an AWS profile (static keys, \
+                         credential_process, or an `aws sso login` / `aws login` \
+                         profile), or an EC2 instance role (IMDSv2).",
+                            e
+                        )
+                    })?;
                 Ok(Box::new(orch))
             }
             "gcp-compute" => {

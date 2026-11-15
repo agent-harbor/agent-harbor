@@ -153,10 +153,7 @@ impl ServerCertVerifier for PinnedCertVerifier {
         _ocsp_response: &[u8],
         _now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        let mut hasher = Sha256::new();
-        hasher.update(end_entity.as_ref());
-        let presented: [u8; 32] = hasher.finalize().into();
-        if presented == self.pin {
+        if leaf_pin_bytes(end_entity.as_ref()) == self.pin {
             Ok(ServerCertVerified::assertion())
         } else {
             // The Display form propagates to the BI5 test's stderr
@@ -199,6 +196,24 @@ impl ServerCertVerifier for PinnedCertVerifier {
             ED448,
         ]
     }
+}
+
+/// SHA-256 of a leaf certificate's DER encoding: what
+/// `server_tls_pin_sha256` pins (`Cloud-VM-Bootstrap-Wire.md` §2/§5).
+fn leaf_pin_bytes(cert_der: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(cert_der);
+    hasher.finalize().into()
+}
+
+/// The `server_tls_pin_sha256` value for a server leaf certificate (DER):
+/// the lowercase hex SHA-256 of the whole certificate, exactly what the
+/// in-guest verifier compares the presented certificate against
+/// (`Cloud-VM-Bootstrap-Wire.md` §2/§5). The server derives the pin it hands
+/// a guest with this function, so the two sides cannot disagree on what is
+/// hashed.
+pub fn tls_leaf_pin_sha256(cert_der: &[u8]) -> String {
+    hex::encode(leaf_pin_bytes(cert_der))
 }
 
 /// Parse the pin hex into 32 raw bytes. Returns

@@ -67,6 +67,10 @@ pub mod rotation;
 pub mod routing;
 pub mod secret_patterns;
 pub mod selection;
+// The closed-loop selection simulator of the expiry-weighted selection
+// backtest and property runs (milestone EWS6): test support, not product.
+#[cfg(any(test, feature = "test-support"))]
+pub mod selection_sim;
 pub mod storage;
 pub mod switch_shim;
 pub mod switch_strategy;

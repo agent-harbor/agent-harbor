@@ -1,0 +1,55 @@
+#+TITLE: The per-process CPU/I-O ratio of Session Analytics has no production caller
+
+* Issue
+  :PROPERTIES:
+  :status: open (left to Session Analytics by the operator on 2026-11-15; needs the decision below)
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor otel-export a09c30576 (= origin/agents) plus the uncommitted OpenTelemetry M7 working tree; code reading, Linux
+  :area: crates/ah-analytics/src/cpu_io.rs (ratio_between, ratio_from_delta), crates/ah-analytics/tests/verification.rs, crates/ah-hang-diag/src/progress/, crates/ah-recorder/src/resource_sampler.rs
+  :related: [[file:../specs/Session-Analytics.md][Session-Analytics.md]] § "CPU-time vs. I/O-wait ratio per process", [[file:../milestones/2026-10-22-OpenTelemetry-Observability-Export.milestones.org][OpenTelemetry-Observability-Export M7]] (which closed =issues/2026-11-09-no-component-samples-a-sessions-cpu-and-io-so-its-otel-resource-metrics-have-no-producer.org= for the session-wide metrics only)
+  :END:
+
+* Observed
+
+  =ah_analytics::cpu_io= derives the Session-Analytics "CPU-time vs. I/O-wait
+  ratio per process" (=ratio_between=, =ratio_from_delta=, =CpuIoRatio=,
+  =IoBasis=). Its only caller is the crate's own verification test
+  (=crates/ah-analytics/tests/verification.rs=); no production code computes,
+  stores or displays the ratio, so the metric never exists for a real session.
+
+  The 2026-11-09 issue on the session resource metrics recorded this too, as a
+  side point. OpenTelemetry M7 resolved that issue's main subject: the
+  recorder's session resource sampler now produces =ah.session.cpu.utilization=
+  and =ah.session.io.bytes=. That sampler's windows are session-wide (the whole
+  process tree summed), and =specs/Session-Analytics.md= now says explicitly
+  that they do not feed this per-process ratio. So deleting that issue left
+  this gap unrecorded; this file carries it forward.
+
+* Expected
+
+  =specs/Session-Analytics.md= § "CPU-time vs. I/O-wait ratio per process"
+  defines the metric per tracked process, rolled up per process at the
+  session tier and as a distribution at higher tiers. Its data source per
+  command is the anti-halting progress sampler, which samples only a command
+  suspected of stalling, so most commands are never sampled. The section's
+  "Important caveat" also leaves open which basis ships (CPU-time vs.
+  I/O-bytes, the recommended first cut, or genuine I/O-wait seconds from
+  =delayacct_blkio_ticks=).
+
+  Not specified: which component produces per-process samples for every
+  command (or which subset), where the ratio is stored (the analytics store's
+  schema has no field for it), and which basis ships first. Proposed: decide
+  (1) the basis (the spec recommends CPU-time vs. I/O-bytes), and (2) the
+  producer. Either the recorder's session resource sampler also keeps
+  per-process windows keyed by the command trace's =CommandStart= pid and
+  hands them to the analytics store, or the live Anti-Halting Monitor samples
+  every running command continuously. Both are additional probing, so this
+  needs a human decision, like the 2026-11-12 decision for the session-wide
+  metrics.
+
+* Evidence
+
+  #+begin_src sh
+  # The derivation's only callers are its own module, the re-export and the test.
+  rg -n 'ratio_between|ratio_from_delta|cpu_io::' crates/ --glob '!crates/ah-analytics/src/cpu_io.rs'
+  #+end_src
