@@ -562,12 +562,14 @@ async fn persist_frames(
             _ => None,
         };
         write(record).map_err(|e| {
+            // `{:#}` keeps the cause chain: the outermost context alone
+            // ("Failed to open events AHR writer at ...") does not say why.
             warn!(
                 session_id = %session_id,
-                error = %e,
+                error = %format_args!("{e:#}"),
                 "recording append: failed to persist frame"
             );
-            ServerError::Internal(format!("persisting AHR frame failed: {e}")).into_response()
+            ServerError::Internal(format!("persisting AHR frame failed: {e:#}")).into_response()
         })?;
         if let Some(frame) = indexed_frame {
             persisted.indexed.push(frame);

@@ -172,12 +172,15 @@ async fn lock_issuance_on(conn: &mut sqlx::AnyConnection, key: String) -> Result
             .execute(&mut *conn)
             .await?;
     } else {
-        sqlx::query("UPDATE issued_svids SET revoked_at = revoked_at WHERE 1 = 0")
-            .execute(&mut *conn)
-            .await?;
+        sqlx::query(SQLITE_ISSUANCE_WRITER_LOCK).execute(&mut *conn).await?;
     }
     Ok(())
 }
+
+/// A write that changes nothing: on SQLite, the statement that takes the
+/// database's writer for an issuance transaction.
+const SQLITE_ISSUANCE_WRITER_LOCK: &str =
+    "UPDATE issued_svids SET revoked_at = revoked_at WHERE 1 = 0";
 
 /// Every `issued_svids` column, in the order [`issued_svid_from_row`] reads
 /// them.
@@ -417,6 +420,26 @@ impl<'a> IssuedSvidStore<'a> {
             format!("{IDENTITY_LOCK_NAMESPACE}{}:{tenant}:{vm_id}", tenant.len()),
         )
         .await
+    }
+
+    /// Take SQLite's writer for an issuance transaction that reads before it
+    /// can name the identity to lock ([`Self::lock_identity_on`] needs the
+    /// executor id the issuance row holds). It must be the transaction's
+    /// first statement: a deferred SQLite transaction that read first cannot
+    /// be promoted to a writer while another connection writes, and fails at
+    /// once with `SQLITE_BUSY` (or `SQLITE_BUSY_SNAPSHOT` after that write
+    /// commits), which `busy_timeout` does not wait out (State-Persistence.md
+    /// "Concurrency and Locking"). Taken first, it waits for the writer on
+    /// `busy_timeout`.
+    ///
+    /// On PostgreSQL it does nothing: the identity's advisory lock taken after
+    /// the first read, and the read again under it, serialize the issuance
+    /// under READ COMMITTED.
+    pub async fn lock_writer_on(conn: &mut sqlx::AnyConnection) -> Result<()> {
+        if !conn_is_postgres(conn) {
+            sqlx::query(SQLITE_ISSUANCE_WRITER_LOCK).execute(&mut *conn).await?;
+        }
+        Ok(())
     }
 
     /// [`Self::lock_identity_on`] for every SVID bound to `tenant`'s session

@@ -15,6 +15,11 @@
  * `specs/` were over it. These tests use those files as the fixture, so
  * a size the repository contains cannot again be a size the parser refuses.
  *
+ * The parser now reads Org through the `oq` CLI (FM1 of
+ * milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org); the
+ * stack-safe `orga` driver and its equivalence tests went with `orga`. No
+ * mocks: every case runs the real `oq` from PATH (or `AH_OQ_BIN`).
+ *
  * @see milestones/ah-workflow-commands.milestones.org — M28
  */
 
@@ -22,8 +27,6 @@ import { describe, it, expect } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parse as upstreamParse } from 'orga';
-import { parse } from '../src/org-parse.js';
 import { parseStatusFile } from '../src/parser.js';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
@@ -63,31 +66,6 @@ const corpusBudgetMs = (() => {
   );
   return Math.max(120_000, Math.ceil((bytes / 1_048_576) * 24_000));
 })();
-
-/**
- * Files whose AST orga gets wrong, with the reason, so the equivalence test
- * below can be about everything else.
- *
- * Each entry is a case where orga produces an AST no reading of org syntax
- * allows. The list is checked in both directions: a file named here that has
- * stopped diverging fails too, so an entry cannot quietly outlive the defect
- * it records.
- */
-const KNOWN_ORGA_DIVERGENCES: Record<string, string> = {
-  // Line 149 carries one `~` (in "~100 ms", an approximation, not markup) and
-  // the next one in the file is on line 325. orga pairs them: it opens a
-  // `text` node with `style: "code"` at line 149 column 816 and carries it
-  // across TEN section headlines, including `*** Key Source Files` on line
-  // 151. Org's own emphasis rules admit at most one newline inside a marker
-  // pair (`org-emphasis-regexp-components`), so a code span that swallows 176
-  // lines and ten headlines is orga's defect, not a convention this parser
-  // should reproduce. It cannot reproduce it: the chunking splits where org
-  // allows a section to start, which is exactly the property that licenses
-  // the rewrite, and a marker pair cannot reach across a split. The
-  // divergence is therefore this module being right where orga is wrong.
-  '2026-09-25-Federated-Remote-Daemon.milestones.org':
-    'orga runs an unclosed ~ from line 149 to line 325, across ten headlines',
-};
 
 /**
  * Hand the worker's event loop a turn.
@@ -146,12 +124,12 @@ describe('plans of production size', () => {
     expect(ids).toContain('M24');
     expect(ids).toContain('M28');
     expect(plan.milestones.find(m => m.id === 'M28')?.name).toContain('read a real plan file');
-    // Production-size budget, not vitest's 5 s default. This test parses the
-    // same ~650 KB CAMPAIGN_FILE as 'is the reason large plans work' below, so
-    // it takes that test's 60 s budget rather than the 120 s the whole-directory
-    // and ten-times-oversized tests need. The default was an oversight: this
-    // file guards parser *capacity* ("Maximum call stack size exceeded"), not
-    // latency, and a single parse of this file measures 2.8-4.5 s locally
+    // Production-size budget, not vitest's 5 s default. This test parses one
+    // ~650 KB CAMPAIGN_FILE, so it takes a 60 s budget rather than the 120 s
+    // the whole-directory and ten-times-oversized tests need. The figures
+    // below were measured with the former orga-based parser. The default was
+    // an oversight: this file guards parser *capacity* ("Maximum call stack
+    // size exceeded"), not latency, and a single parse of this file measures 2.8-4.5 s locally
     // depending on machine load and 5.1 s on a contended CI runner — i.e. the
     // 5 s default was being spent, not budgeted. 60 s is ~12x the slowest
     // figure ever observed, and still tight: parse cost is linear in input
@@ -176,84 +154,4 @@ describe('plans of production size', () => {
     expect(plan.milestones.length).toBeGreaterThan(20);
     expect(plan.milestones.map(m => m.id)).toContain('M28');
   }, 120_000);
-});
-
-describe('equivalence with the upstream org parser', () => {
-  it(
-    'produces byte-identical ASTs wherever orga can still produce one',
-    async () => {
-      // This is what licenses the rewrite: the driver is a mechanical
-      // de-recursion of orga's own state machine and the chunking splits only
-      // where org itself allows a section to start, so on every file orga can
-      // still handle, the two ASTs must be the same object graph.
-      const compared: string[] = [];
-      const differences: string[] = [];
-
-      for (const name of campaignPlans()) {
-        await yieldToEventLoop();
-        const content = fs.readFileSync(path.join(MILESTONES_DIR, name), 'utf-8');
-        let expected: unknown;
-        try {
-          expected = upstreamParse(content);
-        } catch {
-          // orga overflows on this one — nothing to compare against.
-          continue;
-        }
-        compared.push(name);
-        if (JSON.stringify(parse(content)) !== JSON.stringify(expected)) {
-          differences.push(name);
-        }
-      }
-
-      expect(compared.length).toBeGreaterThan(50);
-
-      const known = Object.keys(KNOWN_ORGA_DIVERGENCES).sort();
-      const unexplained = differences.filter(name => !(name in KNOWN_ORGA_DIVERGENCES));
-      expect(unexplained, `ASTs differ from orga on:\n${unexplained.join('\n')}`).toEqual([]);
-
-      // The other direction: an entry that has stopped diverging is an entry
-      // that no longer documents anything, and leaving it would hide the next
-      // real divergence in the same file.
-      const stale = known.filter(name => !differences.includes(name));
-      expect(
-        stale,
-        `these files no longer differ from orga, so their KNOWN_ORGA_DIVERGENCES ` +
-          `entries are stale and should be deleted:\n${stale
-            .map(name => `${name}: ${KNOWN_ORGA_DIVERGENCES[name]}`)
-            .join('\n')}`,
-      ).toEqual([]);
-    },
-    corpusBudgetMs,
-  );
-
-  it('is the reason large plans work: upstream orga still overflows on them', () => {
-    // The discriminating fact. If a future orga release fixes its own
-    // recursion this test will fail, and that failure is the signal to
-    // reconsider whether this module is still needed — not a reason to
-    // weaken it silently.
-    const content = fs.readFileSync(CAMPAIGN_FILE, 'utf-8');
-    expect(() => upstreamParse(content)).toThrowError(/Maximum call stack size exceeded/);
-    expect(() => parse(content)).not.toThrow();
-  }, 60_000);
-
-  it('handles a headline inside a block the way orga does', () => {
-    // The splitter is deliberately blind to `#+begin_…`/`#+end_…`, because
-    // orga's block handler abandons a block when a headline token arrives.
-    // Split differently and the two would disagree on exactly this input.
-    const content = [
-      '#+TITLE: Blocks',
-      '',
-      '* One',
-      '',
-      '#+begin_example',
-      '* not really a headline',
-      '#+end_example',
-      '',
-      '* Two',
-      '  tail',
-      '',
-    ].join('\n');
-
-    expect(JSON.stringify(parse(content))).toBe(JSON.stringify(upstreamParse(content)));
-  });
 });

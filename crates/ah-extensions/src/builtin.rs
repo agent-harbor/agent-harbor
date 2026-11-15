@@ -1333,3 +1333,348 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod finance_connector_tests {
+    //! The four built-in Finance & Billing connector Extensions of milestone M4
+    //! (`specs/Department-SaaS-Connectors.md` § "Finance & Billing
+    //! Connectors"), as shipped: the manifests and payloads embedded in the
+    //! binary, read through the real catalog, the real schema validation, the
+    //! real `--with` expansion and the real launch refusal. Nothing is mocked;
+    //! the only fixture is an empty installed-Extension store in a tempdir, so
+    //! that what resolves is the built-in.
+
+    use super::*;
+    use crate::gateway_launch::{GatewayLaunchError, refuse_cleartext_write_gated_credentials};
+    use crate::schema::{FORBID_ALL_TOOLS, SAAS_CONNECTOR_CATEGORY, WriteGatedToolRule};
+    use crate::store::DirExtensionStore;
+    use crate::with_selection::expand_connector_selection_in;
+
+    /// The four connector ids, and the `ah-mcp-connector` handler each serves
+    /// its MCP server with.
+    const FINANCE_CONNECTORS: [(&str, &str); 4] = [
+        ("stripe-finance", "stripe"),
+        ("quickbooks-accounting", "quickbooks"),
+        ("xero-accounting", "xero"),
+        ("mercury-brex-treasury", "mercury-brex"),
+    ];
+
+    fn catalog() -> (BuiltinCatalog, tempfile::TempDir) {
+        let cache = tempfile::tempdir().unwrap();
+        let catalog = BuiltinCatalog::discover(&AhLib::embedded())
+            .with_cache_root(cache.path().to_path_buf());
+        (catalog, cache)
+    }
+
+    fn policy<'c>(catalog: &'c BuiltinCatalog, name: &str) -> &'c crate::schema::ConnectorPolicy {
+        catalog
+            .get(name)
+            .unwrap_or_else(|| panic!("{name} is a built-in"))
+            .manifest
+            .connector_policy
+            .as_ref()
+            .unwrap_or_else(|| panic!("{name} declares [connector_policy]"))
+    }
+
+    /// Each package resolves from the embedded tier, validates, is a
+    /// `saas-connector` of the finance department that is not enabled by
+    /// default, launches its MCP server as `ah-mcp-connector <handler> --mode
+    /// …`, injects every credential as an environment variable, and ships the
+    /// README and skills its manifest names; the payload loader accepts the
+    /// materialized copy.
+    #[test]
+    fn test_finance_connector_packages_load_and_validate() {
+        let (catalog, _cache) = catalog();
+        assert_eq!(catalog.problems(), &[] as &[String]);
+        for (name, handler) in FINANCE_CONNECTORS {
+            let entry = catalog.get(name).unwrap_or_else(|| panic!("{name} is a built-in"));
+            assert_eq!(entry.tier, AssetTier::Embedded, "{name}");
+            let manifest = &entry.manifest;
+            manifest.validate().unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(manifest.has_category(SAAS_CONNECTOR_CATEGORY), "{name}");
+            assert_eq!(manifest.default_enabled, None, "{name} is opt-in");
+            assert_eq!(policy(&catalog, name).department, "finance", "{name}");
+
+            assert_eq!(manifest.mcp_servers.len(), 1, "{name}");
+            let server = &manifest.mcp_servers[0];
+            assert_eq!(
+                server.command.as_deref(),
+                Some("ah-mcp-connector"),
+                "{name}"
+            );
+            let args = server.args.clone().unwrap_or_default();
+            assert_eq!(
+                args.first().map(String::as_str),
+                Some(handler),
+                "{name}: {args:?}"
+            );
+            assert_eq!(
+                args.get(1).map(String::as_str),
+                Some("--mode"),
+                "{name}: {args:?}"
+            );
+            assert_eq!(
+                args.len(),
+                3,
+                "{name}: the command line is exactly the closed grammar"
+            );
+
+            assert!(
+                !manifest.credentials.is_empty(),
+                "{name} declares its credential"
+            );
+            for credential in &manifest.credentials {
+                assert!(
+                    matches!(credential.inject_as, crate::schema::InjectTarget::Env(_)),
+                    "{name}: {} is injected as the environment variable the handler reads",
+                    credential.name
+                );
+            }
+
+            let dir = catalog.materialized_dir(name).unwrap().unwrap();
+            let loaded = crate::load_extra(&dir).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(loaded.name(), name);
+            assert!(dir.join("README.md").is_file(), "{name} ships its README");
+            assert!(!manifest.skills.is_empty(), "{name} ships a skill");
+            for skill in &manifest.skills {
+                let text = std::fs::read_to_string(dir.join(&skill.path))
+                    .unwrap_or_else(|e| panic!("{name}: {}: {e}", skill.path));
+                assert!(
+                    text.starts_with("---\nname: "),
+                    "{name}: {} has front matter",
+                    skill.path
+                );
+                // The skill's `${options.…}` references resolve with the defaults.
+                let values = manifest.resolve_options(&BTreeMap::new()).unwrap();
+                crate::schema::interpolate_options(&text, &values)
+                    .unwrap_or_else(|e| panic!("{name}: {}: {e}", skill.path));
+            }
+        }
+    }
+
+    /// `mercury-brex-treasury` is read-only at the protocol floor: it forbids
+    /// every tool it does not list as read-only and has no write tier, and the
+    /// schema refuses a write tier added beside the catch-all. Its MCP server
+    /// is started in `read-only` mode with no option to change it.
+    #[test]
+    fn test_treasury_connector_has_no_write_tier() {
+        let (catalog, _cache) = catalog();
+        let treasury = policy(&catalog, "mercury-brex-treasury");
+        assert_eq!(treasury.forbidden_tools, [FORBID_ALL_TOOLS]);
+        assert!(treasury.write_gated_tools.is_empty());
+        assert!(!treasury.read_only_tools.is_empty());
+        let manifest = &catalog.get("mercury-brex-treasury").unwrap().manifest;
+        assert_eq!(
+            manifest.mcp_servers[0].args.as_deref(),
+            Some(
+                &[
+                    "mercury-brex".to_string(),
+                    "--mode".into(),
+                    "read-only".into()
+                ][..]
+            )
+        );
+        assert!(manifest.option("access_mode").is_none());
+        // Every tool it does not list, a transfer in particular, is refused.
+        for tool in [
+            "mercury.wires.create",
+            "brex.transfers.create",
+            "mercury.accounts.list.x",
+        ] {
+            assert!(
+                matches!(
+                    crate::capability::evaluate_connector_tool(treasury, tool),
+                    crate::capability::ConnectorToolDecision::Forbidden(
+                        crate::capability::ForbiddenReason::CatchAll
+                    )
+                ),
+                "{tool}"
+            );
+        }
+        let mut widened = manifest.clone();
+        widened
+            .connector_policy
+            .as_mut()
+            .unwrap()
+            .write_gated_tools
+            .push(WriteGatedToolRule {
+                tool: "mercury.transfers.create".into(),
+                approval_category: "spend.approve".into(),
+                amount_field: Some("$.amount_usd".into()),
+                artifact_dir: "departments/finance/outbox/transfers".into(),
+            });
+        let error = widened.validate().expect_err("a write tier beside the catch-all").to_string();
+        assert!(error.contains("write_gated_tools must be empty"), "{error}");
+    }
+
+    /// Every write tool of the three write-gated finance connectors routes to
+    /// `spend.approve`; the ones that move money name the amount the spend
+    /// envelope is checked against; each writes its proposal under the finance
+    /// outbox; and the gateway decision for each is "hold", under that rule.
+    #[test]
+    fn test_finance_write_tools_route_to_spend_approve_with_amount_fields() {
+        let (catalog, _cache) = catalog();
+        // (connector, [(write tool, its amount field)])
+        type Expected<'a> = (&'a str, &'a [(&'a str, Option<&'a str>)]);
+        let expected: [Expected<'_>; 3] = [
+            (
+                "stripe-finance",
+                &[
+                    ("stripe.refunds.create", Some("$.amount_usd")),
+                    ("stripe.credit_notes.create", Some("$.amount_usd")),
+                    ("stripe.disputes.submit_evidence", None),
+                ],
+            ),
+            (
+                "quickbooks-accounting",
+                &[
+                    ("quickbooks.journal_entries.create", Some("$.total_usd")),
+                    ("quickbooks.bills.categorize", None),
+                    ("quickbooks.invoices.create", None),
+                ],
+            ),
+            (
+                "xero-accounting",
+                &[
+                    ("xero.bills.create_draft", Some("$.total_usd")),
+                    ("xero.credit_notes.create_draft", Some("$.total_usd")),
+                ],
+            ),
+        ];
+        for (name, tools) in expected {
+            let policy = policy(&catalog, name);
+            let actual: Vec<(&str, Option<&str>)> = policy
+                .write_gated_tools
+                .iter()
+                .map(|rule| (rule.tool.as_str(), rule.amount_field.as_deref()))
+                .collect();
+            assert_eq!(actual, tools, "{name}");
+            for rule in &policy.write_gated_tools {
+                assert_eq!(
+                    rule.approval_category, "spend.approve",
+                    "{name}: {}",
+                    rule.tool
+                );
+                assert!(
+                    rule.artifact_dir.starts_with("departments/finance/outbox/"),
+                    "{name}: {}",
+                    rule.artifact_dir
+                );
+                match crate::capability::evaluate_connector_tool(policy, &rule.tool) {
+                    crate::capability::ConnectorToolDecision::WriteGated(held) => {
+                        assert_eq!(held, rule, "{name}")
+                    }
+                    other => panic!("{name}: {} is {other:?}, not held", rule.tool),
+                }
+            }
+            // A Stripe payout or any money-moving tool the connector forbids
+            // is refused, never held.
+            assert!(
+                !policy.forbidden_tools.is_empty(),
+                "{name} forbids its money movers"
+            );
+        }
+        assert!(
+            policy(&catalog, "stripe-finance")
+                .forbidden_tools
+                .iter()
+                .any(|tool| tool == "stripe.payouts.create")
+        );
+    }
+
+    /// Every `shield_patterns` name of every finance connector is a pattern of
+    /// the Outbound Secret Shielding department registry, so none would
+    /// silently not apply once the patterns are applied live (decision E).
+    #[test]
+    fn test_finance_shield_patterns_resolve_in_the_department_registry() {
+        let (catalog, _cache) = catalog();
+        for (name, _) in FINANCE_CONNECTORS {
+            let names = &policy(&catalog, name).shield_patterns;
+            assert!(!names.is_empty(), "{name} shields its department data");
+            let resolved = ah_active_proxy::shield::resolve_patterns(names)
+                .unwrap_or_else(|unknown| panic!("{name}: {unknown}"));
+            assert_eq!(resolved.len(), names.len(), "{name}");
+        }
+    }
+
+    /// `--with <connector>` through the layered store (an empty installed
+    /// store over the built-ins) resolves each packaged finance connector to
+    /// itself (they declare no `depends_on`), all four together in the order
+    /// given with a duplicate folded, an explicit version pin kept, and the
+    /// unpackaged `finance-suite` preset still refused, listing the four as
+    /// known.
+    #[test]
+    fn test_with_expands_each_finance_connector() {
+        let (catalog, _cache) = catalog();
+        let installed_root = tempfile::tempdir().unwrap();
+        let installed = DirExtensionStore::new(vec![installed_root.path().to_path_buf()]);
+        let store = LayeredExtensionStore::new(&installed, &catalog);
+        let strings = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for (name, _) in FINANCE_CONNECTORS {
+            assert_eq!(
+                expand_connector_selection_in(&strings(&[name]), &store).unwrap(),
+                [name],
+                "{name}"
+            );
+        }
+        let all: Vec<&str> = FINANCE_CONNECTORS.iter().map(|(name, _)| *name).collect();
+        let mut requested = strings(&all);
+        requested.push("stripe-finance".into());
+        assert_eq!(
+            expand_connector_selection_in(&requested, &store).unwrap(),
+            all
+        );
+        assert_eq!(
+            expand_connector_selection_in(&strings(&["xero-accounting@1.0.0"]), &store).unwrap(),
+            ["xero-accounting@1.0.0"]
+        );
+        let error = expand_connector_selection_in(&strings(&["finance-suite"]), &store)
+            .expect_err("finance-suite is not packaged (decision K)")
+            .to_string();
+        for (name, _) in FINANCE_CONNECTORS {
+            assert!(error.contains(name), "{error}");
+        }
+    }
+
+    /// Operator decision C, as it stands until credential brokering (M7d): a
+    /// launch refuses every packaged write-gated finance connector because it
+    /// declares a credential a launch would put into the sandbox in
+    /// cleartext, naming the connector and its credential, while the
+    /// read-only treasury connector launches. The refusal does not depend on
+    /// the access mode option: it is about the declared write tier.
+    #[test]
+    fn test_decision_c_refuses_each_credentialed_write_gated_finance_connector() {
+        let (catalog, _cache) = catalog();
+        for (name, credential) in [
+            ("stripe-finance", "stripe-restricted-key"),
+            ("quickbooks-accounting", "qbo-oauth"),
+            ("xero-accounting", "xero-oauth"),
+        ] {
+            let manifest = &catalog.get(name).unwrap().manifest;
+            assert_eq!(
+                refuse_cleartext_write_gated_credentials([(name, manifest)]),
+                Err(GatewayLaunchError::CleartextWriteGatedCredential {
+                    extension: name.to_string(),
+                    credential: credential.to_string(),
+                }),
+                "{name}"
+            );
+        }
+        let treasury = &catalog.get("mercury-brex-treasury").unwrap().manifest;
+        assert_eq!(
+            refuse_cleartext_write_gated_credentials([("mercury-brex-treasury", treasury)]),
+            Ok(())
+        );
+        // In one launch with the treasury connector, the first write-gated one
+        // is what refuses it.
+        let stripe = &catalog.get("stripe-finance").unwrap().manifest;
+        assert!(matches!(
+            refuse_cleartext_write_gated_credentials([
+                ("mercury-brex-treasury", treasury),
+                ("stripe-finance", stripe),
+            ]),
+            Err(GatewayLaunchError::CleartextWriteGatedCredential { extension, .. })
+                if extension == "stripe-finance"
+        ));
+    }
+}

@@ -28,6 +28,7 @@ pub mod auto_snapshot;
 pub mod badge_forge_webhook;
 pub mod binding_ledger;
 pub mod blocking_question_bridge;
+pub mod bootstrap_token;
 pub mod bot_supervisor;
 pub mod branch_maintenance_catalog;
 pub mod branch_maintenance_command_builder;
@@ -103,6 +104,7 @@ pub mod launch_fence;
 pub mod linear_inbound;
 pub mod local_vm_image_launcher;
 pub mod manager_channel_handler;
+pub mod manager_fresh_spawn;
 pub mod manager_session;
 pub mod matrix_inbound;
 pub mod middleware;
@@ -193,6 +195,7 @@ pub mod task_socket;
 /// Public telemetry badges (badge M2): materializing a user's badge rollup
 /// per 5-minute bucket over the per-user deduplicated ledger, its default-off
 /// gate, and the settings save that invalidates it.
+pub mod telemetry_badge_svg;
 pub mod telemetry_badges;
 pub mod terminal_logs;
 /// The screen snapshot an attaching terminal follower is painted from.

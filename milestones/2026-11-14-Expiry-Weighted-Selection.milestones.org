@@ -5,7 +5,7 @@
   :manager: @expiry-weighted-selection
   :next_steps: Running since 2026-11-14. Manager: the window `management:expiry-weighted-selection` on m4 (session m4:claude:06bd36cf). Drivers: `ews-a@expiry-weighted-selection` on nixos-ci-bare-004 (EWS3, then EWS4, EWS5) and `ews-b@expiry-weighted-selection` on nixos-ci-bare-002 (EWS2, then EWS6 once EWS4 is completed on agents). EWS2 first reads the Prometheus snapshot the manager copied to ~/.local/state/ews-b/prom-export/ on nixos-ci-bare-002 and re-exports fresh data too, before the proxy's 15-day Prometheus retention ages out the earliest of it (2026-11-17). Both drivers stop after EWS6; EWS7 is the manager's and needs the operator's approval. 2026-11-15: EWS6 is blocked. The shipped defaults miss MAS-AREQ7 (a), (b) and (d) because the fixed cap of 2 hands about 95% of the bindings to the load fallback. The verification test is on the branch ews6-areq7-verification. The manager and the operator decide between the admission stage (MAS-AREQ2, OD-10), changed measures or a reordered campaign (EWS6 Notes, review of 2026-11-15).
   :last_updated: 2026-11-15
-  :current_milestone: EWS6
+  :current_milestone: EWS8
   :executive_summary: Accounts whose weekly limit resets sooner are used first, almost always, bounded by admission (MAS-AREQ7, proposed 2026-11-14 after the operator approved MAS-AREQ1..MAS-AREQ6). The shipped scored policy leaves the fleet's load flat across days-to-reset (6.9 live sessions per account-hour with under a day left against 6.4 with four to seven days left, Prometheus 2026-11-02..14, proxy-hosted sessions only). This plan adds the exponential overdue boost (the OD-26 boost, grown exponentially with the time past the N-day depletion target on a scale that dominates the other score terms, so that it yields the weekly-reset order) and the load-fallback tie-break behind one library used by the local launcher and the proxy host, and proves them against the recorded series. Each mechanism ships enforcing; there is no off or advise ladder.
   :END:
 
@@ -26,7 +26,7 @@
   | Executor (window)              | Milestones         | Why                                                                                                                                   |
   |--------------------------------+--------------------+---------------------------------------------------------------------------------------------------------------------------------------|
   | nixos-ci-bare-004 (ews-a)      | EWS3, EWS4, EWS5   | the selection-code chain; capacity gate ok on 2026-11-14 (home-pc had no room: load 46 on 32 cores, disk 95% full; xps-nixos unreachable) |
-  | nixos-ci-bare-002 (ews-b)      | EWS2, then EWS6    | the data export and the backtest; EWS6 starts once ews-a has completed EWS4 on agents; capacity gate ok on 2026-11-14                |
+  | nixos-ci-bare-002 (ews-b)      | EWS2, EWS8, EWS6   | the data export, the admission gate (added 2026-11-15) and the backtest; EWS6 reruns once EWS8 is completed                          |
   | (manager)                      | EWS1, EWS7         | spec text; EWS7 (landing on agents, bumping the dotfiles agent-harbor pin, applying it) without operator approval (operator, 2026-11-14) |
 
   The admission stage (MAS-AREQ2, MAS-INV1 stage 2) is separate work with its own
@@ -421,8 +421,8 @@
 
 ** EWS6: Backtest and simulation against the MAS-AREQ7 measures
    :PROPERTIES:
-   :status: blocked
-   :depends_on: EWS2 EWS4
+   :status: partially_completed
+   :depends_on: EWS2 EWS4 EWS8
    :complexity: large
    :requires: os.linux
    :END:
@@ -787,6 +787,13 @@
           measure(s) (a), (b), (d)" (exit 100), and every grid row matched the table
           above.
 
+    - 2026-11-15 (ews-b, the manager's decision of 2026-11-15 on behalf of the operator):
+      option 2 is authorized. The fleet's per-account cap is now 25 and the boost is to be
+      effective, so the 5-hour admission stage enters this campaign as EWS8 and EWS6 now
+      depends on it. Once EWS8 is completed, SEL-T-522/X14 is rerun at cap 25 with admission
+      on; measure (c) must hold, and the verification test kept on the branch
+      =ews6-areq7-verification= is brought back to =agents= when it passes honestly.
+
 ** EWS7: Land, pin, deploy and compare on the fleet
    :PROPERTIES:
    :status: planned
@@ -812,6 +819,60 @@
       status: pending
       allowed_mocks: none (the live fleet)
 
+** EWS8: The 5-hour (binding-window) admission gate before the expiry boost
+   :PROPERTIES:
+   :status: planned
+   :depends_on: EWS4
+   :complexity: large
+   :requires: os.linux
+   :END:
+
+   Added 2026-11-15 by the manager's decision (operator): the fleet cap is 25 and the boost
+   must decide, which the shipped cap of 2 prevents (EWS6 Notes). The design is
+   Credentials-Management.md § Five-hour admission (=#mas-admission=); this entry defines
+   no behavior of its own.
+
+*** Deliverables
+    - [ ] A hard admission filter (=MAS-AREQ2=, =MAS-INV1= stage 2, =MAS-INV2=) in
+      =crates/ah-credentials=: the inputs, window state, reading hygiene, projected spend
+      =E_i=, gate load =L_a= against =θ_a= with the margin =μ= (default 0.15) and the
+      closed-state hysteresis of =#mas-admission= (=OD-10=), on the binding window of 24
+      hours or less (=OD-5=). An account with no 5-hour limit gets no invented one: the
+      gate reads the window that binds (=AL48-SEL=).
+    - [ ] Availability and the cap (=OD-10=, =MAS-INV4=): with the gate unavailable (no
+      capacity, a reading older than =telemetry-max-age=, no estimator level) the shipped
+      per-account cap applies as today; with it available the fixed cap is replaced by
+      the admission decision, bounded only by a very conservative fail-safe hard cap (the
+      fleet's configured cap, 25).
+    - [ ] The gate runs before the scores and the overdue boost, which rank only what it
+      admits (=MAS-INV28=); named, affinity, restored and load-fallback bindings are not
+      gated but join the live set (=MAS-INV5=); several slots are placed one at a time.
+    - [ ] When no account passes: an interactive launch is never refused (the lowest-load
+      account, reason =five_hour_override=, with the warning of =#mas-admission=); other
+      launch classes get =Wait= locally and =409 remote_proxy_admission_deferred= with
+      =retry_after_ms= at the proxy. The queue's ordering and backfill rules
+      (=MAS-AREQ4=, =OD-12=) stay with the scheduler and are not part of this entry.
+    - [ ] One library at both sites (=MAS-INV7=, =MAS-CON1=): the proxy's step 4 and the
+      local launcher call the same admission entry point; the admission outcome
+      (=Admitted=, =Denied=, =Unavailable=, =Overridden=) is in the decision reason and
+      logged.
+    - [ ] Burn inputs from the estimator of =#mas-burn= at the rungs available today; any
+      rung the code cannot yet supply is named in the Notes with the value used instead.
+
+*** Verification
+    - test_name: test_admission_gate_worked_examples_and_soundness
+      file: crates/ah-credentials/src/admission.rs
+      description: SEL-T-1xx tests of the test strategy that cover the gate (the five worked examples of #mas-admission, SEL-P-S01 soundness, hysteresis, unavailability falling back to the cap, a window with no 5-hour limit, a stale or contradictory reading) over pure inputs.
+      status: pending
+      allowed_mocks: none (pure functions)
+      falsifying_mutation: MUT-01 and MUT-02 of the test strategy (the admission comparison changed) turn it red.
+    - test_name: test_admission_filters_before_the_boost_at_both_sites
+      file: crates/llm-api-proxy/tests/remote_account_selection_admission.rs
+      description: SEL-P-S10 and SEL-P-S13: the chosen account passed admission for every weight setting, including an overdue weight tending to infinity, and the proxy and the local launcher give the same ranking, admission outcome and reason on one fixture; a non-interactive opening that nothing admits gets 409 remote_proxy_admission_deferred.
+      status: pending
+      allowed_mocks: none (the real proxy selection over a recorded registry and limit book)
+      falsifying_mutation: MUT-20 (the boost or the scores before admission) turns it red.
+
 * Decisions that shape later campaigns
 
   The operator decided the open rows of [[file:../specs/Credentials-Management.md][Credentials-Management.md]]
@@ -831,6 +892,7 @@
     credit exists); the policy is in the banked-reset section of the spec.
   - Not selection: OD-30 became RLP-AREQ8 in Remote-LLM-Proxy.md (Luna fallback as a user setting) and has its own issue.
 
-  That second file needs the executor table, the dependency order (admission before entitlement and the reserve planner, banked
-  resets last) and the tests for the interactive gate, the automatic claim policy and the uniform reading rule, none of which
-  are in the test strategy yet.
+  That second file is =2026-11-15-Model-Access-And-Reserve-Planning.milestones.org=. It has the executor table and the
+  dependency order (admission before entitlement and the reserve planner, banked resets last). The tests it needs are in the
+  test strategy: the automatic claim policy and banked resets are SEL-T-440 to SEL-T-458, the uniform reading rule is
+  SEL-T-712, and the interactive gate is SEL-T-110 (amended for OD-25) with SEL-T-456 for the reset offer.

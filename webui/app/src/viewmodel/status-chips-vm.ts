@@ -3,6 +3,4 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-declare module 'orga' {
-  export function parse(input: string): unknown;
-}
+export * from '@agent-harbor/webui-shared/viewmodel/status-chips-vm';

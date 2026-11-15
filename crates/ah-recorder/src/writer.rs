@@ -10,10 +10,10 @@ use crate::format::{AhrBlockHeader, BLOCK_HEADER_SIZE, Record};
 use anyhow::{Context, Result};
 use brotli::enc::BrotliEncoderParams;
 use std::fs::{File, OpenOptions};
-use std::io::{Cursor, Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tracing::{debug, trace};
+use tracing::{debug, trace, warn};
 
 /// Default Brotli quality level (q=4 for fast/compact balance)
 const DEFAULT_BROTLI_QUALITY: u32 = 4;
@@ -126,12 +126,23 @@ impl AhrWriter {
             .write(true)
             .open(path.as_ref())
             .context("Failed to open .ahr file for append")?;
-        let global_byte_off = recover_append_tail(&mut file).with_context(|| {
+        let RecoveredTail {
+            global_byte_off,
+            discarded,
+        } = recover_append_tail(&mut file).with_context(|| {
             format!(
                 "Failed to recover AHR append tail: {}",
                 path.as_ref().display()
             )
         })?;
+        if let Some((offset, len)) = discarded {
+            warn!(
+                path = ?path.as_ref(),
+                offset,
+                discarded_bytes = len,
+                "Discarded a torn final AHR block left by a crash; appending after the complete blocks"
+            );
+        }
         file.seek(SeekFrom::End(0)).context("Failed to seek to AHR append position")?;
         debug!(
             path = ?path.as_ref(),
@@ -433,94 +444,205 @@ impl AhrWriter {
     }
 }
 
-/// Validate the existing stream before appending and discard only a crash
-/// incomplete final block. A complete block is never silently skipped: bad
-/// magic, invalid lengths, decompression errors, and malformed records remain
-/// hard errors so genuine corruption cannot be hidden as a retryable tail.
-fn recover_append_tail(file: &mut File) -> Result<u64> {
+/// Bytes a block header occupies on disk. `AhrBlockHeader::header_len`
+/// records the aligned C structure size (`BLOCK_HEADER_SIZE`, 48), while the
+/// field-by-field wire encoding is 44 bytes; see `recover_append_tail`.
+const BLOCK_HEADER_WIRE_SIZE: u64 = 44;
+
+/// What [`recover_append_tail`] found at the end of an existing recording.
+struct RecoveredTail {
+    /// The PTY byte offset after the last complete block.
+    global_byte_off: u64,
+    /// The torn final block it discarded, if any: its offset and length.
+    discarded: Option<(u64, u64)>,
+}
+
+/// One block of an existing recording, as [`scan_block`] found it.
+enum BlockScan {
+    /// A complete, valid block ending at `end`, with `data_bytes` PTY bytes.
+    Complete { end: u64, data_bytes: u64 },
+    /// The file ends before the block's header or payload does.
+    Incomplete,
+    /// The block is present but does not validate. `extent_end` is where it
+    /// ends by its own header, or where its header would end when the header
+    /// itself is unreadable.
+    Damaged {
+        error: anyhow::Error,
+        extent_end: u64,
+    },
+}
+
+/// Validate the existing stream before appending and discard only a crash's
+/// torn final block (`specs/ah-agent-record.md` § 5.1, "Crash safety": "A
+/// truncated final block is detectable and ignorable").
+///
+/// A crash leaves the final block torn in one of two ways: the file ends
+/// before the block does (the write did not finish), or the file is as long
+/// as the write but its last bytes read back as zeros (a power loss after the
+/// file system committed the new length and before it wrote the data — ext4
+/// does this with delayed allocation). The second is recognized only when the
+/// damaged block is followed by nothing but zero bytes and the zero run starts
+/// inside that block: no block starts with a zero byte (its magic is `AHRC`),
+/// so a zero run reaching the end of the file cannot hide a complete block.
+///
+/// Any other damage — bad magic or lengths, a decompression error, a malformed
+/// record or a record-count mismatch, with non-zero data after it — remains a
+/// hard error, so genuine corruption is never silently skipped.
+fn recover_append_tail(file: &mut File) -> Result<RecoveredTail> {
     let file_len = file.metadata().context("Failed to stat AHR file")?.len();
     let mut position = 0u64;
     let mut global_byte_off = 0u64;
+    let mut discarded = None;
 
     while position < file_len {
-        let remaining = file_len - position;
-        if remaining < BLOCK_HEADER_SIZE as u64 {
-            file.set_len(position)
-                .context("Failed to truncate incomplete AHR block header")?;
-            break;
-        }
-
-        file.seek(SeekFrom::Start(position))
-            .context("Failed to seek to AHR block header")?;
-        let header = AhrBlockHeader::read_from(&mut *file)
-            .with_context(|| format!("Failed to read AHR block header at offset {position}"))?;
-        if header.header_len as usize != BLOCK_HEADER_SIZE {
-            anyhow::bail!(
-                "Invalid AHR block header length {} at offset {position}",
-                header.header_len
-            );
-        }
-
-        // Follow the field decoder's actual cursor rather than recomputing the
-        // payload position from `header_len`. Version 1 records the aligned C
-        // structure size (48 bytes) in that field, while its established
-        // field-by-field wire encoding occupies 44 bytes. Normal readers have
-        // always consumed the payload from the decoder cursor.
-        let payload_start =
-            file.stream_position().context("Failed to query AHR block payload position")?;
-        let payload_end = payload_start
-            .checked_add(u64::from(header.compressed_len))
-            .context("AHR compressed block length overflow")?;
-        if payload_end > file_len {
-            file.set_len(position)
-                .context("Failed to truncate incomplete AHR block payload")?;
-            break;
-        }
-
-        file.seek(SeekFrom::Start(payload_start))
-            .context("Failed to seek to AHR block payload")?;
-        let mut compressed = vec![0u8; header.compressed_len as usize];
-        file.read_exact(&mut compressed).context("Failed to read AHR block payload")?;
-        let mut decompressed = Vec::with_capacity(header.uncompressed_len as usize);
-        let mut decoder = brotli::Decompressor::new(&compressed[..], 4096);
-        decoder
-            .read_to_end(&mut decompressed)
-            .with_context(|| format!("Failed to decompress AHR block at offset {position}"))?;
-        if decompressed.len() != header.uncompressed_len as usize {
-            anyhow::bail!(
-                "AHR block at offset {position} has {} decompressed bytes, expected {}",
-                decompressed.len(),
-                header.uncompressed_len
-            );
-        }
-
-        let mut records = Cursor::new(&decompressed);
-        let mut record_count = 0u32;
-        while (records.position() as usize) < decompressed.len() {
-            let start = records.position() as usize;
-            let (record, consumed) = Record::parse_from_bytes(&decompressed[start..])
-                .with_context(|| format!("Failed to parse AHR record at offset {position}"))?;
-            if consumed == 0 {
-                anyhow::bail!("AHR record parser consumed zero bytes at offset {position}");
-            }
-            if let Record::Data(data) = record {
+        match scan_block(file, position, file_len)? {
+            BlockScan::Complete { end, data_bytes } => {
                 global_byte_off = global_byte_off
-                    .checked_add(data.bytes.len() as u64)
+                    .checked_add(data_bytes)
                     .context("AHR PTY byte offset overflow")?;
+                position = end;
             }
-            records.set_position((start + consumed) as u64);
-            record_count = record_count.checked_add(1).context("AHR record count overflow")?;
+            BlockScan::Incomplete => {
+                file.set_len(position).context("Failed to truncate incomplete AHR block")?;
+                discarded = Some((position, file_len - position));
+                break;
+            }
+            BlockScan::Damaged { error, extent_end } => {
+                let zero_run_start = trailing_zero_run_start(file, position, file_len)?;
+                if zero_run_start >= extent_end.min(file_len) {
+                    return Err(error);
+                }
+                file.set_len(position).context("Failed to truncate zero-filled AHR block")?;
+                discarded = Some((position, file_len - position));
+                break;
+            }
         }
-        if record_count != header.record_count {
-            anyhow::bail!(
-                "AHR block at offset {position} contains {record_count} records, expected {}",
-                header.record_count
-            );
-        }
-        position = payload_end;
     }
 
-    Ok(global_byte_off)
+    Ok(RecoveredTail {
+        global_byte_off,
+        discarded,
+    })
+}
+
+/// Read and validate the block at `position` of a file `file_len` bytes long.
+/// Only an I/O failure that is not about the block's contents is an `Err`.
+fn scan_block(file: &mut File, position: u64, file_len: u64) -> Result<BlockScan> {
+    let header_extent_end = position.saturating_add(BLOCK_HEADER_WIRE_SIZE);
+    if file_len - position < BLOCK_HEADER_SIZE as u64 {
+        return Ok(BlockScan::Incomplete);
+    }
+    let damaged_header = |error| BlockScan::Damaged {
+        error,
+        extent_end: header_extent_end,
+    };
+
+    file.seek(SeekFrom::Start(position))
+        .context("Failed to seek to AHR block header")?;
+    let header = match AhrBlockHeader::read_from(&mut *file) {
+        Ok(header) => header,
+        Err(err) => {
+            return Ok(damaged_header(anyhow::Error::new(err).context(format!(
+                "Failed to read AHR block header at offset {position}"
+            ))));
+        }
+    };
+    if header.header_len as usize != BLOCK_HEADER_SIZE {
+        return Ok(damaged_header(anyhow::anyhow!(
+            "Invalid AHR block header length {} at offset {position}",
+            header.header_len
+        )));
+    }
+
+    // Follow the field decoder's actual cursor rather than recomputing the
+    // payload position from `header_len`. Version 1 records the aligned C
+    // structure size (48 bytes) in that field, while its established
+    // field-by-field wire encoding occupies 44 bytes. Normal readers have
+    // always consumed the payload from the decoder cursor.
+    let payload_start =
+        file.stream_position().context("Failed to query AHR block payload position")?;
+    let payload_end = payload_start
+        .checked_add(u64::from(header.compressed_len))
+        .context("AHR compressed block length overflow")?;
+    if payload_end > file_len {
+        return Ok(BlockScan::Incomplete);
+    }
+    let damaged = |error| BlockScan::Damaged {
+        error,
+        extent_end: payload_end,
+    };
+
+    let mut compressed = vec![0u8; header.compressed_len as usize];
+    file.read_exact(&mut compressed).context("Failed to read AHR block payload")?;
+    let mut decompressed = Vec::with_capacity(header.uncompressed_len as usize);
+    let mut decoder = brotli::Decompressor::new(&compressed[..], 4096);
+    if let Err(err) = decoder.read_to_end(&mut decompressed) {
+        return Ok(damaged(anyhow::Error::new(err).context(format!(
+            "Failed to decompress AHR block at offset {position}"
+        ))));
+    }
+    if decompressed.len() != header.uncompressed_len as usize {
+        return Ok(damaged(anyhow::anyhow!(
+            "AHR block at offset {position} has {} decompressed bytes, expected {}",
+            decompressed.len(),
+            header.uncompressed_len
+        )));
+    }
+
+    let mut cursor = 0usize;
+    let mut record_count = 0u32;
+    let mut data_bytes = 0u64;
+    while cursor < decompressed.len() {
+        let (record, consumed) = match Record::parse_from_bytes(&decompressed[cursor..]) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return Ok(damaged(anyhow::Error::new(err).context(format!(
+                    "Failed to parse AHR record at offset {position}"
+                ))));
+            }
+        };
+        if consumed == 0 {
+            return Ok(damaged(anyhow::anyhow!(
+                "AHR record parser consumed zero bytes at offset {position}"
+            )));
+        }
+        if let Record::Data(data) = record {
+            data_bytes = data_bytes
+                .checked_add(data.bytes.len() as u64)
+                .context("AHR PTY byte offset overflow")?;
+        }
+        cursor += consumed;
+        record_count = record_count.checked_add(1).context("AHR record count overflow")?;
+    }
+    if record_count != header.record_count {
+        return Ok(damaged(anyhow::anyhow!(
+            "AHR block at offset {position} contains {record_count} records, expected {}",
+            header.record_count
+        )));
+    }
+    Ok(BlockScan::Complete {
+        end: payload_end,
+        data_bytes,
+    })
+}
+
+/// Where the run of zero bytes that ends the file starts, looking no earlier
+/// than `floor`: `file_len` when the last byte is not zero.
+fn trailing_zero_run_start(file: &mut File, floor: u64, file_len: u64) -> Result<u64> {
+    const CHUNK: u64 = 64 * 1024;
+    let mut buffer = vec![0u8; CHUNK as usize];
+    let mut end = file_len;
+    while end > floor {
+        let start = end.saturating_sub(CHUNK).max(floor);
+        let chunk = &mut buffer[..(end - start) as usize];
+        file.seek(SeekFrom::Start(start)).context("Failed to seek in AHR tail")?;
+        file.read_exact(chunk).context("Failed to read AHR tail")?;
+        if let Some(last_non_zero) = chunk.iter().rposition(|&byte| byte != 0) {
+            return Ok(start + last_non_zero as u64 + 1);
+        }
+        end = start;
+    }
+    Ok(floor)
 }
 
 impl Drop for AhrWriter {
@@ -850,6 +972,16 @@ mod tests {
             log_hint()
         );
 
+        // The torn tail is reported, not dropped silently: recovery on a copy
+        // names the discarded block's offset and length (the WARN's fields).
+        let report = recover_copy(&path)?;
+        anyhow::ensure!(
+            report.discarded == Some((complete_len, 3)),
+            "recovery reported discarding {:?}, expected Some(({complete_len}, 3)); {}",
+            report.discarded,
+            log_hint()
+        );
+
         let mut resumed = AhrWriter::open_append(&path, WriterConfig::default())?;
         writeln!(
             log,
@@ -903,6 +1035,303 @@ mod tests {
             log_hint()
         );
         writeln!(log, "result=ok")?;
+        Ok(())
+    }
+
+    /// A recording of `blocks` complete one-record blocks, as the server's
+    /// append path writes them, and the length of those complete blocks.
+    fn complete_blocks_fixture(path: &Path, blocks: &[&[u8]]) -> Result<u64> {
+        let mut writer = AhrWriter::create(path, WriterConfig::default())?;
+        for bytes in blocks {
+            writer.append_record(Record::Data(RecData::new(
+                now_ns(),
+                writer.global_byte_off(),
+                bytes.to_vec(),
+            )))?;
+            writer.flush_current_block()?;
+        }
+        drop(writer);
+        Ok(std::fs::metadata(path)?.len())
+    }
+
+    /// A recording of two complete one-record blocks, and the offset where the
+    /// second starts and the file's length. The second block is appended to
+    /// the same file rather than measured from a separate one-block fixture:
+    /// a block's compressed length depends on its `now_ns()` timestamps, so
+    /// two fixtures' first blocks need not be the same length.
+    fn two_blocks_fixture(path: &Path, first: &[u8], second: &[u8]) -> Result<(u64, u64)> {
+        let first_len = complete_blocks_fixture(path, &[first])?;
+        let mut writer = AhrWriter::open_append(path, WriterConfig::default())?;
+        writer.append_record(Record::Data(RecData::new(
+            now_ns(),
+            writer.global_byte_off(),
+            second.to_vec(),
+        )))?;
+        writer.flush_current_block()?;
+        drop(writer);
+        Ok((first_len, std::fs::metadata(path)?.len()))
+    }
+
+    /// Open `path` for append, write one more DATA record, and return every
+    /// DATA payload the recording then replays.
+    fn append_after_recovery(path: &Path) -> Result<Vec<Vec<u8>>> {
+        let mut resumed = AhrWriter::open_append(path, WriterConfig::default())?;
+        resumed.append_record(Record::Data(RecData::new(
+            now_ns(),
+            resumed.global_byte_off(),
+            b"after recovery".to_vec(),
+        )))?;
+        resumed.finalize()?;
+        Ok(AhrReader::new(path)?
+            .read_all_records()?
+            .into_iter()
+            .filter_map(|record| match record {
+                Record::Data(data) => Some(data.bytes),
+                _ => None,
+            })
+            .collect())
+    }
+
+    /// Run [`recover_append_tail`] on a copy of `path`, leaving `path` itself
+    /// untouched, and return what it reported along with the copy's new length.
+    /// The report carries the same offset and length the WARN in `open_append`
+    /// logs, so asserting it pins that the discarded bytes are announced.
+    fn recover_copy(path: &Path) -> Result<RecoveredTailReport> {
+        let copy = NamedTempFile::new()?;
+        std::fs::copy(path, copy.path())?;
+        let mut file = OpenOptions::new().read(true).write(true).open(copy.path())?;
+        let tail = recover_append_tail(&mut file)?;
+        Ok(RecoveredTailReport {
+            discarded: tail.discarded,
+            recovered_len: std::fs::metadata(copy.path())?.len(),
+        })
+    }
+
+    struct RecoveredTailReport {
+        discarded: Option<(u64, u64)>,
+        recovered_len: u64,
+    }
+
+    /// A power loss while blocks are being appended can leave the file longer
+    /// than the data that reached the disk: ext4 commits the new length, and
+    /// the unwritten bytes read back as zeros. That is a crash-truncated final
+    /// block (`specs/ah-agent-record.md` § 5.1, "Crash safety"), so appending
+    /// discards it and continues after the complete blocks.
+    ///
+    /// Observed on a hub after a power loss: 13 recordings ended in 203 to
+    /// 1,310 zero bytes, and `open_append` refused each with `Invalid AHR
+    /// magic: expected 0x43524841, got 0x00000000`, so every later append of
+    /// those sessions failed.
+    #[test]
+    fn append_truncates_a_zero_filled_crash_tail() -> Result<()> {
+        let temp = NamedTempFile::new()?;
+        let path = temp.path().to_path_buf();
+        let complete_len = complete_blocks_fixture(&path, &[b"first", b"second"])?;
+        // Longer than a block header, as on the hub, so the reader finds a
+        // whole "header" of zeros rather than a short tail.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)?
+            .set_len(complete_len + 620)?;
+
+        let resumed = AhrWriter::open_append(&path, WriterConfig::default())
+            .map_err(|err| anyhow::anyhow!("open_append refused a zero-filled tail: {err:#}"))?;
+        anyhow::ensure!(
+            std::fs::metadata(&path)?.len() == complete_len,
+            "recovery left {} bytes, expected the {complete_len} bytes of complete blocks",
+            std::fs::metadata(&path)?.len()
+        );
+        anyhow::ensure!(
+            resumed.global_byte_off() == (b"first".len() + b"second".len()) as u64,
+            "recovery reset the PTY byte offset to {}",
+            resumed.global_byte_off()
+        );
+        drop(resumed);
+
+        let data = append_after_recovery(&path)?;
+        anyhow::ensure!(
+            data == [
+                b"first".to_vec(),
+                b"second".to_vec(),
+                b"after recovery".to_vec()
+            ],
+            "the recovered recording replayed {data:?}"
+        );
+        Ok(())
+    }
+
+    /// The crash can also land after a block's header reached the disk and
+    /// before its payload did: the header is intact and the payload reads
+    /// back as zeros to the end of the file. That block is torn too.
+    #[test]
+    fn append_truncates_a_final_block_whose_payload_a_crash_zero_filled() -> Result<()> {
+        let temp = NamedTempFile::new()?;
+        let path = temp.path().to_path_buf();
+        let (first_len, complete_len) = two_blocks_fixture(&path, b"first", b"torn block")?;
+        // Keep the second block's header and zero its payload.
+        let mut bytes = std::fs::read(&path)?;
+        let payload_start = (first_len + BLOCK_HEADER_WIRE_SIZE) as usize;
+        anyhow::ensure!(
+            payload_start < complete_len as usize,
+            "fixture has no payload to zero"
+        );
+        bytes[payload_start..].fill(0);
+        std::fs::write(&path, &bytes)?;
+
+        let data = append_after_recovery(&path)
+            .map_err(|err| anyhow::anyhow!("a zero-filled final payload was refused: {err:#}"))?;
+        anyhow::ensure!(
+            data == [b"first".to_vec(), b"after recovery".to_vec()],
+            "the recovered recording replayed {data:?}"
+        );
+        Ok(())
+    }
+
+    /// Recovery discards only what a crash can leave. Damage that is not a
+    /// zero-filled tail — non-zero bytes where a block should start, or a
+    /// zero run with data after it — is still refused, so a complete block is
+    /// never silently skipped.
+    #[test]
+    fn append_still_refuses_non_zero_damage_after_complete_blocks() -> Result<()> {
+        let cases: [(&str, Vec<u8>); 2] = [
+            ("non-zero garbage", vec![0x5a; 100]),
+            ("zeros followed by data", {
+                let mut tail = vec![0u8; 100];
+                tail.push(1);
+                tail
+            }),
+        ];
+        for (name, tail) in cases {
+            let temp = NamedTempFile::new()?;
+            let path = temp.path().to_path_buf();
+            let complete_len = complete_blocks_fixture(&path, &[b"first"])?;
+            std::fs::OpenOptions::new().append(true).open(&path)?.write_all(&tail)?;
+            let damaged_len = std::fs::metadata(&path)?.len();
+
+            let Err(err) = AhrWriter::open_append(&path, WriterConfig::default()) else {
+                anyhow::bail!("{name}: open_append accepted a damaged recording");
+            };
+            let message = format!("{err:#}");
+            anyhow::ensure!(
+                message.contains(&format!("offset {complete_len}")),
+                "{name}: the refusal does not name the damaged offset: {message}"
+            );
+            anyhow::ensure!(
+                std::fs::metadata(&path)?.len() == damaged_len,
+                "{name}: a refused recording was truncated"
+            );
+        }
+        Ok(())
+    }
+
+    /// Every torn shape the hub's append path can leave in the final block
+    /// recovers: the block is truncated from its start, the discard is
+    /// reported, and the next append continues after the complete blocks.
+    /// The zero run starts inside the block in each case — just after the
+    /// magic (with the zeros running past the block's own length, as when the
+    /// file system committed a longer extent), at +4, +8 and +32 of the
+    /// header, and halfway through the payload.
+    #[test]
+    fn append_recovers_every_torn_final_block_shape() -> Result<()> {
+        const TORN: &[u8] = b"torn final block payload, long enough to compress to a body";
+        let header = BLOCK_HEADER_WIRE_SIZE as usize;
+        for shape in ["magic only", "+4", "+8", "+32", "half payload"] {
+            let temp = NamedTempFile::new()?;
+            let path = temp.path().to_path_buf();
+            let (first_len, full_len) = two_blocks_fixture(&path, b"first", TORN)?;
+            let block = first_len as usize;
+            let mut bytes = std::fs::read(&path)?;
+            anyhow::ensure!(
+                full_len as usize > block + header + 2,
+                "{shape}: fixture's final block has no payload to tear"
+            );
+            match shape {
+                "magic only" => {
+                    bytes.truncate(block + 4);
+                    bytes.resize(block + 620, 0);
+                }
+                "+4" => bytes[block + 4..].fill(0),
+                "+8" => bytes[block + 8..].fill(0),
+                "+32" => bytes[block + 32..].fill(0),
+                "half payload" => {
+                    let payload_len = full_len as usize - block - header;
+                    bytes[block + header + payload_len / 2..].fill(0);
+                }
+                _ => unreachable!(),
+            }
+            std::fs::write(&path, &bytes)?;
+            let torn_len = bytes.len() as u64;
+
+            let report = recover_copy(&path)
+                .map_err(|err| anyhow::anyhow!("{shape}: recovery refused: {err:#}"))?;
+            anyhow::ensure!(
+                report.recovered_len == first_len
+                    && report.discarded == Some((first_len, torn_len - first_len)),
+                "{shape}: recovery left {} bytes and reported {:?}, expected {first_len} \
+                 bytes and Some(({first_len}, {}))",
+                report.recovered_len,
+                report.discarded,
+                torn_len - first_len
+            );
+            let data = append_after_recovery(&path)
+                .map_err(|err| anyhow::anyhow!("{shape}: append refused: {err:#}"))?;
+            anyhow::ensure!(
+                data == [b"first".to_vec(), b"after recovery".to_vec()],
+                "{shape}: the recovered recording replayed {data:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// The zero run must start *inside* the damaged block for it to count as
+    /// torn. A final block that is wholly non-zero but invalid, followed by
+    /// zeros that start exactly where it ends, is corruption with padding
+    /// after it, not a crash's zero fill: it is refused and the file is left
+    /// byte-for-byte as it was. Pins both extents `scan_block` reports — a
+    /// garbage header (`BLOCK_HEADER_WIRE_SIZE`) and a valid header with a
+    /// corrupt payload (`payload_end`).
+    #[test]
+    fn append_refuses_an_invalid_block_followed_by_zeros_at_its_end() -> Result<()> {
+        const BLOCK: &[u8] = b"a block whose payload is overwritten with non-zero garbage";
+        let header = BLOCK_HEADER_WIRE_SIZE as usize;
+        for shape in ["corrupt payload", "garbage header"] {
+            let temp = NamedTempFile::new()?;
+            let path = temp.path().to_path_buf();
+            let (first_len, full_len) = two_blocks_fixture(&path, b"first", BLOCK)?;
+            let block = first_len as usize;
+            let mut bytes = std::fs::read(&path)?;
+            match shape {
+                "corrupt payload" => bytes[block + header..].fill(0x5a),
+                "garbage header" => {
+                    bytes.truncate(block);
+                    bytes.resize(block + header, 0x5a);
+                }
+                _ => unreachable!(),
+            }
+            let extent_end = bytes.len();
+            anyhow::ensure!(
+                shape != "corrupt payload" || extent_end == full_len as usize,
+                "{shape}: fixture changed the block's extent"
+            );
+            bytes.resize(extent_end + 300, 0);
+            std::fs::write(&path, &bytes)?;
+
+            let Err(err) = AhrWriter::open_append(&path, WriterConfig::default()) else {
+                anyhow::bail!(
+                    "{shape}: open_append accepted an invalid block whose zero padding \
+                     starts at its extent end ({extent_end})"
+                );
+            };
+            let message = format!("{err:#}");
+            anyhow::ensure!(
+                message.contains(&format!("offset {first_len}")),
+                "{shape}: the refusal does not name the damaged offset: {message}"
+            );
+            anyhow::ensure!(
+                std::fs::read(&path)? == bytes,
+                "{shape}: a refused recording was modified"
+            );
+        }
         Ok(())
     }
 

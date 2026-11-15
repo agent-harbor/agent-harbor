@@ -57,6 +57,36 @@ pub struct RenewableIdentity {
     pub org_id: String,
 }
 
+/// The server refused to renew a serial (`401 renewal_refused`).
+///
+/// Final for that serial: the server answers every refusal the same way and
+/// audits the reason (`specs/Identity-Lifetimes.md` §2 rule 4: an expired,
+/// superseded certificate renews nothing; a revoked one renews nothing either).
+/// Asking again with the same certificate gets the same answer, so a caller
+/// that sees this stops renewing that serial instead of retrying it. Any other
+/// failure (the server unreachable, a 5xx) stays an ordinary error and is
+/// retried. Carried inside the [`anyhow::Error`] [`RenewableIdentity::renew`]
+/// returns; find it with `downcast_ref`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenewalRefused {
+    /// The serial the server refused, lowercase hex.
+    pub serial_hex: String,
+    /// The server's `detail`, verbatim.
+    pub detail: String,
+}
+
+impl std::fmt::Display for RenewalRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the server refused to renew SVID serial {} ({})",
+            self.serial_hex, self.detail
+        )
+    }
+}
+
+impl std::error::Error for RenewalRefused {}
+
 /// A renewed SVID.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenewedSvid {
@@ -134,6 +164,14 @@ impl RenewableIdentity {
         ))
     }
 
+    /// When the current certificate expires (Unix seconds).
+    pub async fn not_after_unix(&self) -> Result<i64> {
+        let cert_pem = tokio::fs::read_to_string(&self.cert_path)
+            .await
+            .with_context(|| format!("read {}", self.cert_path.display()))?;
+        Ok(leaf_facts(&cert_pem)?.not_after_unix)
+    }
+
     /// Renew the SVID if it is due or has expired ([`Self::renew_at_unix`]),
     /// as the daemon does before every reconnect attempt
     /// (`specs/Identity-Lifetimes.md` §2): renewal runs over REST, so it does
@@ -193,6 +231,23 @@ impl RenewableIdentity {
         let status = response.status();
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();
+            if status == reqwest::StatusCode::UNAUTHORIZED {
+                let refusal = serde_json::from_str::<serde_json::Value>(&body).ok().filter(|doc| {
+                    doc.get("error").and_then(serde_json::Value::as_str)
+                        == Some(svid_renewal::SVID_RENEWAL_REFUSED_CODE)
+                });
+                if let Some(doc) = refusal {
+                    return Err(RenewalRefused {
+                        serial_hex: current.serial_hex,
+                        detail: doc
+                            .get("detail")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                    }
+                    .into());
+                }
+            }
             bail!("POST {url} -> HTTP {status}: {body}");
         }
         let body: serde_json::Value = response

@@ -345,6 +345,13 @@
           # Filesystem testing
           self'.packages.pjdfstest # POSIX filesystem test suite for FUSE testing
 
+          # oq, the Org query/schema CLI. The TypeScript milestone parser
+          # (`js-libs/milestones-file`) and the Manager Journal helpers
+          # (`packages/workflow-sdk/src/manager-journal.ts`) run it as a
+          # subprocess and resolve it from PATH (or `AH_OQ_BIN`); built from
+          # the revision Cargo.lock pins for `oq-core` (nix/packages.nix).
+          self'.packages.oq
+
           # libclang for whisper-rs-sys (ah-voice local-whisper feature)
           # The whisper-rs crate uses bindgen which needs libclang to generate
           # Rust FFI bindings from whisper.cpp C headers.

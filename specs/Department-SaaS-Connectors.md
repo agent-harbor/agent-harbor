@@ -221,8 +221,9 @@ credentials = true
 ### The connector server (`ah-mcp-connector`)
 
 > **Status (M4, agent-proposed, pending human approval):** ✓ the framework;
-> ☐ every connector. The handlers are M4-M6 deliverables, so a production
-> build serves no connector name yet.
+> ✓ the four finance connectors (`stripe`, `quickbooks`, `xero`,
+> `mercury-brex`, § Finance connector handlers); ☐ the marketing and legal
+> connectors (M5-M6).
 
 Every built-in connector declares the same stdio MCP server,
 `ah-mcp-connector <connector> --mode <access_mode>`, as in the manifest above.
@@ -278,6 +279,77 @@ behaviour is shared by every connector:
      broker's decision (§ Destination lock rule 4).
   4. A credential travels as a header value in bearer form, the only place
      the broker substitutes a placeholder (§ Destination lock rule 3).
+
+### Finance connector handlers
+
+> **Status (M4, agent-proposed, pending human approval):** ✓ the read tools of
+> the four finance connectors and their write functions; ☐ executing an
+> approved write (M7e, decision I); ☐ webhook and polling triggers (decisions
+> L, N); ☐ the `finance-suite` preset (decision K).
+
+`ah-mcp-connector` serves the Extensions `stripe-finance` (`stripe`),
+`quickbooks-accounting` (`quickbooks`), `xero-accounting` (`xero`) and
+`mercury-brex-treasury` (`mercury-brex`), packaged under `ah-lib/extensions/`.
+Each handler's tools are exactly the tools its manifest's tiers name; the
+manifests are the reference for the lists. What every finance handler does:
+
+- **Modes.** In `read-only` mode the server lists only the read tier; a call
+  of a write tool is an unknown tool (`-32602`). In `write-gated` mode it also
+  lists the write tools, so the gateway can advertise and hold them, but the
+  server **never executes a write tool it receives over stdio**: such a call
+  is a tool error (`isError`, `executed: false`). The treasury connector has
+  no write tool in either mode, and its manifest fixes `--mode read-only`.
+- **Credentials.** A handler reads its credential from the environment
+  variable its manifest's `[[credentials]] inject_as` names (`STRIPE_API_KEY`,
+  `QUICKBOOKS_ACCESS_TOKEN`, `XERO_ACCESS_TOKEN`, `MERCURY_API_TOKEN`,
+  `BREX_API_TOKEN`) and sends it only as a bearer header value. A missing
+  credential is a tool error naming the variable, and nothing is sent; the
+  server still starts and lists its tools. The treasury connector's two
+  credentials are independent: one bank's tools work without the other's.
+- **Company and tenant.** QuickBooks tools take `realm_id` (the numeric
+  company id) and Xero accounting tools `tenant_id` (from
+  `xero.connections.list`, sent as `Xero-Tenant-Id`), because the injected
+  credential carries only the token.
+- **Arguments.** Each tool's `inputSchema` rejects unknown keys, and the
+  handler checks the same rules: an id placed in a path is ASCII letters,
+  digits, `_` and `-` only; dates are `YYYY-MM-DD`; page sizes are bounded.
+  A violation is `-32602` and sends nothing.
+- **Normalised records.** A read tool returns MCP content, not files:
+  `records` of one `kind` (`ledger_entry`, `invoice`, `bank_transaction`,
+  `balance`, `report`, …), each with `source` (the provider) and `source_id`
+  (the provider's id of the object, so a figure filed in the books traces to
+  it), amounts as decimal strings in the major unit beside an upper-case ISO
+  4217 `currency` (minor-unit integers are converted by the currency's
+  exponent), dates as `YYYY-MM-DD` and instants as RFC 3339 UTC, and a field
+  the provider did not send as `null`; plus a `page` to continue from.
+  Financial reports (balance sheet, profit and loss, general ledger, trial
+  balance, aged payables and receivables) are flattened to `columns` and
+  `rows`, each row with its `section` path, `type` (`data` or `summary`) and
+  `cells`. Stripe subscriptions carry each one's monthly recurring amount and
+  the page's MRR per currency (statuses `active` and `past_due`, before
+  discounts and taxes). Treasury records omit account and routing numbers.
+  The server writes nothing to the workspace: each connector's skill tells
+  the agent to save the records under its `artifact_inbox_dir` option
+  (`departments/finance/inbox/<provider>`) and post reconciled figures to
+  `departments/finance/ledgers/`.
+- **Provider errors.** A non-`2xx` answer is a tool error carrying the status
+  and the provider's JSON body under `details`.
+- **Write functions.** Each write tool is a transport-independent function
+  (`create_refund`, `create_credit_note`, `submit_dispute_evidence`,
+  `create_journal_entry`, `categorize_bill`, `create_invoice`,
+  `create_draft_bill`, `create_draft_credit_note`) taking the call's arguments
+  and an idempotency key, the proposal id: 1 to 50 ASCII letters, digits, `_`
+  or `-`, sent as Stripe's and Xero's `Idempotency-Key` and QuickBooks'
+  `requestid`. Money is **USD**, because the spend envelope it is approved
+  against is: amounts are positive with at most two decimals and are sent
+  without rounding; Stripe refunds and credit notes first read the charge or
+  invoice and refuse one not in USD; QuickBooks and Xero documents state
+  `USD`. A journal entry whose debits or credits do not each equal
+  `total_usd`, and a Xero draft whose tax-inclusive lines do not sum to
+  `total_usd`, are refused before anything is sent. Xero documents are
+  created in Xero's `DRAFT` status; a QuickBooks bill is categorized by a
+  full update carrying the `SyncToken` read. Which process calls these
+  functions on approval is M7e.
 
 ### Manifest Validation Rules
 
@@ -1138,9 +1210,10 @@ the built-ins) and the same expansion
    as libraries and are not yet active in a running session (see "Delivered by M2,
    and what is not").
 
-The connector and preset Extensions themselves are packaged by M4-M6; before
-that, `--with <connector>` works for any installed Extension of those
-categories.
+The four finance connectors are packaged as built-in Extensions (M4); the
+marketing and legal connectors are packaged by M5 and M6, and the three
+presets with them (the `finance-suite` preset waits on decision K). Until then `--with` works
+for any installed Extension of those categories.
 
 ### WebUI Surface
 
@@ -1186,6 +1259,7 @@ packaged connectors are later milestones):
 - The proposal store (both database backends): the tables and their compare-and-swap writes in [`crates/ah-local-db/src/connector_proposals.rs`](../crates/ah-local-db/src/connector_proposals.rs) and migration `20261113000900_connector_proposals`, the state machine over them in [`crates/ah-rest-server/src/proposal_store.rs`](../crates/ah-rest-server/src/proposal_store.rs); the hosted floor in `UNSERVED_TENANT_TABLES` ([`crates/ah-migrate/src/lib.rs`](../crates/ah-migrate/src/lib.rs)) and its boot check ([`crates/ah-rest-server/src/dependencies.rs`](../crates/ah-rest-server/src/dependencies.rs))
 - Gateway endpoint, proposal reads and approve/reject with execution: [`crates/ah-rest-server/src/handlers/proposals.rs`](../crates/ah-rest-server/src/handlers/proposals.rs); the shared effect executor: [`crates/ah-rest-server/src/operation_effects.rs`](../crates/ah-rest-server/src/operation_effects.rs)
 - The connector server framework (M4): [`crates/ah-mcp-connector/`](../crates/ah-mcp-connector/) (`server.rs` the stdio MCP server, `handler.rs` the handler trait, `http.rs` the proxy-aware client, `cli.rs` the command line; `test_support.rs`, built only with `test-hooks`, holds the fixture-replay server and the intercepting proxy fixture)
+- The finance connectors (M4): [`crates/ah-mcp-connector/src/connectors/`](../crates/ah-mcp-connector/src/connectors/) (one module per connector; `normalize.rs` the record shapes); the packages: [`ah-lib/extensions/stripe-finance/`](../ah-lib/extensions/stripe-finance/), [`quickbooks-accounting/`](../ah-lib/extensions/quickbooks-accounting/), [`xero-accounting/`](../ah-lib/extensions/xero-accounting/), [`mercury-brex-treasury/`](../ah-lib/extensions/mercury-brex-treasury/)
 - The stdio interceptor and `ah proposals`: [`crates/ah-cli/src/extras/gateway.rs`](../crates/ah-cli/src/extras/gateway.rs), [`crates/ah-cli/src/proposals_cmd.rs`](../crates/ah-cli/src/proposals_cmd.rs); launch wiring: [`crates/ah-extensions/src/gateway_launch.rs`](../crates/ah-extensions/src/gateway_launch.rs)
 
 ## Key Integration Tests
@@ -1204,3 +1278,7 @@ packaged connectors are later milestones):
 - [`hosted_rls_boot.rs`](../crates/ah-rest-server/tests/hosted_rls_boot.rs) `hosted_connector_proposals_are_unserved_and_tenant_floored`: on hosted PostgreSQL the request login reaches neither table, the tenant floor keeps one organization's proposals from another's, and the boot refuses a drifted posture
 - [`stdio_server.rs`](../crates/ah-mcp-connector/tests/stdio_server.rs) `stdio_initialize_list_and_call_round_trip_through_the_binary`, `malformed_json_rpc_is_answered_and_the_server_keeps_serving`, `the_binary_refuses_bad_command_lines_and_unknown_connectors_without_writing_to_stdout`: the built `ah-mcp-connector` binary over real pipes. It covers the lifecycle, `tools/list` with input schemas, `tools/call` results, tool errors and protocol errors, each malformed input's JSON-RPC error with serving continuing, and command-line refusals that leave stdout empty
 - [`proxy_and_ca.rs`](../crates/ah-mcp-connector/tests/proxy_and_ca.rs) `the_client_reaches_the_api_through_https_proxy_trusting_the_extra_ca`, `without_the_extra_ca_the_intercepting_proxy_is_refused`, `only_https_proxy_routes_the_client_and_no_proxy_cannot_bypass_it`, `the_api_base_cannot_be_overridden_at_run_time`, `the_replay_server_answers_fixtures_records_requests_and_redirects_are_not_followed`: a TLS-intercepting `CONNECT` proxy with a per-test CA stands in for the broker. The client reaches the API only through `HTTPS_PROXY`, trusts the extra CA and no other, sends the credential as a bearer header, and is not redirected by any environment variable, argument or path
+- [`finance_connectors.rs`](../crates/ah-mcp-connector/tests/finance_connectors.rs): each finance connector, through the built binary and an intercepting proxy replaying hand-authored fixtures, lists exactly its manifest's tiers in each mode, calls each read endpoint with the bearer credential and normalises the answer; a write tool is never executed and a missing credential sends nothing
+- [`finance_write_functions.rs`](../crates/ah-mcp-connector/tests/finance_write_functions.rs): each write function sends exactly the approved request with the idempotency key, and refuses (sending nothing) a non-USD charge, an unbalanced entry or a draft whose lines do not sum to the approved total
+- [`finance_gateway_policy.rs`](../crates/ah-mcp-connector/tests/finance_gateway_policy.rs): the production gateway proxy with the packaged `stripe-finance` policy in front of the binary passes a read, refuses a payout and holds a refund as a `spend.approve` proposal on a real server
+- [`builtin.rs`](../crates/ah-extensions/src/builtin.rs) `finance_connector_tests`: the four packages validate, the treasury connector has no write tier, write tools route to `spend.approve` with their amount fields, shield patterns resolve, `--with` expands each, and a launch refuses each credentialed write-gated one (decision C)

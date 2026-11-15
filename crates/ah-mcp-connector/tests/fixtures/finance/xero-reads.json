@@ -1,0 +1,131 @@
+[
+  {
+    "hand_authored": true,
+    "source": "https://developer.xero.com/documentation/guides/oauth2/tenants",
+    "method": "GET",
+    "path": "/connections",
+    "body": [
+      {"id": "e1eede29-f875-4a5d-8470-17f6a29a88b1", "authEventId": "d99ecdfe-391d-43d2-b834-17636ba90e8d", "tenantId": "70784a63-d24b-46a9-a4db-0e70a274b056",
+       "tenantType": "ORGANISATION", "tenantName": "Maple Florists Inc", "createdDateUtc": "2019-07-09T23:40:30.1833130", "updatedDateUtc": "2020-05-15T01:35:13.8491980"}
+    ]
+  },
+  {
+    "hand_authored": true,
+    "source": "https://developer.xero.com/documentation/api/accounting/banktransactions",
+    "method": "GET",
+    "path": "/api.xro/2.0/BankTransactions?page=1",
+    "body": {
+      "Id": "f2e3a1d4-0000-4000-8000-000000000001", "Status": "OK", "ProviderName": "Agent Harbor", "DateTimeUTC": "/Date(1730419200000)/",
+      "BankTransactions": [
+        {"BankTransactionID": "d20b6c54-7f5d-4ce6-ab83-55f609719126", "Type": "SPEND", "Status": "AUTHORISED", "Reference": "INV-4471",
+         "Contact": {"ContactID": "c6c7b870-bb4d-489a-921e-2f0ee4192ff9", "Name": "Rex Media Group"},
+         "DateString": "2026-10-15T00:00:00", "Date": "/Date(1792022400000+0000)/", "LineAmountTypes": "Inclusive",
+         "SubTotal": 1086.96, "TotalTax": 163.04, "Total": 1250.00, "CurrencyCode": "USD", "IsReconciled": true,
+         "BankAccount": {"AccountID": "bd9e85e0-0478-433d-ae9f-0b3c4f04bfe4", "Code": "090", "Name": "Business Bank Account"}},
+        {"BankTransactionID": "1f0a1d6a-0c1c-4d5d-9a1a-2b7a6f2e8c11", "Type": "RECEIVE-OVERPAYMENT", "Status": "AUTHORISED",
+         "Contact": {"ContactID": "565acaa9-e7f3-4fbf-80c3-16b081ddae10", "Name": "Ridgeway University"},
+         "DateString": "2026-10-20T00:00:00", "Date": "/Date(1792454400000+0000)/", "LineAmountTypes": "NoTax",
+         "SubTotal": 99.5, "TotalTax": 0.00, "Total": 99.5, "CurrencyCode": "EUR", "CurrencyRate": 1.0825, "IsReconciled": false,
+         "BankAccount": {"AccountID": "6f7594f2-f059-4d56-9e67-47ac9733bfe9", "Code": "091", "Name": "EUR Account"}}
+      ]
+    }
+  },
+  {
+    "hand_authored": true,
+    "source": "https://developer.xero.com/documentation/api/accounting/invoices",
+    "method": "GET",
+    "path": "/api.xro/2.0/Invoices?page=2&Statuses=AUTHORISED%2CPAID",
+    "body": {
+      "Invoices": [
+        {"Type": "ACCREC", "InvoiceID": "243216c5-369e-4056-ac67-05388f86dc81", "InvoiceNumber": "INV-0003", "Reference": "Ref 123",
+         "Contact": {"ContactID": "565acaa9-e7f3-4fbf-80c3-16b081ddae10", "Name": "Ridgeway University"},
+         "DateString": "2026-10-01T00:00:00", "DueDateString": "2026-10-31T00:00:00", "Status": "AUTHORISED",
+         "CurrencyCode": "USD", "CurrencyRate": 1.0, "SubTotal": 1000.00, "TotalTax": 150.00, "Total": 1150.00, "AmountDue": 1150.00, "AmountPaid": 0.00}
+      ]
+    }
+  },
+  {
+    "hand_authored": true,
+    "source": "https://developer.xero.com/documentation/api/accounting/currencies",
+    "method": "GET",
+    "path": "/api.xro/2.0/Currencies",
+    "body": {"Currencies": [{"Code": "USD", "Description": "United States Dollar"}, {"Code": "EUR", "Description": "Euro"}]}
+  },
+  {
+    "hand_authored": true,
+    "source": "https://developer.xero.com/documentation/api/accounting/trackingcategories",
+    "method": "GET",
+    "path": "/api.xro/2.0/TrackingCategories",
+    "body": {"TrackingCategories": [
+      {"TrackingCategoryID": "351953c4-8127-4009-88c3-f9cd8c9cbe9f", "Name": "Region", "Status": "ACTIVE",
+       "Options": [{"TrackingOptionID": "ae777a87-5ef3-4fa0-a4f0-d10e1f13073a", "Name": "Eastside", "Status": "ACTIVE"},
+                   {"TrackingOptionID": "4a7ed3c6-c4c1-4b88-a0c4-7a6b5c4b2a1e", "Name": "West Coast", "Status": "ACTIVE"}]}
+    ]}
+  },
+  {
+    "hand_authored": true,
+    "source": "https://developer.xero.com/documentation/api/accounting/reports#aged-payables-by-contact",
+    "method": "GET",
+    "path": "/api.xro/2.0/Reports/AgedPayablesByContact?contactId=c6c7b870-bb4d-489a-921e-2f0ee4192ff9&date=2026-10-31",
+    "body": {"Reports": [{
+      "ReportID": "AgedPayablesByContact", "ReportName": "Aged Payables By Contact", "ReportType": "AgedPayablesByContact",
+      "ReportTitles": ["Invoices", "Rex Media Group", "From 1 October 2026 to 31 October 2026", "Ageing by due date"],
+      "ReportDate": "31 October 2026", "UpdatedDateUTC": "/Date(1792886400000)/",
+      "Rows": [
+        {"RowType": "Header", "Cells": [{"Value": "Date"}, {"Value": "Reference"}, {"Value": "Due Date"}, {"Value": "Total"}, {"Value": "Due"}]},
+        {"RowType": "Section", "Rows": [
+          {"RowType": "Row", "Cells": [{"Value": "2026-10-15T00:00:00"}, {"Value": "RPT445-1"}, {"Value": "2026-10-29T00:00:00"}, {"Value": "1250.00"}, {"Value": "1250.00"}]}
+        ]},
+        {"RowType": "Section", "Rows": [
+          {"RowType": "SummaryRow", "Cells": [{"Value": "Total"}, {"Value": ""}, {"Value": ""}, {"Value": "1250.00"}, {"Value": "1250.00"}]}
+        ]}
+      ]}]}
+  },
+  {
+    "hand_authored": true,
+    "source": "https://developer.xero.com/documentation/api/accounting/reports#aged-receivables-by-contact",
+    "method": "GET",
+    "path": "/api.xro/2.0/Reports/AgedReceivablesByContact?contactId=565acaa9-e7f3-4fbf-80c3-16b081ddae10",
+    "body": {"Reports": [{
+      "ReportID": "AgedReceivablesByContact", "ReportName": "Aged Receivables By Contact", "ReportType": "AgedReceivablesByContact",
+      "ReportTitles": ["Invoices", "Ridgeway University"], "ReportDate": "31 October 2026",
+      "Rows": [
+        {"RowType": "Header", "Cells": [{"Value": "Date"}, {"Value": "Reference"}, {"Value": "Total"}]},
+        {"RowType": "Section", "Rows": [{"RowType": "Row", "Cells": [{"Value": "2026-10-01T00:00:00"}, {"Value": "INV-0003"}, {"Value": "1150.00"}]}]}
+      ]}]}
+  },
+  {
+    "hand_authored": true,
+    "source": "https://developer.xero.com/documentation/api/accounting/reports#profit-and-loss",
+    "method": "GET",
+    "path": "/api.xro/2.0/Reports/ProfitAndLoss?fromDate=2026-10-01&toDate=2026-10-31",
+    "body": {"Reports": [{
+      "ReportID": "ProfitAndLoss", "ReportName": "Profit and Loss", "ReportType": "ProfitAndLoss",
+      "ReportTitles": ["Profit & Loss", "Maple Florists Inc", "1 October 2026 to 31 October 2026"], "ReportDate": "1 November 2026",
+      "Rows": [
+        {"RowType": "Header", "Cells": [{"Value": ""}, {"Value": "31 Oct 26"}]},
+        {"RowType": "Section", "Title": "Income", "Rows": [
+          {"RowType": "Row", "Cells": [{"Value": "Sales", "Attributes": [{"Value": "e2bacdc6-2006-43c2-a5da-3c0e5f43b452", "Id": "account"}]},
+                                       {"Value": "1000.00", "Attributes": [{"Value": "e2bacdc6-2006-43c2-a5da-3c0e5f43b452", "Id": "account"}]}]},
+          {"RowType": "SummaryRow", "Cells": [{"Value": "Total Income"}, {"Value": "1000.00"}]}
+        ]},
+        {"RowType": "Section", "Title": "", "Rows": [{"RowType": "Row", "Cells": [{"Value": "Net Profit"}, {"Value": "-86.96"}]}]}
+      ]}]}
+  },
+  {
+    "hand_authored": true,
+    "source": "https://developer.xero.com/documentation/api/accounting/reports#balance-sheet",
+    "method": "GET",
+    "path": "/api.xro/2.0/Reports/BalanceSheet?date=2026-10-31",
+    "body": {"Reports": [{
+      "ReportID": "BalanceSheet", "ReportName": "Balance Sheet", "ReportType": "BalanceSheet",
+      "ReportTitles": ["Balance Sheet", "Maple Florists Inc", "As at 31 October 2026"], "ReportDate": "1 November 2026",
+      "Rows": [
+        {"RowType": "Header", "Cells": [{"Value": ""}, {"Value": "31 Oct 2026"}]},
+        {"RowType": "Section", "Title": "Bank", "Rows": [
+          {"RowType": "Row", "Cells": [{"Value": "Business Bank Account", "Attributes": [{"Value": "bd9e85e0-0478-433d-ae9f-0b3c4f04bfe4", "Id": "account"}]}, {"Value": "-1250.00"}]},
+          {"RowType": "SummaryRow", "Cells": [{"Value": "Total Bank"}, {"Value": "-1250.00"}]}
+        ]}
+      ]}]}
+  }
+]

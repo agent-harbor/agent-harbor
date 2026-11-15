@@ -1,0 +1,37 @@
+#+TITLE: The dashboard's draft-card echo test takes 30 s against its 20 s budget on a clean tree
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-15
+  :observed_in: agent-harbor =agents= =1c5391cc72= on home-pc, with no local change (=logs/dim-ds011-baseline.log=)
+  :area: =crates/ah-tui/tests/dashboard_integration_tests.rs= (=ds011_draft_card_text_entry=), the dashboard's key-input path
+  :END:
+
+* Expected
+
+  =ds011_draft_card_text_entry= measures key-input echo in the dashboard's
+  draft card over a PTY, within a 20 s budget. The comment on
+  =default_settings_suspend_autocomplete= (=crates/ah-tui/tests/prd_input_tests.rs=)
+  records 4.38 s with autocomplete off, the default, and 20.49 s with it on,
+  and says a multi-second echo is a product defect, not a budget to raise.
+
+* Observed
+
+  #+begin_example
+  FAIL [ 31.842s] ah-tui::dashboard_integration_tests ds011_draft_card_text_entry
+  [echo-latency] ds011_draft_card_text_entry: 30.07s (budget 20s)
+  #+end_example
+
+  It failed the same way three times on 2026-11-15: in a full ah-tui run,
+  alone, and alone on the clean tree above. The host is shared with other
+  sessions' builds (load averages of 18 to 37 on 32 cores were measured on
+  2026-11-14; the load during these runs was not recorded), so the runs do
+  not show whether the echo path regressed or the host was slow. Not
+  investigated further. Found while checking the LU-M6 dim-draft change
+  (=lu-m6-dim-draft=), which does not touch the dashboard.
+
+* Next
+
+  Measure it alone on an idle host. If it is still over budget, bisect from
+  the commit that recorded 4.38 s.
