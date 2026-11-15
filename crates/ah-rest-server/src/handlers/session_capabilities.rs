@@ -24,6 +24,13 @@
 //! a person: it is announced in the inbox and waits its cancel window
 //! ([`super::approvals`]).
 //!
+//! The payment capability is granted only where APR-AREQ6 is met (only the
+//! person can decide a request or drive its surface,
+//! [`crate::person_credential::apr_areq6_status`]): elsewhere a grant of it,
+//! or a workspace default or profile that includes it, is refused and audited
+//! with a message naming APR-AREQ6, a default is not applied, and a payment
+//! grant recorded before covers nothing.
+//!
 //! Routes:
 //! - GET  /api/v1/capability-policy                  - both policies
 //! - PUT  /api/v1/capability-policy/{scope}          - set one (`org`, `workspace`)
@@ -244,6 +251,29 @@ pub async fn put_capability_policy(
         check_specs_shape(specs)?;
     }
     check_specs_shape(&body.defaults)?;
+    // A default or a profile that pays would grant the payment capability to
+    // sessions: refused, like a grant, where APR-AREQ6 is not met. A ceiling
+    // only caps and may name it.
+    let pays = |specs: &[GrantSpec]| {
+        specs
+            .iter()
+            .find(|spec| spec.capability == Capability::Pay && !spec.deny)
+            .cloned()
+    };
+    let paying =
+        pays(&body.defaults).or_else(|| body.profiles.values().find_map(|specs| pays(specs)));
+    if let Some(spec) = paying {
+        if let Err(why) = crate::person_credential::apr_areq6_status(&state) {
+            return Err(refuse_grant(
+                &state,
+                &tenant,
+                &caller,
+                &spec,
+                &crate::person_credential::payment_refusal(&why),
+            )
+            .await);
+        }
+    }
     for (name, template) in &body.templates {
         if name.trim().is_empty() {
             return Err(ServerError::BadRequest(
@@ -638,6 +668,20 @@ pub async fn create_capability_grants(
             )
             .await);
         }
+        // APR-AREQ6: until only the person can decide a request or drive its
+        // surface on this deployment, no session may pay on its own.
+        if spec.capability == Capability::Pay && !spec.deny {
+            if let Err(why) = crate::person_credential::apr_areq6_status(&state) {
+                return Err(refuse_grant(
+                    &state,
+                    &tenant,
+                    &caller,
+                    spec,
+                    &crate::person_credential::payment_refusal(&why),
+                )
+                .await);
+            }
+        }
         if spec.deny {
             // A denial narrows a default away; it needs no ceiling and no expiry
             // beyond the session's default horizon.
@@ -811,7 +855,17 @@ async fn materialize_defaults(
             ..Default::default()
         })
         .await?;
+    let payments_allowed = crate::person_credential::apr_areq6_status(state);
     for spec in defaults.iter().filter(|spec| !spec.deny) {
+        if spec.capability == Capability::Pay {
+            if let Err(why) = &payments_allowed {
+                warn!(
+                    reason = %crate::person_credential::payment_refusal(why),
+                    "workspace default not applied"
+                );
+                continue;
+            }
+        }
         let had = existing
             .iter()
             .any(|row| grant_document(row).is_ok_and(|d| d.spec.capability == spec.capability));
@@ -868,6 +922,9 @@ pub(crate) async fn reserve_cover(
             ..Default::default()
         })
         .await?;
+    // A payment grant recorded before this deployment stopped meeting
+    // APR-AREQ6 (or before AQ9) covers nothing: the person pays.
+    let payments_allowed = crate::person_credential::apr_areq6_status(state).is_ok();
     for row in rows {
         if is_past(row.expires_at.as_deref()) {
             continue;
@@ -877,6 +934,7 @@ pub(crate) async fn reserve_cover(
         };
         let spec = &document.spec;
         if spec.deny
+            || (spec.capability == Capability::Pay && !payments_allowed)
             || spec.capability.category() != category
             || document.spec.limits.covers(spec.capability, step).is_err()
         {

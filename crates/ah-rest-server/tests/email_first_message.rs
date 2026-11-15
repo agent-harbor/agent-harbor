@@ -33,6 +33,8 @@
 mod email_fixtures;
 #[path = "common/failure_log.rs"]
 mod failure_log;
+#[path = "common/person_presence.rs"]
+mod person_presence;
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
@@ -374,6 +376,8 @@ impl Harness {
             person_authority(&[RequestCategory::PublicationApprove]),
         ));
         state.grantee_resolver = resolver.clone();
+        // The person confirms every prompt of the operating system (APR-AREQ6).
+        state.person_credentials = person_presence::ScriptedPresence::confirming().credentials();
         let dkim = Arc::new(StaticDkimResolver::new());
         let client: Arc<dyn EmailApiClient> = Arc::new(MailpitHttpEmailApiClient::new(
             mailpit.http_api.clone(),
@@ -498,6 +502,7 @@ impl Harness {
             None,
             State(self.state.clone()),
             Path(id.to_string()),
+            person_presence::person_headers(&self.state),
             Json(body),
         )
         .await
@@ -704,6 +709,10 @@ impl Harness {
             caller.sdk(),
             State(self.state.clone()),
             Path(id.to_string()),
+            match caller {
+                Caller::Person => person_presence::person_headers(&self.state),
+                _ => axum::http::HeaderMap::new(),
+            },
             Json(ApprovalDecisionRequest {
                 decision: ApprovalVerdict::Approve,
                 edited_text: None,

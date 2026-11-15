@@ -60,6 +60,8 @@ use axum::{Extension, Json};
 #[path = "common/failure_log.rs"]
 mod failure_log;
 use failure_log::FailureLog;
+#[path = "common/person_presence.rs"]
+mod person_presence;
 
 // ---------------------------------------------------------------------------
 // Harness
@@ -176,6 +178,10 @@ struct Harness {
     controller: Arc<RecordingController>,
     resolver: Arc<StubGranteeResolver>,
     tenant: TenantContext,
+    /// The person's UI credential (the desktop app's token): with the
+    /// operating system's confirmation, which the stand-in gives, it is the
+    /// person credential a decision needs (APR-AREQ6).
+    ui_token: String,
 }
 
 /// An authority for an authenticated, bound person holding exactly `grants`.
@@ -209,12 +215,34 @@ impl Harness {
             person_authority(&[RequestCategory::PublicationApprove]),
         ));
         state.grantee_resolver = resolver.clone();
+        // A host where the person confirms every prompt (APR-AREQ6), so these
+        // tests decide as the person does; `approval_person_credential.rs`
+        // covers the refusals.
+        state.person_credentials = person_presence::ScriptedPresence::confirming().credentials();
+        let ui_token = state
+            .ui_auth
+            .mint(ah_rest_server::data_auth::UiCredentialKind::GuiToken)
+            .expect("mint the person's UI token");
         Self {
             state,
             controller,
             resolver,
             tenant: TenantContext::default(),
+            ui_token,
         }
+    }
+
+    /// The headers of `caller`'s request: a person's carry the UI credential
+    /// of the person's desktop app; an agent has none.
+    fn headers(&self, caller: &Caller) -> axum::http::HeaderMap {
+        let mut headers = axum::http::HeaderMap::new();
+        if matches!(caller, Caller::Person(_)) {
+            headers.insert(
+                axum::http::header::AUTHORIZATION,
+                format!("AhUiToken {}", self.ui_token).parse().expect("header"),
+            );
+        }
+        headers
     }
 
     /// Set the grants the next person caller resolves to.
@@ -305,6 +333,7 @@ impl Harness {
             caller.sdk(),
             State(self.state.clone()),
             Path(id.to_string()),
+            self.headers(caller),
             Json(body),
         )
         .await

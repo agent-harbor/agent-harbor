@@ -1081,13 +1081,12 @@ version = "0.6.17"
 dependencies = [
  "ah-approval-surface",
  "async-trait",
- "futures",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
- "tokio-tungstenite 0.24.0",
  "tracing",
  "url",
  "zeroize",
@@ -1386,6 +1385,7 @@ dependencies = [
  "ah-agents",
  "ah-ampa-ui-adapter-sdk",
  "ah-analytics",
+ "ah-approval-surface",
  "ah-authenticator",
  "ah-automation-pacing",
  "ah-automation-sessions",
@@ -4820,11 +4820,13 @@ version = "0.6.17"
 dependencies = [
  "async-trait",
  "block2 0.6.2",
+ "libc",
  "objc2 0.6.4",
  "objc2-foundation 0.3.2",
  "thiserror 1.0.69",
  "tokio",
  "windows 0.52.0",
+ "zbus 3.15.2",
 ]
 
 [[package]]

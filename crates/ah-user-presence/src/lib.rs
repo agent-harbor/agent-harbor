@@ -17,6 +17,12 @@
 //!   itself unavailable there, and the daemon offers the history passphrase
 //!   or a passkey instead.
 //!
+//! The person credential of an approval request (APR-AREQ6 of
+//! `specs/Interactive-Login-Requests.md`) takes its confirmation from
+//! [`person_presence`]: the services above on macOS and Windows, and on Linux
+//! polkit asking for the user's own password ([`polkit::PolkitPresence`]),
+//! which the data-access step-up does not use.
+//!
 //! The prompt is drawn by the OS, so another process of the same user cannot
 //! answer it. That is the property the step-up relies on: malware can *ask*
 //! for a step-up, but only the user can grant one, and the prompt makes the
@@ -113,6 +119,56 @@ impl UserPresence for SystemUserPresence {
         tokio::task::spawn_blocking(move || platform::confirm(&reason))
             .await
             .map_err(|error| PresenceError::Failed(format!("the prompt task failed: {error}")))?
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub mod polkit;
+
+/// The OS confirmation behind the person credential of an approval request
+/// (APR-AREQ6): [`SystemUserPresence`] on macOS and Windows, polkit on Linux
+/// ([`PolkitUserPresence`]), and an unavailable service elsewhere. This is the
+/// only constructor a deployment uses; a test double is injected by the code
+/// that builds the server, never chosen by configuration.
+pub fn person_presence() -> Arc<dyn UserPresence> {
+    #[cfg(target_os = "linux")]
+    {
+        Arc::new(PolkitUserPresence::default())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        SystemUserPresence::shared()
+    }
+}
+
+/// polkit as a [`UserPresence`], one prompt at a time (see [`polkit`]).
+#[cfg(target_os = "linux")]
+#[derive(Debug, Default)]
+pub struct PolkitUserPresence {
+    polkit: polkit::PolkitPresence,
+    prompt: tokio::sync::Mutex<()>,
+}
+
+#[cfg(target_os = "linux")]
+#[async_trait::async_trait]
+impl UserPresence for PolkitUserPresence {
+    fn availability(&self) -> Availability {
+        self.polkit.availability()
+    }
+
+    async fn confirm(&self, reason: &str) -> Result<PresenceOutcome, PresenceError> {
+        let _one_prompt_at_a_time = self.prompt.lock().await;
+        let polkit = self.polkit.clone();
+        let reason = reason.to_owned();
+        let task = tokio::task::spawn_blocking(move || polkit.confirm(&reason));
+        match tokio::time::timeout(PROMPT_TIMEOUT, task).await {
+            Ok(joined) => joined.map_err(|error| {
+                PresenceError::Failed(format!("the prompt task failed: {error}"))
+            })?,
+            Err(_) => Ok(PresenceOutcome::Declined(
+                "the prompt was not answered in time".to_string(),
+            )),
+        }
     }
 }
 

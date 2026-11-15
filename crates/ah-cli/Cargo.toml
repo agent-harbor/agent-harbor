@@ -453,6 +453,8 @@ ah-recovery-capability = { workspace = true }
 # SDS15: `ah desktop snapshot`, `detect-changes` and `detect-windows` are thin
 # CLIs over the capture building blocks (specs/Screen-Activity-Archive.md).
 ah-screen-activity = { workspace = true }
+# The approval surface browser's command line and debugging pipe (APR-AREQ6).
+ah-approval-surface = { workspace = true }
 # Human-cadence jitter only (substrate_pacing.rs): never keys, tokens or
 # anything else that must be unpredictable.
 rand = { version = "0.8", features = ["std", "std_rng"] }

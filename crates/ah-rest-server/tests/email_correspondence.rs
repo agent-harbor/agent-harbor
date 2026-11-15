@@ -29,6 +29,8 @@
 mod email_fixtures;
 #[path = "common/failure_log.rs"]
 mod failure_log;
+#[path = "common/person_presence.rs"]
+mod person_presence;
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
@@ -396,6 +398,8 @@ impl Harness {
             person_authority(&[RequestCategory::PublicationApprove]),
         ));
         state.grantee_resolver = resolver.clone();
+        // The person confirms every prompt of the operating system (APR-AREQ6).
+        state.person_credentials = person_presence::ScriptedPresence::confirming().credentials();
         let dkim = Arc::new(StaticDkimResolver::new().with_record(
             format!("{TEST_SELECTOR}._domainkey.{VENDOR_DOMAIN}"),
             vec![TEST_DKIM_PUBLIC_TXT_RECORD.to_string()],
@@ -529,6 +533,7 @@ impl Harness {
             None,
             State(self.state.clone()),
             Path(id.to_string()),
+            person_presence::person_headers(&self.state),
             Json(body),
         )
         .await

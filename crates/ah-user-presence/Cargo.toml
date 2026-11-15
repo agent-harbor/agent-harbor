@@ -3,7 +3,7 @@
 
 [package]
 name = "ah-user-presence"
-description = "OS user-presence confirmation (LocalAuthentication, Windows Hello) for step-up grants"
+description = "OS user-presence confirmation (LocalAuthentication, Windows Hello, polkit) for step-up grants and the person credential of approval requests"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -13,10 +13,17 @@ repository.workspace = true
 [dependencies]
 async-trait = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["rt", "sync"] }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# polkit's CheckAuthorization and logind's session lookup over the system bus
+# (`PolkitPresence`). zbus 3 is already in the graph (ah-browser-detect,
+# secret-service).
+zbus = "3"
+libc = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # LAContext through the Objective-C runtime; the reply block reports the

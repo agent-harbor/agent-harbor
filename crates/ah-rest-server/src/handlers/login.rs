@@ -330,22 +330,33 @@ fn maybe_auto_provision_login_surface(record: &LoginRequestRecord, owner: &str) 
         &auto_provision_browser(),
         &pick_free_novnc_endpoint(),
     );
-    launch_surface_session(&login_id, &args);
+    launch_surface_session(&login_id, &args, |_| Ok(()));
 }
 
 /// The `ah desktop login-session` argument vector that hosts the surface of an
 /// **approval request** (APR-AREQ3): the same provider as a login surface (a
 /// real Chromium under a nested compositor reached through the request-scoped
 /// `/novnc/{request_id}/…` proxy), opened on the page the request prepared, as
-/// an approval surface (its window is never captured, its DevTools port is
-/// recorded for the server's guarded driver alone).
+/// an approval surface: its window is never captured, and the browser is
+/// driven over the debugging pipe the daemon passes on file descriptors 3 and
+/// 4 (`--cdp-pipe`), never over a debugging port (APR-AREQ6).
+///
+/// Its VNC server and noVNC bridge listen on the Unix-domain sockets `vnc` and
+/// `novnc` in the request's owner-only socket directory
+/// (`ah_domain_types::login_surface::prepare_approval_surface_socket_dir`),
+/// never on a loopback TCP port, which every local user can open: the
+/// daemon's credentialed `/novnc/{request_id}/…` proxy is the only way to the
+/// page (APR-AREQ6).
 pub(crate) fn build_approval_surface_args(
     request_id: &str,
     owner: &str,
     url: &str,
     browser: &str,
-    novnc: &str,
+    vnc: &std::path::Path,
+    novnc: &std::path::Path,
 ) -> Vec<String> {
+    let vnc = ah_domain_types::login_surface::unix_endpoint(vnc);
+    let novnc = ah_domain_types::login_surface::unix_endpoint(novnc);
     // No `--service`: a URL surface has no provider, and the option is a closed
     // list of login providers.
     [
@@ -357,12 +368,14 @@ pub(crate) fn build_approval_surface_args(
         owner,
         "--browser",
         browser,
-        // A per-request loopback noVNC bind, as for a login surface.
+        "--vnc",
+        &vnc,
         "--novnc",
-        novnc,
+        &novnc,
         "--url",
         url,
         "--approval-surface",
+        "--cdp-pipe",
     ]
     .into_iter()
     .map(str::to_string)
@@ -373,18 +386,72 @@ pub(crate) fn build_approval_surface_args(
 /// like [`maybe_auto_provision_login_surface`] on `AH_LOGIN_AUTO_PROVISION=1`.
 /// Every failure is logged and swallowed: the request stands without a live
 /// surface, and the person can still decide it.
-pub(crate) fn maybe_auto_provision_approval_surface(request_id: &str, owner: &str, url: &str) {
+///
+/// The daemon creates the surface browser's debugging pipe here, passes the
+/// browser's ends to the login-session on its file descriptors 3 and 4, and
+/// keeps its own ends in `state.approval_surface_hosts`: the server that
+/// guards the page is the only process that can drive it (APR-AREQ6).
+pub(crate) fn maybe_auto_provision_approval_surface(
+    state: &AppState,
+    request_id: &str,
+    owner: &str,
+    url: &str,
+) {
     if !auto_provision_enabled() {
         return;
     }
-    let args = build_approval_surface_args(
-        request_id,
-        owner,
-        url,
-        &auto_provision_browser(),
-        &pick_free_novnc_endpoint(),
-    );
-    launch_surface_session(request_id, &args);
+    #[cfg(unix)]
+    {
+        use ah_domain_types::login_surface as surfaces;
+        // The remote view's sockets, in a directory only this user can enter
+        // (APR-AREQ6: no loopback port another local user could open).
+        if let Err(err) = surfaces::prepare_approval_surface_socket_dir(request_id) {
+            warn!(login_id = %request_id, error = %err, "auto-provision: cannot prepare the surface's private socket directory");
+            return;
+        }
+        let (Some(vnc), Some(novnc)) = (
+            surfaces::approval_surface_vnc_socket(request_id),
+            surfaces::approval_surface_novnc_socket(request_id),
+        ) else {
+            warn!(login_id = %request_id, "auto-provision: no socket path for the surface");
+            return;
+        };
+        let args = build_approval_surface_args(
+            request_id,
+            owner,
+            url,
+            &auto_provision_browser(),
+            &vnc,
+            &novnc,
+        );
+        let (browser_ends, server_ends) = match ah_approval_surface::browser::debugging_pipe() {
+            Ok(ends) => ends,
+            Err(err) => {
+                warn!(login_id = %request_id, error = %err, "auto-provision: cannot create the surface's debugging pipe");
+                return;
+            }
+        };
+        let launched = launch_surface_session(request_id, &args, move |command| {
+            browser_ends.install(command);
+            Ok(())
+        });
+        if launched {
+            match ah_approval_surface::CdpConnection::open(server_ends) {
+                Ok(connection) => state.approval_surface_hosts.register(request_id, connection),
+                Err(err) => {
+                    warn!(login_id = %request_id, error = %err, "auto-provision: cannot open the surface's debugging pipe")
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (state, owner, url);
+        warn!(
+            login_id = %request_id,
+            "auto-provision: an approval surface needs a debugging pipe, which this platform's surface host does not have"
+        );
+    }
 }
 
 /// Whether surfaces are provisioned automatically (`AH_LOGIN_AUTO_PROVISION=1`).
@@ -405,13 +472,19 @@ fn auto_provision_browser() -> String {
 /// Spawn `ah desktop login-session` with `args` for `request_id`, detached to
 /// outlive the request: the child is the same `ah` binary running this server
 /// (`current_exe`), and it holds the surface until the request ends, then tears
-/// it down itself. Every failure is logged and swallowed.
-fn launch_surface_session(request_id: &str, args: &[String]) {
+/// it down itself. `prepare` adds to the command before it is spawned (the
+/// approval surface's debugging pipe). Every failure is logged and swallowed;
+/// the answer says whether the child was started.
+fn launch_surface_session(
+    request_id: &str,
+    args: &[String],
+    prepare: impl FnOnce(&mut std::process::Command) -> std::io::Result<()>,
+) -> bool {
     let exe = match std::env::current_exe() {
         Ok(path) => path,
         Err(err) => {
             warn!(error = %err, "auto-provision: cannot resolve the ah binary path");
-            return;
+            return false;
         }
     };
 
@@ -448,6 +521,10 @@ fn launch_surface_session(request_id: &str, args: &[String]) {
             }
         }
     }
+    if let Err(err) = prepare(&mut command) {
+        warn!(login_id = %request_id, error = %err, "auto-provision: cannot prepare `ah desktop login-session`");
+        return false;
+    }
     match start_login_surface(request_id, command) {
         Ok(()) => {
             tracing::info!(
@@ -455,9 +532,11 @@ fn launch_surface_session(request_id: &str, args: &[String]) {
                 log = ?log_path,
                 "auto-provisioned interactive surface via `ah desktop login-session`"
             );
+            true
         }
         Err(err) => {
             warn!(login_id = %request_id, error = %err, "auto-provision: failed to spawn `ah desktop login-session`");
+            false
         }
     }
 }
@@ -556,8 +635,7 @@ fn read_surface_heartbeat_ms(request_id: &str) -> Option<u64> {
 }
 
 fn clear_surface_sidecars(request_id: &str) {
-    // `approval` is the DevTools port entry of an approval request's surface.
-    for kind in ["pid", "heartbeat", "approval"] {
+    for kind in ["pid", "heartbeat"] {
         if let Some(path) = surface_sidecar_path(kind, request_id) {
             let _ = std::fs::remove_file(&path);
         }
@@ -593,6 +671,8 @@ pub(crate) async fn reap_login_surface(request_id: &str) {
         let _ = std::fs::remove_file(&path);
     }
     clear_surface_sidecars(request_id);
+    // An approval surface's private sockets (APR-AREQ6), if it had them.
+    ah_domain_types::login_surface::remove_approval_surface_socket_dir(request_id);
     tracing::info!(request_id, "reaped login surface");
 }
 
@@ -1578,7 +1658,8 @@ mod auto_provision_tests {
             "owner-1",
             "https://shop.example.test/checkout",
             "real-chromium",
-            "127.0.0.1:6081",
+            std::path::Path::new("/run/user/1000/ah-approval-surfaces/4711/vnc.sock"),
+            std::path::Path::new("/run/user/1000/ah-approval-surfaces/4711/novnc.sock"),
         );
         let value_of = |flag: &str| {
             let at = args.iter().position(|a| a == flag).unwrap_or_else(|| panic!("no {flag}"));
@@ -1588,8 +1669,23 @@ mod auto_provision_tests {
         assert_eq!(value_of("--request-id"), "4711");
         assert_eq!(value_of("--owner"), "owner-1");
         assert_eq!(value_of("--url"), "https://shop.example.test/checkout");
-        assert_eq!(value_of("--novnc"), "127.0.0.1:6081");
+        // APR-AREQ6: the VNC server and the noVNC bridge listen on the
+        // request's private sockets, never on a loopback TCP port.
+        assert_eq!(
+            value_of("--novnc"),
+            "unix:/run/user/1000/ah-approval-surfaces/4711/novnc.sock"
+        );
+        assert_eq!(
+            value_of("--vnc"),
+            "unix:/run/user/1000/ah-approval-surfaces/4711/vnc.sock"
+        );
         assert!(args.contains(&"--approval-surface".to_string()));
+        // The browser is driven over the daemon's debugging pipe (APR-AREQ6).
+        assert!(args.contains(&"--cdp-pipe".to_string()));
+        assert!(
+            !args.iter().any(|a| a.contains("remote-debugging-port")),
+            "{args:?}"
+        );
         // A URL surface names no login provider.
         assert!(!args.contains(&"--service".to_string()), "{args:?}");
     }
