@@ -72,7 +72,12 @@ describe('useBrowserHandoffs + BrowserHandoffCard', () => {
     ];
     render(() => <BrowserHandoffInbox pollMs={0} fetch={daemon.fetch} />);
     await waitFor(() => expect(screen.getAllByTestId('browser-handoff-item')).toHaveLength(1));
-    expect(daemon.listUrls).toEqual(['/api/v1/notifications?recipient_role=operator&limit=100']);
+    const kinds =
+      'AutomationCaptcha,AutomationTwoFactor,AutomationLoginExpired,AutomationAttention';
+    expect(daemon.listUrls).toEqual([
+      `/api/v1/notifications?recipient_role=operator&open=true&limit=100&kind=${kinds}`,
+      `/api/v1/notifications?recipient_role=operator&limit=20&kind=${kinds}`,
+    ]);
     expect(screen.getByTestId('browser-handoff-title').textContent).toBe('Bot check a');
     expect(screen.getByTestId('browser-handoff-site').textContent).toContain('shop.example.test');
   });
@@ -120,7 +125,117 @@ describe('useBrowserHandoffs + BrowserHandoffCard', () => {
   it('renders nothing while no handoff waits', async () => {
     const daemon = new FakeDaemon();
     render(() => <BrowserHandoffInbox pollMs={0} fetch={daemon.fetch} />);
-    await waitFor(() => expect(daemon.listUrls).toHaveLength(1));
+    await waitFor(() => expect(daemon.listUrls).toHaveLength(2));
     expect(screen.queryByTestId('browser-handoffs')).toBeNull();
+  });
+
+  it("shows a pending handoff's timings: requested, waiting, taken over, person's time", async () => {
+    const daemon = new FakeDaemon();
+    const now = () => new Date('2026-11-14T10:05:00Z');
+    const measured = (patch: Record<string, unknown>) => ({
+      site: 'shop.example.test',
+      profile: 'acme',
+      challenge_raised_at: '2026-11-14T10:00:00Z',
+      ...patch,
+    });
+    daemon.rows = [
+      handoff('waiting', {
+        payload: {
+          title: 'Waiting',
+          extras: { answer_by: 'person', handoff: measured({}) },
+        },
+      }),
+    ];
+    const { unmount } = render(() => (
+      <BrowserHandoffInbox pollMs={0} fetch={daemon.fetch} now={now} />
+    ));
+    await screen.findByTestId('browser-handoff-timings');
+    expect(screen.getByTestId('browser-handoff-timing-requested').textContent).toContain(
+      'waiting 5 min',
+    );
+    expect(screen.queryByTestId('browser-handoff-timing-taken_over')).toBeNull();
+    unmount();
+
+    daemon.rows = [
+      handoff('taken', {
+        payload: {
+          title: 'Taken over',
+          extras: {
+            answer_by: 'person',
+            handoff: measured({
+              taken_over_at: '2026-11-14T10:01:30Z',
+              takeover_via: 'remote_view',
+              challenge_to_takeover_secs: 90,
+            }),
+          },
+        },
+      }),
+    ];
+    render(() => <BrowserHandoffInbox pollMs={0} fetch={daemon.fetch} now={now} />);
+    await screen.findByTestId('browser-handoff-timing-taken_over');
+    expect(screen.getByTestId('browser-handoff-timing-taken_over').textContent).toBe(
+      'after 1 min 30 s (in the live view)',
+    );
+    expect(screen.getByTestId('browser-handoff-timing-person').textContent).toBe(
+      '3 min 30 s so far',
+    );
+    expect(screen.getByTestId('browser-handoff-timing-requested').textContent).not.toContain(
+      'waiting',
+    );
+  });
+
+  it("lists the day's finished handoffs with their final timings and completion", async () => {
+    const daemon = new FakeDaemon();
+    const now = () => new Date('2026-11-14T12:00:00Z');
+    daemon.rows = [
+      handoff('finished', {
+        state: 'completed',
+        payload: {
+          title: 'Solved the bot check',
+          extras: {
+            answer_by: 'person',
+            handoff: {
+              site: 'shop.example.test',
+              challenge_raised_at: '2026-11-14T10:00:00Z',
+              taken_over_at: '2026-11-14T10:00:45Z',
+              takeover_via: 'remote_view',
+              finished_at: '2026-11-14T10:04:45Z',
+              outcome: 'done',
+              completed: true,
+              challenge_to_takeover_secs: 45,
+              person_secs: 240,
+            },
+          },
+        },
+      }),
+      handoff('yesterday', {
+        state: 'completed',
+        payload: {
+          title: 'Too old',
+          extras: {
+            answer_by: 'person',
+            handoff: {
+              challenge_raised_at: '2026-11-12T10:00:00Z',
+              finished_at: '2026-11-12T10:01:00Z',
+              outcome: 'declined',
+            },
+          },
+        },
+      }),
+    ];
+    render(() => <BrowserHandoffInbox pollMs={0} fetch={daemon.fetch} now={now} />);
+    const items = await screen.findAllByTestId('browser-handoff-recent-item');
+    expect(items).toHaveLength(1);
+    expect(screen.queryByTestId('browser-handoff-item')).toBeNull();
+    const recent = screen.getByTestId('browser-handoff-recent-timings');
+    expect(
+      recent.querySelector('[data-testid="browser-handoff-timing-taken_over"]')?.textContent,
+    ).toBe('after 45 s (in the live view)');
+    expect(recent.querySelector('[data-testid="browser-handoff-timing-person"]')?.textContent).toBe(
+      '4 min',
+    );
+    expect(
+      recent.querySelector('[data-testid="browser-handoff-timing-finished"]')?.textContent,
+    ).toBe('Done after 4 min 45 s · flow completed');
   });
 });

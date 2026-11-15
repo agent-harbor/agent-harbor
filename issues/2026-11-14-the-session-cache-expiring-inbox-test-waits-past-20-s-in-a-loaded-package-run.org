@@ -1,0 +1,40 @@
+#+TITLE: The SessionCacheExpiring inbox test finds no notice within 20 s in a loaded package run
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor @ b18ba6f9ad (agents) plus the AQ6 follow-up 5 change, macOS aarch64
+  :area: crates/ah-rest-server/tests/notification_inbox.rs (cache_expiring::e2e_rest_inbox_raises_session_cache_expiring)
+  :END:
+
+* Observed
+
+  In one =just test-rust-package-focused ah-rest-server --lib --test
+  notification_*= run (1813 tests, 1812 passed) the test failed after 21.6 s:
+
+  #+begin_example
+  panicked at crates/ah-rest-server/tests/notification_inbox.rs:589:33:
+  a SessionCacheExpiring notice for 91ad9b41-f9f6-40b7-8054-42949d7a0a24
+  #+end_example
+
+  That is the test's =WAIT= (20 s) for the cache-warmth notifier to raise
+  the notice. Run alone right after, its target passed three times in a row
+  (6 tests each, 8-11 s).
+
+  The AQ6 change moved the notification store's kind filter into SQL, which
+  this test's =notices= uses. The insert and the filter both spell the kind
+  with =notification_kind_as_str= (="SessionCacheExpiring"=), and the
+  store's unit tests of the filter pass, so the filter is not the likely
+  cause. Not checked on a clean =origin/agents=.
+
+* Expected
+
+  Not specified. Proposed: the test passes or fails the same way whatever
+  runs beside it.
+
+* Suggestion
+
+  Look at what the notifier waits on between the manual clock's advance and
+  the insert (its task wakeups under a loaded runtime), and wait for that
+  step rather than for a fixed 20 s.

@@ -1455,6 +1455,49 @@ mod host_line_tests {
 mod electron_rpc_timeout_tests {
     use super::*;
 
+    /// The launch of a shell stand-in for Electron: `/bin/sh -c <script>`
+    /// with `$0` = `fake-electron` and `args` as `$1…` (the client's own
+    /// flags follow them). The stand-in runs a system binary, never a file
+    /// the test has just written.
+    ///
+    /// Why (issues/2026-11-13-fake-electron-rpc-client-tests-time-out-waiting-for-ready-in-a-loaded-package-run.org,
+    /// closed): on macOS the first `execve` of a newly written executable is
+    /// held for the system's assessment of the new file, and those
+    /// assessments queue behind each other. Measured on the macOS test host
+    /// (2026-11-14): exec'ing a just-written two-line script until its first
+    /// output line took 0.22 s on average (worst 0.63 s) alone and 2.75 s
+    /// (worst 5.3 s) with sixteen such launches at once, against 0.007 s and
+    /// 0.04 s for the same script through `/bin/sh -c`. A package run that
+    /// starts hundreds of fresh test binaries and stand-ins queues the
+    /// stand-in's first exec past the client's 10 s wait for `ready`, which
+    /// read as the code under test failing.
+    pub(super) fn fake_electron(script: &str, args: &[String]) -> ElectronLaunchConfig {
+        let mut pre_args = vec![
+            "-c".to_string(),
+            script.to_string(),
+            "fake-electron".to_string(),
+        ];
+        pre_args.extend(args.iter().cloned());
+        ElectronLaunchConfig {
+            binary_path: std::path::PathBuf::from("/bin/sh"),
+            pre_args,
+        }
+    }
+
+    /// The stand-in launch names a system shell and passes the script and
+    /// its arguments positionally, so the test never execs a fresh file.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn fake_electron_runs_a_system_shell_not_a_freshly_written_file() {
+        let config = fake_electron("echo ready", &["/tmp/x".to_string()]);
+        assert_eq!(config.binary_path, std::path::PathBuf::from("/bin/sh"));
+        assert_eq!(
+            config.pre_args,
+            ["-c", "echo ready", "fake-electron", "/tmp/x"]
+        );
+    }
+
     fn test_log_path(test_name: &str) -> std::path::PathBuf {
         let timestamp = chrono::Utc::now().timestamp_nanos_opt().expect("timestamp within range");
         let path = std::env::temp_dir().join(format!(
@@ -1475,22 +1518,14 @@ mod electron_rpc_timeout_tests {
     #[serial_test::parallel(env)]
     fn dropping_client_kills_the_automation_process_group() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let script = dir.path().join("fake-electron.sh");
         let pid_file = dir.path().join("helper.pid");
-        ah_test_process_tree::write_executable(
-            &script,
-            "#!/bin/sh\n\
-             sleep 300 &\n\
+        let config = fake_electron(
+            "sleep 300 &\n\
              echo $! > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"\n\
              echo '{\"jsonrpc\":\"2.0\",\"method\":\"ready\",\"params\":{}}'\n\
              exec sleep 300\n",
-        )
-        .expect("write fake electron");
-
-        let config = ElectronLaunchConfig {
-            binary_path: script,
-            pre_args: vec![pid_file.display().to_string()],
-        };
+            &[pid_file.display().to_string()],
+        );
         #[cfg(target_os = "linux")]
         let display = crate::display_session::DisplaySession::for_test_wayland("wayland-test-drop");
         #[cfg(not(target_os = "linux"))]
@@ -2131,7 +2166,7 @@ mod site_modes_fail_closed_tests {
     #[test]
     #[serial_test::parallel(env)]
     fn host_without_site_modes_announcement_is_refused_restricted_profiles() {
-        use super::{ElectronLaunchConfig, ElectronRpcClient};
+        use super::ElectronRpcClient;
         let temp = tempfile::TempDir::new().unwrap();
         let restricted = temp.path().join("restricted");
         let open = temp.path().join("open");
@@ -2155,21 +2190,16 @@ mod site_modes_fail_closed_tests {
             (true, r#"{"siteModes":"profile-metadata"}"#),
         ];
         for (idx, (announced, ready_params)) in cases.into_iter().enumerate() {
-            let script = temp.path().join(format!("fake-electron-{idx}.sh"));
             let received = temp.path().join(format!("received-{idx}.log"));
-            ah_test_process_tree::write_executable(
-                &script,
-                format!(
-                    "#!/bin/sh\n\
-                     echo '{{\"jsonrpc\":\"2.0\",\"method\":\"ready\",\"params\":{ready_params}}}'\n\
+            // A system shell runs the stand-in, not a freshly written file
+            // (`electron_rpc_timeout_tests::fake_electron`).
+            let config = super::electron_rpc_timeout_tests::fake_electron(
+                &format!(
+                    "echo '{{\"jsonrpc\":\"2.0\",\"method\":\"ready\",\"params\":{ready_params}}}'\n\
                      exec cat > \"$1\"\n"
                 ),
-            )
-            .expect("write fake electron");
-            let config = ElectronLaunchConfig {
-                binary_path: script,
-                pre_args: vec![received.display().to_string()],
-            };
+                &[received.display().to_string()],
+            );
             let mut client =
                 ElectronRpcClient::spawn(&config, &open, &display).expect("spawn fake electron");
             client.wait_for_ready(Duration::from_secs(10)).expect("fake electron ready");

@@ -2533,6 +2533,25 @@ pub(crate) fn direct_browser_session_network(
     sandbox_allows_network && egress_allowlist_hosts.is_empty()
 }
 
+/// Whether a sandboxed launch must tell the daemon its session's browser has
+/// no network (`ah_rest_server::browser_network`): its sandbox gives the
+/// browser none ([`direct_browser_session_network`]: no network, an Extras
+/// clamp, a Linux egress allowlist), and the session is not the direct one
+/// this launch itself started with that network
+/// (`started_direct_session`). The report is made whatever the launch
+/// asked for: the daemon reads a stored session's network from its stored
+/// request, which this launch cannot see, so a launch whose `--allow-network`
+/// does not match it (a request without a `sandbox` the launch still runs
+/// sandboxed, a flag lost on the way) must still leave the browser with no
+/// more than its sandbox. A launch holding no session token has nothing to
+/// report ([`AgentStartArgs::narrow_executor_session_browser_network`]).
+pub(crate) fn executor_session_must_narrow_browser_network(
+    browser_allow_network: bool,
+    started_direct_session: bool,
+) -> bool {
+    !browser_allow_network && !started_direct_session
+}
+
 /// The `browser-profile:<name>` sources of a launch's grant (`--data-source`
 /// and the daemon's `AH_DATA_SOURCE_GRANT`).
 pub(crate) fn granted_browser_profiles(grant: &[String]) -> Vec<String> {
@@ -4748,6 +4767,30 @@ impl AgentStartArgs {
         }
         let grant = crate::agent::data_source_grant::launch_grant(&self.data_sources, None).ok()?;
         Some(granted_browser_profiles(&grant)).filter(|profiles| !profiles.is_empty())
+    }
+
+    /// Report to the daemon that this launch's sandbox has no network for
+    /// the session's browser ([`executor_session_must_narrow_browser_network`]).
+    /// A launch without a session token (no daemon session) has nothing to
+    /// narrow. Any failure stops the launch: starting the agent un-narrowed
+    /// would let its browser reach a network its sandbox does not.
+    async fn narrow_executor_session_browser_network(&self) -> anyhow::Result<()> {
+        let Some(client) = crate::browser_session::SessionBrowserClient::from_env()? else {
+            return Ok(());
+        };
+        client.narrow_network().await.map_err(|failure| {
+            anyhow::anyhow!(
+                "this launch's sandbox gives its session's browser no network, and the daemon \
+                 could not be told so its browser gets none: {failure}"
+            )
+        })?;
+        tracing::info!(
+            target: "ah_audit",
+            event = "browser_network_narrowed",
+            session_id = ?self.session_id,
+            "told the daemon this session's browser has no network"
+        );
+        Ok(())
     }
 
     /// `options` locate the local daemon, resolved before the launch's
@@ -9784,6 +9827,17 @@ impl AgentStartArgs {
                 }
                 None => None,
             };
+            // A launch of the daemon's executor holds its session's token
+            // already; the daemon reads the session's network from the stored
+            // request, so a sandbox without the browser's network must be
+            // reported before the agent starts (fail closed: whatever the
+            // launch asked for), or the launch does not start the agent.
+            if executor_session_must_narrow_browser_network(
+                browser_allow_network,
+                _browser_session.is_some(),
+            ) {
+                self.narrow_executor_session_browser_network().await?;
+            }
 
             #[cfg(target_os = "macos")]
             {

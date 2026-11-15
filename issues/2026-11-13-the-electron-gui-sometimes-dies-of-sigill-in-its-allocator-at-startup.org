@@ -1,0 +1,85 @@
+#+TITLE: The Electron GUI sometimes dies of SIGILL in its allocator at startup
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-13
+  :observed_in: the x64 AppImage 0.6.17 built from bg-packaging (sha256 0571bc81b699839f979bbc1924f1f7c2b07db5acf8960f7bc6978559d1246930), run in an Incus Ubuntu 24.04 container (headless sway, Electron with --no-sandbox --ozone-platform=wayland --disable-gpu) while preparing just test-linux-appimage-runtime-incus (BPP-M2i)
+  :area: electron-app (the packaged Electron 33 main process); not the Background Process
+  :END:
+
+* Observed
+
+  Two of about 25 starts of the GUI from the image died before the main
+  process logged "[main] Starting ah webui subprocess...". Its last lines were
+  "[main] Registered as default protocol handler for agent-harbor://" and
+  "Skipping native addon test (addon removed)", and the shell that started it
+  printed "Illegal instruction (core dumped)". The host's systemd-coredump
+  recorded both (=coredumpctl info=; the cores themselves are in the
+  container's namespace and were not kept):
+
+  - 2026-11-13 14:18:46 UTC, =/tmp/.mount_Agent fjcTQq/agent-harbor-gui.bin=,
+    the first start of the image by that user (FUSE mount);
+  - 2026-11-13 14:25:23 UTC,
+    =/tmp/appimage_extracted_aeed6cab70e66aef976f8a058b423a60/agent-harbor-gui.bin=,
+    started with =--appimage-extract-and-run=.
+
+  The crashing thread in the second (the first has the same shape):
+
+  #+begin_example
+  #0  agent-harbor-gui.bin + 0x6164193
+  #1  agent-harbor-gui.bin + 0x256c60f
+  #2  agent-harbor-gui.bin + 0x616ad89
+  #3  agent-harbor-gui.bin + 0x616c05d
+  #4  agent-harbor-gui.bin + 0x616ba19
+  #5  libc.so.6 + 0xb443f
+  #6  libfontconfig.so.1.12.1 + 0x34900
+  #7-#12  libexpat.so.1.9.1 (XML parse)
+  #13-#27 libfontconfig.so.1.12.1 (config load)
+  #28 libpangoft2-1.0.so.0.5200.1 + 0xc225
+  #29 libglib-2.0.so.0.8000.0 + 0x8c0e2 (a GLib worker thread)
+  #30-#31 libc.so.6 (thread start)
+  #+end_example
+
+  A GLib thread that pango starts to initialise fontconfig calls into libc,
+  which calls Electron's allocator (frames 0 to 4, in the Electron binary),
+  which executes a trap instruction: Chromium's =IMMEDIATE_CRASH()=, which
+  is how its allocator reports a fatal condition.
+
+  A third crash, 2026-11-13 14:50:03 UTC, during the second run of the test
+  (=/tmp/.mount_Agent LW1Izb/agent-harbor-gui.bin=, the second start of the GUI in
+  that container, after a logout and login), was on the main thread, with
+  the same top frames (+0x6164193, reached through +0x616ba19). So pango is
+  not the trigger: it is only where the first two allocations failed. The
+  build's own =.dynsym= (=nm -D linux-unpacked/agent-harbor-gui.bin=) puts
+  +0x616ba19 at =malloc+0x19=. The kernel log shows only =trap invalid
+  opcode ... in agent-harbor-gui.bin[6163193,...]=, with no memory-cgroup
+  out-of-memory kill. The container had limits.memory=8GiB, and the host's
+  overcommit is heuristic (mode 0) with about 60 GB available.
+
+  Ten further starts with the state warm, and six with
+  =~/.cache/fontconfig= removed first, did not crash, so a cold fontconfig
+  cache alone does not cause it. The two crashes were both the first start
+  from a new location of the app (a first mount and a first extraction), so
+  the binary's pages were not yet in the page cache.
+
+  It happened again in two of the Real runtime runs of the BPP-M2i review on
+  2026-11-14 and 2026-11-15 (image sha256 974e1947...): the GUI started for
+  the failed-start step, and in another run the first start of the previous
+  build's image (sha256 0571bc81...), exited with 132 (SIGILL) before
+  =install= answered. Each run failed and named this issue.
+
+* Expected
+
+  The GUI starts every time. The Electron main process must not crash in
+  its allocator at startup, on whichever thread first allocates
+  (Agent-Harbor-GUI.md § "The App Works and Shows the Fleet", DAPP-AREQ1:
+  every window of a packaged app works).
+
+* Notes
+
+  The frames in the Electron binary are not symbolised. Symbolising them
+  against Electron 33's published symbols would name the allocator check
+  that fails. just test-linux-appimage-runtime-incus does not retry a start
+  that crashes. It fails and names this issue, because the crash happens
+  before the Background Process registration that the test checks.

@@ -513,9 +513,8 @@ Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
   (same file): a handoff that expires and one the person declines reject
   with =HANDOFF_TIMEOUT= / =HANDOFF_DECLINED= and are recorded as not
   completed.
-- Not done: showing the measurements in the WebUI inbox card (they are in
-  the notification's extras the inbox reads). Reaching the view from
-  another machine is done (follow-up 3).
+- Showing the measurements in the WebUI inbox card: done in follow-up 5.
+  Reaching the view from another machine is done (follow-up 3).
 - Follow-up (2026-11-14): the run-script script runs in a sandboxed renderer
   process (no Node.js, no network) instead of =node:vm=; a handoff is
   person-answered (only the view's token-gated Done/Decline or =/respond=
@@ -614,6 +613,64 @@ Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
   (Electron), the history client's listener-root case. Closes the three
   issues follow-up 3 opened and
   issues/2026-11-14-ah-history-in-a-daemon-launched-session-doubles-the-api-prefix.org.
+- Follow-up 5 (2026-11-14): the residuals of parts 1-2. An executor-launched
+  session's launch whose sandbox gives the browser no network (an Extras
+  clamp, a Linux egress allowlist, no network at all) reports it before its
+  agent starts (=POST /api/v1/browser-network=, narrow-only, kept across a
+  daemon restart in =browser-session-networks.json=), and does not start the
+  agent when the report fails; the session then drives no browser. A
+  session raises at most four open handoffs and twelve an hour
+  (=HANDOFF_RATE_LIMITED=, audited =handoff_rate_limited=, serialized across
+  its helpers by a lock beside the store). The notification store applies
+  the kind filter (and the new =open_only=) before its row limit, and
+  =GET /api/v1/notifications= takes several kinds and =open=true=, so
+  handoffs are never hidden behind other notifications (=ah browser handoffs
+  list --site=, the WebUI's listing, the session's own listing). =ah inbox
+  list= lists the open handoffs after the selector's items (=browser_handoff=
+  rows and JSON objects; the inbox is Notification Routing's, as in the
+  WebUI). The WebUI handoff card shows the timings (requested and waiting,
+  taken over after, the person's time) and the day's finished handoffs with
+  their final timings and completion. Verified, with a test: a session's
+  =setInputFiles= of a host path is refused on per-run pages and durable
+  instances, and =instance info|attach|shell= are refused inside a session.
+  The fake-Electron unit-test flake's cause was measured: macOS holds the
+  first exec of a newly written executable for an assessment that queues
+  (0.22 s alone, up to 5.3 s with sixteen at once, against 0.04 s for the
+  same script through =/bin/sh -c=); the stand-ins now run through
+  =/bin/sh -c=. Closes
+  issues/2026-11-14-an-executor-launched-sessions-browser-network-ignores-the-extras-network-clamp.org
+  and
+  issues/2026-11-13-fake-electron-rpc-client-tests-time-out-waiting-for-ready-in-a-loaded-package-run.org.
+  Tests: =an_executor_launch_narrows_its_sessions_browser_network=
+  (ah-rest-server notification_session_handoff), the =browser_network=
+  ledger unit tests (ah-rest-server),
+  =an_executor_launch_narrows_its_browser_network_when_its_sandbox_has_less=
+  (ah-cli start_tests),
+  =a_sessions_handoffs_are_bounded_open_and_per_hour=,
+  =list_notifications_applies_the_kind_filter_before_the_limit=,
+  =list_notifications_open_only_skips_terminal_rows_before_the_limit=
+  (ah-notification-routing),
+  =a_sessions_handoffs_past_its_bound_are_refused_and_not_raised=,
+  =handoff_listing_applies_its_limit_after_the_kind_and_site_filters=, the
+  =inbox_cmd= unit tests, =fake_electron_runs_a_system_shell_not_a_freshly_written_file=
+  (ah-cli lib), =e2e_cli_inbox_list_shows_the_open_browser_handoffs=
+  (ah-cli inbox_list_cli),
+  =a_session_cannot_upload_host_files_or_inspect_the_hosts_instances=
+  (ah-cli browser_handoff), the timing cases of =useBrowserHandoffs.test.tsx=
+  (WebUI).
+- Decided (2026-11-14, coordinator default; confirmed by the manager
+  2026-11-15; resolves the two QUESTIONs follow-up 5 raised):
+  - A session's handoff bound is four open at once and twelve in any
+    rolling hour (=MAX_OPEN_HANDOFFS_PER_SESSION=,
+    =MAX_HANDOFFS_PER_SESSION_PER_WINDOW=).
+  - The narrowing report: the coordinator's default was to report only when
+    the launch asked for the network and its sandbox got less. The review
+    found that not fail-closed (the daemon reads the stored request, and a
+    launch whose =--allow-network= disagrees with it, such as a request
+    without a =sandbox= the launch still runs sandboxed, would leave the
+    browser the public network), so a sandboxed launch holding a session
+    token reports whenever its sandbox gives the browser no network,
+    whatever it asked for (=executor_session_must_narrow_browser_network=).
 - Decided (2026-11-14, manager; resolves the two QUESTIONs follow-up 4
   raised):
   - BRW-AREQ2: a session without the network gets no use of its sandbox's

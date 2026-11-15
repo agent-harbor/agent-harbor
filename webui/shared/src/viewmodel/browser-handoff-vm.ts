@@ -43,12 +43,29 @@ export type RoutedNotificationState =
   | 'expired'
   | 'retracted';
 
-/** The measurements a handoff carries (`payload.extras.handoff`); partial. */
+/**
+ * The measurements a handoff carries (`payload.extras.handoff`; the table of
+ * specs/Browser-Automation/Browser-Command.md § "Measurements"); partial.
+ */
 export interface HandoffMeasurements {
   site?: string;
   page_url?: string;
   profile?: string;
   kind?: string;
+  /** The script called `requestHumanAttention` (RFC 3339). */
+  challenge_raised_at?: string;
+  /** The person first used the view, or answered without it. */
+  taken_over_at?: string | null;
+  /** `remote_view` or `response`. */
+  takeover_via?: string | null;
+  /** The person's answer was recorded, or the handoff ended without one. */
+  finished_at?: string | null;
+  /** `pending`, `done`, `declined`, `timeout`, `cancelled`, `failed`. */
+  outcome?: string;
+  /** Whether the flow completed after the handoff; `null` while unknown. */
+  completed?: boolean | null;
+  challenge_to_takeover_secs?: number | null;
+  person_secs?: number | null;
   [key: string]: unknown;
 }
 
@@ -137,6 +154,135 @@ export function handoffKindLabel(kind: string): string {
   }
 }
 
+/** How many finished handoffs the card keeps showing, and for how long. */
+export const RECENT_HANDOFFS_MAX = 5;
+export const RECENT_HANDOFFS_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Whether `notification` is a browser handoff that has ended (answered,
+ * declined, expired, withdrawn) and carries its measurements: shown among the
+ * recent handoffs with their final timings.
+ */
+export function isFinishedBrowserHandoff(notification: RoutedNotification): boolean {
+  return (
+    notification.payload?.extras?.answer_by === 'person' &&
+    HANDOFF_KINDS.includes(notification.kind) &&
+    TERMINAL_STATES.includes(notification.state) &&
+    typeof notification.payload.extras?.handoff?.challenge_raised_at === 'string'
+  );
+}
+
+/** `secs` as a short duration: `45 s`, `3 min 5 s`, `2 h 10 min`. */
+export function formatHandoffDuration(secs: number): string {
+  const total = Math.max(0, Math.round(secs));
+  if (total < 60) return `${total} s`;
+  if (total < 3600) {
+    const rest = total % 60;
+    return rest === 0 ? `${Math.floor(total / 60)} min` : `${Math.floor(total / 60)} min ${rest} s`;
+  }
+  const minutes = Math.floor((total % 3600) / 60);
+  return minutes === 0
+    ? `${Math.floor(total / 3600)} h`
+    : `${Math.floor(total / 3600)} h ${minutes} min`;
+}
+
+/** Seconds from `from` to `to` (RFC 3339 strings), or `undefined`. */
+function secondsBetween(
+  from: string | null | undefined,
+  to: string | null | undefined,
+): number | undefined {
+  if (!from || !to) return undefined;
+  const a = Date.parse(from);
+  const b = Date.parse(to);
+  return Number.isFinite(a) && Number.isFinite(b) ? (b - a) / 1000 : undefined;
+}
+
+/** One line of a handoff's timings. */
+export interface HandoffTiming {
+  /** `requested`, `taken_over`, `person`, `finished`. */
+  key: 'requested' | 'taken_over' | 'person' | 'finished';
+  label: string;
+  value: string;
+}
+
+/** A short human label for a handoff's outcome. */
+export function handoffOutcomeLabel(outcome: string | undefined): string {
+  switch (outcome) {
+    case 'done':
+      return 'Done';
+    case 'declined':
+      return 'Declined';
+    case 'timeout':
+      return 'Expired';
+    case 'cancelled':
+      return 'Withdrawn';
+    case 'failed':
+      return 'Failed';
+    default:
+      return 'Pending';
+  }
+}
+
+/**
+ * The timings of a handoff (BRW-AREQ2: the time from the challenge to the
+ * person taking over, the person's time on it, and whether the flow then
+ * completed), as of `now`: how long it has waited or did wait, when the
+ * person took over, the person's time so far or in all, and how it ended.
+ * The recorded durations (`challenge_to_takeover_secs`, `person_secs`) win
+ * over ones derived from the timestamps.
+ */
+export function handoffTimings(m: HandoffMeasurements | undefined, now: Date): HandoffTiming[] {
+  if (!m?.challenge_raised_at) return [];
+  const nowIso = now.toISOString();
+  const timings: HandoffTiming[] = [];
+  const end = m.taken_over_at ?? m.finished_at ?? nowIso;
+  const waited = m.challenge_to_takeover_secs ?? secondsBetween(m.challenge_raised_at, end);
+  const raisedAt = new Date(m.challenge_raised_at);
+  const at = Number.isFinite(raisedAt.getTime())
+    ? raisedAt.toLocaleTimeString()
+    : m.challenge_raised_at;
+  // While nobody has taken over, the request says how long it has waited.
+  const stillWaiting = !m.taken_over_at && !m.finished_at && waited !== undefined;
+  timings.push({
+    key: 'requested',
+    label: 'Requested',
+    value: stillWaiting ? `${at} · waiting ${formatHandoffDuration(waited)}` : at,
+  });
+  if (m.taken_over_at) {
+    const via = m.takeover_via === 'response' ? 'answered without the view' : 'in the live view';
+    timings.push({
+      key: 'taken_over',
+      label: 'Taken over',
+      value: waited === undefined ? via : `after ${formatHandoffDuration(waited)} (${via})`,
+    });
+    const person = m.person_secs ?? secondsBetween(m.taken_over_at, m.finished_at ?? nowIso);
+    if (person !== undefined) {
+      timings.push({
+        key: 'person',
+        label: "Person's time",
+        value: m.finished_at
+          ? formatHandoffDuration(person)
+          : `${formatHandoffDuration(person)} so far`,
+      });
+    }
+  }
+  if (m.finished_at) {
+    const total = secondsBetween(m.challenge_raised_at, m.finished_at);
+    const completed =
+      m.completed === true
+        ? ' · flow completed'
+        : m.completed === false
+          ? ' · flow not completed'
+          : '';
+    timings.push({
+      key: 'finished',
+      label: 'Finished',
+      value: `${handoffOutcomeLabel(m.outcome)}${total === undefined ? '' : ` after ${formatHandoffDuration(total)}`}${completed}`,
+    });
+  }
+  return timings;
+}
+
 /** The HTTP status carried by an error a fetcher or responder threw, if any. */
 function statusOf(error: unknown): number | undefined {
   if (typeof error === 'object' && error !== null && 'status' in error) {
@@ -172,6 +318,7 @@ export interface BrowserHandoffVMConfig {
 
 export class BrowserHandoffVM {
   private _handoffs: RoutedNotification[] = [];
+  private _recent: RoutedNotification[] = [];
   private readonly _states = new Map<string, HandoffAnswerState>();
   private readonly _errors = new Map<string, string>();
 
@@ -186,11 +333,32 @@ export class BrowserHandoffVM {
     return this._handoffs.length > 0;
   }
 
+  /**
+   * The handoffs that ended in the last {@link RECENT_HANDOFFS_WINDOW_MS},
+   * newest first, at most {@link RECENT_HANDOFFS_MAX}: the card shows their
+   * final timings.
+   */
+  get recent(): RoutedNotification[] {
+    return [...this._recent];
+  }
+
   /** Replace the set from an unfiltered notification list. */
-  setNotifications(rows: RoutedNotification[]): void {
-    this._handoffs = rows
-      .filter(isBrowserHandoff)
-      .sort((a, b) => (b.created_at ?? '').localeCompare(a.created_at ?? ''));
+  setNotifications(rows: RoutedNotification[], now: Date = new Date()): void {
+    const newestFirst = (a: RoutedNotification, b: RoutedNotification): number =>
+      (b.created_at ?? '').localeCompare(a.created_at ?? '');
+    const seen = new Set<string>();
+    const unique = rows.filter(row => (seen.has(row.id) ? false : (seen.add(row.id), true)));
+    this._handoffs = unique.filter(isBrowserHandoff).sort(newestFirst);
+    this._recent = unique
+      .filter(isFinishedBrowserHandoff)
+      .filter(row => {
+        const finished = Date.parse(
+          row.payload.extras?.handoff?.finished_at ?? row.created_at ?? '',
+        );
+        return Number.isFinite(finished) && now.getTime() - finished <= RECENT_HANDOFFS_WINDOW_MS;
+      })
+      .sort(newestFirst)
+      .slice(0, RECENT_HANDOFFS_MAX);
     // Forget the state of handoffs that left the set.
     const live = new Set(this._handoffs.map(h => h.id));
     for (const id of [...this._states.keys()]) {
