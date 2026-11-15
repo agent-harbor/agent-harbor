@@ -1,0 +1,58 @@
+#+TITLE: An enrolling executor reports no CPU or memory, so a compute order's machine expectation cannot match it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor =agents= =cda848f6c= (the AQ8 worktree, before its change)
+  :area: =crates/ah-cli/src/agent/enroll.rs= and =crates/ah-cli/src/server/enrollment_pool.rs= (the =Hello= they build), =crates/ah-executor-features/src/probes/=, =crates/ah-rest-server/src/compute_orders.rs=
+  :END:
+
+* Observed
+
+  =enroll.rs= builds the executor's =Hello= with the label =os= (and the
+  =fleet= label and host tags) and one resource, =transports=; the enrollment
+  pool's =Hello= (=crates/ah-cli/src/server/enrollment_pool.rs=) has the
+  labels =os= and =arch= and the feature inventory. No resource or feature
+  carries the number of logical CPU cores or the amount of memory: the =os=
+  probe reports =family= and =arch= as feature attributes, and nothing in
+  =crates/ah-executor-features/src/probes/= reports cores or memory.
+
+  AQ8 verifies a prepared compute order when an executor matching one of its
+  lines enrolls (=ExecutorFacts::from_hello=,
+  =crates/ah-rest-server/src/compute_orders.rs=). A line that expects a
+  minimum of cores or memory (=ExecutorExpectation.min_cpu_cores=,
+  =min_memory_gib=) therefore matches no real executor: the facts it needs are
+  never reported, and an unreported fact never matches. A line that expects only
+  an operating system and an architecture can match, once the architecture is
+  read from the =os= feature.
+
+* Expected
+
+  [[file:../specs/Fleet-Balance/Compute-Remedies.md][Compute-Remedies.md § 7]]:
+  an order is "verified when the machine enrolls", and the order carries the
+  machine's specification (FBAL-AREQ9: "the lines"). Not specified: which
+  facts an enrolling executor reports. Proposed: a host-resources probe
+  reports logical cores and total memory as attributes of a feature (or as
+  =Hello= resources =cpu= and =memory_gib=), which is what
+  =ExecutorFacts::from_hello= reads.
+
+* Evidence
+
+  =grep -rn 'with_resource(' crates --include='*.rs'= finds only
+  =transports= in non-test code; the =os= probe is
+  =crates/ah-executor-features/src/probes/os.rs=.
+
+* Suggested direction
+
+  Add a =host= probe to =ah-executor-features= (cores, memory) and read it in
+  =ExecutorFacts::from_hello=. Until then an order's lines state the operating
+  system and architecture they expect, and a person reads the memory and cores
+  off the enrolled executor.
+
+* Related
+
+  Milestone AQ8 of
+  =milestones/2026-11-12-Agent-Driven-Acquisition-Gaps.milestones.org=;
+  [[file:../specs/Fleet-Balance/Balance-Model.md][Balance-Model.md → Compute supply]],
+  which also needs the executor's measured size.

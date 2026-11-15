@@ -2,8 +2,8 @@
 
 * Document
 :PROPERTIES:
-:next_steps: AQ1-AQ5 completed (the product pieces AQ1-AQ5 are on agents). Running: AQ6 then AQ7 (m3). home-pc: AQ8 (unblocked 2026-11-14, #690 merged) then AQ9 (APR-AREQ6, must land before any payment capability is granted).
-:last_updated: 2026-11-14
+:next_steps: AQ1-AQ5 completed (the product pieces AQ1-AQ5 are on agents). Running: AQ6 then AQ7 (m3). AQ8 completed 2026-11-15 (home-pc). Next: AQ9 (APR-AREQ6, must land before any payment capability is granted).
+:last_updated: 2026-11-15
 :current_milestone: AQ6
 :executive_summary: Close the six Agent Harbor gaps that keep an agent from conducting a compute purchase end to end: email with outside parties, approval requests, tracked correspondence, real-site browsing, macOS desktop from tmux, and prepared orders.
 :manager: @ah-acq-gaps-mgr
@@ -726,7 +726,7 @@ through it. Issue:
 
 ** AQ8: Compute purchase remedy
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: AQ2 AQ4
 :complexity: medium
 :END:
@@ -734,21 +734,144 @@ through it. Issue:
 Serves FBAL-AREQ9 (the Fleet Balance specs are on =agents= since agent-harbor#690, merge ba78580ef).
 
 *** Deliverables
-- [ ] An acquisition review's recommendation becomes a prepared order: vendor,
+- [x] An acquisition review's recommendation becomes a prepared order: vendor,
   lines, price with its source and date, delivery details from the
   organization's acquisition document, expiry; raised as an approval request
   needing spend.approve (and legal.approve for a contract or lease).
-- [ ] The order is completed by the person on a prepared surface, or by a
+- [x] The order is completed by the person on a prepared surface, or by a
   session holding the payment capability within its caps (AQ4); it is
   verified when the machine enrolls.
 
 *** Verification
 - test_name: compute_acquire_recommendation_raises_prepared_order
   description: A fixture review recommending a purchase yields one approval request with the order lines and spend.approve; a session without the payment capability cannot complete it.
-  status: pending
+  file: crates/ah-rest-server/tests/compute_orders.rs
+  status: passing 2026-11-15 (AQ8 review, on the tree merged with origin/agents 9031249d7); just test-rust-package-focused ah-rest-server -E 'binary(compute_orders) | test(/compute_orders::tests/)': 12 passed, 0 failed; mutations shown (on the earlier merge with 051abf41f) with just test-rust-package-focused ah-rest-server --test compute_orders: with the primary-category check of decide_approval_request dropped (=let mut required: Vec<RequestCategory> = vec![];=) it fails at the assertion "a person without spend.approve cannot complete it"; with the further-category check dropped (=let _ = parse_category(extra)?;= instead of pushing it) it fails at the assertion "spend.approve alone cannot complete a lease"; restored, it passes
+  falsifying_mutation: Not requiring spend.approve (or, for a lease, legal.approve) to decide the order's request makes this test fail.
 - test_name: compute_acquire_verified_by_enrollment
   description: The request completes on the person's confirmation and is marked verified when an executor matching the order enrolls.
-  status: pending
+  file: crates/ah-rest-server/tests/compute_orders.rs
+  status: passing 2026-11-15; same run; mutations shown (same command): with the executor match made unconditional (=|| same(&expect.os, ...)= in =expectation_matches=) it fails at the assertion "a smaller machine takes no place"; with the enrollment-instant check dropped (=enrolled_since= reduced to =facts.enrolled_at.is_some()=) it fails at "a machine enrolled long before the order takes no place"; with the status and decision filters dropped (the list's =status: None=, =approved_at= ignoring the status and taking any decision) it fails at the first check that the pending order took no match, the still-pending order having taken the machine enrolled before its approval; restored, it passes
+  falsifying_mutation: Marking an order verified for an executor that does not match it, for one enrolled before the order was approved, or for an order no person approved, makes this test fail.
+- test_name: compute_order_verified_through_the_gateway
+  description: Through the real executor gateway (mTLS QUIC, SVIDs in the issuance store), an approved order takes only machines its organization enrolled after the approval; an older machine, one of unknown enrollment and a reconnection with a renewed SVID take no further place.
+  file: crates/ah-cli/tests/executor_gateway_org_lease.rs
+  status: passing 2026-11-15; just test-rust-package-focused ah-cli --test executor_gateway_org_lease: 12 passed, 0 failed (the whole file, its hosted PostgreSQL tests included); mutation shown with -E 'test(compute_order_verified_through_the_gateway)': with the gateway handing every admitted executor =Some(Utc::now())= as its enrollment instant (every connection a new machine, as the first version's inventory check made every reconnection) it fails at the assertion "an old or unknown machine verifies nothing" (=exec-old= and =exec-unknown= matched and the order verified); restored, it passes
+  falsifying_mutation: Treating every admitted executor as newly enrolled makes this test fail.
+
+Also run and passing 2026-11-15 (not named above):
+- =compute_order_needs_the_organizations_acquisition_document= (no document:
+  refused and nothing raised; a document without hosting details refuses a
+  colocation; a spend-only order may complete on its confirmation page, a
+  lease may not and nothing is raised; a price dated in the future is
+  refused) and the nine unit tests of =crates/ah-rest-server/src/compute_orders.rs=,
+  in the run above. Mutation shown: with the legal.approve refusal of
+  =order_surface= dropped (=if false {=) it fails at the lease-with-confirmation-page refusal;
+  restored, it passes.
+- =first_issuance_is_the_earliest_row_of_that_tenant_and_vm= in
+  =crates/ah-local-db/src/enrollment.rs=:
+  =just test-rust-package-focused ah-local-db --lib first_issuance=, 1 passed.
+- Regression, 2026-11-15, on the tree merged with =origin/agents= =9031249d7=:
+  =just test-rust-package-focused ah-rest-server -E 'binary(compute_orders) | test(/compute_orders::tests/) | binary(approval_requests) | binary(email_first_message) | binary(domain_approvals) | binary(/^login_/) | binary(inbound_login_replicas) | binary(approval_surfaces)'=:
+  54 run, 50 passed, 4 failed, the 4 of =binary(approval_surfaces)= (below).
+  Earlier runs of the same set found two tests of this change's making:
+  =granted_step_waits_cancel_window= and
+  =email_new_address_hard_bounce_suppresses_resend= overflowed their test
+  thread's stack (both pass on clean =051abf41f=); the order now sits boxed
+  in the approval document and the raising wrappers box their bodies, and
+  both pass. =just test-rust-package-focused ah-cli -E 'binary(executor_gateway_org_lease) | test(/access_point/)'=:
+  91 passed. Re-run after rebasing onto =origin/agents= =6495092=:
+  =binary(compute_orders) | test(/compute_orders::tests/) | binary(approval_requests) | binary(email_first_message)=
+  30 passed; =binary(executor_gateway_org_lease)= 12 passed.
+- =just test-rust-package-focused ah-rest-api-contract=, on the final tree
+  (rebased onto =a517fe4a8=): 402 run, 402 passed, the OpenAPI golden
+  carrying this change's schemas. (Before =agents= fixed the spend-warning
+  goldens in =27251ea96e= and =a32fe05f1=, 8 tests failed there, on clean
+  =051abf41f= as with this change.)
+- Not passing here, and not caused by this change (reproduced on clean
+  =origin/agents= =051abf41f=, 2026-11-15): =just test-rust-package
+  ah-approval-surface= 27 run, 19 passed, 8 failed, all in
+  =guard_real_chromium=; =binary(approval_surfaces)= 4 of 4 fail:
+  =issues/2026-11-14-the-real-chromium-approval-surface-tests-find-no-elements-on-the-fixture-page-on-home-pc.org=.
+- =nix develop -c prek run --files <every changed and new file>=,
+  2026-11-15: clippy (touched packages and their dependents), cspell, the
+  milestone and Markdown linters, prettier and the SPDX check passed;
+  rustfmt reformatted and passed on the re-run.
+
+*** Notes
+- The recommendation is =AcquisitionRecommendation=
+  (=crates/ah-rest-api-contract/src/compute_orders.rs=): review id, buy,
+  colocate or lease, the vendor (name and site), the currency and the lines,
+  each with a quantity, a unit price, its source and the date it was read,
+  and, for a line that adds a machine, what an enrolling executor must report
+  (=expect=: os, arch, minimum cores and memory). The Fleet Balance specs give
+  a review's output as a written recommendation, not a structure, and no
+  acquisition-review code exists yet, so this is the contract that output is
+  fed through: =POST /api/v1/compute-orders= builds the order and raises the
+  request; =GET /api/v1/compute-orders/{id}= returns the order, its request
+  and its verification.
+- The order is an approval request of step kind =payment= for the order's
+  total to the vendor (counterparty and site), category =spend.approve=, so
+  AQ2's grant check, its capability grants (the =pay= capability's caps and
+  payees), AQ4's prepared surface (=checkoutUrl=, =paymentMethod=) and the
+  decision route serve it unchanged. The WebUI approval card renders it as
+  any approval request: lines, prices with source and date, delivery or
+  hosting details, the categories it needs and the expiry are step details
+  (=webui/shared/src/components/task-details/cards/ApprovalRequestCard.tsx=
+  lists =step.details=, the evidence, the amount, the category and the
+  expiry). A contract, a lease or a colocation (or a purchase flagged
+  =contract=) also carries =alsoRequires: [legal.approve]=: the decider must
+  hold every required category, and such a request is never covered by a
+  capability grant, so a person decides it (QUESTION in the AQ8 review
+  report: FBAL-AREQ9 lets a session holding the payment capability complete
+  an order, and APR-AREQ4 grants one capability per kind of step, with =sign=
+  for a contract; whether =pay= and =sign= together cover a lease is not
+  said, so this stays the stricter reading).
+- Completion: the person's confirmation on the decision route, a session's
+  payment grant within its caps, or, for an order needing =spend.approve=
+  alone that names =confirmationUrl= (with =checkoutUrl=), AQ4's verified
+  confirmation page (=page_url_starts_with=, Compute-Remedies.md § 7). An
+  order that also needs =legal.approve= cannot name one: reaching a page is no
+  person's =legal.approve=.
+- Delivery or hosting details come from the organization's acquisition
+  document, read by the server (=ServerConfig.compute_acquisition_guide=,
+  standing for =fleet.compute-acquisition.guide-path=): its =Delivery details=
+  and =Hosting details= sections of =- Label: value= bullets, documented in
+  =ah-lib/guides/Acquiring-Compute.md=. The recommendation has no field for
+  them, so an agent paying under a grant cannot choose where a machine goes.
+  Without a document, or without the section the kind needs, no order is
+  prepared and the answer says what to add.
+- Verification: the executor gateway (=ah-cli= =access_point.rs=, after the
+  HelloAck) reports every executor it admits to
+  =compute_orders::report_enrollment=, with the instant its organization first
+  issued it an SVID (=IssuedSvidStore::first_issued_at_for_tenant_and_vm=,
+  looked up from the serial the connection presented). Only an approved order
+  (a person's decision or a grant's) takes a match, and only from a machine
+  enrolled no earlier than the approval's second; an executor counts for one
+  line of one order, once; an order is verified when every machine line has
+  its quantity. It is not a route, so no caller can claim a machine enrolled.
+  The first version of this change took "the organization has no feature
+  inventory of the executor" as "newly enrolled"; the gateway clears that
+  inventory on every disconnect, so any matching machine that reconnected
+  after an approval would have verified it. The AQ8 review replaced it with
+  the issuance instant and added the gateway test above.
+- Limits. (1) Executors report no cores or memory today, so a line that
+  expects a minimum of either cannot match a real executor yet:
+  =issues/2026-11-14-an-enrolling-executor-reports-no-cpu-or-memory-so-a-compute-order-s-machine-expectation-cannot-match.org=.
+  The architecture is read from the =arch= label or the =os= feature, the
+  family from the =os= label. (2) On hosted PostgreSQL the gateway login has
+  no access to =login_requests=, so a hosted gateway cannot record a match
+  (derived from the grants in =crates/ah-migrate/src/lib.rs=, not run):
+  =issues/2026-11-15-a-hosted-executor-gateway-cannot-verify-a-compute-order.org=.
+  (3) The compute-order routes have no OpenAPI path entry (the approval routes
+  have none either) and no JS client wrapper:
+  =issues/2026-11-14-compute-order-routes-have-no-openapi-paths-and-no-js-client-wrapper.org=.
+  (4) The surface-driven completion (the person on the prepared page, the
+  vault fill under a grant) is AQ4's: its real-Chromium tests do not pass on this host, on a clean
+  =origin/agents= tree too (reproduced 2026-11-15:
+  =ah-approval-surface= 8 of 27 and =binary(approval_surfaces)= 4 of 4 fail
+  there as here), so AQ4's verification of them is not re-confirmed by AQ8:
+  =issues/2026-11-14-the-real-chromium-approval-surface-tests-find-no-elements-on-the-fixture-page-on-home-pc.org=.
 
 ** AQ9: Only the person decides a request or drives its surface
 :PROPERTIES:
