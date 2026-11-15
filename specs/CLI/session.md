@@ -1184,7 +1184,12 @@ DESCRIPTION
     directory under `ah agent record --headless`, recording the
     continuation to --record-to (default
     <AHR stem>.continuation-<id>.ahr beside the AHR).
-  - goose, opencode, gemini, qwen, grok (structured_context): the agent's
+  - grok (native): installed in $GROK_HOME/sessions/<encoded cwd>/<id>/
+    under a fresh UUIDv7 (or --session-id), with its row in Grok's search
+    index when one exists, never replacing a session there; it is not
+    launched (its resume command is printed), so --output, --prompt,
+    --non-interactive, --record-to and agent arguments are refused.
+  - goose, opencode, gemini, qwen (structured_context): the agent's
     session file is written to --output (default: the AHR's directory,
     <session-id>.<ext>); nothing is installed or launched, so --prompt,
     --non-interactive, --record-to and agent arguments are refused.
@@ -1201,7 +1206,8 @@ ARGS
 OPTIONS
   --agent <AGENT>              The agent to resume in
   --session-id <ID>            Native session ID (default: a fresh UUID for
-                               claude-code and codex, else the source's)
+                               claude-code, codex and grok, else the
+                               source's)
   --cwd <DIR>                  Working directory (default: the recording's)
   --allow-missing-cwd          Accept a working directory that does not exist
   --target-version <VERSION>   Agent version to stamp (default: the installed
