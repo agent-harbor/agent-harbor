@@ -572,6 +572,7 @@ async fn a_direct_session_row_is_stopped_by_the_start_as_before() {
             session_id,
             "device-origin",
             Some("claude"),
+            None,
         )
         .await
         .unwrap()

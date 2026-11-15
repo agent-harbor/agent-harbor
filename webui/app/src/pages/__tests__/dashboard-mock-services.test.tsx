@@ -15,7 +15,8 @@
 
 import { cleanup, render, screen, waitFor } from '@solidjs/testing-library';
 import { MetaProvider } from '@solidjs/meta';
-import { MemoryRouter, Route, createMemoryHistory } from '@solidjs/router';
+import { MemoryRouter, Route, createAsync, createMemoryHistory } from '@solidjs/router';
+import { Suspense } from 'solid-js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { StorybookProviders } from '../../stories/MockProviders';
@@ -89,5 +90,57 @@ describe('the production dashboard over fake services', () => {
     renderDashboard({ ...defaultDashboardFixture(), sessions: [], drafts: [] });
     await waitFor(() => expect(screen.queryByTestId('task-feed')).not.toBeNull());
     expect(screen.queryAllByTestId('task-card')).toHaveLength(0);
+  });
+});
+
+describe('the dashboard while its task list is still loading', () => {
+  it('a_slow_task_read_leaves_the_page_painted_with_the_dashboards_own_loading_state', async () => {
+    // The real routes sit under a root <Suspense> with no fallback (app.tsx). A
+    // read that suspends past the dashboard's own boundary blanks the whole page
+    // (header included) until the slowest read settles: five seconds on m1.
+    const fixture = defaultDashboardFixture();
+    const services = createMockDashboardServices(fixture);
+    let settle: (value: typeof fixture.tasks) => void = () => undefined;
+    const slow = new Promise<typeof fixture.tasks>(resolve => {
+      settle = resolve;
+    });
+    const history = createMemoryHistory();
+    history.set({ value: '/' });
+    render(() => (
+      <MetaProvider>
+        <StorybookProviders sessions={fixture.sessions} drafts={fixture.drafts}>
+          <MemoryRouter
+            history={history}
+            root={props => (
+              <Suspense fallback={<div data-testid="root-blank" />}>
+                <header data-testid="shell-header">shell</header>
+                {props.children}
+              </Suspense>
+            )}
+          >
+            <Route
+              path="/"
+              component={() => {
+                const tasks = createAsync(() => slow);
+                return (
+                  <DashboardPageView
+                    vm={createDashboardPageVM({
+                      ...services,
+                      data: { ...services.data, tasks },
+                    })}
+                  />
+                );
+              }}
+            />
+          </MemoryRouter>
+        </StorybookProviders>
+      </MetaProvider>
+    ));
+
+    await waitFor(() => expect(screen.queryByTestId('dashboard-loading')).not.toBeNull());
+    expect(screen.queryByTestId('root-blank')).toBeNull();
+    settle(fixture.tasks);
+    await waitFor(() => expect(screen.queryByTestId('task-feed')).not.toBeNull());
+    expect(screen.queryByTestId('dashboard-loading')).toBeNull();
   });
 });

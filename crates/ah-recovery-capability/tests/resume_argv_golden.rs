@@ -314,11 +314,21 @@ fn check_launch(
 /// produce (`None`: selected). Inside the range (strictly between the bounds,
 /// when the range has room), at each bound, and just outside each bound: the
 /// previous patch, the bound's own pre-release (which SemVer orders before
-/// it) and the next patch. An undeclared range selects no version at all.
-fn boundary_versions(range: &VersionRange) -> Vec<(&'static str, String, Option<&'static str>)> {
+/// it) and the next patch. An undeclared range selects no version at all:
+/// the version is refused as outside its pair's tested ranges when the pair
+/// has some (`pair_tested`), and for the missing range otherwise.
+fn boundary_versions(
+    range: &VersionRange,
+    pair_tested: bool,
+) -> Vec<(&'static str, String, Option<&'static str>)> {
     const OUTSIDE: Option<&str> = Some("version_outside_range");
     let VersionRange::Tested { min, max } = range else {
-        return vec![("any", "1.0.0".to_string(), Some("no_tested_version_range"))];
+        let refusal = if pair_tested {
+            OUTSIDE
+        } else {
+            Some("no_tested_version_range")
+        };
+        return vec![("any", "1.0.0".to_string(), refusal)];
     };
     let mut below = min.clone();
     if below.patch > 0 {
@@ -347,11 +357,22 @@ fn boundary_versions(range: &VersionRange) -> Vec<(&'static str, String, Option<
     cells
 }
 
+/// `<software>__<backend>.json` for a pair's classification (its first
+/// entry), and `<software>__<backend>__<min>[-<max>].json` for each further
+/// tested range of the pair.
 fn golden_path(entry: &RecoveryCapability) -> PathBuf {
+    let classification = registry()
+        .classification(entry.key.software, entry.key.backend)
+        .is_ok_and(|first| std::ptr::eq(first, entry));
+    let range = match (&entry.key.versions, classification) {
+        (VersionRange::Tested { min, max }, false) if min == max => format!("__{min}"),
+        (VersionRange::Tested { min, max }, false) => format!("__{min}-{max}"),
+        _ => String::new(),
+    };
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/golden/resume_argv")
         .join(format!(
-            "{}__{}.json",
+            "{}__{}{range}.json",
             entry.key.software.cli_arg(),
             entry.key.backend
         ))
@@ -393,7 +414,12 @@ fn test_session_supervision_resume_argv_golden_matrix() {
         }
 
         let mut boundaries = serde_json::Map::new();
-        for (name, version, expected_refusal) in boundary_versions(&entry.key.versions) {
+        let pair_tested = registry()
+            .entries_of(entry.key.software, entry.key.backend)
+            .iter()
+            .any(|entry| matches!(entry.key.versions, VersionRange::Tested { .. }));
+        for (name, version, expected_refusal) in boundary_versions(&entry.key.versions, pair_tested)
+        {
             let probe = ProbeOutcome::Succeeded {
                 version_output: format!("{} {version}", recipe.program),
                 executable_digest: DIGEST.to_string(),

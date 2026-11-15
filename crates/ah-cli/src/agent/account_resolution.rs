@@ -42,7 +42,9 @@ pub enum ResolvedCredentials {
 /// Configuration for account resolution
 #[derive(Debug, Clone)]
 pub struct AccountResolutionConfig {
-    /// Explicit account name from CLI flag (highest priority)
+    /// Explicit account from the CLI flag (highest priority): a bare name or
+    /// alias, or an `<agent>:<name>` label ([`LaunchAccount::lookup_key`]),
+    /// which matches only that agent's account.
     pub explicit_account: Option<String>,
     /// Agent type to resolve for
     pub agent: AgentSoftware,
@@ -272,11 +274,24 @@ async fn resolve_account_noting(
             account_name, agent
         );
 
-        // First try exact match by (name, agent); then by alias or name across
-        // all agents (the account implies the agent type).
-        let found = match registry.find_account_by_name_and_agent(account_name, agent).await {
-            Some(account) => Some(account),
-            None => registry.find_account(account_name).await,
+        // An `<agent>:<name>` label (what `ah accounts list` prints) names
+        // exactly one account: that agent's, by name or alias, and nothing
+        // else, so a stale or mistyped label never lands on a same-named
+        // account of another agent. A bare name first tries an exact match by
+        // (name, agent); then by alias or name across all agents (the
+        // account implies the agent type).
+        let label = LaunchAccount::parse(account_name).ok().filter(|label| label.agent.is_some());
+        let found = match label {
+            Some(LaunchAccount {
+                agent: Some(label_agent),
+                name,
+            }) => registry.all_accounts().await.into_iter().find(|account| {
+                account.agent == label_agent && (account.name == name || account.has_alias(&name))
+            }),
+            _ => match registry.find_account_by_name_and_agent(account_name, agent).await {
+                Some(account) => Some(account),
+                None => registry.find_account(account_name).await,
+            },
         };
         if let Some(account) = found {
             // A held login is never used for a local launch, and never
@@ -318,7 +333,48 @@ async fn resolve_account_noting(
             return Ok(ResolvedCredentials::Account(Box::new(account)));
         }
 
-        // Account not found - this is an error for explicit specification
+        // Account not found - this is an error for explicit specification.
+        // When the name belongs to another agent's account and the launch's
+        // agent is fixed (a label, or a launcher's narrowed bare name), say
+        // so: "not found" alone reads as a typo, and the operator's account
+        // exists.
+        if let Ok(LaunchAccount {
+            agent: Some(launched),
+            name,
+        }) = LaunchAccount::parse(account_name)
+        {
+            let other = registry
+                .all_accounts()
+                .await
+                .into_iter()
+                .find(|other| {
+                    other.agent != launched && (other.name == name || other.has_alias(&name))
+                })
+                .map(|other| other.agent);
+            if let Some(other) = other {
+                anyhow::bail!(
+                    "Account '{account_name}' not found. --account {name:?} names a {other} \
+                     account, and this launch needs a {launched} account: {launched} cannot \
+                     use another agent's credential, and the launch does not start {other} \
+                     instead. Pass one of {launched}'s accounts (`ah accounts list` shows \
+                     them), or launch {other}.{held}",
+                    held = if ah_credentials::held::account_agents_serving(launched)
+                        .contains(&other)
+                    {
+                        format!(
+                            " A held {other} login serves {launched} only through a remote \
+                             LLM proxy, never in a local launch.",
+                            other = other.cli_arg(),
+                            launched = launched.cli_arg(),
+                        )
+                    } else {
+                        String::new()
+                    },
+                    other = other.cli_arg(),
+                    launched = launched.cli_arg(),
+                );
+            }
+        }
         anyhow::bail!(
             "Account '{}' not found. Run 'ah credentials list' to see available accounts.",
             account_name
@@ -1153,6 +1209,107 @@ pub fn effective_agent_for_account(
     }
 }
 
+/// What a launch's `--account` names, from either form an operator has in
+/// hand: the bare name, or the `<agent>:<name>` label `ah accounts list`
+/// prints (`specs/CLI/direct-launchers.md`, `--account`).
+///
+/// Everything downstream (the local registry lookup, a remote proxy's
+/// capture-session request, a placed session's credential projection) takes
+/// the bare name, and the remote proxy refuses a `:` in it, so the label is
+/// reduced here, once, before any of them runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchAccount {
+    /// The agent the label names, when it names one.
+    pub agent: Option<AgentSoftware>,
+    /// The bare account name (or alias).
+    pub name: String,
+}
+
+impl LaunchAccount {
+    /// Parse `--account <given>`. Every refusal says what was wrong and
+    /// which forms are accepted, and happens before the launch has any side
+    /// effect. The parsing is the shared account
+    /// [`Selector`](ah_credentials::vault_account::Selector), so `--account`
+    /// accepts the spellings `ah accounts show` and `ah credentials` accept.
+    pub fn parse(given: &str) -> Result<Self> {
+        use ah_credentials::vault_account::Selector;
+
+        const FORMS: &str = "pass the account as `ah accounts list` prints it \
+                             (`<agent>:<name>`) or as its bare name";
+        let selector = Selector::parse(given).map_err(|error| {
+            anyhow::anyhow!("--account {given:?} names no account: {error}; {FORMS}")
+        })?;
+        if selector.is_credential() {
+            anyhow::bail!(
+                "--account {given:?} names one credential of an account, and a launch takes a \
+                 whole account; {FORMS}"
+            );
+        }
+        Ok(Self {
+            agent: selector.agent,
+            name: selector.account,
+        })
+    }
+
+    /// Refuse a label of another agent's account for a launch whose agent is
+    /// fixed (`launched`: a per-agent launcher's own agent, the bridged agent
+    /// of `--agent acp`, or the agent a remote proxy or a server is asked to
+    /// run), naming both agents, rather than launching on an account of the
+    /// same name that belongs to some other agent. A label names exactly one
+    /// account, so it must be the launched agent's. A held Codex or grok
+    /// login also serves OpenCode and Goose (decisions Q39, Q57), but by its
+    /// bare name, which a proxy host resolves among the logins that serve the
+    /// agent; the refusal says so. A `--agent acp` launch whose bridged agent
+    /// is not known yet (`launched` is [`AgentSoftware::Acp`]) is not checked
+    /// here; the label's agent still narrows its lookup.
+    pub fn for_agent(self, given: &str, launched: AgentSoftware) -> Result<Self> {
+        let foreign =
+            self.agent.filter(|agent| launched != AgentSoftware::Acp && *agent != launched);
+        if let Some(agent) = foreign {
+            let family = ah_credentials::held::account_agents_serving(launched).contains(&agent);
+            let hint = if family {
+                format!(
+                    "; a held {agent} login serves {launched} only through a remote LLM proxy, \
+                     whose host resolves a bare --account name among the logins that serve \
+                     {launched}, {launched}'s own accounts first",
+                    agent = agent.cli_arg(),
+                    launched = launched.cli_arg(),
+                )
+            } else {
+                format!(
+                    "; pass one of {launched}'s accounts (`ah accounts list` shows them), or \
+                     launch {agent}",
+                    agent = agent.cli_arg(),
+                    launched = launched.cli_arg(),
+                )
+            };
+            anyhow::bail!(
+                "--account {given:?} names a {agent} account, and this launch needs a \
+                 {launched} account{hint}",
+                agent = agent.cli_arg(),
+                launched = launched.cli_arg(),
+            );
+        }
+        Ok(self)
+    }
+
+    /// The label form when the account names an agent, else the bare name:
+    /// what [`resolve_account`] takes as an explicit account, so the label's
+    /// agent narrows the lookup ([`AccountResolutionConfig::explicit_account`]).
+    pub fn lookup_key(&self) -> String {
+        match self.agent {
+            Some(agent) => format!("{}:{}", agent.cli_arg(), self.name),
+            None => self.name.clone(),
+        }
+    }
+}
+
+/// The bare account name `--account <given>` names for a launch of
+/// `launched` ([`LaunchAccount::parse`], [`LaunchAccount::for_agent`]).
+pub fn launch_account_name(given: &str, launched: AgentSoftware) -> Result<String> {
+    Ok(LaunchAccount::parse(given)?.for_agent(given, launched)?.name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1219,6 +1376,56 @@ mod tests {
                 panic!("Expected Account, got EnvironmentFallback");
             }
         }
+    }
+
+    /// An `<agent>:<name>` label names exactly that agent's account: it wins
+    /// over a same-named account of the launched agent, and a label no
+    /// account of its agent carries is not found, rather than falling back to
+    /// a same-named account of another agent as a bare name does.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn an_explicit_account_label_names_only_its_agents_account() {
+        let temp_dir = TempDir::new().unwrap();
+        let config = make_test_config(&temp_dir);
+        let registry = AccountRegistry::new(config.clone());
+        registry.load().await.ok();
+        for agent in [AgentSoftware::Codex, AgentSoftware::Claude] {
+            let account = make_account("work", agent, AccountStatus::Active);
+            registry.add_account(account).await.unwrap();
+        }
+        registry.save().await.unwrap();
+        let resolve = |explicit: &str| {
+            let resolution_config = AccountResolutionConfig {
+                explicit_account: Some(explicit.to_string()),
+                agent: AgentSoftware::Codex,
+                allow_interactive: false,
+                task_account_hint: None,
+                repo_policy: None,
+                live_session_counts: Default::default(),
+                limit_snapshots: no_limit_snapshots(),
+                persisted_affinity: None,
+            };
+            let config = config.clone();
+            async move { resolve_account(&config, &resolution_config).await }
+        };
+        let agent_of = |resolved: ResolvedCredentials| match resolved {
+            ResolvedCredentials::Account(account) => (account.agent, account.name.clone()),
+            ResolvedCredentials::EnvironmentFallback => panic!("expected an account"),
+        };
+        // Vacuity guard: the bare name resolves the launched agent's account.
+        assert_eq!(
+            agent_of(resolve("work").await.unwrap()),
+            (AgentSoftware::Codex, "work".to_string())
+        );
+        assert_eq!(
+            agent_of(resolve("claude:work").await.unwrap()),
+            (AgentSoftware::Claude, "work".to_string())
+        );
+        let missing = resolve("gemini:work").await.unwrap_err();
+        assert!(
+            format!("{missing:#}").contains("'gemini:work' not found"),
+            "{missing:#}"
+        );
     }
 
     /// Verifies an explicit `--account` request never degrades into ambient
@@ -2132,5 +2339,79 @@ mod tests {
 
         let effective = effective_agent_for_account(AgentSoftware::Codex, &resolved);
         assert_eq!(effective, AgentSoftware::Codex);
+    }
+    /// `--account` takes the `<agent>:<name>` label `ah accounts list` prints,
+    /// for every agent, as its bare name; and the bare name as itself.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_label_accounts_list_prints_names_the_account_for_every_agent() {
+        for agent in AgentSoftware::all() {
+            let label = format!("{}:agy-20261020173213", agent.cli_arg());
+            assert_eq!(
+                launch_account_name(&label, *agent).unwrap(),
+                "agy-20261020173213",
+                "{label}"
+            );
+        }
+        assert_eq!(
+            launch_account_name("work-account", AgentSoftware::Claude).unwrap(),
+            "work-account"
+        );
+    }
+
+    /// A refused `--account` says why and names the accepted forms: another
+    /// agent's label names both agents; a credential selector and a name the
+    /// account rules refuse name the label form.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_refused_account_label_says_why() {
+        let other = launch_account_name("codex:work", AgentSoftware::Claude)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            other.contains("names a codex account") && other.contains("needs a claude account"),
+            "{other}"
+        );
+        // A held Codex or grok login serves OpenCode and Goose (decisions Q39,
+        // Q57) by its bare name; its label names the Codex or grok account,
+        // so it is refused with that advice, and other agents' labels with
+        // the general one.
+        for launched in [AgentSoftware::Opencode, AgentSoftware::Goose] {
+            for family in ["codex", "grok"] {
+                let error = launch_account_name(&format!("{family}:work"), launched)
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains("only through a remote LLM proxy"), "{error}");
+            }
+            let error = launch_account_name("claude:work", launched).unwrap_err().to_string();
+            assert!(error.contains("launch claude"), "{error}");
+        }
+        for (given, why) in [
+            ("claude:work/key-1", "one credential"),
+            ("nope:work", "alphanumeric"),
+            ("", "needs an account name"),
+        ] {
+            let error = launch_account_name(given, AgentSoftware::Claude).unwrap_err().to_string();
+            assert!(
+                error.contains(why) && error.contains("`<agent>:<name>`"),
+                "{given:?}: {error}"
+            );
+        }
+        // The label's agent is kept for a launch whose agent follows its
+        // account (`ah agent start`).
+        assert_eq!(
+            LaunchAccount::parse("codex:work").unwrap(),
+            LaunchAccount {
+                agent: Some(AgentSoftware::Codex),
+                name: "work".to_string(),
+            }
+        );
+        assert_eq!(LaunchAccount::parse("work").unwrap().agent, None);
+        // A `--agent acp` launch whose bridged agent is unknown is not
+        // refused here; the label's agent still narrows its lookup.
+        assert_eq!(
+            launch_account_name("gemini:work", AgentSoftware::Acp).unwrap(),
+            "work"
+        );
     }
 }

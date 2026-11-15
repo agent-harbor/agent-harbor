@@ -2065,3 +2065,209 @@ async fn a_row_without_a_launcher_refuses_everyone_with_a_user() {
     .await;
     assert_eq!(r, (json!(0), json!(2)));
 }
+
+/// LRC-AREQ1, a direct session (`PUT /api/v1/sessions/{id}/direct`): its
+/// launcher on record is the user its registration was authenticated as, so
+/// the hub takes the records of that user's devices. The local daemon
+/// registers every launch, usually before the proxy posts the first record,
+/// and a direct session has no task, so without this every record of a
+/// device token issued by a user was refused as "not the launcher's".
+///
+/// Alice's daemon registers the session from her device. A binding Bob's
+/// device made before the registration is replaced by her first record, and
+/// Bob's later record, and his registering the same id again, change
+/// nothing: his record is refused and never reaches a stream. Her stream,
+/// opened once her records are bound, carries her later ones live, and a
+/// stream opened afterwards carries them all from the backlog. Like a task's
+/// launcher, Alice is the launcher on all of her devices.
+#[tokio::test]
+async fn usage_for_a_direct_session_is_taken_from_the_device_that_registered_it() {
+    let mut log =
+        TestLog::new("usage_for_a_direct_session_is_taken_from_the_device_that_registered_it");
+    let fx = Fixture::start().await;
+    let (status, body) = fx
+        .send(
+            reqwest::Method::POST,
+            "/service-tokens",
+            Some(&format!("ApiKey {}", fx.owner_key)),
+            Some(json!({"name": "proxy-usage", "scopes": ["llm-usage:write"]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "mint service token: {body}");
+    let service = serde_json::from_str::<Value>(&body).expect("token JSON")["token"]
+        .as_str()
+        .expect("token")
+        .to_string();
+    let token_of = |issued: Value| issued["token"].as_str().expect("token").to_string();
+    let alice_device = device_id();
+    let alice_token = token_of(fx.issue_device_token(&fx.alice_key, &alice_device).await);
+    let alice_laptop = device_id();
+    // Alice's second device.
+    let alice_laptop_token = token_of(fx.issue_device_token(&fx.alice_key, &alice_laptop).await);
+    let bob_device = device_id();
+    let bob_token = token_of(fx.issue_device_token(&fx.bob_key, &bob_device).await);
+    let session = format!("ses-direct-usage-{}", uuid::Uuid::new_v4().simple());
+    let post = |items: Vec<Value>| {
+        let (fx, service) = (&fx, &service);
+        async move {
+            let (status, body) = fx
+                .send(
+                    reqwest::Method::POST,
+                    "/usage",
+                    Some(&format!("Bearer {service}")),
+                    Some(json!({"items": items})),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let answer: Value = serde_json::from_str(&body).expect("json");
+            (answer["accepted"].clone(), answer["refused"].clone())
+        }
+    };
+    let open_events = || {
+        let fx = &fx;
+        let url = format!("{}/api/v1/sessions/{session}/events", fx.harness.rest_url);
+        async move {
+            let response = fx
+                .client
+                .get(url)
+                .header("authorization", format!("ApiKey {}", fx.alice_key))
+                .send()
+                .await
+                .expect("events request");
+            assert_eq!(response.status(), StatusCode::OK, "Alice's stream");
+            response.bytes_stream()
+        }
+    };
+
+    // Before the registration Bob's device binds the id (no row yet).
+    let bound = post(vec![usage_item(
+        &session,
+        &bob_device,
+        &bob_token,
+        Some("req_bob_early"),
+    )])
+    .await;
+    log.line(format!("bob before the registration: {bound:?}"));
+    assert_eq!(bound, (json!(1), json!(0)), "a session with no row binds");
+
+    // Alice's daemon registers the session from her device.
+    let response = fx
+        .client
+        .put(format!(
+            "{}/api/v1/sessions/{session}/direct",
+            fx.harness.rest_url
+        ))
+        .header("authorization", format!("ApiKey {}", fx.alice_key))
+        .header(
+            ah_rest_api_contract::DIRECT_SESSION_ORIGIN_HEADER,
+            &alice_device,
+        )
+        .json(&json!({"status": "running", "agent": "claude-code"}))
+        .send()
+        .await
+        .expect("register the direct session");
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    log.line(format!("registration: {status} {body}"));
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    let answer = post(vec![
+        usage_item(&session, &alice_device, &alice_token, None),
+        usage_item(&session, &alice_device, &alice_token, Some("req_alice_1")),
+    ])
+    .await;
+    log.line(format!("alice's device: {answer:?}"));
+    assert_eq!(answer, (json!(2), json!(0)), "the origin device's records");
+    // A stream follows a session's usage once a proxy bound it to the
+    // stream's owner (before that it ends with the session's history, and
+    // the device's feed reconnects): Alice's, opened now, follows hers.
+    let live_stream = open_events().await;
+
+    // Bob registers the same id from the same device label: a
+    // re-registration, which never changes the launcher.
+    let response = fx
+        .client
+        .put(format!(
+            "{}/api/v1/sessions/{session}/direct",
+            fx.harness.rest_url
+        ))
+        .header("authorization", format!("ApiKey {}", fx.bob_key))
+        .header(
+            ah_rest_api_contract::DIRECT_SESSION_ORIGIN_HEADER,
+            &alice_device,
+        )
+        .json(&json!({"status": "running", "agent": "claude-code"}))
+        .send()
+        .await
+        .expect("re-register the direct session");
+    log.line(format!("bob's re-registration: {}", response.status()));
+    assert_eq!(response.status(), StatusCode::OK, "a re-registration");
+    let answer = post(vec![usage_item(
+        &session,
+        &bob_device,
+        &bob_token,
+        Some("req_bob"),
+    )])
+    .await;
+    log.line(format!("bob's device: {answer:?}"));
+    assert_eq!(answer, (json!(0), json!(1)), "another user's device");
+    let answer = post(vec![usage_item(
+        &session,
+        &alice_laptop,
+        &alice_laptop_token,
+        Some("req_alice_laptop"),
+    )])
+    .await;
+    log.line(format!("alice's other device: {answer:?}"));
+    assert_eq!(answer, (json!(1), json!(0)), "the launcher's other device");
+    let answer = post(vec![usage_item(
+        &session,
+        &alice_device,
+        &alice_token,
+        Some("req_alice_2"),
+    )])
+    .await;
+    assert_eq!(
+        answer,
+        (json!(1), json!(0)),
+        "the origin device's next record"
+    );
+
+    let ids = ["req_alice_1", "req_alice_laptop", "req_alice_2"];
+    let live = read_records(live_stream, &ids).await;
+    log.line(format!("live stream: {live:?}"));
+    let live = live.expect("the stream opened after the binding carries the later records live");
+    let late = read_records(open_events().await, &ids).await;
+    log.line(format!("late stream: {late:?}"));
+    let late = late.expect("a stream opened later carries them from the backlog");
+    for text in [&live, &late] {
+        assert!(
+            !text.contains("req_bob"),
+            "never another user's records, the replaced binding's included: {text}"
+        );
+    }
+}
+
+/// What `stream` carried up to the last of `ids`, within 10 s; `Err` with
+/// what it carried when it ended or the time ran out first.
+async fn read_records<B: AsRef<[u8]>>(
+    stream: impl futures::Stream<Item = reqwest::Result<B>>,
+    ids: &[&str],
+) -> Result<String, String> {
+    use futures::StreamExt as _;
+    let mut stream = std::pin::pin!(stream);
+    let mut text = String::new();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !ids.iter().all(|id| text.contains(id)) {
+        match tokio::time::timeout_at(deadline, stream.next()).await {
+            Ok(Some(Ok(chunk))) => text.push_str(&String::from_utf8_lossy(chunk.as_ref())),
+            other => {
+                let ended = other.map(|next| next.map(|chunk| chunk.map(|_| ())));
+                return Err(format!(
+                    "the stream ended without {ids:?}: {ended:?}; got {text}"
+                ));
+            }
+        }
+    }
+    Ok(text)
+}

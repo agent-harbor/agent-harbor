@@ -48,6 +48,22 @@
   enums above are the source. =grep -rn "daemon stop\|server stop" specs docs=
   finds only these two places.
 
+* Also observed (2026-11-14): a planned spec promises it
+
+  =specs/Local-State-Messages.md= (Draft, DBISO-M2/M3/M6) makes =ah daemon
+  stop= part of normative message wording: the "Reset deferred" notice's
+  second line ends "=ah daemon stop= also stops a daemon of an earlier build
+  on these endpoints", and the =ah health= Local state section lists it among
+  the suggested actions. =specs/CLI/server.md= and =specs/CLI/README.md= still
+  specify no stop command, and the built =ah= (=agents= at the commit that
+  adds this section) answers =ah daemon stop= with "unrecognized subcommand
+  'stop'". The test suites stop their private daemons by the pid in their own
+  pid file for the same reason (=tests/e2e-tests/launcher-commands/src/private_daemon.rs=,
+  =crates/ah-cli/tests/common/private_daemon.rs=); the launcher suite's
+  earlier =ah daemon stop= calls were refused and its daemons leaked. Either
+  =specs/CLI/server.md= specifies the command before DBISO-M2 ships those
+  messages, or the messages name SIGTERM to the reported pid.
+
 * Suggested direction
 
   Either correct both documents to describe SIGTERM to the reported PID, or

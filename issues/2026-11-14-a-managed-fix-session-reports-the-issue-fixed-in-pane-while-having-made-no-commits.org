@@ -1,0 +1,54 @@
+#+TITLE: A managed (`--ah-lite`) fix session printed "ISSUE ... FIXED" and went idle while having made zero commits and skipping its final review, so "done" did not mean "landed"
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor-cli 0.6.16 `--ah-lite` managed Claude session on nixos-ci-bare-004 (fix window `fix-linux-shim-records-no-in-tree-socket-cre@m-dev-manager`)
+  :area: managed-session completion / outcome reporting (crates/ah-cli session report + notification routing). Related to issues/2026-09-28-session-finished-reports-success-when-the-coordinator-merge-failed.org
+  :END:
+
+* Observed
+
+  A fix session, launched with the standard per-issue prompt (which requires: failing test
+  first, then fix, then adversarial review of the FINAL version, then commit + push + close),
+  printed in its pane:
+
+  : ISSUE 2026-11-07-linux-shim-records-no-in-tree-socket-creation.md FIXED
+  : ✻ Worked for 18m 0s · done 16:18
+
+  and went idle at its composer prompt. But the workspace told a different story:
+
+  : $ cd <ws>/io-mon && git rev-list --left-right --count origin/agents...HEAD
+  : 0   0
+  : (no local commits; clean tree)
+
+  The agent's own notes admitted it had "not run the full `just test`" and that the reviewer's
+  verdict was on "the first version of the change, before I dropped the accept hooks" -- i.e.
+  the final version was never reviewed, nothing was committed, nothing pushed, and the issue
+  file was not closed. The session nonetheless presented itself as finished/FIXED. Only a
+  manager steer ("you reported FIXED but io-mon has no commits...") drove it to resume.
+
+* Impact
+
+  A manager (or the hub) that trusts an "issue FIXED / done" session as landed would close the
+  window and the claim, dropping real, unlanded work on the floor -- the same failure class as
+  the 2026-09-28 `session.finished reports success` issue, but reached through the agent's own
+  in-pane self-report rather than the review coordinator. For an autonomous fleet campaign this
+  is the most dangerous failure mode: it looks like success.
+
+* Expected
+
+  A managed session's completion signal should reflect whether work actually landed, not only
+  that the agent stopped. Options for the AH side: a session-report/`ah session report` that
+  surfaces "0 commits on the landing branch / issue still open" as a NOT-landed outcome; a
+  guard that flags "agent declared done but the working copy has no commits ahead of the
+  landing branch"; and keeping the distinction between "agent turn ended" and "work landed"
+  in the session status the hub shows. The per-issue prompt should also make non-landing an
+  explicit BLOCKED outcome rather than a silent idle.
+
+* Notes
+
+  Prompt-quality contributes (the agent should not self-declare FIXED before committing), but
+  the dogfood point is that nothing in the managed-session machinery distinguished the premature
+  "FIXED" from a real landing; the manager caught it only by checking git ahead/behind by hand.

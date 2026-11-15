@@ -937,10 +937,17 @@ pub enum InjectionError {
         account: String,
     },
     /// The stored payload has no credential the proxy can present.
-    #[error("the proxy host's account {account:?} has no credential the proxy can present")]
+    #[error(
+        "the proxy host's account {account:?} has no credential the proxy can present{}",
+        unsupported_detail(.held.as_deref())
+    )]
     UnsupportedCredential {
         /// The account name.
         account: String,
+        /// What the account holds that is not served, when it is known: the
+        /// credential's kind, never a value (OpenCode's member ids,
+        /// [`ah_credentials::provider_headers::describe_unserved_opencode_credential`]).
+        held: Option<String>,
     },
     /// The remote proxy routes none of the provider's hosts for the agent.
     #[error("the remote proxy routes no {provider} host for account {account:?}")]
@@ -1882,6 +1889,7 @@ impl RegistryCredentialSource {
                 );
                 return Err(InjectionError::UnsupportedCredential {
                     account: account.name,
+                    held: None,
                 });
             }
             None => {}
@@ -1958,6 +1966,7 @@ impl RegistryCredentialSource {
         let CursorCredential::ApiKey(api_key) = cursor else {
             return Err(InjectionError::UnsupportedCredential {
                 account: account.name,
+                held: None,
             });
         };
         let Some(exchanges) = &self.cursor else {
@@ -2186,6 +2195,7 @@ fn endpoint_key_credential(
     use ah_credentials::provider_headers::CredentialInfo;
     let unsupported = || InjectionError::UnsupportedCredential {
         account: account.name.clone(),
+        held: None,
     };
     let (provider, key, host, placeholder) = match account.agent {
         AgentSoftware::Goose => {
@@ -2266,13 +2276,22 @@ fn credential_from_payload(
     {
         return Err(InjectionError::UnsupportedCredential {
             account: account.name.clone(),
+            held: None,
         });
     }
-    let (provider, credential) = credential_info_from_stored(account.agent, payload).ok_or(
-        InjectionError::UnsupportedCredential {
+    let Some((provider, credential)) = credential_info_from_stored(account.agent, payload) else {
+        // Say what the account holds (a kind, never a value), so the refusal
+        // is not only the code: an OpenCode coding-plan key is the common one.
+        let held = (account.agent == AgentSoftware::Opencode)
+            .then(|| {
+                ah_credentials::provider_headers::describe_unserved_opencode_credential(payload)
+            })
+            .flatten();
+        return Err(InjectionError::UnsupportedCredential {
             account: account.name.clone(),
-        },
-    )?;
+            held,
+        });
+    };
     let audience = CredentialAudience::of_stored(account.agent, provider, payload);
     let mut upstream = UpstreamCredential::for_audience(
         account.name.clone(),
@@ -2648,6 +2667,11 @@ pub(crate) struct RemoteAccounts {
     /// (`super::usage_feed`, LRC-AREQ1): the server, when the proxy verifies
     /// tokens with one. Set once; unset, no record is emitted.
     pub(crate) usage: std::sync::OnceLock<Arc<dyn super::usage_feed::UsageSink>>,
+    /// The holder of the latest request bodies of each capture session, for
+    /// the on-demand context breakdown (`crate::context_breakdown`,
+    /// LRC-AREQ4). Set once, when the proxy answers the hub's asks; unset, no
+    /// body is kept.
+    pub(crate) context: std::sync::OnceLock<Arc<crate::context_breakdown::ContextHolder>>,
 }
 
 impl RemoteAccounts {
@@ -3850,6 +3874,11 @@ impl UpstreamRequestHooks for ConnectionInjection {
     fn observe_agent_request(&self, _origin_host: &str, headers: &[(String, String)], body: &[u8]) {
         self.observe_switch_adoption(headers, body);
         self.observe_conversation(headers);
+        // LRC-AREQ4: the request in flight is kept aside, in memory only,
+        // until its usage completes.
+        if let Some(holder) = self.accounts.context.get() {
+            holder.hold_in_flight(self.session.id(), body);
+        }
     }
 
     /// Decision Q42: a request outside its host's allowlist
@@ -4073,9 +4102,11 @@ impl UpstreamRequestHooks for ConnectionInjection {
         response_body: &[u8],
         detour: Option<&str>,
     ) {
-        let Some(sink) = self.accounts.usage.get() else {
+        let sink = self.accounts.usage.get();
+        let holder = self.accounts.context.get();
+        if sink.is_none() && holder.is_none() {
             return;
-        };
+        }
         let record = self.session.record();
         let account = self.attempt_credential(detour).account_name().to_string();
         let call = crate::mitm::llm_api_call_data_with(capture, request_body, response_body, None);
@@ -4095,10 +4126,33 @@ impl UpstreamRequestHooks for ConnectionInjection {
                 started_at_ns: call.request_started_at_ns,
                 completed_at_ns: call.received_at_ns,
                 first_usage_at_ns: call.usage_facts.first_usage_at_ns,
+                context_window_tokens: crate::mitm::effective_window_of(
+                    capture,
+                    &String::from_utf8_lossy(&call.model),
+                ),
             },
             ah_llm_usage::UsageSource::RemoteProxy,
         );
-        sink.emit(super::usage_feed::usage_item(&record, Some(event)));
+        // LRC-AREQ4: a `main` request that completed with usage is the one a
+        // context breakdown describes; its body stays in this process's memory.
+        if let Some(holder) = holder {
+            let user_agent = capture
+                .usage_headers
+                .request
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+                .map_or("", |(_, value)| value.as_str());
+            holder.hold_completed(&crate::context_breakdown::HoldCompleted {
+                session: &record.capture_session_id,
+                record: &event,
+                body: request_body,
+                path: &capture.path,
+                user_agent,
+            });
+        }
+        if let Some(sink) = sink {
+            sink.emit(super::usage_feed::usage_item(&record, Some(event)));
+        }
     }
 }
 
@@ -4187,6 +4241,22 @@ fn usage_limit_body_with_reset(body: &[u8], reset_secs: u64, delay_secs: u64) ->
         }
     }
     serde_json::to_vec(&document).ok()
+}
+
+/// What the refusal of an account the proxy cannot present adds to its
+/// message: the kind of credential it holds, what the proxy serves for the
+/// agent, and what the operator can do instead.
+fn unsupported_detail(held: Option<&str>) -> String {
+    match held {
+        Some(held) => format!(
+            ": it holds {held}, which the proxy does not present. For OpenCode the proxy serves \
+             OpenCode Zen and Go keys, OpenAI, Anthropic and Google API keys, a GitHub Copilot \
+             login, and held ChatGPT and SuperGrok logins. Launch this account on this device \
+             instead (list opencode in llm-proxy.direct-agents), or add a served key as an \
+             OpenCode account"
+        ),
+        None => String::new(),
+    }
 }
 
 #[cfg(test)]
@@ -4979,6 +5049,7 @@ mod tests {
             coordinator: SwitchCoordinator::default(),
             traffic: Default::default(),
             usage: std::sync::OnceLock::new(),
+            context: std::sync::OnceLock::new(),
         });
         let credential = |name: &str, account_id: &str| {
             let mut credential = UpstreamCredential::new(
@@ -5097,7 +5168,10 @@ mod tests {
                 403,
             ),
             (
-                InjectionError::UnsupportedCredential { account: account() },
+                InjectionError::UnsupportedCredential {
+                    account: account(),
+                    held: None,
+                },
                 403,
             ),
             (
@@ -5388,6 +5462,7 @@ mod tests {
             coordinator: super::super::switch_coordinator::SwitchCoordinator::default(),
             traffic: Default::default(),
             usage: std::sync::OnceLock::new(),
+            context: std::sync::OnceLock::new(),
         };
         (session, accounts)
     }

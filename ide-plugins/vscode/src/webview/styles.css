@@ -363,6 +363,21 @@ button {
   font-size: 11px;
 }
 
+/* A stopped or interrupted task: its own state, never the failure colour. */
+.ah-task-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.ah-task-resumable {
+  color: var(--vscode-textLink-foreground);
+}
+
+.ah-task-resume {
+  font-size: 11px;
+}
+
 .ah-focused {
   display: flex;
   align-items: flex-start;

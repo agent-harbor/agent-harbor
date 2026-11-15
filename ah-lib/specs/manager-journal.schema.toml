@@ -1,0 +1,86 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: Apache-2.0
+#
+# Structure of one Manager Journal entry file,
+# `<manager-journal-dir>/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-<slug>.org`,
+# evaluated by the oq engine (https://github.com/agent-harbor/oq,
+# docs/contract.md "Declarative schemas"). The normative description is
+# specs/Manager-Agent.md "Three-Part Manager Context" (Group 3) and FM-AREQ26
+# "Manager Journal authoring rules". `ah lint` loads this file through
+# ah-lib-loader (`ah_domain_types::manager_journal::validate_journal_entry`),
+# so an `--ah-lib-overlay` copy of `specs/manager-journal.schema.toml` replaces
+# it without recompiling Agent Harbor.
+#
+# An entry is one top-level heading with a `:PROPERTIES:` drawer:
+#   :SCOPE:    fleet | campaign | repo                  (required)
+#   :CAMPAIGN: <plan-slug>         (required when :SCOPE: is campaign)
+#   :REPOS:    <repo-list>         (required when :SCOPE: is repo)
+#   :REFS:     <artifact-coordinates>, comma-separated (required, non-empty)
+# followed by a 2-6 line pointer-rich body. Property keys are case-insensitive
+# (oq lowercases drawer keys).
+version = 1
+
+[[rules]]
+id = "manager-journal-entry.heading"
+select = '{count: (.children | length), line: (.children[1].line // .children[0].children[0].line // 1), ok: ((.children | length) == 1 and (.children[0].children | length) == 0)}'
+assert = ".ok"
+message = "Manager Journal entry must be exactly one top-level heading without subheadings"
+line = ".line"
+
+[[rules]]
+id = "manager-journal-entry.drawer"
+select = ".children[]"
+assert = ".drawer_line != null and .drawer_closed and (.drawer_stray_lines | length) == 0 and (.property_order | length) == (.property_order | unique | length)"
+message = "Manager Journal entry requires one closed :PROPERTIES: drawer of unique :KEY: value lines"
+line = ".drawer_line // .line"
+
+[[rules]]
+id = "manager-journal-entry.properties"
+select = '.children[] | .property_lines as $lines | .properties | keys[] as $key | {key: $key, line: $lines[$key]}'
+assert = '.key | IN("scope", "campaign", "repos", "refs")'
+message = "Unknown Manager Journal property"
+message_query = '''"Unknown Manager Journal property :" + (.key | ascii_upcase) + ": (allowed: :SCOPE:, :CAMPAIGN:, :REPOS:, :REFS:)"'''
+line = ".line"
+
+[[rules]]
+id = "manager-journal-entry.scope"
+select = ".children[]"
+assert = '.properties.scope | IN("fleet", "campaign", "repo")'
+message = "Manager Journal :SCOPE: must be fleet, campaign, or repo"
+line = ".property_lines.scope // .line"
+
+[[rules]]
+# The plan slug names one milestones plan, so it is a single token.
+id = "manager-journal-entry.campaign"
+select = '.children[] | select(.properties.scope == "campaign")'
+assert = '(.properties.campaign // "") | test("^\\S+$")'
+message = ":SCOPE: campaign requires a :CAMPAIGN: plan slug"
+line = ".property_lines.campaign // .line"
+
+[[rules]]
+# Repository names never contain spaces or commas; either separates them.
+id = "manager-journal-entry.repos"
+select = '.children[] | select(.properties.scope == "repo")'
+assert = '(.properties.repos // "") | test("\\S")'
+message = ":SCOPE: repo requires a non-empty :REPOS: list"
+line = ".property_lines.repos // .line"
+
+[[rules]]
+# A coordinate may contain spaces (`milestones/<Plan>.milestones.org (<ID>)`),
+# so coordinates are separated by commas and every one must be non-empty.
+id = "manager-journal-entry.refs"
+select = ".children[]"
+assert = '(.properties.refs // "") as $refs | ($refs | test("\\S")) and all($refs | split(",")[]; test("\\S"))'
+message = "Manager Journal :REFS: must be a non-empty, comma-separated list of artifact coordinates"
+line = ".property_lines.refs // .line"
+
+[[rules]]
+# FM-AREQ26: "2-6 lines of body text per entry (enforced by ah lint)". Body
+# lines are the heading's non-blank direct content lines; the drawer is not
+# body text.
+id = "manager-journal-entry.body"
+select = '.children[] | {line: .line, count: ([.content[] | select(.text | test("\\S"))] | length)}'
+assert = ".count >= 2 and .count <= 6"
+message = "Manager Journal entry body must be 2-6 lines"
+message_query = '"Manager Journal entry body must be 2-6 lines of text (found " + (.count | tostring) + ")"'
+line = ".line"

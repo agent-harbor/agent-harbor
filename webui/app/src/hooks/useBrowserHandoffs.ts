@@ -9,8 +9,12 @@
  *
  * The routes are the daemon's Notification Routing surface:
  *
- * - `GET /api/v1/notifications?recipient_role=operator&limit=100` lists the
- *   requests (the VM keeps the person-answered, still-open handoffs);
+ * - `GET /api/v1/notifications?recipient_role=operator&open=true&kind=<handoff
+ *   kinds>&limit=100` lists the open handoff requests, and the same without
+ *   `open` (`limit=20`) the recent ones with their final timings (the VM keeps
+ *   the person-answered ones). The daemon selects the kinds and the open
+ *   state before its row limit, so other notifications of the role never
+ *   crowd a handoff out of the page;
  * - `POST /api/v1/notifications/{id}/respond` sends the person's answer.
  *
  * Both are same-origin requests carrying the WebUI session cookie: the daemon
@@ -33,12 +37,15 @@ import {
 import { createAuthAwareFetch } from '../lib/auth-redirect';
 import {
   BrowserHandoffVM,
+  HANDOFF_KINDS,
   type HandoffResponseBody,
   type RoutedNotification,
 } from '~/viewmodel/browser-handoff-vm';
 
-/** The page of notifications one poll reads. */
+/** The page of open handoffs one poll reads. */
 const LIST_LIMIT = 100;
+/** The page of handoffs (open or ended) a poll reads for the recent ones. */
+const RECENT_LIMIT = 20;
 const DEFAULT_POLL_MS = 3_000;
 
 export interface UseBrowserHandoffsOptions {
@@ -72,14 +79,22 @@ async function httpError(response: Response, what: string): Promise<Error> {
 export function listOperatorNotifications(
   doFetch: typeof fetch,
 ): () => Promise<RoutedNotification[]> {
-  return async () => {
+  const kinds = HANDOFF_KINDS.join(',');
+  const page = async (query: string): Promise<RoutedNotification[]> => {
     const response = await doFetch(
-      `/api/v1/notifications?recipient_role=operator&limit=${LIST_LIMIT}`,
+      `/api/v1/notifications?recipient_role=operator&${query}&kind=${kinds}`,
       { credentials: 'same-origin', headers: { Accept: 'application/json' } },
     );
     if (!response.ok) throw await httpError(response, 'Listing the handoffs');
     const rows: unknown = await response.json();
     return Array.isArray(rows) ? (rows as RoutedNotification[]) : [];
+  };
+  return async () => {
+    const [open, recent] = await Promise.all([
+      page(`open=true&limit=${LIST_LIMIT}`),
+      page(`limit=${RECENT_LIMIT}`),
+    ]);
+    return [...open, ...recent];
   };
 }
 

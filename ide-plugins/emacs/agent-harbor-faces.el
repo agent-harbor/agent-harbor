@@ -41,6 +41,25 @@
   "Face for Agent Harbor feedback quick-action text."
   :group 'agent-harbor)
 
+(defface agent-harbor-status-failed
+  '((t :inherit error :weight bold))
+  "Face for a failed or cancelled task's status word."
+  :group 'agent-harbor)
+
+;; A stopped or interrupted session is dormant, not failed, and resumable, so
+;; it has faces of its own rather than the failure one (operator decision
+;; 2026-11-12, specs/Session-Activity-States.md § How an execution ends,
+;; decision 5).
+(defface agent-harbor-status-stopped
+  '((t :inherit shadow :weight bold))
+  "Face for a stopped (dormant, resumable) task's status word."
+  :group 'agent-harbor)
+
+(defface agent-harbor-status-interrupted
+  '((t :inherit warning :weight bold))
+  "Face for an interrupted (dormant, resumable) task's status word."
+  :group 'agent-harbor)
+
 (provide 'agent-harbor-faces)
 
 ;;; agent-harbor-faces.el ends here

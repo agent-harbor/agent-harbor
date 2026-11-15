@@ -24,8 +24,8 @@ with the milestones that implement them.
 
 | Host              | Queue, in order | Why there                                        |
 |-------------------+-----------------+--------------------------------------------------|
-| nixos-ci-bare-004 | AQ1, AQ3, AQ5   | Email chain; Linux, Mailpit tests                |
-| home-pc           | AQ2, AQ4, AQ8, AQ9 | Approval chain; Linux                            |
+| nixos-ci-bare-004 | AQ1, AQ3, AQ5, AQ9 | Email chain; Linux, Mailpit tests                |
+| home-pc           | AQ2, AQ4, AQ8   | Approval chain; Linux                            |
 | m3                | AQ6, AQ7        | Browser and desktop on a real Mac (macOS)        |
 
 Before starting a milestone, pull this file and check its =:depends_on:=
@@ -175,7 +175,7 @@ Serves APR-AREQ1, APR-AREQ2 and APR-AREQ4.
   description: With a 10-minute window, a granted step is announced in the inbox and runs only after the window; cancelling in the window stops it. With a window of 0 it runs at once and no inbox item appears, but the audit has it.
   file: crates/ah-rest-server/tests/approval_requests.rs
   status: passing 2026-11-13; just test-rust-package-focused ah-rest-server -E binary(approval_requests): 9 passed, 0 failed
-- test_name: approval_request_card_approve_edit_and_reject
+- test_name: APR-AREQ2: approval request inbox card host
   description: The real useApprovalRequests hook and ApprovalRequestCard, against an in-memory stand-in for the approval routes that applies the routes' validation, auto-mount for a pending request and show its content, evidence, expiry and category; Approve, Edit and approve (the edited text is what the server records as approved, edited) and Reject with a reason (the reason is recorded) each reach the decision route with the right body and remove the card; a granted step can only be cancelled (withdraw); requests of other tasks or sessions are not shown. The view model and card tests cover the empty edit, the missing reason, a server refusal that keeps the card and the typed text, and a double submit.
   file: webui/app/src/hooks/__tests__/useApprovalRequests.test.tsx
   status: passing 2026-11-13; node .yarn/releases/yarn-4.13.0.cjs vitest run in webui/app (useApprovalRequests.test.tsx, ApprovalRequestCard.test.tsx): 15 passed, 0 failed; in webui/shared (approval-request-vm.test.ts): 11 passed, 0 failed; mutation shown: with the view model sending a plain approval in place of the edited text, the edit-and-approve test fails; restored, it passes
@@ -328,12 +328,18 @@ Also run and passing 2026-11-13 (not named above):
 - Not built here: an approved first message does not add its recipient to a
   list of approved counterparties (a grant names its counterparties); thread
   tracking, whose record and follow-ups are AQ5; a WebUI card.
-- Found along the way, filed and not fixed here: an agent's generic
-  =POST /approval-requests= can name another session and spend that session's
-  capability grants (reproduced; see
-  =issues/2026-11-13-an-agent-can-name-another-session-in-an-approval-request-and-spend-that-sessions-capability-grants.org=).
-  The first-email route refuses it: an SDK caller's session must belong to its
-  own task.
+- Found along the way and fixed afterwards: an agent's generic
+  =POST /approval-requests= could name another session and spend that
+  session's capability grants. =raise_approval= now takes the session through
+  the rule the first-email route uses (=request_session=: the token's session
+  wins, a body session must belong to the token's task, an agent JWT with no
+  task scope cannot name one; a refusal is a 403 and is audited), tested in
+  =agent_cannot_spend_another_sessions_capability_grants=. An agent also sees
+  only its own requests (=caller_may_see=: its task's, or for an agent JWT
+  with no task scope those it raised), so it cannot read, list, withdraw or
+  drive the surface of another session's request, and an agent JWT with no
+  task scope cannot tag a request with a task (=request_task=: a 403), which
+  would make it appear in that task's list; the same test covers it.
 - A local server with REST authentication off cannot tell an agent from the
   person on the decision route (see
   =issues/2026-11-12-an-unauthenticated-local-server-cannot-tell-an-agent-from-the-person-on-the-approval-decision-route.org=),
@@ -362,12 +368,15 @@ Serves APR-AREQ3 and APR-AREQ5.
 *** Verification
 - test_name: approval_surface_refuses_typing_into_payment_fields
   description: A scripted attempt to fill a card-number, IBAN or address field on a fixture checkout page is refused and audited; navigation and other fields work.
+  file: crates/ah-rest-server/tests/approval_surfaces.rs
   status: passing 2026-11-13; crates/ah-rest-server/tests/approval_surfaces.rs (+ crates/ah-approval-surface/tests/guard_real_chromium.rs, real Chromium on a loopback fixture checkout); just test-rust-package-focused ah-approval-surface: 27 passed; ah-rest-server filter approval: 34 passed; mutation shown: with the sensitive-field refusal in GuardedSurface::type_text disabled (=if false && class.is_sensitive()=) the test fails at approval_surfaces.rs:890; restored, it passes (re-run 2026-11-13 by the AQ4 review). Known limit, open: the guard binds the REST route only. An agent's own process on the daemon's host can reach the same page through the =/novnc/{id}/= proxy (authorized by tenant only) or the surface Chromium's loopback DevTools port, and type there what the guard refuses; nothing here separates that process from the person, so deliverable 2 holds against what an agent asks Agent Harbor to do, not against a hostile process on the host. Recorded in issues/2026-11-13-an-agent-on-the-host-can-reach-an-approval-surface-through-the-novnc-proxy-and-its-devtools-port-and-type-the-fields-the-guard-refuses.org
 - test_name: approval_surface_not_recorded
   description: A session with an open approval surface produces no recording frames of it.
+  file: crates/ah-screen-activity/tests/approval_surface_not_recorded.rs
   status: passing 2026-11-13; crates/ah-screen-activity/tests/approval_surface_not_recorded.rs; just test-rust-package-focused ah-screen-activity: 67 passed; mutation shown: with the approval-surface rule in the exclusion assessment disabled (=if false && self.is_approval_surface=) approval_surface_not_recorded and approval_surface_exclusion_cannot_be_configured_away fail (not_recorded.rs:259 and :348); restored, they pass (re-run 2026-11-13 by the AQ4 review)
 - test_name: vault_payment_fill_never_reaches_agent_context
   description: On a fixture checkout, a granted session pays with a vault card; the card number appears in the page's fields but in no model request, transcript, log or recording; a payment over the cap or to another payee raises an approval request instead.
+  file: crates/ah-rest-server/tests/approval_surfaces.rs
   status: passing 2026-11-13; crates/ah-rest-server/tests/approval_surfaces.rs (+ crates/ah-vault/tests/payment_method.rs); just test-rust-package-focused ah-rest-server vault_payment_fill: 2 passed; mutation shown: with the covered-by-a-grant requirement in the payment fill removed (=unwrap_or("mutant")=) the test fails at approval_surfaces.rs:1403; restored, it passes (re-run 2026-11-13 by the AQ4 review)
 
 ** AQ5: Tracked correspondence and follow-ups
@@ -513,9 +522,8 @@ Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
   (same file): a handoff that expires and one the person declines reject
   with =HANDOFF_TIMEOUT= / =HANDOFF_DECLINED= and are recorded as not
   completed.
-- Not done: showing the measurements in the WebUI inbox card (they are in
-  the notification's extras the inbox reads). Reaching the view from
-  another machine is done (follow-up 3).
+- Showing the measurements in the WebUI inbox card: done in follow-up 5.
+  Reaching the view from another machine is done (follow-up 3).
 - Follow-up (2026-11-14): the run-script script runs in a sandboxed renderer
   process (no Node.js, no network) instead of =node:vm=; a handoff is
   person-answered (only the view's token-gated Done/Decline or =/respond=
@@ -584,6 +592,103 @@ Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
   issues/2026-11-14-a-sessions-daemon-hosted-browser-reaches-the-hosts-loopback-and-local-network.org
   and
   issues/2026-11-14-a-directly-launched-sandboxed-agent-gets-no-session-token-so-ah-browser-still-fails-in-its-sandbox.org.
+- Follow-up 4 (2026-11-14): the daemon-hosted browser's network is no wider
+  than the session's sandbox. A session without the network drives no
+  browser (=403=); one with it reaches the public network only, through a
+  filtering egress proxy in the helper's Electron host that checks the
+  address it actually connects to (DNS rebinding included) and refuses
+  loopback, private, link-local and the host's own addresses unless the
+  profile's site modes name the site, and always the daemon's ports,
+  DevTools and the views; non-http schemes and non-proxied WebRTC UDP are
+  refused. The proxy of a view serves only a handoff a running daemon helper
+  attested (=raised_by_host=, an HMAC with a per-helper key), under CSP
+  =sandbox allow-scripts= with a one-time socket ticket. A directly launched
+  sandboxed agent granted =--data-source browser-profile:<name>= (now on
+  every direct launcher) gets a daemon session over the control socket
+  (=MintBrowserSession=), live while its launcher's connection is. A run
+  stops as soon as its session ends (watched, not checked once), and an
+  ended session's kept instances are stopped (a reaper, with a ledger that
+  survives a daemon restart). =ah history= no longer doubles the =/api/v1=
+  prefix of =AH_DAEMON_SESSION_URL=. Tests:
+  =a_session_browser_reaches_no_local_service_its_profile_does_not_name=,
+  =an_ended_sessions_instances_and_runs_are_stopped=,
+  =a_directly_launched_sandboxed_agent_browses_through_the_real_daemon=
+  (real =ah daemon serve=, sandboxed =ah claude=; ah-cli browser_handoff),
+  =the_proxy_serves_only_a_handoff_a_running_helper_raised=,
+  =a_session_without_network_drives_no_browser=,
+  =an_ended_session_stops_its_runs_and_its_kept_instances=,
+  =a_direct_launchs_browser_session_lives_as_long_as_its_lease=
+  (ah-rest-server notification_session_handoff), =egress-proxy.test.ts=
+  (Electron), the history client's listener-root case. Closes the three
+  issues follow-up 3 opened and
+  issues/2026-11-14-ah-history-in-a-daemon-launched-session-doubles-the-api-prefix.org.
+- Follow-up 5 (2026-11-14): the residuals of parts 1-2. An executor-launched
+  session's launch whose sandbox gives the browser no network (an Extras
+  clamp, a Linux egress allowlist, no network at all) reports it before its
+  agent starts (=POST /api/v1/browser-network=, narrow-only, kept across a
+  daemon restart in =browser-session-networks.json=), and does not start the
+  agent when the report fails; the session then drives no browser. A
+  session raises at most four open handoffs and twelve an hour
+  (=HANDOFF_RATE_LIMITED=, audited =handoff_rate_limited=, serialized across
+  its helpers by a lock beside the store). The notification store applies
+  the kind filter (and the new =open_only=) before its row limit, and
+  =GET /api/v1/notifications= takes several kinds and =open=true=, so
+  handoffs are never hidden behind other notifications (=ah browser handoffs
+  list --site=, the WebUI's listing, the session's own listing). =ah inbox
+  list= lists the open handoffs after the selector's items (=browser_handoff=
+  rows and JSON objects; the inbox is Notification Routing's, as in the
+  WebUI). The WebUI handoff card shows the timings (requested and waiting,
+  taken over after, the person's time) and the day's finished handoffs with
+  their final timings and completion. Verified, with a test: a session's
+  =setInputFiles= of a host path is refused on per-run pages and durable
+  instances, and =instance info|attach|shell= are refused inside a session.
+  The fake-Electron unit-test flake's cause was measured: macOS holds the
+  first exec of a newly written executable for an assessment that queues
+  (0.22 s alone, up to 5.3 s with sixteen at once, against 0.04 s for the
+  same script through =/bin/sh -c=); the stand-ins now run through
+  =/bin/sh -c=. Closes
+  issues/2026-11-14-an-executor-launched-sessions-browser-network-ignores-the-extras-network-clamp.org
+  and
+  issues/2026-11-13-fake-electron-rpc-client-tests-time-out-waiting-for-ready-in-a-loaded-package-run.org.
+  Tests: =an_executor_launch_narrows_its_sessions_browser_network=
+  (ah-rest-server notification_session_handoff), the =browser_network=
+  ledger unit tests (ah-rest-server),
+  =an_executor_launch_narrows_its_browser_network_when_its_sandbox_has_less=
+  (ah-cli start_tests),
+  =a_sessions_handoffs_are_bounded_open_and_per_hour=,
+  =list_notifications_applies_the_kind_filter_before_the_limit=,
+  =list_notifications_open_only_skips_terminal_rows_before_the_limit=
+  (ah-notification-routing),
+  =a_sessions_handoffs_past_its_bound_are_refused_and_not_raised=,
+  =handoff_listing_applies_its_limit_after_the_kind_and_site_filters=, the
+  =inbox_cmd= unit tests, =fake_electron_runs_a_system_shell_not_a_freshly_written_file=
+  (ah-cli lib), =e2e_cli_inbox_list_shows_the_open_browser_handoffs=
+  (ah-cli inbox_list_cli),
+  =a_session_cannot_upload_host_files_or_inspect_the_hosts_instances=
+  (ah-cli browser_handoff), the timing cases of =useBrowserHandoffs.test.tsx=
+  (WebUI).
+- Decided (2026-11-14, coordinator default; confirmed by the manager
+  2026-11-15; resolves the two QUESTIONs follow-up 5 raised):
+  - A session's handoff bound is four open at once and twelve in any
+    rolling hour (=MAX_OPEN_HANDOFFS_PER_SESSION=,
+    =MAX_HANDOFFS_PER_SESSION_PER_WINDOW=).
+  - The narrowing report: the coordinator's default was to report only when
+    the launch asked for the network and its sandbox got less. The review
+    found that not fail-closed (the daemon reads the stored request, and a
+    launch whose =--allow-network= disagrees with it, such as a request
+    without a =sandbox= the launch still runs sandboxed, would leave the
+    browser the public network), so a sandboxed launch holding a session
+    token reports whenever its sandbox gives the browser no network,
+    whatever it asked for (=executor_session_must_narrow_browser_network=).
+- Decided (2026-11-14, manager; resolves the two QUESTIONs follow-up 4
+  raised):
+  - BRW-AREQ2: a session without the network gets no use of its sandbox's
+    model-endpoint allowance for its browser; that allowance covers only the
+    agent's own model traffic. Such a session drives no browser (=403=).
+  - BRW-AREQ3: local and intranet sites are allowed only through the
+    operator-set =siteModes= list in the profile's =metadata.json=, which no
+    session can write; whole-site entries are the granularity (a named site
+    on any port but the always-refused ones).
 
 ** AQ7: macOS desktop control from tmux (DMI-AREQ1)
 :PROPERTIES:
