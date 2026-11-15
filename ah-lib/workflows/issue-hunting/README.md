@@ -75,7 +75,8 @@ Shared:
 
 - `{{KIND}}` — `spec-review`, `conformance-audit`, `review-sweep` or `test-gap`
 - `{{SCOPE}}` — the scope units, in the order to take them
-- `{{SOURCE}}` — the campaign's name and date, written into each record
+- `{{SOURCE}}` — the campaign's name, its scope and its date, written into each record, so
+  that two campaigns in one tracker can be told apart
 - `{{CONFIRMATION}}` — `inline` or `deferred`
 - `{{CHECKER}}` — the agent and model that check
 - `{{MAX_UNCONFIRMED}}`, `{{MAX_AWAITING_DECISION}}` — the two bounds
@@ -110,7 +111,9 @@ leaves the campaign unable to act on the answer.
 
 `ah fleet hunt` is specified and not yet implemented. Until it is, a campaign is started by
 filling the placeholders of `campaign.md`, or of `confirmation-pass.md`, and giving the result
-to an agent session as its task. That is how the process was first exercised, on projects of
+to an agent session as its task. Put everything the session may do into that prompt, and give
+it the repositories it needs when it is created. A later message can narrow what a session
+does. A session has no reason to accept one that widens it. That is how the process was first exercised, on projects of
 different kinds with sessions that had not seen it before. Their reports are where the
 preflight, the checker's brief, the confirmer's outcomes and the two decisions above come from.
 

@@ -153,6 +153,15 @@ When `backlog.hunt` fires for a pool, it picks the workspace and the kind:
    ([Backlog-Remedies.md → Who acts](Backlog-Remedies.md#who-acts)), in
    session-hours.
 
+> [!NOTE]
+> The budget is also what keeps campaigns inside an account's usage window. The
+> first test drive of this lifecycle ran four to six campaigns at once on one
+> account's strongest model, and exhausted that account's window three times
+> in a day. Each stop ended every running session in the middle of a turn,
+> lost the sub-agents that were working, and left the campaigns idle for up to
+> eleven hours. What survived each stop was what had been written down:
+> ledgers, pushed issues and committed tests.
+
 ## Filing and confirmation
 
 A finding moves through four steps. The check and the confirmation are each

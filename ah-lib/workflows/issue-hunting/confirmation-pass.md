@@ -37,8 +37,10 @@ the record alone.
 
 Answer these once, and write the answers at the top of the ledger.
 
-1. **Can you write to the tracker?** Try it. A pass that cannot record its results stops here
-   and says so.
+1. **Can you read and write what the pass needs?** Obtain every repository the selected issues
+   name, all of them at the very start, and push one claim to the tracker as the test of
+   writing there. A pass that cannot record its results stops here and says so. Issues of a
+   repository that cannot be obtained are left alone.
 2. **Can a test be run here, and where would it be kept?** For each repository that owns
    behaviour named by the selected issues, build it and run one existing test. Issues of a
    repository where that fails are left alone, and the report says why. Find out also whether
