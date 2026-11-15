@@ -1335,13 +1335,14 @@
       (=2026-11-14-a-live-upgrade-hand-off-carries-no-account-selection-...=),
       the Codex id format and the other agents' quits and sub-agent signal
       (=2026-11-14-live-upgrades-of-agents-other-than-claude-...=), and the
-      three items already pending (exit 75 vs 0 after a rollback, the
-      partial-draft abort, late input ending a turn). Amendments still
-      "proposed": the step-4 argv rule, =sandbox-not-adoptable=, the unit
-      successor (with its divergence from rules 2 and 5), dim text in the
-      draft, the takeover-is-not-sufficient note, the Codex, OpenCode and
-      Grok-Build declaration notes, and the slice 3a/3b and other viewer-gap
-      paragraphs. Pre-existing failures seen on a clean tree:
+      old runner's exit 75 vs 0 after a rollback. The operator approved every
+      remaining LU-M6 amendment of =specs/Live-Upgrades.md= on 2026-11-15
+      (=approved by the operator (Zahary) on 2026-11-15=), among them the
+      long-draft abort (=draft-unreadable=, built) and the 30 s stop for late
+      input; check the stop's code against that text before relying on it,
+      since it was held back while it awaited approval. The Remote LLM Proxy
+      Upgrades section (LU-AREQ11, LU-M8) is not LU-M6's and is still
+      proposed. Pre-existing failures seen on a clean tree:
       =test_ni_m8_concurrent_recordings_each_count_their_own_sub_agents_native=,
       =tmux_areq2=/=tmux_areq3= under load, the recorder-hijack test's leaked
       daemon, =ds011_draft_card_text_entry= (issues filed).
