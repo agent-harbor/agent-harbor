@@ -41,6 +41,7 @@ pub mod speculation;
 pub mod sudo;
 pub mod suggestions;
 pub mod switch_os;
+pub mod telemetry_badge;
 pub mod telemetry_otel;
 pub mod types;
 pub mod validation;
