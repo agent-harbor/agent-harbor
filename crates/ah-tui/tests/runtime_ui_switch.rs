@@ -938,7 +938,7 @@ fn live_record_session(settings: Settings) -> SwitchableSession {
 /// `specs/ah-agent-record.md` §6.0.2 for the LIVE recorder (the issue: a live
 /// `ah agent record` / `ah claude` session could not switch and F4 did
 /// nothing). The session the live viewer builds shows the leader caption
-/// "Ctrl+^ to execute AH commands" on the native view (§6.0.5 LRK-AREQ5; the
+/// "Ctrl+6 to execute AH commands" on the native view (§6.0.5 LRK-AREQ5; the
 /// bare-key "F10 Close session" hint is gone, since the key is a follower of
 /// the leader there) and no switch affordance
 /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ4: the leader and the
@@ -969,7 +969,7 @@ fn live_record_session_offers_switch_and_keeps_live_terminal_modes() {
         "the live native row shows no switch affordance (SVSB-AREQ4):\n{native}"
     );
     assert!(
-        native.contains("Ctrl+^ to execute AH commands") && !native.contains("F10 Close session"),
+        native.contains("Ctrl+6 to execute AH commands") && !native.contains("F10 Close session"),
         "the live native footer names the leader instead of the close key (LRK-AREQ5):\n{native}"
     );
     assert!(
@@ -1015,7 +1015,7 @@ fn live_record_session_offers_switch_and_keeps_live_terminal_modes() {
         back.contains("HIDDEN-OUTPUT"),
         "PTY output produced while hidden is shown after flipping back:\n{back}"
     );
-    assert!(!back.contains("Switch to AH TUI") && back.contains("Ctrl+^ to execute AH commands"));
+    assert!(!back.contains("Switch to AH TUI") && back.contains("Ctrl+6 to execute AH commands"));
 
     // Neither flip reconfigured the terminal: the live recorder never enters the
     // alternate screen or captures the mouse.
@@ -1078,7 +1078,7 @@ fn live_record_session_honours_toggle_key_override() {
 }
 
 /// `specs/ah-agent-record.md` §6.0.5 LRK-AREQ5: the live native status row
-/// ends with `<leader> to execute AH commands` (default `Ctrl+^`) at 120
+/// ends with `<leader> to execute AH commands` (default `Ctrl+6`) at 120
 /// columns and wider, and with its short form `<leader> AH commands` at 100,
 /// where the cost and spending-rate segments (SVSB-AREQ6, SVSB-AREQ10) take
 /// the room (step 1 of § "When the row is too narrow"; at 120 every segment
@@ -1091,9 +1091,9 @@ fn live_record_session_status_row_names_the_leader() {
         let mut session = live_record_session(Settings::default());
         let row = render_footer_row(&mut session, width, 30);
         let caption = if width < 120 {
-            "Ctrl+^ AH commands"
+            "Ctrl+6 AH commands"
         } else {
-            "Ctrl+^ to execute AH commands"
+            "Ctrl+6 to execute AH commands"
         };
         assert!(
             row.ends_with(caption) && row.contains("% ctx") && row.contains("$0.00/h"),

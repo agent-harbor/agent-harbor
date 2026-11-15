@@ -58,7 +58,7 @@ const RATE: &str = "$4.20/h";
 const CONTEXT: &str = "45% ctx";
 const SWITCH: &str = "F4 Switch to AH TUI";
 const SWITCH_SHORT: &str = "AH TUI";
-const CAPTION: &str = "Ctrl+^ to execute AH commands";
+const CAPTION: &str = "Ctrl+6 to execute AH commands";
 const DOT: &str = " \u{2022} ";
 
 /// The `[tui.status-bar]` table of a user file, read as the viewer reads it.
@@ -122,8 +122,8 @@ fn native(mode: SessionViewerMode, width: u16, layout: StatusBarLayout) -> Sessi
     if live {
         vm.live_status = Some(LiveStatusRow {
             leader_caption: Some(CAPTION.to_string()),
-            leader_caption_short: Some("Ctrl+^ AH commands".to_string()),
-            leader_key: Some("Ctrl+^".to_string()),
+            leader_caption_short: Some("Ctrl+6 AH commands".to_string()),
+            leader_key: Some("Ctrl+6".to_string()),
             ..LiveStatusRow::default()
         });
     } else {

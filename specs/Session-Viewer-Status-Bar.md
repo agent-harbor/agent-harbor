@@ -79,7 +79,7 @@ carries nothing the operator uses. _Observed_: no `↕` in any rendered row.
 
 The context figure reads `N% ctx` and is shown whenever a usage source is
 attached, including the native live recorder of a session launched through
-the remote LLM proxy. Clicking it, or the leader followed by its key in the
+the remote LLM proxy. Clicking it, or the leader followed by `c` in the
 native live recorder, opens the [context breakdown](#context-breakdown).
 _Why_: the long label wasted width and the figure was not explorable.
 _Observed_: a remote-proxy Claude Code session shows a nonzero `N% ctx` that
@@ -102,18 +102,20 @@ session events (`llm_usage`, bridged into the core session event
 A view with no records (a recording made before the recorder wrote them, a
 structured-only ACP session, which runs outside the recorder) shows no
 segment. The `.ahr` replay viewer, which is not a switchable view, opens the
-same popup from its row's `N% ctx` cells and from `keys:toggle-context-sidebar`
-(`F2`, a bare key there), and closes it on `Esc` or a click outside.
+same popup from its row's `N% ctx` cells, and closes it on `Esc` or a click
+outside.
 `ah session attach` draws its own one-line
 chrome (Live-Upgrades-M3-Snapshot-Attach-Design.md § The viewer), not this
-row; its `Ctrl+^ F4` opens the AH TUI.
+row; its leader followed by `t` or `F4` opens the AH TUI.
 
-The follower is `keys:toggle-context-sidebar` (`F2`), the binding that
-Agent-Activity-TUI-PRD.md § Context Sidebar gives the same content, pending
-the operator's confirmation
-(issues/2026-11-09-the-status-bar-spec-does-not-name-the-keys-that-follow-the-leader-to-open-its-popups.org).
-The command palette lists it as "Show the context breakdown". A click on the
-segment opens the popup in either view of the live recorder.
+The follower is `c` (`keys:show-context-breakdown`, ah-agent-record.md
+§6.0.5 LRK-AREQ2), in either view of the live recorder. `F2`
+(`keys:toggle-context-sidebar`) is the Agent Activity view's own key for its
+context sidebar (Agent-Activity-TUI-PRD.md § Context Sidebar), which shows the
+same content; it opens no popup in the native view, the post-record viewer or
+the replay viewer. The command palette lists the popup as "Show the context
+breakdown" (`Ctrl+6 c`). A click on the segment opens the popup in either view
+of the live recorder.
 
 <a id="svsb-areq4"></a>
 
@@ -385,10 +387,12 @@ its end. At 120 columns, with the inbox segment absent, every segment is shown
 
 While leader mode is active (LRK-AREQ3) the native live recorder's row lists
 the most prominent followers instead of its segments, in this order and cut
-from the right to fit, each with its resolved key: `? All commands`,
-`<toggle> Switch to AH TUI`, `<close> Close session`, `<view-switcher> Views`,
-`PgUp/PgDn Scroll`, `Esc Cancel`. Leaving leader mode restores the ordinary
-row.
+from the right to fit, each with its resolved key: `h All commands`,
+`t Switch to AH TUI`, `c Context`, `$ Cost`, `a Account` (while the account
+popup is offered), `<close> Close session`, `<view-switcher> Views`,
+`PgUp/PgDn Scroll`, `Esc Cancel`. A command is named by its mnemonic follower
+where it has one (ah-agent-record.md §6.0.5 LRK-AREQ2), by its own key
+otherwise. Leaving leader mode restores the ordinary row.
 
 ## Overlays that replace the row
 
@@ -423,6 +427,17 @@ hit zone for exactly the cells it is drawn in. In the native live recorder the
 row's events are the recorder's even while the agent tracks the mouse
 ([ah-agent-record.md §6.0.5 LRK-AREQ8](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder));
 each popup is also reachable as a leader follower and from the command palette.
+The followers are the mnemonic ones of LRK-AREQ2:
+
+| Follower | Opens                                       | Its segment         |
+| -------- | ------------------------------------------- | ------------------- |
+| `c`      | the [context breakdown](#context-breakdown) | `N% ctx`            |
+| `$`      | the [cost popup](#cost-popup)               | cost, spending rate |
+| `a`      | the [account popup](#account-popup)         | runway              |
+
+They act in either view of the live recorder. The post-record and replay
+viewers have no leader; their popups open from the segments. `F2` is the Agent
+Activity view's context sidebar key and opens no popup.
 
 ## Popups
 
@@ -470,12 +485,10 @@ Serves: SVSB-AREQ6.
 - The choice is written to the user configuration file through the
   configuration writer, keeping the file's other keys and comments; a viewer
   whose settings did not come from configuration keeps it for its life.
-- The command palette offers "Show the session cost" (opens the popup) and
-  "Show real cost" (toggles the checkbox). The popup's reach as a leader
-  follower ([Click targets and mouse](#click-targets-and-mouse)) is not
-  delivered yet: this section names no follower key for it, and the leader
-  itself is outside this campaign until LRK-AREQ2 is decided
-  (issues/2026-11-09-the-status-bar-spec-does-not-name-the-keys-that-follow-the-leader-to-open-its-popups.org).
+- The leader followed by `$` (`keys:show-cost-breakdown`) opens the popup in
+  either view of the live recorder. The command palette offers "Show the
+  session cost" (opens the popup, `Ctrl+6 $`) and "Show real cost" (toggles
+  the checkbox, no key).
 - The lineage total is shown in every view when the conversation continues
   earlier sessions this machine recorded (LLM-Request-Capture.md LRC-AREQ2,
   as implemented), with a note when some earlier session's cost could not be
@@ -500,7 +513,7 @@ therefore appear:
   compactions with occupancy before and after (the viewer derives them from
   the records whose role is `compaction`).
 - **From the breakdown endpoint, when the operator opens the popup (a click on
-  `N% ctx`, the leader followed by its key) or the Agent Activity view's `F2`
+  `N% ctx`, the leader followed by `c`) or the Agent Activity view's `F2`
   sidebar:** the files still in the context with their line ranges and tokens
   (the primary list: `src/foo.rs 1-200, 410-460  3.1K`), the parts (system
   prompt, tool definitions per set, memory files, conversation messages), the
@@ -545,6 +558,9 @@ loads or when it is unavailable.
 ### Account popup
 
 Serves: SVSB-AREQ7.
+
+The runway segment's click, the leader followed by `a`
+(`keys:show-account-popup`) and the command palette open it.
 
 - The active account, its plan, and each window with utilization, reset time,
   burn rate and runway

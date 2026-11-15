@@ -444,11 +444,61 @@ fn clicking_ctx_opens_the_breakdown_popup() {
     assert!(!session.context_popup_open(), "a click outside closed it");
 }
 
-/// SVSB-AREQ3: the leader followed by `keys:toggle-context-sidebar` (`F2`)
-/// opens the breakdown in the native live recorder, and the command palette
-/// lists it with that sequence.
+/// SVSB-AREQ3, LRK-AREQ2: the leader followed by `c`
+/// (`keys:show-context-breakdown`) opens the breakdown in the native live
+/// recorder, and the command palette lists it with that sequence. A bare `c`
+/// is the agent's.
 #[test]
 fn the_leader_and_the_palette_open_the_breakdown() {
+    let mut session = live_session();
+    let mut switch = NoSwitch;
+
+    assert!(
+        matches!(
+            session
+                .handle_live_key(key(KeyCode::Char('c')), false, &mut switch)
+                .expect("bare c"),
+            LiveKeyOutcome::Forward(_)
+        ),
+        "a bare c is the agent's"
+    );
+    assert!(!session.context_popup_open());
+    session.handle_live_key(leader(), false, &mut switch).expect("leader");
+    let outcome = session.handle_live_key(key(KeyCode::Char('c')), false, &mut switch).expect("c");
+    assert_eq!(outcome, LiveKeyOutcome::Consumed);
+    assert!(
+        session.context_popup_open(),
+        "leader c opened the breakdown"
+    );
+    session.handle_live_key(key(KeyCode::Esc), false, &mut switch).expect("esc");
+    assert!(!session.context_popup_open());
+
+    session.handle_live_key(leader(), false, &mut switch).expect("leader");
+    session.handle_live_key(key(KeyCode::Char('?')), false, &mut switch).expect("?");
+    let entry = session
+        .palette()
+        .expect("palette")
+        .entries()
+        .into_iter()
+        .find(|e| e.name == "Show the context breakdown")
+        .map(|e| e.keys.clone());
+    assert_eq!(entry.as_deref(), Some("Ctrl+6 c"));
+    for c in "context breakdown".chars() {
+        session
+            .handle_live_key(key(KeyCode::Char(c)), false, &mut switch)
+            .expect("type");
+    }
+    session.handle_live_key(key(KeyCode::Enter), false, &mut switch).expect("enter");
+    assert!(session.palette().is_none());
+    assert!(session.context_popup_open(), "the palette entry opened it");
+}
+
+/// SVSB-AREQ3, LRK-AREQ2: `F2` is not a follower of the leader in the native
+/// live recorder. A bare `F2` is the agent's, and the leader followed by `F2`
+/// opens nothing (it is discarded like any key bound to no command). In the
+/// Agent Activity view `F2` still toggles the context sidebar.
+#[test]
+fn f2_is_not_the_breakdowns_follower_in_the_native_view() {
     let mut session = live_session();
     let mut switch = NoSwitch;
 
@@ -464,31 +514,40 @@ fn the_leader_and_the_palette_open_the_breakdown() {
     assert!(!session.context_popup_open());
     session.handle_live_key(leader(), false, &mut switch).expect("leader");
     let outcome = session.handle_live_key(key(KeyCode::F(2)), false, &mut switch).expect("F2");
-    assert_eq!(outcome, LiveKeyOutcome::Consumed);
-    assert!(
-        session.context_popup_open(),
-        "leader F2 opened the breakdown"
+    assert_eq!(
+        outcome,
+        LiveKeyOutcome::Consumed,
+        "the follower is discarded"
     );
-    session.handle_live_key(key(KeyCode::Esc), false, &mut switch).expect("esc");
+    assert!(!session.leader_pending(), "F2 ended leader mode");
+    assert!(
+        !session.context_popup_open(),
+        "leader F2 no longer opens the breakdown"
+    );
+    assert!(
+        !session.activity().context_sidebar_visible(),
+        "nor the hidden Activity view's sidebar"
+    );
 
+    // In the Agent Activity view F2 stays the sidebar key: bare and after the
+    // leader alike, it toggles the sidebar and opens no popup.
+    session.toggle(&mut switch).expect("toggle");
+    session
+        .handle_live_key(key(KeyCode::F(2)), false, &mut switch)
+        .expect("bare F2");
+    assert!(
+        session.activity().context_sidebar_visible(),
+        "bare F2 opened the sidebar"
+    );
     session.handle_live_key(leader(), false, &mut switch).expect("leader");
-    session.handle_live_key(key(KeyCode::Char('?')), false, &mut switch).expect("?");
-    let entry = session
-        .palette()
-        .expect("palette")
-        .entries()
-        .into_iter()
-        .find(|e| e.name == "Show the context breakdown")
-        .map(|e| e.keys.clone());
-    assert_eq!(entry.as_deref(), Some("Ctrl+^ F2"));
-    for c in "context breakdown".chars() {
-        session
-            .handle_live_key(key(KeyCode::Char(c)), false, &mut switch)
-            .expect("type");
-    }
-    session.handle_live_key(key(KeyCode::Enter), false, &mut switch).expect("enter");
-    assert!(session.palette().is_none());
-    assert!(session.context_popup_open(), "the palette entry opened it");
+    session
+        .handle_live_key(key(KeyCode::F(2)), false, &mut switch)
+        .expect("leader F2");
+    assert!(
+        !session.activity().context_sidebar_visible(),
+        "leader F2 closed it"
+    );
+    assert!(!session.context_popup_open(), "F2 opens no popup there");
 }
 
 /// § Context breakdown: the Agent Activity view's `F2` context sidebar shows
@@ -713,8 +772,8 @@ fn the_session_event_stream_carries_usage_records_to_the_view() {
 /// standalone `ViewerEventLoop` the dashboard opens for a finished session):
 /// a click on `N% ctx`, at the cells the status row registered for it, opens
 /// the same breakdown popup from the recording's usage source; it takes every
-/// key, `Esc` closes it, and a click outside closes it too. Its other key,
-/// `keys:toggle-context-sidebar` (`F2`), opens it as well.
+/// key, `Esc` closes it, and a click outside closes it too. No key opens it:
+/// `F2` is the Agent Activity view's sidebar key, not this viewer's.
 #[test]
 fn the_replay_viewer_opens_the_breakdown_on_a_click() {
     use ah_tui::ViewerContextBreakdown;
@@ -776,8 +835,13 @@ fn the_replay_viewer_opens_the_breakdown_on_a_click() {
     assert!(!context.popup_open(), "Esc closed it");
     assert!(!shows(&frame_of(&mut context), "Occupancy"));
 
-    // A click outside closes it; F2 opens it.
-    assert!(context.handle_key(&key(KeyCode::F(2))), "F2 opens it");
+    // F2 does not open it; a click does, and a click outside closes it.
+    assert!(
+        !context.handle_key(&key(KeyCode::F(2))),
+        "F2 is not this viewer's key"
+    );
+    assert!(!context.popup_open(), "F2 opened nothing");
+    assert!(context.handle_click(column, HEIGHT - 1));
     frame_of(&mut context);
     assert!(context.popup_open());
     assert!(context.handle_click(0, 0));
