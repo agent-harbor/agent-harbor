@@ -80,11 +80,14 @@ says was read.
 1. **Hunt.** Read the unit as `workflows/issue-hunting/hunt.md` describes, or dispatch that
    template to a session of its own when units can be read side by side.
 2. **For each candidate, most severe first:**
-   1. A candidate that was measured, with its command and output, needs no check. File it as
-      an ordinary open issue.
-   2. Re-read its quotes at the current head. Search the tracker, open and resolved, and the
+   1. Re-read its quotes at the current head. Search the tracker, open and resolved, and the
       project's plans, for a record or a plan that already covers it. For a contradiction,
-      search also for text that reconciles the two statements.
+      search also for text that reconciles the two statements. A candidate that a plan lists
+      as work still to do is not filed: hold it, with its evidence, for whoever owns the plan.
+      A plan that is itself out of date, such as one that calls shipped work planned, is one
+      finding about the plan, not one for each of its deliverables.
+   2. A candidate that was measured, with its command and output, needs no check. File it as
+      an ordinary open issue, and skip to the next candidate.
    3. Dispatch the check, `workflows/issue-hunting/check.md`, to the checker named above.
       Give it the claim, the citations and where to read. Never give it your reasoning, the
       candidate's `reasoning`, or your opinion of the claim.
@@ -166,7 +169,8 @@ Your final answer has these sections, in this order:
    issues filed. Then what was in scope and not read.
 2. **Findings.** A table: the claim, kind and severity, the checker's verdict, the issue and
    its commit, the test and where it is kept, the status now.
-3. **Numbers.** Candidates raised; not upheld by the check; below the bar; filed; held;
+3. **Numbers.** Candidates raised; already recorded or planned; measured and filed open
+   without a check; not upheld by the check; below the bar; filed as provisional; held;
    confirmed; behaviour correct; could not run; awaiting a decision. Precision is confirmed
    over confirmed plus behaviour correct.
 4. **Cost by step.** Hunt, check, confirm: sessions, tokens and minutes, with the agent and
