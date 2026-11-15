@@ -46,8 +46,43 @@ pub async fn sign_in_with_api_key(
     device_name: String,
     credentials_dir: &std::path::Path,
 ) -> Result<SignInOutcome> {
-    let (session_path, refreshed) =
-        exchange_and_store_session(server, api_key, device_name, credentials_dir).await?;
+    let session = exchange_api_key_for_session(server, api_key, &device_name).await?;
+    complete_sign_in(server, session, device_name, credentials_dir).await
+}
+
+/// Exchange `api_key` for a session at `server` and store it in the
+/// [`SessionStore`] under `credentials_dir`, replacing any session stored for
+/// `server`. Returns the store's path and whether a session was replaced.
+///
+/// The one place an API key becomes a stored session: `ah login`
+/// ([`sign_in_with_api_key`]) and the per-user daemon's declared enrollment
+/// (Self-Hosted-Fleet.md §3.2.1, `crate::fleet::declared`) both call it, so the
+/// two cannot store sessions of a different shape. Nothing is stored when the
+/// exchange fails, and the key reaches neither the store nor any error.
+pub async fn exchange_and_store_session(
+    server: &str,
+    api_key: &str,
+    device_name: String,
+    credentials_dir: &std::path::Path,
+) -> Result<(std::path::PathBuf, bool)> {
+    let session = exchange_api_key_for_session(server, api_key, &device_name).await?;
+    store_session(server, session, device_name, credentials_dir)
+}
+
+/// Store an exchanged OSS `session` for `server` and let the daemon join the
+/// fleet: everything after the credential has been turned into a session.
+///
+/// Shared by the API-key exchange above and the bootstrap-token redemption
+/// ([`crate::login::bootstrap_token`]), whose response carries the same
+/// session, so the two cannot disagree about where the session lives, what it
+/// is tagged as, or whether signing in is what makes a machine reachable.
+pub(crate) async fn complete_sign_in(
+    server: &str,
+    session: SessionResponse,
+    device_name: String,
+    credentials_dir: &std::path::Path,
+) -> Result<SignInOutcome> {
+    let (session_path, refreshed) = store_session(server, session, device_name, credentials_dir)?;
 
     // Signing in is precisely the moment the user asked to be reachable, so poke
     // the per-user daemon to reconcile the fleet now (best-effort; an unreachable
@@ -67,38 +102,16 @@ pub async fn sign_in_with_api_key(
     })
 }
 
-/// Exchange `api_key` for a session at `server` and store it in the
-/// [`SessionStore`] under `credentials_dir`, replacing any session stored for
-/// `server`. Returns the store's path and whether a session was replaced.
-///
-/// The one place an API key becomes a stored session: `ah login`
-/// ([`sign_in_with_api_key`]) and the per-user daemon's declared enrollment
-/// (Self-Hosted-Fleet.md §3.2.1, `crate::fleet::declared`) both call it, so the
-/// two cannot store sessions of a different shape. Nothing is stored when the
-/// exchange fails, and the key reaches neither the store nor any error.
-pub async fn exchange_and_store_session(
-    server: &str,
-    api_key: &str,
-    device_name: String,
-    credentials_dir: &std::path::Path,
-) -> Result<(std::path::PathBuf, bool)> {
-    let session = exchange_api_key_for_session(server, api_key, &device_name).await?;
-    complete_sign_in(server, session, device_name, credentials_dir).await
-}
-
-/// Store an exchanged OSS `session` for `server` and let the daemon join the
-/// fleet: everything after the credential has been turned into a session.
-///
-/// Shared by the API-key exchange above and the bootstrap-token redemption
-/// ([`crate::login::bootstrap_token`]), whose response carries the same
-/// session, so the two cannot disagree about where the session lives, what it
-/// is tagged as, or whether signing in is what makes a machine reachable.
-pub(crate) async fn complete_sign_in(
+/// Store-only half of [`complete_sign_in`]: write `session` for `server` into
+/// the [`SessionStore`] and return the store's path and whether a session was
+/// replaced. No daemon poke: the daemon's own declared enrollment calls this
+/// path ([`exchange_and_store_session`]) and must not poke itself.
+fn store_session(
     server: &str,
     session: SessionResponse,
     device_name: String,
     credentials_dir: &std::path::Path,
-) -> Result<SignInOutcome> {
+) -> Result<(std::path::PathBuf, bool)> {
     let now = chrono::Utc::now().timestamp();
     let expires_at = session.expires_in.map(|ttl| now + ttl);
 
