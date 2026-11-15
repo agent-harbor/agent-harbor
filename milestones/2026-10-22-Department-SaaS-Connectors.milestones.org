@@ -1409,7 +1409,7 @@
     - spec: specs/Department-SaaS-Connectors.md
       sections: Finance connector handlers (new); The connector server (status); `--with` Selection (packaging sentence); Implementation; Key Integration Tests
       summary: New section specifying what the four finance handlers do, which the connector-server section left to each connector. `read-only` mode lists only the read tier and a write tool is then an unknown tool; `write-gated` mode also lists the write tools but the server never executes one received over stdio (a tool error). The credential comes from the manifest's `inject_as` environment variable and a missing one is a tool error with nothing sent. QuickBooks tools take `realm_id` and Xero tools `tenant_id`. Read tools return normalized records (`source`, `source_id`, decimal-string amounts with an ISO 4217 currency, ISO dates, flattened reports, Stripe MRR over `active` and `past_due`, treasury records without account or routing numbers) as MCP content and the server writes no file. Write functions take the proposal id as idempotency key (Stripe and Xero `Idempotency-Key`, QuickBooks `requestid`), move only USD (Stripe checks the charge or invoice currency first), refuse an unbalanced journal entry or a Xero draft whose lines do not sum to `total_usd` before sending, create Xero documents as `DRAFT`, and categorize a QuickBooks bill by a full update with the `SyncToken` read.
-      commits: uncommitted
+      commits: 1cfaecc5b8
       approval: pending
 
 *** Verification
