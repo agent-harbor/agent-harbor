@@ -541,6 +541,9 @@ struct Shared {
     live_tokens: Arc<LiveTokens>,
     /// Who may read the admin surface.
     admin: Arc<AdminAuth>,
+    /// The unspent-limits-loss counters of the metrics exposition
+    /// (`super::loss_metrics`, milestone LSM2).
+    loss: super::loss_metrics::LossFeed,
 }
 
 /// The device tokens of open connections, by SHA-256, with how many
@@ -621,6 +624,7 @@ impl Shared {
                 accounts: &self.accounts,
                 live_tokens: self.live_tokens.counts(),
                 verifier: self.verifier.status(),
+                loss: &self.loss,
             },
             chrono::Utc::now(),
         )
@@ -827,6 +831,7 @@ impl RemoteProxyServer {
                 current: RwLock::new(Arc::new(generation)),
                 ca_change_sink: std::sync::OnceLock::new(),
                 admin: config.admin,
+                loss: super::loss_metrics::LossFeed::default(),
             }),
             generated_ca,
             ca_watch_interval: config.ca_watch_interval,
@@ -865,6 +870,18 @@ impl RemoteProxyServer {
         reporter: Arc<dyn crate::account_limits::AccountLimitSink>,
     ) -> bool {
         self.shared.accounts.book.set_reporter(reporter)
+    }
+
+    /// Read the hub's limit history from `source` for the unspent-limits-loss
+    /// counters (LOSS-AREQ1; `ah_llm_proxy_account_unspent_limit_loss_ratio_total`
+    /// and `ah_llm_proxy_account_windows_ended_total`). Without it the
+    /// families are exported empty. Set once; a second call is ignored and
+    /// returns `false`.
+    pub fn set_limit_history_source(
+        &self,
+        source: Arc<dyn ah_credentials::unspent_loss::LimitHistorySource>,
+    ) -> bool {
+        self.shared.loss.set_history_source(source)
     }
 
     /// Emit the usage record of every inference request of a capture session,

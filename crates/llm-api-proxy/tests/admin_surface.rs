@@ -270,7 +270,7 @@ async fn provider_with_limit_headers(dir: &Path) -> (ProviderSim, i64) {
 
 /// Every family `serve-remote` exports (`specs/Remote-LLM-Proxy.md`
 /// § Metrics), without the prefix.
-const SERVE_REMOTE_FAMILIES: [&str; 30] = [
+const SERVE_REMOTE_FAMILIES: [&str; 32] = [
     "requests_total",
     "active_requests",
     "request_duration_seconds",
@@ -301,6 +301,9 @@ const SERVE_REMOTE_FAMILIES: [&str; 30] = [
     "ingest_rejected_total",
     "token_verifier_last_good_tokens",
     "token_verifier_stale_acceptances_total",
+    // LOSS-AREQ1: the unspent limits of the windows that ended.
+    "account_unspent_limit_loss_ratio_total",
+    "account_windows_ended_total",
     "ca_not_after_timestamp_seconds",
 ];
 
