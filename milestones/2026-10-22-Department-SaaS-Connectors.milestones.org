@@ -1678,7 +1678,7 @@
     - spec: specs/Department-SaaS-Connectors.md
       sections: Marketing and CRM connector handlers (new); The connector server (status); `--with` Selection (packaging sentence); Implementation; Key Integration Tests
       summary: New section specifying the four marketing and CRM handlers. Modes, arguments and provider errors as for finance; each credential is a bearer value sent only to its own compile-time base, with one independent credential per CMS/social provider. `cms-social` serves WordPress.com, Webflow, X and LinkedIn only (Ghost and self-hosted WordPress wait for the tenant host template; Bluesky's credentials are not bearer values). The `salesforce` handler has no API base until the tenant host template lands, so it checks arguments and sends nothing. SOQL is built from a structured query (four objects, field-name grammar, AND-ed typed filters, escaped literals) with a `LIMIT` always present and at most 2000; GA4 reports are capped at 10000 rows, Search Console at 25000, HubSpot pipeline summaries at 1000 deals. It specifies the normalized record kinds, the pipeline summary funnel, the CTR regression rule, the local preview, that the staging-draft tools are in no tier, listed by no handler and sent by no function until decision P, and that every write routes to `publication.approve` as a function taking the proposal id, which no provider deduplicates, so results carry `provider_deduplicates: false` and only naturally idempotent writes are listed as such (how an executor learns that is part of decision I).
-      commits: uncommitted
+      commits: 8ad7ebfd2a
       approval: pending
 
 *** Verification
