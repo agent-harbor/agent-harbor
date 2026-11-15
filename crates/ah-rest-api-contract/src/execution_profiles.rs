@@ -595,6 +595,9 @@ pub enum LaunchCallerKind {
     /// creation (`specs/External-Conversation-Routing.md` § "Conversation
     /// dispatch").
     Conversation,
+    /// A session the server spawns for one evaluation of the Manager
+    /// (`specs/Manager-Agent.md` § The seed, "the fresh spawn host").
+    Manager,
 }
 
 impl LaunchCallerKind {
@@ -607,6 +610,7 @@ impl LaunchCallerKind {
             Self::SubSession => "sub-session",
             Self::Operation => "operation",
             Self::Conversation => "conversation",
+            Self::Manager => "manager",
         }
     }
 
@@ -619,6 +623,7 @@ impl LaunchCallerKind {
             Self::SubSession,
             Self::Operation,
             Self::Conversation,
+            Self::Manager,
         ]
         .into_iter()
         .find(|kind| kind.as_str() == value)

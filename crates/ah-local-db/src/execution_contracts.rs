@@ -35,6 +35,7 @@ pub const CALLER_KINDS: &[&str] = &[
     "sub-session",
     "operation",
     "conversation",
+    "manager",
 ];
 
 /// One stored contract.
