@@ -207,6 +207,32 @@ mod tests {
         }
     }
 
+    /// The takeover transport is necessary for a Codex, Grok or OpenCode
+    /// checkpoint, not sufficient: with relays the tool executions are
+    /// observed, but no declaration other than Claude Code's has a
+    /// `sub_agent_report`, so the sub-agents stay unobservable and block the
+    /// checkpoint (Live-Upgrades.md § Safe checkpoint, OD-19 (c)). Their
+    /// sessions reach no `eager` checkpoint at all, whatever their `quit`
+    /// says, until a sub-agent signal is declared and measured.
+    #[test]
+    fn sub_agents_block_the_checkpoint_of_every_agent_but_claude() {
+        for agent in ["codex", "grok", "opencode", "agy", "amp"] {
+            for tree in [
+                TreeFeed::None,
+                TreeFeed::Listed { relay: None },
+                with_relay(),
+            ] {
+                let (observability, _) = activity_observability(Some(agent), &tree, false);
+                let tracker = ah_agent_activity::ActivityTracker::new(observability);
+                let blockers = ah_agent_activity::checkpoint_blockers(tracker.record());
+                assert!(
+                    blockers.contains(&ah_agent_activity::Blocker::Unobservable("sub_agents")),
+                    "{agent} {tree:?}: {blockers:?}"
+                );
+            }
+        }
+    }
+
     /// An agent whose declaration does not observe tool executions (agy, whose
     /// commands are not relayed) stays unobservable even with relays, and an
     /// agent the spec does not name observes nothing through the tree.
