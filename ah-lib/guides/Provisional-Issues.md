@@ -188,23 +188,35 @@ rule 6.
    finder's memory is needed to understand the issue, the record is incomplete: complete it
    first.
 3. **Claim it where someone else could pick it up.** The claim goes in the status qualifier with
-   its date: `provisional (confirming: <pointer>, <date>)`. `in_progress` is for the fix. Remove
-   the claim when you stop, finished or not. A claim with no work behind its pointer may be
-   released by anyone, who says so in the commit that releases it.
+   the date and time it was made: `provisional (confirming: <pointer>, <date>)`. `in_progress`
+   is for the fix. Remove the claim when you stop, finished or not. A claim with no work behind
+   its pointer may be released by anyone, who says so in the commit that releases it.
 4. **Re-read the cited text at the current head.** If the defect has gone, close the issue and
-   name the commit that removed it. If only the wording moved, update the quotes.
+   name the commit that removed it. If only the wording moved, update the quotes. If the text
+   was corrected and the behaviour it described is unchanged, the finding is no longer the one
+   that was filed: rewrite the record against the new text, or close it when the new text
+   makes the behaviour correct.
 5. **Search again** for an existing issue, a resolved one, or a plan that covers the work. If
    one exists, merge into it.
-6. **Decide what the test is judged against.** For a contradiction, first record which statement
-   governs. Use the project's own order of authority where it declares one: a stated requirement
-   outranks design, a document the project names as normative outranks a subsystem document, and
-   a later dated decision by the owner outranks earlier text. When nothing settles it, the choice
-   is the owner's. Record the question as § "Findings with no behaviour behind them" describes
-   and stop there: an agent does not make this decision. Where `* Expected` is a proposal ("Not
-   specified. Proposed:"), the test encodes the proposal and says so in its header. It shows
-   what the software does today. Whether that is a defect is still the owner's to say: the
-   record's qualifier says that the expectation is proposed, and the fix begins with the owner
-   accepting it.
+6. **Decide what the test is judged against.** Most findings do not need a decision before
+   their test can be written. Stop for one only in two cases: no statement can be named that
+   the behaviour would violate, and the record proposes none; or two statements conflict on
+   exactly the behaviour the test would assert. An expectation that is only proposed is not a
+   reason to stop, and neither is a remedy that is still undecided. Judge the record part by
+   part: one claim may wait on a decision while another can be tested today.
+   - **Two statements conflict.** Record which one governs. Use the project's own order of
+     authority where it declares one: a stated requirement outranks design, a document the
+     project names as normative outranks a subsystem document, a document's own rule of
+     precedence governs the statements it covers, and a later decision by the owner outranks
+     earlier text. A decision counts when it is recorded as one, with its date and who made
+     it. The order in which unmarked text was committed decides nothing, and neither does the
+     name on a commit. When nothing settles it, the choice is the owner's. Record the question
+     as § "Findings with no behaviour behind them" describes and stop there: an agent does not
+     make this decision.
+   - **The expectation is a proposal** ("Not specified. Proposed:"). The test encodes the
+     proposal and says so in its header. It shows what the software does today. Whether that
+     is a defect is still the owner's to say: the record's qualifier says that the expectation
+     is proposed, and the fix begins with the owner accepting it.
 7. **Write the adversarial test.**
    - It encodes the expected behaviour, and is built to provoke the specific failure the issue
      describes: the second user, the crash between two writes, the planted link, the edit that
@@ -227,8 +239,11 @@ rule 6.
    commit it ran at, the commits of any sibling repositories it was built against, the command,
    the platform, the binary and its version, the failing output, and what the test does not
    cover. Correct the rest of the record where the test showed it to
-   be wrong: a narrower trigger, a different expected value, a claim that did not hold. Anything
-   else you measured on the way that bears on the fix goes under `* Evidence`, dated. Then set
+   be wrong: a narrower trigger, a different expected value, a claim that did not hold. When the
+   test demonstrates some of the record's claims and the others still wait, split the record:
+   the demonstrated part becomes `open`, and the rest stays provisional in a record of its own.
+   Anything else you measured on the way that bears on the fix goes under `* Evidence`, dated.
+   Then set
    `:status:` to `open`, or to `in_progress` if you are going on to fix it. In an Agent Harbor
    session, announce it as
    [Confirmed-Issues.md](../skills/agentic-development/Confirmed-Issues.md) describes.
@@ -303,8 +318,10 @@ which statement governs (§ "Confirming: the adversarial test", step 6).
   answers once.
 - **Ask a question that can be answered.** The record states the question, the answers it could
   have with the statements that support each, why the project's order of authority does not
-  settle it, and what each answer would change in the documents, the code and the plans.
-  `* Expected` names the answer the reviewer proposes.
+  settle it, and what each answer would change in the documents, the code and the plans. Put
+  that under a heading of its own, `* Decision needed`, after `* Confirmation`, so that every
+  open question in a tracker can be listed with one search. `* Expected` names the answer the
+  reviewer proposes.
 - **Close it with the decision.** Once the decision is recorded, the edit is made and the issue
   is closed in the commit that makes it. Where the decision makes the code wrong, the record
   continues as an ordinary provisional issue with a test to write. Add a lint where one is

@@ -33,12 +33,16 @@ it. Where the record is not enough to work from, what it lacks is part of your a
    `DEFECT_GONE`: name the commit that removed it. If only the wording moved, note the new
    quotes in `record_corrections`.
 4. **Decide what the test is judged against.** The issue's expected behaviour cites a document
-   or says "Not specified. Proposed:". Where two statements conflict and the project's own
-   order of authority does not say which governs, do not choose. The outcome is
-   `NEEDS_DECISION`, and `question` states the question, the possible answers with the
-   statements behind each, and what each answer would change. Where the expectation is a
-   proposal, write the test against the proposal, say in the test's header that it encodes a
-   proposal, and set `expectation_proposed` in your answer.
+   or says "Not specified. Proposed:". Most issues need no decision before their test can be
+   written. An expectation that is only proposed is not a reason to stop, and neither is a
+   remedy that is still undecided: write the test against the proposal, say in the test's
+   header that it encodes a proposal, and set `expectation_proposed` in your answer. Stop only
+   when no statement can be named that the behaviour would violate and the record proposes
+   none, or when two statements conflict on exactly the behaviour the test would assert and
+   the project's own order of authority does not say which governs. Then do not choose. The
+   outcome is `NEEDS_DECISION`, and `question` states the question, the possible answers with
+   the statements behind each, and what each answer would change. Judge the record part by
+   part: test the claims that can be tested today, and list the rest in `not_covered`.
 5. **Write the adversarial test.**
    - It encodes the expected behaviour, and is built to provoke the specific failure the issue
      describes.
