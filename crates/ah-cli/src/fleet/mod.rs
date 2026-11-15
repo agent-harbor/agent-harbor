@@ -472,16 +472,30 @@ pub async fn reconcile_once(ctx: &FleetContext) -> Result<(ReconcileSummary, Enr
     // --- Rows that duplicate another row's executor ------------------------
     //
     // Decided before any mint: minting for a duplicate is what supersedes the
-    // live row's SVID (see `duplicate_auto_rows`). Only auto rows that still
-    // have a session count here, so a row the user signed out of (removed
-    // below) cannot count as the live holder of an executor and park the row
-    // that should replace it. The check after the mints sees every row.
+    // live row's SVID (see `duplicate_auto_rows`). Only auto rows that stay
+    // desired count here: those with a session and those a declaration keeps
+    // without one (the declared block below). A row the user signed out of
+    // (removed below) cannot count as the live holder of an executor and park
+    // the row that should replace it, and a declared row running on its own
+    // SVID is not superseded by a mint for its duplicate. The check after the
+    // mints sees every row.
+    let declared_names: Vec<String> = if ctx.accept_remote_tasks {
+        ctx.declared
+            .entries
+            .iter()
+            .filter_map(|decl| derive_name_from_server(&decl.url).ok())
+            .collect()
+    } else {
+        Vec::new()
+    };
     let parked = {
-        let mut with_sessions = registry.clone();
-        with_sessions
-            .enrollments
-            .retain(|row| !row.is_daemon_owned() || desired_names.contains(&row.name));
-        duplicate_auto_rows(&ctx.paths, &with_sessions)
+        let mut staying = registry.clone();
+        staying.enrollments.retain(|row| {
+            !row.is_daemon_owned()
+                || desired_names.contains(&row.name)
+                || declared_names.contains(&row.name)
+        });
+        duplicate_auto_rows(&ctx.paths, &staying)
     };
 
     for (name, session) in desired {
@@ -1011,12 +1025,30 @@ fn park_duplicate(ctx: &FleetContext, registry: &mut EnrollmentRegistry, name: &
             )
         })
         .unwrap_or_else(|| "the same executor".to_string());
+    // A declared row signs in again after a logout (Self-Hosted-Fleet.md
+    // §3.2.1), so for it the remedy is the declaration or the other sign-in.
+    let declared = ctx
+        .declared
+        .entries
+        .iter()
+        .any(|decl| derive_name_from_server(&decl.url).is_ok_and(|declared| declared == name));
+    let remedy = if declared {
+        format!(
+            "This server is declared for enrollment, so signing out of it does not last: \
+             remove its `enroll` declaration, or sign out of the other with \
+             `ah logout --server {keeper_server}`."
+        )
+    } else {
+        format!(
+            "Remove the stale sign-in with `ah logout --server {}`.",
+            row.remote_server
+        )
+    };
     let error = format!(
         "parked: duplicate of enrollment '{keeper}' ({keeper_server}); both sign-ins reach \
          {executor}, and only the newest issuance of an executor's identity can stay \
          connected. This enrollment neither mints nor connects while '{keeper}' exists. \
-         Remove the stale sign-in with `ah logout --server {server}`.",
-        server = row.remote_server,
+         {remedy}"
     );
     if row.last_error.as_deref() != Some(error.as_str()) {
         warn!(

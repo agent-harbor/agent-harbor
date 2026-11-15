@@ -1552,8 +1552,6 @@ async fn run_enrollment_task(
     }
 }
 
-/// Wait out the reconnect schedule's delay for `attempt` (§6.7.1), waking
-/// early on a reload.
 /// Sleep until the wall clock's next whole second, so the next SVID renewal
 /// proof is signed at a later `signed_at` than the one just spent
 /// (`svid_renewal::RenewableIdentity::renew` signs whole seconds; the hub keys
@@ -1566,6 +1564,8 @@ async fn wait_for_next_signing_second() {
     tokio::time::sleep(Duration::from_millis(remaining + 5)).await;
 }
 
+/// Wait out the reconnect schedule's delay for `attempt` (§6.7.1), waking
+/// early on a reload.
 async fn back_off_before_next_attempt(
     config: &PoolConfig,
     attempt: usize,

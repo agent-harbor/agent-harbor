@@ -631,11 +631,18 @@ load-bearing in exactly three places:
   as newest; ties go to the first name). Every other duplicate is **parked**:
   the row and its identity are kept, but it is never minted for, never
   connected, and any capability it staged is withdrawn, so it cannot become the
-  newest later. Its `last-error` names the row it duplicates and the remedy,
-  `ah logout --server <its URL>`, and `ah login status` shows it. Parking is
-  recomputed on every pass from the rows and the files beside them, and is
-  decided before any mint; a row parked because of a mint is parked in the
-  same pass, before its connection loop could run beside the new one. When the
+  newest later (a redemption already in flight when the row is parked can
+  still complete; the next pass then corrects the choice once). Its
+  `last-error` names the row it duplicates and the remedy, and
+  `ah login status` shows it. The remedy is `ah logout --server <its URL>`,
+  except for a row its server's `enroll` declaration keeps
+  ([Self-Hosted-Fleet.md](Self-Hosted-Fleet.md) §3.2.1), which signs in
+  again after a logout: there it is removing the declaration or signing out
+  of the other row. Parking is recomputed on every pass from the rows and the
+  files beside them, and is decided before any mint, among the rows that stay
+  desired (those with a session and those a declaration keeps); a row parked
+  because of a mint is parked in the same pass, before its connection loop
+  could run beside the new one. When the
   live row's session goes, the parked row is no longer a duplicate and enrolls
   as any other row does.
 
