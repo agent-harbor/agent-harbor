@@ -9,7 +9,8 @@
 //! opt-out, the organization each ledger row is counted under, each row's
 //! message digest (and the message rule read over the stored rows), and the
 //! sessions a badge owner owns (the local owner of a single-user
-//! installation included).
+//! installation included) and the owner of one session, which the ledger
+//! write at recording ingest reads.
 //!
 //! # Mocks
 //!
@@ -32,8 +33,8 @@ use ah_domain_types::telemetry_badge::{
 };
 use ah_local_db::{
     BadgeLedgerStore, BadgeObserver, BadgeOrgSettingsStore, BadgeOwnedSession,
-    BadgeUserRollupStore, CommitLedgerOutcome, DEFAULT_TENANT_ID, Database, Error,
-    MaterializedBadgeRollup, PoolConfig, PostgresConfig, PullRequestLedgerOutcome, SslMode,
+    BadgeSessionOwnership, BadgeUserRollupStore, CommitLedgerOutcome, DEFAULT_TENANT_ID, Database,
+    Error, MaterializedBadgeRollup, PoolConfig, PostgresConfig, PullRequestLedgerOutcome, SslMode,
     TelemetryBadgeConfigStore,
 };
 use test_log::TestLog;
@@ -831,6 +832,31 @@ async fn owned_sessions(db: &Database) {
     let mut wanted = vec![DEFAULT_TENANT_ID.to_string(), other_org.clone()];
     wanted.sort();
     assert_eq!(orgs, wanted, "every organization alice's sessions ran in");
+
+    // One session's owner, as the ledger write at recording ingest reads it:
+    // its organization and its task's creator (none recorded for t2), and
+    // nothing for a session without a row.
+    let owned = |org: &str, creator: Option<&str>| {
+        Some(BadgeSessionOwnership {
+            org_id: org.to_string(),
+            created_by_user_id: creator.map(str::to_string),
+        })
+    };
+    let mut conn = db.pool().acquire().await.unwrap();
+    for (task, expected) in [
+        ("t1", owned(DEFAULT_TENANT_ID, Some(&alice))),
+        ("t2", owned(DEFAULT_TENANT_ID, None)),
+        ("t3", owned(&other_org, Some(&alice))),
+        // No session row, no owner.
+        ("no-such-task", None),
+    ] {
+        let session = format!("{task}-{suffix}-s1");
+        assert_eq!(
+            BadgeLedgerStore::session_owner_on(&mut conn, &session).await.unwrap(),
+            expected,
+            "{task}"
+        );
+    }
 }
 
 /// Each ledger row records the organization it is counted under. A row
@@ -1007,6 +1033,77 @@ async fn ledger_organizations(log: &mut TestLog, db: &Database) {
     assert_eq!(requests[0].status, BadgePullRequestStatus::Merged);
     assert_eq!(requests[1].org_id, Some(org_a.clone()));
     assert_eq!(requests[1].latest_head_sha, Some(sha('2')));
+
+    // An observation of an excluded organization (a hidden organization's
+    // session recorded at ingest) records a new commit or request under that
+    // organization, and takes no row over: not one counted under another
+    // excluded organization, not one without an organization.
+    let org_c = uuid::Uuid::new_v4().to_string();
+    let a_and_c_excluded = BadgeOrgExclusions::new([org_a.as_str()], [org_c.as_str()]);
+    record(
+        &org_c,
+        &a_and_c_excluded,
+        commit("s5", 'c', '6', Some('6'), (1, 0), 500),
+    )
+    .await;
+    // Commit 2 of repository a is back under no organization.
+    sqlx::query(&sql).bind(&alice).bind(sha('2')).execute(db.pool()).await.unwrap();
+    record(
+        &org_c,
+        &a_and_c_excluded,
+        commit("s5", 'a', '2', Some('2'), (1, 0), 500),
+    )
+    .await;
+    record(
+        &org_c,
+        &a_and_c_excluded,
+        commit("s5", 'a', '3', Some('3'), (1, 0), 500),
+    )
+    .await;
+    let rows = ledger.commits(&alice).await.unwrap();
+    log.record(format!("excluded observer: {rows:#?}"));
+    let org_of = |repo: char, id: char| {
+        rows.iter()
+            .find(|row| row.repo_fingerprint == hex(repo) && row.commit_sha == sha(id))
+            .unwrap_or_else(|| panic!("row {repo}/{id}"))
+            .org_id
+            .clone()
+    };
+    assert_eq!(org_of('c', '6'), Some(org_c.clone()), "new: under C");
+    assert_eq!(org_of('a', '2'), None, "no organization: not taken by C");
+    assert_eq!(
+        org_of('a', '3'),
+        Some(org_a.clone()),
+        "under excluded A: not moved to excluded C"
+    );
+    request_by(
+        &org_c,
+        &a_and_c_excluded,
+        request("s5", 2, Merged, Some('3'), 500),
+    )
+    .await;
+    request_by(
+        &org_c,
+        &a_and_c_excluded,
+        request("s5", 3, Opened, Some('3'), 500),
+    )
+    .await;
+    let requests = ledger.pull_requests(&alice).await.unwrap();
+    log.record(format!("excluded observer requests: {requests:#?}"));
+    let request_org = |number: u64| {
+        requests
+            .iter()
+            .find(|row| row.pr_number == number)
+            .unwrap_or_else(|| panic!("request {number}"))
+            .org_id
+            .clone()
+    };
+    assert_eq!(
+        request_org(2),
+        Some(org_a.clone()),
+        "not moved to excluded C"
+    );
+    assert_eq!(request_org(3), Some(org_c.clone()), "new: under C");
 }
 
 /// An organization's opt-out defaults off, round-trips, lists the

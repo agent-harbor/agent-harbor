@@ -32,6 +32,20 @@ const PASTE_END: &[u8] = b"\x1b[201~";
 /// joining the rows could restore a changed one (OD-4: a draft that cannot be
 /// read whole is reported, not restored).
 pub fn read_screen_draft(screen: &[&str], idle_prompt: &str, frame: PromptFrame) -> Draft {
+    read_input_row(screen, None, idle_prompt, frame)
+}
+
+/// [`read_screen_draft`], with the input row's text read from `undimmed` (the
+/// rows of `screen` with every dim cell blank, row for row) when it is given.
+/// The prompt and the composer's frame are found in `screen` either way: the
+/// agent may draw its rules dim, and only the text typed after the prompt is
+/// told from a dim suggestion.
+fn read_input_row(
+    screen: &[&str],
+    undimmed: Option<&[&str]>,
+    idle_prompt: &str,
+    frame: PromptFrame,
+) -> Draft {
     // The input row is the last one that starts with the prompt and is no menu
     // option. The terminal model drops the blank cells after an empty prompt, so
     // an empty composer is the bare glyph: matching the prompt with its trailing
@@ -39,7 +53,19 @@ pub fn read_screen_draft(screen: &[&str], idle_prompt: &str, frame: PromptFrame)
     let Some(index) = last_prompt_row(screen, idle_prompt, false) else {
         return Draft::Unreadable;
     };
-    let after_glyph = &screen[index][idle_prompt.trim_end().len()..];
+    let glyph = idle_prompt.trim_end();
+    // An undimmed row that does not start with the glyph (the glyph itself
+    // drawn dim, or a row the two texts do not share) cannot tell typed text
+    // from a suggestion, so the line is not readable: the safe side, which
+    // costs an upgrade (`composer-not-cleared`) and never a prompt.
+    let row = match undimmed {
+        None => screen[index],
+        Some(undimmed) => match undimmed.get(index) {
+            Some(row) if row.starts_with(glyph) => *row,
+            _ => return Draft::Unreadable,
+        },
+    };
+    let after_glyph = &row[glyph.len()..];
     let text = after_glyph.strip_prefix(' ').unwrap_or(after_glyph).trim_end();
     // The first row can be empty while the draft is not (it starts with a
     // newline): rows below the bare glyph, still inside the composer, are text.
@@ -60,7 +86,10 @@ pub fn read_screen_draft(screen: &[&str], idle_prompt: &str, frame: PromptFrame)
 /// screen cannot show a draft whole ([`DraftSource::EmptyOnly`], codex) has an
 /// empty composer (or its placeholder) read as empty and any other text as not
 /// readable, so a draft is reported and never restored truncated; a reading
-/// the screen cannot make at all stays unreadable.
+/// the screen cannot make at all stays unreadable. This is the reading of a
+/// caller that has only the screen's text: a dim suggestion
+/// ([`DraftSource::ScreenDimSuggestion`]) reads as text here, and
+/// [`read_draft_undimmed`] is the reading that tells it apart.
 pub fn read_draft(declaration: &LiveUpgradeDeclaration, screen: &[&str]) -> Draft {
     let read = read_screen_draft(screen, declaration.idle_prompt, declaration.prompt_frame);
     let DraftSource::EmptyOnly { placeholder } = declaration.draft else {
@@ -75,6 +104,34 @@ pub fn read_draft(declaration: &LiveUpgradeDeclaration, screen: &[&str]) -> Draf
         }
         Draft::Empty | Draft::Text(_) => Draft::Unreadable,
         Draft::Unreadable => Draft::Unreadable,
+    }
+}
+
+/// Reads the draft as [`read_draft`] does, given also `undimmed`: the rows of
+/// `screen` with every dim (faint, SGR 2) cell blank, row for row, as the
+/// terminal model gives them.
+///
+/// An agent whose declaration says its empty composer may show a dim
+/// suggestion ([`DraftSource::ScreenDimSuggestion`], Claude Code) has the input
+/// row's text read from `undimmed`: the suggestion is not typed text, so an
+/// empty composer showing one reads as empty (else it would be kept as a draft
+/// at the checkpoint and typed back after the resume, and the line would never
+/// read empty after it is cleared for the quit), and text typed before a dim
+/// tail is read alone. Every other agent reads `screen` as [`read_draft`] does,
+/// so codex's placeholder keeps its `EmptyOnly` rule.
+pub fn read_draft_undimmed(
+    declaration: &LiveUpgradeDeclaration,
+    screen: &[&str],
+    undimmed: &[&str],
+) -> Draft {
+    match declaration.draft {
+        DraftSource::ScreenDimSuggestion => read_input_row(
+            screen,
+            Some(undimmed),
+            declaration.idle_prompt,
+            declaration.prompt_frame,
+        ),
+        DraftSource::Screen | DraftSource::EmptyOnly { .. } => read_draft(declaration, screen),
     }
 }
 

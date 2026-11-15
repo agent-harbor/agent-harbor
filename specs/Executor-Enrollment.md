@@ -465,6 +465,16 @@ in §2.4.2 is identical** — the daemon self-enrolls with the session's bearer
 token, writes a `source = "auto"` row, redeems, and connects. The API key is
 used only for that one exchange and is never written into the session store.
 
+**Declared enrollment (headless hosts).** A host nobody signs in on can declare
+the session instead: a `[servers.<name>]` catalog entry with `enroll = true`,
+`auth_mode = "api_key"` and an `api_key_file`. The per-user daemon then performs
+that same exchange itself whenever the session store holds no session for the
+server (and renews, or re-exchanges, before a mint that needs a fresh token),
+and the rest of §2.4.2 follows unchanged. A declared row is wanted whether or
+not a session exists, so reconciliation never tears it down;
+[Self-Hosted-Fleet.md §3.2.1](Self-Hosted-Fleet.md#321-headless-enrollment-through-the-per-user-daemon)
+is normative for it.
+
 #### 2.4.1 What "as long as the daemon is running" means
 
 The auto-enrollment's lifetime is the **daemon's** lifetime, not the disk's.
@@ -563,6 +573,13 @@ platform session it already holds:
    first enrollment and after a revocation (§2.4.1), never on every daemon
    start.
 
+For a declared enrollment (§2.4 above), a step 0 precedes step 1: with no
+session for the declared server, the daemon exchanges the declared API key for
+one; with a session but no usable SVID, it renews the session first when the
+access token has expired or the last attempt failed, and exchanges the key
+again when the renewal is refused. With a session and a usable SVID it does
+neither, so a restart makes no exchange and no mint.
+
 Steps 2–3 run in the background and never block the `ah` command that spawned
 the daemon. A self-enrollment failure — offline, expired login, server
 unreachable, permission denied — is recorded on the enrollment row and surfaced
@@ -594,8 +611,11 @@ by the unattended `ah login`) or `auto` (written by the daemon). The distinction
 load-bearing in exactly three places:
 
 - **Reconciliation.** On every start the daemon reconciles `auto` rows against
-  the current platform sessions: a session with no row gets one, and a row whose
-  session was removed by `ah logout` is disconnected and its identity wiped.
+  the current platform sessions and declared enrollments: a session with no row
+  gets one, and a row whose session was removed by `ah logout` is disconnected
+  and its identity wiped — unless the configuration declares it, in which case
+  the declaration wins, the row and its identity stay, and the daemon signs in
+  again (Self-Hosted-Fleet.md §3.2.1).
   `operator` rows are never touched by reconciliation — the daemon has no
   authority to un-enroll something a human asserted.
 - **Presence semantics.** An `auto` executor going `Lost` is the expected

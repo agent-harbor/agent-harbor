@@ -334,6 +334,8 @@ impl Daemon {
 }
 
 struct Fixture {
+    /// The session's id: [`SESSION`], unless a test needs one of its own.
+    session: String,
     world: ScratchWorld,
     log: FailureLog,
     daemon: Daemon,
@@ -436,6 +438,7 @@ impl Fixture {
         std::fs::create_dir_all(&runners).unwrap();
         let daemon = Daemon::start(&root.join("tm.sock"));
         Self {
+            session: SESSION.to_string(),
             session_socket: root.join("ses.sock"),
             runners,
             world,
@@ -453,8 +456,8 @@ impl Fixture {
 
     fn manifest(&self, generation: Option<u64>) -> PathBuf {
         match generation {
-            None => self.runners.join(format!("{SESSION}.json")),
-            Some(generation) => self.runners.join(format!("{SESSION}.{generation}.json")),
+            None => self.runners.join(format!("{}.json", self.session)),
+            Some(generation) => self.runners.join(format!("{}.{generation}.json", self.session)),
         }
     }
 
@@ -474,7 +477,7 @@ impl Fixture {
             command.arg("--passthrough");
         }
         command
-            .args(["--session-id", SESSION, "--agent-software", "claude"])
+            .args(["--session-id", &self.session, "--agent-software", "claude"])
             .args(["--agent-version", "2.1.312"])
             .arg("--session-socket")
             .arg(&self.session_socket)
@@ -741,7 +744,12 @@ async fn start_session_with(
         tree,
         successor_manifests: vec![fixture.manifest(Some(2)), fixture.manifest(Some(3))],
     };
+    session_started(fixture, running)
+}
 
+/// Wait for the runner the test started to have a running agent whose native
+/// session the recorder follows, and for its manifest (see [`start_session`]).
+fn session_started(fixture: Fixture, running: Running) -> Started {
     // The agent starts under the real launch and names its native session.
     wait_for("the agent to start", PATIENCE, || {
         fixture.agent_log().contains("native:")
@@ -1076,6 +1084,260 @@ async fn the_headless_runner_stops_its_agent_and_a_new_runner_resumes_the_conver
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_native_runner_stops_its_agent_and_a_new_runner_resumes_the_conversation() {
     stops_and_resumes(false, "resume-native").await;
+}
+
+/// Whether a systemd user manager answers on this host, so a runner can be
+/// hosted as a transient user service, as `ah <agent>` hosts a viewed run's
+/// runner (`specs/Live-Upgrades.md` § Who starts the runner).
+fn user_manager_available() -> bool {
+    std::process::Command::new("systemctl")
+        .args(["--user", "show-environment"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// The transient user services a test started, stopped when it ends.
+struct Units(Vec<String>);
+
+impl Drop for Units {
+    fn drop(&mut self) {
+        for unit in &self.0 {
+            let _ = std::process::Command::new("systemctl")
+                .args(["--user", "stop", "--quiet"])
+                .arg(format!("{unit}.service"))
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
+/// The service unit whose cgroup holds `pid`, read from `/proc/<pid>/cgroup`.
+fn service_of(pid: u32) -> Option<String> {
+    let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+    cgroup.lines().find_map(|line| {
+        line.rsplit('/')
+            .next()
+            .filter(|leaf| leaf.ends_with(".service"))
+            .map(str::to_string)
+    })
+}
+
+/// Whether the user manager reports `unit` active.
+fn unit_active(unit: &str) -> bool {
+    std::process::Command::new("systemctl")
+        .args(["--user", "is-active", "--quiet"])
+        .arg(format!("{unit}.service"))
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// Start `command` as the transient user service `unit`, the way `ah <agent>`
+/// starts a viewed run's runner (`launch_detached_run_in_user_unit` in
+/// `crates/ah-cli/src/detach.rs`): the user manager is its parent, its
+/// environment (this process's, with the command's changes) goes through an
+/// environment file, and its output is appended to `log`.
+fn start_in_unit(command: &std::process::Command, unit: &str, dir: &Path, log: &Path) {
+    let mut env: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString> =
+        std::env::vars_os().collect();
+    for (name, value) in command.get_envs() {
+        match value {
+            Some(value) => env.insert(name.to_os_string(), value.to_os_string()),
+            None => env.remove(name),
+        };
+    }
+    let mut body = String::new();
+    for (name, value) in &env {
+        let (Some(name), Some(value)) = (name.to_str(), value.to_str()) else {
+            continue;
+        };
+        let assignable = name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !assignable || value.contains(['\n', '\r']) {
+            continue;
+        }
+        let value = value.replace('\\', "\\\\").replace('"', "\\\"");
+        body.push_str(&format!("{name}=\"{value}\"\n"));
+    }
+    // The values are the test's environment: the file is this user's alone,
+    // created exclusively, and deleted once the unit has read it (`Type=exec`
+    // makes `systemd-run` return only after the program is executed).
+    let env_file = log.with_extension("env");
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&env_file)
+            .expect("the unit's environment file");
+        file.write_all(body.as_bytes()).expect("write the environment file");
+    }
+    let status = std::process::Command::new("systemd-run")
+        .args(["--user", "--quiet", "--collect", "--property=Type=exec"])
+        .arg(format!("--unit={unit}"))
+        .arg(format!("--working-directory={}", dir.display()))
+        .arg(format!(
+            "--property=StandardOutput=append:{}",
+            log.display()
+        ))
+        .arg(format!("--property=StandardError=append:{}", log.display()))
+        .arg(format!("--property=EnvironmentFile={}", env_file.display()))
+        .arg("--")
+        .arg(command.get_program())
+        .args(command.get_args())
+        .status()
+        .expect("systemd-run");
+    let _ = std::fs::remove_file(&env_file);
+    assert!(status.success(), "systemd-run could not start {unit}");
+}
+
+/// The prefix of the session ids, and so of the unit names
+/// (`ah-runner-<session>-<generation>`), of the unit-hosted test: followed by
+/// the test process's pid, so a run never touches another's units and a later
+/// run can find the units a killed run left.
+const UNIT_TEST_SESSION_PREFIX: &str = "utest";
+
+/// A session id no other run of the unit-hosted test shares, on this host or
+/// in another checkout: `utest-<pid>-<nanoseconds>`.
+fn unit_test_session() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.subsec_nanos());
+    format!("{UNIT_TEST_SESSION_PREFIX}-{}-{nanos}", std::process::id())
+}
+
+/// Stop the units an earlier run of the unit-hosted test left behind (it was
+/// killed before its `Units` were dropped): those whose session names a test
+/// process that is gone. A unit of a run that is still going is left alone.
+fn stop_units_left_by_dead_runs() {
+    let prefix = format!("ah-runner-{UNIT_TEST_SESSION_PREFIX}-");
+    let Ok(listed) = std::process::Command::new("systemctl")
+        .args([
+            "--user",
+            "list-units",
+            "--all",
+            "--plain",
+            "--no-legend",
+            "--no-pager",
+        ])
+        .arg(format!("{prefix}*"))
+        .reliable_output()
+    else {
+        return;
+    };
+    for line in String::from_utf8_lossy(&listed.stdout).lines() {
+        let Some(unit) = line.split_whitespace().next() else {
+            continue;
+        };
+        let Some(pid) = unit.strip_prefix(&prefix).and_then(|rest| rest.split('-').next()) else {
+            continue;
+        };
+        if pid.parse::<u32>().is_ok() && !Path::new("/proc").join(pid).exists() {
+            let _ = std::process::Command::new("systemctl")
+                .args(["--user", "stop", "--quiet"])
+                .arg(unit)
+                .status();
+        }
+    }
+}
+
+/// A runner hosted as its own transient user service, as `ah <agent>` hosts a
+/// viewed run's runner on Linux, hands the session to a new runner in a unit of
+/// its own, named for its generation (`ah-runner-<id>-2`): the old unit ends
+/// with the old runner and everything left in its cgroup, and the new runner
+/// outlives it (`specs/Live-Upgrades.md` § Who starts the runner, rule 1; §
+/// Stop and resume, step 4). A successor that was the old runner's child would
+/// be in the old unit and be stopped with it.
+///
+/// Skipped, with a line saying so, where no systemd user manager answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_runner_hosted_as_its_own_unit_hands_over_to_a_unit_of_its_own() {
+    if !user_manager_available() {
+        // `eprintln!` is disallowed (specs/Logging-Guidelines.md); the
+        // fixture's own notes go to stderr this way too.
+        let _ = std::io::Write::write_fmt(
+            &mut std::io::stderr().lock(),
+            format_args!("skipped: no systemd user manager answers on this host\n"),
+        );
+        return;
+    }
+    stop_units_left_by_dead_runs();
+    let mut fixture = Fixture::new("unit-hosted");
+    fixture.session = unit_test_session();
+    let session = fixture.session.clone();
+    let old_unit = format!("ah-runner-{session}-1");
+    let new_unit = format!("ah-runner-{session}-2");
+    // Every unit of this run, the rollback's included, is stopped by name when
+    // the test ends; none is signalled by pid.
+    let _units = Units(vec![
+        old_unit.clone(),
+        new_unit.clone(),
+        format!("ah-runner-{session}-3"),
+    ]);
+    let log = fixture.world.path().join("recorder.log");
+    start_in_unit(&fixture.recorder(true), &old_unit, &fixture.repo, &log);
+    let running = Running {
+        tree: ah_test_process_tree::ProcessTree::new("unit-hosted"),
+        successor_manifests: Vec::new(),
+    };
+    let Started {
+        fixture,
+        _running,
+        native,
+        old_pid,
+        ..
+    } = session_started(fixture, running);
+    assert_eq!(
+        service_of(old_pid).as_deref(),
+        Some(format!("{old_unit}.service").as_str()),
+        "the old runner is hosted as its own unit"
+    );
+
+    let hooks = Hooks::of(&fixture);
+    ask(&fixture, &hooks, &launcher_of_a_build(fixture.world.path())).await;
+    wait_for("the runner to answer", PATIENCE, || {
+        !fixture.daemon.prepared().is_empty()
+    });
+    assert_eq!(
+        fixture.daemon.prepared(),
+        vec![UPGRADE_PREPARED_FENCED],
+        "a unit-hosted runner is replaced, not refused: {}",
+        std::fs::read_to_string(&log).unwrap_or_default()
+    );
+
+    wait_for("the new runner to confirm the resume", PATIENCE, || {
+        manifest_json(&fixture.manifest(Some(2))).is_some_and(|m| m["state"] == "resumed")
+    });
+    let new_pid =
+        manifest_json(&fixture.manifest(Some(2))).unwrap()["pid"].as_u64().unwrap() as u32;
+    assert_eq!(
+        service_of(new_pid).as_deref(),
+        Some(format!("{new_unit}.service").as_str()),
+        "the new runner is a unit of its own, named for its generation"
+    );
+    wait_for("the old runner to exit", PATIENCE, || {
+        process_ended(old_pid)
+    });
+    wait_for("the old unit to end", PATIENCE, || !unit_active(&old_unit));
+    // The old unit's end stops what was left in its cgroup; the new runner was
+    // not there.
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(
+        !process_ended(new_pid),
+        "the new runner outlives the old runner's unit"
+    );
+    assert!(unit_active(&new_unit), "and its own unit is active");
+    let launches = agent_launches(&fixture.agent_log());
+    assert_eq!(launches.len(), 2, "the agent started twice: {launches:?}");
+    let resume = launches[1].iter().position(|a| a == "--resume").expect("--resume");
+    assert_eq!(
+        launches[1][resume + 1],
+        native,
+        "it resumes the conversation"
+    );
 }
 
 /// What the daemon used to send (the build's runtime root, a directory) is

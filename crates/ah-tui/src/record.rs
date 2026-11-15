@@ -5987,7 +5987,8 @@ fn stop_refusal_for(
     }
 }
 
-/// Whether this process is a transient `ah-runner-*` user service.
+/// Whether this process is a transient `ah-runner-*` user service, whose
+/// successor must then be a unit of its own (`upgrade_stop::spawn_successor`).
 fn runner_is_unit_hosted() -> bool {
     std::fs::read_to_string("/proc/self/cgroup")
         .is_ok_and(|text| crate::runner_handover::unit_hosted_from_cgroup(&text))
@@ -8796,7 +8797,6 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         &crate::runner_handover::HostFacts {
             embedded_viewer: false,
             private_session_socket: _own_session_socket.is_some(),
-            unit_hosted: runner_is_unit_hosted(),
         },
     );
     let upgrade_runner = upgrade_runner_for(&args, stop_refusal);
@@ -12429,7 +12429,6 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             // A recorder that draws its viewer is the viewer: nothing replaces it.
             embedded_viewer: !args.headless,
             private_session_socket: _own_session_socket.is_some(),
-            unit_hosted: runner_is_unit_hosted(),
         },
     );
     let mut upgrade_runner = upgrade_runner_for(&args, stop_refusal);
@@ -14260,10 +14259,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         // upgrade (OD-4).
                         if activity.record().ui == ah_agent_activity::Ui::IdlePrompt {
                             if let Some(declaration) = recorded_declaration {
-                                let screen = session.visible_text();
-                                let rows: Vec<&str> = screen.lines().collect();
+                                let screen = session.visible_texts();
                                 activity.apply(ah_agent_activity::Signal::Draft(
-                                    ah_agent_activity::read_draft(declaration, &rows),
+                                    composer_reading(Some(declaration), Some(&screen)),
                                 ));
                             }
                         }

@@ -1,0 +1,210 @@
+#+TITLE: A logout can leave the AppImage runtime's FUSE mount dead in /tmp
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-13
+  :observed_in: the x64 AppImage 0.6.17 built from bg-packaging (sha256 0571bc81b699839f979bbc1924f1f7c2b07db5acf8960f7bc6978559d1246930), whose runtime is electron-builder's AppImageKit type-2 runtime with Ubuntu 24.04's libfuse2t64 2.9.9 and fuse3 3.14 (fusermount); just test-linux-appimage-runtime-incus in an unprivileged Incus container
+  :area: the AppImage runtime (electron-builder's), at logout; the Background Process unit's control group
+  :END:
+
+* Observed
+
+  After =loginctl terminate-user=, a mount of the image can stay in
+  =/proc/mounts= with no process serving it. =stat= on its directory then
+  fails with "Transport endpoint is not connected". In the third run, the
+  unit's own mount (=/tmp/.mount_Agent 1B5lJm=, Tier 1's at the first
+  logout) was left like this, and each later logout added more, from the
+  unit and from GUI runs. The fourth run left the unit's mount dead at its first logout
+  too. In the second run the first logout left none, and
+  in the exploration before the test the one logout did. =systemctl --user stop=
+  of the unit unmounted the image every time in those runs. In the review's
+  runs of 2026-11-15 (image sha256 974e1947...) it did not always: in one run
+  the stop of the FUSE step, about 1 s after the unit's login start, left the
+  unit's mount (=/tmp/.mount_implem894ZMV=) dead, and the test failed there.
+  The passing review run left five dead mounts from its earlier logouts,
+  while its three closing cycles left none.
+
+  The journal of the logout in the third run shows the order: the compositor
+  exits, Tier 1 exits with status 1 ("Error reading events from display:
+  Broken pipe"), the unit fails, and 2 s later the user manager stops
+  everything on its way to =exit.target=.
+
+* Expected
+
+  specs/Agent-Harbor-GUI.md § "Background Process Login Start From an
+  AppImage", the paragraph on the unit under systemd: when Tier 1 exits,
+  systemd stops the rest of the group, which unmounts the image. Only a
+  daemon killed with SIGKILL may leave an empty directory. A dead mount is
+  more than that: it stays until reboot or until someone with the right to
+  unmount it runs =fusermount -u=, and listing /tmp shows it as
+  =d?????????=.
+
+* Root cause (investigated 2026-11-13)
+
+  The runtime has a teardown race, recorded for upstream in
+  issues/2026-11-13-the-appimage-runtime-loses-its-fuse-mount-when-sigterm-meets-its-last-client-exiting.org
+  with a minimal reproduction and the source lines, and in the spec as
+  fact A19. Its FUSE daemon removes libfuse's signal handlers before it
+  unmounts. A SIGTERM, or a SIGPIPE from its own keepalive thread, that
+  arrives in between kills it with the image still mounted. The unit supplies
+  the trigger: with the default =KillMode=control-group= systemd sends
+  SIGTERM to Tier 1 and the FUSE daemon together. That happens when the unit
+  is stopped, and also when Tier 1 exits on its own, as it did at logout when
+  its compositor went away (the daemon then also sends itself SIGTERM, once
+  the keepalive pipe breaks).
+
+  What rule 4's amendment changed (A): in a session that starts
+  =graphical-session.target=, logout now stops the unit through =PartOf=
+  while the compositor is still up. Tier 1 no longer dies first, but the
+  stop still sends SIGTERM to both processes, so the race remains. In an
+  exploratory container, a systemd-managed session left 2 dead mounts in 12
+  logouts (4 untraced, 8 traced). The session's own logout ordering cannot
+  remove the race.
+
+  Experiments in the same container, each a real =systemd --user=, with a
+  drop-in that only that container's user had:
+  - =KillMode=mixed=: SIGTERM goes to Tier 1 only. The daemon stops by
+    itself (one SIGTERM, from its keepalive thread) and unmounts. 0 dead
+    mounts in 13 stops: 4 with Tier 1 exiting on its own, 3 =systemctl --user
+    stop=, 6 logouts.
+  - default (control-group): two SIGTERMs from different senders reached the
+    daemon in 4 of 6 traced logouts and in 3 of 4 Tier 1 exits. Before rule
+    4, 10 logout cycles (=loginctl terminate-user=, Ubuntu's sway session)
+    left 9 dead mounts in all; some cycles left two, from the failed first
+    start's mount and from Tier 1's. After it, in the systemd-managed
+    session, 1 of 4 untraced cycles and 1 of 8 traced cycles left one.
+
+* Why the unit's side is not fixed here
+
+  =KillMode=mixed= sends the final SIGKILL, after =TimeoutStopSec= (90 s by
+  default), to every other process of the unit. Tier 1 starts the =ah=
+  daemon on demand, with =setsid= but inside its own control group
+  (specs/Auto-Daemonization.md, "On-demand spawn"; =submit_task_to_daemon=).
+  That daemon is meant to outlive its caller, and it holds the mount open
+  (spec rule 5). With =mixed=, a stop or a logout after the user submitted a
+  task would wait 90 s, then SIGKILL the daemon and the FUSE daemon. That is
+  a dead mount again, and a daemon killed without its shutdown. Today the
+  daemon gets SIGTERM with the rest. Choosing between these, or moving the
+  daemon out of the unit, decides the daemon's lifetime, which BPP-M2i's
+  specs do not cover. Options for the operator:
+  1. =KillMode=mixed= with a short =TimeoutStopSec=: fixes the common case
+     (no daemon in the unit), and turns the daemon's SIGTERM into a SIGKILL
+     after the timeout, with the dead mount still possible then.
+  2. Start the daemon from Tier 1 outside the unit (a transient user scope,
+     or the daemon's own =agent-harbor-daemon.service=), then =KillMode=mixed=.
+     The unit then holds only Tier 1 and the runtime. This needs an
+     Auto-Daemonization.md decision.
+  3. Ship a runtime with the teardown fixed (upstream type2-runtime, then an
+     electron-builder that uses it, or a patched runtime in our build).
+  4. Accept the remaining risk until upstream fixes it: a dead mount at
+     =/tmp/.mount_*= that lasts until reboot. It costs nothing at runtime, and
+     each login mounts the image afresh.
+
+  With rule 4 in the real image (Incus run 2, 2026-11-14, sha256
+  974e1947...): the three closing logout cycles in the systemd-managed
+  session left no dead mount, but four other logouts of the same run did
+  (the extract-mode logout, two in Ubuntu's sway session, one after the GUI
+  runs, whose own FUSE daemons the compositor's stop signals together with
+  their clients).
+
+  Until then, =just test-linux-appimage-runtime-incus= asserts that no
+  logout of its closing cycles, and the =systemctl --user stop= of its FUSE
+  step, leaves a dead mount, so it can fail while this is open (it passed in
+  run 2 by chance). Such a failure names this issue as a known open defect,
+  and a passing run lists the dead mounts its other logouts left the same
+  way (=known_open_defects= in evidence.json).
+
+* Designing the operator's choice (2026-11-14)
+
+  The operator chose option 2, "Move the daemon out of the unit, then
+  KillMode=mixed" (approved in principle 2026-11-14 by Zahary Karadjov; final
+  text pending). For =KillMode=mixed= to be sound, nothing but Tier 1 and the
+  runtime may stay in the unit holding the runtime's keepalive pipe:
+  whatever does is left to the final SIGKILL after =TimeoutStopSec=, together
+  with the FUSE daemon, which is the dead mount again. Designing it found
+  three kinds of process that Tier 1 starts inside the unit, all of which hold
+  the pipe (it is not close-on-exec):
+
+  1. The daemon, from Tier 1's =submit_task_to_daemon= (=ah_server::ensure_daemon_running=,
+     =AH_BACKGROUND_AH_BIN= from Tier 1's mount, =setsid=).
+  2. The daemon again, from the CLI's own on-demand spawn, when the voice
+     entry runs =ah task create --voice-prompt-file …= (=AhCliAudioCommandRunner=).
+  3. A tmux server and its agent panes, started by Tier 1's task launcher
+     (=ah_tui_multiplexer::SessionLauncher=, =tmux new-session -d=) or by
+     that =ah task create=, whenever the user has no tmux server running. A
+     tmux server and its panes inherit a non-close-on-exec descriptor: checked
+     on home-pc with tmux 3.6a, a private socket and a FIFO on fd 9; both the
+     server and the pane held it.
+
+  Moving the daemon alone leaves 3. So whenever a task had been started, a
+  logout or stop would wait =TimeoutStopSec=, SIGKILL tmux, its agents and the
+  FUSE daemon, and leave a dead mount. A 10-cycle Incus assertion could not
+  be deterministic. The daemon's own transient unit would also need the same
+  treatment for its own mount: its children (REST sessions, foreground agents)
+  inherit its keepalive pipe.
+
+  Options, for the operator:
+  - A. The chosen design, extended to everything Tier 1 starts. Run the
+    daemon in its own transient user service through the image's own entry
+    point; the dispatcher gains a CLI entry, and both spawn paths route
+    through =systemd-run --user= when they run inside the Background Process
+    unit. Start task sessions, the tmux server included, outside the unit as
+    well. Make the keepalive pipe close-on-exec in Tier 1. Give the daemon's
+    unit the same =KillMode=mixed=. This changes ah-server's on-demand spawn,
+    Tier 1, the multiplexer launcher and the dispatcher. It also changes
+    lifetimes: the daemon and sessions would no longer end when the unit stops
+    (today they do), unless their units are tied to the session too. That is
+    a wider change than the decision covered.
+  - B. =KillMode=mixed= with the keepalive pipe made close-on-exec in Tier 1
+    only, and a short =TimeoutStopSec=. Tier 1's exit then unmounts cleanly.
+    Whatever Tier 1 started from the mount (the daemon, =ah= in tmux panes)
+    loses its executable and dies of SIGBUS, or by the SIGKILL at the timeout.
+    Tasks end as today, but the daemon loses its graceful shutdown (recording
+    flush, PID-file cleanup). Small change, worse shutdown.
+  - C. Start Tier 1 at login from the private extraction of rule 6 on every
+    host, not only on hosts without FUSE. No FUSE mount is under the unit,
+    =KillMode= stays as it is, and the daemon, tmux and tasks behave exactly
+    as today. It costs one extraction per version in the user's cache (684 MiB
+    for 0.6.16, pruned by =install=) and the extraction at the first start
+    after an update. The login start itself took 1.37 s in Incus run 2.
+    Changes rule 1 and rule 6 only; the GUI's own mounts keep the race.
+  - D. Ship our own runtime with the teardown fixed: a patched
+    AppImage/type2-runtime, reached through an upgrade of electron-builder's
+    appimage toolset (electron-builder 25.1.8 ships the legacy AppImageKit
+    runtime; see the runtime issue's "Upstream state"). It fixes every mount,
+    the GUI's included, but changes the build.
+  - E. Accept the residual dead mounts until upstream fixes the runtime.
+
+  Recommendation: C for BPP-M2i, which is the tightest change that removes
+  the dead mount without touching the daemon's or the sessions' lifetimes,
+  with the runtime's race filed upstream as the real fix. No code was
+  changed for any of the options.
+
+* Open: the operator's choice (2026-11-14)
+
+  No design is approved. The operator's earlier choice ("move the daemon out
+  of the unit, then =KillMode=mixed=", approved in principle 2026-11-14 by
+  Zahary Karadjov) was found unsound above, and A and B are not proposed.
+  BPP-M2i stays partially_completed until the operator picks one of these
+  four:
+  1. C, and file the runtime's race upstream: Tier 1 starts at login from the
+     private extraction on every host; the upstream-facing issue
+     (issues/2026-11-13-the-appimage-runtime-loses-its-fuse-mount-when-sigterm-meets-its-last-client-exiting.org)
+     is filed with AppImage/type2-runtime.
+  2. C without filing anything upstream.
+  3. D: our own fixed type2-runtime, with the electron-builder appimage
+     toolset upgrade that lets the build use it.
+  4. E: accept the residual dead mounts until upstream fixes the runtime.
+
+  Nothing has been filed upstream.
+
+* Notes
+
+  The first note here, before the root cause was found, guessed that the
+  FUSE daemon's unmount was killed or could not finish while the user
+  manager tore the session down; "Root cause" above replaces it. Evidence of
+  the first observations: the "mounts after logout"
+  observations in .result/test-logs/appimage-runtime-incus-uab3031p/evidence/evidence.json
+  and its 99-final/journal.txt, copied to the BPP-M2i scratchpad
+  (bpp-m2i-incus/run3).

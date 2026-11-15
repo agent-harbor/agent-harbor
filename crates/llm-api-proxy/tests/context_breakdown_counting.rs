@@ -31,6 +31,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use ah_llm_cost::context_breakdown::{CharsOverFour, CountingMethod, CountingReason, TokenCounter};
+// Used only by the Linux network-namespace sandbox test below; unconditional,
+// it fails clippy's `unused_imports` on every other host.
+#[cfg(target_os = "linux")]
 use ah_process_output::ReliableOutput;
 use llm_api_proxy::context_breakdown::tokenizers::{
     ClaudeLegacyBpe, Family, Tokenizers, family_of,

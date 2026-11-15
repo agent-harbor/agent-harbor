@@ -439,7 +439,10 @@ declare const ah: {
 `HANDOFF_DECLINED` (the person declined), `HANDOFF_TIMEOUT`
 (`expires_in_secs` passed with nobody finishing), `HANDOFF_CANCELLED` (the
 request was withdrawn), `HANDOFF_UNAVAILABLE` (no inbox to raise it in, or
-the calling `ah` does not answer handoff requests) or `INVALID_ARGUMENT`.
+the calling `ah` does not answer handoff requests), `HANDOFF_RATE_LIMITED`
+(inside an agent session, the session's bound of handoffs is reached, see
+[Bounds](#handing-the-page-to-a-person); nothing was raised) or
+`INVALID_ARGUMENT`.
 The script keeps its page through the wait, so after a resolve or a
 rejection it carries on with the same page. `--timeout` bounds the whole run,
 the person's turn included: give a script that may hand off a timeout long
@@ -527,6 +530,7 @@ refuses leaves the agent without a session, and the launcher prints why.
 | `GET /api/v1/browser-instances`              | The session's instances (`ah browser instance list`)                                             |
 | `DELETE /api/v1/browser-instances/{profile}` | Stop the session's instance of a profile (`ah browser instance kill <profile>`)                  |
 | `GET /api/v1/browser-handoffs`               | The measurements of the handoffs raised for this session (`ah browser handoffs list`)            |
+| `POST /api/v1/browser-network`               | The launch narrows the session's browser network to none (`{"network":"none"}`); never widens    |
 
 The code is `crates/ah-rest-server/src/browser_hosts.rs` (routes,
 authorization) and `crates/ah-cli/src/browser_session.rs` (the session's
@@ -598,7 +602,24 @@ browser-profile:<name>`), which puts it in the session's capability token.
   the public network only (the daemon reads the session's network from its
   record at each call and gives the helper `AH_BROWSER_SESSION_NETWORK` =
   `public` or `none`; absent or malformed in a daemon-hosted run, the host
-  allows none). The helper's Electron host routes every request of the
+  allows none). The launch can run the sandbox with less network than the
+  stored request: a third-party Extra set clamps it off, or, on Linux, an
+  egress allowlist restricts it to named hosts, which the browser's
+  `public`-or-`none` network cannot express, so it is none for the browser.
+  A direct launch passes that narrowed value when it asks for its session.
+  An `ah agent start` the daemon's executor launches holds the session's
+  token already: before its agent starts, whenever its sandbox gives the
+  browser no network (whatever its own `--allow-network` says, since the
+  daemon reads the stored request instead), it reports that
+  (`POST /api/v1/browser-network`, `{"network":"none"}`, audited as
+  `browser_network_narrowed`), and it does not start the agent when the
+  report is not recorded. The route only narrows (the token is also the
+  agent's; any other value is `400`, audited as
+  `browser_network_widen_refused`), and the daemon keeps a narrowing for the
+  session's lifetime, also across its own restart (in
+  `browser-session-networks.json` beside its database; a ledger it cannot
+  read stops the daemon rather than widen those sessions)
+  (`crates/ah-rest-server/src/browser_network.rs`). The helper's Electron host routes every request of the
   profile (HTTP, HTTPS, WebSockets, `browser.fetch`, page script, service
   workers) through a filtering proxy of its own on loopback
   (`session.setProxy` with `<-loopback>`, so loopback is not bypassed;
@@ -627,7 +648,15 @@ browser-profile:<name>`), which puts it in the session's capability token.
   sends no UDP outside the proxy (`disable_non_proxied_udp`).
 - **Bounds.** A session has at most four browser calls running at once
   (`429`, `TOO_MANY_RUNS`, beyond), and the daemon reads at most 64 MiB of a
-  helper's output.
+  helper's output. A session cannot flood the person's inbox with handoffs:
+  the daemon's browser host raises a handoff for a session only while the
+  session has fewer than four open and raised fewer than twelve in the last
+  hour (`ah_notification_routing::session_handoff::check_session_handoff_quota`,
+  the check and the insert serialized across the session's helpers by a
+  lock beside the store). Past the bound nothing is raised: the script's
+  `requestHumanAttention` rejects with `HANDOFF_RATE_LIMITED` and a message
+  naming the bound, the run records the handoff as `failed`, and the refusal
+  is audited (`ah_audit` event `handoff_rate_limited`).
 
 **Measurements.** Each handoff's measurements live in the request itself,
 `payload.extras.handoff`, written when the request is raised and updated as
@@ -758,7 +787,10 @@ for such an agent and for the script:
 | A session without the network asking the daemon to browse              | `403`: a session whose sandbox has no network drives no browser                                                                                                                      |
 | A page of its own put in front of the person through the daemon        | Not proxied: only a handoff a running daemon helper attested is served, and in an opaque origin (CSP `sandbox`)                                                                      |
 | Keeping a browser instance past the session's end                      | Stopped when the session ends; a run is stopped as soon as its session ends                                                                                                          |
-| `browser.setInputFiles` in a run of the daemon's host                  | Refused (`FILE_INPUT_REFUSED`): the host reads outside the session's sandbox                                                                                                         |
+| `browser.setInputFiles` in a run of the daemon's host                  | Refused (`FILE_INPUT_REFUSED`), per-run page and durable instance alike: the host reads outside the session's sandbox                                                                |
+| `ah browser instance info\|attach\|shell` inside a session             | Refused before reading anything: they read the host's instance registry and would hand out a host shell                                                                              |
+| Flooding the person's inbox with handoffs                              | At most four open and twelve an hour per session; past that `HANDOFF_RATE_LIMITED`, nothing raised, audited                                                                          |
+| Its browser reaching a network its launch's sandbox does not           | The launch reports a narrowed network before the agent starts; the route never widens                                                                                                |
 | The notification library from any `ah` process (`record_response`)     | Refused (`PersonAnswerRequired`); the request stays open                                                                                                                             |
 | A row written into the store around the library, without the view URL  | Not the person's answer: the handoff ends `failed`                                                                                                                                   |
 | The view without its token                                             | `404`                                                                                                                                                                                |
@@ -776,19 +808,31 @@ hold the URL and the broker key in memory while the handoff is open; nor a
 same-user process outside a sandbox that writes the routes or the store
 around the daemon.
 
-**Not yet.** The WebUI inbox card does not show the measurements (they are
-in the request's `payload.extras.handoff`, which no WebUI view renders). A
-handoff request is a Notification Routing notification, not a session inbox
-item, so `ah inbox list` does not show it; on the command line only `ah
-browser handoffs list` does. A direct launch's browser session lives in the
+Nor is a person who picks a file in a native file chooser a page opens in
+a daemon-hosted run: the chooser appears on the desktop of the daemon's host,
+and the file goes to the page only if a person there chooses it.
+
+**Where the person sees a handoff.** The person's inbox is Notification
+Routing's: the signed-in WebUI's dashboard lists the open handoffs
+(`GET /api/v1/notifications?recipient_role=operator&open=true&kind=<the
+four handoff kinds>`) with their timings (requested and how long it has
+waited, when the person took over and after how long, the person's time so
+far), and the handoffs that ended in the last day with their final timings
+(the person's time, how it ended, whether the flow completed;
+`webui/shared/src/components/inbox/BrowserHandoffCard.tsx`). `ah inbox list`
+lists the open handoffs after the selector's items
+([CLI/inbox.md](../CLI/inbox.md#ah-inbox-list)); `ah browser handoffs
+list|export` reads every handoff's measurements.
+
+**Limits as built.** A direct launch's browser session lives in the
 daemon's memory: a daemon that restarts while the launch runs ends it, and
 the agent's later `ah browser` calls are refused (`401`) for the rest of the
-launch.
-Inside a session `browser.setInputFiles` is
-refused rather than given the files the session itself may read, and
-`instance info|attach|shell` are not available. The daemon's proxy of the
-view admits the hosts listed above; a deployment reached under another name
-lists it in `AH_DAEMON_ALLOWED_HOSTS`.
+launch. Inside a session `browser.setInputFiles` is refused rather than
+given the files the session itself may read, and `instance info|attach|shell`
+are refused (a session's instances are named by profile and listed with
+`instance list`). The daemon's proxy of the view admits the hosts listed
+above; a deployment reached under another name lists it in
+`AH_DAEMON_ALLOWED_HOSTS`.
 
 ### Profile resolution semantics
 

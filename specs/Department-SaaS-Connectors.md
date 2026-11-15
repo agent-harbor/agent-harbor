@@ -218,6 +218,67 @@ skills = true
 credentials = true
 ```
 
+### The connector server (`ah-mcp-connector`)
+
+> **Status (M4, agent-proposed, pending human approval):** ✓ the framework;
+> ☐ every connector. The handlers are M4-M6 deliverables, so a production
+> build serves no connector name yet.
+
+Every built-in connector declares the same stdio MCP server,
+`ah-mcp-connector <connector> --mode <access_mode>`, as in the manifest above.
+It is one binary, built from the crate `crates/ah-mcp-connector`, that hosts
+every built-in connector's handler and selects one by its first argument. Its
+behaviour is shared by every connector:
+
+- **Command line.** The grammar is exactly
+  `<connector> --mode <read-only|write-gated>` (or `--mode=<value>`). Any
+  other argument, a repeated `--mode`, or another mode value is a usage error
+  (exit status 2).
+  So is a connector name the build does not serve, and the error lists the
+  names it does serve. The set of connectors is compiled in: a manifest or
+  workspace cannot add one. What each mode changes is specified with that
+  connector's handlers. The mode is not the consent boundary: the Connector
+  Tool Gateway in front of the server is.
+- **Protocol.** MCP over stdio: JSON-RPC 2.0, one message per line. The server
+  answers `initialize` (it echoes the client's protocol revision when it speaks
+  that revision, `2025-06-18`, `2025-03-26` or `2024-11-05`, and answers with the
+  newest otherwise), `ping`, `tools/list` (every tool with its JSON Schema
+  `inputSchema`, on one page) and `tools/call`. Malformed input never stops it.
+  Invalid JSON gets `-32700`. A batch, a non-object, a missing or wrong
+  `jsonrpc` or `method`, or an id that is not a string or number gets
+  `-32600`. A line over 16 MiB, the gateway's limit, gets `-32600` and is
+  skipped. An unknown method gets `-32601`. Bad params, an unknown tool,
+  arguments that are not an object, or arguments the tool rejects get
+  `-32602`. Notifications, and responses (the server sends no requests), get
+  no answer. A tool that ran and failed is a tool result with `isError: true`,
+  which the model can see. Stdout carries protocol messages only. A startup
+  failure is reported on stderr with nothing written to stdout.
+- **Handlers.** A connector implements a transport-independent handler trait
+  (`ConnectorHandler`: its tools, and the execution of one call), so it can be
+  served over stdio or driven in process.
+- **Outbound HTTP.** Handlers reach their SaaS API only through the crate's
+  client, which keeps a later egress broker sound:
+  1. It sends `https` requests through the proxy `HTTPS_PROXY` (or
+     `https_proxy`) names, as `CONNECT` tunnels. It trusts the PEM bundle that
+     `SSL_CERT_FILE` names in addition to the built-in public roots, so a
+     broker terminating TLS with a per-session CA is accepted. `HTTP_PROXY`,
+     `ALL_PROXY` and `NO_PROXY` are not read, so a connector never routes
+     around the proxy it was given. An unusable proxy URL, or a bundle that
+     cannot be read or holds no certificate, refuses startup (exit status 1).
+  2. Each connector's API base is a constant in its handler's source (an
+     `https` origin with an optional path prefix). A request path is joined
+     under it, and a path that would leave it is refused: another authority,
+     `..`, a backslash or a fragment. **No argument, environment variable,
+     manifest option or workspace file can change where a connector sends its
+     credential.** The only override exists for tests: it is compiled only
+     with the crate's `test-hooks` feature, which only the crate's own tests
+     enable.
+  3. It never follows a redirect. A `3xx` reaches the handler as a response,
+     because carrying the credential to the host a redirect names is the
+     broker's decision (§ Destination lock rule 4).
+  4. A credential travels as a header value in bearer form, the only place
+     the broker substitutes a placeholder (§ Destination lock rule 3).
+
 ### Manifest Validation Rules
 
 ✓ `ExtraManifest::validate` (`crates/ah-extensions/src/schema.rs`) enforces the
@@ -1124,6 +1185,7 @@ packaged connectors are later milestones):
 - Proposals (artifact, approver credential directory, routing, authority, state machine): [`crates/ah-extensions/src/proposal/`](../crates/ah-extensions/src/proposal/); escalation levels: [`crates/ah-org-context/src/lib.rs`](../crates/ah-org-context/src/lib.rs) (`OrgContext::escalation_levels`)
 - The proposal store (both database backends): the tables and their compare-and-swap writes in [`crates/ah-local-db/src/connector_proposals.rs`](../crates/ah-local-db/src/connector_proposals.rs) and migration `20261113000900_connector_proposals`, the state machine over them in [`crates/ah-rest-server/src/proposal_store.rs`](../crates/ah-rest-server/src/proposal_store.rs); the hosted floor in `UNSERVED_TENANT_TABLES` ([`crates/ah-migrate/src/lib.rs`](../crates/ah-migrate/src/lib.rs)) and its boot check ([`crates/ah-rest-server/src/dependencies.rs`](../crates/ah-rest-server/src/dependencies.rs))
 - Gateway endpoint, proposal reads and approve/reject with execution: [`crates/ah-rest-server/src/handlers/proposals.rs`](../crates/ah-rest-server/src/handlers/proposals.rs); the shared effect executor: [`crates/ah-rest-server/src/operation_effects.rs`](../crates/ah-rest-server/src/operation_effects.rs)
+- The connector server framework (M4): [`crates/ah-mcp-connector/`](../crates/ah-mcp-connector/) (`server.rs` the stdio MCP server, `handler.rs` the handler trait, `http.rs` the proxy-aware client, `cli.rs` the command line; `test_support.rs`, built only with `test-hooks`, holds the fixture-replay server and the intercepting proxy fixture)
 - The stdio interceptor and `ah proposals`: [`crates/ah-cli/src/extras/gateway.rs`](../crates/ah-cli/src/extras/gateway.rs), [`crates/ah-cli/src/proposals_cmd.rs`](../crates/ah-cli/src/proposals_cmd.rs); launch wiring: [`crates/ah-extensions/src/gateway_launch.rs`](../crates/ah-extensions/src/gateway_launch.rs)
 
 ## Key Integration Tests
@@ -1140,3 +1202,5 @@ packaged connectors are later milestones):
 - [`connector_proposal_store.rs`](../crates/ah-rest-server/tests/connector_proposal_store.rs) `proposal_store_on_sqlite`, `proposal_store_on_postgres`: on both database backends, concurrent approvals claim an effect once, concurrent take-overs of a lapsed claim claim it once, a superseded executor's outcome is refused and kept in the effect log, and proposals and claims are read back after the database is reopened (with the storage-level [`connector_proposals.rs`](../crates/ah-local-db/tests/connector_proposals.rs) beneath it)
 - [`connector_proposals.rs`](../crates/ah-rest-server/tests/connector_proposals.rs) `a_claim_left_by_a_stopped_server_is_recovered_from_the_database_after_a_restart`: a server restarted over the database recovers a stopped server's claims, never re-sending an effect to a non-idempotent receiver
 - [`hosted_rls_boot.rs`](../crates/ah-rest-server/tests/hosted_rls_boot.rs) `hosted_connector_proposals_are_unserved_and_tenant_floored`: on hosted PostgreSQL the request login reaches neither table, the tenant floor keeps one organization's proposals from another's, and the boot refuses a drifted posture
+- [`stdio_server.rs`](../crates/ah-mcp-connector/tests/stdio_server.rs) `stdio_initialize_list_and_call_round_trip_through_the_binary`, `malformed_json_rpc_is_answered_and_the_server_keeps_serving`, `the_binary_refuses_bad_command_lines_and_unknown_connectors_without_writing_to_stdout`: the built `ah-mcp-connector` binary over real pipes. It covers the lifecycle, `tools/list` with input schemas, `tools/call` results, tool errors and protocol errors, each malformed input's JSON-RPC error with serving continuing, and command-line refusals that leave stdout empty
+- [`proxy_and_ca.rs`](../crates/ah-mcp-connector/tests/proxy_and_ca.rs) `the_client_reaches_the_api_through_https_proxy_trusting_the_extra_ca`, `without_the_extra_ca_the_intercepting_proxy_is_refused`, `only_https_proxy_routes_the_client_and_no_proxy_cannot_bypass_it`, `the_api_base_cannot_be_overridden_at_run_time`, `the_replay_server_answers_fixtures_records_requests_and_redirects_are_not_followed`: a TLS-intercepting `CONNECT` proxy with a per-test CA stands in for the broker. The client reaches the API only through `HTTPS_PROXY`, trusts the extra CA and no other, sends the credential as a bearer header, and is not redirected by any environment variable, argument or path

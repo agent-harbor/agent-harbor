@@ -1262,6 +1262,7 @@ fn scope_db_tag(scope: Scope) -> &'static str {
     match scope {
         Scope::BuiltIn => "built-in",
         Scope::System => "system",
+        Scope::Managed => "managed",
         Scope::DbOrg => "db-org",
         Scope::DbTeam => "db-team",
         Scope::WorkspaceFile => "workspace-file",

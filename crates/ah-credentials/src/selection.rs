@@ -395,6 +395,137 @@ pub fn overdue_boost(
     weights.overdue_scale() * ratio
 }
 
+/// Which key of the load-fallback order put a candidate ahead of the next one
+/// ([`rank_load_fallback`]). The proxy host logs it as the decision reason
+/// beside the unchanged `load_fallback` reason of the capture-session answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadFallbackDecider {
+    /// Only one candidate was ranked, so no key decided.
+    Sole,
+    /// A candidate the limit book holds as limited ranks after a free one.
+    Limited,
+    /// The live load differed: the least-loaded account leads.
+    Load,
+    /// The preference tier differed (a configured tier ranks above the
+    /// reset ordering).
+    Tier,
+    /// The load and the tier tied and the earlier weekly reset decided
+    /// (`MAS-AREQ7`).
+    WeeklyReset,
+    /// Everything tied but the name.
+    Name,
+}
+
+impl LoadFallbackDecider {
+    /// The spelling used in logs.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Sole => "sole_candidate",
+            Self::Limited => "limited",
+            Self::Load => "load",
+            Self::Tier => "preference_tier",
+            Self::WeeklyReset => "weekly_reset",
+            Self::Name => "name",
+        }
+    }
+}
+
+/// The weekly reset that counts for the load-fallback tie-break: the weekly
+/// window's reset time while the account still holds unspent weekly quota
+/// (at or above the unused-share floor of the overdue boost). An account with
+/// no weekly reading, or with none of its weekly quota left, has none: it is
+/// neither favoured by `MAS-AREQ7` (`MAS-INV4`) nor excluded by it.
+fn counted_weekly_reset(
+    candidate: &AccountCandidate,
+    weights: &PolicyWeights,
+) -> Option<DateTime<Utc>> {
+    let rl = candidate.limits.weekly.as_ref()?;
+    let reset_at = rl.reset_at?;
+    match remaining_fraction(rl) {
+        Some(unused) if unused < weights.overdue_floor_fraction => None,
+        _ => Some(reset_at),
+    }
+}
+
+/// Rank `candidates` for the load fallback (step 5 of
+/// `specs/Remote-LLM-Proxy-Account-Selection.md` § Which account a session
+/// gets): the accounts the scored selection did not take, each of which is
+/// at the cap, backed off or limited, so load never refuses a session.
+/// Returns indices into `candidates`, best first, each with the key that put
+/// it ahead of the next.
+///
+/// The order is: not limited (`limited[i]` is false) before limited, the
+/// fewest live sessions, the lowest preference tier (`tiers[i]`; a configured
+/// tier outranks the reset ordering), the earliest weekly reset, then the
+/// name (`MAS-AREQ7`, `specs/Credentials-Management.md` § Expiry-weighted
+/// ordering: where no boost applies the fallback breaks the tie by tier, then
+/// earliest weekly reset, then name). An account with no counted weekly reset
+/// ([`counted_weekly_reset`]) ranks after every one with a reset. The reset
+/// is a tie-break only: it never moves an account ahead of a less-loaded
+/// one, and it admits and excludes nothing (`MAS-INV28`): the result holds
+/// every input index once.
+///
+/// A missing `limited` or `tiers` entry reads as free and tier 0.
+pub fn rank_load_fallback(
+    candidates: &[AccountCandidate],
+    limited: &[bool],
+    tiers: &[usize],
+    weights: &PolicyWeights,
+) -> Vec<(usize, LoadFallbackDecider)> {
+    use std::cmp::Ordering;
+
+    // One comparison reporting the key that decided it, so the order and the
+    // reason cannot drift apart.
+    let compare = |a: usize, b: usize| -> (Ordering, LoadFallbackDecider) {
+        let (ca, cb) = (&candidates[a], &candidates[b]);
+        let flag = |i: usize| limited.get(i).copied().unwrap_or(false);
+        let tier = |i: usize| tiers.get(i).copied().unwrap_or(0);
+        let keys: [(Ordering, LoadFallbackDecider); 5] = [
+            (flag(a).cmp(&flag(b)), LoadFallbackDecider::Limited),
+            (
+                ca.concurrent_sessions.cmp(&cb.concurrent_sessions),
+                LoadFallbackDecider::Load,
+            ),
+            (tier(a).cmp(&tier(b)), LoadFallbackDecider::Tier),
+            (
+                // `None` (no counted reset) sorts after every `Some`.
+                match (
+                    counted_weekly_reset(ca, weights),
+                    counted_weekly_reset(cb, weights),
+                ) {
+                    (Some(x), Some(y)) => x.cmp(&y),
+                    (Some(_), None) => Ordering::Less,
+                    (None, Some(_)) => Ordering::Greater,
+                    (None, None) => Ordering::Equal,
+                },
+                LoadFallbackDecider::WeeklyReset,
+            ),
+            (
+                ca.account.name.cmp(&cb.account.name),
+                LoadFallbackDecider::Name,
+            ),
+        ];
+        keys.into_iter()
+            .find(|(ordering, _)| *ordering != Ordering::Equal)
+            .unwrap_or((Ordering::Equal, LoadFallbackDecider::Name))
+    };
+    let mut order: Vec<usize> = (0..candidates.len()).collect();
+    order.sort_by(|a, b| compare(*a, *b).0);
+    let mut ranked: Vec<(usize, LoadFallbackDecider)> = Vec::with_capacity(order.len());
+    for (position, index) in order.iter().enumerate() {
+        let decider = match order.get(position + 1) {
+            Some(next) => compare(*index, *next).1,
+            // The last one is placed by what separated it from the one before.
+            None => match position.checked_sub(1) {
+                Some(previous) => compare(order[previous], *index).1,
+                None => LoadFallbackDecider::Sole,
+            },
+        };
+        ranked.push((*index, decider));
+    }
+    ranked
+}
+
 /// `weekly_pressure` of the account-wide weekly window `weekly`.
 fn weekly_pressure_score(
     weekly: Option<&RateLimitInfo>,
@@ -838,6 +969,74 @@ pub fn select_assignments_with_repo_policy(
             preference_tiers: Some(&filtered.tiers),
         },
     ))
+}
+
+/// The decision reason of `MAS-AREQ7` for the scored selection: did the
+/// reset ordering decide which account `picked` is?
+///
+/// True when `picked` is not the account the same selection chooses with the
+/// overdue boost neutral (a target that never arrives, which is the neutral
+/// value of `MAS-INV4` for every candidate), so the boost, which is the weekly
+/// reset order, changed the outcome. It is false when no boost applied or the
+/// other terms, a preference tier or the load would have chosen the same
+/// account anyway. `tiers` are index-aligned with `candidates` as in
+/// [`select_assignments_with_tiers`]. The local launcher and the proxy host
+/// both ask this one function (`MAS-INV7`, `MAS-CON1`); it changes nothing
+/// about the selection itself.
+pub fn reset_ordering_decided_with_tiers(
+    candidates: &[AccountCandidate],
+    weights: &PolicyWeights,
+    rotation: &RotationState,
+    agent: &AgentSoftware,
+    now: DateTime<Utc>,
+    tiers: &[usize],
+    picked: &str,
+) -> bool {
+    let without_boost = PolicyWeights {
+        overdue_target_seconds: f64::INFINITY,
+        ..*weights
+    };
+    select_assignments_with_tiers(candidates, 1, &without_boost, rotation, agent, now, tiers)
+        .first()
+        .is_some_and(|assignment| assignment.account_name != picked)
+}
+
+/// [`reset_ordering_decided_with_tiers`] for the local launcher's entry point
+/// ([`select_assignments_with_repo_policy`]): `policy` filters the candidates
+/// and supplies the tiers exactly as that entry point does. `false` when the
+/// policy permits no candidate (nothing was decided).
+pub fn reset_ordering_decided(
+    candidates: &[AccountCandidate],
+    weights: &PolicyWeights,
+    rotation: &RotationState,
+    agent: &AgentSoftware,
+    now: DateTime<Utc>,
+    policy: Option<&crate::config::EffectiveRepoLlmPolicy>,
+    picked: &str,
+) -> bool {
+    match policy {
+        Some(policy) => match filter_candidates_by_repo_policy(candidates, policy, agent) {
+            Ok(filtered) => reset_ordering_decided_with_tiers(
+                &filtered.candidates,
+                weights,
+                rotation,
+                agent,
+                now,
+                &filtered.tiers,
+                picked,
+            ),
+            Err(_) => false,
+        },
+        None => reset_ordering_decided_with_tiers(
+            candidates,
+            weights,
+            rotation,
+            agent,
+            now,
+            &[],
+            picked,
+        ),
+    }
 }
 
 /// [`select_assignments`] with caller-given preference tiers, index-aligned
@@ -3067,5 +3266,79 @@ mod tests {
         let mut d_at_cap = acct_d();
         d_at_cap.concurrent_sessions = weights.max_concurrent_per_account;
         assert_eq!(score_account(&d_at_cap, &weights, now(), None, 0), None);
+    }
+
+    /// SEL-T-519 (`MAS-AREQ7`, `SEL-P-L22`) at the library: the load-fallback
+    /// order is limited last, fewest live sessions, preference tier, earliest
+    /// weekly reset, then name, and each entry names the key that put it
+    /// ahead of the next. The reset is a tie-break only, an account with no
+    /// reading or no unspent quota has no reset that counts, and the result
+    /// is a permutation of the input (`MAS-INV28`). Pure functions over real
+    /// candidates, no mocks.
+    #[test]
+    fn test_rank_load_fallback_orders_by_limited_load_tier_reset_then_name() {
+        use LoadFallbackDecider::*;
+        let weights = PolicyWeights::default();
+        let named = |name: &str, reset_h: Option<i64>, left: u8, load: u32| {
+            let mut c = ews_account(name, reset_h.map(Duration::hours), left, 80);
+            c.concurrent_sessions = load;
+            c
+        };
+        let rank = |cands: &[AccountCandidate], limited: &[bool], tiers: &[usize]| {
+            rank_load_fallback(cands, limited, tiers, &weights)
+                .into_iter()
+                .map(|(i, d)| (cands[i].account.name.clone(), d))
+                .collect::<Vec<_>>()
+        };
+        let order = |ranked: &[(String, LoadFallbackDecider)]| {
+            ranked.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>()
+        };
+
+        // Reset before name, whatever the names.
+        let cands = [
+            named("a", Some(90), 50, 1),
+            named("b", Some(3), 50, 1),
+            named("c", Some(40), 50, 1),
+        ];
+        let ranked = rank(&cands, &[], &[]);
+        assert_eq!(order(&ranked), ["b", "c", "a"]);
+        assert_eq!(ranked[0].1, WeeklyReset);
+
+        // Name only when the resets tie (or none counts).
+        let cands = [named("y", Some(5), 50, 1), named("x", Some(5), 50, 1)];
+        assert_eq!(order(&rank(&cands, &[], &[])), ["x", "y"]);
+        assert_eq!(rank(&cands, &[], &[])[0].1, Name);
+
+        // Tier outranks the reset; load outranks the tier; limited is last.
+        let cands = [named("a", Some(3), 50, 1), named("b", Some(40), 50, 1)];
+        let ranked = rank(&cands, &[], &[1, 0]);
+        assert_eq!(
+            (order(&ranked), ranked[0].1),
+            (vec!["b".to_string(), "a".to_string()], Tier)
+        );
+        let cands = [named("a", Some(3), 50, 2), named("b", Some(40), 50, 1)];
+        let ranked = rank(&cands, &[], &[0, 1]);
+        assert_eq!(
+            (order(&ranked), ranked[0].1),
+            (vec!["b".to_string(), "a".to_string()], Load)
+        );
+        let cands = [named("a", Some(3), 50, 0), named("b", Some(40), 50, 5)];
+        let ranked = rank(&cands, &[true, false], &[]);
+        assert_eq!(
+            (order(&ranked), ranked[0].1),
+            (vec!["b".to_string(), "a".to_string()], Limited)
+        );
+
+        // No reading, or under the unspent floor: no counted reset, ranks after.
+        let cands = [
+            named("a", None, 0, 1),
+            named("b", Some(2), 1, 1),
+            named("c", Some(60), 50, 1),
+        ];
+        assert_eq!(order(&rank(&cands, &[], &[])), ["c", "a", "b"]);
+
+        // Permutation, and a single candidate has no deciding key.
+        assert_eq!(rank(&cands[..1], &[], &[]), vec![("a".to_string(), Sole)]);
+        assert!(rank_load_fallback(&[], &[], &[], &weights).is_empty());
     }
 }

@@ -1,0 +1,50 @@
+#+TITLE: The Background Process D-Bus runtime fixture closes Xvfb's -displayfd before its newline
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-11-14
+  :observed_in: home-pc, ah-background's linux_dbus_runtime test (tests/background_linux_dbus_runtime.py), 2026-11-13 during BPP-M2i; the file is unchanged by BPP-M2i, so the defect predates it
+  :area: tests/background_linux_dbus_runtime.py (test fixture only)
+  :END:
+
+* Observed
+
+  =test_linux_preview_drives_real_dbus_watcher_without_runtime_panic= failed
+  once on 2026-11-13 with "xvfb exited with 1 while waiting for private D-Bus
+  socket" (=.result/test-logs/background-dbus-6kbv4xyz/=). Xvfb's log ends
+  with:
+
+  #+begin_example
+  (EE) Fatal server error:
+  (EE) Cannot write display number to fd 4
+  #+end_example
+
+  Rerun on the BPP-M2i tree during the review of 2026-11-14 it passed in the
+  =ah-background= package run and in 7 of 8 direct runs (the last two with
+  the fix below); the fifth failed differently, "timed out waiting for real viewable Slint window", while
+  the host's load average was 45 to 110 from other sessions' builds. That
+  timeout is load, not this defect, and is not changed here.
+
+* Cause
+
+  The X server reports the display number it picked with two writes to the
+  =-displayfd= descriptor, the number and then a newline (xserver
+  =os/connection.c=, =NotifyParentProcess=), and calls =FatalError= if
+  either fails. The fixture waited for the descriptor to become readable,
+  read once, and closed its end. When it read between the two writes, the
+  server's newline write failed and the server exited. The Rust fixture in
+  =crates/ah-desktop-guiassert/tests/guiassert_fixture_contract.rs= reads a
+  whole line and does not have the race.
+
+* Expected
+
+  The fixture uses a private Xvfb reliably: it reads the display number up
+  to the newline (or end of file) before closing the pipe.
+
+* Resolution (2026-11-14)
+
+  =read_display_number= in the fixture reads until the newline, end of file
+  or its deadline. =tests/background_linux_dbus_runtime_displayfd_test.py=
+  reproduces the race with the server's two writes 0.5 s apart: before the
+  fix the writer died of SIGPIPE (status -13), after it the test passes.
