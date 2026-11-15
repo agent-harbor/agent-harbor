@@ -5486,6 +5486,7 @@ mod tests {
             crypto: Default::default(),
             selection_strategy: Default::default(),
             proxy_auto_switch: false,
+            selection: Default::default(),
             minting: Default::default(),
             base_config_dir: None,
             // Isolates the daemon database `verify` records in

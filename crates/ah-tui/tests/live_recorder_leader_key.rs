@@ -16,7 +16,9 @@
 //! - `KeyboardOperation::AhLeader` (config name `ah-leader`), default binding
 //!   `Ctrl+^`; `KeyBinding::from_string("Ctrl+^")` and `"Ctrl+6"` both parse
 //!   and match the key crossterm reports for byte 0x1E
-//!   (`KeyCode::Char('6')` + `CONTROL`). The matcher's `Display` is `Ctrl+^`.
+//!   (`KeyCode::Char('6')` + `CONTROL`). The matcher's `Display` is `Ctrl+^`;
+//!   the status row and the palette name it `Ctrl+6` (or `Ctrl+Shift+6`,
+//!   `ah_tui::live_keys::LeaderForm`).
 //! - `KeymapConfig::ah_leader: Option<Vec<KeyMatcher>>` (override).
 //! - `KeyboardOperation::InboxNext` / `InboxPrev` (`inbox-next` `Alt+]`,
 //!   `inbox-prev` `Alt+[`).
@@ -48,7 +50,7 @@
 //! pub struct PaletteEntry {                         // Debug, Clone
 //!     pub operation: KeyboardOperation,
 //!     pub name: String,   // the operation's description
-//!     pub keys: String,   // full sequence: "Ctrl+^ F4"; inbox: "Alt+]"
+//!     pub keys: String,   // full sequence: "Ctrl+6 t"; inbox: "Alt+]"
 //! }
 //! pub struct CommandPalette { .. }
 //! impl CommandPalette {
@@ -69,7 +71,7 @@
 //! }
 //! ```
 //! The native footer of a `for_live_recording` session renders the leader
-//! caption (`Ctrl+^ to execute AH commands`) itself; the recorder no longer
+//! caption (`Ctrl+6 to execute AH commands`) itself; the recorder no longer
 //! sets `close_session_hint`. A click on the footer's `‹` / `›` (through the
 //! existing `handle_mouse_click`) steps the inbox source.
 
@@ -91,7 +93,7 @@ use ah_tui::view_model::autocomplete::AutocompleteDependencies;
 use ah_tui::view_model::session_viewer_model::{SessionViewerMode, SessionViewerViewModel};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 // ---------------------------------------------------------------------------
 // Logging (AGENTS.md "Test writing guidelines")
@@ -442,7 +444,7 @@ fn lrk_native_view_routes_bare_keys_to_the_agent_and_followers_to_ah() {
 // LRK-AREQ5: the status row names the leader
 // ---------------------------------------------------------------------------
 
-/// The native row ends with `Ctrl+^ to execute AH commands` and shows no
+/// The native row ends with `Ctrl+6 to execute AH commands` and shows no
 /// switch affordance (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ4); leader
 /// mode lists the followers in order, the switch among them.
 #[test]
@@ -455,7 +457,7 @@ fn lrk_status_row_names_the_leader_and_lists_followers_in_leader_mode() {
     let idle = footer(&mut session);
     log.line(format!("idle: {idle:?}"));
     assert!(
-        idle.ends_with("Ctrl+^ to execute AH commands"),
+        idle.ends_with("Ctrl+6 to execute AH commands"),
         "the native row ends with the leader caption: {idle:?}"
     );
     assert!(!idle.contains("Switch to AH TUI"), "{idle:?}");
@@ -465,8 +467,10 @@ fn lrk_status_row_names_the_leader_and_lists_followers_in_leader_mode() {
     let leader_row = footer(&mut session);
     log.line(format!("leader: {leader_row:?}"));
     let followers = [
-        "? All commands",
-        "F4 Switch to AH TUI",
+        "h All commands",
+        "t Switch to AH TUI",
+        "c Context",
+        "$ Cost",
         "F10 Close session",
         "F6 Views",
         "PgUp/PgDn Scroll",
@@ -482,8 +486,8 @@ fn lrk_status_row_names_the_leader_and_lists_followers_in_leader_mode() {
 
     press(&mut log, &mut session, &mut sw, key(KeyCode::Esc));
     let back = footer(&mut session);
-    assert!(back.ends_with("Ctrl+^ to execute AH commands"), "{back:?}");
-    assert!(!back.contains("? All commands"), "{back:?}");
+    assert!(back.ends_with("Ctrl+6 to execute AH commands"), "{back:?}");
+    assert!(!back.contains("h All commands"), "{back:?}");
 }
 
 /// An overridden `ah-leader` (and toggle) shows its own keys, and the old
@@ -507,7 +511,7 @@ fn lrk_status_row_follows_a_leader_override() {
     let idle = footer(&mut session);
     log.line(format!("idle: {idle:?}"));
     assert!(idle.ends_with("F12 to execute AH commands"), "{idle:?}");
-    assert!(!idle.contains("Ctrl+^"), "{idle:?}");
+    assert!(!idle.contains("Ctrl+6"), "{idle:?}");
 
     let outcome = press(&mut log, &mut session, &mut sw, leader());
     assert_eq!(
@@ -520,7 +524,9 @@ fn lrk_status_row_follows_a_leader_override() {
     assert!(session.leader_pending());
     let leader_row = footer(&mut session);
     log.line(format!("leader: {leader_row:?}"));
-    assert!(leader_row.contains("F7 Switch to AH TUI"), "{leader_row:?}");
+    // The row names the switch by its mnemonic follower; the overridden
+    // toggle key still reaches it after the leader.
+    assert!(leader_row.contains("t Switch to AH TUI"), "{leader_row:?}");
     let outcome = press(&mut log, &mut session, &mut sw, key(KeyCode::F(7)));
     assert!(matches!(outcome, LiveKeyOutcome::Toggled), "{outcome:?}");
 }
@@ -546,12 +552,12 @@ fn lrk_palette_filters_by_name_and_enter_runs_the_toggle() {
         .iter()
         .find(|e| e.operation == KeyboardOperation::ToggleAgentActivityUi)
         .expect("the palette lists the view toggle");
-    assert_eq!(toggle.keys, "Ctrl+^ F4");
+    assert_eq!(toggle.keys, "Ctrl+6 t");
     let close = all
         .iter()
         .find(|e| e.operation == KeyboardOperation::CloseSessionToDashboard)
         .expect("the palette lists close session");
-    assert_eq!(close.keys, "Ctrl+^ F10");
+    assert_eq!(close.keys, "Ctrl+6 F10");
     assert_eq!(
         palette.selected().map(|e| e.operation),
         all.first().map(|e| e.operation),
@@ -559,7 +565,7 @@ fn lrk_palette_filters_by_name_and_enter_runs_the_toggle() {
     );
     let screen = render(&mut session);
     log.line(format!("palette open:\n{screen}"));
-    assert!(screen.contains(&toggle.name) && screen.contains("Ctrl+^ F4"));
+    assert!(screen.contains(&toggle.name) && screen.contains("Ctrl+6 t"));
 
     // Down / Up move the selection.
     press(&mut log, &mut session, &mut sw, key(KeyCode::Down));
@@ -679,7 +685,7 @@ fn lrk_inbox_keys_are_the_agents_without_an_inbox_source() {
     log.line(format!("row: {row:?}"));
     assert!(!row.contains('‹') && !row.contains('›'), "{row:?}");
     // The leader caption is there even so.
-    assert!(row.ends_with("Ctrl+^ to execute AH commands"), "{row:?}");
+    assert!(row.ends_with("Ctrl+6 to execute AH commands"), "{row:?}");
 
     press(&mut log, &mut session, &mut sw, leader());
     press(&mut log, &mut session, &mut sw, key(KeyCode::Char('?')));
@@ -802,10 +808,10 @@ fn lrk_recorded_changes_and_three_line_scrolls_are_palette_commands() {
     for (operation, keys) in [
         (
             KeyboardOperation::ShowRecordedChanges,
-            "Ctrl+^ Ctrl+Shift+S",
+            "Ctrl+6 Ctrl+Shift+S",
         ),
-        (KeyboardOperation::ScrollUpThreeLines, "Ctrl+^ Ctrl+Up"),
-        (KeyboardOperation::ScrollDownThreeLines, "Ctrl+^ Ctrl+Down"),
+        (KeyboardOperation::ScrollUpThreeLines, "Ctrl+6 Ctrl+Up"),
+        (KeyboardOperation::ScrollDownThreeLines, "Ctrl+6 Ctrl+Down"),
     ] {
         let entry = entries
             .iter()
@@ -898,7 +904,7 @@ fn lrk_status_row_keeps_every_indicator_at_120_columns() {
         log.line(format!("{width}: {row:?}"));
         assert!(shows_indicators(&row), "{width}: {row:?}");
         assert!(
-            row.ends_with("Ctrl+^ to execute AH commands"),
+            row.ends_with("Ctrl+6 to execute AH commands"),
             "{width}: {row:?}"
         );
     }
@@ -911,9 +917,9 @@ fn lrk_status_row_keeps_every_indicator_at_120_columns() {
         for gone in ["Switch to AH TUI", "AH TUI", "\u{2195}", "/300"] {
             assert!(!row.contains(gone), "{width}: `{gone}` in {row:?}");
         }
-        let full_caption = row.ends_with("Ctrl+^ to execute AH commands");
-        let short_caption = row.ends_with("Ctrl+^ AH commands");
-        let key_caption = !full_caption && !short_caption && row.ends_with("Ctrl+^");
+        let full_caption = row.ends_with("Ctrl+6 to execute AH commands");
+        let short_caption = row.ends_with("Ctrl+6 AH commands");
+        let key_caption = !full_caption && !short_caption && row.ends_with("Ctrl+6");
         assert!(
             full_caption || short_caption || key_caption,
             "{width}: {row:?}"
@@ -1086,4 +1092,279 @@ fn lrk_leader_in_the_activity_view_acts_as_the_bare_key() {
         "the native view's command shows the native view"
     );
     assert!(sw.ops.is_empty(), "{:?}", sw.ops);
+}
+
+// ---------------------------------------------------------------------------
+// LRK-AREQ2: every spelling of the leader, presses only, mnemonic followers
+// ---------------------------------------------------------------------------
+
+/// A key event of `kind`.
+fn key_of_kind(code: KeyCode, modifiers: KeyModifiers, kind: KeyEventKind) -> KeyEvent {
+    KeyEvent::new_with_kind(code, modifiers, kind)
+}
+
+/// Press `leader` in a fresh native live session and report whether it
+/// entered leader mode without reaching the agent.
+fn enters_leader_mode(log: &mut TestLog, leader: KeyEvent) -> bool {
+    let mut session = live_session(Settings::default());
+    let mut sw = RecordingSwitch::default();
+    let outcome = press(log, &mut session, &mut sw, leader);
+    assert!(
+        forwarded(&outcome).is_none(),
+        "{leader:?} must not reach the agent: {outcome:?}"
+    );
+    session.leader_pending()
+}
+
+/// The legacy byte 0x1E, as crossterm decodes it: `Char('6')` with Control.
+#[test]
+fn lrk_leader_spelling_raw_byte_as_ctrl_6() {
+    let mut log = TestLog::new("lrk_leader_spelling_raw_byte_as_ctrl_6");
+    let leader = KeyEvent::new(KeyCode::Char('6'), KeyModifiers::CONTROL);
+    assert!(enters_leader_mode(&mut log, leader));
+}
+
+/// The kitty keyboard protocol's `Ctrl+^` (`CSI 94;5u`): `Char('^')` with
+/// Control.
+#[test]
+fn lrk_leader_spelling_ctrl_caret() {
+    let mut log = TestLog::new("lrk_leader_spelling_ctrl_caret");
+    let leader = KeyEvent::new(KeyCode::Char('^'), KeyModifiers::CONTROL);
+    assert!(enters_leader_mode(&mut log, leader));
+}
+
+/// `Ctrl+Shift+6` where only the shifted form arrives (`CSI 54;6u`,
+/// `CSI 27;6;54~`): `Char('6')` with Control and Shift.
+#[test]
+fn lrk_leader_spelling_ctrl_shift_6() {
+    let mut log = TestLog::new("lrk_leader_spelling_ctrl_shift_6");
+    let leader = KeyEvent::new(
+        KeyCode::Char('6'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    );
+    assert!(enters_leader_mode(&mut log, leader));
+}
+
+/// The shifted key reported as the character it types (`CSI 27;6;94~`):
+/// `Char('^')` with Control and Shift.
+#[test]
+fn lrk_leader_spelling_ctrl_shift_caret() {
+    let mut log = TestLog::new("lrk_leader_spelling_ctrl_shift_caret");
+    let leader = KeyEvent::new(
+        KeyCode::Char('^'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    );
+    assert!(enters_leader_mode(&mut log, leader));
+}
+
+/// Negative controls: a bare `6` or `^`, or `Alt+6`, is not the leader and
+/// reaches the agent.
+#[test]
+fn lrk_leader_spelling_needs_control() {
+    let mut log = TestLog::new("lrk_leader_spelling_needs_control");
+    for other in [
+        key(KeyCode::Char('6')),
+        key(KeyCode::Char('^')),
+        KeyEvent::new(KeyCode::Char('6'), KeyModifiers::ALT),
+    ] {
+        let mut session = live_session(Settings::default());
+        let mut sw = RecordingSwitch::default();
+        let outcome = press(&mut log, &mut session, &mut sw, other);
+        assert!(forwarded(&outcome).is_some(), "{other:?}: {outcome:?}");
+        assert!(!session.leader_pending(), "{other:?}");
+    }
+}
+
+/// LRK-AREQ2 negative control: the leader's release (the recorder enables
+/// release reporting) does not enter leader mode, and neither does an
+/// auto-repeat; a repeat while leader mode is on keeps it on and writes no
+/// leader to the agent, so the next press is still the follower.
+#[test]
+fn lrk_leader_release_and_repeat_do_not_enter_leader_mode() {
+    let mut log = TestLog::new("lrk_leader_release_and_repeat_do_not_enter_leader_mode");
+    let mut session = live_session(Settings::default());
+    let mut sw = RecordingSwitch::default();
+    let leader_code = KeyCode::Char('6');
+    let ctrl = KeyModifiers::CONTROL;
+
+    let outcome = press(
+        &mut log,
+        &mut session,
+        &mut sw,
+        key_of_kind(leader_code, ctrl, KeyEventKind::Release),
+    );
+    assert_eq!(outcome, LiveKeyOutcome::Consumed);
+    assert!(!session.leader_pending(), "a release enters no leader mode");
+
+    let outcome = press(
+        &mut log,
+        &mut session,
+        &mut sw,
+        key_of_kind(leader_code, ctrl, KeyEventKind::Repeat),
+    );
+    assert_eq!(outcome, LiveKeyOutcome::Consumed, "a repeat reaches no one");
+    assert!(!session.leader_pending(), "a repeat enters no leader mode");
+
+    press(&mut log, &mut session, &mut sw, leader());
+    assert!(session.leader_pending());
+    let outcome = press(
+        &mut log,
+        &mut session,
+        &mut sw,
+        key_of_kind(leader_code, ctrl, KeyEventKind::Repeat),
+    );
+    assert_eq!(
+        outcome,
+        LiveKeyOutcome::Consumed,
+        "a held leader writes no 0x1E to the agent"
+    );
+    assert!(session.leader_pending(), "leader mode stays on");
+    press(
+        &mut log,
+        &mut session,
+        &mut sw,
+        key_of_kind(leader_code, ctrl, KeyEventKind::Release),
+    );
+    assert!(session.leader_pending(), "the release ends nothing");
+    let outcome = press(&mut log, &mut session, &mut sw, key(KeyCode::Char('t')));
+    assert!(matches!(outcome, LiveKeyOutcome::Toggled), "{outcome:?}");
+}
+
+/// LRK-AREQ2: leader `h` opens the command palette, as leader `?` does; a
+/// bare `h` is the agent's.
+#[test]
+fn lrk_follower_h_opens_the_command_palette() {
+    let mut log = TestLog::new("lrk_follower_h_opens_the_command_palette");
+    let mut session = live_session(Settings::default());
+    let mut sw = RecordingSwitch::default();
+    let outcome = press(&mut log, &mut session, &mut sw, key(KeyCode::Char('h')));
+    assert_eq!(
+        forwarded(&outcome),
+        Some(&b"h"[..]),
+        "a bare h is the agent's"
+    );
+    press(&mut log, &mut session, &mut sw, leader());
+    let outcome = press(&mut log, &mut session, &mut sw, key(KeyCode::Char('h')));
+    assert_eq!(outcome, LiveKeyOutcome::Consumed);
+    assert!(session.palette().is_some(), "leader h opened the palette");
+}
+
+/// LRK-AREQ2, LRK-AREQ6: leader `t` switches to the AH TUI, and from the
+/// Agent Activity view back to the agent's terminal; leader `F4` still does
+/// the same. A bare `t` is the agent's.
+#[test]
+fn lrk_follower_t_switches_to_the_ah_tui() {
+    let mut log = TestLog::new("lrk_follower_t_switches_to_the_ah_tui");
+    let mut session = live_session(Settings::default());
+    let mut sw = RecordingSwitch::default();
+    let outcome = press(&mut log, &mut session, &mut sw, key(KeyCode::Char('t')));
+    assert_eq!(
+        forwarded(&outcome),
+        Some(&b"t"[..]),
+        "a bare t is the agent's"
+    );
+    assert!(session.active().is_native());
+
+    press(&mut log, &mut session, &mut sw, leader());
+    let outcome = press(&mut log, &mut session, &mut sw, key(KeyCode::Char('t')));
+    assert!(matches!(outcome, LiveKeyOutcome::Toggled), "{outcome:?}");
+    assert!(session.active().is_activity(), "leader t showed the AH TUI");
+
+    press(&mut log, &mut session, &mut sw, leader());
+    let outcome = press(&mut log, &mut session, &mut sw, key(KeyCode::Char('t')));
+    assert!(matches!(outcome, LiveKeyOutcome::Toggled), "{outcome:?}");
+    assert!(session.active().is_native(), "leader t returned");
+
+    press(&mut log, &mut session, &mut sw, leader());
+    let outcome = press(&mut log, &mut session, &mut sw, key(KeyCode::F(4)));
+    assert!(matches!(outcome, LiveKeyOutcome::Toggled), "{outcome:?}");
+    assert!(session.active().is_activity(), "leader F4 still switches");
+}
+
+/// LRK-AREQ3: in the Agent Activity view the mnemonic followers act as in
+/// the native view: leader `c` and leader `$` open their popups, leader `h`
+/// the palette.
+#[test]
+fn lrk_mnemonic_followers_act_in_the_activity_view() {
+    let mut log = TestLog::new("lrk_mnemonic_followers_act_in_the_activity_view");
+    let mut session = live_session(Settings::default());
+    let mut sw = RecordingSwitch::default();
+    press(&mut log, &mut session, &mut sw, leader());
+    press(&mut log, &mut session, &mut sw, key(KeyCode::Char('t')));
+    assert!(session.active().is_activity());
+
+    press(&mut log, &mut session, &mut sw, leader());
+    press(&mut log, &mut session, &mut sw, key(KeyCode::Char('c')));
+    assert!(
+        session.context_popup_open(),
+        "leader c over the Activity view"
+    );
+    press(&mut log, &mut session, &mut sw, key(KeyCode::Esc));
+
+    press(&mut log, &mut session, &mut sw, leader());
+    press(&mut log, &mut session, &mut sw, key(KeyCode::Char('$')));
+    assert!(session.cost_popup_open(), "leader $ over the Activity view");
+    press(&mut log, &mut session, &mut sw, key(KeyCode::Esc));
+
+    press(&mut log, &mut session, &mut sw, leader());
+    press(&mut log, &mut session, &mut sw, key(KeyCode::Char('h')));
+    assert!(
+        session.palette().is_some(),
+        "leader h over the Activity view"
+    );
+    assert!(session.active().is_activity());
+}
+
+/// LRK-AREQ2 / SVSB § Segments: the caption and the palette name the form the
+/// host delivers. The recorder passes `LeaderForm::detect()`; a host that
+/// takes `Ctrl+6` for itself shows `Ctrl+Shift+6`, and both forms are the
+/// leader everywhere.
+#[test]
+fn lrk_caption_names_the_hosts_leader_form() {
+    use ah_tui::live_keys::LeaderForm;
+    let mut log = TestLog::new("lrk_caption_names_the_hosts_leader_form");
+    for (term_program, os, caption, palette_keys) in [
+        (
+            Some("tmux"),
+            "linux",
+            "Ctrl+6 to execute AH commands",
+            "Ctrl+6 t",
+        ),
+        (
+            Some("Apple_Terminal"),
+            "macos",
+            "Ctrl+Shift+6 to execute AH commands",
+            "Ctrl+Shift+6 t",
+        ),
+        (
+            Some("vscode"),
+            "linux",
+            "Ctrl+Shift+6 to execute AH commands",
+            "Ctrl+Shift+6 t",
+        ),
+    ] {
+        let mut session = live_session(Settings::default());
+        let mut sw = RecordingSwitch::default();
+        session.set_leader_form(LeaderForm::for_host(term_program, os));
+        let idle = footer(&mut session);
+        log.line(format!("{term_program:?} {os}: {idle:?}"));
+        assert!(
+            idle.ends_with(caption),
+            "{term_program:?} on {os}: {idle:?}"
+        );
+        let shifted = KeyEvent::new(
+            KeyCode::Char('6'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        );
+        press(&mut log, &mut session, &mut sw, shifted);
+        press(&mut log, &mut session, &mut sw, key(KeyCode::Char('h')));
+        let toggle = session
+            .palette()
+            .expect("palette")
+            .entries()
+            .into_iter()
+            .find(|e| e.operation == KeyboardOperation::ToggleAgentActivityUi)
+            .map(|e| e.keys.clone());
+        assert_eq!(toggle.as_deref(), Some(palette_keys));
+    }
 }

@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# extension.toml - the built-in `notion-knowledge` Department SaaS Connector
+# (specs/Department-SaaS-Connectors.md, "Legal, Ops & Knowledge
+# Connectors"; milestone M6).
+#
+# The connector's MCP server is the `notion` handler of `ah-mcp-connector`:
+# search, page properties, database rows (with an edited-after filter) and a
+# one-way mirror of a page into Markdown.
+#
+# Read-only for now. The catalog's write capability ("propose page updates or
+# database row mutations synchronized from committed workspace specs") states
+# no approval category of its own: the catalog column offers
+# `legal.approve` / `publication.approve` for the whole group, and a
+# write-gated rule names exactly one. Until that is decided (the question of
+# operator decision O) `notion.pages.update` and `notion.databases.create_row`
+# are in no tier and the handler neither lists nor runs them. There is no
+# write tier, so the mode is fixed.
+#
+# Not declared yet: `broker_only` (decision G), the `last_edited_time` cursor
+# poll into `departments/ops/` (decision N), a `service` key on
+# [[credentials]] (decision H).
+name = "notion-knowledge"
+version = "1.0.0"
+title = "Notion Knowledge & Database Connector"
+description = "Read-only Notion search, page properties, database rows and one-way Markdown mirrors of pages for ops and compliance knowledge."
+readme = "README.md"
+categories = ["saas-connector"]
+
+[[skills]]
+path = "skills/notion-mirror.md"
+
+[[mcp_servers]]
+name = "notion"
+type = "stdio"
+command = "ah-mcp-connector"
+args = ["notion", "--mode", "read-only"]
+
+[[credentials]]
+name = "notion-integration-token"
+kind = "bearer_token"
+scopes = ["read_content"]
+inject_as = { env = "NOTION_ACCESS_TOKEN" }
+
+[[options]]
+key = "artifact_inbox_dir"
+type = "string"
+default = "departments/ops/inbox/notion"
+label = "Workspace directory for mirrored Notion pages and database exports"
+
+[connector_policy]
+department = "ops"
+allowed_egress_hosts = ["api.notion.com"]
+shield_patterns = ["crm_contact_pii"]
+read_only_tools = [
+  "notion.search",
+  "notion.pages.get",
+  "notion.pages.markdown",
+  "notion.databases.query",
+]
+forbidden_tools = ["notion.pages.archive", "notion.blocks.delete"]
+
+[requires]
+mcp = true
+skills = true
+credentials = true

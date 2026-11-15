@@ -107,10 +107,7 @@
   names them. By their source they start a session that has already reached
   =completed= and then request stop or cancel, so a worktree release after an outcome
   is what both readings expect; they would change only if the test were extended to
-  stop a session that has not reached an outcome. On 2026-11-15 all three failed on
-  =origin/agents= for an unrelated reason, recorded in
-  =issues/2026-11-15-a-rest-server-whose-ledger-is-not-the-daemons-refuses-every-workspace-allocating-launch.org=,
-  so they proved nothing about either reading in that run.
+  stop a session that has not reached an outcome. On 2026-11-15 all three pass again (the REST server's workspace obligation is found by the allocator, specification §3.1 rule 7).
 
 * Suggested direction
 

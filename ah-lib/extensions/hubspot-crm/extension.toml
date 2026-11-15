@@ -1,0 +1,102 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# extension.toml - the built-in `hubspot-crm` Department SaaS Connector
+# (specs/Department-SaaS-Connectors.md, "Marketing, Growth & CRM
+# Connectors"; milestone M5 of
+# milestones/2026-10-22-Department-SaaS-Connectors.milestones.org).
+#
+# The connector's MCP server is the `hubspot` handler of the one
+# `ah-mcp-connector` binary (§ The connector server). Every launch puts it
+# behind the Connector Tool Gateway, which enforces [connector_policy]: read
+# tools run, write tools are held as `publication.approve` proposals,
+# forbidden tools are refused.
+#
+# `hubspot.marketing_emails.create_draft` (a draft created in the HubSpot
+# portal) is in no tier: whether a staging draft is read-only, write-gated
+# or a tier of its own is open operator decision P. The gateway refuses an
+# unclassified tool and the `hubspot` handler neither lists nor runs it.
+#
+# The scopes are read scopes (`content` reads marketing emails); executing an
+# approved write (M7e) also needs `crm.objects.deals.write`,
+# `crm.objects.contacts.write` and `automation.sequences.enrollments.write`.
+#
+# Not declared yet, on purpose:
+# - `broker_only`: operator decision G may delete the field.
+# - [[trigger_adapters]]: the `X-HubSpot-Signature-v3` webhook waits on
+#   decision L.
+# - a `service` key on [[credentials]]: decision H.
+#
+# Until credential brokering lands (M7d), a launch refuses this connector
+# because its credential would reach the sandbox in cleartext (operator
+# decision C).
+name = "hubspot-crm"
+version = "1.0.0"
+title = "HubSpot CRM & Marketing Connector"
+description = "Read-only HubSpot contacts, companies, deals, pipelines, stage funnels and email engagement, and write-gated deal stage, note, task and sequence enrolment proposals."
+readme = "README.md"
+categories = ["saas-connector"]
+
+[[skills]]
+path = "skills/hubspot-pipeline.md"
+
+[[mcp_servers]]
+name = "hubspot"
+type = "stdio"
+command = "ah-mcp-connector"
+args = ["hubspot", "--mode", "${options.access_mode}"]
+
+[[credentials]]
+name = "hubspot-oauth"
+kind = "oauth_subscription"
+scopes = [
+  "crm.objects.contacts.read",
+  "crm.objects.companies.read",
+  "crm.objects.deals.read",
+  "content",
+]
+inject_as = { env = "HUBSPOT_ACCESS_TOKEN" }
+
+[[options]]
+key = "access_mode"
+type = "enum"
+enum = ["read-only", "write-gated"]
+default = "write-gated"
+label = "Connector access policy mode"
+
+[[options]]
+key = "artifact_inbox_dir"
+type = "string"
+default = "departments/marketing/inbox/hubspot"
+label = "Workspace directory for ingested HubSpot pipeline and campaign records"
+
+[connector_policy]
+department = "marketing"
+allowed_egress_hosts = ["api.hubapi.com"]
+shield_patterns = ["crm_contact_pii"]
+read_only_tools = [
+  "hubspot.contacts.list",
+  "hubspot.companies.list",
+  "hubspot.deals.list",
+  "hubspot.pipelines.list",
+  "hubspot.deals.search",
+  "hubspot.pipelines.summary",
+  "hubspot.marketing_emails.list",
+]
+write_gated_tools = [
+  { tool = "hubspot.deals.update_stage", approval_category = "publication.approve", artifact_dir = "departments/marketing/outbox/crm-deals" },
+  { tool = "hubspot.notes.create", approval_category = "publication.approve", artifact_dir = "departments/marketing/outbox/crm-activity" },
+  { tool = "hubspot.tasks.create", approval_category = "publication.approve", artifact_dir = "departments/marketing/outbox/crm-activity" },
+  { tool = "hubspot.sequences.enroll", approval_category = "publication.approve", artifact_dir = "departments/marketing/outbox/sequence-enrollments" },
+]
+forbidden_tools = [
+  "hubspot.contacts.delete",
+  "hubspot.contacts.batch_archive",
+  "hubspot.companies.delete",
+  "hubspot.deals.delete",
+  "hubspot.marketing_emails.send",
+]
+
+[requires]
+mcp = true
+skills = true
+credentials = true

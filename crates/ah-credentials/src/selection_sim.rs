@@ -1334,6 +1334,7 @@ impl Run<'_> {
                     ..AccountLimits::default()
                 },
                 concurrent_sessions: state.sessions.len() as u32,
+                overdue_target_seconds: None,
             });
             snapshot.limited.push(held.is_some());
             snapshot.tiers.push(account.tier);

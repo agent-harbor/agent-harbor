@@ -27,8 +27,8 @@
 
 mod common;
 
-use ah_mcp_connector::test_support::{FixtureSet, InterceptingProxy, RecordedRequest, TestCa};
-use common::{Connector, TestLog, finance_fixtures, manifest_tiers};
+use ah_mcp_connector::test_support::{FixtureSet, RecordedRequest};
+use common::{Session, assert_reads, finance_fixtures, manifest_tiers};
 use serde_json::{Value, json};
 
 const SUITE: &str = "finance_connectors";
@@ -42,123 +42,14 @@ const BREX_TOKEN: &str = "ah_broker_ref:brex:brex-read-token";
 const REALM: &str = "9130357766900456";
 const TENANT: &str = "70784a63-d24b-46a9-a4db-0e70a274b056";
 
-/// A connector served by the binary behind an intercepting proxy that replays
-/// `fixtures`.
-struct Session {
-    proxy: InterceptingProxy,
-    connector: Connector,
-    log: TestLog,
-    _ca_dir: tempfile::TempDir,
-    next_id: u64,
-}
-
-impl Session {
-    async fn start(name: &str, args: &[&str], fixtures: FixtureSet, env: &[(&str, &str)]) -> Self {
-        let mut log = TestLog::new(SUITE, name);
-        let ca = TestCa::generate().expect("generate the test CA");
-        let ca_dir = tempfile::tempdir().expect("CA dir");
-        let ca_path = ca_dir.path().join("session-ca.pem");
-        std::fs::write(&ca_path, ca.certificate_pem()).expect("write the CA bundle");
-        let proxy = InterceptingProxy::start(ca, fixtures).await.expect("start the proxy");
-        let proxy_url = proxy.proxy_url();
-        let ca_path = ca_path.to_string_lossy().into_owned();
-        let mut full_env = vec![
-            ("HTTPS_PROXY", proxy_url.as_str()),
-            ("SSL_CERT_FILE", ca_path.as_str()),
-        ];
-        full_env.extend_from_slice(env);
-        let mut connector = Connector::start(args, &full_env);
-        let init = connector
-            .request(
-                &json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
-                    "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}}),
-                &mut log,
-            )
-            .await;
-        assert_eq!(init["result"]["protocolVersion"], "2025-06-18", "{init}");
-        Self {
-            proxy,
-            connector,
-            log,
-            _ca_dir: ca_dir,
-            next_id: 1,
-        }
-    }
-
-    async fn list(&mut self) -> Vec<String> {
-        let id = self.next_id;
-        self.next_id += 1;
-        let answer = self
-            .connector
-            .request(
-                &json!({"jsonrpc": "2.0", "id": id, "method": "tools/list"}),
-                &mut self.log,
-            )
-            .await;
-        let tools = answer["result"]["tools"].as_array().unwrap_or_else(|| panic!("{answer}"));
-        for tool in tools {
-            assert_eq!(tool["inputSchema"]["type"], "object", "{tool}");
-            assert!(
-                tool["description"].as_str().is_some_and(|d| !d.is_empty()),
-                "{tool}"
-            );
-        }
-        tools.iter().map(|tool| tool["name"].as_str().unwrap().to_string()).collect()
-    }
-
-    /// `tools/call`; the whole answer.
-    async fn call(&mut self, tool: &str, arguments: Value) -> Value {
-        let id = self.next_id;
-        self.next_id += 1;
-        self.connector
-            .request(
-                &json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": tool, "arguments": arguments}}),
-                &mut self.log,
-            )
-            .await
-    }
-
-    /// `tools/call` that must succeed; its structured content.
-    async fn read(&mut self, tool: &str, arguments: Value) -> Value {
-        let answer = self.call(tool, arguments).await;
-        assert_eq!(answer["result"]["isError"], false, "{tool}: {answer}");
-        answer["result"]["structuredContent"].clone()
-    }
-
-    async fn finish(mut self) -> Vec<RecordedRequest> {
-        let (code, rest, stderr) = self.connector.finish(&mut self.log).await;
-        assert_eq!(code, Some(0), "clean exit; stderr: {stderr}");
-        assert!(
-            rest.trim().is_empty(),
-            "nothing unsolicited on stdout: {rest}"
-        );
-        let requests = self.proxy.requests();
-        self.log.note(&format!(
-            "connects: {:?}\nrequests: {requests:#?}",
-            self.proxy.connects()
-        ));
-        requests
-    }
-}
-
-/// Every request reached `host` through the tunnel, as `GET` with the bearer
-/// `token`; returns the request targets in order.
-fn assert_reads(requests: &[RecordedRequest], host: &str, token: &str) -> Vec<String> {
-    for request in requests {
-        assert_eq!(
-            request.tunnel.as_deref(),
-            Some(format!("{host}:443").as_str()),
-            "{request:?}"
-        );
-        assert_eq!(request.header("host"), Some(host), "{request:?}");
-        assert_eq!(request.method, "GET", "{request:?}");
-        assert_eq!(
-            request.header("authorization"),
-            Some(format!("Bearer {token}").as_str())
-        );
-        assert_eq!(request.header("accept"), Some("application/json"));
-    }
-    requests.iter().map(|request| request.path.clone()).collect()
+/// [`Session::start`] in this suite.
+async fn start_session(
+    name: &str,
+    args: &[&str],
+    fixtures: FixtureSet,
+    env: &[(&str, &str)],
+) -> Session {
+    Session::start(SUITE, name, args, fixtures, env).await
 }
 
 /// Each connector lists exactly its packaged Extension's read tier in
@@ -175,7 +66,7 @@ async fn each_connector_lists_exactly_its_manifest_tiers_in_each_mode() {
     ] {
         let (read, write, forbidden) = manifest_tiers(extension);
         for mode in ["read-only", "write-gated"] {
-            let mut session = Session::start(
+            let mut session = start_session(
                 &format!("tiers-{handler}-{mode}"),
                 &[handler, "--mode", mode],
                 FixtureSet::default(),
@@ -214,7 +105,7 @@ async fn each_connector_lists_exactly_its_manifest_tiers_in_each_mode() {
 
 #[tokio::test]
 async fn stripe_reads_replay_the_documented_endpoints_and_normalise_them() {
-    let mut s = Session::start(
+    let mut s = start_session(
         "stripe",
         &["stripe", "--mode", "write-gated"],
         finance_fixtures("stripe-reads.json"),
@@ -412,7 +303,7 @@ async fn stripe_reads_replay_the_documented_endpoints_and_normalise_them() {
 
 #[tokio::test]
 async fn quickbooks_reads_replay_the_documented_endpoints_and_flatten_reports() {
-    let mut s = Session::start(
+    let mut s = start_session(
         "quickbooks",
         &["quickbooks", "--mode", "write-gated"],
         finance_fixtures("quickbooks-reads.json"),
@@ -576,7 +467,7 @@ async fn quickbooks_reads_replay_the_documented_endpoints_and_flatten_reports() 
 
 #[tokio::test]
 async fn xero_reads_name_the_tenant_and_normalise_transactions_and_reports() {
-    let mut s = Session::start(
+    let mut s = start_session(
         "xero",
         &["xero", "--mode", "read-only"],
         finance_fixtures("xero-reads.json"),
@@ -711,7 +602,7 @@ async fn xero_reads_name_the_tenant_and_normalise_transactions_and_reports() {
 
 #[tokio::test]
 async fn mercury_brex_reads_reach_each_bank_with_its_own_token_and_drop_account_numbers() {
-    let mut s = Session::start(
+    let mut s = start_session(
         "mercury_brex",
         &["mercury-brex", "--mode", "read-only"],
         finance_fixtures("mercury-brex-reads.json"),
@@ -819,7 +710,7 @@ async fn mercury_brex_reads_reach_each_bank_with_its_own_token_and_drop_account_
 /// normalised record the treasury connector returns.
 #[tokio::test]
 async fn treasury_records_carry_no_account_or_routing_numbers() {
-    let mut s = Session::start(
+    let mut s = start_session(
         "treasury_numbers",
         &["mercury-brex", "--mode", "read-only"],
         finance_fixtures("mercury-brex-reads.json"),
@@ -859,7 +750,7 @@ async fn treasury_records_carry_no_account_or_routing_numbers() {
 /// of the treasury connector's two tokens, the other bank still works.
 #[tokio::test]
 async fn a_missing_credential_is_a_tool_error_and_sends_nothing() {
-    let mut s = Session::start(
+    let mut s = start_session(
         "no_credential",
         &["stripe", "--mode", "read-only"],
         finance_fixtures("stripe-reads.json"),
@@ -879,7 +770,7 @@ async fn a_missing_credential_is_a_tool_error_and_sends_nothing() {
     assert!(s.finish().await.is_empty());
     assert!(connects.is_empty(), "no tunnel was opened: {connects:?}");
 
-    let mut s = Session::start(
+    let mut s = start_session(
         "brex_only",
         &["mercury-brex", "--mode", "read-only"],
         finance_fixtures("mercury-brex-reads.json"),

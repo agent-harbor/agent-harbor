@@ -3026,6 +3026,15 @@
           }
         }
       },
+      "AcquisitionKind": {
+        "type": "string",
+        "description": "What the review recommends doing with the money.",
+        "enum": [
+          "buy",
+          "colocate",
+          "lease"
+        ]
+      },
       "ActiveProxyAvailability": {
         "type": "string",
         "description": "No enabled/approved variant exists while the host/approval runtime is absent.",
@@ -4762,6 +4771,13 @@
           "step"
         ],
         "properties": {
+          "alsoRequires": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Categories a decider must hold besides `category` (a lease needs\n`legal.approve` besides `spend.approve`). One person holding all of\nthem decides; a request with any is never covered by a capability\ngrant, since a grant is for one category."
+          },
           "audit": {
             "type": "array",
             "items": {
@@ -4797,6 +4813,17 @@
               "$ref": "#/components/schemas/ApprovalEvidence"
             },
             "description": "What the agent gathered."
+          },
+          "order": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PreparedOrder",
+                "description": "The prepared compute order this request carries (FBAL-AREQ9), and\nwhether its machines have enrolled."
+              }
+            ]
           },
           "pendingGrant": {
             "oneOf": [
@@ -10763,6 +10790,30 @@
           }
         }
       },
+      "EnrollmentMatch": {
+        "type": "object",
+        "description": "An executor that enrolled and was matched to a line of an order.",
+        "required": [
+          "executorId",
+          "line",
+          "at"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "description": "When the match was recorded (ISO 8601)."
+          },
+          "executorId": {
+            "type": "string",
+            "description": "The executor that enrolled."
+          },
+          "line": {
+            "type": "integer",
+            "description": "The index of the order line it matched.",
+            "minimum": 0
+          }
+        }
+      },
       "Entrypoint": {
         "type": "object",
         "description": "One platform's package-relative executable with exact argv and content.",
@@ -11398,6 +11449,44 @@
           "other-organization",
           "owned-by-another-principal"
         ]
+      },
+      "ExecutorExpectation": {
+        "type": "object",
+        "description": "What an executor must report for an enrolling machine to count as this\nline's. Every field that is set must hold; an executor that does not report\na field the line sets does not match.",
+        "properties": {
+          "arch": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "CPU architecture (`x86_64`, `aarch64`)."
+          },
+          "minCpuCores": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The least number of logical CPU cores.",
+            "minimum": 0
+          },
+          "minMemoryGib": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The least memory, in GiB.",
+            "minimum": 0
+          },
+          "os": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Operating system family, lowercase (`linux`, `macos`, `windows`)."
+          }
+        }
       },
       "ExecutorSummaryResponse": {
         "type": "object",
@@ -16291,6 +16380,81 @@
           "hibernated"
         ]
       },
+      "OrderLine": {
+        "type": "object",
+        "description": "One line of a prepared order.",
+        "required": [
+          "description",
+          "quantity",
+          "unitPriceMinor",
+          "lineTotalMinor",
+          "priceSource",
+          "priceAsOf"
+        ],
+        "properties": {
+          "description": {
+            "type": "string",
+            "description": "What is ordered."
+          },
+          "expect": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ExecutorExpectation",
+                "description": "The machine the line adds, when it adds one."
+              }
+            ]
+          },
+          "lineTotalMinor": {
+            "type": "integer",
+            "format": "int64",
+            "description": "`quantity` times `unit_price_minor`.",
+            "minimum": 0
+          },
+          "priceAsOf": {
+            "type": "string",
+            "description": "The date the price was read (`YYYY-MM-DD`)."
+          },
+          "priceSource": {
+            "type": "string",
+            "description": "Where the price came from."
+          },
+          "quantity": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How many.",
+            "minimum": 0
+          },
+          "unitPriceMinor": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The price of one, in minor units.",
+            "minimum": 0
+          }
+        }
+      },
+      "OrderVerification": {
+        "type": "object",
+        "description": "Whether the machines an order bought have enrolled.",
+        "properties": {
+          "matches": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EnrollmentMatch"
+            },
+            "description": "The executors matched to lines so far."
+          },
+          "verifiedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Set when every machine line has all its executors: the order is\nverified (ISO 8601)."
+          }
+        }
+      },
       "OrgAutonomyMode": {
         "type": "string",
         "description": "How a workspace is operated (`workspace_template.autonomy_mode`).\n\nThe wire twin of `ah_org_context::AutonomyMode`, which this leaf crate\ncannot name (`ah-org-context` depends on it); the projection builder maps\none to the other.",
@@ -16900,6 +17064,85 @@
           "org",
           "workspace"
         ]
+      },
+      "PreparedOrder": {
+        "type": "object",
+        "description": "The prepared order an approval request carries (FBAL-AREQ9).",
+        "required": [
+          "reviewId",
+          "kind",
+          "vendor",
+          "currency",
+          "lines",
+          "totalMinor",
+          "document",
+          "expiresAt",
+          "requires"
+        ],
+        "properties": {
+          "currency": {
+            "type": "string",
+            "description": "The currency of every price."
+          },
+          "delivery": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ApprovalDetail"
+            },
+            "description": "Delivery details from the compute acquisition document (a purchase)."
+          },
+          "document": {
+            "type": "string",
+            "description": "The acquisition document the details came from (its file name)."
+          },
+          "expiresAt": {
+            "type": "string",
+            "description": "When the order lapses unless approved (ISO 8601)."
+          },
+          "hosting": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ApprovalDetail"
+            },
+            "description": "Hosting details from the compute acquisition document (colocation or a\nlease)."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/AcquisitionKind",
+            "description": "Buy, colocate or lease."
+          },
+          "lines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OrderLine"
+            },
+            "description": "The lines."
+          },
+          "requires": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The categories a person needs to complete it (`spend.approve`, and\n`legal.approve` for a contract or a lease)."
+          },
+          "reviewId": {
+            "type": "string",
+            "description": "The acquisition review whose recommendation this is."
+          },
+          "totalMinor": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The sum of the lines, in minor units.",
+            "minimum": 0
+          },
+          "vendor": {
+            "$ref": "#/components/schemas/Vendor",
+            "description": "From whom."
+          },
+          "verification": {
+            "$ref": "#/components/schemas/OrderVerification",
+            "description": "Whether the machines it buys have enrolled."
+          }
+        }
       },
       "PreviewClosure": {
         "type": "object",
@@ -21939,29 +22182,6 @@
           {
             "allOf": [
               {
-                "$ref": "#/components/schemas/SessionSpendWarningEvent",
-                "description": "Spend circuit-breaker: a limit reached its soft threshold for the first\ntime in its window (`specs/Spend-Circuit-Breakers.md` §\"Boundary 1\")."
-              },
-              {
-                "type": "object",
-                "required": [
-                  "type"
-                ],
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "enum": [
-                      "spend_warning"
-                    ]
-                  }
-                }
-              }
-            ],
-            "description": "Spend circuit-breaker: a limit reached its soft threshold for the first\ntime in its window (`specs/Spend-Circuit-Breakers.md` §\"Boundary 1\")."
-          },
-          {
-            "allOf": [
-              {
                 "$ref": "#/components/schemas/SessionDispatcherRestartedEvent",
                 "description": "Objective: the loop driver respawned a fresh dispatcher to continue a\ncampaign (Prevented-Halts source)."
               },
@@ -22625,6 +22845,29 @@
               }
             ],
             "description": "Badge attribution: the private message digest of the commit the\npreceding `SessionGitCommitAttributed` named\n(`specs/Public-Telemetry-Badges.md`). Appended last so every earlier\nSSZ union index is unchanged; a reader that does not know it drops it\nand keeps the commit."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionSpendWarningEvent",
+                "description": "Spend circuit-breaker: a limit reached its soft threshold for the first\ntime in its window (`specs/Spend-Circuit-Breakers.md` §\"Boundary 1\").\nAppended last so every earlier SSZ union index is unchanged: it was\nfirst declared between `ProxyRateLimitAbsorbed` and\n`DispatcherRestarted`, which moved the selector of every variant from\n`DispatcherRestarted` on by one against the fleet's pin."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "spend_warning"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "Spend circuit-breaker: a limit reached its soft threshold for the first\ntime in its window (`specs/Spend-Circuit-Breakers.md` §\"Boundary 1\").\nAppended last so every earlier SSZ union index is unchanged: it was\nfirst declared between `ProxyRateLimitAbsorbed` and\n`DispatcherRestarted`, which moved the selector of every variant from\n`DispatcherRestarted` on by one against the fleet's pin."
           }
         ]
       },
@@ -29624,6 +29867,24 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "Vendor": {
+        "type": "object",
+        "description": "The seller or host.",
+        "required": [
+          "name",
+          "site"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "The vendor's name, as the order and the payee's grant name it."
+          },
+          "site": {
+            "type": "string",
+            "description": "The vendor's site: the host (or URL) the payment is made on."
           }
         }
       },

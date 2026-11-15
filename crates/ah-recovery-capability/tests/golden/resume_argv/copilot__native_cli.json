@@ -179,8 +179,9 @@
   "version_boundaries": {
     "any": {
       "refused": {
-        "key": "copilot/native_cli@undeclared",
-        "refusal": "no_tested_version_range"
+        "key": "copilot/native_cli@1.0.40..=1.0.40",
+        "refusal": "version_outside_range",
+        "version": "1.0.0"
       },
       "version": "1.0.0"
     }

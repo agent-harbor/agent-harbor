@@ -1,0 +1,57 @@
+#+TITLE: The large-file hook pins the generated OpenAPI schema by size and digest, so every regeneration of =public-repo/api/openapi.json= fails it until a reviewer re-records both
+
+* Issue
+  :PROPERTIES:
+  :status: fixed on branch hook-fixes (see Status)
+  :recorded: 2026-11-15
+  :observed_in: agent-harbor =agents= =91e5d79c4a6= (M12a, merge of =7238462249f=), reported by ah-status-row
+  :area: scripts/hooks/check-added-large-files.py, public-repo/api/openapi.json, crates/ah-rest-api-contract/examples/dump_openapi.rs
+  :END:
+
+* Observed
+
+  =public-repo/api/openapi.json= is 1062160 bytes, over the 1 MiB
+  (=1048576=) ceiling of =check-added-large-files=. The reviewer of M12a
+  made the hook pass by recording the file's size and sha256 in
+  =REVIEWED_LARGE_FILES=, the table that exists to approve the vendored
+  Yarn release. The schema is generated (=dump_openapi=) and its size
+  follows the API surface, so the record is stale after the next API
+  change: the hook then reports =File too large: public-repo/api/openapi.json=
+  and the author has to edit the hook, and a reviewer has to read that
+  edit, for every regeneration. A digest of generated output reviews
+  nothing: whatever the generator printed is what the digest says.
+
+* Expected
+
+  The generated schema passes the hook for as long as it is what the
+  generator prints, with no edit to the hook. Anything else over the
+  ceiling, including the same bytes at another path, stays refused.
+
+* Evidence
+
+  - =wc -c public-repo/api/openapi.json= is 1062160.
+  - The generator's stdout, from
+    =cargo run --locked -q -p ah-rest-api-contract --example dump_openapi=
+    on =agents= =4317d0f66c= (this branch's base), equals the committed
+    file byte for byte (compared with =cmp=; the dev shell's banner lines
+    precede the JSON when the command is run through =nix develop= and
+    have to be left out of the comparison).
+  - Related: =issues/2026-10-30-the-1-mib-file-ceiling-is-not-enforced-on-every-push.org=
+    (the hook measures the file, not the diff; not changed here).
+
+* Status
+
+  Fixed on branch =hook-fixes=: the hook accepts the schema by its exact
+  path (=public-repo/api/openapi.json=, written that way and not through a
+  symlink or a =..= spelling) and only when its bytes equal the output of
+  the generator, which it runs once, and only when such a file is over
+  the limit. If the generator cannot run, or times out, the file is
+  refused with the reason: the guard fails closed. The Yarn entry in
+  =REVIEWED_LARGE_FILES= is unchanged. Test:
+  =scripts/test_check_added_large_files.py= (hook =verify-large-file-guard=),
+  which fails on the previous hook (1 failure, the stale-pin assertion, and
+  23 errors for the missing generator hook, subtests counted) and passes
+  on the new one.
+
+  Cost: a commit or push that carries the schema runs a =cargo run= of the
+  contract crate; a warm target directory makes that seconds.

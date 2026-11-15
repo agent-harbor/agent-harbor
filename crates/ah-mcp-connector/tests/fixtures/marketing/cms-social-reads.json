@@ -1,0 +1,58 @@
+[
+  {
+    "hand_authored": true,
+    "source": "https://developer.wordpress.com/docs/api/rest-api-reference/",
+    "method": "GET",
+    "path": "/wp/v2/sites/example.wordpress.com/posts?per_page=2&page=1&status=future",
+    "body": [
+      {"id": 4127, "date": "2026-11-20T09:00:00", "date_gmt": "2026-11-20T14:00:00", "modified_gmt": "2026-11-14T10:02:11", "slug": "q4-launch-recap",
+       "status": "future", "type": "post", "link": "https://example.wordpress.com/?p=4127",
+       "title": {"rendered": "Q4 launch recap"}, "excerpt": {"rendered": "<p>What shipped.</p>\n", "protected": false}},
+      {"id": 4130, "date": "2026-11-27T09:00:00", "date_gmt": "2026-11-27T14:00:00", "modified_gmt": "2026-11-14T10:05:00", "slug": "customer-story-ridgeway",
+       "status": "future", "type": "post", "link": "https://example.wordpress.com/?p=4130",
+       "title": {"rendered": "Customer story: Ridgeway"}}
+    ]
+  },
+  {
+    "hand_authored": true,
+    "source": "https://developers.webflow.com/data/reference/cms/collection-items/staged-items/list-items",
+    "method": "GET",
+    "path": "/v2/collections/6501f2b8a8d6c1e5d0a1b2c3/items?limit=100&offset=0",
+    "body": {
+      "items": [
+        {"id": "6501f3c0b9e7d2f6e1b2c3d4", "cmsLocaleId": "653ad57de882f528b32e810e", "lastPublished": "2026-10-30T12:00:00.000Z", "lastUpdated": "2026-10-30T11:58:00.000Z",
+         "createdOn": "2026-10-29T09:00:00.000Z", "isArchived": false, "isDraft": false, "fieldData": {"name": "Pricing explained", "slug": "pricing-explained"}},
+        {"id": "6501f3c0b9e7d2f6e1b2c3d5", "lastPublished": null, "lastUpdated": "2026-11-13T08:00:00.000Z",
+         "createdOn": "2026-11-13T08:00:00.000Z", "isArchived": false, "isDraft": true, "fieldData": {"name": "Sandbox deep dive", "slug": "sandbox-deep-dive"}}
+      ],
+      "pagination": {"limit": 100, "offset": 0, "total": 2}
+    }
+  },
+  {
+    "hand_authored": true,
+    "source": "https://docs.x.com/x-api/posts/get-posts-by-user-id",
+    "method": "GET",
+    "path": "/2/users/2244994945/tweets?max_results=5&tweet.fields=created_at%2Cpublic_metrics",
+    "body": {
+      "data": [
+        {"id": "1856371023811125248", "text": "Agent Harbor 0.7 is out: sandboxed agents with write-gated SaaS tools.", "created_at": "2026-11-12T16:00:00.000Z", "edit_history_tweet_ids": ["1856371023811125248"],
+         "public_metrics": {"retweet_count": 14, "reply_count": 6, "like_count": 120, "quote_count": 2, "bookmark_count": 9, "impression_count": 8400}}
+      ],
+      "meta": {"result_count": 1, "newest_id": "1856371023811125248", "oldest_id": "1856371023811125248", "next_token": "7140dibdnow9c7btw4b0bv5k7q5j6xkk"}
+    }
+  },
+  {
+    "hand_authored": true,
+    "source": "https://learn.microsoft.com/en-us/linkedin/marketing/community-management/shares/posts-api",
+    "method": "GET",
+    "path": "/rest/posts?q=author&author=urn%3Ali%3Aorganization%3A5515715&count=10&start=0",
+    "body": {
+      "elements": [
+        {"id": "urn:li:share:7262531140395847680", "author": "urn:li:organization:5515715", "commentary": "We are hiring platform engineers.", "visibility": "PUBLIC",
+         "lifecycleState": "PUBLISHED", "createdAt": 1794499200000, "publishedAt": 1794499260000,
+         "distribution": {"feedDistribution": "MAIN_FEED", "targetEntities": [], "thirdPartyDistributionChannels": []}}
+      ],
+      "paging": {"start": 0, "count": 10, "total": 1, "links": []}
+    }
+  }
+]

@@ -2422,6 +2422,9 @@ pub struct HeldCells {
     /// The operator's notes (`ah credentials note`; RLP-AREQ7) of this host's
     /// registry, by account id: the text and when it was written (Unix ms).
     notes: std::collections::BTreeMap<String, (String, i64)>,
+    /// The proxy host's record of each account's latest binding
+    /// (`account-bindings.json`, `MAS-AREQ7`), by account id.
+    bindings: std::collections::BTreeMap<String, ah_account_limits::LatestBinding>,
 }
 
 #[derive(Debug, Clone)]
@@ -2455,9 +2458,18 @@ impl HeldCells {
                     .collect()
             })
             .unwrap_or_default();
+        // The proxy's record of each account's latest binding: no wire payload
+        // carries it; unreadable is simply absent.
+        let bindings = credentials
+            .storage_dir()
+            .ok()
+            .and_then(|dir| ah_credentials::account_bindings::read_account_bindings(&dir))
+            .map(|file| file.accounts)
+            .unwrap_or_default();
         let Ok(registry) = ah_credentials::storage::load_registry(credentials).await else {
             return Self {
                 health,
+                bindings,
                 ..Self::default()
             };
         };
@@ -2512,7 +2524,14 @@ impl HeldCells {
             cells,
             health,
             notes,
+            bindings,
         }
+    }
+
+    /// The proxy host's record of `account_id`'s latest binding, if this
+    /// host's store has one.
+    fn binding(&self, account_id: &str) -> Option<&ah_account_limits::LatestBinding> {
+        self.bindings.get(account_id)
     }
 
     /// The proxy's health record of `account_id`, if this host's store has
@@ -3572,6 +3591,17 @@ fn render_account_details(
     // Milestone AL48: an absent 5-hour limit with its evidence, or signals
     // that disagree; nothing for an account read as before.
     if let Some((key, value)) = dense::five_hour_limit_detail(account, now_ms) {
+        detail_line(text, 2, key, &value);
+    }
+    // `MAS-AREQ7`: the weekly reset, the unspent share and whether the weekly
+    // reset ordering decided the account's latest binding, from the one
+    // derivation the WebUI and the proxy's binding metric share.
+    for (key, value) in dense::expiry_lines(
+        account,
+        held.binding(&account.account_id),
+        now_ms,
+        &friendly_local_clock,
+    ) {
         detail_line(text, 2, key, &value);
     }
     if pace {

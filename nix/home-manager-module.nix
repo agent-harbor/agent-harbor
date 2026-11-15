@@ -8,6 +8,16 @@
 # user, which is what reaches a per-user daemon). Only the optional systemd
 # user unit (`enableDaemon`) is Linux-only: on macOS the daemon is started by
 # `ah` itself or by its own LaunchAgent (`ah server autostart`).
+#
+# `servers`, `vaultPassphraseFile`, `autostart` and `settings` declare a
+# headless enrollment the per-user daemon keeps (Self-Hosted-Fleet.md §3.2.1).
+# They are written to the user's managed configuration file
+# (specs/Configuration.md § The managed layer), never to config.toml, which
+# `ah config set` and onboarding own. Home Manager cannot write
+# /etc/agent-harbor/users/<account>.toml, so the file is
+# $XDG_CONFIG_HOME/agent-harbor/managed.toml and AH_MANAGED_CONFIG names it,
+# both in the daemon unit's environment and in the session's, so the daemon and
+# interactive `ah` (`ah logout` included) read the same declarations.
 
 {
   config,
@@ -22,6 +32,22 @@ let
   gcRootsDir = cfg.gcRootsDir;
   nixStoreBin = cfg.nixStoreBin;
   daemonGcRoot = "${gcRootsDir}/daemon-${builtins.baseNameOf "${cfg.package}"}";
+  tomlFormat = pkgs.formats.toml { };
+  managed = import ./lib/agent-harbor-managed-config.nix { inherit lib tomlFormat; };
+  optionPrefix = "programs.agent-harbor";
+  configHome = config.xdg.configHome or "${config.home.homeDirectory}/.config";
+  # A stable path, not the generated store path: a changed declaration then
+  # reaches the running daemon (which re-reads it on each retry and poke) and
+  # open shells without restarting either; the unit does not restart on
+  # switch (X-RestartIfChanged = false).
+  managedConfigRelative = "agent-harbor/managed.toml";
+  managedConfigPath = "${configHome}/${managedConfigRelative}";
+  writesManagedConfig = managed.declaresAnything cfg;
+  # What reaches the daemon only through the unit this module installs.
+  declaresDaemonSettings =
+    cfg.vaultPassphraseFile != null
+    || cfg.autostart != null
+    || lib.any (server: server.enroll) (lib.attrValues cfg.servers);
 in
 {
   options.programs.agent-harbor = {
@@ -61,7 +87,21 @@ in
       defaultText = lib.literalExpression ''"${pkgs.nix}/bin/nix-store"'';
       description = "nix-store executable used to register indirect GC roots for live Agent Harbor package roots.";
     };
-  };
+
+    autostart = lib.mkOption {
+      type = lib.types.nullOr lib.types.bool;
+      default = if lib.any (server: server.enroll) (lib.attrValues cfg.servers) then true else null;
+      defaultText = lib.literalExpression "true when a server is declared with enroll, null otherwise";
+      description = ''
+        `[daemon] autostart` in the managed configuration file: whether the
+        startup service runs the daemon (Self-Hosted-Fleet.md §3.2.1). A
+        declared enrollment does not imply it, so it defaults to true exactly
+        when a server is declared with `enroll`. Null leaves it to the user's
+        own setting.
+      '';
+    };
+  }
+  // managed.declarationOptions;
 
   config = lib.mkIf cfg.enable {
     assertions = [
@@ -69,7 +109,19 @@ in
         assertion = pkgs.stdenv.hostPlatform.isLinux || !cfg.enableDaemon;
         message = "programs.agent-harbor.enableDaemon is currently Linux/systemd-user only; Darwin LaunchAgent support is not implemented by this module.";
       }
-    ];
+      {
+        # On macOS the daemon's LaunchAgent is `ah server autostart`'s, not
+        # this module's, so nothing would hand it AH_MANAGED_CONFIG or the
+        # passphrase file: the declaration would hold in shells only.
+        assertion = pkgs.stdenv.hostPlatform.isLinux || !writesManagedConfig;
+        message = "${optionPrefix}.servers, .vaultPassphraseFile, .autostart and .settings are currently Linux/systemd-user only: on Darwin this module installs no LaunchAgent to hand them to the daemon.";
+      }
+      {
+        assertion = !declaresDaemonSettings || !pkgs.stdenv.hostPlatform.isLinux || cfg.enableDaemon;
+        message = "${optionPrefix}.servers with enroll, .vaultPassphraseFile and .autostart reach the daemon through the unit this module installs; set ${optionPrefix}.enableDaemon = true.";
+      }
+    ]
+    ++ managed.secretPathAssertions optionPrefix cfg;
 
     home.packages = [ cfg.package ];
     home.sessionVariables = {
@@ -79,6 +131,9 @@ in
       AH_NIX_GC_ROOTS_DIR = gcRootsDir;
       AH_NIX_STORE_BIN = nixStoreBin;
       AH_BIN = "${cfg.package}/bin/ah";
+    }
+    // lib.optionalAttrs writesManagedConfig {
+      AH_MANAGED_CONFIG = managedConfigPath;
     };
 
     # Every platform: on 2026-11-05 a pin rollout handed over on every Linux
@@ -140,10 +195,18 @@ in
     # that file. The paths are the ones Home Manager's systemd module emits for
     # a unit and its `WantedBy=default.target` link; both are AH's own name, so
     # replacing whatever is there replaces AH's earlier registration.
-    xdg.configFile = lib.mkIf cfg.enableDaemon {
-      "systemd/user/agent-harbor-daemon.service".force = true;
-      "systemd/user/default.target.wants/agent-harbor-daemon.service".force = true;
-    };
+    xdg.configFile =
+      lib.optionalAttrs cfg.enableDaemon {
+        "systemd/user/agent-harbor-daemon.service".force = true;
+        "systemd/user/default.target.wants/agent-harbor-daemon.service".force = true;
+      }
+      # The managed layer (paths only, no secrets), beside but never in place
+      # of the user's config.toml.
+      // lib.optionalAttrs writesManagedConfig {
+        ${managedConfigRelative}.source = tomlFormat.generate "agent-harbor-managed.toml" (
+          managed.managedSettings cfg
+        );
+      };
 
     systemd.user.services.agent-harbor-daemon = lib.mkIf cfg.enableDaemon {
       Unit = {
@@ -173,7 +236,13 @@ in
           "AH_NIX_GC_ROOTS_DIR=${gcRootsDir}"
           "AH_NIX_STORE_BIN=${nixStoreBin}"
           "AH_BIN=${cfg.package}/bin/ah"
-        ];
+        ]
+        ++ lib.optional writesManagedConfig "AH_MANAGED_CONFIG=${managedConfigPath}"
+        # The path only: the daemon reads the passphrase from the file
+        # (Self-Hosted-Fleet.md §3.2.1, "Vault").
+        ++ lib.optional (
+          cfg.vaultPassphraseFile != null
+        ) "AH_VAULT_PASSPHRASE_FILE=${cfg.vaultPassphraseFile}";
       };
 
       Install = {

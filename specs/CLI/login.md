@@ -302,8 +302,10 @@ The options of the unattended form (formerly `ah enroll install`) mean:
 `--api-key-file <PATH>` is only the OSS sign-in of
 [§ OSS single-user servers](#oss-single-user-servers-api-key-login); the
 unattended form refuses it. A headless host that holds a long-lived API key
-enrolls through the per-user daemon (Self-Hosted-Fleet.md §3.2), not through
-an operator enrollment.
+enrolls through the per-user daemon (Self-Hosted-Fleet.md §3.2.1), not through
+an operator enrollment; on Nix it is declared with
+`services.agent-harbor.user-daemon.accounts.<account>.servers` (NixOS) or
+`programs.agent-harbor.servers` (Home Manager).
 
 The unattended form is idempotent, keyed by the enrollment name: running it
 again with different options rewrites that enrollment, and the
