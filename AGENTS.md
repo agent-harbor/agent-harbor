@@ -132,8 +132,8 @@ have been failing, run just that test on `origin/agents` with
   (`vendor/`, patched in by path) selects the members whose locked graph
   reaches it, and nothing when no member compiles it. A selection of half the
   members clippy lints or more lints the whole workspace. The pre-push `clippy-workspace`
-  hook and CI lint the whole workspace for a push to `agents` (a push to any
-  other branch lints nothing: see "Landing on `agents`" below), so a green
+  hook and CI lint the whole workspace (a push of a branch registered with the
+  landing queue lints nothing: see "Landing on `agents`" below), so a green
   commit can still be refused at push; fix the lint, do not skip the hook. A push that changes no file a
   crate compiles (`.rs`, Cargo files, or a non-Rust file a crate includes or
   its build script reads) lints nothing; any other lints the whole
@@ -167,13 +167,17 @@ Two ways, chosen per branch. The policy is metacraft-dev-guidelines
   `python3 scripts/land_queue.py register --branch <b> --session <host>:<window>`.
   You `git push origin <b>`, which runs only the changed-file checks, never the
   whole-workspace lint. Each push of a registered branch asks the queue to land
-  that tip. The queue merges it into `agents` with other branches (up to 4),
-  gates the merged tree once with the full pre-push gate, and pushes `agents`.
-  Rules:
+  that tip, so push work in progress to an unregistered `<b>-wip` instead (it
+  is gated like any unregistered push). The queue merges it into `agents` with
+  other branches (up to 4), gates the merged tree once with the full pre-push
+  gate, and pushes `agents`. Rules:
   - Only fast-forward your branch: no rebase, no force push (R1).
   - After a landing, merge `origin/agents` into your branch before your next
     push (R2).
   - A first landing needs a base under 24 h old (R3).
+  - One branch lands at most once per branch interval. It is normally zero; when the
+    queue falls behind it raises the interval, so a later push of your branch
+    waits and lands together with the pushes after it. It is deferred, not bounced.
   - A conflict or a red gate comes back to your session as a bounce message.
     Fix it on your branch, merge `origin/agents` if asked, and push again.
   - `just land-status --branch <b>` shows the last landing and the bounces.

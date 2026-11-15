@@ -838,7 +838,7 @@ repos:
         # repositories: two concurrent queue instances, races, R1-R3,
         # conflicts, red attribution, timeouts and restarts. The real-gate
         # class runs clippy and is left to `just test-land-queue`.
-        entry: python3 -m unittest scripts.test_land_queue.QueueTests
+        entry: python3 -m unittest scripts.test_land_queue.QueueTests scripts.test_land_queue.DiagnosticsTests scripts.test_land_queue.GitHubAppTests
         language: system
         files: ^scripts/(?:land_queue|test_land_queue|hook_test_env)\.py$
         pass_filenames: false

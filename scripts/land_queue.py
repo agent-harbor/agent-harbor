@@ -45,6 +45,7 @@ state, so tests and other tools drive it directly.
 from __future__ import annotations
 
 import argparse
+import base64
 import dataclasses
 import datetime as _dt
 import json
@@ -57,6 +58,8 @@ import sys
 import tempfile
 import time
 import tomllib
+import urllib.error
+import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable, Sequence
@@ -160,6 +163,17 @@ def _now() -> float:
 
 def _iso(ts: float) -> str:
     return _dt.datetime.fromtimestamp(ts, _dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_iso(text: str | None) -> float | None:
+    """The epoch seconds of an ``_iso`` stamp; None for a missing or malformed one."""
+
+    if not text:
+        return None
+    try:
+        return _dt.datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=_dt.timezone.utc).timestamp()
+    except ValueError:
+        return None
 
 
 def _toml_value(value: object) -> str:
@@ -300,6 +314,23 @@ class Store:
             return "direct"
         return mode if mode in ("queue", "direct") else "direct"
 
+    def github_app(self) -> dict | None:
+        """This repository's ``[github_app]`` setting (§6): ``app_id`` and ``installation_id``, or None.
+
+        One App, many installations: each organisation installs the Agent
+        Harbor landing-queue App on the repositories whose target branch it
+        protects, and the setting names the installation covering this one.
+        """
+
+        path = self.root / "config.toml"
+        try:
+            app = tomllib.loads(path.read_text(encoding="utf-8")).get("github_app")
+        except (OSError, tomllib.TOMLDecodeError):
+            return None
+        if not isinstance(app, dict) or not app.get("app_id") or not app.get("installation_id"):
+            return None
+        return {"app_id": str(app["app_id"]), "installation_id": str(app["installation_id"])}
+
     def write(self, apply: Callable[[], Sequence[Path]], message: str) -> None:
         """Runs ``apply`` (which writes files and returns their paths) and publishes them by CAS."""
 
@@ -356,6 +387,14 @@ def close(store: Store, branch: str) -> None:
     store.put_registration(reg, f"landing: close {store.repo} {branch}")
 
 
+def _default_app_key() -> Path | None:
+    """systemd's LoadCredential= directory, where the unit puts the App key from the vault."""
+
+    directory = os.environ.get("CREDENTIALS_DIRECTORY")
+    key = Path(directory) / "github-app.pem" if directory else None
+    return key if key and key.is_file() else None
+
+
 def find_store(start: Path) -> Path | None:
     """The workspace record store above ``start``: ``.repro/records``, else ``.repro/manifests``."""
 
@@ -408,6 +447,112 @@ def pre_push_check(env: dict[str, str], cwd: Path, repo: str = REPO) -> str | No
 
 
 # ==============================================================================
+# The queue's identity: a GitHub App (§6)
+# ==============================================================================
+
+
+def _b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+class GitHubApp:
+    """Installation access tokens for the landing-queue GitHub App.
+
+    The App is owned by the agent-harbor organisation and installable by any
+    organisation; the queue holds the App's private key (from the hub's vault)
+    and authenticates as one installation per repository. A token is minted
+    from a short JWT signed with that key, lasts an hour, and is re-minted ten
+    minutes before it expires.
+
+    - JWT: https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-json-web-token-jwt-for-a-github-app
+    - token: https://docs.github.com/en/rest/apps/apps#create-an-installation-access-token-for-an-app
+    - git over HTTPS with it: https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/authenticating-as-a-github-app-installation
+    """
+
+    def __init__(
+        self,
+        app_id: str,
+        installation_id: str,
+        key_path: Path,
+        repositories: Sequence[str] = (),
+        api: str = "https://api.github.com",
+        clock: Callable[[], float] = _now,
+        timeout: float = 30,
+    ) -> None:
+        self.app_id, self.installation_id, self.key_path = app_id, installation_id, key_path
+        self.repositories, self.api, self.clock, self.timeout = list(repositories), api.rstrip("/"), clock, timeout
+        self._token: str | None = None
+        self._expires = 0.0
+
+    def jwt(self) -> str:
+        """An RS256 JWT for the App: issued a minute in the past (clock drift), valid nine more."""
+
+        now = int(self.clock())
+        header = _b64url(json.dumps({"alg": "RS256", "typ": "JWT"}, separators=(",", ":")).encode())
+        payload = _b64url(json.dumps({"iat": now - 60, "exp": now + 540, "iss": self.app_id}, separators=(",", ":")).encode())
+        signing_input = f"{header}.{payload}".encode()
+        try:
+            signed = subprocess.run(
+                ["openssl", "dgst", "-sha256", "-sign", str(self.key_path)],
+                input=signing_input, capture_output=True, timeout=self.timeout, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise LandQueueError(f"cannot sign the GitHub App JWT: {error}") from error
+        if signed.returncode != 0:
+            raise LandQueueError(f"cannot sign the GitHub App JWT with {self.key_path}: {signed.stderr.decode(errors='replace').strip()}")
+        return f"{header}.{payload}.{_b64url(signed.stdout)}"
+
+    def token(self) -> str:
+        if self._token and self.clock() < self._expires - 600:
+            return self._token
+        body: dict[str, object] = {"permissions": {"contents": "write"}}
+        if self.repositories:
+            body["repositories"] = self.repositories  # narrowed to what the queue writes
+        request = urllib.request.Request(
+            f"{self.api}/app/installations/{self.installation_id}/access_tokens",
+            data=json.dumps(body).encode(),
+            method="POST",
+            headers={
+                "Accept": "application/vnd.github+json",
+                "Authorization": f"Bearer {self.jwt()}",
+                "X-GitHub-Api-Version": "2022-11-28",
+            },
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                data = json.loads(response.read())
+        except urllib.error.HTTPError as error:
+            raise LandQueueError(f"GitHub refused an installation token for installation {self.installation_id}: HTTP {error.code}") from error
+        except (urllib.error.URLError, OSError, ValueError) as error:
+            raise LandQueueError(f"cannot mint an installation token: {error}") from error
+        token, expires = data.get("token"), _parse_iso(data.get("expires_at"))
+        if not token or expires is None:
+            raise LandQueueError("GitHub's installation-token response had no token or expiry")
+        self._token, self._expires = token, expires
+        return token
+
+    def git_env(self, base: dict[str, str], remote_url: str) -> dict[str, str]:
+        """``base`` plus git config that sends the token to ``remote_url`` only.
+
+        Passed as GIT_CONFIG_COUNT/KEY/VALUE (git 2.31+, https://git-scm.com/docs/git-config#ENVIRONMENT),
+        not in argv or the URL, so the token is in no process listing; the
+        ``http.<url>.extraHeader`` key scopes it to this repository, so the
+        hooks' other pushes (lock records to the record store) keep the host's
+        own credentials.
+        """
+
+        if not remote_url.startswith("https://"):
+            raise LandQueueError(f"the GitHub App pushes over HTTPS; the queue checkout's remote is {remote_url}")
+        env = dict(base)
+        index = int(env.get("GIT_CONFIG_COUNT", "0") or 0)
+        basic = base64.b64encode(f"x-access-token:{self.token()}".encode()).decode()
+        env[f"GIT_CONFIG_KEY_{index}"] = f"http.{remote_url}.extraHeader"
+        env[f"GIT_CONFIG_VALUE_{index}"] = f"Authorization: Basic {basic}"
+        env["GIT_CONFIG_COUNT"] = str(index + 1)
+        return env
+
+
+# ==============================================================================
 # The queue (§3, §4)
 # ==============================================================================
 
@@ -421,6 +566,22 @@ class Config:
     target: str = TARGET
     batch_max: int = 4
     max_staleness: float = 24 * 3600
+    #: The branch interval (§3.8): the least time between two landings of one
+    #: branch. ``min_interval`` is the operator's setting and the floor the
+    #: queue relaxes back to; while the queue is behind it raises the interval
+    #: (to ``interval_step`` first, then doubling, up to ``interval_max``) so
+    #: each branch lands larger pieces less often, and once it has caught up
+    #: for ``adapt_period`` it halves it again.
+    min_interval: float = 0
+    interval_step: float = 15 * 60
+    interval_max: float = 4 * 3600
+    #: Behind: more than ``behind_depth`` ready candidates (default: one full
+    #: batch, ``batch_max``) or a ready candidate older than ``behind_age``.
+    #: Caught up: at most half of each.
+    behind_depth: int | None = None
+    behind_age: float = 60 * 60
+    #: At most one raise per period, and a relax only after a period caught up.
+    adapt_period: float = 15 * 60
     poll_seconds: float = 30
     git_timeout: float = 120
     gate_timeout: float = 45 * 60
@@ -446,6 +607,11 @@ class Config:
     clock: Callable[[], float] = _now
     #: Environment for the gate's push and the lock command (default: inherited).
     env: dict[str, str] | None = None
+    #: The GitHub App's private key (§6). With it, and a ``[github_app]``
+    #: setting in the store, the queue's push to the target authenticates as
+    #: the App's installation; without, as the host's own git credentials.
+    app_key: Path | None = None
+    github_api: str = "https://api.github.com"
 
     def __post_init__(self) -> None:
         self.state_dir = self.state_dir or self.checkout.parent / ".land-queue"
@@ -457,6 +623,8 @@ class Candidate:
     branch: str
     sha: str
     session: str
+    #: When it joined the queue: first seen, or when its branch interval ran
+    #: out (§3.8), whichever is later. Arrival order and lag are read from it.
     first_seen: float
 
     def short(self) -> str:
@@ -492,7 +660,10 @@ class Queue:
             "landing_lost_races_total": 0,
             "landing_lease_reclaims_total": 0,
             "landing_notify_failures_total": 0,
+            "landing_interval_raises_total": 0,
+            "landing_interval_relaxes_total": 0,
         }
+        self.deferred = 0
         self.last_landed_at: float | None = None
         self.last_gate_seconds: float | None = None
         self.queue_depth = 0
@@ -501,6 +672,7 @@ class Queue:
         self.suspect_until = 0.0
         self.lease_sha: str | None = None
         self.lease_renewed_at = float("-inf")
+        self.app: GitHubApp | None = None
         self.log: Callable[[str], None] = lambda m: print(f"land-queue: {m}", file=sys.stderr, flush=True)
 
     # -- local state ----------------------------------------------------------
@@ -514,6 +686,9 @@ class Queue:
         state.setdefault("handled", {})  # branch -> last snapshot landed, bounced or found already in agents
         state.setdefault("timeouts", {})  # snapshot -> gate timeouts so far
         state.setdefault("in_flight", None)
+        state.setdefault("interval", None)  # the current branch interval (§3.8); None = min_interval
+        state.setdefault("interval_changed_at", None)
+        state.setdefault("caught_up_since", None)
         return state
 
     def _save_state(self) -> None:
@@ -617,6 +792,7 @@ class Queue:
         now = self.c.clock()
         eligible: list[Candidate] = []
         bounces: list[Bounce] = []
+        deferred = 0
         for reg in regs:
             sha = heads.get(reg.branch)
             if sha is None or sha in (reg.last_landed_snapshot, self.state["handled"].get(reg.branch)):
@@ -639,11 +815,83 @@ class Queue:
                 reason, detail = problem
                 bounces.append(self._bounce(cand, reason, detail, base))
                 continue
+            # The branch interval defers, it never bounces: the snapshot (or a
+            # later one) lands once the interval since the last landing is up,
+            # and it queues from then, so a deferral is not counted as lag.
+            landed_at = _parse_iso(reg.last_landed_at)
+            cand.first_seen = max(first_seen, landed_at + self.interval) if landed_at is not None else first_seen
+            if cand.first_seen > now:
+                deferred += 1
+                continue
             eligible.append(cand)
         eligible.sort(key=lambda c: (c.first_seen, c.branch))
         self.queue_depth = len(eligible)
+        self.deferred = deferred
         self.oldest_candidate_age = now - eligible[0].first_seen if eligible else 0.0
+        self.adapt_interval()
         return eligible[: self.c.batch_max], bounces
+
+    # -- identity (§6) ------------------------------------------------------------
+
+    def push_env(self) -> dict[str, str] | None:
+        """The gate push's environment: the App installation's token when one is configured."""
+
+        setting = self.store.github_app()
+        if setting is None or self.c.app_key is None:
+            if setting is not None:
+                self.log("the store names a GitHub App but the queue has no --app-key: pushing with the host's credentials")
+            return self.c.env
+        if self.app is None or (self.app.app_id, self.app.installation_id) != (setting["app_id"], setting["installation_id"]):
+            self.app = GitHubApp(setting["app_id"], setting["installation_id"], self.c.app_key, [self.c.repo], self.c.github_api, self.c.clock)
+        url = self._out("remote", "get-url", self.c.remote)
+        return self.app.git_env(self.c.env if self.c.env is not None else dict(os.environ), url)
+
+    # -- the branch interval (§3.8) ----------------------------------------------
+
+    @property
+    def interval(self) -> float:
+        current = self.state.get("interval")
+        return self.c.min_interval if current is None else max(float(current), self.c.min_interval)
+
+    def adapt_interval(self) -> None:
+        """Raises the branch interval while the queue is behind, relaxes it once caught up.
+
+        Reads the depth and age ``collect`` just measured, over ready
+        candidates only: raising the interval defers candidates, and counting
+        those would make the raise look like more lag and feed itself.
+        """
+
+        now = self.c.clock()
+        depth_limit = self.c.behind_depth if self.c.behind_depth is not None else self.c.batch_max
+        behind = self.queue_depth > depth_limit or self.oldest_candidate_age > self.c.behind_age
+        caught_up = self.queue_depth <= depth_limit // 2 and self.oldest_candidate_age <= self.c.behind_age / 2
+        changed_at = self.state.get("interval_changed_at")
+        settled = changed_at is None or now - changed_at >= self.c.adapt_period
+        current = self.interval
+        if not caught_up:
+            self.state["caught_up_since"] = None
+        if behind and settled and current < self.c.interval_max:
+            raised = min(self.c.interval_max, max(current * 2, self.c.interval_step, self.c.min_interval))
+            self._set_interval(raised, now, "behind", "landing_interval_raises_total")
+        elif caught_up and current > self.c.min_interval:
+            since = self.state.get("caught_up_since")
+            if since is None:
+                self.state["caught_up_since"] = now
+            elif now - since >= self.c.adapt_period and settled:
+                relaxed = current / 2
+                if relaxed < max(self.c.interval_step, self.c.min_interval):
+                    relaxed = self.c.min_interval
+                self._set_interval(relaxed, now, "caught up", "landing_interval_relaxes_total")
+                self.state["caught_up_since"] = now
+
+    def _set_interval(self, value: float, now: float, why: str, counter: str) -> None:
+        self.log(
+            f"{why} (depth {self.queue_depth}, oldest {self.oldest_candidate_age / 60:.0f} min): "
+            f"branch interval {self.interval / 60:.0f} -> {value / 60:.0f} min"
+        )
+        self.state["interval"] = value
+        self.state["interval_changed_at"] = now
+        self.metrics[counter] += 1
 
     def eligibility(self, reg: Registration, sha: str, base: str) -> tuple[str, str] | None:
         """(reason, detail) when the snapshot breaks R1, R2 or R3, else None."""
@@ -728,7 +976,7 @@ class Queue:
                 stdout=handle,
                 stderr=subprocess.STDOUT,
                 text=True,
-                env=self.c.env,
+                env=self.push_env(),
                 start_new_session=True,
             )
             timed_out = False
@@ -1029,6 +1277,8 @@ class Queue:
             "landing_last_landed_age_seconds": (now - self.last_landed_at) if self.last_landed_at else -1,
             "landing_gate_duration_seconds": self.last_gate_seconds if self.last_gate_seconds is not None else -1,
             "landing_gate_suspect": self.suspect,
+            "landing_branch_interval_seconds": self.interval,
+            "landing_deferred_candidates": self.deferred,
         }
         lines = [f"{name} {value:g}" for name, value in {**gauges, **self.metrics}.items()]
         path = self.c.metrics_path
@@ -1152,6 +1402,9 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--once", action="store_true")
     run.add_argument("--batch-max", type=int, default=4)
     run.add_argument("--max-staleness-hours", type=float, default=24)
+    run.add_argument("--min-interval-minutes", type=float, default=0,
+                     help="least time between two landings of one branch; the queue raises it while behind (§3.8)")
+    run.add_argument("--interval-max-hours", type=float, default=4)
     run.add_argument("--gate-timeout-minutes", type=float, default=45)
     run.add_argument("--poll-seconds", type=float, default=30)
     run.add_argument("--state-dir", type=Path)
@@ -1160,6 +1413,8 @@ def main(argv: list[str] | None = None) -> int:
                      help="argv template for bounce messages ('' disables)")
     run.add_argument("--no-lock-records", action="store_true")
     run.add_argument("--no-lease", action="store_true")
+    run.add_argument("--app-key", type=Path, default=_default_app_key(),
+                     help="the landing-queue GitHub App's private key (default: $CREDENTIALS_DIRECTORY/github-app.pem)")
     sub.add_parser("pre-push-check")
     args = parser.parse_args(argv)
 
@@ -1196,6 +1451,8 @@ def main(argv: list[str] | None = None) -> int:
                 repo=args.repo,
                 batch_max=args.batch_max,
                 max_staleness=args.max_staleness_hours * 3600,
+                min_interval=args.min_interval_minutes * 60,
+                interval_max=args.interval_max_hours * 3600,
                 gate_timeout=args.gate_timeout_minutes * 60,
                 poll_seconds=args.poll_seconds,
                 state_dir=args.state_dir,
@@ -1203,6 +1460,7 @@ def main(argv: list[str] | None = None) -> int:
                 notify=args.notify.split() if args.notify else None,
                 lock_command=None if args.no_lock_records else ["repro", "workspace", "lock"],
                 use_lease=not args.no_lease,
+                app_key=args.app_key,
             )
             Queue(config).run(once=args.once)
     except LandQueueError as error:

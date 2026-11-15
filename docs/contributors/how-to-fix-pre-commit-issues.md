@@ -261,21 +261,23 @@ path dependency blocks the commit, a lint in an unrelated crate does not, a
 selection of half the members lints them all, and the pre-push hook runs on a
 vendored change.
 
-### Pre-push: only a push to `agents` is linted
+### Pre-push: a registered branch is not linted
 
-A push to any branch other than `agents` lints nothing:
+A push of a branch registered with the landing queue lints nothing:
 
 ```
-clippy-push-gate: a push to refs/heads/<branch>, not to agents: ... -> nothing to lint, not recorded
+clippy-push-gate: refs/heads/<branch> is registered with the landing queue, which lints the merged batch in its own push to agents -> nothing to lint, not recorded
 ```
 
-Work lands on `agents` only, and the whole-workspace lint runs once there. A
-session pushing a branch registered with the landing queue runs only the
-pre-commit stage's changed-file checks and the other pre-push hooks. The
-queue then merges the branch into `agents` and lints the merged tree with
-this same hook, as its own push to `agents`. See "Landing on `agents`" in
-`AGENTS.md` and `scripts/land_queue.py`. A direct push to `agents` is linted
-as described below.
+The queue merges the branch into `agents` and lints the merged tree with this
+same hook, as its own push to `agents`, so the whole-workspace lint runs once,
+where the work lands. A session pushing its registered branch runs only the
+pre-commit stage's changed-file checks and the other pre-push hooks. The hook
+reads the registration from the workspace's record-store checkout
+(`.repro/records/landing/agent-harbor/branches/`). Every other push is linted
+as described below, both a direct push to `agents` and a push of an
+unregistered branch, and so is any push when the store cannot be read. See
+"Landing on `agents`" in `AGENTS.md` and `scripts/land_queue.py`.
 
 ### Pre-push: what the push changes
 

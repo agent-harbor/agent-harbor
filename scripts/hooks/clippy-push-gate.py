@@ -57,14 +57,14 @@ and the gate prints one line saying what to do: the command that checks out
 the submodule cargo could not read (``git submodule update --init
 platform``), or cargo's first error line.
 
-0. A push to any branch but ``agents`` (``GATED_DESTINATIONS``) lints
-   nothing. Work lands on ``agents`` only, and there the whole-workspace lint
-   runs once: in the landing queue's own push of the merged batch
-   (scripts/land_queue.py, metacraft-dev-guidelines
-   ``policies/agents-landing-queue.md`` §1), or in a direct push to
-   ``agents`` while the queue is not in use. A session pushing its
-   registered branch runs only the changed-file checks of the pre-commit
-   stage and the other pre-push hooks.
+0. A push of a branch registered with the landing queue (an active entry
+   in the record store's ``landing/agent-harbor/branches/``) lints nothing.
+   The queue lands it on ``agents`` with its own push of the merged batch,
+   and that push runs the whole-workspace lint once (scripts/land_queue.py,
+   metacraft-dev-guidelines ``policies/agents-landing-queue.md`` §1). Every
+   other push is gated as below: a direct push to ``agents``, and a push of
+   any unregistered branch. Without a readable store nothing is registered,
+   so the push is gated (fail closed).
 
 Only a push skips: the hook outside ``git push`` (CI runs it with
 ``prek run --all-files --hook-stage pre-push``) always lints the whole
@@ -173,8 +173,33 @@ _FUTURE_SLACK_SECONDS = 3600
 #: How many passes with the current key are tried as the base of a merge.
 MAX_CANDIDATES = 16
 CACHE_DIR_NAME = "ah-clippy-push-gate"
-#: The push destinations the whole-workspace lint runs for (rule 0).
+#: Always gated, registered or not: the queue's own push lands here (rule 0).
 GATED_DESTINATIONS = frozenset({"refs/heads/agents"})
+
+
+def registered_with_the_queue(destination: str) -> bool:
+    """Whether ``destination`` (``refs/heads/<branch>``) is an active landing-queue registration.
+
+    Read from the workspace's local record-store checkout, without a fetch: a
+    session registers its branch through that checkout. Anything unreadable
+    (no store, no scripts/land_queue.py, a malformed entry) answers False, so
+    the push is gated.
+    """
+
+    if not destination.startswith("refs/heads/"):
+        return False
+    try:
+        spec = importlib.util.spec_from_file_location("land_queue", ROOT / "scripts" / "land_queue.py")
+        land_queue = importlib.util.module_from_spec(spec)
+        sys.modules.setdefault("land_queue", land_queue)  # its dataclasses resolve their module
+        spec.loader.exec_module(land_queue)
+        store_path = land_queue.find_store(Path.cwd())
+        if store_path is None:
+            return False
+        reg = land_queue.Store(store_path, land_queue.REPO).registration(destination.removeprefix("refs/heads/"))
+        return reg is not None and reg.state == "active" and reg.target == land_queue.TARGET
+    except Exception:  # noqa: BLE001 - any failure means "not registered": gate the push
+        return False
 
 #: Tree paths the hook runs that the crate selection does not count as global.
 #: Their blobs are part of the key, so a change to one (in the pushed tree or
@@ -184,6 +209,9 @@ HOOK_SCRIPTS = (
     "scripts/hooks/cargo_disk_guard.py",
     "scripts/check-cargo-subcommand-toolchain.sh",
     "dev-bin/cargo",
+    # Rule 0 reads the landing-queue registry through it, so it decides
+    # which pushes are linted at all.
+    "scripts/land_queue.py",
 )
 #: Lint inputs that no crate compiles: the hook configuration (the entry, its
 #: arguments, features and excluded crates) and every script the entry runs
@@ -1069,10 +1097,10 @@ def plan(mode_args: list[str], features: str, excludes: list[str]) -> str:
         _log("CI (GITHUB_ACTIONS): whole workspace, no cache")
         return f"- {whole}"
     destination = os.environ.get("PRE_COMMIT_REMOTE_BRANCH")
-    if destination and destination not in GATED_DESTINATIONS:
+    if destination and destination not in GATED_DESTINATIONS and registered_with_the_queue(destination):
         _log(
-            f"a push to {destination}, not to agents: the whole-workspace lint runs where work lands "
-            "(the landing queue's push, or a direct push to agents) -> nothing to lint, not recorded"
+            f"{destination} is registered with the landing queue, which lints the merged batch "
+            "in its own push to agents -> nothing to lint, not recorded"
         )
         return "skip"
     change = pushed_change(excludes)

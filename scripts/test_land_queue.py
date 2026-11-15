@@ -37,10 +37,19 @@ reverse dependencies, not by touched files:
 * a candidate that breaks a crate it never touched, through a dependency,
   is caught;
 * a lost race onto a docs-only interloper reuses the passed tree (rule 2).
+
+**A second stand-in: GitHub's API.** ``GitHubAppTests`` serve the
+installation-token endpoint from a local HTTP server, because a test cannot
+call GitHub as a real App. Everything around it is real: the JWT is signed by
+``openssl`` with a key generated for the test and verified with its public
+half, and the token's git configuration is read back by ``git config
+--get-urlmatch``, which is git's own URL matching.
 """
 
 from __future__ import annotations
 
+import base64
+import json
 import os
 import shutil
 import subprocess
@@ -340,6 +349,77 @@ class QueueTests(Harness, unittest.TestCase):
         q.step()
         self.assertEqual(len(self.landed_snapshots(self.base)), 3)
         self.assertEqual(len(self.gate_log()), 2)
+
+    # -- the branch interval (§3.8) ----------------------------------------
+
+    def metric(self, name: str, queue: str = "q") -> float:
+        for line in (self.tmp / f"{queue}.prom").read_text().splitlines():
+            key, _, value = line.partition(" ")
+            if key == name:
+                return float(value)
+        self.fail(f"no {name} in the metrics")
+
+    def test_the_branch_interval_defers_a_branch_s_next_landing_without_bouncing_it(self) -> None:
+        clock = [time.time()]
+        s = self.session("feat")
+        self.push(s, ("one.rs", "fn one\n"))
+        q = self.make_queue(min_interval=3600, clock=lambda: clock[0])
+        q.step()
+        landed = self.agents()
+        self.run_git(s, "pull", "-q", "--no-rebase", "origin", "agents")
+        second = self.push(s, ("two.rs", "fn two\n"))
+        clock[0] += 1800
+        self.assertFalse(q.step())
+        self.assertEqual(self.agents(), landed, "half the interval: not yet")
+        self.assertIsNone(self.bounce("feat", second))
+        self.assertEqual(self.metric("landing_deferred_candidates"), 1)
+        self.assertEqual(self.metric("landing_queue_depth"), 0, "a deferred snapshot is not lag")
+        self.assertEqual(self.metric("landing_branch_interval_seconds"), 3600)
+        clock[0] += 1801
+        self.assertTrue(q.step())
+        self.assertEqual(self.landed_snapshots(self.base)[-1], second)
+        self.assertEveryTipGated()
+
+    def test_the_interval_rises_while_the_queue_is_behind_and_relaxes_once_it_catches_up(self) -> None:
+        clock = [time.time()]
+        for name in ("b1", "b2", "b3", "b4"):
+            self.push(self.session(name), (f"{name}.rs", "x\n"))
+        q = self.make_queue(batch_max=1, clock=lambda: clock[0])
+        interval = lambda: self.metric("landing_branch_interval_seconds")  # noqa: E731
+        q.step()  # four ready for batches of one: behind
+        self.assertEqual(interval(), q.c.interval_step)
+        q.step()  # still behind, but one raise per adapt_period
+        self.assertEqual(interval(), q.c.interval_step)
+        clock[0] += q.c.adapt_period + 1
+        q.step()  # two left, still more than a batch: raised again
+        self.assertEqual(interval(), 2 * q.c.interval_step)
+        q.step()
+        self.assertEqual(len(self.landed_snapshots(self.base)), 4)
+        self.assertEqual(self.metric("landing_interval_raises_total"), 2)
+        q.step()  # caught up: the relax waits a period
+        self.assertEqual(interval(), 2 * q.c.interval_step)
+        clock[0] += q.c.adapt_period + 1
+        q.step()
+        self.assertEqual(interval(), q.c.interval_step)
+        clock[0] += q.c.adapt_period + 1
+        q.step()
+        self.assertEqual(interval(), 0, "back to the operator's setting")
+        self.assertEqual(self.metric("landing_interval_relaxes_total"), 2)
+        # The interval survives a restart (the queue's state file).
+        self.assertEqual(self.make_queue("q2", state_dir=q.c.state_dir).interval, 0)
+
+    def test_the_interval_never_relaxes_below_the_operator_setting(self) -> None:
+        clock = [time.time()]
+        q = self.make_queue(min_interval=600, clock=lambda: clock[0])
+        q.state["interval"] = 1200
+        q.state["interval_changed_at"] = clock[0]
+        q.step()
+        clock[0] += q.c.adapt_period + 1
+        q.step()
+        self.assertEqual(q.interval, 600)
+        clock[0] += 10 * q.c.adapt_period
+        q.step()
+        self.assertEqual(q.interval, 600)
 
     # -- compare-and-swap (§3.4) ------------------------------------------
 
@@ -654,6 +734,98 @@ class DiagnosticsTests(unittest.TestCase):
 
 def _have(tool: str) -> bool:
     return shutil.which(tool) is not None
+
+
+@unittest.skipUnless(_have("openssl"), "needs openssl (the dev shell)")
+class GitHubAppTests(unittest.TestCase):
+    """The queue's App identity (§6), against a local token endpoint (module docstring)."""
+
+    def setUp(self) -> None:
+        import http.server
+        import threading
+
+        self.tmp = Path(tempfile.mkdtemp(prefix="land-queue-app-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.key = self.tmp / "app.pem"
+        subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", str(self.key)], check=True, capture_output=True)
+        self.public = self.tmp / "app.pub"
+        subprocess.run(["openssl", "pkey", "-in", str(self.key), "-pubout", "-out", str(self.public)], check=True, capture_output=True)
+        self.clock = [1_800_000_000.0]
+        self.requests: list[dict] = []
+        self.status = 201
+        test = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802 - the http.server API
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                test.requests.append({"path": self.path, "auth": self.headers["Authorization"], "body": body})
+                reply = json.dumps({"token": f"ghs_{len(test.requests)}", "expires_at": lq._iso(test.clock[0] + 3600)}).encode()
+                self.send_response(test.status)
+                self.send_header("Content-Length", str(len(reply)))
+                self.end_headers()
+                self.wfile.write(reply)
+
+            def log_message(self, *args: object) -> None:
+                pass
+
+        self.server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.app = lq.GitHubApp("4242", "77", self.key, ["agent-harbor"], f"http://127.0.0.1:{self.server.server_port}", lambda: self.clock[0])
+
+    def test_the_jwt_is_signed_by_the_app_key_and_names_the_app(self) -> None:
+        header, payload, signature = self.app.jwt().split(".")
+        pad = lambda part: base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))  # noqa: E731
+        claims = json.loads(pad(payload))
+        self.assertEqual(json.loads(pad(header)), {"alg": "RS256", "typ": "JWT"})
+        self.assertEqual(claims, {"iss": "4242", "iat": 1_800_000_000 - 60, "exp": 1_800_000_000 + 540})
+        sig = self.tmp / "sig"
+        sig.write_bytes(pad(signature))
+        verified = subprocess.run(
+            ["openssl", "dgst", "-sha256", "-verify", str(self.public), "-signature", str(sig)],
+            input=f"{header}.{payload}".encode(), capture_output=True,
+        )
+        self.assertEqual(verified.returncode, 0, verified.stderr)
+
+    def test_a_token_is_minted_per_installation_cached_and_renewed_before_it_expires(self) -> None:
+        self.assertEqual(self.app.token(), "ghs_1")
+        request = self.requests[0]
+        self.assertEqual(request["path"], "/app/installations/77/access_tokens")
+        self.assertTrue(request["auth"].startswith("Bearer "), request)
+        self.assertEqual(request["body"], {"permissions": {"contents": "write"}, "repositories": ["agent-harbor"]})
+        self.clock[0] += 49 * 60
+        self.assertEqual(self.app.token(), "ghs_1", "cached until ten minutes before expiry")
+        self.clock[0] += 2 * 60
+        self.assertEqual(self.app.token(), "ghs_2")
+
+    def test_a_refused_token_is_an_error_not_a_push_without_one(self) -> None:
+        self.status = 401
+        with self.assertRaisesRegex(lq.LandQueueError, "HTTP 401"):
+            self.app.token()
+
+    def test_the_token_reaches_the_queue_s_repository_only(self) -> None:
+        url = "https://github.com/agent-harbor/agent-harbor.git"
+        env = self.app.git_env({**os.environ, "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.askPass", "GIT_CONFIG_VALUE_0": ""}, url)
+        self.assertEqual(env["GIT_CONFIG_COUNT"], "2", "appended to configuration already in the environment")
+        expected = "Authorization: Basic " + base64.b64encode(b"x-access-token:ghs_1").decode()
+
+        def header_for(target: str) -> str:
+            return subprocess.run(["git", "config", "--get-urlmatch", "http.extraHeader", target], env=env, capture_output=True, text=True).stdout.strip()
+
+        self.assertEqual(header_for(url), expected)
+        self.assertEqual(header_for("https://github.com/agent-harbor/agent-harbor-manifests.git"), "", "the record store keeps the host's credentials")
+        self.assertNotIn("ghs_1", " ".join(env.get(k, "") for k in env if not k.startswith("GIT_CONFIG_VALUE")))
+        with self.assertRaisesRegex(lq.LandQueueError, "HTTPS"):
+            self.app.git_env({}, "git@github.com:agent-harbor/agent-harbor.git")
+
+    def test_the_store_names_the_installation_per_repository(self) -> None:
+        store = self.tmp / "store"
+        (store / "landing" / "agent-harbor").mkdir(parents=True)
+        self.assertIsNone(lq.Store(store, "agent-harbor").github_app())
+        (store / "landing" / "agent-harbor" / "config.toml").write_text('mode = "direct"\n[github_app]\napp_id = 4242\ninstallation_id = 77\n')
+        self.assertEqual(lq.Store(store, "agent-harbor").github_app(), {"app_id": "4242", "installation_id": "77"})
+        self.assertIsNone(lq.Store(store, "other-repo").github_app())
 
 
 @unittest.skipUnless(_have("prek") and _have("cargo-clippy"), "needs prek and cargo clippy (the dev shell)")
