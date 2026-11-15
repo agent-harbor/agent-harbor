@@ -11,6 +11,7 @@ pub mod breakage_outbox;
 pub mod browser_backend;
 pub mod build_info;
 pub mod capture_dir;
+pub mod cold_cache_loss;
 pub mod collection_mode;
 pub mod compaction;
 pub mod config;
