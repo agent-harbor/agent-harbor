@@ -1,0 +1,73 @@
+[
+  {
+    "hand_authored": true,
+    "source": "https://docs.stripe.com/api/charges/object",
+    "method": "GET",
+    "path": "/v1/charges/ch_3MmlLrLkdIwHu7ix0snN0B15",
+    "body": {"id": "ch_3MmlLrLkdIwHu7ix0snN0B15", "object": "charge", "amount": 15025, "amount_refunded": 0, "currency": "usd", "paid": true, "refunded": false, "status": "succeeded"}
+  },
+  {
+    "hand_authored": true,
+    "source": "https://docs.stripe.com/api/charges/object",
+    "method": "GET",
+    "path": "/v1/charges/ch_3EurChargeLkdIwHu7ix0snN",
+    "body": {"id": "ch_3EurChargeLkdIwHu7ix0snN", "object": "charge", "amount": 9900, "currency": "eur", "paid": true, "status": "succeeded"}
+  },
+  {
+    "hand_authored": true,
+    "source": "https://docs.stripe.com/api/refunds/create",
+    "method": "POST",
+    "path": "/v1/refunds",
+    "body": {
+      "id": "re_1Nispe2eZvKYlo2Cd31jOCgZ",
+      "object": "refund",
+      "amount": 15025,
+      "balance_transaction": "txn_1Nispe2eZvKYlo2CYezqFhEx",
+      "charge": "ch_3MmlLrLkdIwHu7ix0snN0B15",
+      "created": 1692942318,
+      "currency": "usd",
+      "reason": "requested_by_customer",
+      "status": "succeeded"
+    }
+  },
+  {
+    "hand_authored": true,
+    "source": "https://docs.stripe.com/api/invoices/object",
+    "method": "GET",
+    "path": "/v1/invoices/in_1MtHbELkdIwHu7ixl4OzzPMv",
+    "body": {"id": "in_1MtHbELkdIwHu7ixl4OzzPMv", "object": "invoice", "currency": "usd", "status": "paid", "total": 15025}
+  },
+  {
+    "hand_authored": true,
+    "source": "https://docs.stripe.com/api/credit_notes/create",
+    "method": "POST",
+    "path": "/v1/credit_notes",
+    "body": {
+      "id": "cn_1MxvRqLkdIwHu7ixY0xbUcxk",
+      "object": "credit_note",
+      "amount": 5000,
+      "currency": "usd",
+      "invoice": "in_1MtHbELkdIwHu7ixl4OzzPMv",
+      "memo": "Service outage credit",
+      "number": "6F3D4B0A-0001-CN-01",
+      "reason": "product_unsatisfactory",
+      "status": "issued",
+      "total": 5000,
+      "type": "post_payment"
+    }
+  },
+  {
+    "hand_authored": true,
+    "source": "https://docs.stripe.com/api/disputes/update",
+    "method": "POST",
+    "path": "/v1/disputes/dp_1MtJUT2eZvKYlo2CNaw2HvEv",
+    "body": {
+      "id": "dp_1MtJUT2eZvKYlo2CNaw2HvEv",
+      "object": "dispute",
+      "amount": 1000,
+      "currency": "usd",
+      "evidence_details": {"due_by": 1682294399, "has_evidence": true, "past_due": false, "submission_count": 1},
+      "status": "under_review"
+    }
+  }
+]

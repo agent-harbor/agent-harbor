@@ -5,9 +5,10 @@
 //! (`ah-mcp-connector stripe --mode write-gated`).
 //!
 //! The list is compiled in: a connector is code reviewed with this crate, not
-//! something a workspace or manifest can add. It is empty until the M4-M6
-//! handlers land; a build with the `test-hooks` feature also serves the
-//! `fixture` connector of [`crate::test_support`].
+//! something a workspace or manifest can add. It holds the M4 finance
+//! connectors ([`crate::connectors`]); the marketing and legal ones are M5 and
+//! M6. A build with the `test-hooks` feature also serves the `fixture`
+//! connector of [`crate::test_support`].
 
 use std::sync::Arc;
 
@@ -26,8 +27,25 @@ pub struct ConnectorContext {
 /// Builds one connector's handler.
 pub type Constructor = fn(&ConnectorContext) -> Result<Arc<dyn ConnectorHandler>, HttpConfigError>;
 
-/// The production connectors (none until M4).
-const BUILTIN: &[(&str, Constructor)] = &[];
+/// The production connectors.
+const BUILTIN: &[(&str, Constructor)] = &[
+    (
+        crate::connectors::stripe::CONNECTOR,
+        crate::connectors::stripe::build,
+    ),
+    (
+        crate::connectors::quickbooks::CONNECTOR,
+        crate::connectors::quickbooks::build,
+    ),
+    (
+        crate::connectors::xero::CONNECTOR,
+        crate::connectors::xero::build,
+    ),
+    (
+        crate::connectors::mercury_brex::CONNECTOR,
+        crate::connectors::mercury_brex::build,
+    ),
+];
 
 fn entries() -> Vec<(&'static str, Constructor)> {
     #[allow(unused_mut)] // only the test-hooks build adds an entry
