@@ -2686,6 +2686,27 @@ pub(crate) fn with_monitor_bootstrap_args(
     wrapper_args
 }
 
+/// Add the Manager's feed stage spec (FM-AREQ36) to a transparent-capture
+/// wrapper command line, as `--manager-feed <json>` before the `--` that starts
+/// the child command.
+///
+/// Unlike [`with_monitor_bootstrap_args`] this fails closed: a command line
+/// with nowhere to put the spec is an error, because a baseline launched
+/// without its stage would make model turns.
+pub(crate) fn with_manager_feed_args(
+    mut wrapper_args: Vec<String>,
+    spec: &ah_domain_types::manager_feed::ManagerFeedSpec,
+) -> anyhow::Result<Vec<String>> {
+    let separator = wrapper_args.iter().position(|arg| arg == "--").ok_or_else(|| {
+        anyhow::anyhow!(
+            "the capture wrapper command has no child command to give the Manager feed spec to"
+        )
+    })?;
+    let json = serde_json::to_string(spec)?;
+    wrapper_args.splice(separator..separator, ["--manager-feed".to_string(), json]);
+    Ok(wrapper_args)
+}
+
 /// Add the session's Active Proxy note (Agent Notification Channel M5) to a
 /// transparent-capture wrapper command line, as `--proxy-note <json>`, with
 /// the session it names as `--ah-session-id` unless the line already carries
@@ -3720,7 +3741,13 @@ impl AgentLaunch {
             .as_ref(),
             &session_id,
             capture_account.as_deref(),
-            crate::agent::remote_llm_proxy::continued_native_session(agent, &self.extra_args),
+            crate::agent::remote_llm_proxy::RecordedContinuation {
+                continues_native_session: crate::agent::remote_llm_proxy::continued_native_session(
+                    agent,
+                    &self.extra_args,
+                ),
+                manager_feed: self.common.manager_feed.clone(),
+            },
         )
         .await?;
         let (llm_proxy, remote_usage) = match llm_proxy {
@@ -8310,5 +8337,40 @@ from-env = ["DATABASE_URL"]
             args.windows(2).any(|p| p[0] == "--shield-env" && p[1] == "DATABASE_URL"),
             "proxy shield-env flag missing: {args:?}"
         );
+    }
+
+    /// The Manager feed spec goes to the capture wrapper before the child
+    /// command, and a wrapper command line with nowhere to put it is an error:
+    /// a baseline launched without its stage would make model turns.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_manager_feed_goes_to_the_wrapper_and_fails_closed_without_one() {
+        let spec = ah_domain_types::manager_feed::ManagerFeedSpec {
+            role: ah_domain_types::manager_feed::ManagerFeedRole::Baseline,
+            baseline_conversation: "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f".into(),
+            state_dir: "/var/lib/ah/feed/conv".into(),
+            fork_margin_blocks: 5,
+            never_warm: false,
+        };
+        let args: Vec<String> = [
+            "raw-tls-mitm-launch",
+            "--out-dir",
+            "/tmp/capture",
+            "--",
+            "claude",
+            "--",
+            "--resume",
+            "x",
+        ]
+        .map(str::to_string)
+        .to_vec();
+        let spliced = with_manager_feed_args(args.clone(), &spec).expect("spliced");
+        assert_eq!(&spliced[..3], &args[..3]);
+        assert_eq!(spliced[3], "--manager-feed");
+        let parsed: ah_domain_types::manager_feed::ManagerFeedSpec =
+            serde_json::from_str(&spliced[4]).expect("JSON");
+        assert_eq!(parsed, spec);
+        assert_eq!(&spliced[5..], &args[3..], "the child command is untouched");
+        assert!(with_manager_feed_args(vec!["raw-tls-mitm-launch".into()], &spec).is_err());
     }
 }

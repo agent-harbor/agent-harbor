@@ -5920,6 +5920,23 @@ async fn task_executor_launch_args_carry_the_manager_feed_launch() -> anyhow::Re
             panic!("expected the claude launcher");
         };
         assert_eq!(claude.extra_args, native, "{launch}");
+        // The proxy's feed stage gets the launch as its own spec, in the
+        // launcher's options (after the prompt, before the `--`).
+        let expected = ah_domain_types::manager_feed_launch::ManagerFeedLaunch::from_settings(
+            &session.agent.settings,
+        )?
+        .expect("a launch")
+        .to_feed_spec()?;
+        assert_eq!(claude.common.manager_feed, Some(expected), "{launch}");
+        assert_eq!(
+            claude.common.manager_feed.as_ref().map(|spec| spec.role),
+            Some(if launch == "fork" {
+                ah_domain_types::manager_feed::ManagerFeedRole::Fork
+            } else {
+                ah_domain_types::manager_feed::ManagerFeedRole::Baseline
+            }),
+            "{launch}"
+        );
         assert!(
             manager_feed_cli_args(&session, true, true).is_err(),
             "{launch} with a branch resume"
@@ -16003,5 +16020,48 @@ async fn test_ni_m7_1_a_daemon_stop_or_park_asks_the_recorder_to_stop() -> anyho
             "park: {park}"
         );
     }
+    Ok(())
+}
+
+/// A relaunch of a Manager baseline conversation's session is refused: the
+/// relaunch builds a plain native `--resume` with no `--manager-feed`, so the
+/// proxy would run no feed stage and the journal's feed turns would reach the
+/// model. The host never resumes S for a real turn.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_relaunch_of_a_manager_feed_session_is_refused() -> anyhow::Result<()> {
+    const ID: &str = "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f";
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let create = async |settings: serde_json::Value| -> anyhow::Result<String> {
+        let mut request = make_request();
+        request.agents[0].agent.software = AgentSoftware::Claude;
+        request.agents[0].settings = serde_json::from_value(settings)?;
+        Ok(store.create_session(&request).await?.pop().unwrap())
+    };
+    let plain = create(serde_json::json!({})).await?;
+    let fed = create(serde_json::json!({ "managerFeed": {
+        "conversation": ID, "launch": "resume", "stateDir": "/var/lib/ah/manager-feed",
+    }}))
+    .await?;
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+    let config = ah_core::AgentLaunchConfig::new_for_fork(
+        AgentType::ClaudeCode,
+        "/workspace/resumed".into(),
+        "/workspace/resumed/.claude/session.jsonl".into(),
+    )
+    .with_resume_identifier(ID);
+    executor
+        .resumed_launch_inputs(&plain, &config)
+        .await
+        .expect("a session with no managerFeed relaunches as it always did");
+    let refusal = executor
+        .resumed_launch_inputs(&fed, &config)
+        .await
+        .expect_err("a feed session is not relaunched");
+    assert!(
+        format!("{refusal:#}").contains("managerFeed"),
+        "{refusal:#}"
+    );
     Ok(())
 }
