@@ -313,6 +313,9 @@ which statement governs (§ "Confirming: the adversarial test", step 6).
 - **Mark it.** The status reads `provisional (awaiting decision)`. Nobody then tries to write a
   test for it, and it is counted with the questions and not with the findings that wait for a
   test.
+- **Say what stands in for the test.** `* Confirmation` names the independent check that upheld
+  the finding. Where a program could detect the defect, it describes that check. Otherwise it
+  says that none can.
 - **File one issue per decision, not one per sentence.** Passages that wait on the same choice
   go in one record that lists each pair of quotes and the answer it proposes. The owner then
   answers once.
@@ -328,8 +331,9 @@ which statement governs (§ "Confirming: the adversarial test", step 6).
   cheap.
 
 A defect that has been demonstrated is `open` even when its fix needs a choice only the owner
-can make. Its qualifier says that the fix waits on a decision, and `* Expected` lists the
-choices.
+can make. Its qualifier says so in the same words, `open (awaiting decision)`, and `* Expected`
+lists the choices. It is counted with the questions too. A fix session does not take it until
+the decision is recorded.
 
 Stale text that needs no decision, because the code or a dated decision already settles it, is
 corrected directly by whoever may change the document. It needs no issue.
@@ -367,10 +371,16 @@ and nobody can say how many of them are true.
   A finding that passes its check while the backlog is at the limit waits in the review's
   ledger, not in the tracker, and is filed when a place frees.
 - **Bound the questions more tightly.** Issues that await a decision wait on one person. Hold a
-  smaller limit on those, and stop looking for more while it is reached.
+  smaller limit on those, provisional and open together, and stop looking for more while it is
+  reached.
+- **Bound the check.** A check is of one claim. Left unbounded, a strong reader turns it into a
+  second review, and the checks then cost far more than the reading that produced the
+  findings.
 - **Confirm in order.** `high` first, and among those, security, data loss and silently wrong
   results before the rest.
-- **Give each confirmer its own working copy.** Two tests being written in one checkout collide.
+- **Give each checker and each confirmer its own working copy.** Two tests being written in one
+  checkout collide, and a checker that can read the finder's notes or another checker's answer
+  is no longer independent.
 - **Measure precision.** For each batch, record how many findings were confirmed, how many were
   rejected and why, and how many wait on a decision. A reviewer or a scope whose findings are
   mostly rejected is not worth continuing.

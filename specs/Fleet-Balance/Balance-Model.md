@@ -124,7 +124,7 @@ B = running_work + ready_work
 - `ready_work` is [Fleet-Capacity.md → Signal 3](../Fleet-Capacity.md#signal-3-backlog-pressure)'s
   ready milestones, one session each, so a plan's contribution is the width of
   its dependency graph at its current state, plus **ready issues**: open issues
-  that no session has claimed,
+  that no session has claimed, that do not await the operator's decision,
   that are filed against a workspace the fleet manager manages, and whose
   priority is at or above `fleet.balance.issue-priority-floor` (default
   `normal`) ([Agentic-Issue-Tracking.md](../Agentic-Issue-Tracking.md)).

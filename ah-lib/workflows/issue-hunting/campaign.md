@@ -97,7 +97,9 @@ says was read.
       an ordinary open issue, and skip to the next candidate.
    3. Dispatch the check, `workflows/issue-hunting/check.md`, to the checker named above.
       Give it the claim, the citations and where to read. Never give it your reasoning, the
-      candidate's `reasoning`, or your opinion of the claim.
+      candidate's `reasoning`, or your opinion of the claim. Give it a working copy of its
+      own at the commits the citations name, and keep the ledger, your notes and other
+      checkers' answers where it cannot read them.
    4. Apply the verdict. `UPHELD`: file the claim as written. `CORRECTED`: apply every
       correction, then file. `NOT_UPHELD`, or `clears_bar` false: do not file. What is real and
       below the bar goes on that document's corrections list, and so does stale text that the
@@ -112,7 +114,10 @@ says was read.
    be written until the owner chooses which statement governs, is filed once per decision and
    marked as awaiting a decision. Its record states, under a heading of its own, the question,
    the possible answers with the statements behind each, why the project's order of authority
-   does not settle it, and what each answer would change.
+   does not settle it, and what each answer would change. A finding that has been demonstrated
+   and whose fix still needs the owner's choice is filed open and marked in the same words.
+   Both count against the bound on issues awaiting a decision: the bound is on the owner's
+   attention, whatever the record's status.
 
 To dispatch a template is to start a fresh session or sub-agent whose whole prompt is that
 template with its placeholders filled in. In Agent Harbor,
